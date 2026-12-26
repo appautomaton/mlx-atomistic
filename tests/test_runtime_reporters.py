@@ -55,6 +55,7 @@ def test_simulate_nvt_reporter_observes_samples_and_diagnostics_without_changing
     diagnostic = [event for event in reporter.events if event["event_type"] == "diagnostic"][-1]
     assert diagnostic["total_energy"] is not None
     assert diagnostic["temperature"] is not None
+    assert diagnostic["pressure"] is None
     assert diagnostic["pair_count"] == 1
     assert diagnostic["thermostat"]["family"] == "langevin_baoab"
 
@@ -137,8 +138,8 @@ def test_sampled_runtime_evaluation_reuses_materialized_state(monkeypatch, ensem
     assert result.nonbonded_report["runtime_sync_diagnostic_count"] == 2
     assert result.nonbonded_report["runtime_materialization_checkpoint_count"] == 0
     assert eval_argument_counts.count(2) >= 3
-    assert 11 not in eval_argument_counts
-    assert 9 in eval_argument_counts
+    assert 8 not in eval_argument_counts
+    assert 6 in eval_argument_counts
 
 
 def test_run_mlx_accepts_reporter_and_keeps_npz_output(tmp_path):

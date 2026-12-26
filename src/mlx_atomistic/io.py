@@ -47,11 +47,23 @@ class TrajectoryRecord:
     pressure_tensor: np.ndarray | None = None
     pressure: np.ndarray | None = None
     cell_history: np.ndarray | None = None
+    virial_measured: bool = True
+    pressure_measured: bool = True
+
+
+def _broadcast_np_zeros(count: int, *tail_shape: int) -> np.ndarray:
+    """Return an O(1)-memory read-only zero broadcast view."""
+
+    base = np.zeros((), dtype=np.float32)
+    base.setflags(write=False)
+    return np.broadcast_to(base, (int(count), *tail_shape))
 
 
 @dataclass
 class RuntimeTraceReporter:
     """Collect scalar runtime reporter events for parity and diagnostics traces."""
+
+    _needs_energy_by_term = False
 
     include_samples: bool = True
     include_diagnostics: bool = True
@@ -373,7 +385,15 @@ def save_npz_trajectory(
     }
     if getattr(result, "cell_history", None) is not None:
         payload["cell_history"] = _cell_history_payload(result, cell)
-    for name in ("virial_tensor", "pressure_tensor", "pressure"):
+    virial_measured = getattr(result, "virial_measured", None)
+    pressure_measured = getattr(result, "pressure_measured", None)
+    for name, measured_flag in (
+        ("virial_tensor", virial_measured),
+        ("pressure_tensor", pressure_measured),
+        ("pressure", pressure_measured),
+    ):
+        if measured_flag is False:
+            continue
         value = getattr(result, name, None)
         if value is not None:
             payload[name] = np.asarray(value)
@@ -417,6 +437,15 @@ def trajectory_record_from_result(
             would return for the same run.
     """
 
+    total_energy_np = np.asarray(result.total_energy)
+    diag_count = int(total_energy_np.shape[0])
+    virial_flag = getattr(result, "virial_measured", None)
+    pressure_flag = getattr(result, "pressure_measured", None)
+    raw_virial = None if virial_flag is False else getattr(result, "virial_tensor", None)
+    raw_ptensor = None if pressure_flag is False else getattr(result, "pressure_tensor", None)
+    raw_pressure = None if pressure_flag is False else getattr(result, "pressure", None)
+    has_virial = raw_virial is not None
+    has_pressure = raw_pressure is not None or raw_ptensor is not None
     return TrajectoryRecord(
         sampled_positions=np.asarray(result.sampled_positions),
         sampled_velocities=np.asarray(result.sampled_velocities),
@@ -426,19 +455,19 @@ def trajectory_record_from_result(
             getattr(
                 result,
                 "diagnostic_steps",
-                np.arange(len(np.asarray(result.total_energy)), dtype=np.int32),
+                np.arange(diag_count, dtype=np.int32),
             )
         ),
         diagnostic_time=np.asarray(
             getattr(
                 result,
                 "diagnostic_time",
-                np.arange(len(np.asarray(result.total_energy)), dtype=np.float32),
+                np.arange(diag_count, dtype=np.float32),
             )
         ),
         potential_energy=np.asarray(result.potential_energy),
         kinetic_energy=np.asarray(result.kinetic_energy),
-        total_energy=np.asarray(result.total_energy),
+        total_energy=total_energy_np,
         potential_energy_by_term={
             name: np.asarray(values)
             for name, values in getattr(result, "potential_energy_by_term", {}).items()
@@ -447,25 +476,38 @@ def trajectory_record_from_result(
         pair_count=np.asarray(result.pair_count),
         rebuild_count=np.asarray(result.rebuild_count),
         constraint_max_error=np.asarray(
-            getattr(result, "constraint_max_error", np.zeros_like(np.asarray(result.total_energy)))
+            getattr(result, "constraint_max_error", _broadcast_np_zeros(diag_count))
         ),
         symbols=tuple() if symbols is None else tuple(str(item) for item in symbols),
         cell=None if cell is None else _cell_payload(cell),
         metadata=dict(metadata or {}),
-        virial_tensor=np.asarray(getattr(result, "virial_tensor", _zero_diagnostic_tensor(result))),
-        pressure_tensor=np.asarray(
-            getattr(result, "pressure_tensor", _zero_diagnostic_tensor(result))
+        virial_tensor=(
+            _broadcast_np_zeros(diag_count, 3, 3)
+            if raw_virial is None
+            else np.asarray(raw_virial)
         ),
-        pressure=np.asarray(getattr(result, "pressure", _zero_diagnostic_scalar(result))),
+        pressure_tensor=(
+            _broadcast_np_zeros(diag_count, 3, 3)
+            if raw_ptensor is None
+            else np.asarray(raw_ptensor)
+        ),
+        pressure=(
+            _broadcast_np_zeros(diag_count)
+            if raw_pressure is None
+            else np.asarray(raw_pressure)
+        ),
         cell_history=_cell_history_payload(result, cell),
+        virial_measured=has_virial,
+        pressure_measured=has_pressure,
     )
 
 
-def load_npz_trajectory(path: str | Path) -> TrajectoryRecord:
-    """Load a native trajectory record from a ``.npz`` file.
+def load_npz_trajectory(path: str | Path | BinaryIO) -> TrajectoryRecord:
+    """Load a native trajectory record from a ``.npz`` file or stream.
 
     Args:
-        path: Path to a file written by `save_npz_trajectory`.
+        path: Path to a file written by `save_npz_trajectory` or a readable
+            binary stream.
 
     Returns:
         The reconstructed `TrajectoryRecord`.
@@ -505,6 +547,8 @@ def load_npz_trajectory(path: str | Path) -> TrajectoryRecord:
                 cell_data=cell_data,
                 sampled_count=int(sampled_positions.shape[0]),
             ),
+            virial_measured="virial_tensor" in data.files,
+            pressure_measured=("pressure" in data.files or "pressure_tensor" in data.files),
         )
 
 
@@ -788,26 +832,26 @@ def _load_diagnostic_axis(data, metadata: dict[str, Any]) -> tuple[np.ndarray, n
 
 def _zero_diagnostic_tensor(result) -> np.ndarray:
     count = len(np.asarray(result.total_energy))
-    return np.zeros((count, 3, 3), dtype=np.float32)
+    return _broadcast_np_zeros(count, 3, 3)
 
 
 def _zero_diagnostic_scalar(result) -> np.ndarray:
     count = len(np.asarray(result.total_energy))
-    return np.zeros((count,), dtype=np.float32)
+    return _broadcast_np_zeros(count)
 
 
 def _load_diagnostic_tensor(data, name: str) -> np.ndarray:
     if name in data.files:
         return np.asarray(data[name])
     count = len(np.asarray(data["total_energy"]))
-    return np.zeros((count, 3, 3), dtype=np.float32)
+    return _broadcast_np_zeros(count, 3, 3)
 
 
 def _load_diagnostic_scalar(data, name: str) -> np.ndarray:
     if name in data.files:
         return np.asarray(data[name])
     count = len(np.asarray(data["total_energy"]))
-    return np.zeros((count,), dtype=np.float32)
+    return _broadcast_np_zeros(count)
 
 
 def restart_state_from_trajectory(
@@ -956,6 +1000,8 @@ class StreamingDCDReporter:
     offset 8), ``ISTART``, ``NSAVC``, and ``NSTEP`` are updated in place on
     flush and close so active or interrupted runs remain readable.
     """
+
+    _needs_energy_by_term = False
 
     def __init__(
         self,
@@ -1537,6 +1583,10 @@ class ScalarLogReporter:
         """Normalized output format, either ``'csv'`` or ``'jsonl'``."""
 
         return self._format
+
+    @property
+    def _needs_energy_by_term(self) -> bool:
+        return self._format == "jsonl"
 
     @property
     def record_count(self) -> int:
