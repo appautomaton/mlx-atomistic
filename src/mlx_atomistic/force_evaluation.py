@@ -293,6 +293,7 @@ def _energy_forces_by_term(
     cell: Cell | None,
     pairs: object | None,
     virtual_sites: VirtualSiteManager | None = None,
+    include_components: bool = True,
 ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
     real_positions = as_mx_array(positions)
     eval_positions = _virtual_site_evaluation_positions(
@@ -305,7 +306,7 @@ def _energy_forces_by_term(
     grouped_ids = {id(term) for term in grouped_terms}
     total_energy = None
     total_forces = mx.zeros_like(eval_positions)
-    energy_by_term = {}
+    energy_by_term: dict[str, mx.array] = {}
     if grouped_terms:
         energy, forces = _grouped_potential_energy_forces(
             eval_positions,
@@ -316,7 +317,8 @@ def _energy_forces_by_term(
         total_forces = total_forces + forces
     for name, term in force_terms:
         if id(term) in grouped_ids:
-            energy_by_term[name] = term.potential_energy(eval_positions, cell)
+            if include_components:
+                energy_by_term[name] = term.potential_energy(eval_positions, cell)
             continue
 
         combined_components = getattr(
@@ -332,22 +334,24 @@ def _energy_forces_by_term(
             )
         if callable(combined_components):
             energy, forces, components = combined_components(eval_positions, cell, pairs=pairs)
-            for component_name, component_energy in components.items():
-                if _is_energy_component(component_energy):
-                    energy_by_term[f"{name}.{component_name}"] = component_energy
-        else:
-            energy, forces = term.energy_forces(eval_positions, cell, pairs=pairs)
-            component_energies = getattr(term, "component_energies", None)
-            if callable(component_energies):
-                for component_name, component_energy in component_energies(
-                    eval_positions,
-                    cell=cell,
-                    pairs=pairs,
-                ).items():
+            if include_components:
+                for component_name, component_energy in components.items():
                     if _is_energy_component(component_energy):
                         energy_by_term[f"{name}.{component_name}"] = component_energy
-            else:
-                energy_by_term[name] = energy
+        else:
+            energy, forces = term.energy_forces(eval_positions, cell, pairs=pairs)
+            if include_components:
+                component_energies = getattr(term, "component_energies", None)
+                if callable(component_energies):
+                    for component_name, component_energy in component_energies(
+                        eval_positions,
+                        cell=cell,
+                        pairs=pairs,
+                    ).items():
+                        if _is_energy_component(component_energy):
+                            energy_by_term[f"{name}.{component_name}"] = component_energy
+                else:
+                    energy_by_term[name] = energy
         total_energy = energy if total_energy is None else total_energy + energy
         total_forces = total_forces + forces
 

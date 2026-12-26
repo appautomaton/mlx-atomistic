@@ -166,6 +166,36 @@ def kinetic_pressure_tensor(
     )
 
 
+def _zero_scalar(dtype: mx.Dtype) -> mx.array:
+    """Return a local scalar zero created on the active MLX device and stream."""
+
+    return mx.array(0.0, dtype=dtype)
+
+
+def _zero_tensor33(
+    dtype: mx.Dtype,
+    *,
+    zero_scalar: mx.array | None = None,
+) -> mx.array:
+    """Return a zero ``(3, 3)`` broadcast view backed by a single scalar."""
+
+    base = _zero_scalar(dtype) if zero_scalar is None else zero_scalar
+    return mx.broadcast_to(base, (3, 3))
+
+
+def _broadcast_zero_series(
+    count: int,
+    *,
+    tail_shape: tuple[int, ...],
+    dtype: mx.Dtype,
+    zero_scalar: mx.array | None = None,
+) -> mx.array:
+    """Return an O(1)-memory zero broadcast view with shape ``(count, *tail_shape)``."""
+
+    base = _zero_scalar(dtype) if zero_scalar is None else zero_scalar
+    return mx.broadcast_to(base, (int(count), *tail_shape))
+
+
 def _pressure_diagnostics_from_virial(
     virial: mx.array | None,
     positions: mx.array,
@@ -177,18 +207,17 @@ def _pressure_diagnostics_from_virial(
     enabled: bool,
     molecule_ids: object | None = None,
     molecule_reduction: _MoleculeReduction | None = None,
-) -> tuple[mx.array, mx.array, mx.array]:
+) -> tuple[mx.array | None, mx.array | None, mx.array | None]:
     """Assemble pressure from the virial owned by one diagnostic evaluation."""
 
+    del positions
     if not enabled:
-        zeros = mx.zeros((3, 3), dtype=positions.dtype)
-        return zeros, zeros, mx.sum(positions[:, 0] * 0.0)
+        return None, None, None
     if virial is None:
         msg = "enabled pressure diagnostics require a configurational virial"
         raise RuntimeError(msg)
     if cell is None:
-        zeros = mx.zeros((3, 3), dtype=virial.dtype)
-        return virial, zeros, mx.sum(virial * 0.0)
+        return virial, None, None
     volume = cell.volume
     if float(np.asarray(volume)) <= 0.0:
         msg = "pressure diagnostics require positive cell volume"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -12,19 +11,9 @@ import numpy as np
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import ReporterEvent
 
-RetentionMode = Literal["none", "strict", "ring"]
+RetentionMode = Literal["none", "strict", "ring", "decimate"]
 
-_SCALAR_DIAGNOSTIC_FIELDS: tuple[str, ...] = (
-    "potential_energy",
-    "kinetic_energy",
-    "total_energy",
-    "temperature",
-    "pressure",
-    "volume",
-    "constraint_max_error",
-    "pair_count",
-    "rebuild_count",
-)
+_CELL_BYTES = 3 * 3 * 4
 _DCD_FIXED_HEADER_BYTES = 84 + 8 + (4 + 80 + 8) + (4 + 8)
 _DCD_UNIT_CELL_RECORD_BYTES = 48 + 8
 _NPZ_ENTRY_ZIP_OVERHEAD_BYTES = 256
@@ -54,25 +43,25 @@ class RetentionPolicy:
         mode: Frame retention mode, one of ``"none"`` (current state and bounded
             summary only), ``"strict"`` (retain all sampled frames up to
             ``max_bytes``, failing before execution if exceeded), or ``"ring"``
-            (fixed-capacity circular buffer bounded by ``max_bytes``). Defaults
-            to ``"none"``.
-        max_bytes: Hard host-memory byte budget for retained frames. Required
-            when ``mode`` is ``"strict"`` or ``"ring"``. Ignored when ``mode``
-            is ``"none"`` (must be ``None`` or non-negative).
+            (keep recent samples) or ``"decimate"`` (double the sampling stride
+            whenever the fixed buffer fills). Defaults to ``"none"``.
+        max_bytes: Hard host-memory byte budget required for any frame retention.
         retain_velocities: Whether retained frames also store float32 velocities
             alongside coordinates. Defaults to ``False``.
         max_diagnostic_records: Maximum number of recent scalar diagnostic
-            records kept in the bounded summary ring. Defaults to ``256``.
+            records and completed block means to keep for each history.
+        diagnostic_block_size: Optional number of diagnostic events in a non-overlapping block.
     """
 
     mode: RetentionMode = "none"
     max_bytes: int | None = None
     retain_velocities: bool = False
     max_diagnostic_records: int = 256
+    diagnostic_block_size: int | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in {"none", "strict", "ring"}:
-            msg = f"unsupported retention mode {self.mode!r}, expected 'none', 'strict', or 'ring'"
+        if self.mode not in {"none", "strict", "ring", "decimate"}:
+            msg = f"unsupported retention mode {self.mode!r}"
             raise ValueError(msg)
         if self.mode == "none":
             if self.max_bytes is not None:
@@ -93,19 +82,33 @@ class RetentionPolicy:
             _validate_nonnegative_int(self.max_diagnostic_records, "max_diagnostic_records"),
         )
 
+        if self.diagnostic_block_size is not None:
+            object.__setattr__(
+                self,
+                "diagnostic_block_size",
+                _validate_positive_int(self.diagnostic_block_size, "diagnostic_block_size"),
+            )
+
     @classmethod
-    def none(cls, *, max_diagnostic_records: int = 256) -> RetentionPolicy:
+    def none(
+        cls, *, max_diagnostic_records: int = 256, diagnostic_block_size: int | None = None
+    ) -> RetentionPolicy:
         """Retain only the current state and bounded scalar diagnostics.
 
         Args:
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A zero-frame `RetentionPolicy`.
         """
 
-        return cls(mode="none", max_diagnostic_records=max_diagnostic_records)
+        return cls(
+            mode="none",
+            max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
+        )
 
     @classmethod
     def strict(
@@ -114,6 +117,7 @@ class RetentionPolicy:
         max_bytes: int,
         retain_velocities: bool = False,
         max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
     ) -> RetentionPolicy:
         """Retain every sampled frame and fail before stepping if the budget is exceeded.
 
@@ -123,6 +127,7 @@ class RetentionPolicy:
                 Defaults to ``False``.
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A strict bounded `RetentionPolicy`.
@@ -133,6 +138,7 @@ class RetentionPolicy:
             max_bytes=max_bytes,
             retain_velocities=retain_velocities,
             max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
         )
 
     @classmethod
@@ -142,6 +148,7 @@ class RetentionPolicy:
         max_bytes: int,
         retain_velocities: bool = False,
         max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
     ) -> RetentionPolicy:
         """Retain the most recent sampled frames inside a fixed-capacity ring buffer.
 
@@ -151,6 +158,7 @@ class RetentionPolicy:
                 Defaults to ``False``.
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A ring-buffered `RetentionPolicy`.
@@ -161,6 +169,35 @@ class RetentionPolicy:
             max_bytes=max_bytes,
             retain_velocities=retain_velocities,
             max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
+        )
+
+    @classmethod
+    def decimate(
+        cls,
+        *,
+        max_bytes: int,
+        retain_velocities: bool = False,
+        max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
+    ) -> RetentionPolicy:
+        """Keep the first sample and progressively thin later samples in place.
+
+        Args:
+            max_bytes: Host storage budget for at least two frames.
+            retain_velocities: Store velocities alongside coordinates.
+            max_diagnostic_records: Maximum recent rows and completed blocks per history.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
+
+        Returns:
+            A retention policy that never changes integration or reporter cadence.
+        """
+        return cls(
+            mode="decimate",
+            max_bytes=max_bytes,
+            retain_velocities=retain_velocities,
+            max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
         )
 
 
@@ -174,7 +211,7 @@ def frame_record_bytes(
 
     atoms = _validate_positive_int(n_atoms, "n_atoms")
     coord_bytes = atoms * 3 * 4 * (2 if retain_velocities else 1)
-    cell_bytes = 9 * 4 if store_cells else 0
+    cell_bytes = _CELL_BYTES if store_cells else 0
     axis_bytes = 8 + 8  # step (int64) + time (float64)
     return coord_bytes + cell_bytes + axis_bytes
 
@@ -340,15 +377,30 @@ class _FrameChunk:
     def capacity(self) -> int:
         return int(self.positions.shape[0])
 
+    def keep_even_rows(self) -> None:
+        """Compact in place without allocating a second trajectory or overlapping views."""
+        kept = (self.count + 1) // 2
+        # Row zero stays put. Each destination range ends before its source begins.
+        start = 1
+        while start < kept:
+            stop = min(2 * start, kept)
+            for values in (self.positions, self.velocities, self.cells, self.steps, self.times):
+                if values is not None and values.flags.writeable:
+                    values[start:stop] = values[2 * start : 2 * stop : 2]
+            start = stop
+        self.count = kept
+
 
 class BoundedFrameStore:
-    """Host-memory circular or chunked-strict frame store bounded by a hard byte budget.
+    """Host-memory frame store bounded by a hard byte budget.
 
     Frames are copied once from materialized MLX arrays into pre-allocated host
     NumPy buffers. In ``strict`` mode, storage grows by fixed-size chunks rather
     than copying previous arrays, so allocated bytes never exceed ``max_bytes``.
-    In ``ring`` mode, a single fixed-capacity circular buffer is allocated once.
+    The ring and decimation policies each use one fixed-capacity allocation.
     """
+
+    _needs_energy_by_term = False
 
     def __init__(
         self,
@@ -356,10 +408,13 @@ class BoundedFrameStore:
         n_atoms: int,
         policy: RetentionPolicy,
         store_cells: bool = False,
+        fixed_cell: Cell | None = None,
     ) -> None:
         self._n_atoms = _validate_positive_int(n_atoms, "n_atoms")
         self._policy = policy
-        self._store_cells = bool(store_cells)
+        self._store_cells = bool(store_cells or fixed_cell is not None)
+        # Reserve space for a future box change, but use one matrix until then.
+        self._fixed_cell = fixed_cell
         self._per_frame_bytes = frame_record_bytes(
             self._n_atoms,
             retain_velocities=policy.retain_velocities,
@@ -377,15 +432,17 @@ class BoundedFrameStore:
                 )
                 raise MemoryError(msg)
 
-        # Ring storage (allocated once when first frame arrives in ring mode).
-        self._ring_chunk: _FrameChunk | None = None
-        self._ring_write_index = 0
+        if policy.mode == "decimate" and self._capacity < 2:
+            raise MemoryError("decimation requires a budget for at least two frames")
+
+        self._fixed_chunk: _FrameChunk | None = None
+        self._write_index = 0
         # Chunked storage for strict mode (never duplicates prior chunks on growth).
         self._strict_chunks: list[_FrameChunk] = []
         self._allocated_capacity = 0
         self._count = 0
         self._total_seen = 0
-        self._dropped_frames = 0
+        self._sample_stride = 1
 
     @property
     def policy(self) -> RetentionPolicy:
@@ -419,9 +476,8 @@ class BoundedFrameStore:
 
     @property
     def dropped_frames(self) -> int:
-        """Frames not kept due to ``none`` mode or ``ring`` overwrite."""
-
-        return self._dropped_frames
+        """Number of observed frames no longer available in this store."""
+        return self._total_seen - self._count
 
     @property
     def per_frame_bytes(self) -> int:
@@ -433,7 +489,8 @@ class BoundedFrameStore:
     def allocated_bytes(self) -> int:
         """Currently allocated host NumPy storage bytes (never exceeds ``max_bytes``)."""
 
-        return self._allocated_capacity * self._per_frame_bytes
+        size = self._per_frame_bytes - (_CELL_BYTES if self._fixed_cell is not None else 0)
+        return self._allocated_capacity * size
 
     @property
     def store_cells(self) -> bool:
@@ -441,7 +498,24 @@ class BoundedFrameStore:
 
         return self._store_cells
 
+    def prepare_cell_change(self) -> None:
+        """Materialize earlier cells only when the caller actually changes a fixed box."""
+        if self._fixed_cell is None:
+            return
+        chunks = self._strict_chunks if self._fixed_chunk is None else [self._fixed_chunk]
+        for chunk in chunks:
+            if chunk.cells is not None:
+                cells = np.empty_like(chunk.cells, order="C")
+                cells[: chunk.count] = chunk.cells[: chunk.count]
+                chunk.cells = cells
+        self._fixed_cell = None
+
     def _allocate_chunk(self, cap: int) -> _FrameChunk:
+        cells = None
+        if self._fixed_cell is not None:
+            cells = np.broadcast_to(np.asarray(self._fixed_cell.matrix), (cap, 3, 3))
+        elif self._store_cells:
+            cells = np.empty((cap, 3, 3), dtype=np.float32)
         return _FrameChunk(
             positions=np.empty((cap, self._n_atoms, 3), dtype=np.float32),
             velocities=(
@@ -449,35 +523,39 @@ class BoundedFrameStore:
                 if self._policy.retain_velocities
                 else None
             ),
-            cells=(
-                np.empty((cap, 3, 3), dtype=np.float32)
-                if self._store_cells
-                else None
-            ),
+            cells=cells,
             steps=np.empty((cap,), dtype=np.int64),
             times=np.empty((cap,), dtype=np.float64),
             count=0,
         )
 
-    def preflight_segment(self, planned_new_frames: int) -> None:
-        """Validate budget before allocating or executing a new run segment."""
+    def _strict_chunk_size(self) -> int:
+        return max(1, _DEFAULT_STRICT_CHUNK_TARGET_BYTES // self._per_frame_bytes)
 
+    def projected_bytes(self, planned_new_frames: int) -> int:
+        """Check frame capacity and return projected allocation including unused slots."""
         new_frames = _validate_nonnegative_int(planned_new_frames, "planned_new_frames")
         if self._policy.mode == "none" or new_frames == 0:
-            return
-        if self._policy.mode == "strict":
-            needed_frames = self._count + new_frames
-            needed_bytes = needed_frames * self._per_frame_bytes
-            assert self._policy.max_bytes is not None
-            if needed_bytes > self._policy.max_bytes:
-                msg = (
-                    f"strict frame retention needs {needed_bytes:,} bytes "
-                    f"({needed_frames} frames x {self._per_frame_bytes:,} bytes/frame), "
-                    f"exceeding max_bytes {self._policy.max_bytes:,}"
-                )
-                raise MemoryError(msg)
-        elif self._policy.mode == "ring" and self._ring_chunk is None:
-            self._ring_chunk = self._allocate_chunk(self._capacity)
+            return self.allocated_bytes
+        if self._policy.mode != "strict":
+            return self._capacity * self._per_frame_bytes
+
+        needed = self._count + new_frames
+        if needed > self._capacity:
+            raise MemoryError(
+                f"strict frame retention needs {needed * self._per_frame_bytes:,} bytes "
+                f"({needed} frames x {self._per_frame_bytes:,} bytes/frame), "
+                f"exceeding max_bytes {self._policy.max_bytes:,}"
+            )
+        size = self._strict_chunk_size()
+        slots = min(self._capacity, ((needed + size - 1) // size) * size)
+        return slots * self._per_frame_bytes
+
+    def preflight_segment(self, planned_new_frames: int) -> None:
+        """Validate the entire segment before committing its first integration step."""
+        allocated = self.projected_bytes(planned_new_frames)
+        if allocated and self._policy.mode in {"ring", "decimate"} and self._fixed_chunk is None:
+            self._fixed_chunk = self._allocate_chunk(self._capacity)
             self._allocated_capacity = self._capacity
 
     def _ensure_strict_write_chunk(self) -> _FrameChunk:
@@ -488,8 +566,7 @@ class BoundedFrameStore:
             assert self._policy.max_bytes is not None
             msg = f"strict frame retention exceeded max_bytes {self._policy.max_bytes:,}"
             raise MemoryError(msg)
-        default_chunk_frames = max(1, _DEFAULT_STRICT_CHUNK_TARGET_BYTES // self._per_frame_bytes)
-        cap = min(remaining, max(16, min(default_chunk_frames, remaining)))
+        cap = min(remaining, self._strict_chunk_size())
         chunk = self._allocate_chunk(cap)
         self._strict_chunks.append(chunk)
         self._allocated_capacity += cap
@@ -506,10 +583,18 @@ class BoundedFrameStore:
     ) -> None:
         """Record one sampled frame according to the configured retention policy."""
 
-        self._total_seen += 1
-        if self._policy.mode == "none":
-            self._dropped_frames += 1
+        index = self._total_seen
+        if self._policy.mode == "none" or index % self._sample_stride:
+            self._total_seen += 1
             return
+        if self._policy.mode == "decimate" and self._count == self._capacity:
+            assert self._fixed_chunk is not None
+            self._fixed_chunk.keep_even_rows()
+            self._count = self._write_index = self._fixed_chunk.count
+            self._sample_stride *= 2
+            if index % self._sample_stride:
+                self._total_seen += 1
+                return
 
         pos_np = np.asarray(positions, dtype=np.float32)
         if pos_np.shape != (self._n_atoms, 3):
@@ -526,7 +611,7 @@ class BoundedFrameStore:
                 raise ValueError(msg)
         cell_np = (
             None
-            if not self._store_cells
+            if not self._store_cells or self._fixed_cell is not None
             else (
                 np.zeros((3, 3), dtype=np.float32)
                 if cell is None
@@ -535,45 +620,27 @@ class BoundedFrameStore:
         )
 
         if self._policy.mode == "strict":
-            if self._count >= self._capacity:
-                assert self._policy.max_bytes is not None
-                msg = (
-                    f"strict frame retention exceeded max_bytes {self._policy.max_bytes:,} "
-                    f"at step {step}"
-                )
-                raise MemoryError(msg)
             chunk = self._ensure_strict_write_chunk()
             idx = chunk.count
-            chunk.positions[idx] = pos_np
-            if chunk.velocities is not None and vel_np is not None:
-                chunk.velocities[idx] = vel_np
-            if chunk.cells is not None and cell_np is not None:
-                chunk.cells[idx] = cell_np
-            chunk.steps[idx] = int(step)
-            chunk.times[idx] = float(time)
+        else:
+            if self._fixed_chunk is None:
+                self.preflight_segment(1)
+            assert self._fixed_chunk is not None
+            chunk = self._fixed_chunk
+            idx = self._write_index
+            self._write_index = (idx + 1) % chunk.capacity
+
+        chunk.positions[idx] = pos_np
+        if chunk.velocities is not None and vel_np is not None:
+            chunk.velocities[idx] = vel_np
+        if chunk.cells is not None and cell_np is not None:
+            chunk.cells[idx] = cell_np
+        chunk.steps[idx] = int(step)
+        chunk.times[idx] = float(time)
+        self._total_seen += 1
+        if chunk.count < chunk.capacity:
             chunk.count += 1
             self._count += 1
-            return
-
-        # Ring mode: single fixed allocation, zero resize copies.
-        if self._ring_chunk is None:
-            self._ring_chunk = self._allocate_chunk(self._capacity)
-            self._allocated_capacity = self._capacity
-        ring = self._ring_chunk
-        idx = self._ring_write_index
-        ring.positions[idx] = pos_np
-        if ring.velocities is not None and vel_np is not None:
-            ring.velocities[idx] = vel_np
-        if ring.cells is not None and cell_np is not None:
-            ring.cells[idx] = cell_np
-        ring.steps[idx] = int(step)
-        ring.times[idx] = float(time)
-        if self._count < ring.capacity:
-            self._count += 1
-            ring.count = self._count
-        else:
-            self._dropped_frames += 1
-        self._ring_write_index = (idx + 1) % ring.capacity
 
     def __call__(self, event: ReporterEvent) -> None:
         """Consume a runtime reporter event, recording ``"sample"`` frames."""
@@ -590,9 +657,7 @@ class BoundedFrameStore:
 
     def iter_chunk_views(
         self,
-    ) -> Iterator[
-        tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]
-    ]:
+    ) -> Iterator[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]]:
         """Yield zero-copy chronological views ``(positions, velocities, cells, steps, times)``."""
 
         if self._count == 0:
@@ -610,10 +675,10 @@ class BoundedFrameStore:
                     chunk.times[:n],
                 )
             return
-        ring = self._ring_chunk
+        ring = self._fixed_chunk
         if ring is None:
             return
-        if self._count < ring.capacity or self._ring_write_index == 0:
+        if self._count < ring.capacity or self._write_index == 0:
             n = self._count
             yield (
                 ring.positions[:n],
@@ -623,7 +688,7 @@ class BoundedFrameStore:
                 ring.times[:n],
             )
             return
-        split = self._ring_write_index
+        split = self._write_index
         yield (
             ring.positions[split:],
             None if ring.velocities is None else ring.velocities[split:],
@@ -644,29 +709,31 @@ class BoundedFrameStore:
 
         if self._count == 0:
             return None, None
-        first_step: int | None = None
-        last_step: int | None = None
-        for _, _, _, steps_view, _ in self.iter_chunk_views():
-            if steps_view.size == 0:
-                continue
-            if first_step is None:
-                first_step = int(steps_view[0])
-            last_step = int(steps_view[-1])
-        return first_step, last_step
+        if self._policy.mode == "strict":
+            last = self._strict_chunks[-1]
+            return int(self._strict_chunks[0].steps[0]), int(last.steps[last.count - 1])
+        chunk = self._fixed_chunk
+        assert chunk is not None
+        first = self._write_index if self._count == self._capacity else 0
+        return int(chunk.steps[first]), int(chunk.steps[self._write_index - 1])
 
-    def first_step_stride(self) -> int:
-        """Infer initial step stride between the first two retained frames in O(1)."""
-
-        first: int | None = None
-        for _, _, _, steps_view, _ in self.iter_chunk_views():
-            for val in steps_view:
-                ival = int(val)
-                if first is None:
-                    first = ival
-                else:
-                    delta = ival - first
-                    return delta if delta > 0 else 1
-        return 1
+    def uniform_step_stride(self) -> int | None:
+        """Return the exact step spacing, or None for irregular or single-frame samples."""
+        if self._count < 2:
+            return None
+        first, last = self.first_and_last_steps()
+        assert first is not None and last is not None
+        stride, remainder = divmod(last - first, self._count - 1)
+        if remainder or stride <= 0:
+            return None
+        expected = first
+        for _, _, _, steps, _ in self.iter_chunk_views():
+            for start in range(0, len(steps), 4096):
+                block = steps[start : start + 4096]
+                if int(block[0]) != expected or np.any(np.diff(block) != stride):
+                    return None
+                expected += len(block) * stride
+        return stride
 
     def has_nonzero_cells(self) -> bool:
         """Check whether any retained frame stores a non-zero periodic cell matrix."""
@@ -707,6 +774,8 @@ class BoundedFrameStore:
             return None
         if self._count == 0:
             return np.empty((0, 3, 3), dtype=np.float32)
+        if self._fixed_cell is not None:
+            return np.broadcast_to(np.asarray(self._fixed_cell.matrix), (self._count, 3, 3))
         chunks = [cells for _, _, cells, _, _ in self.iter_chunk_views() if cells is not None]
         if len(chunks) == 1:
             return chunks[0].copy()
@@ -736,16 +805,14 @@ class BoundedFrameStore:
         """Reset retained frame counts and drop strict chunks."""
 
         self._strict_chunks.clear()
-        if self._ring_chunk is not None:
-            self._ring_chunk.count = 0
-            self._ring_write_index = 0
+        if self._fixed_chunk is not None:
+            self._fixed_chunk.count = 0
+            self._write_index = 0
         else:
-            self._allocated_capacity = 0
-        if self._policy.mode == "strict":
             self._allocated_capacity = 0
         self._count = 0
         self._total_seen = 0
-        self._dropped_frames = 0
+        self._sample_stride = 1
 
     def metadata(self) -> dict[str, Any]:
         """Return exact provenance metadata describing retained and dropped frames."""
@@ -761,183 +828,8 @@ class BoundedFrameStore:
             "capacity_frames": self._capacity,
             "retained_frames": self._count,
             "total_seen_frames": self._total_seen,
-            "dropped_frames": self._dropped_frames,
+            "dropped_frames": self.dropped_frames,
+            "sample_event_stride": self._sample_stride,
             "first_retained_step": first_step,
             "last_retained_step": last_step,
         }
-
-
-def _to_float_or_none(value: Any) -> float | None:
-    if value is None:
-        return None
-    arr = np.asarray(value)
-    if arr.shape != ():
-        return None
-    val = float(arr.item())
-    return val if np.isfinite(val) else val
-
-
-@dataclass
-class _RunningScalarStats:
-    count: int = 0
-    total: float = 0.0
-    minimum: float = float("inf")
-    maximum: float = float("-inf")
-    latest: float | None = None
-
-    def update(self, value: float | None) -> None:
-        if value is None:
-            return
-        self.count += 1
-        self.total += value
-        if value < self.minimum:
-            self.minimum = value
-        if value > self.maximum:
-            self.maximum = value
-        self.latest = value
-
-    def to_dict(self) -> dict[str, float | int | None]:
-        if self.count == 0:
-            return {"count": 0, "latest": None, "mean": None, "min": None, "max": None}
-        return {
-            "count": self.count,
-            "latest": self.latest,
-            "mean": self.total / self.count,
-            "min": self.minimum,
-            "max": self.maximum,
-        }
-
-
-class BoundedDiagnosticSummary:
-    """O(1) running scalar diagnostics plus a bounded ring of recent records."""
-
-    def __init__(self, *, max_records: int = 256) -> None:
-        self._max_records = _validate_nonnegative_int(max_records, "max_records")
-        self._records: deque[dict[str, Any]] = deque(maxlen=self._max_records)
-        self._stats: dict[str, _RunningScalarStats] = {
-            name: _RunningScalarStats() for name in _SCALAR_DIAGNOSTIC_FIELDS
-        }
-        self._total_records = 0
-        self._dropped_records = 0
-        self._last_step: int | None = None
-        self._last_time: float | None = None
-        self._latest_record: dict[str, Any] | None = None
-        self._has_pressure_measurements = False
-
-    @property
-    def max_records(self) -> int:
-        """Maximum recent scalar records retained in the ring."""
-
-        return self._max_records
-
-    @property
-    def total_records(self) -> int:
-        """Total diagnostic events observed."""
-
-        return self._total_records
-
-    @property
-    def dropped_records(self) -> int:
-        """Older diagnostic records evicted from the bounded ring."""
-
-        return self._dropped_records
-
-    @property
-    def retained_records(self) -> int:
-        """Number of diagnostic records currently retained."""
-
-        return len(self._records)
-
-    @property
-    def last_step(self) -> int | None:
-        """Step index of the latest observed diagnostic event."""
-
-        return self._last_step
-
-    @property
-    def last_time(self) -> float | None:
-        """Simulation time of the latest observed diagnostic event."""
-
-        return self._last_time
-
-    @property
-    def has_pressure_measurements(self) -> bool:
-        """Whether any observed diagnostic event carried measured pressure."""
-
-        return self._has_pressure_measurements
-
-    @property
-    def latest(self) -> dict[str, Any] | None:
-        """Copy of the most recent diagnostic record, or ``None`` if empty."""
-
-        return None if self._latest_record is None else dict(self._latest_record)
-
-    def records(self) -> list[dict[str, Any]]:
-        """Return retained recent diagnostic records in chronological order."""
-
-        return [dict(item) for item in self._records]
-
-    def __call__(self, event: ReporterEvent) -> None:
-        """Consume a runtime reporter event, recording ``"diagnostic"`` scalars."""
-
-        if event.event_type != "diagnostic":
-            return
-        volume = None if event.cell is None else _to_float_or_none(event.cell.volume)
-        pressure_val = _to_float_or_none(event.pressure)
-        virial_present = event.virial_tensor is not None and bool(
-            np.any(np.asarray(event.virial_tensor) != 0.0)
-        )
-        if pressure_val is not None and (pressure_val != 0.0 or virial_present):
-            self._has_pressure_measurements = True
-        record: dict[str, Any] = {
-            "step": int(event.step),
-            "time": float(event.time),
-            "ensemble": str(event.ensemble),
-            "potential_energy": _to_float_or_none(event.potential_energy),
-            "kinetic_energy": _to_float_or_none(event.kinetic_energy),
-            "total_energy": _to_float_or_none(event.total_energy),
-            "temperature": _to_float_or_none(event.temperature),
-            "pressure": pressure_val,
-            "volume": volume,
-            "pair_count": _to_float_or_none(event.pair_count),
-            "rebuild_count": _to_float_or_none(event.rebuild_count),
-            "constraint_max_error": _to_float_or_none(event.constraint_max_error),
-        }
-        for name in _SCALAR_DIAGNOSTIC_FIELDS:
-            self._stats[name].update(record[name])
-        self._total_records += 1
-        self._last_step = int(event.step)
-        self._last_time = float(event.time)
-        self._latest_record = record
-        if self._max_records == 0:
-            self._dropped_records += 1
-        else:
-            if len(self._records) == self._max_records:
-                self._dropped_records += 1
-            self._records.append(record)
-
-    def summary(self) -> dict[str, Any]:
-        """Return bounded summary statistics across all observed diagnostics."""
-
-        return {
-            "total_records": self._total_records,
-            "retained_records": len(self._records),
-            "dropped_records": self._dropped_records,
-            "max_records": self._max_records,
-            "last_step": self._last_step,
-            "last_time": self._last_time,
-            "latest": self.latest,
-            "stats": {name: stat.to_dict() for name, stat in self._stats.items()},
-        }
-
-    def clear(self) -> None:
-        """Reset retained records and running summary counters."""
-
-        self._records.clear()
-        self._stats = {name: _RunningScalarStats() for name in _SCALAR_DIAGNOSTIC_FIELDS}
-        self._total_records = 0
-        self._dropped_records = 0
-        self._last_step = None
-        self._last_time = None
-        self._latest_record = None
-        self._has_pressure_measurements = False

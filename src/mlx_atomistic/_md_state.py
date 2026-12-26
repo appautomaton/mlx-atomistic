@@ -264,6 +264,8 @@ class NVEResult:
     final_state: SimulationState
     nonbonded_report: dict[str, int | float | str | None] = field(default_factory=dict)
     runtime_sync_report: dict[str, int | float] = field(default_factory=dict)
+    virial_measured: bool = True
+    pressure_measured: bool = True
 
     @property
     def energy_drift(self) -> mx.array:
@@ -358,6 +360,8 @@ class NVTResult:
     nonbonded_report: dict[str, int | float | str | None] = field(default_factory=dict)
     runtime_sync_report: dict[str, int | float] = field(default_factory=dict)
     route_profile: dict[str, Any] = field(default_factory=dict)
+    virial_measured: bool = True
+    pressure_measured: bool = True
 
     @property
     def temperature_error(self) -> mx.array:
@@ -373,9 +377,9 @@ class _NVTBoundaryDiagnostics:
     potential_energy: mx.array
     forces: mx.array
     energy_by_term: dict[str, mx.array]
-    virial_tensor: mx.array
-    pressure_tensor: mx.array
-    pressure: mx.array
+    virial_tensor: mx.array | None
+    pressure_tensor: mx.array | None
+    pressure: mx.array | None
     constraint_error: mx.array
 
 

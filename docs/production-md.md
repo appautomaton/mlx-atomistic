@@ -94,6 +94,10 @@ point. Only an explicitly exported checkpoint can survive process exit.
   retained host NumPy frames would exceed the declared byte budget.
 - `RetentionPolicy.ring(max_bytes=...)` retains the latest chronological frames
   within the byte budget.
+- `RetentionPolicy.decimate(max_bytes=...)` keeps the first sample and doubles
+  the stride through sample events whenever the buffer fills. It needs space
+  for two frames. This changes only the retained history. The integrator and
+  attached reporters keep their original cadence.
 - `sim.estimate_export_bytes(fmt)` reports estimated payload bytes before
   exporting, and `sim.export(target, fmt=..., max_bytes=...)` writes DCD,
   compressed streaming NPZ, cold checkpoints, or JSON summaries only to an
@@ -111,6 +115,80 @@ Frames that were never retained or have been overwritten cannot be exported.
 The retention budget covers frame storage. An export limit applies to the
 encoded output. A capped NPZ export measures compressed bytes before opening
 the destination, which takes an additional compression pass.
+
+With decimation, `sample_event_stride` counts sample events, including any
+requested off-grid final samples. NPZ preserves the actual steps and times.
+DCD requires equally spaced steps and rejects an irregular series before
+opening a file. Velocities are retained only with `retain_velocities=True`.
+
+When you request `--out` or `--dcd-out`, the CLI prints one estimate to standard
+error before opening any output. It shows the sample interval, frame and atom
+counts, exact DCD bytes, and estimated NPZ bytes before compression for the
+requested formats. Standard output remains valid JSON with `--json`. Use
+`--max-trajectory-bytes` to reject an oversized plan before the run.
+
+### Review a long run without retaining its trajectory
+
+The scalar summary uses online means and sample variances across all observed
+diagnostics. Each field counts finite measurements separately. An unmeasured
+pressure has count zero, while measured zero pressure is a valid observation.
+
+```python
+from mlx_atomistic import RetentionPolicy
+from mlx_atomistic.prep import simulation_from_prepared, synthetic_prepared_system
+
+sim = simulation_from_prepared(
+    synthetic_prepared_system(), temperature=1.0, diagnostic_interval=1,
+    retention=RetentionPolicy.none(max_diagnostic_records=8, diagnostic_block_size=4),
+)
+sim.run(7)
+sim.run(6)
+energy = sim.diagnostics.summary()["stats"]["total_energy"]
+print(energy["mean"], energy["sample_variance"])
+print(sim.diagnostics.block_means())
+print(sim.memory_usage())
+```
+
+A block spans four diagnostic events here and can cross a segment boundary.
+The last eight individual observations and the last eight complete block means
+are kept independently. Set `max_diagnostic_records=0` to keep just the latest
+observation and aggregate statistics. A checkpoint restores integration state.
+A new session starts fresh histories and statistics.
+
+A fixed periodic cell is shared across frames as a read-only matrix view.
+Frame admission reserves room for per-frame cells in case you change the
+box later. Clear retained frames before switching between periodic and
+nonperiodic systems so that all frames share the same box convention.
+
+For a boundary check, pass `max_working_set_bytes` to `sim.run`. It counts
+process-wide MLX active and cached bytes plus this session's projected NumPy
+frame allocation, including unused capacity. The first check precedes frame
+allocation. Subsequent checks occur at most `evaluation_interval` steps apart.
+On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
+from the last committed step. The sampled peak excludes temporary allocations
+between checks, other host allocations and OS swap.
+
+### View retained frames without a topology file
+
+With the optional `viz` libraries available, pass a `PreparedSystem` directly
+to `mdanalysis_universe_from_arrays` or `mdtraj_trajectory_from_arrays`.
+Both take positions in angstroms, times in picoseconds and optional
+`cell_angstrom` box vectors. The viewers own editable coordinate copies.
+For a large session, pass one bounded slice from `sim.frames.iter_chunk_views()`
+at a time. MDAnalysis requires evenly spaced times. MDTraj accepts irregular
+sample times. Both reject rotated boxes that cannot be represented without
+also rotating the coordinates.
+
+For a native record, `trajectory_record_to_mdtraj(prepared, record)` and
+`trajectory_record_to_mdanalysis(prepared, record)` read its units and cell
+history. The notebook bundle loader also uses the prepared topology and
+returns `view_path=None` when there is no PDB.
+
+An explicit `run_mlx(prepared, xtc_out=path)` uses MDTraj to stream XTC in
+nanometers, one sample at a time. XTC alone requires neither retained frames
+nor a separate topology file. Supply `topology_out` only if you need a PDB.
+The trajectory byte cap covers DCD and NPZ. An XTC request with that cap is
+rejected before opening an output.
 
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.

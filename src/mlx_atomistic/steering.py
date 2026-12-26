@@ -40,6 +40,7 @@ from mlx_atomistic.md import (
     _normalize_reporters,
     _notify_reporters,
     _record_diagnostic_value,
+    _reporters_need_energy_by_term,
     _stack_or_empty,
     _thermostat_metadata,
     _validate_neighbor_manager_cell,
@@ -540,6 +541,7 @@ def _simulate_steered_nvt(
         if retain_diagnostics is None
         else bool(retain_diagnostics)
     )
+    emit_term_energy = keep_diagnostics or _reporters_need_energy_by_term(reporters_tuple)
 
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
@@ -599,6 +601,7 @@ def _simulate_steered_nvt(
             bias,
             cell=cell,
             pairs=pairs,
+            include_components=emit_term_energy,
         )
         if resumed_boundary and initial_forces is not None:
             forces = as_mx_array(initial_forces)
@@ -692,12 +695,12 @@ def _simulate_steered_nvt(
         _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
         assert potential_energy is not None
         _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
-        if energy_by_term is not None:
+        if keep_diagnostics and energy_by_term is not None:
             for name, energy in energy_by_term.items():
                 _record_diagnostic_value(
                     potential_energy_by_term.setdefault(name, []),
                     energy,
-                    retain=keep_diagnostics,
+                    retain=True,
                 )
         init_ke = kinetic_energy(
             state.velocities,
@@ -741,7 +744,9 @@ def _simulate_steered_nvt(
                     kinetic_energy=init_ke,
                     total_energy=potential_energy + init_ke,
                     temperature=init_temp,
-                    energy_by_term={} if energy_by_term is None else energy_by_term,
+                    energy_by_term=(
+                        {} if (not emit_term_energy or energy_by_term is None) else energy_by_term
+                    ),
                     pair_count=pair_count,
                     rebuild_count=rebuild_count,
                     constraint_max_error=constraint_error,
@@ -808,6 +813,7 @@ def _simulate_steered_nvt(
                 bias,
                 cell=cell,
                 pairs=pairs,
+                include_components=emit_term_energy,
             )
         else:
             potential_energy, next_forces = _energy_forces_with_bias(
@@ -901,12 +907,12 @@ def _simulate_steered_nvt(
             _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
             _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
-            if energy_by_term is not None:
+            if keep_diagnostics and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
                     _record_diagnostic_value(
                         potential_energy_by_term.setdefault(name, []),
                         energy,
-                        retain=keep_diagnostics,
+                        retain=True,
                     )
             _record_diagnostic_value(kinetic_energies, ke, retain=keep_diagnostics)
             _record_diagnostic_value(temperatures, temp, retain=keep_diagnostics)
@@ -926,7 +932,11 @@ def _simulate_steered_nvt(
                         kinetic_energy=ke,
                         total_energy=potential_energy + ke,
                         temperature=temp,
-                        energy_by_term={} if energy_by_term is None else energy_by_term,
+                        energy_by_term=(
+                            {}
+                            if (not emit_term_energy or energy_by_term is None)
+                            else energy_by_term
+                        ),
                         pair_count=pair_count,
                         rebuild_count=rebuild_count,
                         constraint_max_error=constraint_error,
@@ -1058,16 +1068,21 @@ def _energy_forces_with_bias_by_term(
     *,
     cell: Cell | None,
     pairs: mx.array | None,
+    include_components: bool = True,
 ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
     base_energy, base_forces, energy_by_term = _energy_forces_by_term(
         positions,
         force_terms,
         cell=cell,
         pairs=pairs,
+        include_components=include_components,
     )
     bias_energy, bias_forces = bias.energy_forces(positions, cell=cell, pairs=pairs)
-    energy_by_term = dict(energy_by_term)
-    energy_by_term[bias.name] = bias_energy
+    if include_components:
+        energy_by_term = dict(energy_by_term)
+        energy_by_term[bias.name] = bias_energy
+    else:
+        energy_by_term = {}
     return base_energy + bias_energy, base_forces + bias_forces, energy_by_term
 
 

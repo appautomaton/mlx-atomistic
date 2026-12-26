@@ -55,6 +55,7 @@ def test_simulate_nvt_reporter_observes_samples_and_diagnostics_without_changing
     diagnostic = [event for event in reporter.events if event["event_type"] == "diagnostic"][-1]
     assert diagnostic["total_energy"] is not None
     assert diagnostic["temperature"] is not None
+    assert diagnostic["pressure"] is None
     assert diagnostic["pair_count"] == 1
     assert diagnostic["thermostat"]["family"] == "langevin_baoab"
 
@@ -95,19 +96,25 @@ def test_sampled_runtime_evaluation_reuses_materialized_state(monkeypatch, ensem
         pressure_diagnostics=False,
     )
     reporter = RuntimeTraceReporter()
-    eval_argument_counts = []
+    materialized = []
+    sampled = []
     original_eval = md.mx.eval
 
     def recording_eval(*args):
-        eval_argument_counts.append(len(args))
+        materialized.append(args)
         return original_eval(*args)
+
+    def sample(event):
+        if event.event_type == "sample":
+            sampled.append(event.state)
+        reporter(event)
 
     monkeypatch.setattr(md.mx, "eval", recording_eval)
     kwargs = {
         "cell": Cell.cubic(6.0),
         "force_terms": LennardJonesPotential(cutoff=2.5),
         "config": config,
-        "reporters": reporter,
+        "reporters": sample,
     }
     if ensemble == "nve":
         result = simulate_nve(positions, velocities, **kwargs)
@@ -136,9 +143,14 @@ def test_sampled_runtime_evaluation_reuses_materialized_state(monkeypatch, ensem
     assert result.runtime_sync_report["runtime_materialization_reporter_count"] == 6
     assert result.nonbonded_report["runtime_sync_diagnostic_count"] == 2
     assert result.nonbonded_report["runtime_materialization_checkpoint_count"] == 0
-    assert eval_argument_counts.count(2) >= 3
-    assert 11 not in eval_argument_counts
-    assert 9 in eval_argument_counts
+    # Diagnostics must reuse the already materialized coordinate and velocity arrays.
+    assert len(sampled) == 3
+    for state in sampled:
+        for field in (state.positions, state.velocities):
+            assert sum(arg is field for call in materialized for arg in call) == 1
+    assert not any(
+        getattr(arg, "shape", ()) == (3, 3) for call in materialized for arg in call
+    )
 
 
 def test_run_mlx_accepts_reporter_and_keeps_npz_output(tmp_path):

@@ -187,12 +187,11 @@ def test_prepared_artifact_round_trip(tmp_path: Path):
     assert not list(pdb_dir.glob(".*.tmp-*"))
 
 
-def test_notebook_bundle_loader_fails_closed_without_hidden_view_pdb(
+def test_notebook_bundle_loader_uses_prepared_topology_without_writing_view_pdb(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from types import SimpleNamespace
-
+    from mlx_atomistic import trajectory_adapters
     from mlx_atomistic.prep import notebook
     from mlx_atomistic.prep.io import (
         save_prepared_system,
@@ -231,22 +230,22 @@ def test_notebook_bundle_loader_fails_closed_without_hidden_view_pdb(
     assert traj_path.exists()
     assert not (tmp_path / "view.pdb").exists()
 
-    # load_prepared_trajectory_bundle fails closed when view.pdb is missing instead of writing it.
-    with pytest.raises(FileNotFoundError, match="view.pdb"):
-        notebook.load_prepared_trajectory_bundle(tmp_path)
-    assert not (tmp_path / "view.pdb").exists()
-
-    write_view_pdb(tmp_path / "view.pdb", prepared)
-
-    def fake_universe(view_path, positions, *, dt=1.0):
-        assert Path(view_path).exists()
+    def fake_universe(topology, positions, *, time_ps, cell_angstrom):
+        np.testing.assert_array_equal(topology.atom_names, prepared.atom_names)
         assert positions.shape[1] == prepared.atom_count
-        return SimpleNamespace(atoms=list(range(prepared.atom_count)), dt=dt)
+        assert len(time_ps) == len(positions)
+        assert cell_angstrom is None
+        return SimpleNamespace(atoms=list(range(prepared.atom_count)))
 
-    monkeypatch.setattr(notebook, "make_mdanalysis_universe", fake_universe)
+    monkeypatch.setattr(trajectory_adapters, "mdanalysis_universe_from_arrays", fake_universe)
     bundle = notebook.load_prepared_trajectory_bundle(tmp_path)
+    assert bundle.view_path is None
+    assert not (tmp_path / "view.pdb").exists()
     assert bundle.prepared.atom_count == prepared.atom_count
     assert bundle.trajectory.sampled_positions.shape[1] == prepared.atom_count
+
+    write_view_pdb(tmp_path / "view.pdb", prepared)
+    assert notebook.load_prepared_trajectory_bundle(tmp_path).view_path == tmp_path / "view.pdb"
 
 
 def test_prepared_artifact_round_trips_rb_arrays(tmp_path: Path):

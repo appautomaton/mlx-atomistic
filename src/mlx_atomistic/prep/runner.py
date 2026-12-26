@@ -9,11 +9,12 @@ import os
 import time
 from collections.abc import Mapping
 from contextlib import ExitStack
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TextIO
 
 import mlx.core as mx
 import numpy as np
@@ -103,7 +104,7 @@ from mlx_atomistic.protocols import (
 from mlx_atomistic.runtime import get_platform_boundary_report
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
 from mlx_atomistic.topology import DEFAULT_EAGER_NONBONDED_PAIR_LIMIT
-from mlx_atomistic.trajectory_adapters import write_mdtraj_trajectory
+from mlx_atomistic.trajectory_adapters import _StreamingXTCReporter
 from mlx_atomistic.units import (
     ATM_TO_KJ_PER_MOL_ANGSTROM3,
     ATM_TO_KJ_PER_MOL_NM3,
@@ -1646,11 +1647,17 @@ def _protected_prepared_inputs(
     return protected
 
 
+# Only the CLI installs a stream. A staged run announces the combined plan
+# before preparation and consumes the notice before calling the production runner.
+_trajectory_notice: ContextVar[TextIO | None] = ContextVar("trajectory_notice", default=None)
+
+
 def _preflight_trajectory_outputs(
     *,
     n_atoms: int,
     steps: int,
     sample_interval: int,
+    diagnostic_interval: int,
     start_step: int,
     has_cell: bool,
     dcd_requested: bool,
@@ -1659,16 +1666,16 @@ def _preflight_trajectory_outputs(
 ) -> int | None:
     """Check planned output size and reserve the exact DCD bytes before NPZ export."""
 
-    if max_trajectory_bytes is None:
+    notice = _trajectory_notice.get()
+    if max_trajectory_bytes is None and notice is None:
         return None
-    if (
+    if max_trajectory_bytes is not None and (
         isinstance(max_trajectory_bytes, bool)
         or not isinstance(max_trajectory_bytes, (int, np.integer))
         or int(max_trajectory_bytes) < 0
     ):
         msg = "max_trajectory_bytes must be a non-negative integer"
         raise ValueError(msg)
-    limit = int(max_trajectory_bytes)
     n_frames = planned_sample_count(
         start_step,
         steps,
@@ -1684,17 +1691,39 @@ def _preflight_trajectory_outputs(
             n_frames=n_frames,
             has_cell=has_cell,
         ).estimated_bytes
-    total_bytes = dcd_bytes
+    npz_bytes = 0
     if npz_requested:
-        total_bytes += estimate_export_bytes(
+        npz_bytes = estimate_export_bytes(
             "npz",
             n_atoms=n_atoms,
             n_frames=n_frames,
             has_cell=has_cell,
             include_velocities=True,
-            n_diagnostics=n_frames,
+            n_diagnostics=planned_sample_count(
+                start_step, steps, diagnostic_interval, include_initial=True, include_final=True
+            ),
             variable_cell=has_cell,
         ).estimated_bytes
+    if notice is not None:
+        parts = []
+        if dcd_requested:
+            parts.append(f"DCD {dcd_bytes:,} bytes (positions)")
+        if npz_requested:
+            parts.append(
+                f"NPZ ~{npz_bytes:,} bytes before compression "
+                "(positions, velocities and diagnostics)"
+            )
+        print(
+            f"Trajectory: {n_frames:,} frames x {n_atoms:,} atoms, "
+            f"sample interval {sample_interval} steps. " + " + ".join(parts),
+            file=notice,
+            flush=True,
+        )
+        _trajectory_notice.set(None)
+    if max_trajectory_bytes is None:
+        return None
+    total_bytes = dcd_bytes + npz_bytes
+    limit = int(max_trajectory_bytes)
     if total_bytes > limit:
         msg = (
             f"planned trajectory export needs approximately {total_bytes:,} bytes "
@@ -1813,12 +1842,10 @@ def run_mlx(
         raise ValueError(msg)
     effective_out = None if out is None else Path(out)
     effective_retain_sampled_frames = (
-        (effective_out is not None or xtc_out is not None)
-        if retain_sampled_frames is None
-        else bool(retain_sampled_frames)
+        effective_out is not None if retain_sampled_frames is None else bool(retain_sampled_frames)
     )
     effective_retain_diagnostics = (
-        (effective_out is not None or xtc_out is not None or effective_retain_sampled_frames)
+        effective_retain_sampled_frames
         if retain_diagnostics is None
         else bool(retain_diagnostics)
     )
@@ -1834,14 +1861,8 @@ def run_mlx(
     if effective_out is not None and not effective_retain_sampled_frames:
         msg = "out requires retain_sampled_frames=True"
         raise ValueError(msg)
-    if not effective_retain_sampled_frames and xtc_out is not None:
-        msg = "xtc_out requires retain_sampled_frames=True"
-        raise ValueError(msg)
     if xtc_out is not None and max_trajectory_bytes is not None:
         raise ValueError("max_trajectory_bytes supports DCD and NPZ only, not xtc_out")
-    if xtc_out is not None and topology_out is None:
-        msg = "xtc_out requires an explicit topology_out path"
-        raise ValueError(msg)
     input_base = (
         (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
         if prepared_dir is not None
@@ -2073,23 +2094,27 @@ def run_mlx(
             steps=steps,
             sample_interval=sample_interval,
             start_step=initial_step,
+            diagnostic_interval=diagnostic_interval,
             has_cell=run_cell is not None,
             dcd_requested=dcd_out is not None,
             npz_requested=effective_out is not None,
             max_trajectory_bytes=max_trajectory_bytes,
         )
 
-    topology_path: Path | None = None
+    xtc_reporter = (
+        None if xtc_out is None else _StreamingXTCReporter(xtc_out, prepared_system)
+    )
     if planned_topology_path is not None:
         planned_topology_path.parent.mkdir(parents=True, exist_ok=True)
         write_view_pdb(planned_topology_path, prepared_system)
-        topology_path = planned_topology_path
 
     captured_npt_carry: _NPTHotSegmentCarry | None = None
     captured_nvt_carry: _NVTSegmentCarry | None = None
     run_started = time.perf_counter()
     with ExitStack() as reporter_stack:
         streaming_reporters: list[RuntimeReporter] = []
+        if xtc_reporter is not None:
+            streaming_reporters.append(reporter_stack.enter_context(xtc_reporter))
         if dcd_out is not None:
             streaming_reporters.append(
                 reporter_stack.enter_context(
@@ -2564,40 +2589,13 @@ def run_mlx(
             cell=trajectory_cell,
             metadata=metadata,
         )
-        captured_trajectory = (
-            trajectory_record_from_result(
+        if _capture_outputs is not None:
+            _capture_outputs["trajectory"] = trajectory_record_from_result(
                 result,
                 symbols=trajectory_symbols,
                 cell=trajectory_cell,
                 metadata=metadata,
             )
-            if _capture_outputs is not None
-            else None
-        )
-        if _capture_outputs is not None:
-            _capture_outputs["trajectory"] = captured_trajectory
-    else:
-        metadata = {}
-        trajectory_cell = result.final_cell if use_npt else system.cell
-        captured_trajectory = None
-    if xtc_out is not None:
-        if captured_trajectory is not None:
-            record = captured_trajectory
-        else:
-            symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
-            record = trajectory_record_from_result(
-                result,
-                symbols=symbols,
-                cell=trajectory_cell,
-                metadata=metadata,
-            )
-        assert topology_path is not None
-        write_mdtraj_trajectory(
-            topology_path,
-            record,
-            xtc_out,
-            file_format="xtc",
-        )
     return result
 
 
@@ -3439,6 +3437,7 @@ def run_steered_mlx(
             start_step=0,
             steps=steps,
             sample_interval=sample_interval,
+            diagnostic_interval=diagnostic_interval,
             has_cell=system.cell is not None,
             dcd_requested=False,
             npz_requested=True,

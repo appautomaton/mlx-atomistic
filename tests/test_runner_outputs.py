@@ -82,8 +82,8 @@ def test_run_mlx_optional_writer_dependency_error(
     assert dcd.n_atoms == prepared.atom_count
     assert dcd.n_frames == 3
 
-    # XTC requires an explicit topology_out path.
-    with pytest.raises(ValueError, match="explicit topology_out"):
+    # Missing MDTraj must fail before opening any of the requested files.
+    with pytest.raises(OptionalTrajectoryDependencyError, match="uv sync --extra viz"):
         run_mlx(
             tmp_path,
             out=tmp_path / "trajectory_xtc_missing_top.npz",
@@ -95,7 +95,8 @@ def test_run_mlx_optional_writer_dependency_error(
             equilibration_steps=0,
         )
 
-    # XTC still relies on the optional mdtraj adapter.
+    assert not (tmp_path / "trajectory_xtc_missing_top.npz").exists()
+    # Explicit topology export is independent of XTC.
     with pytest.raises(OptionalTrajectoryDependencyError, match="uv sync --extra viz"):
         run_mlx(
             tmp_path,
@@ -108,3 +109,29 @@ def test_run_mlx_optional_writer_dependency_error(
             minimize_steps=0,
             equilibration_steps=0,
         )
+    assert not (tmp_path / "view_xtc.pdb").exists()
+    assert not (tmp_path / "trajectory_xtc.npz").exists()
+
+
+def test_xtc_stream_does_not_require_history_or_topology_file(tmp_path: Path):
+    md = pytest.importorskip("mdtraj")
+    from mlx_atomistic import mdtraj_topology_from_prepared
+    from mlx_atomistic.prep import run_mlx, synthetic_prepared_system
+
+    prepared = synthetic_prepared_system()
+    path = tmp_path / "only.xtc"
+    result = run_mlx(
+        prepared,
+        xtc_out=path,
+        steps=5,
+        sample_interval=2,
+        temperature=1.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert list(tmp_path.iterdir()) == [path]
+    assert result.sampled_positions.shape[0] == 0
+    trajectory = md.load(str(path), top=mdtraj_topology_from_prepared(prepared))
+    assert trajectory.n_frames == 4
+    assert trajectory.time == pytest.approx([0, 0.002, 0.004, 0.005])
+    assert trajectory.unitcell_vectors is None

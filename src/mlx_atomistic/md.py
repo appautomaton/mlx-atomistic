@@ -43,9 +43,12 @@ from mlx_atomistic._md_state import (
     _validate_barostat_cell_support,
 )
 from mlx_atomistic._md_thermodynamics import (
+    _broadcast_zero_series,
     _pressure_diagnostics_from_virial,
     _remove_center_of_mass_velocity,
     _temperature_degrees_of_freedom,
+    _zero_scalar,
+    _zero_tensor33,
     instantaneous_temperature,
     kinetic_energy,
     kinetic_pressure_tensor,
@@ -124,6 +127,7 @@ class _ForceEvaluationRequest:
 
     mode: _ForceEvaluationMode
     virial_mode: str | None = None
+    include_components: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in {
@@ -143,6 +147,7 @@ class _ForceEvaluationRequest:
                 "virial_mode",
                 normalize_virial_support(self.virial_mode),
             )
+        object.__setattr__(self, "include_components", bool(self.include_components))
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,10 @@ _FORCES_REQUEST = _ForceEvaluationRequest("forces")
 _ENERGY_FORCES_REQUEST = _ForceEvaluationRequest("energy_forces")
 _ENERGY_REQUEST = _ForceEvaluationRequest("energy")
 _DIAGNOSTIC_REQUEST = _ForceEvaluationRequest("diagnostic")
+_DIAGNOSTIC_NO_COMPONENTS_REQUEST = _ForceEvaluationRequest(
+    "diagnostic",
+    include_components=False,
+)
 
 
 def configurational_virial_tensor(
@@ -727,6 +736,7 @@ def _evaluate_force_terms(
                 masses=masses,
                 molecule_ids=molecule_ids,
                 cutoff_strain_pairs=cutoff_strain_pairs,
+                include_components=request.include_components,
             )
             if combined is not NotImplemented:
                 (
@@ -751,6 +761,7 @@ def _evaluate_force_terms(
             cell=cell,
             pairs=pairs,
             virtual_sites=virtual_sites,
+            include_components=request.include_components,
         )
         virial = None
         if request.virial_mode is not None:
@@ -822,6 +833,7 @@ def _analytic_diagnostic_by_term(
     masses: mx.array | None,
     molecule_ids: object | None,
     cutoff_strain_pairs: mx.array | None = None,
+    include_components: bool = True,
 ) -> (
     tuple[
         mx.array,
@@ -911,20 +923,23 @@ def _analytic_diagnostic_by_term(
                     cell,
                     pairs=pairs,
                 )
-                component_energies = getattr(
-                    term,
-                    "component_energies",
-                    None,
-                )
-                components = (
-                    component_energies(
-                        eval_positions,
-                        cell=cell,
-                        pairs=pairs,
+                if include_components:
+                    component_energies = getattr(
+                        term,
+                        "component_energies",
+                        None,
                     )
-                    if callable(component_energies)
-                    else {}
-                )
+                    components = (
+                        component_energies(
+                            eval_positions,
+                            cell=cell,
+                            pairs=pairs,
+                        )
+                        if callable(component_energies)
+                        else {}
+                    )
+                else:
+                    components = {}
             virial_method = getattr(
                 term,
                 "analytic_virial_tensor",
@@ -945,13 +960,14 @@ def _analytic_diagnostic_by_term(
             energy, forces, components, term_virial = result
             optimized_terms += 1
 
-        component_count = 0
-        for component_name, component_energy in components.items():
-            if _is_energy_component(component_energy):
-                energy_by_term[f"{name}.{component_name}"] = component_energy
-                component_count += 1
-        if component_count == 0:
-            energy_by_term[name] = energy
+        if include_components:
+            component_count = 0
+            for component_name, component_energy in components.items():
+                if _is_energy_component(component_energy):
+                    energy_by_term[f"{name}.{component_name}"] = component_energy
+                    component_count += 1
+            if component_count == 0:
+                energy_by_term[name] = energy
         term_virial = as_mx_array(term_virial)
         if term_virial.shape != (3, 3):
             msg = "analytic virial contributions must have shape (3, 3)"
@@ -1095,12 +1111,16 @@ def _diagnostic_from_terms(
     masses: mx.array | None = None,
     molecule_ids: object | None = None,
     cutoff_strain_pairs: mx.array | None = None,
+    include_components: bool = True,
 ) -> tuple[mx.array, mx.array, dict[str, mx.array], mx.array | None]:
-    request = (
-        _DIAGNOSTIC_REQUEST
-        if virial_mode is None
-        else _ForceEvaluationRequest("diagnostic", virial_mode=virial_mode)
-    )
+    if virial_mode is None:
+        request = _DIAGNOSTIC_REQUEST if include_components else _DIAGNOSTIC_NO_COMPONENTS_REQUEST
+    else:
+        request = _ForceEvaluationRequest(
+            "diagnostic",
+            virial_mode=virial_mode,
+            include_components=include_components,
+        )
     result = _evaluate_force_terms(
         positions,
         tuple(term for _, term in force_terms),
@@ -1140,13 +1160,17 @@ def _make_energy_forces_by_term_evaluator(
     masses: mx.array | None = None,
     molecule_ids: object | None = None,
     cutoff_strain_pairs: mx.array | None = None,
+    include_components: bool = True,
 ):
     unnamed_terms = tuple(term for _, term in force_terms)
-    request = (
-        _DIAGNOSTIC_REQUEST
-        if virial_mode is None
-        else _ForceEvaluationRequest("diagnostic", virial_mode=virial_mode)
-    )
+    if virial_mode is None:
+        request = _DIAGNOSTIC_REQUEST if include_components else _DIAGNOSTIC_NO_COMPONENTS_REQUEST
+    else:
+        request = _ForceEvaluationRequest(
+            "diagnostic",
+            virial_mode=virial_mode,
+            include_components=include_components,
+        )
 
     def evaluate(pos: mx.array):
         result = _evaluate_force_terms(
@@ -1798,6 +1822,7 @@ def _evaluate_energy_forces_for_neighbor_list(
             cell=cell,
             pairs=neighbor_list.tiles,
             virtual_sites=virtual_sites,
+            include_components=False,
         )
         return energy, forces if need_forces else None
 
@@ -1959,9 +1984,9 @@ def _append_pending_diagnostics(
     potential_energy: mx.array | None,
     kinetic_energy_value: mx.array,
     temperature_value: mx.array,
-    virial_value: mx.array,
-    pressure_tensor_value: mx.array,
-    pressure_value: mx.array,
+    virial_value: mx.array | None,
+    pressure_tensor_value: mx.array | None,
+    pressure_value: mx.array | None,
     constraint_error: mx.array,
     energy_by_term: dict[str, mx.array] | None,
 ) -> None:
@@ -1969,17 +1994,15 @@ def _append_pending_diagnostics(
 
     if potential_energy is not None:
         pending.append(potential_energy)
-    pending.extend(
-        (
-            kinetic_energy_value,
-            temperature_value,
-            virial_value,
-            pressure_tensor_value,
-            pressure_value,
-            constraint_error,
-        )
-    )
-    if energy_by_term is not None:
+    pending.extend((kinetic_energy_value, temperature_value))
+    if virial_value is not None:
+        pending.append(virial_value)
+    if pressure_tensor_value is not None:
+        pending.append(pressure_tensor_value)
+    if pressure_value is not None:
+        pending.append(pressure_value)
+    pending.append(constraint_error)
+    if energy_by_term:
         pending.extend(energy_by_term.values())
 
 
@@ -1988,11 +2011,11 @@ def _eval_step_state(
     potential_energy: mx.array,
     kinetic_energy_value: mx.array,
     temperature_value: mx.array,
-    virial_value: mx.array,
-    pressure_tensor_value: mx.array,
-    pressure_value: mx.array,
+    virial_value: mx.array | None,
+    pressure_tensor_value: mx.array | None,
+    pressure_value: mx.array | None,
     constraint_error: mx.array,
-    energy_by_term: dict[str, mx.array],
+    energy_by_term: dict[str, mx.array] | None,
     *,
     evaluate_sampled_state: bool = True,
     runtime_sync: _RuntimeSyncRecorder | None = None,
@@ -2000,17 +2023,21 @@ def _eval_step_state(
     extra_values: tuple[mx.array, ...] = (),
 ) -> float:
     state_values = (state.positions, state.velocities) if evaluate_sampled_state else ()
+    pressure_values = tuple(
+        item
+        for item in (virial_value, pressure_tensor_value, pressure_value)
+        if item is not None
+    )
+    term_values = () if not energy_by_term else tuple(energy_by_term.values())
     values = (
         *state_values,
         state.forces,
         potential_energy,
         kinetic_energy_value,
         temperature_value,
-        virial_value,
-        pressure_tensor_value,
-        pressure_value,
+        *pressure_values,
         constraint_error,
-        *energy_by_term.values(),
+        *term_values,
         *extra_values,
     )
     if runtime_sync is not None:
@@ -2089,6 +2116,33 @@ def _stack_or_empty(
     if items:
         return mx.stack(items)
     return mx.zeros((0, *tail_shape), dtype=dtype)
+
+
+def _stack_pressure_diagnostics(
+    virials: list[mx.array],
+    tensors: list[mx.array],
+    pressures: list[mx.array],
+    *,
+    count: int,
+    dtype: mx.Dtype,
+    virial_measured: bool,
+    pressure_measured: bool,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Keep measured rows aligned and share one scalar across omitted fields."""
+    zero = None if virial_measured and pressure_measured else _zero_scalar(dtype)
+
+    def series(values: list[mx.array], measured: bool, shape: tuple[int, ...]) -> mx.array:
+        if not measured:
+            return _broadcast_zero_series(count, tail_shape=shape, dtype=dtype, zero_scalar=zero)
+        if len(values) != count:
+            raise RuntimeError("measured pressure or virial rows do not match the diagnostic axis")
+        return _stack_or_empty(values, tail_shape=shape, dtype=dtype)
+
+    return (
+        series(virials, virial_measured, (3, 3)),
+        series(tensors, pressure_measured, (3, 3)),
+        series(pressures, pressure_measured, ()),
+    )
 
 
 def _array_or_empty(
@@ -2479,6 +2533,12 @@ def _normalize_reporters(
     if isinstance(reporters, (list, tuple)):
         return tuple(reporters)
     return (reporters,)
+
+
+def _reporters_need_energy_by_term(reporters: tuple[RuntimeReporter, ...]) -> bool:
+    """Return whether any registered reporter expects per-term diagnostic energies."""
+
+    return any(bool(getattr(reporter, "_needs_energy_by_term", True)) for reporter in reporters)
 
 
 def _notify_reporters(
@@ -3024,6 +3084,10 @@ def simulate_nve(
         if config.pressure_diagnostics
         else None
     )
+    retain_diag = bool(config.retain_diagnostics)
+    emit_term_energy = retain_diag or _reporters_need_energy_by_term(reporters_tuple)
+    virial_measured = bool(config.pressure_diagnostics)
+    pressure_measured = bool(config.pressure_diagnostics and cell is not None)
     force_evaluation_wall_seconds = 0.0
     energy_forces_by_term = _make_energy_forces_by_term_evaluator(
         terms,
@@ -3034,6 +3098,7 @@ def simulate_nve(
         virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
         masses=masses,
         cutoff_strain_pairs=cutoff_strain_pairs,
+        include_components=emit_term_energy,
     )
     forces_evaluator = _make_forces_evaluator(
         unnamed_terms,
@@ -3067,7 +3132,9 @@ def simulate_nve(
     diagnostic_steps = [config.initial_step]
     diagnostic_times = [config.initial_time]
     potential_energies = [potential_energy]
-    potential_energy_by_term = {name: [energy] for name, energy in energy_by_term.items()}
+    potential_energy_by_term: dict[str, list[mx.array]] = (
+        {name: [energy] for name, energy in energy_by_term.items()} if retain_diag else {}
+    )
     kinetic_energies = [
         kinetic_energy(
             state.velocities,
@@ -3084,32 +3151,42 @@ def simulate_nve(
             boltzmann_constant=config.boltzmann_constant,
         )
     ]
-    virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
-        diagnostic_virial,
-        state.positions,
-        state.velocities,
-        masses,
-        cell=cell,
-        kinetic_energy_scale=config.kinetic_energy_scale,
-        enabled=config.pressure_diagnostics,
+    if config.pressure_diagnostics:
+        virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
+            diagnostic_virial,
+            state.positions,
+            state.velocities,
+            masses,
+            cell=cell,
+            kinetic_energy_scale=config.kinetic_energy_scale,
+            enabled=True,
+        )
+    else:
+        virial, pressure_tensor_value, pressure_value = None, None, None
+    virials: list[mx.array] = [virial] if (virial_measured and virial is not None) else []
+    pressure_tensors: list[mx.array] = (
+        [pressure_tensor_value]
+        if (pressure_measured and pressure_tensor_value is not None)
+        else []
     )
-    virials = [virial]
-    pressure_tensors = [pressure_tensor_value]
-    pressures = [pressure_value]
+    pressures: list[mx.array] = (
+        [pressure_value] if (pressure_measured and pressure_value is not None) else []
+    )
     pair_counts = [pair_count]
     rebuild_counts = [rebuild_count]
     constraint_errors = [constraint_error]
     pending_diagnostic_eval: list[mx.array] = []
+    event_energy_by_term = energy_by_term if emit_term_energy else {}
     _append_pending_diagnostics(
         pending_diagnostic_eval,
         potential_energy=potential_energy,
         kinetic_energy_value=kinetic_energies[-1],
         temperature_value=temperatures[-1],
-        virial_value=virials[-1],
-        pressure_tensor_value=pressure_tensors[-1],
-        pressure_value=pressures[-1],
+        virial_value=virial,
+        pressure_tensor_value=pressure_tensor_value,
+        pressure_value=pressure_value,
         constraint_error=constraint_error,
-        energy_by_term=energy_by_term,
+        energy_by_term=event_energy_by_term,
     )
     _notify_reporters(
         reporters_tuple,
@@ -3135,7 +3212,7 @@ def simulate_nve(
             kinetic_energy=kinetic_energies[-1],
             total_energy=potential_energy + kinetic_energies[-1],
             temperature=temperatures[-1],
-            energy_by_term=energy_by_term,
+            energy_by_term=event_energy_by_term,
             virial_tensor=virial,
             pressure_tensor=pressure_tensor_value,
             pressure=pressure_value,
@@ -3269,6 +3346,7 @@ def simulate_nve(
                 virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
                 masses=masses,
                 cutoff_strain_pairs=cutoff_strain_pairs,
+                include_components=emit_term_energy,
             )
         else:
             potential_energy = None
@@ -3374,43 +3452,64 @@ def simulate_nve(
                 runtime_sync=runtime_sync,
             )
         if diagnostic_step:
-            diagnostic_steps.append(current_step)
-            diagnostic_times.append(state.time)
-            potential_energies.append(potential_energy)
-            if energy_by_term is not None:
+            _record_diagnostic_value(diagnostic_steps, current_step, retain=retain_diag)
+            _record_diagnostic_value(diagnostic_times, state.time, retain=retain_diag)
+            _record_diagnostic_value(potential_energies, potential_energy, retain=retain_diag)
+            if retain_diag and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
-                    potential_energy_by_term[name].append(energy)
-            kinetic_energies.append(
+                    _record_diagnostic_value(
+                        potential_energy_by_term.setdefault(name, []),
+                        energy,
+                        retain=True,
+                    )
+            _record_diagnostic_value(
+                kinetic_energies,
                 kinetic_energy(
                     state.velocities,
                     masses,
                     kinetic_energy_scale=config.kinetic_energy_scale,
-                )
+                ),
+                retain=retain_diag,
             )
-            temperatures.append(
+            _record_diagnostic_value(
+                temperatures,
                 instantaneous_temperature(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
+                ),
+                retain=retain_diag,
+            )
+            if config.pressure_diagnostics:
+                virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
+                    diagnostic_virial,
+                    state.positions,
+                    state.velocities,
+                    masses,
+                    cell=cell,
+                    kinetic_energy_scale=config.kinetic_energy_scale,
+                    enabled=True,
                 )
+            else:
+                virial, pressure_tensor_value, pressure_value = None, None, None
+            if virial_measured and virial is not None:
+                _record_diagnostic_value(virials, virial, retain=retain_diag)
+            if pressure_measured and pressure_tensor_value is not None:
+                _record_diagnostic_value(
+                    pressure_tensors,
+                    pressure_tensor_value,
+                    retain=retain_diag,
+                )
+            if pressure_measured and pressure_value is not None:
+                _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+            _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
+            _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
+            _record_diagnostic_value(constraint_errors, constraint_error, retain=retain_diag)
+            event_energy_by_term = (
+                {} if (not emit_term_energy or energy_by_term is None) else energy_by_term
             )
-            virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
-                diagnostic_virial,
-                state.positions,
-                state.velocities,
-                masses,
-                cell=cell,
-                kinetic_energy_scale=config.kinetic_energy_scale,
-                enabled=config.pressure_diagnostics,
-            )
-            virials.append(virial)
-            pressure_tensors.append(pressure_tensor_value)
-            pressures.append(pressure_value)
-            pair_counts.append(pair_count)
-            rebuild_counts.append(rebuild_count)
-            constraint_errors.append(constraint_error)
             if not (
                 (current_step % config.evaluation_interval == 0 or local_step == config.steps)
                 and energy_by_term is not None
@@ -3420,11 +3519,11 @@ def simulate_nve(
                     potential_energy=potential_energy,
                     kinetic_energy_value=kinetic_energies[-1],
                     temperature_value=temperatures[-1],
-                    virial_value=virials[-1],
-                    pressure_tensor_value=pressure_tensors[-1],
-                    pressure_value=pressures[-1],
+                    virial_value=virial,
+                    pressure_tensor_value=pressure_tensor_value,
+                    pressure_value=pressure_value,
                     constraint_error=constraint_error,
-                    energy_by_term=energy_by_term,
+                    energy_by_term=event_energy_by_term,
                 )
             _notify_reporters(
                 reporters_tuple,
@@ -3438,7 +3537,7 @@ def simulate_nve(
                     kinetic_energy=kinetic_energies[-1],
                     total_energy=potential_energy + kinetic_energies[-1],
                     temperature=temperatures[-1],
-                    energy_by_term={} if energy_by_term is None else energy_by_term,
+                    energy_by_term=event_energy_by_term,
                     virial_tensor=virial,
                     pressure_tensor=pressure_tensor_value,
                     pressure=pressure_value,
@@ -3457,11 +3556,11 @@ def simulate_nve(
                     potential_energy,
                     kinetic_energies[-1],
                     temperatures[-1],
-                    virials[-1],
-                    pressure_tensors[-1],
-                    pressures[-1],
+                    virial,
+                    pressure_tensor_value,
+                    pressure_value,
                     constraint_error,
-                    energy_by_term,
+                    event_energy_by_term,
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="diagnostic",
@@ -3479,6 +3578,15 @@ def simulate_nve(
                 )
             pending_diagnostic_eval.clear()
     _flush_reporters(reporters_tuple)
+    virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
+        virials,
+        pressure_tensors,
+        pressures,
+        count=len(diagnostic_steps),
+        dtype=positions.dtype,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
+    )
     potential_energy_series = mx.stack(potential_energies)
     kinetic_energy_series = mx.stack(kinetic_energies)
     runtime_sync_report = runtime_sync.to_report()
@@ -3500,13 +3608,15 @@ def simulate_nve(
         potential_energy=potential_energy_series,
         kinetic_energy=kinetic_energy_series,
         total_energy=potential_energy_series + kinetic_energy_series,
-        potential_energy_by_term={
-            name: mx.stack(energies) for name, energies in potential_energy_by_term.items()
-        },
+        potential_energy_by_term=(
+            {name: mx.stack(energies) for name, energies in potential_energy_by_term.items()}
+            if retain_diag
+            else {}
+        ),
         temperature=mx.stack(temperatures),
-        virial_tensor=mx.stack(virials),
-        pressure_tensor=mx.stack(pressure_tensors),
-        pressure=mx.stack(pressures),
+        virial_tensor=virial_series,
+        pressure_tensor=tensor_series,
+        pressure=pressure_series,
         pair_count=mx.array(pair_counts, dtype=mx.int32),
         rebuild_count=mx.array(rebuild_counts, dtype=mx.int32),
         constraint_max_error=mx.stack(constraint_errors),
@@ -3519,6 +3629,8 @@ def simulate_nve(
             runtime_sync_report=runtime_sync_report,
         ),
         runtime_sync_report=runtime_sync_report,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
     )
 
 
@@ -3759,6 +3871,14 @@ def _simulate_nvt(
         if config.pressure_diagnostics and (needs_initial_diagnostic or neighbor_manager is None)
         else None
     )
+    retain_diag = bool(config.retain_diagnostics)
+    emit_term_energy = retain_diag or _reporters_need_energy_by_term(reporters_tuple)
+    virial_measured = bool(config.pressure_diagnostics) or (
+        initial_diagnostics is not None and initial_diagnostics.virial_tensor is not None
+    )
+    pressure_measured = bool(config.pressure_diagnostics and cell is not None) or (
+        initial_diagnostics is not None and initial_diagnostics.pressure is not None
+    )
     force_evaluation_wall_seconds = 0.0
     energy_forces_by_term = (
         _make_energy_forces_by_term_evaluator(
@@ -3771,6 +3891,7 @@ def _simulate_nvt(
             masses=masses,
             molecule_ids=molecule_ids,
             cutoff_strain_pairs=cutoff_strain_pairs,
+            include_components=emit_term_energy,
         )
         if needs_initial_diagnostic or neighbor_manager is None
         else None
@@ -3859,9 +3980,13 @@ def _simulate_nvt(
     diagnostic_times: list[float] = []
     potential_energies: list[mx.array] = []
     initial_term_names = (
-        tuple(energy_by_term.keys())
-        if record_initial_frame
-        else tuple(boundary_energy_term_names or ())
+        (
+            tuple(energy_by_term.keys())
+            if record_initial_frame
+            else tuple(boundary_energy_term_names or ())
+        )
+        if retain_diag
+        else ()
     )
     potential_energy_by_term: dict[str, list[mx.array]] = {
         name: [] for name in initial_term_names
@@ -3967,12 +4092,16 @@ def _simulate_nvt(
             sampled_velocities.append(state.velocities)
             sampled_steps.append(config.initial_step)
             sampled_times.append(config.initial_time)
-        retain_diag = bool(config.retain_diagnostics)
         _record_diagnostic_value(diagnostic_steps, config.initial_step, retain=retain_diag)
         _record_diagnostic_value(diagnostic_times, config.initial_time, retain=retain_diag)
         _record_diagnostic_value(potential_energies, potential_energy, retain=retain_diag)
-        for name, energy in energy_by_term.items():
-            _record_diagnostic_value(potential_energy_by_term[name], energy, retain=retain_diag)
+        if retain_diag:
+            for name, energy in energy_by_term.items():
+                _record_diagnostic_value(
+                    potential_energy_by_term.setdefault(name, []),
+                    energy,
+                    retain=True,
+                )
         _record_diagnostic_value(
             kinetic_energies,
             kinetic_energy(
@@ -3993,7 +4122,11 @@ def _simulate_nvt(
             ),
             retain=retain_diag,
         )
-        if initial_diagnostics is None:
+        if initial_diagnostics is not None:
+            virial = initial_diagnostics.virial_tensor
+            pressure_tensor_value = initial_diagnostics.pressure_tensor
+            pressure_value = initial_diagnostics.pressure
+        elif config.pressure_diagnostics:
             virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
                 diagnostic_virial,
                 state.positions,
@@ -4001,30 +4134,32 @@ def _simulate_nvt(
                 masses,
                 cell=cell,
                 kinetic_energy_scale=config.kinetic_energy_scale,
-                enabled=config.pressure_diagnostics,
+                enabled=True,
                 molecule_ids=kinetic_molecule_ids,
                 molecule_reduction=kinetic_molecule_reduction,
             )
         else:
-            virial = initial_diagnostics.virial_tensor
-            pressure_tensor_value = initial_diagnostics.pressure_tensor
-            pressure_value = initial_diagnostics.pressure
-        _record_diagnostic_value(virials, virial, retain=retain_diag)
-        _record_diagnostic_value(pressure_tensors, pressure_tensor_value, retain=retain_diag)
-        _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+            virial, pressure_tensor_value, pressure_value = None, None, None
+        if virial_measured and virial is not None:
+            _record_diagnostic_value(virials, virial, retain=retain_diag)
+        if pressure_measured and pressure_tensor_value is not None:
+            _record_diagnostic_value(pressure_tensors, pressure_tensor_value, retain=retain_diag)
+        if pressure_measured and pressure_value is not None:
+            _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
         _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
         _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
         _record_diagnostic_value(constraint_errors, constraint_error, retain=retain_diag)
+        event_energy_by_term = energy_by_term if emit_term_energy else {}
         _append_pending_diagnostics(
             pending_diagnostic_eval,
             potential_energy=potential_energy,
             kinetic_energy_value=kinetic_energies[-1],
             temperature_value=temperatures[-1],
-            virial_value=virials[-1],
-            pressure_tensor_value=pressure_tensors[-1],
-            pressure_value=pressures[-1],
+            virial_value=virial,
+            pressure_tensor_value=pressure_tensor_value,
+            pressure_value=pressure_value,
             constraint_error=constraint_error,
-            energy_by_term=energy_by_term,
+            energy_by_term=event_energy_by_term,
         )
         _notify_reporters(
             reporters_tuple,
@@ -4051,7 +4186,7 @@ def _simulate_nvt(
                 kinetic_energy=kinetic_energies[-1],
                 total_energy=potential_energy + kinetic_energies[-1],
                 temperature=temperatures[-1],
-                energy_by_term=energy_by_term,
+                energy_by_term=event_energy_by_term,
                 virial_tensor=virial,
                 pressure_tensor=pressure_tensor_value,
                 pressure=pressure_value,
@@ -4244,15 +4379,19 @@ def _simulate_nvt(
                             masses=masses,
                             molecule_ids=molecule_ids,
                             cutoff_strain_pairs=cutoff_strain_pairs,
+                            include_components=emit_term_energy,
                         )
                     fe_wall += perf_counter() - force_start
+                deferred_zero = None
                 if deferred_final:
+                    deferred_zero = _zero_scalar(pos.dtype)
                     if potential_energy is None:
-                        potential_energy = mx.array(0.0, dtype=pos.dtype)
-                    energy_by_term = {
-                        name: mx.array(0.0, dtype=pos.dtype)
-                        for name in potential_energy_by_term
-                    }
+                        potential_energy = deferred_zero
+                    energy_by_term = (
+                        {name: deferred_zero for name in potential_energy_by_term}
+                        if retain_diag
+                        else {}
+                    )
 
                 sampled_state_evaluated = False
                 if sample_step:
@@ -4282,7 +4421,6 @@ def _simulate_nvt(
                         runtime_sync=runtime_sync,
                     )
                 if diagnostic_step:
-                    retain_diag = bool(config.retain_diagnostics)
                     _record_diagnostic_value(diagnostic_steps, current_step, retain=retain_diag)
                     _record_diagnostic_value(diagnostic_times, state.time, retain=retain_diag)
                     _record_diagnostic_value(
@@ -4290,12 +4428,13 @@ def _simulate_nvt(
                         potential_energy,
                         retain=retain_diag,
                     )
-                    for name, energy in energy_by_term.items():
-                        _record_diagnostic_value(
-                            potential_energy_by_term.setdefault(name, []),
-                            energy,
-                            retain=retain_diag,
-                        )
+                    if retain_diag and energy_by_term is not None:
+                        for name, energy in energy_by_term.items():
+                            _record_diagnostic_value(
+                                potential_energy_by_term.setdefault(name, []),
+                                energy,
+                                retain=True,
+                            )
                     _record_diagnostic_value(
                         kinetic_energies,
                         kinetic_energy(
@@ -4317,10 +4456,26 @@ def _simulate_nvt(
                         retain=retain_diag,
                     )
                     if deferred_final:
-                        virial = mx.zeros((3, 3), dtype=pos.dtype)
-                        pressure_tensor_value = mx.zeros((3, 3), dtype=pos.dtype)
-                        pressure_value = mx.array(0.0, dtype=pos.dtype)
-                    else:
+                        virial = (
+                            _zero_tensor33(pos.dtype, zero_scalar=deferred_zero)
+                            if virial_measured
+                            else None
+                        )
+                        pressure_tensor_value = (
+                            _zero_tensor33(pos.dtype, zero_scalar=deferred_zero)
+                            if pressure_measured
+                            else None
+                        )
+                        pressure_value = (
+                            (
+                                _zero_scalar(pos.dtype)
+                                if deferred_zero is None
+                                else deferred_zero
+                            )
+                            if pressure_measured
+                            else None
+                        )
+                    elif config.pressure_diagnostics:
                         virial, pressure_tensor_value, pressure_value = (
                             _pressure_diagnostics_from_virial(
                                 diagnostic_virial,
@@ -4329,24 +4484,32 @@ def _simulate_nvt(
                                 masses,
                                 cell=cell,
                                 kinetic_energy_scale=config.kinetic_energy_scale,
-                                enabled=config.pressure_diagnostics,
+                                enabled=True,
                                 molecule_ids=kinetic_molecule_ids,
                                 molecule_reduction=kinetic_molecule_reduction,
                             )
                         )
-                    _record_diagnostic_value(virials, virial, retain=retain_diag)
-                    _record_diagnostic_value(
-                        pressure_tensors,
-                        pressure_tensor_value,
-                        retain=retain_diag,
-                    )
-                    _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+                    else:
+                        virial, pressure_tensor_value, pressure_value = None, None, None
+                    if virial_measured and virial is not None:
+                        _record_diagnostic_value(virials, virial, retain=retain_diag)
+                    if pressure_measured and pressure_tensor_value is not None:
+                        _record_diagnostic_value(
+                            pressure_tensors,
+                            pressure_tensor_value,
+                            retain=retain_diag,
+                        )
+                    if pressure_measured and pressure_value is not None:
+                        _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
                     _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
                     _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
                     _record_diagnostic_value(
                         constraint_errors,
                         constraint_error,
                         retain=retain_diag,
+                    )
+                    event_energy_by_term = (
+                        {} if (not emit_term_energy or energy_by_term is None) else energy_by_term
                     )
                     if not (
                         (
@@ -4360,11 +4523,11 @@ def _simulate_nvt(
                             potential_energy=potential_energy,
                             kinetic_energy_value=kinetic_energies[-1],
                             temperature_value=temperatures[-1],
-                            virial_value=virials[-1],
-                            pressure_tensor_value=pressure_tensors[-1],
-                            pressure_value=pressures[-1],
+                            virial_value=virial,
+                            pressure_tensor_value=pressure_tensor_value,
+                            pressure_value=pressure_value,
                             constraint_error=constraint_error,
-                            energy_by_term=energy_by_term,
+                            energy_by_term=event_energy_by_term,
                         )
                     _notify_reporters(
                         reporters_tuple,
@@ -4378,7 +4541,7 @@ def _simulate_nvt(
                             kinetic_energy=kinetic_energies[-1],
                             total_energy=potential_energy + kinetic_energies[-1],
                             temperature=temperatures[-1],
-                            energy_by_term=energy_by_term,
+                            energy_by_term=event_energy_by_term,
                             virial_tensor=virial,
                             pressure_tensor=pressure_tensor_value,
                             pressure=pressure_value,
@@ -4400,11 +4563,11 @@ def _simulate_nvt(
                         potential_energy,
                         kinetic_energies[-1],
                         temperatures[-1],
-                        virials[-1],
-                        pressure_tensors[-1],
-                        pressures[-1],
+                        virial,
+                        pressure_tensor_value,
+                        pressure_value,
                         constraint_error,
-                        energy_by_term,
+                        event_energy_by_term,
                         evaluate_sampled_state=not sampled_state_evaluated,
                         runtime_sync=runtime_sync,
                         sync_reason="diagnostic",
@@ -4689,6 +4852,7 @@ def _simulate_nvt(
                 masses=masses,
                 molecule_ids=molecule_ids,
                 cutoff_strain_pairs=cutoff_strain_pairs,
+                include_components=emit_term_energy,
             )
         elif needs_deferred_barostat_energy:
             potential_energy, next_forces = _evaluate_energy_forces_for_neighbor_list(
@@ -4732,13 +4896,14 @@ def _simulate_nvt(
                     )
                 )
             energy_by_term = None
+        deferred_zero = None
         if deferred_final:
+            deferred_zero = _zero_scalar(next_positions.dtype)
             if potential_energy is None:
-                potential_energy = mx.array(0.0, dtype=next_positions.dtype)
-            energy_by_term = {
-                name: mx.array(0.0, dtype=next_positions.dtype)
-                for name in potential_energy_by_term
-            }
+                potential_energy = deferred_zero
+            energy_by_term = (
+                {name: deferred_zero for name in potential_energy_by_term} if retain_diag else {}
+            )
         if force_profile_started is not None:
             force_profile_name = (
                 "diagnostics_reporting"
@@ -4895,16 +5060,15 @@ def _simulate_nvt(
                 runtime_sync=runtime_sync,
             )
         if diagnostic_step:
-            retain_diag = bool(config.retain_diagnostics)
             _record_diagnostic_value(diagnostic_steps, current_step, retain=retain_diag)
             _record_diagnostic_value(diagnostic_times, state.time, retain=retain_diag)
             _record_diagnostic_value(potential_energies, potential_energy, retain=retain_diag)
-            if energy_by_term is not None:
+            if retain_diag and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
                     _record_diagnostic_value(
                         potential_energy_by_term.setdefault(name, []),
                         energy,
-                        retain=retain_diag,
+                        retain=True,
                     )
             _record_diagnostic_value(
                 kinetic_energies,
@@ -4927,10 +5091,26 @@ def _simulate_nvt(
                 retain=retain_diag,
             )
             if deferred_final:
-                virial = mx.zeros((3, 3), dtype=next_positions.dtype)
-                pressure_tensor_value = mx.zeros((3, 3), dtype=next_positions.dtype)
-                pressure_value = mx.array(0.0, dtype=next_positions.dtype)
-            else:
+                virial = (
+                    _zero_tensor33(next_positions.dtype, zero_scalar=deferred_zero)
+                    if virial_measured
+                    else None
+                )
+                pressure_tensor_value = (
+                    _zero_tensor33(next_positions.dtype, zero_scalar=deferred_zero)
+                    if pressure_measured
+                    else None
+                )
+                pressure_value = (
+                    (
+                        _zero_scalar(next_positions.dtype)
+                        if deferred_zero is None
+                        else deferred_zero
+                    )
+                    if pressure_measured
+                    else None
+                )
+            elif config.pressure_diagnostics:
                 virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
                     diagnostic_virial,
                     state.positions,
@@ -4938,16 +5118,28 @@ def _simulate_nvt(
                     masses,
                     cell=cell,
                     kinetic_energy_scale=config.kinetic_energy_scale,
-                    enabled=config.pressure_diagnostics,
+                    enabled=True,
                     molecule_ids=kinetic_molecule_ids,
                     molecule_reduction=kinetic_molecule_reduction,
                 )
-            _record_diagnostic_value(virials, virial, retain=retain_diag)
-            _record_diagnostic_value(pressure_tensors, pressure_tensor_value, retain=retain_diag)
-            _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+            else:
+                virial, pressure_tensor_value, pressure_value = None, None, None
+            if virial_measured and virial is not None:
+                _record_diagnostic_value(virials, virial, retain=retain_diag)
+            if pressure_measured and pressure_tensor_value is not None:
+                _record_diagnostic_value(
+                    pressure_tensors,
+                    pressure_tensor_value,
+                    retain=retain_diag,
+                )
+            if pressure_measured and pressure_value is not None:
+                _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
             _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
             _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
             _record_diagnostic_value(constraint_errors, constraint_error, retain=retain_diag)
+            event_energy_by_term = (
+                {} if (not emit_term_energy or energy_by_term is None) else energy_by_term
+            )
             if not (
                 (current_step % config.evaluation_interval == 0 or local_step == config.steps)
                 and energy_by_term is not None
@@ -4957,11 +5149,11 @@ def _simulate_nvt(
                     potential_energy=potential_energy,
                     kinetic_energy_value=kinetic_energies[-1],
                     temperature_value=temperatures[-1],
-                    virial_value=virials[-1],
-                    pressure_tensor_value=pressure_tensors[-1],
-                    pressure_value=pressures[-1],
+                    virial_value=virial,
+                    pressure_tensor_value=pressure_tensor_value,
+                    pressure_value=pressure_value,
                     constraint_error=constraint_error,
-                    energy_by_term=energy_by_term,
+                    energy_by_term=event_energy_by_term,
                 )
             _notify_reporters(
                 reporters_tuple,
@@ -4975,7 +5167,7 @@ def _simulate_nvt(
                     kinetic_energy=kinetic_energies[-1],
                     total_energy=potential_energy + kinetic_energies[-1],
                     temperature=temperatures[-1],
-                    energy_by_term={} if energy_by_term is None else energy_by_term,
+                    energy_by_term=event_energy_by_term,
                     virial_tensor=virial,
                     pressure_tensor=pressure_tensor_value,
                     pressure=pressure_value,
@@ -5002,11 +5194,11 @@ def _simulate_nvt(
                     potential_energy,
                     kinetic_energies[-1],
                     temperatures[-1],
-                    virials[-1],
-                    pressure_tensors[-1],
-                    pressures[-1],
+                    virial,
+                    pressure_tensor_value,
+                    pressure_value,
                     constraint_error,
-                    energy_by_term,
+                    event_energy_by_term,
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="diagnostic",
@@ -5039,6 +5231,15 @@ def _simulate_nvt(
             segment_carry.langevin_block_signature = block_signature
         if diagnostic_steps:
             segment_carry.last_diagnostic_step = int(diagnostic_steps[-1])
+    virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
+        virials,
+        pressure_tensors,
+        pressures,
+        count=len(diagnostic_steps),
+        dtype=positions.dtype,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
+    )
     potential_energy_series = _stack_or_empty(
         potential_energies,
         tail_shape=(),
@@ -5069,18 +5270,18 @@ def _simulate_nvt(
         potential_energy=potential_energy_series,
         kinetic_energy=kinetic_energy_series,
         total_energy=potential_energy_series + kinetic_energy_series,
-        potential_energy_by_term={
-            name: _stack_or_empty(energies, tail_shape=(), dtype=positions.dtype)
-            for name, energies in potential_energy_by_term.items()
-        },
-        temperature=_stack_or_empty(temperatures, tail_shape=(), dtype=positions.dtype),
-        virial_tensor=_stack_or_empty(virials, tail_shape=(3, 3), dtype=positions.dtype),
-        pressure_tensor=_stack_or_empty(
-            pressure_tensors,
-            tail_shape=(3, 3),
-            dtype=positions.dtype,
+        potential_energy_by_term=(
+            {
+                name: _stack_or_empty(energies, tail_shape=(), dtype=positions.dtype)
+                for name, energies in potential_energy_by_term.items()
+            }
+            if retain_diag
+            else {}
         ),
-        pressure=_stack_or_empty(pressures, tail_shape=(), dtype=positions.dtype),
+        temperature=_stack_or_empty(temperatures, tail_shape=(), dtype=positions.dtype),
+        virial_tensor=virial_series,
+        pressure_tensor=tensor_series,
+        pressure=pressure_series,
         pair_count=_array_or_empty(pair_counts, dtype=mx.int32),
         rebuild_count=_array_or_empty(rebuild_counts, dtype=mx.int32),
         constraint_max_error=_stack_or_empty(
@@ -5100,6 +5301,8 @@ def _simulate_nvt(
         ),
         runtime_sync_report=runtime_sync_report,
         route_profile=route_profile,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
     )
 
 
@@ -5421,6 +5624,8 @@ def _simulate_npt(
     last_diag_step: int | None = (
         None if segment_carry is None else segment_carry.last_diagnostic_step
     )
+    need_reporter_terms = _reporters_need_energy_by_term(reporters_tuple)
+    emit_term_energy = bool(config.retain_diagnostics) or need_reporter_terms
 
     while accumulator.segment_count == 0 or current_step < end_step:
         is_first_segment = accumulator.segment_count == 0
@@ -5470,6 +5675,7 @@ def _simulate_npt(
             for reporter in reporters_tuple:
                 reporter(forwarded)
 
+        _route_npt_event._needs_energy_by_term = need_reporter_terms  # type: ignore[attr-defined]
         nvt_segment_carry = _NVTSegmentCarry(
             prng_key=live_prng_key,
             prepared_force_pipeline=live_prepared_pipeline,
@@ -5515,6 +5721,7 @@ def _simulate_npt(
         accepted = False
         old_volume = _cell_volume_float64(current_cell)
         boundary_has_sample = False
+        boundary_energy_by_term: dict[str, mx.array] | None = None
         if should_attempt:
             attempts += 1
             extra_proposal_fields: dict[str, Any] = {}
@@ -5582,6 +5789,8 @@ def _simulate_npt(
                 segment.diagnostic_steps.shape[0] > 0
                 and int(np.asarray(segment.diagnostic_steps[-1])) == final_state.step
             )
+            if emit_term_energy and boundary_has_diagnostic:
+                boundary_energy_by_term = {}
             segment = _npt_production_with_final_barostat_state(
                 segment,
                 final_state,
@@ -5594,7 +5803,10 @@ def _simulate_npt(
                 barostat_topology=barostat_topology,
                 update_sampled_frame=boundary_has_sample,
                 update_diagnostic_frame=boundary_has_diagnostic,
+                boundary_energy_by_term_out=boundary_energy_by_term,
             )
+            if boundary_term_names is None and segment.potential_energy_by_term:
+                boundary_term_names = tuple(segment.potential_energy_by_term.keys())
             current_cell = final_cell
             accepted_count += int(accepted)
             axis_name = None if proposal.axis is None else "xyz"[proposal.axis]
@@ -5658,7 +5870,17 @@ def _simulate_npt(
                     segment_cells,
                     current_cell.matrix,
                 )
-        _materialize_npt_segment(segment, segment_cells, prng_key=live_prng_key)
+        extra_materialize: tuple[mx.array, ...] = (
+            tuple(boundary_energy_by_term.values())
+            if (boundary_energy_by_term and not segment.potential_energy_by_term)
+            else ()
+        )
+        _materialize_npt_segment(
+            segment,
+            segment_cells,
+            prng_key=live_prng_key,
+            extra_values=extra_materialize,
+        )
         accumulator.add_segment(segment, segment_cells=segment_cells)
         boundary_forces = final_state.forces
 
@@ -5669,6 +5891,8 @@ def _simulate_npt(
                 segment=segment,
                 final_cell=current_cell,
                 last_forwarded_step_by_type=last_forwarded_step_by_type,
+                boundary_energy_by_term=boundary_energy_by_term,
+                emit_term_energy=emit_term_energy,
             )
         else:
             call_emitted_sample_count += _segment_sampled_frame_count(
@@ -5705,7 +5929,7 @@ def _simulate_npt(
         # before the next barostat interval allocates new states.
         if buffered_events is not None:
             buffered_events.clear()
-        del segment, segment_cells, buffered_events
+        del segment, segment_cells, buffered_events, boundary_energy_by_term
         if current_step >= end_step:
             break
 
@@ -5837,6 +6061,7 @@ def _materialize_npt_segment(
     cell_history: mx.array | None = None,
     *,
     prng_key: mx.array | None = None,
+    extra_values: tuple[mx.array, ...] = (),
 ) -> None:
     arrays = [
         segment.sampled_positions,
@@ -5849,9 +6074,6 @@ def _materialize_npt_segment(
         segment.kinetic_energy,
         segment.total_energy,
         segment.temperature,
-        segment.virial_tensor,
-        segment.pressure_tensor,
-        segment.pressure,
         segment.pair_count,
         segment.rebuild_count,
         segment.constraint_max_error,
@@ -5859,7 +6081,13 @@ def _materialize_npt_segment(
         segment.final_state.velocities,
         segment.final_state.forces,
         *segment.potential_energy_by_term.values(),
+        *extra_values,
     ]
+    if segment.virial_measured:
+        arrays.append(segment.virial_tensor)
+    if segment.pressure_measured:
+        arrays.append(segment.pressure_tensor)
+        arrays.append(segment.pressure)
     if cell_history is not None:
         arrays.append(cell_history)
     if prng_key is not None:
@@ -5876,9 +6104,9 @@ def _nvt_boundary_diagnostics(
         energy_by_term={
             name: values[-1] for name, values in segment.potential_energy_by_term.items()
         },
-        virial_tensor=segment.virial_tensor[-1],
-        pressure_tensor=segment.pressure_tensor[-1],
-        pressure=segment.pressure[-1],
+        virial_tensor=segment.virial_tensor[-1] if segment.virial_measured else None,
+        pressure_tensor=segment.pressure_tensor[-1] if segment.pressure_measured else None,
+        pressure=segment.pressure[-1] if segment.pressure_measured else None,
         constraint_error=segment.constraint_max_error[-1],
     )
 
@@ -5913,6 +6141,8 @@ class _NPTSegmentAccumulator:
         self.segment_count: int = 0
         self._cell_dtype: mx.Dtype | None = cell_dtype
         self._retain_diagnostics = bool(retain_diagnostics)
+        self._virial_measured: bool | None = None
+        self._pressure_measured: bool | None = None
         self._term_names: tuple[str, ...] = ()
         self._sampled_positions_chunks: list[mx.array] = []
         self._sampled_velocities_chunks: list[mx.array] = []
@@ -5954,7 +6184,14 @@ class _NPTSegmentAccumulator:
             for field_name in self._TEMPLATE_FIELDS:
                 arr = getattr(segment, field_name)
                 self._empty_templates[field_name] = (tuple(arr.shape[1:]), arr.dtype)
-        if not self._term_names and segment.potential_energy_by_term:
+            self._virial_measured = bool(segment.virial_measured)
+            self._pressure_measured = bool(segment.pressure_measured)
+        else:
+            self._virial_measured = bool(self._virial_measured) and bool(segment.virial_measured)
+            self._pressure_measured = bool(self._pressure_measured) and bool(
+                segment.pressure_measured
+            )
+        if self._retain_diagnostics and not self._term_names and segment.potential_energy_by_term:
             self._term_names = tuple(segment.potential_energy_by_term.keys())
             self._potential_energy_by_term_chunks = {name: [] for name in self._term_names}
             self._term_dtypes = {
@@ -6014,33 +6251,36 @@ class _NPTSegmentAccumulator:
                 segment.kinetic_energy,
                 retain=retain_diag,
             )
-            for name in self._term_names:
-                if name in segment.potential_energy_by_term:
-                    _record_diagnostic_value(
-                        self._potential_energy_by_term_chunks[name],
-                        segment.potential_energy_by_term[name],
-                        retain=retain_diag,
-                    )
+            if retain_diag:
+                for name in self._term_names:
+                    if name in segment.potential_energy_by_term:
+                        _record_diagnostic_value(
+                            self._potential_energy_by_term_chunks[name],
+                            segment.potential_energy_by_term[name],
+                            retain=True,
+                        )
             _record_diagnostic_value(
                 self._temperature_chunks,
                 segment.temperature,
                 retain=retain_diag,
             )
-            _record_diagnostic_value(
-                self._virial_tensor_chunks,
-                segment.virial_tensor,
-                retain=retain_diag,
-            )
-            _record_diagnostic_value(
-                self._pressure_tensor_chunks,
-                segment.pressure_tensor,
-                retain=retain_diag,
-            )
-            _record_diagnostic_value(
-                self._pressure_chunks,
-                segment.pressure,
-                retain=retain_diag,
-            )
+            if segment.virial_measured:
+                _record_diagnostic_value(
+                    self._virial_tensor_chunks,
+                    segment.virial_tensor,
+                    retain=retain_diag,
+                )
+            if segment.pressure_measured:
+                _record_diagnostic_value(
+                    self._pressure_tensor_chunks,
+                    segment.pressure_tensor,
+                    retain=retain_diag,
+                )
+                _record_diagnostic_value(
+                    self._pressure_chunks,
+                    segment.pressure,
+                    retain=retain_diag,
+                )
             _record_diagnostic_value(
                 self._pair_count_chunks,
                 segment.pair_count,
@@ -6087,15 +6327,60 @@ class _NPTSegmentAccumulator:
             self._kinetic_energy_chunks,
             "kinetic_energy",
         )
+        diagnostic_steps = self._concat_or_empty(
+            self._diagnostic_steps_chunks,
+            "diagnostic_steps",
+        )
+        n_diag = int(diagnostic_steps.shape[0])
+        virial_measured = bool(self._virial_measured)
+        pressure_measured = bool(self._pressure_measured)
+        _, virial_dtype = self._empty_templates["virial_tensor"]
+        _, pressure_tensor_dtype = self._empty_templates["pressure_tensor"]
+        _, pressure_dtype = self._empty_templates["pressure"]
+        shared_zero: mx.array | None = None
+        if not virial_measured or not pressure_measured:
+            shared_zero = _zero_scalar(virial_dtype)
+        if virial_measured:
+            virial_tensor = self._concat_or_empty(self._virial_tensor_chunks, "virial_tensor")
+        else:
+            virial_tensor = _broadcast_zero_series(
+                n_diag,
+                tail_shape=(3, 3),
+                dtype=virial_dtype,
+                zero_scalar=shared_zero,
+            )
+        if pressure_measured:
+            pressure_tensor = self._concat_or_empty(
+                self._pressure_tensor_chunks,
+                "pressure_tensor",
+            )
+            pressure = self._concat_or_empty(self._pressure_chunks, "pressure")
+        else:
+            pressure_tensor = _broadcast_zero_series(
+                n_diag,
+                tail_shape=(3, 3),
+                dtype=pressure_tensor_dtype,
+                zero_scalar=shared_zero if pressure_tensor_dtype == virial_dtype else None,
+            )
+            pressure = _broadcast_zero_series(
+                n_diag,
+                tail_shape=(),
+                dtype=pressure_dtype,
+                zero_scalar=shared_zero if pressure_dtype == virial_dtype else None,
+            )
         potential_energy_by_term: dict[str, mx.array] = {}
-        for name in self._term_names:
-            term_chunks = self._potential_energy_by_term_chunks[name]
-            if len(term_chunks) == 1:
-                potential_energy_by_term[name] = term_chunks[0]
-            elif term_chunks:
-                potential_energy_by_term[name] = mx.concatenate(term_chunks, axis=0)
-            else:
-                potential_energy_by_term[name] = mx.zeros((0,), dtype=self._term_dtypes[name])
+        if self._retain_diagnostics:
+            for name in self._term_names:
+                term_chunks = self._potential_energy_by_term_chunks[name]
+                if len(term_chunks) == 1:
+                    potential_energy_by_term[name] = term_chunks[0]
+                elif term_chunks:
+                    potential_energy_by_term[name] = mx.concatenate(term_chunks, axis=0)
+                else:
+                    potential_energy_by_term[name] = mx.zeros(
+                        (0,),
+                        dtype=self._term_dtypes[name],
+                    )
         return NVTResult(
             sampled_positions=self._concat_or_empty(
                 self._sampled_positions_chunks,
@@ -6113,10 +6398,7 @@ class _NPTSegmentAccumulator:
                 self._sampled_time_chunks,
                 "sampled_time",
             ),
-            diagnostic_steps=self._concat_or_empty(
-                self._diagnostic_steps_chunks,
-                "diagnostic_steps",
-            ),
+            diagnostic_steps=diagnostic_steps,
             diagnostic_time=self._concat_or_empty(
                 self._diagnostic_time_chunks,
                 "diagnostic_time",
@@ -6126,12 +6408,9 @@ class _NPTSegmentAccumulator:
             total_energy=potential_energy + kinetic_energy_values,
             potential_energy_by_term=potential_energy_by_term,
             temperature=self._concat_or_empty(self._temperature_chunks, "temperature"),
-            virial_tensor=self._concat_or_empty(self._virial_tensor_chunks, "virial_tensor"),
-            pressure_tensor=self._concat_or_empty(
-                self._pressure_tensor_chunks,
-                "pressure_tensor",
-            ),
-            pressure=self._concat_or_empty(self._pressure_chunks, "pressure"),
+            virial_tensor=virial_tensor,
+            pressure_tensor=pressure_tensor,
+            pressure=pressure,
             pair_count=self._concat_or_empty(self._pair_count_chunks, "pair_count"),
             rebuild_count=self._concat_or_empty(self._rebuild_count_chunks, "rebuild_count"),
             constraint_max_error=self._concat_or_empty(
@@ -6144,6 +6423,8 @@ class _NPTSegmentAccumulator:
             nonbonded_report=nonbonded_report,
             runtime_sync_report=runtime_sync_report,
             route_profile=self._latest_route_profile,
+            virial_measured=virial_measured,
+            pressure_measured=pressure_measured,
         )
 
     def finalize_cell_matrix(self) -> mx.array:
@@ -6171,8 +6452,12 @@ def _forward_npt_segment_events(
     segment: NVTResult,
     final_cell: Cell,
     last_forwarded_step_by_type: dict[str, int],
+    boundary_energy_by_term: dict[str, mx.array] | None = None,
+    emit_term_energy: bool | None = None,
 ) -> int:
     emitted_samples = 0
+    if emit_term_energy is None:
+        emit_term_energy = bool(segment.potential_energy_by_term or boundary_energy_by_term)
     for event in events:
         if event.step <= last_forwarded_step_by_type.get(event.event_type, -1):
             continue
@@ -6190,6 +6475,15 @@ def _forward_npt_segment_events(
                     cell=final_cell,
                 )
             elif event.event_type == "diagnostic" and segment.diagnostic_steps.shape[0] > 0:
+                if not emit_term_energy:
+                    term_payload: dict[str, mx.array] = {}
+                elif boundary_energy_by_term is not None:
+                    term_payload = dict(boundary_energy_by_term)
+                else:
+                    term_payload = {
+                        name: values[-1]
+                        for name, values in segment.potential_energy_by_term.items()
+                    }
                 forwarded = replace(
                     forwarded,
                     state=segment.final_state,
@@ -6198,13 +6492,14 @@ def _forward_npt_segment_events(
                     kinetic_energy=segment.kinetic_energy[-1],
                     total_energy=segment.total_energy[-1],
                     temperature=segment.temperature[-1],
-                    energy_by_term={
-                        name: values[-1]
-                        for name, values in segment.potential_energy_by_term.items()
-                    },
-                    virial_tensor=segment.virial_tensor[-1],
-                    pressure_tensor=segment.pressure_tensor[-1],
-                    pressure=segment.pressure[-1],
+                    energy_by_term=term_payload,
+                    virial_tensor=(
+                        segment.virial_tensor[-1] if segment.virial_measured else None
+                    ),
+                    pressure_tensor=(
+                        segment.pressure_tensor[-1] if segment.pressure_measured else None
+                    ),
+                    pressure=(segment.pressure[-1] if segment.pressure_measured else None),
                     pair_count=segment.pair_count[-1],
                     rebuild_count=segment.rebuild_count[-1],
                     constraint_max_error=segment.constraint_max_error[-1],
@@ -6228,6 +6523,7 @@ def _npt_production_with_final_barostat_state(
     barostat_topology: _PreparedBarostatTopology | None = None,
     update_sampled_frame: bool = True,
     update_diagnostic_frame: bool = True,
+    boundary_energy_by_term_out: dict[str, mx.array] | None = None,
 ) -> NVTResult:
     virtual_sites = config.virtual_sites
     eval_positions = _neighbor_evaluation_positions(
@@ -6273,14 +6569,17 @@ def _npt_production_with_final_barostat_state(
             nonbonded_report=updated_report,
         )
 
-    named_terms = _named_force_terms(force_terms)
-    pairs = _select_diagnostic_pairs(
-        neighbor_list,
-        force_terms,
-        cell=final_cell,
-        pressure_diagnostics=config.pressure_diagnostics,
+    include_components = bool(
+        config.retain_diagnostics or boundary_energy_by_term_out is not None
     )
     if config.pressure_diagnostics:
+        named_terms = _named_force_terms(force_terms)
+        pairs = _select_diagnostic_pairs(
+            neighbor_list,
+            force_terms,
+            cell=final_cell,
+            pressure_diagnostics=True,
+        )
         cutoff_strain_pairs = _diagnostic_cutoff_strain_pairs(
             neighbor_manager,
             neighbor_list,
@@ -6301,15 +6600,38 @@ def _npt_production_with_final_barostat_state(
             masses=final_state.masses,
             molecule_ids=molecule_ids,
             cutoff_strain_pairs=cutoff_strain_pairs,
+            include_components=include_components,
         )
-    else:
+    elif include_components:
+        named_terms = _named_force_terms(force_terms)
+        pairs = _select_diagnostic_pairs(
+            neighbor_list,
+            force_terms,
+            cell=final_cell,
+            pressure_diagnostics=False,
+        )
         potential_energy, _, energy_by_term = _energy_forces_by_term(
             final_state.positions,
             named_terms,
             cell=final_cell,
             pairs=pairs,
             virtual_sites=virtual_sites,
+            include_components=True,
         )
+        diagnostic_virial = None
+    else:
+        potential_energy_opt, _ = _evaluate_energy_forces_for_neighbor_list(
+            final_state.positions,
+            force_terms,
+            cell=final_cell,
+            neighbor_list=neighbor_list,
+            virtual_sites=virtual_sites,
+            need_energy=True,
+            need_forces=False,
+        )
+        assert potential_energy_opt is not None
+        potential_energy = potential_energy_opt
+        energy_by_term = {}
         diagnostic_virial = None
     kinetic_energy_value = kinetic_energy(
         final_state.velocities,
@@ -6332,27 +6654,56 @@ def _npt_production_with_final_barostat_state(
     kinetic_molecule_reduction = (
         None if barostat_topology is None else barostat_topology.reduction
     )
-    virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
-        diagnostic_virial,
-        final_state.positions,
-        final_state.velocities,
-        final_state.masses,
-        cell=final_cell,
-        kinetic_energy_scale=config.kinetic_energy_scale,
-        enabled=config.pressure_diagnostics,
-        molecule_ids=kinetic_molecule_ids,
-        molecule_reduction=kinetic_molecule_reduction,
-    )
+    if config.pressure_diagnostics:
+        virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
+            diagnostic_virial,
+            final_state.positions,
+            final_state.velocities,
+            final_state.masses,
+            cell=final_cell,
+            kinetic_energy_scale=config.kinetic_energy_scale,
+            enabled=True,
+            molecule_ids=kinetic_molecule_ids,
+            molecule_reduction=kinetic_molecule_reduction,
+        )
+    else:
+        virial, pressure_tensor_value, pressure_value = None, None, None
     constraint_error = (
         _zero_constraint_error(final_state.positions)
         if constraints is None
         else constraints.max_error(final_state.positions, final_cell)
     )
-    updated_terms = {
-        name: _replace_last_frame(values, energy_by_term[name])
-        for name, values in production.potential_energy_by_term.items()
-        if name in energy_by_term
-    }
+    if boundary_energy_by_term_out is not None:
+        boundary_energy_by_term_out.clear()
+        boundary_energy_by_term_out.update(energy_by_term)
+    if config.retain_diagnostics:
+        if production.potential_energy_by_term:
+            updated_terms = {
+                name: _replace_last_frame(values, energy_by_term[name])
+                for name, values in production.potential_energy_by_term.items()
+                if name in energy_by_term
+            }
+        elif production.diagnostic_steps.shape[0] == 1:
+            updated_terms = {name: energy[None] for name, energy in energy_by_term.items()}
+        else:
+            updated_terms = {}
+    else:
+        updated_terms = {}
+    updated_virial = (
+        _replace_last_frame(production.virial_tensor, virial)
+        if production.virial_measured and virial is not None
+        else production.virial_tensor
+    )
+    updated_pressure_tensor = (
+        _replace_last_frame(production.pressure_tensor, pressure_tensor_value)
+        if production.pressure_measured and pressure_tensor_value is not None
+        else production.pressure_tensor
+    )
+    updated_pressure = (
+        _replace_last_frame(production.pressure, pressure_value)
+        if production.pressure_measured and pressure_value is not None
+        else production.pressure
+    )
     pair_count = (
         _dense_pair_count(eval_positions) if neighbor_list is None else neighbor_list.pair_count
     )
@@ -6369,9 +6720,9 @@ def _npt_production_with_final_barostat_state(
         ),
         potential_energy_by_term=updated_terms,
         temperature=_replace_last_frame(production.temperature, temperature_value),
-        virial_tensor=_replace_last_frame(production.virial_tensor, virial),
-        pressure_tensor=_replace_last_frame(production.pressure_tensor, pressure_tensor_value),
-        pressure=_replace_last_frame(production.pressure, pressure_value),
+        virial_tensor=updated_virial,
+        pressure_tensor=updated_pressure_tensor,
+        pressure=updated_pressure,
         pair_count=_replace_last_frame(
             production.pair_count,
             mx.array(pair_count, dtype=mx.int32),

@@ -57,6 +57,7 @@ from mlx_atomistic.prep.runner import (
     _production_neighbor_manager,
     _protected_prepared_inputs,
     _resolve_run_neighbor_skin,
+    _trajectory_notice,
     _validate_output_paths,
     build_mlx_simulation_bundle,
     run_mlx,
@@ -315,13 +316,14 @@ def run_staged_protocol(
         reserved_dirs=staged_reserved_dirs or None,
     )
     npz_budget = None
-    if max_trajectory_bytes is not None and (npz_out is not None or dcd_out is not None):
+    if npz_out is not None or dcd_out is not None:
         npz_budget = _preflight_trajectory_outputs(
             max_trajectory_bytes=max_trajectory_bytes,
             n_atoms=prepared_system.atom_count,
             start_step=0,
             steps=config.production_steps,
             sample_interval=config.sample_interval,
+            diagnostic_interval=config.diagnostic_interval,
             has_cell=has_cell,
             dcd_requested=dcd_out is not None,
             npz_requested=npz_out is not None,
@@ -1340,7 +1342,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "prep":
         payload = _cmd_prep(args)
     elif args.command == "run":
-        payload = _cmd_run(args)
+        token = _trajectory_notice.set(sys.stderr)
+        try:
+            payload = _cmd_run(args)
+        finally:
+            _trajectory_notice.reset(token)
     elif args.command == "inspect":
         payload = _cmd_inspect(args)
     else:

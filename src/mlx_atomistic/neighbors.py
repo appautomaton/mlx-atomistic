@@ -256,19 +256,27 @@ def _effective_metal_md_cache_limit_bytes() -> int:
 
 
 @contextmanager
-def _bounded_metal_md_cache() -> Iterator[None]:
-    """Bound reusable Metal buffers for one MD execution and restore policy."""
+def _bounded_metal_md_cache(*, max_cache_bytes: int | None = None) -> Iterator[None]:
+    """Bound reusable Metal buffers without relaxing an enclosing session limit."""
 
-    if not _uses_metal_device():
+    if not _uses_metal_device() or (
+        _MLX_MD_CACHE_POLICY_ACTIVE.get() and max_cache_bytes is None
+    ):
         yield
         return
-    previous_limit = mx.set_cache_limit(_effective_metal_md_cache_limit_bytes())
+    limit = _effective_metal_md_cache_limit_bytes()
+    if max_cache_bytes is not None:
+        limit = min(limit, max_cache_bytes)
+    previous_limit = mx.set_cache_limit(limit)
+    if previous_limit < limit:
+        mx.set_cache_limit(previous_limit)
     token = _MLX_MD_CACHE_POLICY_ACTIVE.set(True)
     try:
         yield
     finally:
         _MLX_MD_CACHE_POLICY_ACTIVE.reset(token)
-        mx.set_cache_limit(previous_limit)
+        if previous_limit >= limit:
+            mx.set_cache_limit(previous_limit)
 
 
 @dataclass(frozen=True)
