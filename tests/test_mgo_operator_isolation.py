@@ -104,6 +104,45 @@ def test_pbe_pw92_f64_matches_finite_difference_and_mlx_energy():
         assert abs(fd - v_xc[idx]) < 5e-8
 
 
+@pytest.mark.parametrize(
+    ("amplitude", "floor"),
+    [(1.0, 1e-12), (1.0, 0.08), (0.0, 1e-12)],
+    ids=["varying", "floor", "uniform"],
+)
+def test_pbe_potential_matches_the_analytic_derivative_on_a_skew_cell(amplitude, floor):
+    iso._require_cpu_device()
+    # Every cell entry is exact in float32. No two axes or grid counts are equal.
+    matrix = np.array([[4.0, 0.0, 0.0], [1.25, 3.5, 0.0], [-0.75, 1.0, 3.75]])
+    shape = (6, 5, 4)
+    grid = RealSpaceGrid(shape, Cell(matrix))
+    dv = 4.0 * 3.5 * 3.75 / (6 * 5 * 4)
+    x, y, z = (2.0 * np.pi * i / n for i, n in zip(np.indices(shape), shape, strict=True))
+    exponent = 0.9 * np.cos(x + 0.4) + 0.7 * np.sin(y - 0.2) + 0.5 * np.cos(x + z - 0.7)
+    rho = 0.12 * np.exp(amplitude * (exponent + 0.3 * np.cos(2.0 * z)))
+    rho = rho.astype(np.float32).astype(np.float64)
+    below = rho < floor
+    assert np.abs(rho - floor).min() > 1e-5
+
+    vectors = iso._reciprocal_vectors_f64(matrix, shape)
+    _, expected, energy = iso._pbe_pw92_f64(rho, vectors, dv, density_floor=floor)
+    result = ProductionPBEExchangeCorrelation().evaluate(
+        mx.array(rho.astype(np.float32)), grid, density_floor=floor
+    )
+    potential = np.asarray(result.potential, dtype=np.float64)
+
+    assert float(result.total_energy) == pytest.approx(energy, rel=1e-6)
+    np.testing.assert_allclose(potential, expected, rtol=0.0, atol=2e-6)
+    # The energy does not depend on a density that stays below the floor.
+    assert below.any() == (floor > 1e-6)
+    np.testing.assert_array_equal(potential[below], 0.0)
+
+    if amplitude:
+        # Using cell columns as lattice vectors or dropping the gradient must be visible.
+        for wrong_vectors in (iso._reciprocal_vectors_f64(matrix.T, shape), 0.0 * vectors):
+            _, wrong, _ = iso._pbe_pw92_f64(rho, wrong_vectors, dv, density_floor=floor)
+            assert np.abs(potential - wrong).max() > 1e-3
+
+
 def test_double_float_matmul_uses_float32_and_beats_complex64_amplification():
     rng = np.random.default_rng(42)
     n_proj, n_g, n_bands = 5, 3072, 4
