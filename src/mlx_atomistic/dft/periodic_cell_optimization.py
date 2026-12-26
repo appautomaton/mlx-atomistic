@@ -37,6 +37,7 @@ from mlx_atomistic.dft.periodic_forces import PeriodicForceResult
 from mlx_atomistic.dft.periodic_optimization import (
     PeriodicGeometryOptimizationResult,
     _optimize_periodic_geometry_fixed_topology,
+    _wrap_positions,
 )
 from mlx_atomistic.dft.periodic_scf import (
     _run_periodic_scf_fixed_topology,
@@ -345,11 +346,13 @@ class _PeriodicCellController:
         force = None
         scf = initial_scf
         if self.config.relaxation_mode == "ions_and_cell":
-            coefficient_seed = (
-                None if initial_scf is None else initial_scf.continuation_coefficients
-            )
             if self.basis_integer_g is None:
                 raise _CellOptimizationFailure("cell trajectory basis is unavailable")
+            seed_density = (
+                density
+                if (initial_scf is None and self.config.ionic_config.reuse_scf_state)
+                else None
+            )
             ionic = _optimize_periodic_geometry_fixed_topology(
                 system,
                 cutoff_hartree=self.cutoff_hartree,
@@ -359,9 +362,10 @@ class _PeriodicCellController:
                 scf_config=self.scf_config,
                 xc_functional=self.xc_functional,
                 observer=self.observer,
-                initial_density=density,
-                initial_coefficients=coefficient_seed,
+                initial_density=seed_density,
+                initial_coefficients=None,
                 basis_integer_g=self.basis_integer_g,
+                initial_scf=initial_scf,
             )
             self.ionic_scf_evaluations += ionic.scf_evaluations
             self.scf_evaluations += ionic.scf_evaluations
@@ -472,6 +476,10 @@ class _PeriodicCellController:
             if candidate.grid.volume < self.config.minimum_volume_ratio * initial_volume:
                 alpha *= self.config.line_search_shrink
                 continue
+            if self.config.relaxation_mode == "ions_and_cell":
+                candidate = candidate.with_positions(
+                    _wrap_positions(candidate, candidate.positions)
+                )
             self.line_search_evaluations += 1
             try:
                 scf = self._run_scf(

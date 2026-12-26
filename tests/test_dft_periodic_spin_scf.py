@@ -268,3 +268,134 @@ def test_spin_scf_result_fails_closed_on_unpolarized_adapters_and_supports_volum
     assert dos.channels[0].expected_electron_count == pytest.approx(1.0, abs=1.0e-6)
     assert dos.channels[1].expected_electron_count == pytest.approx(0.0, abs=1.0e-12)
     assert dos.channels[1].fermi_level_hartree is None
+
+
+def test_spin_scf_paired_mesh_initial_coefficients_time_reversal_admission(monkeypatch):
+    import mlx.core as mx
+
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+    from mlx_atomistic.dft._periodic_models import _time_reversed_compact_values
+    from mlx_atomistic.dft.kpoints import (
+        _independent_pair,
+        admit_time_reversal_bases,
+        build_time_reversal_ownership,
+    )
+    from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)),
+        _hydrogen_gth(),
+    )
+    mesh = KPointMesh(
+        (
+            KPoint((-0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        )
+    )
+    spin_config = _bounded_config(spin=PeriodicCollinearSpinConfig())
+    baseline = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=spin_config,
+    )
+    assert baseline.converged
+
+    bases = tuple(
+        PlaneWaveBasis.from_reduced_kpoint(
+            system.grid, 2.5, point.vector, lane_label=f"seed:{index}"
+        )
+        for index, point in enumerate(mesh.points)
+    )
+    calls = 0
+    original_builder = scf_engine._periodic_nonlocal_operator
+
+    def counting_builder(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(scf_engine, "_periodic_nonlocal_operator", counting_builder)
+
+    # Non-time-reversal initial_coefficients demote the pair to independent in both channels.
+    vec0 = np.zeros((1, bases[0].active_count), dtype=np.complex64)
+    vec0[0, 0] = 1.0
+    vec1 = np.zeros((1, bases[1].active_count), dtype=np.complex64)
+    vec1[0, -1] = 1.0
+    demoted = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=spin_config,
+        initial_coefficients=[
+            bases[0]._layout.unpack_fresh(mx.array(vec0)),
+            bases[1]._layout.unpack_fresh(mx.array(vec1)),
+        ],
+    )
+    assert demoted.converged
+    assert demoted.time_reversal_ownership is not None
+    assert demoted.time_reversal_ownership.owned_indices == (0, 1)
+    assert calls == 2
+    assert all(
+        not point.eigen.is_time_reversal_view
+        for channel in demoted.spin_channels
+        for point in channel.kpoints
+    )
+    assert demoted.total_energy == pytest.approx(baseline.total_energy, abs=5.0e-3)
+    assert demoted.integrated_magnetization == pytest.approx(0.0, abs=2.0e-5)
+
+    # Time-reversal-symmetric initial_coefficients preserve reduction across both channels.
+    topology = admit_time_reversal_bases(build_time_reversal_ownership(mesh), bases)
+    perm = np.asarray(topology.entries[0].time_reversal_permutation)
+    owner_compact = bases[0]._orthonormalize_compact(mx.array(vec0))
+    partner_compact = _time_reversed_compact_values(owner_compact, perm)
+    calls = 0
+    preserved = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=spin_config,
+        initial_coefficients=[
+            bases[0]._layout.unpack_fresh(owner_compact),
+            bases[1]._layout.unpack_fresh(partner_compact),
+        ],
+    )
+    assert preserved.converged
+    assert preserved.time_reversal_ownership is not None
+    assert preserved.time_reversal_ownership.owned_indices == (0,)
+    assert calls == 1
+
+    # Genuinely divergent channel ownership still fails closed.
+    original_admit = scf_engine._admit_initial_time_reversal
+    invocation = 0
+
+    def divergent_admit(ownership, channel_bases, coeffs, *, n_bands):
+        nonlocal invocation
+        invocation += 1
+        admitted, states = original_admit(
+            ownership, channel_bases, coeffs, n_bands=n_bands
+        )
+        if invocation == 1:
+            updated = _independent_pair(
+                admitted, 0, "initial_coefficients_time_reversal_mismatch"
+            )
+            return updated, dict.fromkeys(updated.owned_indices)
+        return admitted, states
+
+    monkeypatch.setattr(scf_engine, "_admit_initial_time_reversal", divergent_admit)
+    with pytest.raises(
+        ValueError,
+        match="spin channels produced inconsistent time-reversal ownership",
+    ):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=2.5,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=spin_config,
+        )

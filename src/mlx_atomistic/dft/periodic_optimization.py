@@ -335,6 +335,75 @@ def _optimization_contract(
     }
 
 
+def _validate_initial_scf(
+    system: PeriodicDFTSystem,
+    initial_scf: PeriodicSCFResult,
+    *,
+    kpoint_mesh: KPointMesh,
+    scf_config: PeriodicSCFConfig,
+    basis_integer_g: Sequence[np.ndarray] | None,
+) -> None:
+    if not isinstance(initial_scf, PeriodicSCFResult):
+        raise TypeError("initial_scf must be PeriodicSCFResult")
+    if (
+        not initial_scf.converged
+        or not np.isfinite(initial_scf.total_energy)
+        or not np.isfinite(initial_scf.electron_count)
+        or abs(initial_scf.electron_count - system.electron_count) > 1.0e-4
+        or initial_scf.system_fingerprint != system.fingerprint
+        or initial_scf.density.shape != system.grid.shape
+    ):
+        raise ValueError("initial_scf must be a converged state for the exact system")
+    if (scf_config.spin is None) != (not initial_scf.spin_channels):
+        raise ValueError("initial_scf spin mode does not match scf_config")
+    kpoints = (
+        initial_scf.kpoints
+        if scf_config.spin is None
+        else initial_scf.spin_channels[0].kpoints
+    )
+    if len(kpoints) != len(kpoint_mesh.points):
+        raise ValueError("initial_scf k-point count does not match kpoint_mesh")
+    if basis_integer_g is not None and (
+        len(basis_integer_g) != len(kpoints)
+        or any(
+            not np.array_equal(
+                np.asarray(point.basis.active_integer_g, dtype=np.int32),
+                np.asarray(expected, dtype=np.int32),
+            )
+            for point, expected in zip(kpoints, basis_integer_g, strict=True)
+        )
+    ):
+        raise ValueError("initial_scf active integer-G topology does not match")
+
+
+def _evaluate_forces(
+    system: PeriodicDFTSystem,
+    result: PeriodicSCFResult,
+    *,
+    scf_wall_ms: float,
+    used_density: bool,
+    used_coefficients: bool,
+) -> _PeriodicEvaluation:
+    started = perf_counter()
+    try:
+        force = periodic_scf_forces(system, result)
+    except (FloatingPointError, RuntimeError, ValueError) as error:
+        raise _EvaluationFailure(f"periodic force evaluation failed: {error}") from error
+    force_wall_ms = (perf_counter() - started) * 1000.0
+    forces = np.asarray(force.forces, dtype=np.float64)
+    if forces.shape != system.positions.shape or not np.isfinite(forces).all():
+        raise _EvaluationFailure("periodic forces are malformed or non-finite")
+    return _PeriodicEvaluation(
+        system=system,
+        scf=result,
+        force=force,
+        scf_wall_ms=scf_wall_ms,
+        force_wall_ms=force_wall_ms,
+        used_density=used_density,
+        used_coefficients=used_coefficients,
+    )
+
+
 def _evaluate_geometry(
     system: PeriodicDFTSystem,
     *,
@@ -378,21 +447,10 @@ def _evaluate_geometry(
         or abs(result.electron_count - system.electron_count) > 1.0e-4
     ):
         raise _EvaluationFailure("periodic SCF result is unconverged or non-finite")
-    started = perf_counter()
-    try:
-        force = periodic_scf_forces(system, result)
-    except (FloatingPointError, RuntimeError, ValueError) as error:
-        raise _EvaluationFailure(f"periodic force evaluation failed: {error}") from error
-    force_wall_ms = (perf_counter() - started) * 1000.0
-    forces = np.asarray(force.forces, dtype=np.float64)
-    if forces.shape != system.positions.shape or not np.isfinite(forces).all():
-        raise _EvaluationFailure("periodic forces are malformed or non-finite")
-    return _PeriodicEvaluation(
-        system=system,
-        scf=result,
-        force=force,
+    return _evaluate_forces(
+        system,
+        result,
         scf_wall_ms=scf_wall_ms,
-        force_wall_ms=force_wall_ms,
         used_density=initial_density is not None,
         used_coefficients=initial_coefficients is not None,
     )
@@ -429,6 +487,7 @@ class _PeriodicGeometryController:
     resume_density: mx.array | None
     resume_coefficients: Sequence[mx.array] | None
     basis_integer_g: Sequence[np.ndarray] | None
+    initial_scf: PeriodicSCFResult | None = None
 
     @classmethod
     def create(
@@ -449,6 +508,7 @@ class _PeriodicGeometryController:
         checkpoint_step: int | None,
         resume_from: str | Path | None,
         provenance: Mapping[str, object] | None,
+        initial_scf: PeriodicSCFResult | None = None,
     ) -> _PeriodicGeometryController:
         contract = _optimization_contract(
             system,
@@ -461,6 +521,15 @@ class _PeriodicGeometryController:
         )
         if (checkpoint_to is None) != (checkpoint_step is None):
             raise ValueError("checkpoint_to and checkpoint_step must be supplied together")
+        if initial_scf is not None and (
+            initial_density is not None
+            or initial_coefficients is not None
+            or resume_from is not None
+        ):
+            raise ValueError(
+                "initial_scf is mutually exclusive with initial_density, "
+                "initial_coefficients, and resume_from"
+            )
         if (
             initial_density is not None or initial_coefficients is not None
         ) and resume_from is not None:
@@ -469,6 +538,14 @@ class _PeriodicGeometryController:
             initial_density is not None or initial_coefficients is not None
         ) and not config.reuse_scf_state:
             raise ValueError("initial electronic state requires reuse_scf_state=True")
+        if initial_scf is not None:
+            _validate_initial_scf(
+                system,
+                initial_scf,
+                kpoint_mesh=kpoint_mesh,
+                scf_config=scf_config,
+                basis_integer_g=basis_integer_g,
+            )
         if checkpoint_step is not None and (
             type(checkpoint_step) is not int
             or checkpoint_step <= 0
@@ -532,6 +609,7 @@ class _PeriodicGeometryController:
             resume_density=resume_density,
             resume_coefficients=resume_coefficients,
             basis_integer_g=basis_integer_g,
+            initial_scf=initial_scf,
         )
 
     def run(self) -> PeriodicGeometryOptimizationResult:
@@ -571,6 +649,19 @@ class _PeriodicGeometryController:
         return self._result()
 
     def _initialize(self) -> bool:
+        if self.initial_scf is not None:
+            try:
+                self.current = _evaluate_forces(
+                    self.initial_system,
+                    self.initial_scf,
+                    scf_wall_ms=0.0,
+                    used_density=False,
+                    used_coefficients=False,
+                )
+            except _EvaluationFailure as error:
+                self._stop("scf_failed", str(error))
+                return False
+            return True
         system = (
             self.initial_system.with_positions(
                 _wrap_positions(self.initial_system, self.initial_system.positions)
@@ -868,6 +959,7 @@ def _optimize_periodic_geometry_fixed_topology(
     initial_density: mx.array | None,
     initial_coefficients: Sequence[mx.array] | None,
     basis_integer_g: Sequence[np.ndarray],
+    initial_scf: PeriodicSCFResult | None = None,
 ) -> PeriodicGeometryOptimizationResult:
     """Compose fixed-cell ionic relaxation inside one cell-trajectory basis."""
 
@@ -887,4 +979,5 @@ def _optimize_periodic_geometry_fixed_topology(
         checkpoint_step=None,
         resume_from=None,
         provenance=None,
+        initial_scf=initial_scf,
     ).run()
