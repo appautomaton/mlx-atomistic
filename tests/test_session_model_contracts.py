@@ -1,0 +1,223 @@
+"""Checkpoint identity of built-in model terms.
+
+All models are tiny and random. Most cases only save and restore, so no model runs.
+"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Callable
+from dataclasses import replace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic._session import carry, model_contracts
+from mlx_atomistic._session.carry import force_terms_identity
+from mlx_atomistic.forcefields import HarmonicBondPotential
+from mlx_atomistic.mlip import MLIPForceTerm
+from mlx_atomistic.mlip_train import BehlerParrinelloConfig, BehlerParrinelloMLP
+from mlx_atomistic.mlmm import (
+    AceFFRespSoluteForceTerm,
+    AceFFSoluteForceTerm,
+    CovalentMLMMForceTerm,
+    LinkAtomSpec,
+)
+from mlx_atomistic.pet import PETForceTerm
+from mlx_atomistic.qc.dispersion import D3ForceTerm
+from mlx_atomistic.qc.excited_grad import CISForceTerm
+from mlx_atomistic.qc.grad import QCForceTerm
+from mlx_atomistic.qc.mol_ks_grad import KSForceTerm
+from mlx_atomistic.qc.mol_tda_grad import TDAForceTerm
+from mlx_atomistic.simulation import Simulation
+from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
+from mlx_atomistic.units import MDUnitSystem
+from tests.helpers.pet_synthetic import synthetic_weights
+from tests.helpers.tensornet2_numpy_oracle import (
+    make_synthetic_resp_fixture,
+    make_synthetic_tensornet2_fixture,
+)
+
+WATER = [8, 1, 1]
+POSITIONS = np.array(
+    [[0.0, 0.0, 0.1], [0.0, 0.8, -0.5], [0.0, -0.8, -0.5], [2.0, 0.0, 0.0], [3.0, 1.0, 0.0]],
+    dtype=np.float32,
+)
+
+
+def pet(numbers=WATER, *, seed=0, energy_scale=1.7, **options):
+    weights = synthetic_weights(seed)
+    config = replace(weights.config, neighbor_range=(8, 12))
+    weights = replace(weights, config=config, energy_scale=energy_scale)
+    return PETForceTerm(weights, numbers, **options)
+
+
+def aceff(numbers=WATER, *, seed=13, fixture=make_synthetic_tensornet2_fixture, **options):
+    raw, state = fixture(seed=seed)
+    config = TensorNet2Config.from_mapping(raw)
+    arrays = {name: mx.array(np.asarray(value, np.float32)) for name, value in state.items()}
+    weights = TensorNet2Weights.from_state_dict(arrays, config)
+    return AceFFForceTerm(weights, config, numbers, remove_ref_energy=True, **options)
+
+
+def solute(model=None, *, indices=(3, 0, 1), bonds=((3, 0), (3, 1)), **options):
+    return AceFFSoluteForceTerm(
+        model or aceff(),
+        indices,
+        bonds,
+        **{"atom_count": 5, "real_cutoff": 9.0, "units": MDUnitSystem(), **options},
+    )
+
+
+def resp_solute(charges=(0.4, 0.4, 0.5, -0.8, -0.5)):
+    return AceFFRespSoluteForceTerm(
+        aceff(fixture=make_synthetic_resp_fixture),
+        (3, 0, 1),
+        ((3, 0), (3, 1)),
+        atom_count=5,
+        real_cutoff=9.0,
+        units=MDUnitSystem(),
+        charges=charges,
+        alpha=0.25,
+        arm="control",
+    )
+
+
+def zero_model(positions, numbers):
+    return mx.array(0.0), mx.zeros_like(positions)
+
+
+def capped(model, *, bonds=((0, 1), (1, 2)), **options):
+    """Join atoms 0, 1 and 2 and one link hydrogen to a cluster of four atoms."""
+    link = LinkAtomSpec(q1_local=2, q1_global=2, m1_global=3, scale=0.7)
+    return CovalentMLMMForceTerm(
+        model, (0, 1, 2), (link,), atom_count=5, active_bonds=bonds, **options
+    )
+
+
+def mlip(*, active=(0, 1), **config):
+    settings = {"species": (1, 8), "cutoff": 4.0, "hidden_dims": (4,), "exact_fp32_metal": False}
+    model = BehlerParrinelloMLP(BehlerParrinelloConfig(**{**settings, **config}))
+    return MLIPForceTerm(model, WATER, 4.0, active_indices=active, periodic=False)
+
+
+CLUSTER = [8, 6, 6, 1]
+# Each pair differs in one input that the identity did not cover before.
+CHANGED: dict[str, tuple[Callable, Callable]] = {
+    "PET parameters": (pet, lambda: pet(seed=1)),
+    "PET output scale": (pet, lambda: pet(energy_scale=1.8)),
+    "PET neighbor target": (pet, lambda: pet(num_neighbors=9)),
+    "PET solver": (pet, lambda: pet(solver="upstream")),
+    "PET precision": (pet, lambda: pet(dtype=mx.float64)),
+    "PET active atoms": (pet, lambda: pet(active_indices=[0, 1])),
+    "PET boundary": (pet, lambda: pet(pbc=(True, True, False))),
+    "AceFF elements": (aceff, lambda: aceff([1, 8, 1])),
+    "solute elements": (solute, lambda: solute(aceff([1, 8, 1]))),
+    "solute parameters": (solute, lambda: solute(aceff(seed=14))),
+    "solute atoms": (solute, lambda: solute(indices=(3, 0, 2), bonds=((3, 0), (3, 2)))),
+    "solute bonds": (solute, lambda: solute(bonds=((3, 0), (0, 1)))),
+    "RESP solute charges": (resp_solute, lambda: resp_solute((0.5, 0.3, 0.5, -0.8, -0.5))),
+    "RESP environment": (resp_solute, lambda: resp_solute((0.4, 0.4, 0.6, -0.8, -0.6))),
+    "capped PET solver": (
+        lambda: capped(pet(CLUSTER)),
+        lambda: capped(pet(CLUSTER, solver="upstream")),
+    ),
+    "capped AceFF elements": (
+        lambda: capped(aceff(CLUSTER)),
+        lambda: capped(aceff([6, 8, 6, 1])),
+    ),
+    "capped QC charge": (
+        lambda: capped(QCForceTerm(CLUSTER, "sto-3g", charge=1)),
+        lambda: capped(QCForceTerm(CLUSTER, "sto-3g", charge=-1)),
+    ),
+    "capped callable elements": (
+        lambda: capped(zero_model, atomic_numbers=CLUSTER),
+        lambda: capped(zero_model, atomic_numbers=[6, 8, 6, 1]),
+    ),
+    "capped bonds": (
+        lambda: capped(pet(CLUSTER)),
+        lambda: capped(pet(CLUSTER), bonds=((0, 1), (0, 2))),
+    ),
+    "MLIP active atoms": (mlip, lambda: mlip(active=(0, 2))),
+    "MLIP settings": (mlip, lambda: mlip(cutoff_envelope="hard")),
+}
+
+
+def simulation(term, **options):
+    count = 5 if hasattr(term, "_atom_count") and term._atom_count == 5 else 3
+    positions = POSITIONS[:count]
+    return Simulation(positions, np.zeros_like(positions), force_terms=term, **options)
+
+
+def previous_identity(term, monkeypatch):
+    """Return the identity from public fields alone, as older versions store it."""
+    with monkeypatch.context() as patch:
+        patch.setattr(carry, "model_inputs", lambda value: None)
+        return force_terms_identity([term])
+
+
+@pytest.mark.parametrize("case", CHANGED)
+def test_changed_model_input_cannot_resume(case, monkeypatch):
+    build, build_changed = CHANGED[case]
+    term, changed = build(), build_changed()
+    assert previous_identity(term, monkeypatch) == previous_identity(changed, monkeypatch)
+
+    saved = simulation(term).checkpoint()
+    resumed = Simulation.from_checkpoint(saved, force_terms=build())
+    assert resumed.step == 0
+    with pytest.raises(ValueError, match="force-term parameters"):
+        Simulation.from_checkpoint(saved, force_terms=changed)
+
+
+def test_pet_resumes_after_a_run_and_steps_do_not_hash_the_model(monkeypatch):
+    live = simulation(pet())
+    with monkeypatch.context() as patch:
+        patch.setattr(carry, "model_inputs", lambda value: pytest.fail("hashed during a run"))
+        live.run(2)
+    assert live._carry.force_terms[0]._graphs.graph is not None
+    saved = live.checkpoint()
+    # The skin and an explicit list of all atoms describe the same model and system.
+    fresh = pet(skin=0.8, active_indices=[0, 1, 2])
+    assert Simulation.from_checkpoint(saved, force_terms=fresh).step == 2
+
+
+def test_mlip_identity_ignores_the_species_cache_of_the_model(monkeypatch):
+    fresh, used = mlip(), mlip()
+    used.energy_forces(mx.array(POSITIONS[:3]))
+    assert previous_identity(used, monkeypatch) != previous_identity(fresh, monkeypatch)
+    assert force_terms_identity([used]) == force_terms_identity([fresh])
+
+
+@pytest.mark.parametrize("term_type", [CISForceTerm, TDAForceTerm])
+def test_excited_state_identity_ignores_the_last_result(term_type, monkeypatch):
+    fresh, used = (term_type(["H", "H"], "sto-3g") for _ in range(2))
+    used.last_result = used.last_tracking = object()
+    assert force_terms_identity([used]) == force_terms_identity([fresh])
+    # Checkpoints of a term without a result stay valid.
+    assert force_terms_identity([fresh]) == previous_identity(fresh, monkeypatch)
+
+
+def test_identities_of_other_terms_are_unchanged(monkeypatch):
+    class Custom:
+        name = "custom"
+
+        def __init__(self):
+            self.scale, self.model, self._cache = 2.0, zero_model, [1.0]
+
+    terms = [
+        HarmonicBondPotential(bonds=[[0, 1]], k=[2.0], length=[1.0]),
+        D3ForceTerm(["O", "H", "H"], c6_model="legacy"),
+        D3ForceTerm(["O", "H", "H"]),
+        QCForceTerm(["O", "H", "H"], "sto-3g"),
+        KSForceTerm(["O", "H", "H"], "sto-3g"),
+        Custom(),
+    ]
+    for term in terms:
+        assert force_terms_identity([term]) == previous_identity(term, monkeypatch)
+
+
+def test_every_listed_model_class_exists():
+    for name in model_contracts._INPUTS:
+        module, _, cls = name.rpartition(".")
+        assert isinstance(getattr(importlib.import_module(module), cls), type), name
