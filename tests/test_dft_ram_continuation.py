@@ -77,12 +77,29 @@ def _unexpected(*_args, **_kwargs):
 
 @pytest.fixture
 def forbid_persistence(monkeypatch):
+    path_open = Path.open
+
+    def telemetry_only(path, mode="r", *args, **kwargs):
+        # Linux reports RAM and process identity through read-only kernel files.
+        counter = (
+            str(path) in {"/proc/meminfo", "/proc/self/cgroup", "/proc/self/mountinfo"}
+            or (path.match("/proc/*/stat") and path.parent.name.isdecimal())
+            or (
+                path.is_relative_to("/sys/fs/cgroup")
+                and path.name in {"memory.max", "memory.current"}
+            )
+        )
+        if not counter or mode not in {"r", "rt", "rb"} or ".." in path.parts:
+            pytest.fail(f"unexpected {mode!r} access to {path}")
+        return path_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", telemetry_only)
     for module, name in (
         (builtins, "open"),
-        (Path, "open"),
         (os, "open"),
         (checkpoint_codec, "_publish_checkpoint_state"),
         (checkpoint_codec, "load_periodic_scf_checkpoint"),
+        (checkpoint_codec, "_load_checkpoint_state"),
         (checkpoint_codec, "_npy_bytes"),
         (np, "save"),
         (np, "load"),
