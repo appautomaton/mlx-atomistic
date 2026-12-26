@@ -6,6 +6,7 @@ import csv
 import io
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
@@ -23,6 +24,7 @@ from mlx_atomistic.io import (
     save_simulation_checkpoint,
 )
 from mlx_atomistic.md import MonteCarloBarostat, ReporterEvent
+from mlx_atomistic.prep.runner import _preflight_trajectory_outputs
 from mlx_atomistic.simulation import Simulation
 
 
@@ -81,6 +83,105 @@ def test_jsonl_nonfinite_scalars_are_null_including_term_energies():
     row = json.loads(stream.getvalue(), parse_constant=pytest.fail)
     assert row["time"] is row["temperature"] is None
     assert row["energy_by_term"] == {"bad": None, "zero": 0.0}
+
+
+@pytest.mark.parametrize("fmt", ["csv", "jsonl"])
+def test_log_append_requires_final_newline_with_bounded_reads(fmt):
+    class CheckedLog(io.StringIO):
+        def read(self, size=-1):
+            assert size == 1
+            return super().read(size)
+
+        def readline(self, size=-1):
+            assert 0 < size <= 256
+            return super().readline(size)
+
+    source = io.StringIO()
+    with ScalarLogReporter(source, file_format=fmt) as log:
+        log(_event(0))
+    original = source.getvalue().rstrip("\r\n")
+    stream = CheckedLog(original)
+    with (
+        ScalarLogReporter(stream, append=True, file_format=fmt) as log,
+        pytest.raises(ValueError, match="final newline"),
+    ):
+        log(_event(1))
+    assert stream.getvalue() == original and log.record_count == 0
+    stream = CheckedLog(original + "\n")
+    with ScalarLogReporter(stream, append=True, file_format=fmt) as log:
+        log(_event(1))
+    assert len(stream.getvalue().splitlines()) == (3 if fmt == "csv" else 2)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"dt": 1e-60},
+        {"dt": 1e60},
+        {"dt": True},
+        {"istart": -(2**31) - 1},
+        {"nsavc": 2**31},
+        {"nsavc": 1.5},
+        {"n_atoms": 2**29},
+    ],
+)
+def test_dcd_header_limits_are_checked_before_writing(options):
+    stream = io.BytesIO()
+    with pytest.raises(ValueError):
+        StreamingDCDReporter(stream, **options)
+    assert not stream.getvalue()
+
+
+def test_dcd_bad_first_frame_does_not_truncate_existing_path(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("DCD writer touched the target before validating the first frame")
+
+    monkeypatch.setattr(Path, "mkdir", forbidden)
+    monkeypatch.setattr(Path, "open", forbidden)
+    coords = np.zeros((2, 3), dtype=np.float32)
+    with StreamingDCDReporter(Path("existing.dcd")) as writer:
+        for step in (2**31, np.uint64(2**63), 0.25, True):
+            with pytest.raises(ValueError, match="step"):
+                writer.write_frame(coords, step=step)
+        with pytest.raises(ValueError, match="real numeric"):
+            writer.write_frame(coords.astype(complex))
+        with pytest.raises(ValueError, match="finite"):
+            writer.write_frame(np.full_like(coords, 1e100, dtype=np.float64))
+        assert writer.frame_count == 0
+
+
+def test_dcd_signed_overflow_preserves_last_representable_frame():
+    maximum = 2**31 - 1
+    stream = io.BytesIO()
+    coords = np.zeros((2, 3), dtype=np.float32)
+    with StreamingDCDReporter(stream, nsavc=1, flush_interval=1) as writer:
+        writer.write_frame(coords, step=np.int64(maximum))
+        previous = stream.getvalue()
+        for step in (None, maximum + 1):
+            with pytest.raises(ValueError, match="32-bit"):
+                writer.write_frame(coords, step=step)
+            assert stream.getvalue() == previous and writer.frame_count == 1
+    stream.seek(0)
+    assert read_dcd_frames(stream).nstep == maximum
+    with StreamingDCDReporter(io.BytesIO()) as writer:
+        writer.write_frame(coords, step=-1)
+        with pytest.raises(ValueError, match="nsavc"):
+            writer.write_frame(coords, step=maximum)
+
+
+def test_dcd_range_is_checked_for_the_whole_requested_segment():
+    with pytest.raises(ValueError, match="final step"):
+        _preflight_trajectory_outputs(
+            n_atoms=2,
+            start_step=2**31 - 1,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            has_cell=False,
+            dcd_requested=True,
+            npz_requested=False,
+            max_trajectory_bytes=None,
+        )
 
 
 def test_live_and_retained_dcd_reject_unrepresentable_box_before_header():

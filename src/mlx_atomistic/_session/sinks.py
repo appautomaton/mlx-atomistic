@@ -24,6 +24,7 @@ from mlx_atomistic.io import (
     _atomic_binary_writer,
     _encode_npz_json,
     _simulation_checkpoint_payload,
+    _validate_dcd_schedule,
 )
 
 
@@ -70,6 +71,13 @@ def export_dcd(
     nsavc = frame_store.uniform_step_stride()
     if nsavc is None and frame_store.retained_count > 1:
         raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
+    assert first_step is not None
+    _validate_dcd_schedule(
+        n_atoms=frame_store.n_atoms,
+        istart=first_step,
+        nsavc=nsavc or 1,
+        n_frames=frame_store.retained_count,
+    )
     output = (
         nullcontext(target) if hasattr(target, "write") else _atomic_binary_writer(Path(target))
     )
@@ -79,7 +87,7 @@ def export_dcd(
         cell=default_cell,
         n_atoms=frame_store.n_atoms,
         has_unit_cell=has_cell,
-        istart=0 if first_step is None else first_step,
+        istart=first_step,
         nsavc=nsavc or 1,
     ) as writer:
         for pos_chunk, _, cell_chunk, step_chunk, _ in frame_store.iter_chunk_views():

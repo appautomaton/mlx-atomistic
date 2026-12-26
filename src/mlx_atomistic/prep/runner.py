@@ -47,6 +47,7 @@ from mlx_atomistic.io import (
     StreamingDCDReporter,
     TrajectoryRecord,
     _cell_payload,
+    _validate_dcd_schedule,
     load_npz_trajectory,
     load_simulation_checkpoint,
     save_npz_trajectory,
@@ -1693,6 +1694,9 @@ def _preflight_trajectory_outputs(
                 n_frames > 3 and dcd_stride != sample_interval
             ):
                 raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
+        _validate_dcd_schedule(
+            n_atoms=n_atoms, istart=start_step, nsavc=dcd_stride, n_frames=n_frames
+        )
         dcd_bytes = estimate_export_bytes(
             "dcd",
             n_atoms=n_atoms,

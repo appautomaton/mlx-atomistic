@@ -886,6 +886,27 @@ _DCD_HEADER_BYTES = 84
 _DCD_CHARMM_VERSION = 24
 _DCD_UNIT_CELL_BYTES = 48
 _DCD_TITLE_LINE_BYTES = 80
+_DCD_INT_MAX = 2**31 - 1
+
+
+def _dcd_int(
+    value: int, field: str, *, minimum: int = -(2**31), maximum: int = _DCD_INT_MAX
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"DCD {field} must be an integer")
+    value = int(value)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"DCD {field} must fit the signed 32-bit format ({minimum}..{maximum})")
+    return value
+
+
+def _validate_dcd_schedule(*, n_atoms: int, istart: int, nsavc: int, n_frames: int) -> None:
+    """Check both header endpoints and the per-axis Fortran record length."""
+    _dcd_int(n_atoms, "n_atoms", minimum=1, maximum=_DCD_INT_MAX // 4)
+    start = _dcd_int(istart, "istart")
+    stride = _dcd_int(nsavc, "nsavc", minimum=1)
+    count = _dcd_int(n_frames, "frame count", minimum=1)
+    _dcd_int(start + (count - 1) * stride, "final step")
 
 
 @dataclass(frozen=True)
@@ -1033,17 +1054,20 @@ class StreamingDCDReporter:
                 is not positive.
         """
 
-        if not np.isfinite(dt) or dt <= 0.0:
-            msg = "dt must be finite and positive"
+        if (
+            isinstance(dt, bool)
+            or not isinstance(dt, (float, int, np.floating, np.integer))
+            or not 0.0 < dt <= float(np.finfo(np.float32).max)
+            or np.float32(dt) == 0
+        ):
+            msg = "dt must be finite and positive in the DCD float32 header"
             raise ValueError(msg)
-        if flush_interval < 1:
+        if (
+            isinstance(flush_interval, bool)
+            or not isinstance(flush_interval, (int, np.integer))
+            or flush_interval < 1
+        ):
             msg = "flush_interval must be a positive integer"
-            raise ValueError(msg)
-        if n_atoms is not None and n_atoms <= 0:
-            msg = "n_atoms must be positive when provided"
-            raise ValueError(msg)
-        if nsavc is not None and nsavc <= 0:
-            msg = "nsavc must be positive when provided"
             raise ValueError(msg)
         self._stream: BinaryIO | None = path if hasattr(path, "write") else None
         self._owns_handle = self._stream is None
@@ -1052,10 +1076,14 @@ class StreamingDCDReporter:
         self._default_cell = cell
         self._title = str(title)
         self._flush_interval = int(flush_interval)
-        self._n_atoms = None if n_atoms is None else int(n_atoms)
+        self._n_atoms = (
+            None
+            if n_atoms is None
+            else _dcd_int(n_atoms, "n_atoms", minimum=1, maximum=_DCD_INT_MAX // 4)
+        )
         self._has_unit_cell = has_unit_cell
-        self._istart = None if istart is None else int(istart)
-        self._nsavc = None if nsavc is None else int(nsavc)
+        self._istart = None if istart is None else _dcd_int(istart, "istart")
+        self._nsavc = None if nsavc is None else _dcd_int(nsavc, "nsavc", minimum=1)
         self._frame_count = 0
         self._header_dirty = False
         self._handle: BinaryIO | None = None
@@ -1107,12 +1135,6 @@ class StreamingDCDReporter:
         has_unit_cell: bool,
         istart: int,
     ) -> None:
-        if self._stream is not None:
-            handle = self._stream
-        else:
-            assert self._path is not None
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            handle = self._path.open("w+b")
         nsavc = 1 if self._nsavc is None else self._nsavc
         header = struct.pack(
             "<i4s9if10ii",
@@ -1140,8 +1162,6 @@ class StreamingDCDReporter:
             _DCD_CHARMM_VERSION,
             _DCD_HEADER_BYTES,
         )
-        handle.write(header)
-
         raw_lines = [line for line in self._title.splitlines() if line] or [
             "Created by mlx_atomistic StreamingDCDReporter"
         ]
@@ -1152,13 +1172,22 @@ class StreamingDCDReporter:
             )
             for line in raw_lines
         ]
-        title_payload_bytes = 4 + _DCD_TITLE_LINE_BYTES * len(encoded_lines)
-        handle.write(struct.pack("<ii", title_payload_bytes, len(encoded_lines)))
+        title_payload_bytes = _dcd_int(4 + _DCD_TITLE_LINE_BYTES * len(encoded_lines), "title size")
+        title_header = struct.pack("<ii", title_payload_bytes, len(encoded_lines))
+        tail = struct.pack("<4i", title_payload_bytes, 4, n_atoms, 4)
+        # A live trajectory is visible immediately. Pack every header field before
+        # opening an existing path in truncating mode.
+        if self._stream is not None:
+            handle = self._stream
+        else:
+            assert self._path is not None
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self._path.open("w+b")
+        handle.write(header)
+        handle.write(title_header)
         for line_bytes in encoded_lines:
             handle.write(line_bytes)
-        handle.write(struct.pack("<i", title_payload_bytes))
-
-        handle.write(struct.pack("<iii", 4, int(n_atoms), 4))
+        handle.write(tail)
         handle.flush()
         self._handle = handle
 
@@ -1199,15 +1228,16 @@ class StreamingDCDReporter:
         if self._closed:
             msg = "cannot write to a closed StreamingDCDReporter"
             raise ValueError(msg)
-        coords = np.asarray(positions, dtype="<f4")
+        coords = np.asarray(positions)
         if coords.ndim != 2 or coords.shape[1] != 3 or coords.shape[0] <= 0:
             msg = "positions must have shape (n_atoms, 3) with n_atoms > 0"
             raise ValueError(msg)
-        if not np.all(np.isfinite(coords)):
-            msg = "positions written to DCD must be finite"
-            raise ValueError(msg)
+        if coords.dtype.kind not in "iuf":
+            raise ValueError("DCD positions must be real numeric coordinates")
 
         # A DCD has no per-frame timestamps. Validate before opening or appending.
+        if step is not None:
+            step = _dcd_int(step, "step")
         stride = self._nsavc or 1
         if step is not None and self._istart is not None:
             if self._frame_count == 1 and self._nsavc is None:
@@ -1215,13 +1245,24 @@ class StreamingDCDReporter:
             if stride <= 0 or int(step) != self._istart + self._frame_count * stride:
                 raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
 
+        n_atoms = int(coords.shape[0])
+        _validate_dcd_schedule(
+            n_atoms=n_atoms,
+            istart=self._istart if self._istart is not None else (step or 0),
+            nsavc=stride,
+            n_frames=self._frame_count + 1,
+        )
+        with np.errstate(over="ignore"):
+            coords = np.asarray(coords, dtype="<f4")
+        if not np.all(np.isfinite(coords)):
+            raise ValueError("positions written to DCD must be finite in float32")
+
         frame_cell = cell if cell is not None else self._default_cell
         unit_cell = (
             None
             if frame_cell is None or self._has_unit_cell is False
             else _dcd_unit_cell_parameters(frame_cell)
         )
-        n_atoms = int(coords.shape[0])
         if self._handle is None:
             if self._n_atoms is not None and self._n_atoms != n_atoms:
                 msg = f"expected {self._n_atoms} atoms for DCD stream, got {n_atoms}"
@@ -1288,7 +1329,7 @@ class StreamingDCDReporter:
         self.write_frame(
             event.state.positions,
             cell=event.cell,
-            step=int(event.step),
+            step=event.step,
         )
 
     def flush(self) -> None:
@@ -1461,6 +1502,30 @@ def _json_log_value(value: Any) -> Any:
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
+def _prepare_log_append(stream: TextIO, fields: tuple[str, ...] | None) -> bool:
+    """Check one tail character and the optional CSV header. Return whether empty."""
+    if not stream.seekable():
+        raise ValueError("append=True requires a seekable scalar log stream")
+    end = stream.seek(0, os.SEEK_END)
+    if end == 0:
+        return True
+    if not stream.readable():
+        raise ValueError("appending to a nonempty scalar log requires a readable stream")
+    try:
+        stream.seek(end - 1)
+        if stream.read(1) != "\n":
+            raise ValueError("cannot append to a scalar log missing its final newline")
+        if fields is not None:
+            stream.seek(0)
+            expected = ",".join(fields)
+            header = stream.readline(len(expected) + 2)
+            if header not in (expected + "\n", expected + "\r\n"):
+                raise ValueError("existing CSV header does not match requested fields")
+    finally:
+        stream.seek(0, os.SEEK_END)
+    return False
+
+
 class ScalarLogReporter:
     """Stream scalar thermodynamic diagnostics incrementally to CSV or JSONL.
 
@@ -1608,43 +1673,24 @@ class ScalarLogReporter:
     def _ensure_open(self) -> None:
         if self._handle is not None:
             return
-        write_header = True
         if self._stream is not None:
-            if self._append and self._stream.seekable():
-                self._stream.seek(0, os.SEEK_END)
-                write_header = self._stream.tell() == 0
-            elif self._append and self._format == "csv":
-                raise ValueError("append=True requires a seekable CSV stream")
-            self._handle = self._stream
+            handle = self._stream
         else:
             assert self._path is not None
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            if self._append and self._path.exists() and self._path.stat().st_size > 0:
-                write_header = False
-            mode = "w"
-            if self._append:
-                mode = "a+" if self._format == "csv" else "a"
-            newline = "" if self._format == "csv" else None
-            self._handle = self._path.open(mode, encoding="utf-8", newline=newline)
-        if self._format == "csv":
-            fields = (
-                ("stage", *self.CSV_FIELDS) if self._include_stage else self.CSV_FIELDS
+            mode = "a+" if self._append else "w"
+            handle = self._path.open(mode, encoding="utf-8", newline="")
+        fields = ("stage", *self.CSV_FIELDS) if self._include_stage else self.CSV_FIELDS
+        try:
+            write_header = not self._append or _prepare_log_append(
+                handle, fields if self._format == "csv" else None
             )
-            if not write_header:
-                try:
-                    if not self._handle.readable():
-                        raise ValueError("appending to a nonempty CSV requires a readable stream")
-                    self._handle.seek(0)
-                    expected = ",".join(fields)
-                    header = self._handle.readline(len(expected) + 2)
-                    self._handle.seek(0, os.SEEK_END)
-                    if header not in (expected + "\n", expected + "\r\n"):
-                        raise ValueError("existing CSV header does not match requested fields")
-                except Exception:
-                    if self._owns_handle:
-                        self._handle.close()
-                    self._handle = None
-                    raise
+        except Exception:
+            if self._owns_handle:
+                handle.close()
+            raise
+        self._handle = handle
+        if self._format == "csv":
             self._csv_writer = csv.DictWriter(
                 self._handle,
                 fieldnames=list(fields),
