@@ -6,6 +6,19 @@ solver or a passing fixture establishes only the behavior tested.
 See [validation and performance](./validation-and-performance.md) for
 measurements and [runtime boundaries](./runtime-boundaries.md) for scope.
 
+## Calculation state and reuse
+
+`source` These changes describe what can be reused and where it remains valid.
+
+| Delivery | Capability | Limit |
+| --- | --- | --- |
+| [#179](https://github.com/appautomaton/mlx-atomistic/pull/179) | [MD sessions](./production-md.md#interactive-in-memory-simulation-runtime) continue with live integrator state and bounded retention. Outputs are opt-in. | Recovery after process exit needs a durable checkpoint. |
+| [#185](https://github.com/appautomaton/mlx-atomistic/pull/185) | Bound retained frames and diagnostics and stream requested XTC output. | A frame budget excludes the solver workspace and device caches. |
+| [#184](https://github.com/appautomaton/mlx-atomistic/pull/184) | [Local readers](./md-shared-memory.md) borrow samples from a bounded shared ring. The publisher copies each selected array into its slot once, independent of reader count. | Only the owning process can continue the live calculation. Readers must release each slot before reuse. |
+| [#180](https://github.com/appautomaton/mlx-atomistic/pull/180) | Reuse vacuum density-fitting factors when changing external point charges at fixed geometry. | Recompute the field-dependent potential and electronic state. A new geometry needs new factors. |
+| [#181](https://github.com/appautomaton/mlx-atomistic/pull/181) | Pause periodic PBE in memory and continue with solver history. Limit snapshot arrays and retain a bounded tail of diagnostic events. | The handle belongs to one process. Its array budget excludes other live allocations. |
+| [#177](https://github.com/appautomaton/mlx-atomistic/pull/177) and [#182](https://github.com/appautomaton/mlx-atomistic/pull/182) | Transport reference amplitudes between orbital frames and check reference identity for excited-state gradients. | Near-degenerate states can still require joint subspace tracking. |
+
 ## Molecular quantum chemistry
 
 `source` Each entry links to a merged change and describes the limits of

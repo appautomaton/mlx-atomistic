@@ -272,6 +272,18 @@ needs a case that actually evaluates that kernel on the selected field.
 For a change to the handoff, also check how often the field is packed or
 read back. Unified memory still allows copies and synchronization stalls.
 
+For a daily comparison on a shared machine, use the same inputs and
+precision policy for both variants. Change one factor. Compare the result
+first, then the work done. For example, changing only a point-charge field
+should require no new three-center integral build. A single clock reading
+cannot establish that property.
+
+Low Power Mode is suitable for a local development baseline. Record the
+power mode, device, input dimensions, precision, actual dispatch and timed
+region. Use one CPU math thread for small reference probes and serialize
+GPU probes. Stop after a discriminating case passes. Reserve full sweeps
+and calibration for the separate conditions below.
+
 Keep daily probes to seconds and label timing `dev-qualitative` with
 `calibration_eligible=false`. If the smallest representative case exceeds
 the development budget, record the unverified route and defer its timing.
