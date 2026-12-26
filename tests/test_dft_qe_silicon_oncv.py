@@ -42,6 +42,7 @@ KPOINT_LINES = "\n".join(
 )
 
 FUNCTIONAL = "     Exchange-correlation= PBE"
+SECOND_SITE = "2        Si     tau(   2) = (   0.3535534"
 
 # The layout, lattice rows and atom rows follow a real QE diamond-cell output.
 # QE prints the functional twice because the rendered input sets input_dft.
@@ -308,9 +309,15 @@ def test_native_stress_is_minus_the_strain_derivative_for_the_strained_case():
         ("k points=    64", "k points=    10", "k-point count or occupations"),
         ("k points=    64", "k points=    64  gaussian smearing", "k-point count or occupations"),
         ("k(    1) = (  -0.3750000", "k(    1) = (   0.0000000", "k points"),
+        ("k(    2)", "k(    1)", "k points"),
         ("7.247845", "7.732372", "lattice scale"),
         ("a(3) = (   0.707107", "a(3) = (  -0.707107", "cell"),
+        ("a(2) =", "a(1) =", "cell"),
         ("tau(   2) = (   0.3535534", "tau(   2) = (   0.3621767", "positions"),
+        ("tau(   2) = (   0.3535534", "tau(   1) = (   0.3535534", "positions"),
+        (SECOND_SITE, SECOND_SITE.replace("2        Si", "1        Si"), "positions"),
+        (SECOND_SITE, SECOND_SITE.replace("Si", "C "), "species"),
+        (SECOND_SITE, f"3  C  tau(   3) = ( 0.1 0.1 0.1 )\n{SECOND_SITE}", "species, positions"),
     ],
 )
 def test_output_from_another_calculation_is_refused(old, new, name):
@@ -385,6 +392,10 @@ def test_only_one_finished_single_point_job_is_accepted(output, message):
     [
         # QE prints this with scf_must_converge = .false. after the last allowed iteration.
         ("<          1.0E-13 Ry", "<       0.00031000 Ry", "did not converge"),
+        ("<          1.0E-13 Ry", "<         -1.0E-13 Ry", "did not converge"),
+        ("<          1.0E-13 Ry", "<       -1.0E+999 Ry", "scf accuracy"),
+        ("threshold =      1.0E-12", "threshold =     1.0E+999", "convergence threshold"),
+        ("achieved in   9 iterations", "achieved in   0 iterations", "did not converge"),
         ("     estimated scf accuracy    <          1.0E-13 Ry\n", "", "scf accuracy"),
         ("<          1.0E-13 Ry", "<              NaN Ry", "scf accuracy"),
         ("     convergence has been achieved in   9 iterations\n", "", "convergence is missing"),
@@ -399,6 +410,15 @@ def test_a_damaged_or_unconverged_job_is_refused(old, new, message):
     assert REFERENCE_OUTPUT.count(old) == 1
     with pytest.raises(ValueError, match=message):
         QE.parse_qe_output(REFERENCE_OUTPUT.replace(old, new), atom_count=2)
+
+
+def test_fortran_exponents_are_read_and_a_zero_threshold_is_refused():
+    assert REFERENCE_OUTPUT.count("1.0E-1") == 2
+    fortran = REFERENCE_OUTPUT.replace("1.0E-1", "1.0D-1")
+    expected = QE.parse_silicon_oncv_output(REFERENCE_OUTPUT, case_id="reference")
+    assert QE.parse_silicon_oncv_output(fortran, case_id="reference") == expected
+    with pytest.raises(ValueError, match="did not converge"):
+        QE.parse_qe_output(REFERENCE_OUTPUT.replace("1.0E-1", "0.0E-1"), atom_count=2)
 
 
 def test_only_the_complete_total_stress_block_is_accepted():

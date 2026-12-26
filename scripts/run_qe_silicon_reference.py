@@ -299,8 +299,8 @@ def _job_lines(output: str) -> dict[str, re.Match[str]]:
 
 def _printed_number(text: str, name: str, unit: str = "") -> float:
     match = re.fullmatch(rf"\s*({_NUMBER})\s*{unit}\s*", text)
-    if match is None:
-        raise ValueError(f"QE {name} is not a number")
+    if match is None or not math.isfinite(_float(match[1])):
+        raise ValueError(f"QE {name} is not a finite number")
     return _float(match[1])
 
 
@@ -346,8 +346,10 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
     if len(accuracies) != 1:
         raise ValueError("QE final scf accuracy is missing")
     accuracy = _printed_number(accuracies[0], "final scf accuracy", "Ry")
+    threshold = _printed_number(job["convergence threshold"][1], "convergence threshold")
+    iterations = int(job["SCF convergence"][1])
     # With scf_must_converge = .false. QE reports convergence after any last iteration.
-    if accuracy > _printed_number(job["convergence threshold"][1], "convergence threshold"):
+    if not (0.0 <= accuracy <= threshold and threshold > 0.0 and iterations > 0):
         raise ValueError("QE SCF did not converge to its own threshold")
 
     vector = r"\s+".join([f"({_NUMBER})"] * 3)
@@ -376,7 +378,7 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         "qe_version": job["version"][1],
         "converged": True,
         "complete": True,
-        "iterations": int(job["SCF convergence"][1]),
+        "iterations": iterations,
         "estimated_scf_accuracy_rydberg": accuracy,
         "total_energy_hartree": energy_hartree,
         "forces_hartree_per_bohr": forces_hartree_per_bohr.tolist(),
@@ -407,8 +409,14 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
     alat = float(np.linalg.norm(case.cell_bohr[0]))
     ecutwfc = CUTOFF_HARTREE / RYDBERG_TO_HARTREE
     vector = rf"\(\s*({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)"
+    # The expected rows start with the numbers that QE prints for sites, axes and k points.
     # QE weights sum to 2 without spin polarization. The native weights sum to 1.
-    kpoints = [(*point.vector, 2.0 * point.weight) for point in silicon_oncv_kpoint_mesh().points]
+    kpoints = [
+        (index, *point.vector, 2.0 * point.weight)
+        for index, point in enumerate(silicon_oncv_kpoint_mesh().points, start=1)
+    ]
+    axes = [(index, *row) for index, row in enumerate(case.cell_bohr / alat, start=1)]
+    sites = [(index, index, *row) for index, row in enumerate(case.positions_bohr / alat, start=1)]
     # Tolerances cover the printed digits only. Exact values use zero.
     checks = (
         ("atom count", r"atoms/cell\s*=\s*(\d+)", 2, 0.0),
@@ -437,13 +445,13 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
         ),
         (
             "k points",
-            rf"\bk\(\s*\d+\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
+            rf"\bk\(\s*(\d+)\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
             kpoints,
             1e-7,
         ),
         ("lattice scale", rf"celldm\(1\)\s*=\s*({_NUMBER})", alat, 1e-6),
-        ("cell", rf"\ba\(\d\)\s*=\s*{vector}", case.cell_bohr / alat, 1e-6),
-        ("positions", rf"\btau\(\s*\d+\)\s*=\s*{vector}", case.positions_bohr / alat, 1e-7),
+        ("cell", rf"\ba\((\d)\)\s*=\s*{vector}", axes, 1e-6),
+        ("positions", rf"(\d+)\s+\S+\s+tau\(\s*(\d+)\)\s*=\s*{vector}", sites, 1e-7),
     )
     mismatches = []
     if re.findall(r"MD5 check sum:\s*([0-9a-f]{32})", output) != [UPF_MD5]:
@@ -458,9 +466,11 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
         "positions": output.partition("cryst. coord.")[0],
         "k points": output.rpartition("cryst. coord.")[2],
     }
+    if re.findall(r"(\S+)\s+tau\(", sections["positions"]) != ["Si", "Si"]:
+        mismatches.append("species")
     for name, pattern, expected, tolerance in checks:
         matches = re.findall(pattern, sections.get(name, output))
-        found = np.asarray(matches, dtype=np.float64).ravel()
+        found = np.asarray([_float(value) for value in np.ravel(matches)])
         target = np.asarray(expected, dtype=np.float64).ravel()
         if found.shape != target.shape or np.max(np.abs(found - target)) > tolerance:
             mismatches.append(name)
