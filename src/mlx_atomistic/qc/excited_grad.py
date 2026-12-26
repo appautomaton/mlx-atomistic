@@ -954,6 +954,42 @@ def _prepare_reference_amplitudes(
     raise ValueError(msg)
 
 
+def _next_reference_amplitudes(
+    previous: np.ndarray | None,
+    previous_frame: _ReferenceOrbitalFrame | None,
+    amplitudes: np.ndarray,
+    selected: np.ndarray | None,
+    projected: np.ndarray | None,
+    tracking: StateTrackingResult | None,
+) -> np.ndarray:
+    """Advance a single state or a bank of reference rows into the current orbital frame."""
+
+    if previous is None:
+        updated = np.array(amplitudes, dtype=np.float64, copy=True)
+    elif (
+        previous.ndim == 2
+        and previous_frame is not None
+        and previous.shape == (previous_frame[1].shape[1], previous_frame[2].shape[1])
+    ):
+        # The virtual count may change. Only the previous frame identifies a 2D single
+        # state unambiguously. The gradient result already aligned and froze its phase.
+        assert selected is not None
+        return selected
+    else:
+        assert tracking is not None and projected is not None
+        updated = np.array(projected, dtype=np.float64, copy=True)
+        for row, target in enumerate(tracking.reference_to_target):
+            if target >= 0:
+                updated[row] = tracking.phase_signs[target] * amplitudes[target]
+            else:
+                norm = float(np.linalg.norm(updated[row]))
+                if not math.isfinite(norm) or norm <= 0.0:
+                    raise StateTrackingError(f"invalid projection of unmatched reference {row}")
+                updated[row] /= norm
+    updated.setflags(write=False)
+    return updated
+
+
 class _NeedsFloat64Rerun(Exception):
     """Internal signal that a close root needs a second pass in float64.
 
@@ -2760,33 +2796,15 @@ class CISForceTerm:
                 f"iterations (residual={res.cphf_residual:.3e})"
             )
             raise RuntimeError(msg)
-        self.last_result = res
-        self.last_tracking = res.tracking_result
-
         if self.track_state:
-            if ref_arg is None:
-                next_ref = np.array(cis_amps, dtype=np.float64, copy=True)
-                next_ref.setflags(write=False)
-                self.reference_amplitudes = next_ref
-            elif (
-                ref_arg.ndim == 2
-                and ref_frame is not None
-                and ref_arg.shape == (ref_frame[1].shape[1], ref_frame[2].shape[1])
-            ):
-                self.reference_amplitudes = res.state_amplitudes
-            else:
-                assert res.tracking_result is not None and ref_amps_proj is not None
-                next_ref = np.array(ref_amps_proj, dtype=np.float64, copy=True)
-                for r_i, t_j_raw in enumerate(res.tracking_result.reference_to_target):
-                    t_j = int(t_j_raw)
-                    if t_j >= 0:
-                        next_ref[r_i] = res.tracking_result.phase_signs[t_j] * cis_amps[t_j]
-                    else:
-                        row_norm = float(np.linalg.norm(next_ref[r_i]))
-                        if row_norm > 0.0 and math.isfinite(row_norm):
-                            next_ref[r_i] /= row_norm
-                next_ref.setflags(write=False)
-                self.reference_amplitudes = next_ref
+            next_ref = _next_reference_amplitudes(
+                ref_arg,
+                ref_frame,
+                cis_amps,
+                selected=res.state_amplitudes,
+                projected=ref_amps_proj,
+                tracking=res.tracking_result,
+            )
 
             c_act_ro = np.array(c_act_cur, dtype=np.float64, copy=True)
             c_vir_ro = np.array(c_vir_cur, dtype=np.float64, copy=True)
@@ -2794,10 +2812,13 @@ class CISForceTerm:
             c_act_ro.setflags(write=False)
             c_vir_ro.setflags(write=False)
             pos_ro.setflags(write=False)
+            self.reference_amplitudes = next_ref
             self._reference_orbital_frame = (orb_basis_cur, c_act_ro, c_vir_ro)
             self.reference_rhf = rhf_cur
             self.reference_positions = pos_ro
 
+        self.last_result = res
+        self.last_tracking = res.tracking_result
         energy_out = res.total_energy * self._energy_scale
         forces_out = res.forces * self._force_scale
 

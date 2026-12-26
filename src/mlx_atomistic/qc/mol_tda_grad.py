@@ -72,6 +72,7 @@ from mlx_atomistic.qc.excited_grad import (
     _freeze_vec3,
     _min_adjacent_gap,
     _min_root_gap,
+    _next_reference_amplitudes,
     _prepare_reference_amplitudes,
     _reference_disagrees_with_solved_roots,
     _reference_orbital_frame,
@@ -4123,25 +4124,15 @@ class TDAForceTerm:
                 f"iterations (residual={res.cpks_residual:.3e})"
             )
             raise RuntimeError(msg)
-        self.last_result = res
-        self.last_tracking = res.tracking_result
-
         if self.track_state:
-            if ref_arg is None:
-                next_ref = np.array(tda_amps, dtype=np.float64, copy=True)
-                next_ref.setflags(write=False)
-                self.reference_amplitudes = next_ref
-            elif ref_arg.ndim == 2 and ref_arg.shape == tda_amps.shape[1:]:
-                self.reference_amplitudes = res.state_amplitudes
-            else:
-                assert res.tracking_result is not None and ref_amps_proj is not None
-                next_ref = np.array(ref_amps_proj, dtype=np.float64, copy=True)
-                for r_i, t_j_raw in enumerate(res.tracking_result.reference_to_target):
-                    t_j = int(t_j_raw)
-                    if t_j >= 0:
-                        next_ref[r_i] = res.tracking_result.phase_signs[t_j] * tda_amps[t_j]
-                next_ref.setflags(write=False)
-                self.reference_amplitudes = next_ref
+            next_ref = _next_reference_amplitudes(
+                ref_arg,
+                ref_frame,
+                tda_amps,
+                selected=res.state_amplitudes,
+                projected=ref_amps_proj,
+                tracking=res.tracking_result,
+            )
 
             c_act_ro = np.array(c_act_cur, dtype=np.float64, copy=True)
             c_vir_ro = np.array(c_vir_cur, dtype=np.float64, copy=True)
@@ -4149,10 +4140,13 @@ class TDAForceTerm:
             c_act_ro.setflags(write=False)
             c_vir_ro.setflags(write=False)
             pos_ro.setflags(write=False)
+            self.reference_amplitudes = next_ref
             self._reference_orbital_frame = (orb_basis_cur, c_act_ro, c_vir_ro)
             self.reference_rks = rks_cur
             self.reference_positions = pos_ro
 
+        self.last_result = res
+        self.last_tracking = res.tracking_result
         energy_out = res.total_energy * self._energy_scale
         forces_out = res.forces * self._force_scale
         out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
