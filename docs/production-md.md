@@ -98,6 +98,72 @@ For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
 The simulation owner keeps the live state and sends only requested samples.
 
+### Continue from another Python client
+
+Use the optional local MD worker when the Python client needs to exit between
+decisions. It owns one live `Simulation` for the current OS user. Importing
+the package leaves the worker stopped. Direct Python and CLI runs work
+independently of it.
+
+Start a session in client A. This small example uses reduced units and CPU
+float32. For a real input, pass a prepared system or an existing artifact
+directory and set `require_production=True`. Set `device="gpu"` to require
+Metal. The worker accepts scalar options from `simulation_from_prepared`
+for NVT and Monte Carlo NPT.
+
+```python
+from mlx_atomistic.prep import service, synthetic_prepared_system
+
+client = service.start(
+    synthetic_prepared_system(), temperature=1.0, seed=17,
+    sample_interval=5, diagnostic_interval=1,
+)
+print(client.session_id)
+print(client.run(7)["step"])
+```
+
+Client A can exit. In client B, pass the ID printed above. If you lost it,
+`service.current_session_id()` discovers the active owner. Verify the ID and
+the returned state before changing or releasing it.
+
+```python
+from mlx_atomistic.prep import service
+
+client = service.attach(session_id)
+before = client.status()
+assert before["step"] == 7
+receipt = client.run(
+    6, request_id="production-2",
+    expected_step=before["step"], expected_revision=before["revision"],
+)
+assert receipt["step"] == 13
+client.release()
+```
+
+For the same commands in a shell, use
+`python -B -m mlx_atomistic.prep.service --help`. Use the same Python
+environment and matching package sources in each worktree. A worker pins
+its own source tree. Keep that checkout intact while the session is active.
+
+- Commands are serialized. A busy mailbox rejects a second request. If the
+  reply times out, the calculation may have advanced. Retry with the same
+  request ID, original step, revision and options. The worker retains 16
+  receipts. Older stale commands cannot advance the session.
+- A `WorkerError` carries a `receipt`. A memory stop can leave committed
+  progress. Check `status()` before continuing. An incomplete advance
+  cannot be resumed. Release it and restart from a known good input.
+- The worker retains no trajectory and sends bounded summaries only.
+  In-memory inputs travel once through an anonymous pipe. The optional
+  `max_working_set_bytes` bounds incoming array bytes and checks MLX active
+  and cached memory at integration boundaries. It is not a process RSS cap.
+- Use only with trusted clients under the same account. The control channel
+  uses private POSIX shared memory and named semaphores on CPython 3.13.
+  It creates no network listener or discovery file. It does not isolate
+  clients from other programs running as the same user.
+- `release()` discards the state. A lost owner raises `SessionLostError`.
+  Attaching never recreates a calculation. The worker does not persist
+  checkpoints or recover automatically after a crash.
+
 ### Choose what to retain before running
 
 - `RetentionPolicy.none()` (the default) retains only the current state and a
