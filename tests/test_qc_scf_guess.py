@@ -1,0 +1,253 @@
+"""CPU float64 checks for transferring molecular SCF starting guesses in memory."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from mlx_atomistic.qc import (
+    MolecularSystem,
+    RHFConfig,
+    RKSConfig,
+    ROHFConfig,
+    UHFConfig,
+    UKSConfig,
+    build_molecular_grid,
+    build_ri_integrals,
+    compute_cross_ao_overlap,
+    compute_overlap,
+    load_basis,
+    run_rhf,
+    run_rhf_gradient,
+    run_rks,
+    run_rohf,
+    run_uhf,
+    run_uks,
+)
+from mlx_atomistic.qc import scf_guess as sg
+from mlx_atomistic.qc._validation import compute_geometry_basis_fingerprint
+
+
+def _lih(x, *, charge=0, spin=0):
+    return MolecularSystem.from_positions(
+        ["Li", "H"], [[0, 0, 0], [x, 0, 3.04]], unit="bohr", charge=charge, spin=spin
+    )
+
+
+def _args(source, target):
+    return {
+        "source_system": source,
+        "target_system": target,
+        "source_basis": load_basis(source, "sto-3g"),
+        "target_basis": load_basis(target, "sto-3g"),
+    }
+
+
+def _solve(kind, mol, basis, ints, guess=None):
+    density = None if guess is None else guess.initial_density
+    if kind == "rhf":
+        return run_rhf(ints, config=RHFConfig(backend="cpu"), initial_density=density)
+    if kind == "uhf":
+        return run_uhf(
+            ints, config=UHFConfig(backend="cpu"), spin=mol.spin, initial_density=density
+        )
+    if kind == "rohf":
+        return run_rohf(
+            ints,
+            config=ROHFConfig(backend="cpu"),
+            spin=mol.spin,
+            initial_mo_coefficients=None if guess is None else guess.initial_mo_coefficients,
+        )
+    grid = build_molecular_grid(mol, level="coarse")
+    if kind == "rks":
+        return run_rks(
+            ints,
+            basis,
+            grid,
+            config=RKSConfig(backend="cpu", grid_level="coarse"),
+            initial_density=density,
+        )
+    return run_uks(
+        ints,
+        basis,
+        grid,
+        config=UKSConfig(backend="cpu", grid_level="coarse"),
+        spin=mol.spin,
+        initial_density=density,
+    )
+
+
+def _check_projection(density, occupied, s, cross, occupation=1):
+    # Direct full-rank normal equations give a gauge-independent reference.
+    b = np.linalg.solve(s, cross @ occupied)
+    reference = b @ np.linalg.solve(b.T @ s @ b, b.T)
+    np.testing.assert_allclose(density, occupation * reference, rtol=0, atol=1e-12)
+    assert np.trace(s @ density) == pytest.approx(occupation * occupied.shape[1], abs=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["rhf", "rks", "uhf", "uks", "rohf"])
+def test_displaced_scf(kind):
+    spin = int(kind not in ("rhf", "rks"))
+    source = _lih(0, charge=spin, spin=spin)
+    target = _lih(0.04, charge=spin, spin=spin)
+    args = _args(source, target)
+    a, b = args["source_basis"], args["target_basis"]
+    src = _solve(kind, source, a, build_ri_integrals(source, a, eri_backend="cpu"))
+    ints = build_ri_integrals(target, b, eri_backend="cpu")
+    s = ints.overlap
+    cross = compute_cross_ao_overlap(a, b).T
+    guess = sg.project_scf_guess(src, target_integrals=ints, **args)
+    assert guess.charge == guess.spin == spin
+    assert guess.geometry_basis_fingerprint == compute_geometry_basis_fingerprint(target, b)
+    assert 0.9 < guess.min_projected_weight < 1
+    if kind == "rohf":
+        assert guess.initial_density is None
+        c = guess.initial_mo_coefficients
+        assert not c.flags.writeable
+        np.testing.assert_allclose(c.T @ s @ c, np.eye(b.n_ao), rtol=0, atol=1e-12)
+        for count in (src.n_beta, src.n_alpha):
+            density = c[:, :count] @ c[:, :count].T
+            _check_projection(density, src.mo_coefficients[:, :count], s, cross)
+    elif spin:
+        assert guess.initial_mo_coefficients is None
+        pa, pb = guess.initial_density
+        assert not pa.flags.writeable and not pb.flags.writeable
+        _check_projection(pa, src.mo_coefficients_alpha[:, : src.n_alpha], s, cross)
+        _check_projection(pb, src.mo_coefficients_beta[:, : src.n_beta], s, cross)
+    else:
+        assert guess.initial_mo_coefficients is None
+        assert not guess.initial_density.flags.writeable
+        _check_projection(guess.initial_density, src.mo_coefficients[:, : src.n_occ], s, cross, 2)
+
+    warm = _solve(kind, target, b, ints, guess)
+    cold = _solve(kind, target, b, ints)
+    assert warm.converged and cold.converged
+    assert warm.backend_used == cold.backend_used == src.backend_used == "cpu"
+    assert warm.total_energy == pytest.approx(cold.total_energy, rel=0, abs=1e-9)
+    fields = ("density_matrix",)
+    if kind == "rohf":
+        fields = ("density_alpha", "density_beta")
+    elif spin:
+        fields = ("density_matrix_alpha", "density_matrix_beta")
+    for name in fields:
+        np.testing.assert_allclose(getattr(warm, name), getattr(cold, name), atol=2e-7, rtol=0)
+    if kind == "rhf":
+        warm_force, cold_force = (
+            run_rhf_gradient(
+                target, b, rhf_result=result, integrals=ints, backend="cpu", eri_backend="cpu"
+            ).forces
+            for result in (warm, cold)
+        )
+        np.testing.assert_allclose(warm_force, cold_force, atol=1e-8, rtol=0)
+
+
+@pytest.fixture(scope="module")
+def restricted():
+    source = _lih(0)
+    ints = build_ri_integrals(source, "sto-3g", eri_backend="cpu")
+    return source, run_rhf(ints, config=RHFConfig(backend="cpu"))
+
+
+def test_identity_rejections(restricted):
+    source, result = restricted
+    target = _lih(0.02)
+    args = _args(source, target)
+    with pytest.raises(ValueError, match="converged"):
+        sg.project_scf_guess(replace(result, converged=False), **args)
+    with pytest.raises(ValueError, match="fingerprint"):
+        sg.project_scf_guess(result, **_args(target, source))
+    with pytest.raises(ValueError, match="fingerprints"):
+        sg.project_scf_guess(
+            replace(result, geometry_fingerprint=None, geometry_basis_fingerprint=None), **args
+        )
+    with pytest.raises(ValueError, match="ordered elements"):
+        sg.project_scf_guess(result, **_args(source, _lih(0.02, charge=1, spin=1)))
+    reversed_target = MolecularSystem.from_positions(["H", "Li"], target.positions_bohr[::-1])
+    with pytest.raises(ValueError, match="ordered elements"):
+        sg.project_scf_guess(result, **_args(source, reversed_target))
+    with pytest.raises(ValueError, match="occupations"):
+        sg.project_scf_guess(result, **_args(_lih(0, spin=2), _lih(0.02, spin=2)))
+    with pytest.raises(ValueError, match="center_bohr"):
+        sg.project_scf_guess(result, **dict(args, target_basis=args["source_basis"]))
+    with pytest.raises(ValueError, match="basis definitions"):
+        sg.project_scf_guess(result, **dict(args, target_basis=load_basis(target, "def2-svp")))
+    with pytest.raises(ValueError, match="occupied orbitals"):
+        sg.project_scf_guess(replace(result, density_matrix=result.density_matrix + 0.01), **args)
+    broken = result.mo_coefficients.copy()
+    broken[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        sg.project_scf_guess(replace(result, mo_coefficients=broken), **args)
+
+
+def test_target_overlap_reuse_requires_bound_integrals(monkeypatch, restricted):
+    source, result = restricted
+    target = _lih(0.02)
+    args = _args(source, target)
+    ints = build_ri_integrals(target, args["target_basis"], eri_backend="cpu")
+    baseline = sg.project_scf_guess(result, **args)
+    calls = 0
+
+    def cross_only(a, b):
+        nonlocal calls
+        assert a is args["target_basis"] and b is args["source_basis"]
+        calls += 1
+        return compute_cross_ao_overlap(a, b)
+
+    monkeypatch.setattr(sg, "compute_cross_ao_overlap", cross_only)
+    for bad in (
+        build_ri_integrals(source, args["source_basis"], eri_backend="cpu"),
+        replace(ints, geometry_basis_fingerprint=None),
+        replace(ints, basis_fingerprint=result.basis_fingerprint),
+        replace(ints, n_electrons=ints.n_electrons - 1),
+    ):
+        with pytest.raises(ValueError, match="target_integrals|basis fingerprint"):
+            sg.project_scf_guess(result, target_integrals=bad, **args)
+    assert calls == 0
+    reused = sg.project_scf_guess(result, target_integrals=ints, **args)
+    assert calls == 1
+    np.testing.assert_allclose(reused.initial_density, baseline.initial_density, rtol=0, atol=1e-12)
+
+
+def test_projecting_the_same_occupied_subspace_is_gauge_invariant(restricted):
+    source, result = restricted
+    c = result.mo_coefficients.copy()
+    c[:, :2] = c[:, :2] @ np.array([[0.8, 0.6], [-0.6, 0.8]])
+    rotated = replace(result, mo_coefficients=c)
+    guess = sg.project_scf_guess(rotated, **_args(source, source), min_projected_weight=1)
+    assert guess.min_projected_weight == pytest.approx(1)
+    np.testing.assert_allclose(guess.initial_density, result.density_matrix, atol=1e-12, rtol=0)
+
+
+def test_projection_loss_and_rank_rejected(restricted):
+    source, result = restricted
+    with pytest.raises(ValueError, match="projected weight"):
+        sg.project_scf_guess(result, **_args(source, _lih(10)))
+    with pytest.raises(ValueError, match="rank"):
+        sg.project_scf_guess(result, **_args(source, source), lindep_ao=1e4)
+    far = replace(source, positions_bohr=source.positions_bohr + 1000)
+    with pytest.raises(ValueError, match="rank"):
+        sg.project_scf_guess(result, **_args(source, far), min_projected_weight=0)
+
+
+def test_zero_beta_channel():
+    source = MolecularSystem.from_positions(["H"], [[0, 0, 0]], spin=1)
+    target = replace(source, positions_bohr=source.positions_bohr + 0.02)
+    ints = build_ri_integrals(source, "sto-3g", eri_backend="cpu")
+    result = _solve("uhf", source, None, ints)
+    args = _args(source, target)
+    pa, pb = sg.project_scf_guess(result, **args).initial_density
+    np.testing.assert_allclose(pa @ compute_overlap(args["target_basis"]), np.eye(1), atol=1e-13)
+    assert not np.any(pb)
+
+
+def test_admission_precedes_overlaps(monkeypatch, restricted):
+    source, result = restricted
+
+    def refuse(*, additional_bytes):
+        assert additional_bytes > result.overlap_matrix.nbytes
+        raise MemoryError("denied")
+
+    monkeypatch.setattr(sg._admission, "admit", refuse)
+    monkeypatch.setattr(sg, "compute_cross_ao_overlap", lambda *_: pytest.fail("overlap built"))
+    with pytest.raises(MemoryError, match="denied"):
+        sg.project_scf_guess(result, **_args(source, source))

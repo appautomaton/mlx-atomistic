@@ -1,0 +1,288 @@
+"""Project occupied molecular orbitals to a new geometry for an independent SCF solve."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic import _admission
+from mlx_atomistic.qc._supplied_results import validate_supplied_density
+from mlx_atomistic.qc._validation import (
+    compute_geometry_basis_fingerprint,
+    validate_integrals_identity,
+    validate_scf_identity,
+)
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.integrals import RIIntegrals, _validate_basis_matches_system
+from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
+from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.rhf import RHFResult
+from mlx_atomistic.qc.rohf import ROHFResult
+from mlx_atomistic.qc.state_tracking import compute_cross_ao_overlap
+from mlx_atomistic.qc.uhf import UHFResult, _require_nonneg_float
+
+__all__ = ["SCFGuess", "project_scf_guess"]
+
+type _Result = RHFResult | RKSResult | UHFResult | UKSResult | ROHFResult
+type _Density = np.ndarray | tuple[np.ndarray, np.ndarray]
+_ORTHO_TOL = 1e-8
+
+
+@dataclass(frozen=True, eq=False)
+class SCFGuess:
+    """Read-only inputs for a fresh molecular solve at one target geometry.
+
+    Attributes:
+        initial_density: Restricted density for RHF or RKS, an alpha and beta
+            pair for UHF or UKS, or None for ROHF.
+        initial_mo_coefficients: Full closed, open and virtual spatial orbital
+            frame for ROHF, otherwise None.
+        min_projected_weight: Smallest fraction of squared norm retained among
+            all normalized combinations of occupied orbitals in either spin.
+        geometry_basis_fingerprint: Target geometry and orbital basis identity.
+        charge: Net molecular charge in units of the elementary charge.
+        spin: Alpha minus beta electron count to use in the target solve.
+    """
+
+    initial_density: _Density | None
+    initial_mo_coefficients: np.ndarray | None
+    min_projected_weight: float
+    geometry_basis_fingerprint: str
+    charge: int
+    spin: int
+
+
+def _check_inputs(
+    result: _Result,
+    source_system: MolecularSystem,
+    source_basis: BasisSet,
+    target_system: MolecularSystem,
+    target_basis: BasisSet,
+) -> None:
+    _validate_basis_matches_system(source_system, source_basis, "source_basis")
+    _validate_basis_matches_system(target_system, target_basis, "target_basis")
+    if not isinstance(result, (RHFResult, RKSResult, UHFResult, UKSResult, ROHFResult)):
+        raise ValueError("result must be a molecular HF or Kohn-Sham result")
+    if not isinstance(result.converged, (bool, np.bool_)) or not result.converged:
+        raise ValueError("SCF projection requires a converged source result")
+    if not result.geometry_basis_fingerprint and not (
+        result.geometry_fingerprint and result.basis_fingerprint
+    ):
+        raise ValueError("source geometry and basis fingerprints are required")
+    validate_scf_identity(result, system=source_system, basis=source_basis, check_embedding=False)
+    if (
+        source_system.atomic_numbers != target_system.atomic_numbers
+        or source_system.charge != target_system.charge
+        or source_system.spin != target_system.spin
+    ):
+        raise ValueError("SCF projection requires the same ordered elements, charge and spin")
+    if isinstance(result, (RHFResult, RKSResult)):
+        alpha = beta = result.n_occ
+    else:
+        alpha, beta = result.n_alpha, result.n_beta
+    if alpha + beta != source_system.n_electrons or alpha - beta != source_system.spin:
+        raise ValueError("source occupations disagree with the molecular charge or spin")
+
+    # Shell names alone cannot tell whether a custom contraction changed.
+    if (
+        source_basis.role != "orbital"
+        or target_basis.role != "orbital"
+        or source_basis.spherical != target_basis.spherical
+        or len(source_basis.shells) != len(target_basis.shells)
+        or any(
+            a.atom_index != b.atom_index
+            or a.angular_momentum != b.angular_momentum
+            or not np.array_equal(a.exponents, b.exponents)
+            or not np.array_equal(a.coefficients, b.coefficients)
+            for a, b in zip(source_basis.shells, target_basis.shells, strict=True)
+        )
+    ):
+        raise ValueError("SCF projection requires identical orbital basis definitions")
+
+
+def _occupied(
+    coefficients: np.ndarray,
+    count: int,
+    density: np.ndarray,
+    overlap: np.ndarray,
+    occupation: int = 1,
+) -> np.ndarray:
+    if (
+        coefficients.ndim != 2
+        or coefficients.shape[0] != overlap.shape[0]
+        or not isinstance(count, (int, np.integer))
+        or isinstance(count, bool)
+        or not 0 <= count <= coefficients.shape[1]
+        or np.iscomplexobj(coefficients)
+    ):
+        raise ValueError("invalid source orbital coefficients or occupations")
+    occupied = coefficients[:, :count]
+    _check_orthonormal(occupied, overlap)
+    validate_supplied_density(occupation * (occupied @ occupied.T), density, "source")
+    return occupied
+
+
+def _check_orthonormal(coefficients: np.ndarray, overlap: np.ndarray) -> None:
+    if not np.all(np.isfinite(coefficients)):
+        raise ValueError("occupied orbitals must be finite")
+    gram = coefficients.T @ overlap @ coefficients
+    if not np.allclose(gram, np.eye(gram.shape[0]), atol=_ORTHO_TOL, rtol=0):
+        raise ValueError("occupied orbitals must be finite and S-orthonormal")
+
+
+def _source_channels(result: _Result, n: int) -> tuple[np.ndarray, ...]:
+    s = result.overlap_matrix
+    if s.shape != (n, n) or np.iscomplexobj(s):
+        raise ValueError("invalid source overlap matrix")
+    if isinstance(result, (RHFResult, RKSResult)):
+        return (_occupied(result.mo_coefficients, result.n_occ, result.density_matrix, s, 2),)
+    if isinstance(result, ROHFResult):
+        _occupied(result.mo_coefficients, result.n_beta, result.density_beta, s)
+        return (_occupied(result.mo_coefficients, result.n_alpha, result.density_alpha, s),)
+    return (
+        _occupied(result.mo_coefficients_alpha, result.n_alpha, result.density_matrix_alpha, s),
+        _occupied(result.mo_coefficients_beta, result.n_beta, result.density_matrix_beta, s),
+    )
+
+
+def _project_channel(
+    occupied: np.ndarray,
+    x: np.ndarray,
+    cross: np.ndarray,
+    overlap: np.ndarray,
+    threshold: float,
+    *,
+    shared_orbitals: bool,
+) -> tuple[np.ndarray, float]:
+    # X.T S X = I. Work in that orthonormal frame to solve the least-squares
+    # problem without an explicit inverse of the target overlap matrix.
+    projected = x.T @ (cross @ occupied)
+    if shared_orbitals:
+        # Unpivoted QR keeps the closed span first and the full alpha span
+        # second. Its orthogonal complement supplies the ROHF virtual space.
+        singular = scipy.linalg.svdvals(projected)
+        frame, _ = scipy.linalg.qr(projected, mode="full")
+    else:
+        # Rotations within a single occupied space leave its density unchanged.
+        frame, singular, _ = scipy.linalg.svd(projected, full_matrices=False)
+    weight = 1.0
+    if singular.size:
+        rounding = overlap.shape[0] * np.finfo(float).eps
+        if singular[0] > 1 + _ORTHO_TOL or singular[-1] <= rounding:
+            raise ValueError("occupied projection has invalid norm or lost rank")
+        weight = min(1.0, float(singular[-1]) ** 2)
+        if weight + 8 * rounding < threshold:
+            raise ValueError(f"minimum projected weight {weight:.8g} is below {threshold:.8g}")
+    c = x @ frame
+    _check_orthonormal(c, overlap)
+    return c, weight
+
+
+def project_scf_guess(
+    result: _Result,
+    *,
+    source_system: MolecularSystem,
+    source_basis: BasisSet,
+    target_system: MolecularSystem,
+    target_basis: BasisSet,
+    target_integrals: RIIntegrals | None = None,
+    lindep_ao: float = 1e-10,
+    min_projected_weight: float = 0.9,
+) -> SCFGuess:
+    """Project a converged molecular state onto a nearby geometry on the CPU.
+
+    The two geometries must use the same atom order and Cartesian frame.
+    Pass the returned density to `run_rhf`, `run_rks`, `run_uhf` or `run_uks`,
+    or the returned orbitals to `run_rohf`. Set spin explicitly for open shells.
+    A new calculation must still establish convergence and electronic identity.
+    No source energy, Fock matrix, stability verdict or iteration history transfers.
+
+    Args:
+        result: Converged RHF, RKS, UHF, UKS or ROHF result for the source.
+        source_system: Original molecule with its charge and spin.
+        source_basis: Orbital basis centered on the original geometry.
+        target_system: Molecule with the same ordered elements, charge and spin.
+        target_basis: Same orbital shells centered on the target geometry.
+        target_integrals: Optional prebuilt integrals for the target. Reuse
+            their overlap matrix after checking geometry, basis and charge.
+        lindep_ao: Target solver cutoff for overlap eigenvalues.
+        min_projected_weight: Required squared norm in the retained target space
+            for every normalized occupied combination, in [0, 1]. Rank loss
+            always fails, even with a zero cutoff.
+
+    Returns:
+        A starting guess with read-only float64 arrays and the target identity.
+
+    Raises:
+        ValueError: If the source or basis is incompatible, the target loses
+            occupied directions, or the projected weight is insufficient.
+        MemoryError: If admission refuses the overlap or projection workspace.
+    """
+    lindep = _require_nonneg_float(lindep_ao, "lindep_ao")
+    threshold = _require_nonneg_float(min_projected_weight, "min_projected_weight")
+    if threshold > 1:
+        raise ValueError("min_projected_weight cannot exceed 1")
+    _check_inputs(result, source_system, source_basis, target_system, target_basis)
+    n = target_basis.n_ao
+    target_id = compute_geometry_basis_fingerprint(target_system, target_basis)
+    if target_integrals is not None:
+        if (
+            not isinstance(target_integrals, RIIntegrals)
+            or target_integrals.geometry_basis_fingerprint != target_id
+            or target_integrals.n_electrons != target_system.n_electrons
+            or target_integrals.n_ao != n
+        ):
+            raise ValueError("target_integrals must match the target geometry, basis and charge")
+        validate_integrals_identity(
+            target_integrals, system=target_system, basis=target_basis, check_embedding=False
+        )
+    # Overlaps and the orthogonalizer coexist with SVD/QR, density and Gram
+    # buffers. The overlap kernel separately admits its primitive-pair scratch.
+    _admission.admit(additional_bytes=8 * (9 + int(target_integrals is None)) * n**2)
+    channels = _source_channels(result, n)
+
+    overlap = (
+        compute_cross_ao_overlap(target_basis, target_basis)
+        if target_integrals is None
+        else target_integrals.overlap
+    )
+    values, vectors = scipy.linalg.eigh(overlap)
+    keep = values > lindep
+    if np.count_nonzero(keep) < channels[0].shape[1]:
+        raise ValueError("target overlap rank is too small for the occupied space")
+    x = vectors[:, keep] / np.sqrt(values[keep])
+    del vectors
+    cross = compute_cross_ao_overlap(target_basis, source_basis)
+    weight = 1.0
+    densities: list[np.ndarray] = []
+    orbitals = None
+    shared = isinstance(result, ROHFResult)
+    for occupied in channels:
+        c, retained = _project_channel(
+            occupied, x, cross, overlap, threshold, shared_orbitals=shared
+        )
+        weight = min(weight, retained)
+        if shared:
+            c.setflags(write=False)
+            orbitals = c
+        else:
+            p = c @ c.T
+            if len(channels) == 1:
+                p *= 2
+            p.setflags(write=False)
+            densities.append(p)
+            del c
+
+    density = None
+    if densities:
+        density = densities[0] if len(densities) == 1 else (densities[0], densities[1])
+    return SCFGuess(
+        initial_density=density,
+        initial_mo_coefficients=orbitals,
+        min_projected_weight=weight,
+        geometry_basis_fingerprint=target_id,
+        charge=target_system.charge,
+        spin=target_system.spin,
+    )
