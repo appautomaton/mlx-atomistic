@@ -284,9 +284,9 @@ def estimate_export_bytes(
         frame_bytes = frames * (
             atoms * 3 * 4 * (2 if include_velocities else 1)
             + (9 * 4 if variable_cell else 0)
-            + 8
+            + 16  # int64 step and float64 time
         )
-        diag_bytes = diags * (10 * 4)
+        diag_bytes = diags * (8 * 4 + 16)
         zip_overhead = _NPZ_BASE_OVERHEAD_BYTES + 16 * _NPZ_ENTRY_ZIP_OVERHEAD_BYTES + meta_extra
         estimated = frame_bytes + diag_bytes + zip_overhead
         return ExportEstimate(
@@ -674,7 +674,7 @@ class BoundedFrameStore:
         if not self._store_cells or self._count == 0:
             return False
         for _, _, cells_view, _, _ in self.iter_chunk_views():
-            if cells_view is not None and bool(np.any(cells_view != 0.0)):
+            if cells_view is not None and bool(np.any(cells_view)):
                 return True
         return False
 

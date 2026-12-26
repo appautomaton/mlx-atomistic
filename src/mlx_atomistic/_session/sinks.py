@@ -6,11 +6,11 @@ import io
 import json
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
+from mlx_atomistic._session.npz import needs_cell_history, write_npz
 from mlx_atomistic._session.retention import (
     BoundedDiagnosticSummary,
     BoundedFrameStore,
@@ -21,7 +21,8 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
     SimulationCheckpoint,
     StreamingDCDReporter,
-    save_npz_trajectory,
+    _cell_payload,
+    _encode_npz_json,
     save_simulation_checkpoint,
 )
 
@@ -181,8 +182,9 @@ def export_npz(
         "retention": frame_store.metadata(),
         "diagnostics_summary": diagnostics.summary(),
     }
-    meta_bytes = len(json.dumps(merged_metadata, sort_keys=True).encode("utf-8"))
-    variable_cell = frame_store.store_cells and frame_store.has_nonzero_cells()
+    encoded_metadata = _encode_npz_json(merged_metadata)
+    cell_array = _cell_payload(cell)
+    variable_cell = needs_cell_history(frame_store, cell_array)
     estimate = estimate_export_bytes(
         "npz",
         n_atoms=frame_store.n_atoms,
@@ -191,80 +193,42 @@ def export_npz(
         include_velocities=frame_store.policy.retain_velocities,
         n_diagnostics=diagnostics.retained_records,
         variable_cell=variable_cell,
-        metadata_bytes=meta_bytes,
+        metadata_bytes=encoded_metadata.nbytes,
     )
-    estimate.check_budget(max_bytes)
-
-    positions = frame_store.positions()
-    velocities = frame_store.velocities()
-    if velocities is None:
-        velocities = np.empty((0, frame_store.n_atoms, 3), dtype=np.float32)
-    steps = frame_store.steps().astype(np.int32)
-    times = frame_store.times().astype(np.float32)
-    cells = frame_store.cells() if variable_cell else None
 
     records = diagnostics.records()
-    n_diag = len(records)
-    diag_steps = np.asarray([int(r["step"]) for r in records], dtype=np.int32)
-    diag_time = np.asarray([float(r["time"]) for r in records], dtype=np.float32)
 
-    def _col(name: str, dtype=np.float32) -> np.ndarray:
-        return np.asarray(
-            [0.0 if r[name] is None else r[name] for r in records],
-            dtype=dtype,
-        )
+    def column(name: str, dtype=np.float32) -> np.ndarray:
+        return np.asarray([0 if r[name] is None else r[name] for r in records], dtype=dtype)
 
-    payload_obj = SimpleNamespace(
-        sampled_positions=positions,
-        sampled_velocities=velocities,
-        sampled_steps=steps,
-        sampled_time=times,
-        diagnostic_steps=diag_steps,
-        diagnostic_time=diag_time,
-        potential_energy=_col("potential_energy"),
-        kinetic_energy=_col("kinetic_energy"),
-        total_energy=_col("total_energy"),
-        temperature=_col("temperature"),
-        virial_tensor=None,
-        pressure_tensor=None,
-        pressure=(
-            _col("pressure")
-            if (include_pressure or diagnostics.has_pressure_measurements)
-            else None
-        ),
-        pair_count=_col("pair_count", dtype=np.int32),
-        rebuild_count=_col("rebuild_count", dtype=np.int32),
-        constraint_max_error=_col("constraint_max_error"),
-        potential_energy_by_term={},
+    arrays = {
+        "symbols": np.asarray([] if symbols is None else symbols, dtype=str),
+        "cell": cell_array,
+        "metadata_json": encoded_metadata,
+        "energy_term_names": np.asarray([], dtype=str),
+        "diagnostic_steps": column("step", np.int64),
+        "diagnostic_time": column("time", np.float64),
+        "potential_energy": column("potential_energy"),
+        "kinetic_energy": column("kinetic_energy"),
+        "total_energy": column("total_energy"),
+        "temperature": column("temperature"),
+        "pair_count": column("pair_count", np.int32),
+        "rebuild_count": column("rebuild_count", np.int32),
+        "constraint_max_error": column("constraint_max_error"),
+    }
+    if include_pressure or diagnostics.has_pressure_measurements:
+        arrays["pressure"] = column("pressure")
+    if not frame_store.policy.retain_velocities:
+        arrays["sampled_velocities"] = np.empty((0, frame_store.n_atoms, 3), dtype=np.float32)
+
+    written_bytes = write_npz(
+        target, frame_store, arrays, include_cells=variable_cell, max_bytes=max_bytes
     )
-    if cells is not None:
-        payload_obj.cell_history = cells
-
-    if max_bytes is None:
-        save_npz_trajectory(
-            target,
-            payload_obj,
-            symbols=symbols,
-            cell=cell,
-            metadata=merged_metadata,
-        )
-        written_bytes: int | None = None
-    else:
-        staging = _BudgetedBytesIO(max_bytes=max_bytes, fmt="npz")
-        save_npz_trajectory(
-            staging,
-            payload_obj,
-            symbols=symbols,
-            cell=cell,
-            metadata=merged_metadata,
-        )
-        written_bytes = _commit_binary_payload(target, staging)
-
     return {
         "format": "npz",
         "target": None if hasattr(target, "write") else str(Path(target)),
         "written_frames": frame_store.retained_count,
-        "written_diagnostics": n_diag,
+        "written_diagnostics": len(records),
         "estimated_bytes": estimate.estimated_bytes,
         "written_bytes": written_bytes,
         **frame_store.metadata(),

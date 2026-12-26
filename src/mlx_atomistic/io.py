@@ -7,6 +7,8 @@ import json
 import os
 import struct
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -744,6 +746,13 @@ def load_simulation_checkpoint(path: str | Path | BinaryIO) -> SimulationCheckpo
 
 
 def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
+    with _atomic_binary_writer(path) as handle:
+        np.savez_compressed(handle, **payload)
+
+
+@contextmanager
+def _atomic_binary_writer(path: Path) -> Iterator[BinaryIO]:
+    """Publish one complete binary stream by renaming its sibling temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -754,7 +763,7 @@ def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            np.savez_compressed(handle, **payload)
+            yield handle
             handle.flush()
             _fsync_descriptor(handle.fileno())
         tmp_path.replace(path)
