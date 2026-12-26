@@ -7,10 +7,16 @@ MLX engine remains dependency-light.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from mlx_atomistic.io import TrajectoryRecord
+from mlx_atomistic.prep.schema import PreparedSystem
+from mlx_atomistic.units import MDUnitSystem
+
+if TYPE_CHECKING:
+    from mlx_atomistic.prep.notebook import PreparedTrajectoryRecord
 
 
 class OptionalTrajectoryDependencyError(RuntimeError):
@@ -48,78 +54,272 @@ def load_mdanalysis_universe(
     return mda.Universe(str(topology_path), str(trajectory_path), **kwargs)
 
 
+def _topology_starts(prepared: PreparedSystem) -> tuple[np.ndarray, np.ndarray]:
+    """Mark contiguous chains and residues without sorting or merging reused IDs."""
+
+    prepared.validate()
+    chain = np.r_[True, prepared.chain_ids[1:] != prepared.chain_ids[:-1]]
+    residue = chain.copy()
+    residue[1:] |= prepared.residue_ids[1:] != prepared.residue_ids[:-1]
+    residue[1:] |= prepared.residue_names[1:] != prepared.residue_names[:-1]
+    return chain, residue
+
+
+def _mdanalysis_topology(mda, prepared: PreparedSystem):
+    chain, residue = _topology_starts(prepared)
+    universe = mda.Universe.empty(
+        prepared.atom_count,
+        n_residues=int(residue.sum()),
+        n_segments=int(chain.sum()),
+        atom_resindex=np.cumsum(residue) - 1,
+        residue_segindex=np.cumsum(chain[residue]) - 1,
+    )
+    for name, values in (
+        ("ids", np.arange(1, prepared.atom_count + 1)),
+        ("names", prepared.atom_names),
+        ("types", prepared.atom_types),
+        ("elements", prepared.symbols),
+        ("masses", prepared.masses.copy()),
+        ("charges", prepared.charges.copy()),
+        ("chainIDs", prepared.chain_ids),
+        ("segids", prepared.chain_ids[chain]),
+        ("resnames", prepared.residue_names[residue]),
+        ("resids", prepared.residue_ids[residue]),
+        ("resnums", prepared.residue_ids[residue]),
+        ("record_types", np.where(prepared.ligand_mask, "HETATM", "ATOM")),
+        ("bonds", prepared.bonds),
+    ):
+        universe.add_TopologyAttr(name, values)
+    return universe
+
+
+def mdtraj_topology_from_prepared(prepared: PreparedSystem):
+    """Build an MDTraj topology in prepared atom order, including the explicit bonds."""
+
+    md = _import_mdtraj()
+    chain_start, residue_start = _topology_starts(prepared)
+    topology = md.Topology()
+    for i, symbol in enumerate(prepared.symbols):
+        if chain_start[i]:
+            chain = topology.add_chain(chain_id=str(prepared.chain_ids[i]))
+        if residue_start[i]:
+            residue = topology.add_residue(
+                str(prepared.residue_names[i]), chain, resSeq=int(prepared.residue_ids[i])
+            )
+        try:
+            element = md.element.get_by_symbol(str(symbol))
+        except KeyError as exc:
+            msg = f"MDTraj does not recognize element {symbol!r} at atom index {i}"
+            raise ValueError(msg) from exc
+        topology.add_atom(str(prepared.atom_names[i]), element, residue, serial=i + 1)
+    for left, right in prepared.bonds:
+        topology.add_bond(topology.atom(int(left)), topology.atom(int(right)))
+    return topology
+
+
+def _coordinates(positions_angstrom: np.ndarray, atom_count: int) -> np.ndarray:
+    coordinates = np.asarray(positions_angstrom)
+    if coordinates.ndim != 3 or coordinates.shape[2] != 3 or not len(coordinates):
+        msg = "positions_angstrom must have shape (n_frames, n_atoms, 3) with at least one frame"
+        raise ValueError(msg)
+    if coordinates.shape[1] != atom_count:
+        msg = (
+            "topology atom count does not match trajectory atom count: "
+            f"{atom_count} != {coordinates.shape[1]}"
+        )
+        raise ValueError(msg)
+    # Both readers let callers edit coordinates. Never alias retained simulation frames.
+    coordinates = coordinates.astype(np.float32, order="C", copy=True)
+    if not np.isfinite(coordinates.min()) or not np.isfinite(coordinates.max()):
+        raise ValueError("positions_angstrom must be finite")
+    return coordinates
+
+
+def _frame_times(
+    count: int, time_ps: np.ndarray | None, dt_ps: float | None, *, uniform: bool
+) -> tuple[np.ndarray, float]:
+    dt = 1.0 if dt_ps is None else float(dt_ps)
+    if not np.isfinite(dt) or dt <= 0:
+        raise ValueError("dt_ps must be finite and positive")
+    if time_ps is None:
+        return np.arange(count, dtype=np.float64) * dt, dt
+    source = np.asarray(time_ps)
+    times = source.astype(np.float64)
+    if times.shape != (count,) or not np.isfinite(times).all():
+        raise ValueError("time_ps must contain one finite time per frame")
+    if np.any(np.diff(times) <= 0):
+        raise ValueError("time_ps must be strictly increasing")
+    if count > 1 and (uniform or dt_ps is not None):
+        if dt_ps is None:
+            dt = float((times[-1] - times[0]) / (count - 1))
+        expected = times[0] + np.arange(count) * dt
+        # Sampled float32 times can differ by a rounding unit from the ideal grid.
+        spacing = np.spacing(source if source.dtype.kind == "f" else times)
+        tolerance = np.maximum(np.abs(spacing), dt * 1e-7)
+        if np.any(np.abs(times - expected) > tolerance):
+            msg = "time_ps must be uniformly spaced for MDAnalysis or when dt_ps is supplied"
+            raise ValueError(msg)
+    return times, dt
+
+
+def _angstrom_scale(units: dict) -> float:
+    unit = units.get("coordinates") or units.get("length") or "angstrom"
+    if unit == "angstrom_like_reduced":
+        return 1.0
+    return MDUnitSystem(coordinates=unit).coordinate_scale_to_angstrom
+
+
+def _dimensions(
+    topology: str | Path | PreparedSystem, cell_angstrom: np.ndarray | None, count: int
+) -> np.ndarray | None:
+    if cell_angstrom is None and isinstance(topology, PreparedSystem):
+        cell_angstrom = topology.cell_matrix if topology.cell_matrix.size else topology.cell_lengths
+        if not cell_angstrom.size:
+            return None
+        cell_angstrom = cell_angstrom * _angstrom_scale(topology.metadata.units)
+    if cell_angstrom is None:
+        return None
+    cells = np.asarray(cell_angstrom, dtype=np.float64)
+    if cells.shape == (3,):
+        cells = np.diag(cells)
+    if cells.shape == (3, 3):
+        cells = cells[None, ...]
+    elif cells.shape != (count, 3, 3):
+        raise ValueError("cell_angstrom must have shape (3,), (3, 3) or (n_frames, 3, 3)")
+    # Both libraries reconstruct a canonical box from lengths and angles. A
+    # rotated box would silently change the images of the unrotated coordinates.
+    if (
+        not np.isfinite(cells).all()
+        or np.any(np.diagonal(cells, axis1=1, axis2=2) <= 0)
+        or np.any(np.triu(cells, 1) != 0)
+    ):
+        msg = "cell_angstrom must be finite and lower triangular with positive diagonal"
+        raise ValueError(msg)
+    lengths = np.linalg.norm(cells, axis=2)
+    unit = cells / lengths[:, :, None]
+    cosines = (unit[:, [1, 2, 0]] * unit[:, [2, 0, 1]]).sum(axis=2)
+    angles = np.degrees(np.arccos(np.clip(cosines, -1, 1)))
+    return np.broadcast_to(np.column_stack((lengths, angles)), (count, 6)).astype(np.float32)
+
+
 def mdanalysis_universe_from_arrays(
-    topology_path: str | Path,
+    topology_path: str | Path | PreparedSystem,
     positions_angstrom: np.ndarray,
     *,
     time_ps: np.ndarray | None = None,
     dt_ps: float | None = None,
+    cell_angstrom: np.ndarray | None = None,
 ):
-    """Attach in-memory Angstrom coordinates to an MDAnalysis topology."""
+    """Attach independent frames to a prepared system or an explicit topology file.
+
+    MDAnalysis requires evenly spaced frames. The first time may be nonzero.
+    Supply three box lengths, a lower-triangular row-vector matrix or one such
+    matrix per frame. The prepared box is the default when available.
+    """
 
     mda = _import_mdanalysis()
-    coordinates = np.asarray(positions_angstrom, dtype=np.float32)
-    if coordinates.ndim != 3 or coordinates.shape[2] != 3:
-        msg = "positions_angstrom must have shape (n_frames, n_atoms, 3)"
-        raise ValueError(msg)
-    if dt_ps is None:
-        if time_ps is not None and len(time_ps) > 1:
-            dt_ps = float(np.asarray(time_ps, dtype=np.float32)[1] - time_ps[0])
-        else:
-            dt_ps = 1.0
-    universe = mda.Universe(str(topology_path))
-    universe.load_new(coordinates.copy(), order="fac", dt=float(dt_ps))
-    if len(universe.atoms) != coordinates.shape[1]:
-        msg = (
-            "topology atom count does not match trajectory atom count: "
-            f"{len(universe.atoms)} != {coordinates.shape[1]}"
-        )
-        raise ValueError(msg)
+    universe = (
+        _mdanalysis_topology(mda, topology_path)
+        if isinstance(topology_path, PreparedSystem)
+        else mda.Universe(str(topology_path))
+    )
+    coordinates = _coordinates(positions_angstrom, len(universe.atoms))
+    times, dt = _frame_times(len(coordinates), time_ps, dt_ps, uniform=True)
+    universe.load_new(
+        coordinates,
+        order="fac",
+        dt=dt,
+        time_offset=float(times[0]),
+        dimensions=_dimensions(topology_path, cell_angstrom, len(coordinates)),
+    )
     return universe
 
 
+def mdtraj_trajectory_from_arrays(
+    topology_path: str | Path | PreparedSystem,
+    positions_angstrom: np.ndarray,
+    *,
+    time_ps: np.ndarray | None = None,
+    dt_ps: float | None = None,
+    cell_angstrom: np.ndarray | None = None,
+):
+    """Build an MDTraj trajectory from Angstrom positions and optional periodic cells.
+
+    Supply a prepared system or an explicit topology file. Cells follow the same
+    conventions as `mdanalysis_universe_from_arrays`. MDTraj supports irregular
+    frame times when `time_ps` is supplied without `dt_ps`.
+    """
+
+    md = _import_mdtraj()
+    topology = (
+        mdtraj_topology_from_prepared(topology_path)
+        if isinstance(topology_path, PreparedSystem)
+        else md.load(str(topology_path)).topology
+    )
+    xyz = _coordinates(positions_angstrom, topology.n_atoms)
+    xyz /= 10.0
+    times, _ = _frame_times(len(xyz), time_ps, dt_ps, uniform=False)
+    dimensions = _dimensions(topology_path, cell_angstrom, len(xyz))
+    return md.Trajectory(
+        xyz=xyz,
+        topology=topology,
+        time=times,
+        unitcell_lengths=None if dimensions is None else dimensions[:, :3] / 10.0,
+        unitcell_angles=None if dimensions is None else dimensions[:, 3:],
+    )
+
+
+def _record_arrays(
+    topology: str | Path | PreparedSystem, record: TrajectoryRecord | PreparedTrajectoryRecord
+) -> tuple[np.ndarray, np.ndarray | None]:
+    units = {}
+    if isinstance(topology, PreparedSystem):
+        if record.symbols and tuple(topology.symbols) != record.symbols:
+            raise ValueError("prepared system symbols do not match trajectory symbols")
+        units = topology.metadata.units
+    cell = record.cell
+    if record.cell_history is not None and record.cell_history.size:
+        if record.cell_history.shape != (len(record.sampled_positions), 3, 3):
+            raise ValueError("cell_history must have shape (n_frames, 3, 3)")
+        cell = record.cell_history
+    scale = _angstrom_scale(record.metadata.get("units") or units)
+    if scale == 1.0:
+        return record.sampled_positions, cell
+    return record.sampled_positions * scale, None if cell is None else cell * scale
+
+
 def trajectory_record_to_mdanalysis(
-    topology_path: str | Path,
-    record: TrajectoryRecord,
+    topology_path: str | Path | PreparedSystem,
+    record: TrajectoryRecord | PreparedTrajectoryRecord,
 ):
     """Convert a native MLX trajectory record into an MDAnalysis Universe."""
 
+    positions, cell = _record_arrays(topology_path, record)
     return mdanalysis_universe_from_arrays(
         topology_path,
-        record.sampled_positions,
+        positions,
         time_ps=record.sampled_time,
+        cell_angstrom=cell,
     )
 
 
 def trajectory_record_to_mdtraj(
-    topology_path: str | Path,
-    record: TrajectoryRecord,
+    topology_path: str | Path | PreparedSystem,
+    record: TrajectoryRecord | PreparedTrajectoryRecord,
 ):
-    """Convert a native MLX trajectory record into an MDTraj Trajectory.
+    """Convert native positions and periodic cells to MDTraj's nanometer convention."""
 
-    `mlx_atomistic` stores coordinates in Angstrom. MDTraj stores coordinates in
-    nanometers, so coordinates are converted by dividing by 10.
-    """
-
-    md = _import_mdtraj()
-    topology = md.load(str(topology_path)).topology
-    xyz_nm = np.asarray(record.sampled_positions, dtype=np.float32) / 10.0
-    trajectory = md.Trajectory(
-        xyz=xyz_nm,
-        topology=topology,
-        time=np.asarray(record.sampled_time, dtype=np.float32),
+    positions, cell = _record_arrays(topology_path, record)
+    return mdtraj_trajectory_from_arrays(
+        topology_path,
+        positions,
+        time_ps=record.sampled_time,
+        cell_angstrom=cell,
     )
-    if trajectory.n_atoms != xyz_nm.shape[1]:
-        msg = (
-            "topology atom count does not match trajectory atom count: "
-            f"{trajectory.n_atoms} != {xyz_nm.shape[1]}"
-        )
-        raise ValueError(msg)
-    return trajectory
 
 
 def write_mdtraj_trajectory(
-    topology_path: str | Path,
+    topology_path: str | Path | PreparedSystem,
     record: TrajectoryRecord,
     trajectory_path: str | Path,
     *,
@@ -127,9 +327,8 @@ def write_mdtraj_trajectory(
 ) -> Path:
     """Write a native MLX trajectory record through MDTraj.
 
-    Supported first-class runner formats are DCD and XTC. MLX stores
-    coordinates in Angstrom; `trajectory_record_to_mdtraj` handles MDTraj's
-    nanometer convention before writing.
+    Supported output formats are DCD and XTC. `trajectory_record_to_mdtraj`
+    converts lengths to nanometers before writing.
     """
 
     output_path = Path(trajectory_path)
@@ -151,6 +350,8 @@ __all__ = [
     "OptionalTrajectoryDependencyError",
     "load_mdanalysis_universe",
     "mdanalysis_universe_from_arrays",
+    "mdtraj_topology_from_prepared",
+    "mdtraj_trajectory_from_arrays",
     "trajectory_record_to_mdanalysis",
     "trajectory_record_to_mdtraj",
     "write_mdtraj_trajectory",

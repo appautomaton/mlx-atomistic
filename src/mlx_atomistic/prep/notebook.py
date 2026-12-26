@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -35,6 +35,8 @@ class PreparedTrajectoryRecord:
     pair_count: np.ndarray | None = None
     rebuild_count: np.ndarray | None = None
     constraint_max_error: np.ndarray | None = None
+    cell: np.ndarray | None = None
+    cell_history: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ class PreparedTrajectoryBundle:
     prepared: PreparedSystem
     trajectory: PreparedTrajectoryRecord
     prepared_dir: Path
-    view_path: Path
+    view_path: Path | None
     trajectory_path: Path
 
 
@@ -61,7 +63,7 @@ def _decode_npz_json(raw: Any) -> dict[str, Any]:
     return json.loads(text)
 
 
-def load_prepared_npz_trajectory(path: str | Path) -> PreparedTrajectoryRecord:
+def load_prepared_npz_trajectory(path: str | Path | BinaryIO) -> PreparedTrajectoryRecord:
     """Load the trajectory arrays needed by notebook viewers without importing MLX."""
 
     with np.load(path, allow_pickle=False) as data:
@@ -73,8 +75,11 @@ def load_prepared_npz_trajectory(path: str | Path) -> PreparedTrajectoryRecord:
             name: np.asarray(data[f"energy_term::{name}"]) for name in term_names
         }
         diagnostic_steps, diagnostic_time = _load_diagnostic_axis(data, metadata)
+        cell = data.get("cell")
         return PreparedTrajectoryRecord(
             sampled_positions=np.asarray(data["sampled_positions"], dtype=np.float32),
+            cell=None if cell is None or not cell.size else cell,
+            cell_history=data.get("cell_history"),
             sampled_steps=np.asarray(data["sampled_steps"]),
             sampled_time=np.asarray(data["sampled_time"]),
             diagnostic_steps=diagnostic_steps,
@@ -106,7 +111,9 @@ def _load_diagnostic_axis(data, metadata: dict[str, Any]) -> tuple[np.ndarray, n
 
 
 def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTrajectoryBundle:
-    """Load and cross-check all prepared artifacts for notebook visualization."""
+    """Build a viewer from prepared arrays and the trajectory, without a topology PDB."""
+
+    from mlx_atomistic.trajectory_adapters import trajectory_record_to_mdanalysis
 
     base_dir = Path(prepared_dir)
     view_path = base_dir / VIEW_PDB_NAME
@@ -116,12 +123,6 @@ def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTraject
         raise FileNotFoundError(msg)
 
     prepared = load_prepared_system(base_dir)
-    if not view_path.exists():
-        msg = (
-            f"missing topology PDB {view_path}; load_prepared_trajectory_bundle is "
-            "read-only and will not write view.pdb implicitly"
-        )
-        raise FileNotFoundError(msg)
     record = load_prepared_npz_trajectory(trajectory_path)
     if record.sampled_positions.ndim != 3 or record.sampled_positions.shape[2] != 3:
         msg = "trajectory sampled_positions must have shape (n_frames, n_atoms, 3)"
@@ -132,39 +133,23 @@ def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTraject
             f"{prepared.atom_count} != {record.sampled_positions.shape[1]}"
         )
         raise ValueError(msg)
-    prepared_symbols = tuple(str(item) for item in prepared.symbols.tolist())
-    if record.symbols and record.symbols != prepared_symbols:
-        msg = "prepared_system symbols do not match trajectory symbols"
-        raise ValueError(msg)
-
-    metadata = dict(record.metadata)
-    dt = metadata.get("dt")
-    sample_interval = metadata.get("sample_interval")
-    frame_dt = 1.0
-    if dt is not None and sample_interval is not None:
-        frame_dt = float(dt) * float(sample_interval)
-    universe = make_mdanalysis_universe(view_path, record.sampled_positions, dt=frame_dt)
-    if len(universe.atoms) != prepared.atom_count:
-        msg = (
-            "view.pdb atom count does not match prepared_system atom count: "
-            f"{len(universe.atoms)} != {prepared.atom_count}"
-        )
-        raise ValueError(msg)
     return PreparedTrajectoryBundle(
-        universe=universe,
+        universe=trajectory_record_to_mdanalysis(prepared, record),
         prepared=prepared,
         trajectory=record,
         prepared_dir=base_dir,
-        view_path=view_path,
+        view_path=view_path if view_path.is_file() else None,
         trajectory_path=trajectory_path,
     )
 
 
 def make_mdanalysis_universe(
-    view_path: str | Path,
+    view_path: str | Path | PreparedSystem,
     positions: np.ndarray,
     *,
-    dt: float = 1.0,
+    dt: float | None = None,
+    time_ps: np.ndarray | None = None,
+    cell_angstrom: np.ndarray | None = None,
 ):
     """Create an independent MDAnalysis universe for one notebook viewer.
 
@@ -173,25 +158,11 @@ def make_mdanalysis_universe(
     over that cursor, which appears as frame jumping in the notebook.
     """
 
-    try:
-        import MDAnalysis as mda
-    except ImportError as exc:
-        msg = "make_mdanalysis_universe requires MDAnalysis; install the viz extra."
-        raise RuntimeError(msg) from exc
+    from mlx_atomistic.trajectory_adapters import mdanalysis_universe_from_arrays
 
-    coordinates = np.asarray(positions, dtype=np.float32).copy()
-    if coordinates.ndim != 3 or coordinates.shape[2] != 3:
-        msg = "positions must have shape (n_frames, n_atoms, 3)"
-        raise ValueError(msg)
-    universe = mda.Universe(str(view_path))
-    universe.load_new(coordinates, order="fac", dt=float(dt))
-    if len(universe.atoms) != coordinates.shape[1]:
-        msg = (
-            "view structure atom count does not match trajectory atom count: "
-            f"{len(universe.atoms)} != {coordinates.shape[1]}"
-        )
-        raise ValueError(msg)
-    return universe
+    return mdanalysis_universe_from_arrays(
+        view_path, positions, dt_ps=dt, time_ps=time_ps, cell_angstrom=cell_angstrom
+    )
 
 
 def trajectory_to_multimodel_pdb(
