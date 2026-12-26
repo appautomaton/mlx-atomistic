@@ -23,7 +23,8 @@ from mlx_atomistic.io import (
     StreamingDCDReporter,
     _atomic_binary_writer,
     _encode_npz_json,
-    save_simulation_checkpoint,
+    _simulation_checkpoint_payload,
+    _validate_dcd_schedule,
 )
 
 
@@ -31,7 +32,7 @@ def _cell_from_matrix(matrix: np.ndarray) -> Cell | None:
     arr = np.asarray(matrix, dtype=np.float32)
     if arr.shape != (3, 3) or np.all(arr == 0.0):
         return None
-    if np.allclose(arr, np.diag(np.diag(arr)), atol=1e-6):
+    if np.array_equal(arr, np.diag(np.diag(arr))):
         return Cell.orthorhombic(np.diag(arr))
     return Cell.triclinic(arr)
 
@@ -70,6 +71,13 @@ def export_dcd(
     nsavc = frame_store.uniform_step_stride()
     if nsavc is None and frame_store.retained_count > 1:
         raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
+    assert first_step is not None
+    _validate_dcd_schedule(
+        n_atoms=frame_store.n_atoms,
+        istart=first_step,
+        nsavc=nsavc or 1,
+        n_frames=frame_store.retained_count,
+    )
     output = (
         nullcontext(target) if hasattr(target, "write") else _atomic_binary_writer(Path(target))
     )
@@ -79,7 +87,7 @@ def export_dcd(
         cell=default_cell,
         n_atoms=frame_store.n_atoms,
         has_unit_cell=has_cell,
-        istart=0 if first_step is None else first_step,
+        istart=first_step,
         nsavc=nsavc or 1,
     ) as writer:
         for pos_chunk, _, cell_chunk, step_chunk, _ in frame_store.iter_chunk_views():
@@ -196,46 +204,17 @@ def export_checkpoint(
 ) -> dict[str, Any]:
     """Serialize an in-memory ``SimulationCheckpoint`` to an explicit file or stream."""
 
-    n_atoms = int(checkpoint.positions.shape[0])
-    meta_bytes = len(json.dumps(checkpoint.metadata or {}, sort_keys=True).encode("utf-8"))
+    payload = _simulation_checkpoint_payload(checkpoint)
     estimate = estimate_export_bytes(
         "checkpoint",
-        n_atoms=n_atoms,
+        n_atoms=int(checkpoint.positions.shape[0]),
         has_cell=checkpoint.cell is not None,
-        has_neighbor_ref=checkpoint.neighbor_reference_positions.size > 0,
-        metadata_bytes=meta_bytes,
+        checkpoint_payload_bytes=sum(array.nbytes for array in payload.values()),
     )
 
-    cell = None
-    if checkpoint.cell is not None:
-        raw = np.asarray(checkpoint.cell, dtype=np.float32)
-        cell = Cell.orthorhombic(raw) if raw.shape == (3,) else Cell.triclinic(raw)
-
-    kwargs: dict[str, Any] = {
-        "cell": cell,
-        "thermostat": checkpoint.thermostat,
-        "barostat": checkpoint.barostat or None,
-        "molecule_ids": (
-            None if checkpoint.molecule_ids.size == 0 else checkpoint.molecule_ids
-        ),
-        "neighbor_policy": checkpoint.neighbor_policy,
-        "neighbor_reference_positions": (
-            None
-            if checkpoint.neighbor_reference_positions.size == 0
-            else checkpoint.neighbor_reference_positions
-        ),
-        "neighbor_state": checkpoint.neighbor_state,
-        "force_terms": checkpoint.force_terms,
-        "diagnostic_cursor": checkpoint.diagnostic_cursor,
-        "cell_history_cursor": checkpoint.cell_history_cursor,
-        "metadata": checkpoint.metadata,
-        "prng_key": checkpoint.prng_key,
-        "steering": checkpoint.steering or None,
-    }
-    state = checkpoint.state()
     written_bytes = write_archive(
         target,
-        lambda writer: save_simulation_checkpoint(writer, state, **kwargs),
+        lambda writer: np.savez_compressed(writer, **payload),
         max_bytes=max_bytes,
     )
 
