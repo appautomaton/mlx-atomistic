@@ -56,8 +56,9 @@ def _qe_output(atom_count: int = 8) -> str:
     )
     return f"""
 Program PWSCF v.7.4.1 starts on 16Jul2026
+scf convergence threshold =      1.0E-10
 !    total energy              =     -60.00000000 Ry
-estimated scf accuracy    <       0.00000001 Ry
+estimated scf accuracy    <          5.0E-11 Ry
 convergence has been achieved in  9 iterations
 Forces acting on atoms (cartesian axes, Ry/au):
 {forces}
