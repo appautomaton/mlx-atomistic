@@ -21,9 +21,16 @@ from mlx_atomistic.qc import (
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell, select_embedding_shell
-from mlx_atomistic.qc.integrals import build_ri_integrals
+from mlx_atomistic.qc.integrals import (
+    build_ri_integrals,
+    compute_kinetic_matrix,
+    compute_nuclear_matrix,
+    compute_overlap_matrix,
+    compute_point_charge_attraction,
+)
 from mlx_atomistic.qc.mol_grids import build_molecular_grid
 from mlx_atomistic.qc.mol_ks import RKSConfig, run_rks
+from mlx_atomistic.qc.mol_tda_grad import run_ri_tda_gradient
 from mlx_atomistic.qc.mol_tddft import run_ri_tda
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import (
@@ -863,3 +870,342 @@ def test_subspace_comparison_invariance_projection_loss_and_truncation(
             assert 0.0 < lossy.subspace_projection_retention < 0.10
             assert 0.20 < lossy.physical_singular_values[-1] < 0.30
     monkeypatch.undo()
+
+
+def test_asymmetric_formaldehyde_independent_fresh_build_shift_and_gradient() -> None:
+    """Verify two-field PBE0 RI-TDA shift and derivative on C1 CH2O via independent builds."""
+
+    atoms = ("C", "O", "H", "H")
+    pos0 = np.array(
+        [
+            [0.00, 0.00, 0.00],
+            [0.04, -0.03, 2.28],
+            [0.12, 1.79, -1.08],
+            [-0.18, -1.74, -1.14],
+        ],
+        dtype=np.float64,
+    )
+    mm_coords = np.array(
+        [
+            [0.25, 3.10, 0.60],
+            [-0.30, -3.15, 0.50],
+            [0.10, -0.10, 5.95],
+            [-0.15, 0.12, -3.85],
+        ],
+        dtype=np.float64,
+    )
+    mm_charges = np.array([0.20, -0.10, 0.95, -0.85], dtype=np.float64)
+    pool = PointChargeField(mm_coords, mm_charges)
+    ref_shell = select_embedding_shell(pool, pos0[:2], (1, 1, 2, 2), cutoff_bohr=3.3)
+    tgt_shell = select_embedding_shell(pool, pos0[:2], (1, 1, 2, 2), cutoff_bohr=4.2)
+    ref_coords_before = ref_shell.field.coords_bohr.copy()
+    tgt_coords_before = tgt_shell.field.coords_bohr.copy()
+    ref_charges_before = ref_shell.field.charges.copy()
+    tgt_charges_before = tgt_shell.field.charges.copy()
+
+    sys0 = MolecularSystem.from_positions(atoms, pos0, unit="bohr")
+    basis0 = load_basis(sys0, "sto-3g")
+    grid0 = build_molecular_grid(sys0, level="coarse", n_radial=15, angular_degree=7)
+    n_frozen = 2
+    n_roots = 4
+
+    cmp_default = compare_pbe0_tda_embeddings(
+        sys0,
+        basis0,
+        ref_shell,
+        tgt_shell,
+        reference_label="side_only",
+        target_label="with_axial_dipole",
+        state_index=1,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        grid=grid0,
+    )
+    shift_grad = compute_pbe0_tda_embedding_shift_gradient(
+        sys0,
+        basis0,
+        ref_shell,
+        tgt_shell,
+        reference_label="side_only",
+        target_label="with_axial_dipole",
+        state_index=1,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        grid=grid0,
+    )
+    cmp_tight = shift_grad.comparison
+    assert cmp_default.reference_selected_indices == (0, 1)
+    assert cmp_default.target_selected_indices == (0, 1, 2, 3)
+    assert cmp_default.reference_net_charge == pytest.approx(0.10, abs=1e-15)
+    assert cmp_default.target_net_charge == pytest.approx(0.20, abs=1e-15)
+    assert cmp_tight.reference_state_index == 1
+    assert cmp_tight.matched_target_state_index == 1
+    assert cmp_tight.excitation_energy_shift_ev > 0.25
+    assert 0.98 < cmp_tight.physical_overlap < 0.995
+
+    for rks_res in (
+        cmp_default.reference_rks,
+        cmp_default.target_rks,
+        cmp_tight.reference_rks,
+        cmp_tight.target_rks,
+    ):
+        assert rks_res.converged
+        assert rks_res.backend_used == "cpu"
+        assert rks_res.grid_backend_used == "cpu"
+        assert rks_res.eri_precision == "fp64"
+    for tda_res in (
+        cmp_default.reference_tda,
+        cmp_default.target_tda,
+        cmp_tight.reference_tda,
+        cmp_tight.target_tda,
+    ):
+        assert tda_res.converged
+        assert tda_res.backend_used == "cpu"
+        assert tda_res.grid_backend_used == "cpu"
+        assert tda_res.n_frozen == n_frozen
+        assert tda_res.functional == "pbe0"
+        assert tda_res.spin_state == "singlet"
+    for grad_res in (shift_grad.reference_gradient, shift_grad.target_gradient):
+        assert grad_res.cpks_converged
+        assert grad_res.backend_used == "cpu"
+        assert grad_res.grid_backend_used == "cpu"
+        assert grad_res.n_frozen == n_frozen
+        assert grad_res.functional == "pbe0"
+        assert grad_res.spin_state == "singlet"
+
+    # Independent fresh per-field core and RI builds at the center geometry.
+    def _fresh_field_solve(sys_g, basis_g, grid_g, field, *, tight: bool):
+        ints_g = build_ri_integrals(
+            sys_g, basis_g, point_charges=field, eri_precision="fp64", eri_backend="cpu"
+        )
+        cfg_g = (
+            RKSConfig(
+                functional="pbe0",
+                grid_level=grid_g.level,
+                energy_tol=1e-12,
+                density_tol=1e-10,
+                grad_tol=1e-10,
+                backend="cpu",
+                grid_backend="cpu",
+            )
+            if tight
+            else RKSConfig(
+                functional="pbe0", grid_level=grid_g.level, backend="cpu", grid_backend="cpu"
+            )
+        )
+        rks_g = run_rks(ints_g, basis_g, grid_g, functional="pbe0", config=cfg_g)
+        tda_g = run_ri_tda(
+            rks_g,
+            ints_g,
+            system=sys_g,
+            basis=basis_g,
+            grid=grid_g,
+            n_roots=n_roots,
+            n_frozen=n_frozen,
+            tol=1e-10 if tight else 1e-7,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        return ints_g, rks_g, tda_g
+
+    s0_raw = compute_overlap_matrix(basis0)
+    t0_raw = compute_kinetic_matrix(basis0)
+    vnuc0_raw = compute_nuclear_matrix(sys0.atomic_numbers, sys0.positions_bohr, basis0)
+    i_ref_def, r_ref_def, t_ref_def = _fresh_field_solve(
+        sys0, basis0, grid0, ref_shell.field, tight=False
+    )
+    i_tgt_def, r_tgt_def, t_tgt_def = _fresh_field_solve(
+        sys0, basis0, grid0, tgt_shell.field, tight=False
+    )
+    for ints_f, shell_f in ((i_ref_def, ref_shell), (i_tgt_def, tgt_shell)):
+        assert ints_f.eri_precision == "fp64"
+        vmm_raw = compute_point_charge_attraction(shell_f.field, basis0, backend="cpu")
+        np.testing.assert_allclose(ints_f.overlap, s0_raw, rtol=0.0, atol=1e-14)
+        np.testing.assert_allclose(
+            ints_f.kinetic + ints_f.nuclear, t0_raw + vnuc0_raw + vmm_raw, rtol=0.0, atol=1e-14
+        )
+
+    assert cmp_tight.reference_rks.geometry_fingerprint == i_ref_def.geometry_fingerprint
+    assert cmp_tight.target_rks.geometry_fingerprint == i_tgt_def.geometry_fingerprint
+    assert cmp_tight.reference_rks.basis_fingerprint == i_ref_def.basis_fingerprint
+    assert cmp_tight.reference_rks.aux_basis_fingerprint == i_ref_def.aux_basis_fingerprint
+    assert (
+        cmp_tight.reference_rks.core_hamiltonian_fingerprint
+        == i_ref_def.core_hamiltonian_fingerprint
+    )
+    assert (
+        cmp_tight.target_rks.core_hamiltonian_fingerprint
+        == i_tgt_def.core_hamiltonian_fingerprint
+    )
+    assert (
+        cmp_tight.reference_rks.core_hamiltonian_fingerprint
+        != cmp_tight.target_rks.core_hamiltonian_fingerprint
+    )
+    assert (
+        cmp_tight.reference_rks.electronic_embedding_fingerprint
+        == i_ref_def.electronic_embedding_fingerprint
+    )
+    assert (
+        cmp_tight.target_rks.electronic_embedding_fingerprint
+        == i_tgt_def.electronic_embedding_fingerprint
+    )
+    assert (
+        cmp_tight.reference_rks.electronic_embedding_fingerprint
+        != cmp_tight.target_rks.electronic_embedding_fingerprint
+    )
+    assert cmp_default.excitation_energy_shift_ev == pytest.approx(
+        float(t_tgt_def.excitation_energies_ev[0] - t_ref_def.excitation_energies_ev[0]),
+        abs=1e-12,
+    )
+    assert cmp_default.ground_energy_shift_ha == pytest.approx(
+        float(r_tgt_def.total_energy - r_ref_def.total_energy), abs=1e-12
+    )
+
+    def _ao_transition_density(rks_res, tda_res, root0: int) -> np.ndarray:
+        c_mo = rks_res.mo_coefficients
+        c_act = c_mo[:, n_frozen : rks_res.n_occ]
+        c_vir = c_mo[:, rks_res.n_occ : rks_res.n_mo]
+        return c_act @ tda_res.amplitudes[root0] @ c_vir.T
+
+    # Check root isolation and common-AO transition-density overlap directly in AO space.
+    for side_tda in (cmp_tight.reference_tda, cmp_tight.target_tda):
+        gaps_ha = np.abs(side_tda.excitation_energies[1:] - side_tda.excitation_energies[0])
+        assert float(np.min(gaps_ha)) > 0.15
+    t_ao_ref0 = _ao_transition_density(cmp_tight.reference_rks, cmp_tight.reference_tda, 0)
+    t_ao_tgt0 = _ao_transition_density(cmp_tight.target_rks, cmp_tight.target_tda, 0)
+    ao_inner = [
+        float(
+            np.sum(
+                t_ao_ref0
+                * (
+                    s0_raw
+                    @ _ao_transition_density(cmp_tight.target_rks, cmp_tight.target_tda, j)
+                    @ s0_raw
+                )
+            )
+        )
+        for j in range(n_roots)
+    ]
+    assert abs(ao_inner[0]) == pytest.approx(cmp_tight.physical_overlap, abs=1e-12)
+    assert math.copysign(1.0, ao_inner[0]) == cmp_tight.phase_sign
+    assert max(abs(val) for val in ao_inner[1:]) < 0.15
+
+    # Autonomous per-field run_ri_tda_gradient builds its own core, RI factors, SCF, and TDA.
+    auto_grads = [
+        run_ri_tda_gradient(
+            sys0,
+            basis0,
+            functional="pbe0",
+            spin_state="singlet",
+            state_index=1,
+            n_frozen=n_frozen,
+            grid=grid0,
+            point_charges=shell_f.field,
+            eri_precision="fp64",
+            eri_backend="cpu",
+            cpks_tol=1e-10,
+            cpks_max_iter=80,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        for shell_f in (ref_shell, tgt_shell)
+    ]
+    g_ref_auto, g_tgt_auto = auto_grads
+    assert cmp_tight.excitation_energy_shift_ev == pytest.approx(
+        float(g_tgt_auto.excitation_energy_ev - g_ref_auto.excitation_energy_ev), abs=1e-12
+    )
+    np.testing.assert_allclose(
+        shift_grad.excitation_shift_gradient_ev_bohr,
+        (g_tgt_auto.tda_excitation_gradient - g_ref_auto.tda_excitation_gradient)
+        * _HARTREE_TO_EV,
+        rtol=0.0,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        shift_grad.reference_gradient.mm_gradient,
+        g_ref_auto.mm_gradient,
+        rtol=0.0,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        shift_grad.target_gradient.mm_gradient,
+        g_tgt_auto.mm_gradient,
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    # Central finite difference from fresh per-field builds at +/- h with fixed MM coordinates.
+    direction = np.array(
+        [
+            [0.18, -0.12, -0.62],
+            [-0.15, 0.14, 0.65],
+            [-0.02, 0.19, -0.02],
+            [-0.01, -0.21, -0.01],
+        ],
+        dtype=np.float64,
+    )
+    direction /= float(np.linalg.norm(direction))
+    step_bohr = 1e-4
+
+    fd_exc_shifts_ev = []
+    fd_gnd_shifts_ha = []
+    fd_tot_shifts_ha = []
+    for sign in (1.0, -1.0):
+        sys_d = MolecularSystem.from_positions(
+            atoms, pos0 + sign * step_bohr * direction, unit="bohr"
+        )
+        basis_d = load_basis(sys_d, "sto-3g")
+        grid_d = build_molecular_grid(sys_d, level="coarse", n_radial=15, angular_degree=7)
+        s_cross = compute_cross_ao_overlap(basis0, basis_d)
+        i_ref_d, r_ref_d, t_ref_d = _fresh_field_solve(
+            sys_d, basis_d, grid_d, ref_shell.field, tight=True
+        )
+        _, r_tgt_d, t_tgt_d = _fresh_field_solve(
+            sys_d, basis_d, grid_d, tgt_shell.field, tight=True
+        )
+        for side_tda_d in (t_ref_d, t_tgt_d):
+            gaps_d = np.abs(side_tda_d.excitation_energies[1:] - side_tda_d.excitation_energies[0])
+            assert float(np.min(gaps_d)) > 0.15
+
+        t_ao_ref_d = _ao_transition_density(r_ref_d, t_ref_d, 0)
+        t_ao_tgt_d = _ao_transition_density(r_tgt_d, t_tgt_d, 0)
+        assert abs(float(np.sum(t_ao_ref0 * (s_cross @ t_ao_ref_d @ s_cross.T)))) > 0.9999
+        assert abs(float(np.sum(t_ao_tgt0 * (s_cross @ t_ao_tgt_d @ s_cross.T)))) > 0.9999
+        s_d = i_ref_d.overlap
+        assert abs(float(np.sum(t_ao_ref_d * (s_d @ t_ao_tgt_d @ s_d)))) > 0.98
+
+        fd_exc_shifts_ev.append(
+            float(t_tgt_d.excitation_energies_ev[0] - t_ref_d.excitation_energies_ev[0])
+        )
+        fd_gnd_shifts_ha.append(float(r_tgt_d.total_energy - r_ref_d.total_energy))
+        fd_tot_shifts_ha.append(
+            float(t_tgt_d.excited_total_energies[0] - t_ref_d.excited_total_energies[0])
+        )
+
+    np.testing.assert_array_equal(ref_shell.field.coords_bohr, ref_coords_before)
+    np.testing.assert_array_equal(tgt_shell.field.coords_bohr, tgt_coords_before)
+    np.testing.assert_array_equal(ref_shell.field.charges, ref_charges_before)
+    np.testing.assert_array_equal(tgt_shell.field.charges, tgt_charges_before)
+
+    fd_exc_ev = (fd_exc_shifts_ev[0] - fd_exc_shifts_ev[1]) / (2.0 * step_bohr)
+    fd_gnd_ha = (fd_gnd_shifts_ha[0] - fd_gnd_shifts_ha[1]) / (2.0 * step_bohr)
+    fd_tot_ha = (fd_tot_shifts_ha[0] - fd_tot_shifts_ha[1]) / (2.0 * step_bohr)
+
+    ref_g, tgt_g = shift_grad.reference_gradient, shift_grad.target_gradient
+    ana_exc_ev = float(np.sum(shift_grad.excitation_shift_gradient_ev_bohr * direction))
+    ana_exc_ha = float(
+        np.sum((tgt_g.tda_excitation_gradient - ref_g.tda_excitation_gradient) * direction)
+    )
+    ana_gnd_ha = float(np.sum((tgt_g.rks_gradient - ref_g.rks_gradient) * direction))
+    ana_tot_ha = float(np.sum((tgt_g.gradient - ref_g.gradient) * direction))
+
+    assert ana_exc_ev == pytest.approx(fd_exc_ev, abs=5e-7)
+    assert ana_exc_ha * _HARTREE_TO_EV == pytest.approx(ana_exc_ev, abs=1e-13)
+    assert ana_gnd_ha == pytest.approx(fd_gnd_ha, abs=5e-8)
+    assert ana_tot_ha == pytest.approx(fd_tot_ha, abs=5e-8)
+
+    # Discriminate reversed target-minus-reference sign, missing eV conversion, and unsubtracted
+    # ground-state nuclear derivative.
+    assert abs((-ana_exc_ev) - fd_exc_ev) > 3.0
+    assert abs(ana_exc_ha - fd_exc_ev) > 1.5
+    assert abs(ana_tot_ha * _HARTREE_TO_EV - fd_exc_ev) > 0.9
