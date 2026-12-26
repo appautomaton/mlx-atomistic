@@ -73,6 +73,7 @@ from mlx_atomistic.qc.grad import (
     _build_b_from_factor,
     _build_dropped_ao_subspace,
     _contract_eri_3c_gradient_with_schwarz,
+    _core_hamiltonian,
     _expected_nuclear_repulsion,
     _factorize_metric_2c,
     _freeze_grad_array,
@@ -2229,25 +2230,6 @@ def _build_uks_lr_exchange_densities(
 
     gamma_2c = 0.5 * gamma_2c + 0.5 * gamma_2c.T
     return gamma_3c, gamma_2c
-
-
-def _core_hamiltonian(
-    system: MolecularSystem,
-    orb_basis: BasisSet,
-    integrals: RIIntegrals | None,
-    pc_field: PointChargeField | None,
-    backend: GradBackend,
-) -> np.ndarray:
-    """Return the core Hamiltonian from ``integrals``, or build it when they are omitted."""
-
-    if integrals is not None:
-        return integrals.kinetic + integrals.nuclear
-    h_core = compute_kinetic_matrix(orb_basis) + compute_nuclear_matrix(
-        system.atomic_numbers, system.positions_bohr, orb_basis
-    )
-    if pc_field is not None and pc_field.n_charges > 0:
-        h_core = h_core + compute_point_charge_attraction(pc_field, orb_basis, backend=backend)
-    return h_core
 
 
 def _build_uks_focks(

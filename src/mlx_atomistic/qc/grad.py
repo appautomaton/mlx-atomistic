@@ -40,6 +40,11 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._response_exec import RICPUResponseExecutor, cpu_response_budget
+from mlx_atomistic.qc._supplied_results import (
+    validate_supplied_density,
+    validate_supplied_fock,
+    validate_supplied_occupied_orbitals,
+)
 from mlx_atomistic.qc._validation import (
     compute_basis_fingerprint,
     compute_core_hamiltonian_fingerprint,
@@ -86,6 +91,7 @@ from mlx_atomistic.qc.rhf import (
 from mlx_atomistic.qc.uhf import (
     UHFConfig,
     UHFResult,
+    _build_spin_exchange_from_mo,
     run_uhf,
 )
 from mlx_atomistic.qc.ump2 import RIUMP2Config, _build_spin_b_iap
@@ -1666,6 +1672,38 @@ def _make_local_ri_integrals(
     return ints_local
 
 
+def _core_hamiltonian(
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    integrals: RIIntegrals | None,
+    pc_field: PointChargeField | None,
+    backend: GradBackend,
+) -> np.ndarray:
+    """Return the core Hamiltonian from ``integrals``, or build it when they are omitted."""
+
+    if integrals is not None:
+        return integrals.kinetic + integrals.nuclear
+    h_core = compute_kinetic_matrix(orb_basis) + compute_nuclear_matrix(
+        system.atomic_numbers, system.positions_bohr, orb_basis
+    )
+    if pc_field is not None and pc_field.n_charges > 0:
+        h_core = h_core + compute_point_charge_attraction(pc_field, orb_basis, backend=backend)
+    return h_core
+
+
+def _rebuild_hf_focks(
+    h_core: np.ndarray,
+    b_scf: np.ndarray,
+    total_density: np.ndarray,
+    *occupied: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """Build the target HF operator once in float64 using the gradient's RI factors."""
+
+    b_flat = b_scf.reshape(b_scf.shape[0], -1)
+    h_j = h_core + ((b_flat @ total_density.ravel()) @ b_flat).reshape(total_density.shape)
+    return tuple(_symmetrize_matrix(h_j - _build_spin_exchange_from_mo(b_scf, c)) for c in occupied)
+
+
 def _validate_rhf_result_for_gradient(
     rhf_result: RHFResult,
     system: MolecularSystem,
@@ -3014,6 +3052,19 @@ def run_rhf_gradient(
     eps_occ = eps_mo[:n_occ]
     d_hf = 2.0 * (c_occ @ c_occ.T)
     d_hf = 0.5 * d_hf + 0.5 * d_hf.T
+    if rhf_result is not None:
+        validate_supplied_occupied_orbitals(
+            (c_mo,),
+            (eps_mo,),
+            (n_occ,),
+            _rebuild_hf_focks(
+                _core_hamiltonian(system, orb_basis, integrals, pc_field, "cpu"),
+                b_scf, d_hf, c_occ,
+            ),
+            None if dropped_ao is None else (fock_ao,),
+            "rhf_result",
+            is_fp32=rhf.backend_used == "mlx_fp32" or actual_eri_precision == "fp32",
+        )
     w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_hf = 0.5 * w_hf + 0.5 * w_hf.T
     if dropped_ao is not None:
@@ -3385,6 +3436,17 @@ def run_rimp2_gradient(
     eps_occ = eps_mo[:n_occ]
     d_hf = 2.0 * (c_occ @ c_occ.T)
     d_hf = 0.5 * d_hf + 0.5 * d_hf.T
+    if rhf_result is not None:
+        validate_supplied_density(d_hf, rhf.density_matrix, "rhf_result")
+        (rebuilt,) = _rebuild_hf_focks(
+            _core_hamiltonian(system, orb_basis, integrals, pc_field, "cpu"),
+            b_scf, d_hf, c_occ,
+        )
+        validate_supplied_fock(
+            c_mo, eps_mo, rebuilt, fock_ao, "rhf_result",
+            is_fp32=rhf.backend_used == "mlx_fp32" or actual_eri_precision == "fp32",
+        )
+        del rebuilt
     w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_hf = 0.5 * w_hf + 0.5 * w_hf.T
     if dropped_ao is not None:
@@ -4200,6 +4262,19 @@ def run_uhf_gradient(
         w_b = np.zeros((n_ao, n_ao), dtype=np.float64)
 
     d_tot = 0.5 * (d_a + d_b) + 0.5 * (d_a + d_b).T
+    if uhf_result is not None:
+        validate_supplied_occupied_orbitals(
+            (c_a, c_b),
+            (eps_a, eps_b),
+            (n_alpha, n_beta),
+            _rebuild_hf_focks(
+                _core_hamiltonian(system, orb_basis, integrals, pc_field, "cpu"),
+                b_scf, d_tot, c_occ_a, c_occ_b,
+            ),
+            None if dropped_ao is None else (fock_a, fock_b),
+            "uhf_result",
+            is_fp32=uhf.backend_used == "mlx_fp32" or actual_eri_precision == "fp32",
+        )
     w_uhf = w_a + w_b
     w_uhf = 0.5 * w_uhf + 0.5 * w_uhf.T
     if dropped_ao is not None:
@@ -4542,7 +4617,7 @@ def run_riump2_gradient(
         else:
             uhf = uhf_result
 
-    c_a_raw, c_b_raw, _, _, fock_a, fock_b = _validate_uhf_result_for_gradient(
+    c_a_raw, c_b_raw, eps_a, eps_b, fock_a, fock_b = _validate_uhf_result_for_gradient(
         uhf,
         system,
         orb_basis,
@@ -4626,6 +4701,23 @@ def run_riump2_gradient(
         d_b = np.zeros((n_ao, n_ao), dtype=np.float64)
         w_b = np.zeros((n_ao, n_ao), dtype=np.float64)
     d_tot = 0.5 * (d_a + d_b) + 0.5 * (d_a + d_b).T
+    if uhf_result is not None:
+        validate_supplied_density(d_a, uhf.density_matrix_alpha, "uhf_result.alpha")
+        validate_supplied_density(d_b, uhf.density_matrix_beta, "uhf_result.beta")
+        rebuilt_a, rebuilt_b = _rebuild_hf_focks(
+            _core_hamiltonian(system, orb_basis, integrals, pc_field, "cpu"),
+            b_scf, d_tot, c_occ_a, c_occ_b,
+        )
+        for spin, coeff, energies, rebuilt, stored, count in (
+            ("alpha", c_a, eps_a, rebuilt_a, fock_a, n_alpha),
+            ("beta", c_b, eps_b, rebuilt_b, fock_b, n_beta),
+        ):
+            validate_supplied_fock(
+                coeff, energies, rebuilt, stored, f"uhf_result.{spin}",
+                is_fp32=uhf.backend_used == "mlx_fp32" or actual_eri_precision == "fp32",
+                semicanonical_blocks=(n_frozen, count),
+            )
+        del rebuilt_a, rebuilt_b, rebuilt
     w_uhf = w_a + w_b
     w_uhf = 0.5 * w_uhf + 0.5 * w_uhf.T
     if dropped_ao is not None:
