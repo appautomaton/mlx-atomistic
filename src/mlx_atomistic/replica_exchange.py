@@ -9,6 +9,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm, _energy_forces_from_terms
@@ -90,6 +91,7 @@ def temperature_exchange_probability(
     )
 
 
+@_admission.workspace_scope()
 def simulate_replica_exchange(
     initial_states: list[SimulationState] | tuple[SimulationState, ...],
     force_terms: ForceTerm
@@ -117,6 +119,8 @@ def simulate_replica_exchange(
     Each call starts new per-replica Langevin random streams derived from
     ``seed``. Streams persist across swaps within that call. Passing final
     states into another call does not restore the previous random streams.
+    Admission estimates the numerical state and exchange histories. Custom
+    force workspaces and Python swap records can require additional memory.
     """
 
     if config is None:
@@ -160,6 +164,17 @@ def simulate_replica_exchange(
         msg = "temperatures must be finite and positive"
         raise ValueError(msg)
     lambda_values = _normalize_lambdas(lambdas, len(states))
+    # Chunks keep no trajectory. The old and new FP32 positions, velocities
+    # and forces overlap, with one mass vector and one two-word key per slot.
+    atoms = sum(len(state.positions) for state in states)
+    xyz_bytes = 3 * 4 * atoms
+    state_bytes = (6 if config.steps else 1) * xyz_bytes + 4 * atoms + 8 * len(states)
+    # Both output matrices include the initial row and a final partial round.
+    # One NumPy conversion buffer coexists with the FP32 and int32 results.
+    whole_rounds, tail = divmod(int(config.steps), swap_interval)
+    rounds = int(whole_rounds) + int(tail != 0)
+    history_bytes = 3 * 4 * len(states) * (rounds + 1)
+    _admission.admit(additional_bytes=state_bytes + history_bytes)
     term_sets = _replica_force_terms(force_terms, len(states), lambda_values)
     rng = np.random.default_rng(seed)
     carries = _initial_replica_carries(len(states), seed=seed)

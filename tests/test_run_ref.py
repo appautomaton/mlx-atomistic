@@ -102,6 +102,19 @@ def test_build_exec_env_prepends_checkout_src_once(tmp_path: Path) -> None:
     assert env["PYTHONPATH"] == f"{src}{os.pathsep}/other"
 
 
+def test_reference_budget_denies_before_exec(monkeypatch, capsys):
+    monkeypatch.setattr(run_ref, "resolve_ref_python", lambda **kwargs: Path(sys.executable))
+
+    def unexpected(*args):
+        pytest.fail("a refused reference command started")
+
+    monkeypatch.setattr(run_ref.os, "execve", unexpected)
+    assert run_ref.main(["--memory-mib", "0", "-c", "pass"]) == 2
+    assert "--memory-mib" in capsys.readouterr().err
+    assert run_ref.main(["--memory-mib", str(1 << 40), "-c", "pass"]) == 1
+    assert "admission denied" in capsys.readouterr().err
+
+
 def test_cli_execs_stub_with_src_pythonpath_and_args(tmp_path: Path) -> None:
     stub = _make_stub_python(tmp_path / "stub-python")
     env = os.environ.copy()

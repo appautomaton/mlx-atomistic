@@ -10,6 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.neighbors import DEFAULT_LARGE_SYSTEM_NEIGHBOR_BACKEND
 from mlx_atomistic.topology import Topology
@@ -780,6 +781,30 @@ def estimate_dense_nonbonded_bytes(n_atoms: int, *, components: str = "combined"
     return int(n_atoms) * int(n_atoms) * factor * _FLOAT_BYTES
 
 
+def _pair_workspace_bytes(
+    n_atoms: int, *, components: str, tile_size: int, topology: Topology | None
+) -> int:
+    # Row tiles bound pair arithmetic. A supplied topology still builds a
+    # full mask and two scale matrices, first in NumPy and then in MLX.
+    if n_atoms <= 1:
+        return 0
+    rows = min(n_atoms, tile_size)
+    size = estimate_dense_nonbonded_bytes(n_atoms, components=components) * rows // n_atoms
+    if topology is not None:
+        size += 2 * (1 + 2 * _FLOAT_BYTES) * n_atoms**2
+    return size
+
+
+def _check_pair_workspace(
+    n_atoms: int, *, components: str, tile_size: int, topology: Topology | None
+) -> None:
+    _admission.ensure_workspace(
+        _pair_workspace_bytes(
+            n_atoms, components=components, tile_size=tile_size, topology=topology
+        )
+    )
+
+
 def choose_nonbonded_backend(
     *,
     requested: NonbondedBackend,
@@ -980,6 +1005,7 @@ def dense_lj_energy_forces(
     n_atoms = int(positions.shape[0])
     if n_atoms <= 1:
         return _zero_energy(positions), mx.zeros_like(positions)
+    _check_pair_workspace(n_atoms, components="lj", tile_size=n_atoms, topology=topology)
     displacement = positions[:, None, :] - positions[None, :, :]
     if cell is not None:
         displacement = cell.minimum_image(displacement)
@@ -1037,6 +1063,7 @@ def tiled_lj_energy_forces(
     n_atoms = int(positions.shape[0])
     if n_atoms <= 1:
         return _zero_energy(positions), mx.zeros_like(positions)
+    _check_pair_workspace(n_atoms, components="lj", tile_size=tile_size, topology=topology)
     topology_mask, lj_scales, _ = topology_dense_matrices(
         n_atoms,
         topology=topology,
@@ -1135,6 +1162,7 @@ def dense_combined_energy_forces(
     if n_atoms <= 1:
         zero = _zero_energy(positions)
         return zero, zero, mx.zeros_like(positions)
+    _check_pair_workspace(n_atoms, components="combined", tile_size=n_atoms, topology=topology)
     displacement = positions[:, None, :] - positions[None, :, :]
     if cell is not None:
         displacement = cell.minimum_image(displacement)
@@ -1209,6 +1237,7 @@ def tiled_combined_energy_forces(
     if n_atoms <= 1:
         zero = _zero_energy(positions)
         return zero, zero, mx.zeros_like(positions)
+    _check_pair_workspace(n_atoms, components="combined", tile_size=tile_size, topology=topology)
     topology_mask, lj_scale_matrix, coulomb_scale_matrix = topology_dense_matrices(
         n_atoms,
         topology=topology,

@@ -25,7 +25,7 @@ from mlx_atomistic.cell_list import (
     build_periodic_pair_list,
     estimate_pair_list_bytes,
 )
-from mlx_atomistic.core import Atoms, Cell, _bounded_metal_limit_bytes, as_mx_array
+from mlx_atomistic.core import Atoms, Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.interaction_engine import (
     _DeviceFusedHalfSchedule32,
 )
@@ -267,16 +267,12 @@ def _bounded_metal_md_cache(*, max_cache_bytes: int | None = None) -> Iterator[N
     limit = _effective_metal_md_cache_limit_bytes()
     if max_cache_bytes is not None:
         limit = min(limit, max_cache_bytes)
-    previous_limit = mx.set_cache_limit(limit)
-    if previous_limit < limit:
-        mx.set_cache_limit(previous_limit)
-    token = _MLX_MD_CACHE_POLICY_ACTIVE.set(True)
-    try:
-        yield
-    finally:
-        _MLX_MD_CACHE_POLICY_ACTIVE.reset(token)
-        if previous_limit >= limit:
-            mx.set_cache_limit(previous_limit)
+    with _stricter_limit(mx.set_cache_limit, limit):
+        token = _MLX_MD_CACHE_POLICY_ACTIVE.set(True)
+        try:
+            yield
+        finally:
+            _MLX_MD_CACHE_POLICY_ACTIVE.reset(token)
 
 
 @dataclass(frozen=True)

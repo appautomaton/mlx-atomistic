@@ -12,10 +12,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
+from weakref import WeakSet
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._admission import admit
 from mlx_atomistic._session.carry import (
     NPTHotCarry,
     NVTHotCarry,
@@ -48,6 +51,7 @@ from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.io import SimulationCheckpoint
+from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.md import (
     Barostat,
     LangevinThermostat,
@@ -60,6 +64,10 @@ from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 from mlx_atomistic.units import MDUnitSystem
 from mlx_atomistic.virtual_sites import VirtualSiteManager
+
+# Untouched slots of a NumPy ring need not appear in the process footprint.
+# Track storage, not sessions, since snapshots can keep the frames alive.
+_frame_stores: WeakSet[BoundedFrameStore] = WeakSet()
 
 
 def _resolve_session_setting(
@@ -939,6 +947,7 @@ class Simulation:
                 "checkpoint taken before the failure"
             )
 
+    @_admission.workspace_scope()
     def run(
         self,
         steps: int,
@@ -953,6 +962,9 @@ class Simulation:
 
         Pausing between segments does not insert off-stride frames unless
         ``record_final_frame=True`` is explicitly requested.
+        Process admission covers observed MLX storage, planned frame buffers
+        and known Lennard-Jones workspace. Growth is checked at evaluation
+        boundaries. Force terms and neighbor rebuilds can require more memory.
 
         Args:
             steps: Number of integration steps to advance.
@@ -1005,17 +1017,50 @@ class Simulation:
             else _validate_positive_int(max_working_set_bytes, "max_working_set_bytes")
         )
         projected = self._frames.projected_bytes(planned_frames)
-        cache_limit = self._memory.check(
-            step=self.step,
-            frame_bytes=self._frames.allocated_bytes,
-            projected_bytes=projected,
-            limit=limit,
+        if self._frames.capacity:
+            _frame_stores.add(self._frames)
+        other_frames = sum(s.allocated_bytes for s in _frame_stores if s is not self._frames)
+        sites = self._carry.virtual_sites
+        force_bytes = _lj_workspace_bytes(
+            self._carry.n_atoms + (0 if sites is None else sites.n_virtual_sites),
+            self._carry.force_terms,
+            neighbor_manager=self._carry.neighbor_manager,
         )
+
+        def check_boundary(grant: int | None = None, *, final: bool = False) -> tuple[int, int]:
+            # A caller ceiling is fixed. A process grant can grow at a committed
+            # boundary, for example after the first neighbor list is built.
+            usage = self.memory_usage()
+            if limit is not None:
+                self._memory.check(
+                    usage,
+                    step=self.step,
+                    projected_bytes=projected,
+                    limit=limit,
+                )
+            growth = 0 if final else max(0, projected - usage["frame_bytes"])
+            if not final:
+                growth += force_bytes
+            planned = usage["total_bytes"] + growth + other_frames
+            if grant is None or planned > grant:
+                grant = admit(
+                    planned,
+                    additional_bytes=growth,
+                    refresh=grant is None,
+                    mlx_sample=(usage["mlx_active_bytes"], usage["mlx_cache_bytes"]),
+                )
+            available = grant - other_frames
+            if limit is not None:
+                available = min(available, limit)
+            return grant, max(0, available - usage["mlx_active_bytes"] - projected - force_bytes)
+
+        grant, cache_limit = check_boundary()
+        _admission.cover_workspace(force_bytes)
         self._frames.preflight_segment(planned_frames)
         active_reporters = (self._frames, self._diagnostics, *self._sinks, *reporters)
         remaining = int(steps)
         while True:
-            count = remaining if limit is None else min(remaining, self._evaluation_interval)
+            count = min(remaining, self._evaluation_interval)
             with _bounded_metal_md_cache(max_cache_bytes=cache_limit):
                 # A failing reporter can leave random streams and observations ahead of
                 # the physical state. Never resume or publish that partial boundary.
@@ -1037,12 +1082,7 @@ class Simulation:
                 )
                 self._advance_incomplete = False
             remaining -= count
-            cache_limit = self._memory.check(
-                step=self.step,
-                frame_bytes=self._frames.allocated_bytes,
-                projected_bytes=projected,
-                limit=limit,
-            )
+            grant, cache_limit = check_boundary(grant, final=not remaining)
             if not remaining:
                 break
         return SegmentSummary(

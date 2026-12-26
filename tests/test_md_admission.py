@@ -1,0 +1,305 @@
+"""Admission at MD input and segment boundaries, without a live scheduler or files."""
+
+import json
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from weakref import WeakSet
+from zipfile import ZipFile
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic import RetentionPolicy, Simulation, artifacts, simulation
+from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
+from mlx_atomistic.prep import _worker, _worker_input, synthetic_prepared_system
+
+_LJ_BYTES = estimate_dense_nonbonded_bytes(2, components="lj")
+
+
+@pytest.fixture
+def grants(monkeypatch):
+    calls = []
+
+    def reserve(planned_bytes=0, *, additional_bytes=0, refresh=False, mlx_sample=None):
+        calls.append((planned_bytes, additional_bytes, refresh))
+        return 2**30
+
+    monkeypatch.setattr(_worker, "admit", reserve)
+    monkeypatch.setattr(simulation, "admit", reserve)
+    monkeypatch.setattr(simulation, "_frame_stores", WeakSet())
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 120)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 70)
+    return calls
+
+
+def _session():
+    positions = np.array([[0, 0, 0], [1.2, 0, 0]], dtype=np.float32)
+    return Simulation(
+        positions,
+        np.zeros_like(positions),
+        evaluation_interval=2,
+        sample_interval=1,
+        retention=RetentionPolicy.ring(max_bytes=512),
+    )
+
+
+def test_one_process_request_per_segment_includes_other_live_frames(grants):
+    a, b = _session(), _session()
+    projected = a.frames.projected_bytes(1)
+    with pytest.raises(MemoryError, match="step 0"):
+        a.run(5, max_working_set_bytes=1)
+    assert grants == []
+    a.run(5, max_working_set_bytes=2**40)
+    b.run(1)
+    a.run(2)
+    assert grants == [
+        (190 + projected + _LJ_BYTES, projected + _LJ_BYTES, True),
+        (190 + 2 * projected + _LJ_BYTES, projected + _LJ_BYTES, True),
+        (190 + 2 * projected + _LJ_BYTES, _LJ_BYTES, True),
+    ]
+
+
+@pytest.mark.parametrize("ceiling", [None, 2**40, 300])
+def test_first_block_growth_obeys_the_caller_ceiling_not_the_initial_grant(
+    monkeypatch, grants, ceiling
+):
+    sim = _session()
+    frames = sim.frames.projected_bytes(1)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 120 if sim.step == 0 else 400)
+
+    def reserve(size, *, additional_bytes, refresh, mlx_sample):
+        assert sum(mlx_sample) == (190 if sim.step == 0 else 470)
+        grants.append((size, additional_bytes, refresh))
+        return size
+
+    monkeypatch.setattr(simulation, "admit", reserve)
+    expected = [(190 + frames + _LJ_BYTES, frames + _LJ_BYTES, True)]
+    if ceiling == 300:
+        with pytest.raises(MemoryError, match=f"step 2: .*max_working_set_bytes={300 + frames}"):
+            sim.run(5, max_working_set_bytes=300 + frames)
+        assert sim.step == 2 and not sim.advance_incomplete
+    else:
+        sim.run(5, max_working_set_bytes=ceiling)
+        assert sim.step == 5
+        expected.append((470 + frames + _LJ_BYTES, _LJ_BYTES, False))
+    assert grants == expected
+
+
+@pytest.mark.parametrize("failure", [MemoryError, RuntimeError])
+def test_denied_worker_keeps_the_same_boundary_and_control_channel(monkeypatch, grants, failure):
+    sim = _session()
+    guard = SimpleNamespace(identity="source", check=lambda: None)
+    owner = _worker._Owner(sim, guard, "cpu", None)
+    before = sim.checkpoint().metadata["session_boundary_sha256"]
+    command = dict(op="run", request_id="run", step=0, revision=0, identity="source", steps=3)
+    monkeypatch.setattr(mx, "clear_cache", lambda: pytest.fail("only admission owns cache retry"))
+
+    def deny(*args, **kwargs):
+        grants.append((args, kwargs))
+        raise failure("no grant")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(simulation, "admit", deny)
+        for change in (dict(step=2), dict(steps=0), dict(identity="wrong")):
+            assert "error" in owner.dispatch(command | change)[0]
+        assert not grants
+        receipt, done = owner.dispatch(command)
+        assert not done and "no grant" in receipt["error"]
+        assert receipt["step"] == receipt["revision"] == sim.frames.allocated_bytes == 0
+        assert sim.checkpoint().metadata["session_boundary_sha256"] == before
+        assert owner.dispatch(command)[0] == receipt
+        assert owner.dispatch({"op": "status"})[0]["state"] == "idle"
+        assert len(grants) == 1
+    accepted = command | dict(request_id="retry")
+    assert owner.dispatch(accepted)[0]["step"] == 3
+    assert owner.dispatch(accepted)[0]["step"] == 3
+    assert len(grants) == 2
+    monkeypatch.setattr(simulation, "admit", deny)
+    assert owner.dispatch(dict(op="release", step=3, revision=1, request_id="release"))[1]
+    assert len(grants) == 2
+
+
+def test_retained_growth_denial_reports_committed_boundary_without_replay(monkeypatch, grants):
+    sim = _session()
+    guard = SimpleNamespace(identity="source", check=lambda: None)
+    owner = _worker._Owner(sim, guard, "cpu", None)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 120 if sim.step == 0 else 400)
+
+    def reserve(size, *, additional_bytes=0, refresh=False, mlx_sample=None):
+        grants.append((size, refresh))
+        if not refresh:
+            raise MemoryError("new resident buffers")
+        return size
+
+    monkeypatch.setattr(simulation, "admit", reserve)
+    command = dict(op="run", request_id="run", step=0, revision=0, identity="source", steps=3)
+    receipt, _ = owner.dispatch(command)
+    assert "new resident buffers" in receipt["error"]
+    assert receipt["revision"] == 1 and receipt["step"] == 2
+    assert not sim.advance_incomplete
+    assert owner.dispatch(command)[0] == receipt
+    assert grants == [
+        (190 + sim.frames.allocated_bytes + _LJ_BYTES, True),
+        (470 + sim.frames.allocated_bytes + _LJ_BYTES, False),
+    ]
+
+
+def _pipe(prepared):
+    stream = BytesIO()
+    _worker_input.write_prepared(stream, prepared)
+    stream.seek(0)
+    return stream
+
+
+def test_pipe_reserves_before_array_body(monkeypatch, grants):
+    source = synthetic_prepared_system()
+    stream = _pipe(source)
+    header_end = 4 + int.from_bytes(stream.getvalue()[:4])
+    size = len(stream.getvalue()) - header_end
+
+    def reject(planned_bytes, *, additional_bytes):
+        assert planned_bytes == additional_bytes == size
+        raise MemoryError("denied")
+
+    monkeypatch.setattr(_worker, "admit", reject)
+    with pytest.raises(MemoryError, match="denied"):
+        _worker._prepare(stream, {}, 2**40)
+    assert stream.tell() == header_end
+
+
+def _archive(monkeypatch, *, compressed=True):
+    source = synthetic_prepared_system()
+    arrays = {name: getattr(source, name) for name in _worker_input._ARRAY_NAMES}
+    arrays["extra"] = np.zeros(65536, dtype=np.float32)
+    arrays["extension"] = np.zeros(2, dtype=[("label", "U3"), ("value", ">f8")])
+    arrays["positions"] = np.asfortranarray(source.positions)
+    del arrays["molecule_ids"]
+    stream = BytesIO()
+    save = np.savez_compressed if compressed else np.savez
+    save(stream, **arrays)
+    stream.seek(0)
+
+    class PreparedPath(Path):
+        def is_file(self):
+            return self.suffix == ".json"
+
+        def exists(self):
+            return True
+
+        def read_text(self):
+            return json.dumps(source.metadata.to_json_dict())
+
+    handles = []
+    load = np.load
+
+    def open_archive(path, **options):
+        assert path == Path("prepared/prepared_system.npz")
+        stream.seek(0)
+        data = load(stream, **options)
+        handles.append(data.zip)
+        return data
+
+    monkeypatch.setattr(artifacts, "Path", PreparedPath)
+    monkeypatch.setattr(np, "load", open_archive)
+    monkeypatch.setattr(artifacts._admission, "admit", _worker.admit)
+    return stream, sum(a.nbytes for a in arrays.values()), handles
+
+
+def _load_route(route, limit=None):
+    from mlx_atomistic.prep import simulation_from_prepared
+
+    if route == "worker":
+        return _worker._prepare(_pipe("prepared"), {}, limit)
+    if route == "simulation":
+        return simulation_from_prepared("prepared")
+    return artifacts.load_prepared_mlx_artifact("prepared/prepared_system.json")
+
+
+@pytest.mark.parametrize("route", ["artifact", "simulation", "worker"])
+@pytest.mark.parametrize("compressed", [True, False])
+def test_archive_preflights_decoded_bytes_on_the_same_handle(
+    monkeypatch, grants, route, compressed
+):
+    stream, size, handles = _archive(monkeypatch, compressed=compressed)
+    if compressed:
+        assert len(stream.getvalue()) < size
+    original = np.lib.npyio.NpzFile.__getitem__
+    preflight = artifacts._archive_array_bytes
+    checked_handles = []
+
+    def inspect(archive):
+        assert archive.fp is stream and not grants
+        checked_handles.append(archive)
+        return preflight(archive)
+
+    def checked(data, key):
+        assert checked_handles == handles == [data.zip]
+        assert data.zip.fp is stream and grants == [(size, size, False)]
+        return original(data, key)
+
+    monkeypatch.setattr(artifacts, "_archive_array_bytes", inspect)
+    monkeypatch.setattr(np.lib.npyio.NpzFile, "__getitem__", checked)
+    restored = _load_route(route, size)
+    assert len(handles) == 1 and handles[0].fp is None
+    assert grants == [(size, size, False)]
+    if route == "artifact":
+        assert restored.atom_count == 2
+        assert restored.arrays["positions"].flags.f_contiguous
+        assert restored.arrays["extension"].dtype.names == ("label", "value")
+    else:
+        assert restored.summary()["n_atoms"] == 2 and restored.step == 0
+
+
+def test_worker_ceiling_precedes_admission_and_does_not_affect_later_loads(monkeypatch, grants):
+    _, size, handles = _archive(monkeypatch)
+    with pytest.raises(MemoryError, match="max_bytes"):
+        _load_route("worker", size - 1)
+    assert not grants and handles[0].fp is None
+    assert _load_route("artifact").atom_count == 2
+    assert grants == [(size, size, False)]
+
+
+@pytest.mark.parametrize("route", ["artifact", "simulation", "worker"])
+def test_archive_refusal_precedes_first_payload(monkeypatch, grants, route):
+    _, size, handles = _archive(monkeypatch)
+
+    def deny(planned_bytes, *, additional_bytes):
+        assert planned_bytes == additional_bytes == size
+        raise MemoryError("archive refused")
+
+    monkeypatch.setattr(artifacts._admission, "admit", deny)
+    monkeypatch.setattr(
+        np.lib.npyio.NpzFile, "__getitem__", lambda *_: pytest.fail("unexpected payload read")
+    )
+    with pytest.raises(MemoryError, match="archive refused"):
+        _load_route(route)
+    assert len(handles) == 1 and handles[0].fp is None
+
+
+@pytest.mark.parametrize("route", ["artifact", "simulation", "worker"])
+def test_forged_archive_shape_rejected_before_decoding(monkeypatch, grants, route):
+    stream, _, handles = _archive(monkeypatch)
+    header = BytesIO()
+    np.lib.format.write_array_header_1_0(
+        header,
+        {"descr": "<f4", "shape": (2**34,), "fortran_order": False},
+    )
+    with ZipFile(stream, "a") as archive:
+        archive.writestr("oversized.npy", header.getvalue())
+    monkeypatch.setattr(
+        np.lib.npyio.NpzFile, "__getitem__", lambda *_: pytest.fail("unexpected payload read")
+    )
+    with pytest.raises(ValueError, match="archive entry"):
+        _load_route(route)
+    assert not grants and handles[0].fp is None
+
+
+def test_archive_ambiguous_member_cannot_redirect_a_validated_key(monkeypatch, grants):
+    stream, _, handles = _archive(monkeypatch)
+    with ZipFile(stream, "a") as archive:
+        archive.writestr("positions.npy.npy", b"")
+    with pytest.raises(ValueError, match="ambiguous"):
+        _load_route("artifact")
+    assert not grants and handles[0].fp is None

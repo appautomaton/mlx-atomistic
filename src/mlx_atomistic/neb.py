@@ -10,9 +10,11 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.lj import _lj_workspace_bytes
+from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 
 _FIRE_N_MIN = 5
 _FIRE_F_INC = 1.1
@@ -671,6 +673,8 @@ def interpolate_neb_path(
     return as_mx_array(band, dtype=dtype)
 
 
+@_bounded_metal_md_cache()
+@_admission.workspace_scope()
 def run_neb(
     initial_images: mx.array | np.ndarray,
     force_terms: ForceTerm | Sequence[ForceTerm],
@@ -727,6 +731,15 @@ def run_neb(
     dtype = images_mx.dtype
     n_images, n_atoms, _ = images_mx.shape
     n_interior = n_images - 2
+    # Band, trial geometry, velocities, forces, tangents and FIRE work.
+    xyz = 8 * n_atoms * 3
+    state = xyz * (3 * n_images + 6 * n_interior)
+    # History arrays coexist with the final contiguous, read-only copies.
+    record_bytes = xyz * (n_images + 3 * n_interior) + 8 * n_images
+    history_bytes = 2 * (cfg.max_steps + 1) * record_bytes if cfg.record_history else 0
+    force_bytes = _lj_workspace_bytes(n_atoms, terms, neighbor_manager=neighbor_manager)
+    _admission.admit(additional_bytes=state + history_bytes + force_bytes)
+    _admission.cover_workspace(force_bytes)
     unwrapped = _unwrap_band(images_mx, cell)
 
     history: dict[str, list[np.ndarray]] | None = (

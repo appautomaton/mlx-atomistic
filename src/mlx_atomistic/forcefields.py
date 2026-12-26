@@ -57,7 +57,13 @@ from mlx_atomistic.metal_kernels import (
     fused_sparse_pme_correction_forces,
     tile_topology_lj_masks,
 )
-from mlx_atomistic.neighbors import NeighborBlocks, NeighborTiles, build_neighbor_list
+from mlx_atomistic.neighbors import (
+    _MLX_MD_CACHE_POLICY_ACTIVE,
+    NeighborBlocks,
+    NeighborTiles,
+    _uses_metal_device,
+    build_neighbor_list,
+)
 from mlx_atomistic.nonbonded import (
     DEFAULT_DENSE_MEMORY_BUDGET_BYTES,
     EwaldReferenceConfig,
@@ -4974,7 +4980,9 @@ class NonbondedPotential:
             molecule_ids=molecule_ids,
         )
         mx.eval(local_virial)
-        mx.clear_cache()
+        # A bounded MD loop can reuse these buffers at its next pressure update.
+        if _uses_metal_device() and not _MLX_MD_CACHE_POLICY_ACTIVE.get():
+            mx.clear_cache()
         correction = self._cutoff_finite_strain_correction_virial(
             positions,
             cell=cell,

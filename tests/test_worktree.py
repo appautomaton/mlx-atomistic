@@ -294,7 +294,13 @@ print(json.dumps([
     os.environ["PYTHONPATH"], os.environ["PATH"].split(os.pathsep)[0],
 ]))
 """
-    argv = [sys.executable, str(SCRIPT_PATH), "run", "python", "-B", "-c", probe]
+    # This deliberately old fixture has no in-process admission support. Run
+    # the stable launcher and declare the job size before loading either copy.
+    launcher = [sys.executable, str(SCRIPT_PATH), "run"]
+    job = ["python", "-B", "-c", probe]
+    proc = subprocess.run([*launcher, *job], cwd=local, text=True, capture_output=True)
+    assert proc.returncode == 1 and "--memory-mib" in proc.stderr and not proc.stdout
+    argv = [*launcher, "--memory-mib", "192", *job]
     env = dict(
         os.environ,
         UV_PROJECT_ENVIRONMENT="/wrong",
@@ -322,6 +328,16 @@ print(json.dumps([
     proc = subprocess.run(argv, cwd=local, text=True, capture_output=True)
     assert proc.returncode == 1 and "uv.lock" in proc.stderr
     assert (repo / "uv.lock").read_text() == "locked\n"
+
+
+def test_control_commands_remain_available_under_pressure():
+    client = ["python", "-B", "-m", "mlx_atomistic.prep.service"]
+    for managed in (False, True):
+        assert wt._control_only([*client, "status"], managed=managed)
+        assert wt._control_only([*client, "release", "id"], managed=managed)
+        assert not wt._control_only([*client, "start", "path"], managed=managed)
+        assert wt._control_only([*client, "run", "id"], managed=managed) is managed
+        assert not wt._control_only(["python", "-c", "pass", *client], managed=managed)
 
 
 def test_guard_blocks_local_uv_and_preserves_replaced_marker(tmp_path: Path) -> None:

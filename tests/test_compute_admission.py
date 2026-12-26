@@ -1,0 +1,252 @@
+"""Exercise shared compute admission with byte arithmetic and tiny isolated processes."""
+
+from __future__ import annotations
+
+import mmap
+import os
+import secrets
+import select
+import subprocess
+import sys
+import zlib
+from contextlib import ExitStack, suppress
+from types import SimpleNamespace
+
+import pytest
+
+from mlx_atomistic import _admission as gate
+from mlx_atomistic import _admission_store as store
+
+GIB = 1 << 30
+
+
+def test_budget_charges_only_outstanding_growth_against_free_memory(monkeypatch):
+    # There is room for a further 10 GiB. Of that, 4 GiB is already promised.
+    usage = {1: (10, 8 * GIB), 2: (20, 2 * GIB)}
+    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 50 * GIB, False))
+    monkeypatch.setattr(gate, "process_usage", usage.get)
+    monkeypatch.setattr(gate, "os", SimpleNamespace(getpid=lambda: 2))
+    rows = {1: (10, 12 * GIB)}
+    report = gate._decide(rows, 8 * GIB, 6 * GIB)
+    assert report["observed_bytes"] == 10 * GIB
+    assert report["outstanding_bytes"] == 10 * GIB
+    assert report["committed_bytes"] == 20 * GIB
+    assert report["growth_bytes"] == 0
+    # A smaller nested request cannot drop the live process's grant.
+    assert gate._decide(rows, 1, 0)["grant_bytes"] == 8 * GIB
+    with pytest.raises(MemoryError):
+        gate._decide(rows.copy(), 0, 6 * GIB + 1)
+    # Already materialized bytes count even when they exceed the original forecast.
+    usage[1] = (10, 14 * GIB)
+    assert gate._decide(rows, None, 0)["committed_bytes"] == 22 * GIB
+
+
+def test_project_cap_pressure_and_birth_identity(monkeypatch):
+    pid = os.getpid()
+    rows = {pid: (22, 80 * GIB), 1: (11, GIB)}
+    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 128 * GIB, False))
+    monkeypatch.setattr(gate, "process_usage", {pid: (23, 1)}.get)
+    report = gate._decide(rows, 0, 0)
+    assert rows == {pid: (23, 128 << 20)}
+    assert report["reserve_bytes"] == 40 * GIB
+    limit = 128 * GIB * 65 // 100
+    assert gate._decide(rows, limit, 0)["growth_bytes"] == 0
+    with pytest.raises(MemoryError):
+        gate._decide(rows.copy(), limit + 1, 0)
+    monkeypatch.setattr(gate, "host_memory", lambda: (8 * GIB, 7 * GIB, True))
+    assert gate._decide({}, None, 0)["growth_bytes"] == 0
+    with pytest.raises(MemoryError, match="pressure True"):
+        gate._decide({}, 1, 0)
+
+
+def test_local_hit_does_not_sample_or_change_a_sibling_grant(monkeypatch):
+    monkeypatch.setattr(gate, "_local", (os.getpid(), 256 << 20))
+    calls = []
+    monkeypatch.setattr(
+        gate, "transact", lambda *args: calls.append(args) or {"grant_bytes": 257 << 20}
+    )
+    assert gate.admit(256 << 20) == gate.admit() == 256 << 20
+    assert not calls
+    gate.admit(257 << 20)
+    gate.admit(refresh=True)
+    assert len(calls) == 2
+    for bad in (-1, True, 0.5):
+        with pytest.raises(ValueError):
+            gate.admit(bad)
+
+
+def test_standalone_workspace_is_growth_and_only_explicitly_paid_scratch_is_reusable(monkeypatch):
+    requests = []
+    monkeypatch.setattr(gate, "_local", (os.getpid(), 128 << 20))
+    monkeypatch.setattr(
+        gate, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    gate.ensure_workspace(64 << 20)
+    with gate.workspace_scope():
+        gate.cover_workspace(64 << 20)
+        gate.ensure_workspace(64 << 20)
+        gate.ensure_workspace(80 << 20)
+        gate.ensure_workspace(80 << 20)
+    gate.ensure_workspace(64 << 20)
+    assert requests == [64 << 20, 80 << 20, 64 << 20]
+
+
+def test_incomplete_writer_and_incompatible_protocol_do_not_reset_live_grants():
+    with mmap.mmap(-1, store._SIZE) as view:
+        rows = {42: (13, GIB)}
+        store._commit(view, rows)
+        assert store._load(view) == rows
+        # A torn write in the uncommitted bank must not replace a live reservation.
+        end = 1 + store._BANK
+        view[end : end + 4] = b"BAD!"
+        assert store._load(view) == rows
+        view[1:5] = b"OLD!"
+        with pytest.raises(RuntimeError, match="incompatible"):
+            store._load(view)
+        view[1:5] = store._VERSION
+        view[1 + store._HEADER.size] ^= 1
+        with pytest.raises(RuntimeError, match="checksum"):
+            store._load(view)
+        view[0] = 0
+        with pytest.raises(RuntimeError, match="marker"):
+            store._load(view)
+
+
+def test_cache_trim_retries_once_only_when_it_can_help(monkeypatch):
+    rows = {}
+    cache = [2 * GIB]
+    probes = []
+
+    def measure():
+        probes.append(cache[0])
+        return 8 * GIB, 4 * GIB - cache[0], False
+
+    def commit(name, decide):
+        pending = rows.copy()
+        report = decide(pending)
+        rows.update(pending)
+        return report
+
+    mx = SimpleNamespace(
+        get_active_memory=lambda: GIB,
+        get_cache_memory=lambda: cache[0],
+        clear_cache=lambda: cache.__setitem__(0, 0),
+    )
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setattr(gate, "_local", (0, 0))
+    monkeypatch.setattr(gate, "transact", commit)
+    monkeypatch.setattr(gate, "host_memory", measure)
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (1, GIB + cache[0]))
+    with pytest.raises(MemoryError):
+        gate.admit(9 * GIB)
+    assert probes == [2 * GIB] and not rows
+    assert gate.admit(additional_bytes=GIB) == 2 * GIB
+    assert probes == [2 * GIB, 2 * GIB, 0]
+    assert rows == {os.getpid(): (1, 2 * GIB)}
+
+    rows.clear()
+    cache[0] = 2 * GIB
+    # An MD observation names the idle portion of its otherwise absolute plan.
+    assert gate.admit(4 * GIB, additional_bytes=GIB, mlx_sample=(GIB, 2 * GIB)) == 2 * GIB
+    assert cache[0] == 0
+
+
+def test_mlx_and_host_usage_are_overlapping_lower_bounds(monkeypatch):
+    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 96 * GIB, False))
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (11, 4 * GIB))
+    for allocator, expected in [(2, 5), (6, 7)]:
+        receipt = gate._decide({}, 0, GIB, allocator * GIB)
+        assert receipt["grant_bytes"] == expected * GIB
+        assert receipt["observed_bytes"] == 4 * GIB
+        assert receipt["outstanding_bytes"] == (expected - 4) * GIB
+
+
+@pytest.fixture
+def private_table(monkeypatch):
+    """Use an exclusive test semaphore and never touch another user's or test's table."""
+    import _posixshmem
+
+    name = "/mxa_t_" + secrets.token_hex(8)
+    key = (zlib.crc32(name.encode()) & 0x7FFFFFFF) or 1
+    sem = store._LIBC.semget(key, 1, 0o1000 | 0o2000 | 0o600)
+    assert sem >= 0
+    monkeypatch.setattr(gate, "_NAME", name)
+    monkeypatch.setattr(gate, "_local", (0, 0))
+    monkeypatch.setattr(gate, "host_memory", lambda: (8 * GIB, 8 * GIB, False))
+    try:
+        yield name
+    finally:
+        with suppress(FileNotFoundError):
+            _posixshmem.shm_unlink(name)
+        assert store._LIBC.semctl(sem, 0, 0, 0) == 0
+
+
+def test_writer_death_unlocks_without_forgetting_live_owners(private_table):
+    # The current test worker may already be larger than this forecast.
+    granted = gate.admit(192 << 20)
+    assert granted >= 192 << 20
+    code = """
+import os, sys
+from mlx_atomistic._admission_store import transact
+def interrupt(rows):
+    rows.clear()
+    os._exit(17)
+transact(sys.argv[1], interrupt)
+"""
+    child = subprocess.run([sys.executable, "-B", "-c", code, private_table], timeout=10)
+    assert child.returncode == 17
+    assert gate.status()["grant_bytes"] == granted
+
+
+def test_two_clients_cannot_reserve_the_same_last_bytes(private_table):
+    # The input is a forecast. The processes never allocate the requested GiB.
+    code = """
+import sys
+from mlx_atomistic import _admission as gate
+gate._NAME = sys.argv[1]
+gate.host_memory = lambda: (8 << 30, 8 << 30, False)
+print("ready", flush=True)
+for _ in sys.stdin:
+    try:
+        gate.admit(3 << 30, refresh=True)
+    except MemoryError:
+        print("denied", flush=True)
+    else:
+        print("accepted", flush=True)
+"""
+
+    def reply(child):
+        assert select.select([child.stdout], [], [], 10)[0]
+        return child.stdout.readline().strip()
+
+    def send(child):
+        child.stdin.write("go\n")
+        child.stdin.flush()
+
+    with ExitStack() as stack:
+        clients = []
+        for _ in range(2):
+            child = stack.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-B", "-c", code, private_table],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            stack.callback(child.kill)
+            clients.append(child)
+        assert [reply(c) for c in clients] == ["ready", "ready"]
+        for child in clients:
+            send(child)
+        results = [reply(c) for c in clients]
+        assert sorted(results) == ["accepted", "denied"]
+        assert gate.status()["process_count"] == 1
+        winner = clients[results.index("accepted")]
+        loser = clients[results.index("denied")]
+        winner.kill()
+        winner.wait(timeout=5)
+        send(loser)
+        assert reply(loser) == "accepted"
+        assert gate.status()["committed_bytes"] == 3 << 30
+    assert gate.status()["committed_bytes"] == 0

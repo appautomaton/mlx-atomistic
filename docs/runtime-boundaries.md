@@ -54,6 +54,77 @@ publication. A memory limit must never trigger an implicit spill to files,
 including files on a RAM disk. In-memory state ends with its process unless
 the caller explicitly arranges durable recovery or shared storage.
 
+## Shared compute budget
+
+Local compute jobs for the same OS user share one admission ledger across
+worktrees. Each Python process keeps its own interpreter, code and scientific
+state. The ledger stores only process IDs, kernel start times and reservations
+in 32 KiB of shared memory. No background service is needed.
+
+From a checkout with the current launcher, inspect the budget with
+`uv run --no-project scripts/worktree.py memory`. All sizes are bytes.
+
+| Field | Meaning |
+| --- | --- |
+| `project_limit_bytes` | 65% of physical memory, subject to visible Linux cgroup limits. |
+| `reserve_bytes` | Space kept available to the host. The smaller of 40 GiB and 31.25% of capacity. |
+| `observed_bytes` | Process footprints on macOS or resident sizes on Linux. |
+| `committed_bytes` | Sum of the larger of observed use and reserved peak for each process. |
+| `outstanding_bytes` | Committed memory that has not yet appeared in process measurements. |
+| `growth_bytes` | Headroom for new reservations, limited by both project capacity and current availability. |
+
+For example, a 128 GiB Mac has a project limit of 83.2 GiB. With 50 GiB
+available and 4 GiB of outstanding commitments, a new job can reserve at
+most 6 GiB of growth, even if the project limit would allow more. macOS
+uses free pages including speculative pages and stops new grants under
+elevated memory pressure. Linux uses `MemAvailable` and visible cgroup v2
+headroom. Linux participants should share the same PID, IPC and memory
+accounting domain.
+
+### Launch and ownership
+
+Use `uv run --no-project scripts/worktree.py run python ...` for compute
+commands, including development benchmarks. Supply `run --memory-mib N`
+before the tool name when the launcher cannot infer the work. The number
+is a forecast for the process started by the launcher. It is neither a
+preallocation nor a ceiling. A small job starts with a minimum reservation
+of 128 MiB or 1/64 of capacity, whichever is smaller. For an external
+reference use `python3 scripts/run_ref.py --memory-mib N ...`.
+
+For an opaque command under the macOS process monitor, pass
+`scripts/run_bounded_process.py --planned-bytes N --max-bytes M -- ...`.
+The forecast reserves capacity before the command starts. Monitoring
+still uses the separate process-tree ceiling `M`. If the forecast is
+omitted, this wrapper conservatively reserves the stated ceiling.
+
+The reservation survives `exec`. Workers such as pytest processes register
+separately. An idle worker keeps its grant after the client disconnects.
+Smaller nested requests cannot shrink a living process's high-water mark.
+Exit releases the reservation at the next inspection or grant decision.
+A killed writer releases its kernel lock. An unreadable or incompatible
+ledger blocks new reservations.
+
+For [older checkouts](../README.md#quick-start), use the absolute path to
+the primary launcher's `scripts/worktree.py` from the old checkout and
+specify `--memory-mib`. An old copy of the launcher or unmodified Python
+code run directly cannot enforce the new protocol. Launch independent
+children through the same entry point.
+
+### What admission guarantees
+
+Requests are serialized before the covered allocations. The controller
+compares the process footprint with MLX active plus cached memory when
+available, taking the larger value to avoid counting the same pages twice.
+On refusal it can clear idle MLX buffers in the requesting process once
+and recheck if that could satisfy the request. A refusal never causes
+an automatic spill to a file.
+
+This is cooperative admission of estimated peaks. It cannot enforce a
+kernel memory ceiling, prevent swap or isolate other software. Account
+for concurrent work in the same interpreter, external kernels, custom
+callbacks and short-lived buffers outside the model when setting a
+forecast. A job can also stop if system pressure rises between stages.
+
 ## Scope of the native tools
 
 - Supply classical parameters for novel ligands through templates, custom

@@ -547,6 +547,10 @@ def test_crescale_checkpoint_restart_is_bit_reproducible_and_fails_closed_on_mis
 def test_crescale_barostat_metal_parity_with_cpu(monkeypatch):
     """Verify CRescaleBarostat + PME on Metal matches CPU trajectory closely."""
 
+    def unexpected_purge():
+        pytest.fail("pressure updates must reuse the enclosing MD allocator")
+
+    monkeypatch.setattr(mx, "clear_cache", unexpected_purge)
     cell = Cell.orthorhombic([8.5, 8.5, 8.5])
     pos, vel, masses, term = _small_nonbonded_fluid(cell=cell, use_pme=True, n_grid=3, seed=71)
     barostat = CRescaleBarostat(

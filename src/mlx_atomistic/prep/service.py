@@ -179,7 +179,8 @@ def start(
         prepared: In-memory prepared system or path to an existing artifact.
         device: Explicit MLX device, either cpu or gpu. No implicit fallback.
         max_working_set_bytes: Optional session limit at integration boundaries.
-            This also bounds the raw arrays sent through the startup pipe.
+            This also bounds the decoded arrays from either an archive or a pipe.
+            It does not reserve that many bytes in the process budget.
         timeout: Maximum wait in seconds for each subsequent control reply.
         **options: Scalar keyword arguments for simulation_from_prepared.
             No reporters, frame retention or implicit outputs are enabled.

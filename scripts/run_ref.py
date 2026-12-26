@@ -10,6 +10,7 @@ replaces this process via ``os.execve`` with zero disposable package installs.
 from __future__ import annotations
 
 import os
+import runpy
 import sys
 from pathlib import Path
 
@@ -99,12 +100,23 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "Usage:\n"
             "  python3 scripts/run_ref.py --print-python\n"
-            "  python3 scripts/run_ref.py <python args...>\n\n"
+            "  python3 scripts/run_ref.py [--memory-mib N] <python args...>\n\n"
             "Example:\n"
             "  python3 scripts/run_ref.py -m pytest --run-reference "
             "tests/test_openmm_mlx_parity.py"
         )
         return 0 if args else 2
+
+    memory_mib = 0
+    if args[0] == "--memory-mib":
+        try:
+            memory_mib = int(args[1])
+            if memory_mib < 1 or len(args) < 3:
+                raise ValueError
+        except (IndexError, ValueError):
+            print("error: expected --memory-mib N followed by Python arguments", file=sys.stderr)
+            return 2
+        args = args[2:]
 
     repo_root = Path(__file__).resolve().parents[1]
     try:
@@ -117,6 +129,15 @@ def main(argv: list[str] | None = None) -> int:
         print(ref_python)
         return 0
 
+    # execve keeps the reservation under this PID. The reference may not
+    # import the native runtime, so charge the job before it starts.
+    launcher = runpy.run_path(str(repo_root / "scripts/worktree.py"))
+    try:
+        primary, _, _ = launcher["resolve_roots"](repo_root)
+        launcher["_admission"](primary)["admit"](memory_mib << 20)
+    except (MemoryError, RuntimeError, OSError) as exc:
+        print(f"error: cannot admit reference job: {exc}", file=sys.stderr)
+        return 1
     exec_env = build_exec_env(repo_root)
     os.execve(str(ref_python), [str(ref_python), *args], exec_env)
     return 0  # unreachable

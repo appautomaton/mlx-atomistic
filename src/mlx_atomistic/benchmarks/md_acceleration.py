@@ -12,6 +12,7 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.benchmarks import (
     default_benchmark_command,
     get_hardware_info,
@@ -279,6 +280,7 @@ def _apply_include_large(sizes: tuple[int, ...], *, include_large: bool) -> tupl
     return tuple(dict.fromkeys(sizes))
 
 
+@_admission.workspace_scope()
 def run_benchmark(
     *,
     sizes: tuple[int, ...] = (128, 512, 2048),
@@ -297,6 +299,10 @@ def run_benchmark(
     sizes = _apply_include_large(sizes, include_large=include_large)
     results: list[MDAccelerationBenchmarkResult] = []
     for particles in sizes:
+        # The untimed accuracy reference is dense even for a tiled candidate.
+        scratch = estimate_dense_nonbonded_bytes(particles)
+        _admission.admit(additional_bytes=scratch)
+        _admission.cover_workspace(scratch)
         positions, cell = fcc_lattice(particles, density=0.8)
         sigma, epsilon, charges = _mixed_nonbonded_parameters(int(positions.shape[0]))
         reference = NonbondedPotential(

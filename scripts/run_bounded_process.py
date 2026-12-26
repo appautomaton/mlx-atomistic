@@ -1,4 +1,4 @@
-"""Run one command with a hard physical-memory ceiling on its process tree."""
+"""Admit one command and enforce its physical-memory ceiling across the process tree."""
 
 from __future__ import annotations
 
@@ -6,12 +6,15 @@ import argparse
 import ctypes
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+
+_ADMITTED_EXEC = "--_admitted-exec"
 
 
 class _RUsageInfoV0(ctypes.Structure):
@@ -155,25 +158,68 @@ def _memory_trace_summary(samples: Sequence[dict[str, float | int]]) -> dict[str
     }
 
 
+def _admit_and_exec(command: Sequence[str], planned_bytes: int) -> int:
+    """Reserve the opaque command's peak in the PID that will execute it."""
+    package = Path(__file__).resolve().parents[1] / "src" / "mlx_atomistic"
+    sys.path.insert(0, str(package))
+    try:
+        admit = runpy.run_path(str(package / "_admission.py"))["admit"]
+        admit(planned_bytes)
+    except (MemoryError, RuntimeError, OSError) as exc:
+        print(f"error: cannot admit bounded command: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        sys.path.pop(0)
+
+    # Match Popen's signal defaults after the intermediate Python startup.
+    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, signal.SIG_DFL)
+    try:
+        os.execvp(command[0], command)
+    except OSError as exc:
+        print(f"error: cannot execute bounded command: {exc}", file=sys.stderr)
+        return 1
+
+
 def run_bounded(
     command: Sequence[str],
     *,
     max_bytes: int,
     poll_seconds: float,
+    planned_bytes: int | None = None,
     timeout_seconds: float | None = None,
     trace_out: str | Path | None = None,
 ) -> int:
-    """Run ``command`` and terminate its process tree above ``max_bytes``."""
+    """Admit and run ``command``, terminating its process tree above ``max_bytes``."""
 
     if not command:
         raise ValueError("bounded process command must not be empty")
     if max_bytes <= 0:
         raise ValueError("bounded process max_bytes must be positive")
+    # Opaque programs have no allocation hooks. Use their explicit ceiling
+    # as a conservative fallback only when no separate forecast is supplied.
+    forecast = max_bytes if planned_bytes is None else planned_bytes
+    if type(forecast) is not int or not 0 < forecast <= max_bytes:
+        raise ValueError("planned_bytes must be positive and no greater than max_bytes")
     if not 0.05 <= poll_seconds <= 5.0:
         raise ValueError("bounded process poll_seconds must lie in [0.05, 5]")
     if timeout_seconds is not None and timeout_seconds <= 0.0:
         raise ValueError("bounded process timeout_seconds must be positive")
-    process = subprocess.Popen(tuple(command), start_new_session=True)
+    process = subprocess.Popen(
+        (
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            str(Path(__file__).resolve()),
+            _ADMITTED_EXEC,
+            str(forecast),
+            *command,
+        ),
+        start_new_session=True,
+    )
     started = time.monotonic()
     peak_bytes = 0
     exceeded = False
@@ -219,6 +265,7 @@ def run_bounded(
     report = {
         "bounded_process_exceeded": exceeded,
         "bounded_process_limit_bytes": max_bytes,
+        "bounded_process_planned_bytes": forecast,
         "bounded_process_orphans_terminated": len(orphans),
         "bounded_process_peak_physical_bytes": peak_bytes,
         "bounded_process_returncode": returncode,
@@ -245,6 +292,9 @@ def run_bounded(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-bytes", type=int, required=True)
+    parser.add_argument(
+        "--planned-bytes", type=int, help="Estimated peak, defaulting to --max-bytes"
+    )
     parser.add_argument("--poll-seconds", type=float, default=0.25)
     parser.add_argument("--timeout-seconds", type=float)
     parser.add_argument("--trace-out", type=Path)
@@ -256,6 +306,7 @@ def main() -> int:
     return run_bounded(
         command,
         max_bytes=arguments.max_bytes,
+        planned_bytes=arguments.planned_bytes,
         poll_seconds=arguments.poll_seconds,
         timeout_seconds=arguments.timeout_seconds,
         trace_out=arguments.trace_out,
@@ -263,4 +314,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == [_ADMITTED_EXEC]:
+        raise SystemExit(_admit_and_exec(sys.argv[3:], int(sys.argv[2])))
     raise SystemExit(main())

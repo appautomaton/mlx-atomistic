@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Self
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._shared_layout import _admit, _Layout, _mlx_alias, _positive, _required_bytes
 
 if TYPE_CHECKING:
@@ -158,6 +159,9 @@ class SharedTrajectoryRing:
         self._joined = False
         self._published = self._confirmed = 0
         self._closed = False
+        # Charge the page-rounded allocation to its creator. Readers map the
+        # same pages and must not request another copy of the storage.
+        _admission.admit(additional_bytes=size)
         with ExitStack() as resources:
             self._handoffs = resources.enter_context(ExitStack())
             segment = SharedMemory(create=True, size=size)
