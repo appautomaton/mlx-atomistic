@@ -11,10 +11,9 @@ from scripts.sync_site_docs import DOCS, _published_sources, _site_link
 class PublishedLinkTests(TestCase):
     def test_published_guides_exclude_internal_plans(self):
         for source, target in _published_sources().items():
-            with self.subTest(source=source):
-                self.assertTrue(source.is_relative_to(DOCS))
-                self.assertNotIn("roadmap", target.stem)
-                self.assertNotEqual(target.stem, "delivery-history")
+            self.assertTrue(source.is_relative_to(DOCS), str(source))
+            self.assertNotIn("roadmap", target.stem)
+            self.assertNotEqual(target.stem, "delivery-history")
 
     def test_sibling_cross_section_and_index_urls(self):
         published = _published_sources()
