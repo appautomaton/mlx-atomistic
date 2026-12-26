@@ -33,6 +33,7 @@ XS1_FILE = ROOT / "results/models/pet_mad_xs_v1_6_0/original/pet-mad-xs-v1.6.0.c
 XS2 = "pet-mad-xs-v2.0.0"
 XS_FILE = ROOT / "results/models/pet_mad_xs_v2_0_0/original/pet-mad-xs-v2.0.0.ckpt"
 MAD_FILE = ROOT / "results/models/mad_1_6_r2scan/mad-1.6-r2scan-test.xyz"
+MADBENCH = ROOT / "tests/fixtures/madbench2/bulk.extxyz"
 PREDICTIONS = FIXTURE / "test_mini_pet-mad-xs-v2.0.npz"
 # First 3 stress-labeled and 3 non-stress-labeled 3D periodic structures with natoms <= 6 in
 # numpy.random.default_rng(limits.P9_SEED).permutation(limits.P9_STRUCTURES), selected strictly
@@ -212,23 +213,57 @@ def _check_crystal(weights, dtype):
     print(dtype, "Ni2Bi2 errors (eV/atom, eV/Angstrom, eV/Angstrom^3)", np.array(errors))
 
 
+@pytest.fixture(scope="module")
+def madbench_bulk():
+    assert hashlib.sha256(MADBENCH.read_bytes()).hexdigest() == (
+        "21045f44a7fd125c2e8b803821efcb63265c0792ef1cdf9de65713223fcf771a"
+    )
+    return read_labeled(MADBENCH, range(6), 6)
+
+
+def test_madbench_source_ids_and_energy_labels(madbench_bulk):
+    assert [(row.subset, row.frame_id) for row in madbench_bulk] == [
+        ("matpes", "mvt-r0712"),
+        ("matpes", "mvt-r1042"),
+        ("matpes", "mvt-r0484"),
+        ("omat24", "omat24-r1939"),
+        ("omat24", "omat24-r0768"),
+        ("omat24", "omat24-r2013"),
+    ]
+    first = madbench_bulk[0]
+    assert first.atomization_energy == -54.1392557693398
+    assert first.atomization_energy_sp == -23.7572302545
+
+
 @pytest.mark.data
-def test_xs2_reference_energy_and_crystal(xs_weights):
+def test_xs2_reference_energy_and_crystal(xs_weights, madbench_bulk):
     assert hashlib.sha256(PREDICTIONS.read_bytes()).hexdigest() == (
         "b13f682730b05314a0abf5ea016905a60fc906bb15bd4861bc03d218f401cc5f"
     )
     _check_crystal(xs_weights, mx.float64)
-    # Same energy head and scale, two composition conventions.
-    numbers = [14, 8]
-    default = PETForceTerm(xs_weights, numbers, dtype=mx.float64)
-    other = PETForceTerm(xs_weights, numbers, dtype=mx.float64, energy_reference="nsp")
-    x = np.array([[0, 0, 0], [1.6, 0, 0]])
-    diff = (other.per_atom_energies(x) - default.per_atom_energies(x)) / EV
-    rows = np.asarray(numbers) - 1
-    expected = xs_weights.nsp_composition_energies[rows] - xs_weights.composition_energies[rows]
-    assert np.max(abs(expected)) > 0.1
-    np.testing.assert_allclose(diff, expected, rtol=0, atol=1e-12)
-    for a, b in zip(default.energy_forces(x), other.energy_forces(x), strict=True):
+    # Same bulk calculation, two free-atom references. The network cancels.
+    assert xs_weights.nsp_composition_energies is not None
+    shifts = xs_weights.composition_energies - xs_weights.nsp_composition_energies
+    types = np.asarray(xs_weights.config.atomic_types)
+    for item in madbench_bulk:
+        rows = np.searchsorted(types, item.numbers)
+        np.testing.assert_array_equal(types[rows], item.numbers)
+        source_shift = item.atomization_energy_sp - item.atomization_energy
+        # The checkpoint stores both composition tables in float32.
+        assert shifts[rows].mean() == pytest.approx(source_shift / len(rows), abs=1e-6)
+
+    # Exercise the public API on one cell, including the full virial.
+    item = madbench_bulk[0]
+    default = PETForceTerm(xs_weights, item.numbers, dtype=mx.float64)
+    other = PETForceTerm(xs_weights, item.numbers, dtype=mx.float64, energy_reference="nsp")
+    args = item.positions, item.cell
+    diff = (default.per_atom_energies(*args) - other.per_atom_energies(*args)) / EV
+    np.testing.assert_allclose(
+        diff, shifts[np.searchsorted(types, item.numbers)], rtol=0, atol=1e-12
+    )
+    for a, b in zip(
+        default.energy_forces_virial(*args), other.energy_forces_virial(*args), strict=True
+    ):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
@@ -362,13 +397,22 @@ def test_cpu_fp64_observable_conventions_and_negative_controls_in_ram(monkeypatc
     assert matched[0].stress_mae_mev_per_angstrom3 < 1e-9
     assert matched[1].stress_mae_mev_per_angstrom3 is None
 
-    # Negative controls: wrong isolated-atom reference, flipped virial sign, and raw kJ/mol units.
-    wrong_ref = compare_pet_sample_cpu_fp64(
-        weights, sample, num_neighbors=8, energy_reference="default", solver="upstream"
+    # The default v2 reference needs its own label. Cross the first label deliberately.
+    routes.clear()
+    with pytest.raises(ValueError, match="atomization_energy_sp"):
+        compare_pet_sample_cpu_fp64(weights, sample, num_neighbors=8)
+    assert not routes
+    dual = [
+        replace(sample[0], atomization_energy_sp=ae_ev),
+        replace(sample[1], atomization_energy_sp=ae_ev + 0.8 * len(NUMBERS)),
+    ]
+    crossed, aligned = compare_pet_sample_cpu_fp64(
+        weights, dual, num_neighbors=8, energy_reference="default", solver="upstream"
     )
-    assert wrong_ref[0].energy_mae_mev_per_atom == pytest.approx(800.0, abs=1e-9)
-    assert wrong_ref[0].force_mae_mev_per_angstrom < 1e-9
-    assert wrong_ref[0].stress_mae_mev_per_angstrom3 < 1e-9
+    assert crossed.energy_mae_mev_per_atom == pytest.approx(800.0, abs=1e-9)
+    assert crossed.force_mae_mev_per_angstrom < 1e-9
+    assert crossed.stress_mae_mev_per_angstrom3 < 1e-9
+    assert aligned.energy_mae_mev_per_atom < 1e-9
 
     mean_abs_stress = float(np.mean(np.abs(stress_ev)))
     assert mean_abs_stress > 0.0
@@ -440,8 +484,9 @@ def test_xs_v2_vs_v1_6_matched_mad_sample_cpu_fp64(xs_weights, monkeypatch):
                 assert row.stress_mae_mev_per_angstrom3 is None
 
     # Negative control 1: spin-polarized v2 default zero mismatches non-spin-polarized labels.
+    crossed = [replace(item, atomization_energy_sp=item.atomization_energy) for item in sample]
     v20_sp_errors = compare_pet_sample_cpu_fp64(
-        xs_weights, sample, num_neighbors=16, energy_reference="default", solver="upstream"
+        xs_weights, crossed, num_neighbors=16, energy_reference="default", solver="upstream"
     )
     for matched_row, sp_row in zip(v20_errors, v20_sp_errors, strict=True):
         assert sp_row.energy_mae_mev_per_atom > 500.0
