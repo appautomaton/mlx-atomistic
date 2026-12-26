@@ -848,6 +848,102 @@ def test_tda_force_term_follows_target_across_root_crossing():
     np.testing.assert_allclose(np.asarray(forces), fixed.forces, rtol=0.0, atol=1e-9)
 
 
+def test_tda_single_reference_survives_a_change_in_virtual_orbital_count():
+    # The smallest overlap eigenvalue crosses the cutoff under a short contraction.
+    pos = np.array([[0.0, 0.0, 0.0], [0.0, -0.757, 0.587], [0.0, 0.757, 0.587]])
+    system = MolecularSystem.from_positions(_H2O_SYMBOLS, pos, unit="angstrom")
+    basis = load_basis(system, "6-31g*")
+    ints = build_ri_integrals(system, basis)
+    grid = _make_fast_grid(system)
+    config = replace(_tight_rks_config("hf"), lindep_ao=0.023)
+    rks = run_rks(ints, basis, grid, config=config)
+    roots = run_ri_tda(
+        rks, ints, system=system, basis=basis, grid=grid, n_roots=4, backend="cpu"
+    )
+    term = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "6-31g*",
+        state_index=2,
+        rks_config=config,
+        unit="angstrom",
+        backend="cpu",
+        grid_backend="cpu",
+        track_state=True,
+        initial_reference_amplitudes=-roots.amplitudes[1],
+        initial_reference_rks=rks,
+        initial_reference_positions=pos,
+    )
+    assert term.reference_amplitudes.shape == (5, 14)
+    for scale, n_virt, state in ((0.95, 13, 1), (1.05, 14, 2)):
+        term.energy_forces(mx.array(pos * scale, dtype=mx.float64))
+        assert term.last_result.state_index == state
+        assert term.last_tracking.min_assigned_overlap > 0.99
+        assert term.reference_amplitudes.shape == (5, n_virt)
+        assert not term.reference_amplitudes.flags.writeable
+        np.testing.assert_array_equal(term.reference_amplitudes, term.last_result.state_amplitudes)
+
+
+@pytest.mark.parametrize("method", ["cis", "tda"])
+def test_tracking_preserves_phase_and_normalizes_unmatched_projections(method):
+    system = _make_h2o()
+    basis = load_basis(system, "sto-3g")
+    ints = build_ri_integrals(system, basis)
+    if method == "cis":
+        scf = run_rhf(ints)
+        roots = run_ri_cis(scf, ints, n_roots=3, backend="cpu")
+        term_type = CISForceTerm
+        options = {"initial_reference_rhf": scf}
+    else:
+        grid = _make_fast_grid(system)
+        scf = run_rks(ints, basis, grid, config=_tight_rks_config("hf"))
+        roots = run_ri_tda(
+            scf, ints, system=system, basis=basis, grid=grid, n_roots=3, backend="cpu"
+        )
+        term_type = TDAForceTerm
+        options = {"initial_reference_rks": scf, "functional": "hf", "grid_backend": "cpu"}
+
+    initial = roots.amplitudes.copy()
+    initial[0] *= -1
+    initial[2] *= 0.25
+    term = term_type(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        unit="bohr",
+        backend="cpu",
+        n_roots=2,
+        track_state=True,
+        initial_reference_amplitudes=initial.reshape(3, -1),
+        initial_reference_positions=_H2O_POS_BOHR,
+        **options,
+    )
+    _, old_occ, old_vir = term._reference_orbital_frame
+    term.energy_forces(mx.array(_H2O_POS_BOHR, dtype=mx.float64))
+    tracked = term.reference_amplitudes
+    assert tracked.shape == initial.shape
+    assert not tracked.flags.writeable
+    np.testing.assert_array_equal(term.last_tracking.reference_to_target, [0, 1, -1])
+    np.testing.assert_allclose(np.linalg.norm(tracked, axis=(1, 2)), 1.0, atol=1e-12, rtol=0)
+    np.testing.assert_array_equal(tracked[0], term.last_result.state_amplitudes)
+    _, occ, vir = term._reference_orbital_frame
+    occupied_map = occ.T @ ints.overlap @ old_occ
+    virtual_map = vir.T @ ints.overlap @ old_vir
+    projected = occupied_map @ initial[2] @ virtual_map.T
+    np.testing.assert_allclose(tracked[2], projected / np.linalg.norm(projected), atol=1e-12)
+
+
+@pytest.mark.parametrize("invalid", [0.0, np.nan, np.inf])
+def test_tracking_refuses_invalid_unmatched_rows(invalid):
+    previous = np.eye(2).reshape(2, 1, 2)
+    solved = previous[:1]
+    tracking = excited_grad.match_excited_states(previous, solved)
+    projected = previous.copy()
+    projected[1] = invalid
+    with pytest.raises(StateTrackingError, match="unmatched reference 1"):
+        excited_grad._next_reference_amplitudes(
+            previous, None, solved, selected=solved[0], projected=projected, tracking=tracking
+        )
+
+
 def test_tda_force_term_inherits_omitted_settings_from_rks_config():
     """Verify omitted functional and grid level come from rks_config, explicit ones win."""
 
