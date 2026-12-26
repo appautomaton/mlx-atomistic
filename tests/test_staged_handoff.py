@@ -163,3 +163,139 @@ def test_prepared_nvt_respects_diagnostic_retention_after_preparation(minimize, 
     np.testing.assert_array_equal(
         np.asarray(bounded.final_state.positions), np.asarray(full.final_state.positions)
     )
+
+
+def _npt_tagged():
+    prepared = _prepared("npt")
+    protocol = {
+        "ensemble": "NPT",
+        "proof_mode": "short_npt",
+        "barostat": "membrane",
+        "npt_barostat": True,
+        "membrane_barostat": True,
+        "center_of_mass_motion": {
+            "force": "CMMotionRemover",
+            "enabled": True,
+            "frequency_steps": 3,
+        },
+    }
+    return replace(prepared, metadata=replace(prepared.metadata, protocol_metadata=protocol))
+
+
+@pytest.mark.parametrize("stage", ["minimize_steps", "equilibration_steps"])
+def test_direct_npt_rejects_preparation_before_startup(stage, monkeypatch):
+    monkeypatch.setattr(runner, "build_mlx_system_from_artifact", lambda *a, **kw: pytest.fail())
+    with pytest.raises(ValueError, match="run_staged_protocol"):
+        runner.run_mlx(_npt_tagged(), **{stage: 1})
+
+
+def test_npt_metadata_counts_only_executed_dynamics(monkeypatch):
+    prepared = _prepared("npt")
+    captured = {}
+
+    def save(target, result, **kwargs):
+        captured.update(kwargs["metadata"])
+
+    monkeypatch.setattr(runner, "save_npz_trajectory", save)
+    runner.run_mlx(
+        prepared, steps=1, temperature=1.0, out="intercepted.npz",
+        protocol_overrides=cli._production_protocol("npt", "isotropic"),
+    )
+    assert captured["minimize_steps"] == captured["equilibration_steps"] == 0
+    assert captured["integration_steps_per_second"] * captured["elapsed_wall_seconds"] == (
+        pytest.approx(1)
+    )
+
+
+def test_staged_nvt_replaces_source_barostat_and_keeps_velocities(monkeypatch):
+    prepared = _npt_tagged()
+    velocities = np.full_like(prepared.positions, 0.25)
+    prepared = replace(prepared, velocities=velocities)
+    observed = {}
+    real_nvt = cli.simulate_nvt
+
+    def check_eq(positions, initial_velocities, **kwargs):
+        np.testing.assert_array_equal(np.asarray(initial_velocities), velocities)
+        assert kwargs["config"].center_of_mass_motion_interval == 3
+        result = real_nvt(positions, initial_velocities, **kwargs)
+        observed["velocities"] = np.asarray(result.final_state.velocities)
+        return result
+
+    def check_production(system, **kwargs):
+        assert kwargs["rescale_initial_velocities"] is False
+        np.testing.assert_array_equal(system.velocities, observed["velocities"])
+        return runner.run_mlx(system, **kwargs)
+
+    monkeypatch.setattr(cli, "simulate_nvt", check_eq)
+    monkeypatch.setattr(cli, "run_mlx", check_production)
+    result = cli.run_staged_protocol(
+        prepared,
+        config=cli.StagedProtocolConfig(
+            minimize_steps=0, heat_steps=0, equil_steps=1, production_steps=0,
+            require_production=False, ensemble="nvt", temperature=1.0,
+        ),
+    )
+    resolved = result.checkpoint.metadata["protocol_identity"]["validation_protocol_resolved"]
+    assert resolved["ensemble"] == "NVT"
+    assert resolved["barostat_mode"] == "none"
+    assert result.summary["stages"][-1]["ensemble"] == "nvt"
+    assert not result.checkpoint.barostat
+    np.testing.assert_array_equal(result.final_prepared.velocities, observed["velocities"])
+
+
+def test_direct_cli_selects_nvt_over_an_npt_source(monkeypatch):
+    prepared = _npt_tagged()
+
+    def run_from_memory(path, **kwargs):
+        result = runner.run_mlx(prepared, **kwargs)
+        assert not hasattr(result, "barostat_attempts")
+        return result
+
+    monkeypatch.setattr(cli, "run_mlx", run_from_memory)
+    args = cli.build_parser().parse_args(
+        ["run", "in-memory", "--ensemble", "nvt", "--steps", "0", "--allow-nonproduction"]
+    )
+    monkeypatch.setattr(cli, "_select_device", lambda *args: None)
+    assert cli._cmd_run(args)["ensemble"] == "nvt"
+
+
+def test_resume_rejects_existing_xtc_before_loading_checkpoint(monkeypatch):
+    existing = Path("existing.xtc")
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p == existing or exists(p))
+    monkeypatch.setattr(runner, "load_simulation_checkpoint", lambda *args: pytest.fail())
+    with pytest.raises(ValueError, match="overwrite existing xtc_out"):
+        runner.run_mlx(_prepared("nvt"), resume_checkpoint="resume.npz", xtc_out=existing)
+
+
+def test_source_nvt_stage_checkpoint_resumes_with_its_constraint_limit():
+    prepared = _prepared("nvt")
+    prepared = replace(
+        prepared, constraints=prepared.bonds, constraint_distance=prepared.bond_length
+    )
+    config = cli.StagedProtocolConfig(
+        minimize_steps=0, heat_steps=0, equil_steps=0, production_steps=1,
+        temperature=1.0, require_production=False,
+    )
+    staged = cli.run_staged_protocol(prepared, config=config)
+    assert staged.checkpoint.metadata["protocol_identity"]["kind"] == "source"
+    options = dict(
+        steps=0, dt=config.dt, seed=config.seed + 1000, temperature=config.temperature,
+        restraint_k=0.0, resume_checkpoint=staged.checkpoint,
+    )
+    resumed = runner.run_mlx(prepared, **options)
+    assert resumed.final_state.step == 1
+    with pytest.raises(ValueError, match="force identity"):
+        runner.run_mlx(prepared, constraint_max_iterations=4, **options)
+
+
+@pytest.mark.parametrize("initial", [0.0, 1e-12, 0.1])
+def test_explicit_velocity_boundary_never_seeds_or_rescales(initial, monkeypatch):
+    prepared = _prepared("nvt")
+    prepared = replace(prepared, velocities=np.full_like(prepared.velocities, initial))
+    monkeypatch.setattr(runner, "_initialize_system_velocities", lambda *a, **kw: pytest.fail())
+    result = runner.run_mlx(
+        prepared, steps=0, minimize_steps=0, equilibration_steps=0,
+        rescale_initial_velocities=False,
+    )
+    np.testing.assert_array_equal(result.final_state.velocities, prepared.velocities)

@@ -62,8 +62,9 @@ from mlx_atomistic.prep.runner import (
     build_mlx_simulation_bundle,
     run_mlx,
 )
-from mlx_atomistic.prep.schema import PreparedSystem
+from mlx_atomistic.prep.schema import PreparedSystem, center_of_mass_motion_interval
 
+_CONSTRAINT_MAX_ITERATIONS = 20
 _BIOMOLECULE_SUFFIXES = frozenset({".pdb", ".ent", ".cif", ".mmcif"})
 _SMALL_MOLECULE_SUFFIXES = frozenset({".xyz", ".sdf", ".mol", ".mol2"})
 
@@ -190,6 +191,18 @@ def _stage_neighbor_manager(
     )
 
 
+def _production_protocol(ensemble: str, barostat_mode: str) -> dict[str, Any]:
+    """Override all ensemble controls together, including stale source barostats."""
+    npt = ensemble == "npt"
+    return {
+        "ensemble": ensemble.upper(),
+        "proof_mode": f"short_{ensemble}",
+        "barostat": barostat_mode if npt else False,
+        "npt_barostat": npt,
+        "membrane_barostat": npt and barostat_mode == "membrane",
+    }
+
+
 def run_staged_protocol(
     prepared: str | Path | PreparedSystem,
     *,
@@ -248,6 +261,10 @@ def run_staged_protocol(
     if ensemble not in {"nvt", "npt"}:
         msg = f"unsupported ensemble {config.ensemble!r}, expected 'nvt' or 'npt'"
         raise ValueError(msg)
+    if min(
+        config.minimize_steps, config.heat_steps, config.equil_steps, config.production_steps
+    ) < 0:
+        raise ValueError("stage step counts must be non-negative")
     if config.sample_interval <= 0:
         msg = "sample_interval must be positive"
         raise ValueError(msg)
@@ -280,6 +297,7 @@ def run_staged_protocol(
         prepared_path = None
         prepared_system = prepared
 
+    cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     has_cell = prepared_system.cell_lengths.size == 3 or prepared_system.cell_matrix.size == 9
     if ensemble == "npt" and not has_cell:
         msg = "NPT ensemble requires a periodic system with a 3D unit cell"
@@ -355,6 +373,7 @@ def run_staged_protocol(
                 current_prepared,
                 require_production=config.require_production,
                 restraint_k=config.restraint_k,
+                constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
             )
             nbr = _stage_neighbor_manager(
                 bundle,
@@ -380,6 +399,7 @@ def run_staged_protocol(
                 current_prepared,
                 positions=pos_np,
                 reference_positions=pos_np.copy(),
+                velocities=np.zeros_like(pos_np) if min_res.steps else current_prepared.velocities,
             )
             stages_summary.append(
                 {
@@ -391,19 +411,19 @@ def run_staged_protocol(
             )
 
         # Stage 2: restrained NVT heating ramp.
-        current_velocities: np.ndarray | None = None
         if config.heat_steps > 0:
             n_ramps = min(max(1, int(config.heat_stages)), int(config.heat_steps))
             steps_per_ramp = config.heat_steps // n_ramps
             temps = np.linspace(
                 float(config.heat_start_temperature),
                 float(config.temperature),
-                n_ramps,
-            )
+                max(2, n_ramps),
+            )[-n_ramps:]
             bundle = build_mlx_simulation_bundle(
                 current_prepared,
                 require_production=config.require_production,
                 restraint_k=config.restraint_k,
+                constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
             )
             nbr = _stage_neighbor_manager(
                 bundle,
@@ -426,6 +446,7 @@ def run_staged_protocol(
                     sample_interval=max(1, ramp_steps),
                     diagnostic_interval=max(1, min(config.diagnostic_interval, ramp_steps)),
                     pressure_diagnostics=False,
+                    center_of_mass_motion_interval=cmm_interval,
                     retain_sampled_frames=False,
                     retain_diagnostics=False,
                 )
@@ -458,7 +479,7 @@ def run_staged_protocol(
                 {
                     "stage": "heat",
                     "steps": int(config.heat_steps),
-                    "start_temperature_k": float(config.heat_start_temperature),
+                    "start_temperature_k": float(temps[0]),
                     "end_temperature_k": float(config.temperature),
                     "restraint_k": float(config.restraint_k),
                 }
@@ -479,6 +500,7 @@ def run_staged_protocol(
                     current_prepared,
                     require_production=config.require_production,
                     restraint_k=stage_k,
+                    constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
                 )
                 use_npt_stage = ensemble == "npt" and bundle.system.cell is not None
                 nbr = _stage_neighbor_manager(
@@ -488,17 +510,14 @@ def run_staged_protocol(
                 )
                 if thermo_reporter is not None:
                     thermo_reporter.set_stage(f"equil_{idx + 1}")
-                vel_in = (
-                    mx.array(current_velocities, dtype=mx.float32)
-                    if current_velocities is not None
-                    else mx.zeros_like(bundle.system.positions)
-                )
+                vel_in = bundle.system.velocities
                 sim_cfg = bundle.simulation_config(
                     dt=config.dt,
                     steps=eq_steps,
                     sample_interval=max(1, eq_steps),
                     diagnostic_interval=max(1, min(config.diagnostic_interval, eq_steps)),
                     pressure_diagnostics=False,
+                    center_of_mass_motion_interval=cmm_interval,
                     retain_sampled_frames=False,
                     retain_diagnostics=False,
                 )
@@ -583,16 +602,7 @@ def run_staged_protocol(
         if eq_dir is not None:
             save_prepared_system(current_prepared, eq_dir)
         prod_cell = _cell_from_prepared(current_prepared)
-        protocol_overrides = (
-            {
-                "ensemble": "NPT",
-                "proof_mode": "short_npt",
-                "barostat": config.barostat_mode,
-                "npt_barostat": True,
-            }
-            if ensemble == "npt" and prod_cell is not None
-            else None
-        )
+        protocol_overrides = _production_protocol(ensemble, config.barostat_mode)
         if thermo_reporter is not None:
             thermo_reporter.set_stage("production")
         with ExitStack() as stack:
@@ -627,7 +637,11 @@ def run_staged_protocol(
                 seed=config.seed + 1000,
                 pressure_atm=config.pressure_atm,
                 barostat_interval=config.barostat_interval,
-                barostat_mode=config.barostat_mode if protocol_overrides is not None else None,
+                barostat_mode=config.barostat_mode if ensemble == "npt" else None,
+                rescale_initial_velocities=not (
+                    config.heat_steps or config.equil_steps or np.any(current_prepared.velocities)
+                ),
+                constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
                 restraint_k=0.0,
                 require_production=config.require_production,
                 minimize_steps=0,
@@ -925,16 +939,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(msg)
 
     ensemble = args.ensemble.strip().lower()
-    protocol_overrides = (
-        {
-            "ensemble": "NPT",
-            "proof_mode": "short_npt",
-            "barostat": args.barostat_mode,
-            "npt_barostat": True,
-        }
-        if ensemble == "npt"
-        else None
-    )
+    protocol_overrides = _production_protocol(ensemble, args.barostat_mode)
     out_npz = None if args.out is None else Path(args.out)
     res = run_mlx(
         prepared_dir,
@@ -954,7 +959,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         seed=args.seed,
         pressure_atm=args.pressure_atm,
         barostat_interval=args.barostat_interval,
-        barostat_mode=args.barostat_mode if protocol_overrides is not None else None,
+        barostat_mode=args.barostat_mode if ensemble == "npt" else None,
         restraint_k=0.0 if args.restraint_k is None else args.restraint_k,
         require_production=not args.allow_nonproduction,
         minimize_steps=0 if args.minimize_steps is None else args.minimize_steps,
