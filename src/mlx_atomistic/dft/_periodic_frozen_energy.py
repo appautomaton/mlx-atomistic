@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import mlx.core as mx
 import numpy as np
@@ -45,6 +45,7 @@ class _PeriodicFrozenEnergyResult:
     energy_by_term: dict[str, float]
     electron_count: float
     active_counts: tuple[int, ...]
+    density: mx.array = field(repr=False, compare=False)
 
 
 def _transported_bases(
@@ -115,10 +116,19 @@ def _frozen_band_energy(
     *,
     config: PeriodicSCFConfig,
     observer: RuntimeObserver | None,
+    source: PeriodicSCFResult,
 ) -> float:
     policy = config._compact_batch_policy()
     total = 0.0
-    with _ProjectorCache() as cache:
+    # Borrow immutable entries through a private LRU. Strained cells must
+    # never rebind, evict or invalidate projectors on the unstrained result.
+    retained = source._retained_projector_cache
+    reuse = (
+        retained is not None
+        and not retained._closed
+        and source.system_fingerprint == system.fingerprint
+    )
+    with (retained._snapshot_live() if reuse else _ProjectorCache()) as cache:
         operators = [
             PeriodicKohnShamOperator._from_shared_potential(
                 point.basis,
@@ -188,6 +198,8 @@ def _evaluate_periodic_frozen_energy(
     )
     dv = system.grid.dv
     electron_count = _float64_grid_integral(density, dv)
+    if not np.isfinite(electron_count) or electron_count <= 0.0:
+        raise ValueError("frozen orbital density is non-finite or empty")
     density = density * (system.electron_count / electron_count)
     electron_count = _float64_grid_integral(density, dv)
     xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
@@ -210,6 +222,7 @@ def _evaluate_periodic_frozen_energy(
         system,
         config=config,
         observer=observer,
+        source=source,
     )
     hartree_energy = 0.5 * _float64_grid_dot(density, hartree, dv)
     xc_energy = (
@@ -246,4 +259,5 @@ def _evaluate_periodic_frozen_energy(
         energy_by_term=terms,
         electron_count=electron_count,
         active_counts=tuple(basis.active_count for basis in bases),
+        density=density,
     )

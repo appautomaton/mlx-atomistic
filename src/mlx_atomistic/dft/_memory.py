@@ -38,7 +38,7 @@ def _effective_dft_allocator_limits() -> tuple[int, int]:
 
 @contextmanager
 def _bounded_dft_allocator() -> Iterator[None]:
-    """Bound free Metal buffers for one SCF solve and restore caller policy."""
+    """Bound Metal allocations for one periodic DFT operation and restore caller policy."""
 
     if "gpu" not in str(mx.default_device()).lower():
         yield

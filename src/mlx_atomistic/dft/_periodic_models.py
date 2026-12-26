@@ -25,10 +25,12 @@ from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
 
 if TYPE_CHECKING:
+    from mlx_atomistic.dft._periodic_pseudopotential_runtime import _PeriodicNonlocalOperator
     from mlx_atomistic.dft._periodic_state import (
         PeriodicSCFContinuation,
         _PeriodicSCFContinuationState,
     )
+    from mlx_atomistic.dft.periodic_gth import _ProjectorCache
 
 
 _ANGSTROM_TO_BOHR = 1.8897261254578281
@@ -920,6 +922,27 @@ class PeriodicSCFResult:
         repr=False,
         compare=False,
     )
+
+    # These optional accelerators belong to this result only. A dataclass
+    # replacement must not inherit another result's live runtime resources.
+    _retained_projector_cache: _ProjectorCache | None = field(
+        init=False, default=None, repr=False, compare=False,
+    )
+    _retained_nonlocal_operators: dict[tuple[str, str], _PeriodicNonlocalOperator] | None = field(
+        init=False, default=None, repr=False, compare=False,
+    )
+
+    def release_runtime_caches(self) -> None:
+        """Drop reusable projectors and operators without changing the SCF state.
+
+        Call after computing forces and stress when retaining results from a
+        sweep. Later evaluations can rebuild the projectors. Repeated calls
+        are safe.
+        """
+        if self._retained_projector_cache is not None:
+            self._retained_projector_cache.close()
+            object.__setattr__(self, "_retained_projector_cache", None)
+            object.__setattr__(self, "_retained_nonlocal_operators", None)
 
     @property
     def owned_kpoints(self) -> tuple[PeriodicKPointResult, ...]:
