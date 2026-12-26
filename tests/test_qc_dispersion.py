@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import gzip
 import math
 import warnings
 from dataclasses import FrozenInstanceError
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._session.carry import force_terms_identity
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import _energy_forces_from_terms
+from mlx_atomistic.qc import dispersion
 from mlx_atomistic.qc.dispersion import (
     D3BJParams,
     D3DispersionResult,
@@ -162,8 +166,8 @@ def test_d3bj_translational_and_rotational_invariance() -> None:
 def test_d3bj_large_r_asymptotics_and_small_r_bounded_bj_limit() -> None:
     params = resolve_d3bj_params("pbe")
 
-    # Noble-gas dimer (Ar2) has a single CN reference with exact C6 = 64.3 Ha * Bohr^6.
-    c6_ar = 64.3
+    # Ar has one reference environment. The tabulated Ar–Ar C6 is in Ha * bohr^6.
+    c6_ar = 64.6462
     r_far_1 = 80.0
     r_far_2 = 120.0
     ar_1 = MolecularSystem.from_positions(["Ar", "Ar"], [[0.0, 0.0, 0.0], [r_far_1, 0.0, 0.0]])
@@ -197,6 +201,79 @@ def test_d3bj_large_r_asymptotics_and_small_r_bounded_bj_limit() -> None:
     assert abs(res_t2.energy - e_zero_limit) < 1e-12
     assert abs(res_t1.energy - e_zero_limit) < 1e-8
     assert float(np.max(np.abs(res_t2.gradient))) < 1e-12
+
+
+def test_d3bj_coefficients_and_checkpoint_identity() -> None:
+    # He and Ar have only one reference environment. Their tabulated C6 is
+    # 9.9130, whereas the legacy combination rule gives 9.5202318403.
+    pair = MolecularSystem.from_positions(["He", "Ar"], [[0, 0, 0], [5, 0, 0]], unit="bohr")
+    result = compute_d3bj_dispersion(pair)
+    legacy = compute_d3bj_dispersion(pair, c6_model="legacy")
+    assert result.c6_model == "tabulated" and legacy.c6_model == "legacy"
+    assert result.energy == pytest.approx(-0.0003068269157296833, rel=0, abs=1e-16)
+    assert legacy.energy == pytest.approx(-0.0002946699659634954, rel=0, abs=1e-16)
+
+    current = D3ForceTerm(pair.symbols)
+    old = D3ForceTerm(pair.symbols, c6_model="legacy")
+    assert current.c6_table_sha256 == result.c6_table_sha256
+    assert old.c6_table_sha256 is legacy.c6_table_sha256 is None
+    assert force_terms_identity([current]) != force_terms_identity([old])
+    # The checkpoint digest of this specific force term at 7b55346.
+    assert force_terms_identity([old])[0]["sha256"] == (
+        "8aae38c3fb9655a6a09c83c26b5a9aae6dab03bbd54c64bf31cae934308cae5b"
+    )
+    term = D3ForceTerm(pair.symbols, c6_model="legacy", unit="bohr", energy_unit="hartree")
+    pos = mx.array(pair.positions_bohr, dtype=mx.float64)
+    energy, forces = term.energy_forces(pos)
+    assert term.potential_energy(pos).item() == energy.item() == legacy.energy
+    np.testing.assert_array_equal(np.asarray(forces), legacy.forces)
+    with pytest.raises(ValueError, match="c6_model"):
+        compute_d3bj_dispersion(pair, c6_model="unknown")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="c6_model"):
+        D3ForceTerm(pair.symbols, c6_model="unknown")  # type: ignore[arg-type]
+
+
+def test_d3bj_environment_dependent_radial_force() -> None:
+    # Rigid water and HF at O–F = 4.1 bohr. A separate scalar interpolation of
+    # the tabulated D3 pairs with B3LYP damping gives the interaction energy
+    # and its central derivative (h = 1e-4 bohr). The old force has opposite sign.
+    symbols = ("O", "H", "H", "F", "H")
+    pos = [[0, 0, 0], [-1.107, 1.430, 0], [-1.107, -1.430, 0], [4.1, 0, 0], [2.367, 0, 0]]
+    pair, water, hf = (
+        MolecularSystem.from_positions(symbols[s], pos[s], unit="bohr")
+        for s in (slice(None), slice(3), slice(3, None))
+    )
+    ab = compute_d3bj_dispersion(pair)
+    separate = sum(compute_d3bj_dispersion(m, compute_gradient=False).energy for m in (water, hf))
+    assert ab.energy - separate == pytest.approx(-0.00100676440353, rel=0, abs=1e-11)
+    assert ab.forces is not None
+    assert ab.forces[3:, 0].sum() == pytest.approx(-0.0001478932761, rel=0, abs=1e-10)
+
+
+def test_d3bj_reference_loaded_once_and_never_silently_replaced(monkeypatch) -> None:
+    pair = MolecularSystem.from_positions(["He", "Ne"], [[0, 0, 0], [5, 0, 0]], unit="bohr")
+    resource = dispersion.files("mlx_atomistic.qc").joinpath("data", "d3_reference.json.gz")
+    data = Mock()
+    data.joinpath.return_value.read_bytes.return_value = resource.read_bytes()
+    monkeypatch.setattr(dispersion, "files", lambda _: data)
+    dispersion._reference_tables.cache_clear()
+    try:
+        result = compute_d3bj_dispersion(pair)
+        assert compute_d3bj_dispersion(pair, compute_gradient=False).energy == result.energy
+        data.joinpath.return_value.read_bytes.assert_called_once_with()
+        grid, mask, pairs = dispersion._reference_tables(result.c6_table_sha256)
+        assert mask.sum() == 106 and np.all(mask[1:].any(axis=1))
+        assert all(not a.flags.writeable for a in (grid, mask, pairs))
+        z, idx = np.nonzero(mask)
+        c6 = pairs[z[:, None], z, idx[:, None], idx]
+        np.testing.assert_array_equal(c6, c6.T)
+        assert np.all(c6 > 0)
+        dispersion._reference_tables.cache_clear()
+        data.joinpath.return_value.read_bytes.return_value = gzip.compress(b"{}")
+        with pytest.raises(ValueError, match="checksum"):
+            compute_d3bj_dispersion(pair)
+    finally:
+        dispersion._reference_tables.cache_clear()
 
 
 def test_d3bj_multi_tile_invariance_and_single_atom() -> None:

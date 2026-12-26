@@ -12,6 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 import mlx_atomistic as ma
+from mlx_atomistic.qc import MolecularSystem, compute_d3bj_dispersion
 
 # Modules that cannot be imported without an optional extra, each with the reason.
 # Prefer a lazy import inside the function that needs the extra. This is empty because
@@ -101,9 +102,14 @@ def main() -> None:
         np.testing.assert_equal(np.isfinite(stress.pressure), True)
         np.testing.assert_allclose(stress.pressure, np.asarray(stress.stress).mean(), atol=1e-8)
 
+        # Imports alone never read the packaged D3 reference table.
+        pair = MolecularSystem.from_positions(["He", "Ar"], [[0, 0, 0], [5, 0, 0]], unit="bohr")
+        d3 = compute_d3bj_dispersion(pair, compute_gradient=False)
+        np.testing.assert_allclose(d3.energy, -0.0003068269157296833, rtol=0, atol=1e-15)
+
     print(
         f"mlx-atomistic {package.version} imported {module_count} modules and passed "
-        "installed-wheel MD and DFT checks"
+        "installed-wheel MD, DFT and D3 checks"
     )
 
 

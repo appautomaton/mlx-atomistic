@@ -3,19 +3,22 @@
 Implements self-contained float64 Becke-Johnson rational-damped DFT-D3(BJ)
 dispersion (Grimme, Antony, Ehrlich, Krieg, J. Chem. Phys. 2010, 132, 154104
 and Grimme, Ehrlich, Goerigk, J. Comput. Chem. 2011, 32, 1456) for elements
-``Z = 1..36`` (H through Kr). Pairwise ``C6_ref_AB`` tables are constructed
-from homoatomic ``C6_AA(CN)`` references combined via the London /
-Slater-Kirkwood rule with static free-atom dipole polarizabilities rather than
-Grimme's tabulated Casimir-Polder ``c6ab`` dataset. All pairwise evaluations
-run in tiled CPU float64 below a 32 MiB scratch cap with exact analytical
-chain-rule nuclear gradients.
+``Z = 1..36`` (H through Kr). By default, the model interpolates tabulated
+pair coefficients at the current fractional coordination numbers. Set
+``c6_model="legacy"`` to reproduce the earlier London combination rule.
+Pair evaluations use tiled CPU float64 with analytical chain-rule gradients.
 """
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib.resources import files
 from typing import Literal
 
 import mlx.core as mx
@@ -51,6 +54,9 @@ _D3_K3: float = 4.0
 _D3_MAX_Z: int = 36
 _D3_MAX_REFS: int = 5
 _D3_AUTOANG: float = 0.52917726
+_C6Model = Literal["tabulated", "legacy"]
+# Digest of the uncompressed H–Kr parameters. See data/D3_NOTICES.txt.
+_C6_SHA256 = "ddda8742dfce2e129cc92d3a912428a2d35bcc491786092ee7f693714d8cfd78"
 
 # Tile size capping peak pairwise float64 scratch below 16 MiB (well under 32 MiB).
 _D3_TILE_SIZE: int = 256
@@ -236,7 +242,7 @@ _HOMOATOMIC_C6_REFS: tuple[tuple[tuple[float, float], ...], ...] = (
 )
 
 
-def _build_reference_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _legacy_reference_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Precompute padded CN reference grid and London/Slater-Kirkwood C6 table."""
 
     cn_ref = np.zeros((_D3_MAX_Z + 1, _D3_MAX_REFS), dtype=np.float64)
@@ -274,7 +280,41 @@ def _build_reference_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return cn_ref, cn_mask, c6_pair
 
 
-_CN_REF_GRID, _CN_REF_MASK, _C6_REF_PAIR_TABLE = _build_reference_tables()
+def _c6_digest(c6_model: _C6Model) -> str | None:
+    if not isinstance(c6_model, str) or c6_model not in ("tabulated", "legacy"):
+        raise ValueError("c6_model must be 'tabulated' or 'legacy'")
+    return _C6_SHA256 if c6_model == "tabulated" else None
+
+
+@lru_cache(maxsize=2)
+def _reference_tables(digest: str | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand a symmetric table once per process. Missing data must never change models."""
+    if digest is None:
+        return _legacy_reference_tables()
+    if digest != _C6_SHA256:
+        raise ValueError("This D3 force term requires a different C6 table")
+    resource = files("mlx_atomistic.qc").joinpath("data", "d3_reference.json.gz")
+    raw = gzip.decompress(resource.read_bytes())
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("D3 reference table checksum mismatch")
+    data = json.loads(raw)
+
+    # States are ordered by atomic number, then by coordination number. The
+    # source triangle stores one value per unordered pair of these states.
+    grid = np.zeros((_D3_MAX_Z + 1, _D3_MAX_REFS), dtype=np.float64)
+    mask = np.zeros_like(grid, dtype=bool)
+    for z, row in enumerate(data["coordination_numbers"], start=1):
+        grid[z, : len(row)] = row
+        mask[z, : len(row)] = True
+    z, slot = np.nonzero(mask)
+    i, j = np.tril_indices(len(z))
+    c6 = np.asarray(data["c6_lower"], dtype=np.float64)
+    pairs = np.zeros((_D3_MAX_Z + 1, _D3_MAX_Z + 1, _D3_MAX_REFS, _D3_MAX_REFS))
+    pairs[z[i], z[j], slot[i], slot[j]] = c6
+    pairs[z[j], z[i], slot[j], slot[i]] = c6
+    for arr in (grid, mask, pairs):
+        arr.setflags(write=False)
+    return grid, mask, pairs
 
 
 def _require_finite_real(value: object, name: str) -> float:
@@ -433,6 +473,8 @@ class D3DispersionResult:
             ``-dE_disp / dR`` of shape ``(n_atoms, 3)`` in Hartree/Bohr, or
             ``None`` when ``compute_gradient=False``.
         params: Resolved `D3BJParams` used for the evaluation.
+        c6_table_sha256: SHA-256 of the uncompressed pair data, or ``None``
+            for historical calculations using estimated C6 coefficients.
     """
 
     energy: float
@@ -442,6 +484,12 @@ class D3DispersionResult:
     gradient: np.ndarray | None
     forces: np.ndarray | None
     params: D3BJParams
+    c6_table_sha256: str | None = None
+
+    @property
+    def c6_model(self) -> _C6Model:
+        """Return the source of the pair coefficients used for this result."""
+        return "legacy" if self.c6_table_sha256 is None else "tabulated"
 
     def __post_init__(self) -> None:
         if not isinstance(self.params, D3BJParams):
@@ -501,6 +549,7 @@ class D3DispersionResult:
             and self.e6 == other.e6
             and self.e8 == other.e8
             and self.params == other.params
+            and self.c6_table_sha256 == other.c6_table_sha256
             and np.array_equal(self.coordination_numbers, other.coordination_numbers)
             and grad_eq
             and forces_eq
@@ -551,6 +600,8 @@ def _stable_sigmoid_deriv(u: np.ndarray) -> np.ndarray:
 def _cn_gaussian_weights_and_derivs(
     atomic_numbers: np.ndarray,
     cn: np.ndarray,
+    reference_grid: np.ndarray,
+    reference_mask: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute normalized 1D Gaussian CN weights and ``dw_hat / dCN`` per atom.
 
@@ -561,8 +612,8 @@ def _cn_gaussian_weights_and_derivs(
     """
 
     n_atoms = int(atomic_numbers.shape[0])
-    cn_refs = _CN_REF_GRID[atomic_numbers]  # (N, 5)
-    mask = _CN_REF_MASK[atomic_numbers]  # (N, 5)
+    cn_refs = reference_grid[atomic_numbers]  # (N, 5)
+    mask = reference_mask[atomic_numbers]  # (N, 5)
 
     diff = cn[:, None] - cn_refs
     exponents = np.where(mask, -_D3_K3 * (diff * diff), -np.inf)
@@ -587,6 +638,7 @@ def _compute_d3bj_raw(
     params: D3BJParams,
     *,
     compute_gradient: bool,
+    c6_table_sha256: str | None,
 ) -> D3DispersionResult:
     """Compute tiled float64 DFT-D3(BJ) dispersion energy and analytical gradient."""
 
@@ -613,8 +665,10 @@ def _compute_d3bj_raw(
             gradient=zero_vec,
             forces=zero_vec,
             params=params,
+            c6_table_sha256=c6_table_sha256,
         )
 
+    reference_grid, reference_mask, pair_table = _reference_tables(c6_table_sha256)
     scaled_rcov = _D3_SCALED_RCOV_BOHR[z_arr]
     sqrt_q = _D3_SQRT_Q[z_arr]
     tile = min(n_atoms, _D3_TILE_SIZE)
@@ -655,7 +709,7 @@ def _compute_d3bj_raw(
             cn[j0:j1] += np.sum(f_cn, axis=0)
 
     # Precompute per-atom Gaussian CN weights and tiled element-indexed contractions.
-    w_hat, dw_dcn = _cn_gaussian_weights_and_derivs(z_arr, cn)
+    w_hat, dw_dcn = _cn_gaussian_weights_and_derivs(z_arr, cn, reference_grid, reference_mask)
     unique_z, elem_idx = np.unique(z_arr, return_inverse=True)
     n_elem = int(unique_z.shape[0])
     u_mat = np.empty((n_atoms, n_elem, _D3_MAX_REFS), dtype=np.float64)
@@ -666,7 +720,7 @@ def _compute_d3bj_raw(
     )
     for i0 in range(0, n_atoms, tile):
         i1 = min(n_atoms, i0 + tile)
-        pair_ref_tile = _C6_REF_PAIR_TABLE[z_arr[i0:i1, None], unique_z[None, :]]
+        pair_ref_tile = pair_table[z_arr[i0:i1, None], unique_z[None, :]]
         u_mat[i0:i1] = np.einsum("ai,aeij->aej", w_hat[i0:i1], pair_ref_tile)
         if du_mat is not None:
             du_mat[i0:i1] = np.einsum("ai,aeij->aej", dw_dcn[i0:i1], pair_ref_tile)
@@ -835,6 +889,7 @@ def _compute_d3bj_raw(
         gradient=grad,
         forces=forces,
         params=params,
+        c6_table_sha256=c6_table_sha256,
     )
 
 
@@ -844,6 +899,7 @@ def compute_d3bj_dispersion(
     *,
     params: D3BJParams | None = None,
     compute_gradient: bool = True,
+    c6_model: _C6Model = "tabulated",
 ) -> D3DispersionResult:
     """Evaluate Grimme DFT-D3(BJ) two-body dispersion energy and nuclear gradient.
 
@@ -851,10 +907,9 @@ def compute_d3bj_dispersion(
     pairwise ``C6_AB(CN_A, CN_B)`` and ``C8_AB = 3 * C6_AB * sqrt(Q_A * Q_B)``
     coefficients, Becke-Johnson rational-damped dispersion energy in Hartree,
     and optionally the exact analytical nuclear gradient including the full
-    coordination-number chain rule. Pairwise reference ``C6_ref_AB`` tables are
-    generated from homoatomic ``C6_AA(CN)`` reference states combined via the
-    London / Slater-Kirkwood rule with static free-atom dipole polarizabilities
-    rather than Grimme's tabulated Casimir-Polder ``c6ab`` dataset.
+    coordination-number chain rule. The default uses the bundled H–Kr D3
+    reference table. It can give different energies and forces from earlier
+    versions that estimated pair coefficients from atomic values.
 
     Args:
         system: Validated `MolecularSystem` in Bohr with atomic numbers in
@@ -866,14 +921,16 @@ def compute_d3bj_dispersion(
         params: Optional explicit `D3BJParams` overriding ``functional``.
         compute_gradient: Whether to compute exact analytical nuclear gradients
             and forces. Defaults to ``True``.
+        c6_model: Use ``"tabulated"`` (default) for D3 reference coefficients
+            or ``"legacy"`` to reproduce the earlier London combination rule.
+            This choice is independent of the functional's damping parameters.
 
     Returns:
         Frozen `D3DispersionResult` with read-only float64 arrays.
 
     Raises:
-        ValueError: If ``system``, ``functional``, ``params``, or
-            ``compute_gradient`` is invalid, or if any element lies outside
-            ``Z = 1..36``.
+        ValueError: If an argument is invalid, an element lies outside
+            ``Z = 1..36``, or the reference table fails its integrity check.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -895,6 +952,7 @@ def compute_d3bj_dispersion(
         system.positions_bohr,
         resolved,
         compute_gradient=compute_gradient,
+        c6_table_sha256=_c6_digest(c6_model),
     )
 
 
@@ -905,13 +963,22 @@ class D3ForceTerm:
     isolated (non-periodic) molecules and returns MLX arrays in the configured
     length and energy units. Defaults to ``unit="angstrom"`` and
     ``energy_unit="kJ/mol"`` to match `QCForceTerm` and `mlx_atomistic` MD
-    force terms.
+    force terms. Use the same ``c6_model`` throughout a trajectory.
+    Checkpoints from before tabulated coefficients require ``"legacy"``.
     """
 
     uses_neighbor_list = False
     supports_virial = False
     supports_npt = False
     supports_compile = False
+    # Session checkpoints fingerprint public instance fields. Legacy terms
+    # keep the original field set so their checkpoints remain readable.
+    c6_table_sha256: str | None = None
+
+    @property
+    def c6_model(self) -> _C6Model:
+        """Return the source of the pair coefficients for this force term."""
+        return "legacy" if self.c6_table_sha256 is None else "tabulated"
 
     def __init__(
         self,
@@ -922,6 +989,7 @@ class D3ForceTerm:
         unit: Literal["angstrom", "bohr"] = "angstrom",
         energy_unit: Literal["kJ/mol", "hartree", "eV"] = "kJ/mol",
         name: str = "d3bj",
+        c6_model: _C6Model = "tabulated",
     ) -> None:
         """Configure a Grimme DFT-D3(BJ) dispersion `ForceTerm`.
 
@@ -936,9 +1004,11 @@ class D3ForceTerm:
             energy_unit: Output energy unit, ``"kJ/mol"``, ``"hartree"``, or
                 ``"eV"``. Defaults to ``"kJ/mol"``.
             name: Force-term label for diagnostics. Defaults to ``"d3bj"``.
+            c6_model: Use ``"tabulated"`` (default) for D3 reference data or
+                ``"legacy"`` to reproduce earlier energies and forces.
 
         Raises:
-            ValueError: If elements, damping parameters, units, or ``name`` are
+            ValueError: If elements, damping parameters, units, ``c6_model`` or ``name`` are
                 invalid.
         """
 
@@ -980,6 +1050,9 @@ class D3ForceTerm:
         self.atomic_numbers = atomic_numbers
         self.n_atoms = len(atomic_numbers)
         self.params = resolved_params
+        digest = _c6_digest(c6_model)
+        if digest is not None:
+            self.c6_table_sha256 = digest
         self.unit: Literal["angstrom", "bohr"] = "bohr" if unit_norm == "bohr" else "angstrom"
         self.energy_unit = energy_unit_norm
         self._energy_scale = energy_scale
@@ -1024,6 +1097,7 @@ class D3ForceTerm:
             pos_bohr,
             self.params,
             compute_gradient=False,
+            c6_table_sha256=self.c6_table_sha256,
         )
         out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
         return as_mx_array(
@@ -1064,6 +1138,7 @@ class D3ForceTerm:
             pos_bohr,
             self.params,
             compute_gradient=True,
+            c6_table_sha256=self.c6_table_sha256,
         )
         assert res.forces is not None
         out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
