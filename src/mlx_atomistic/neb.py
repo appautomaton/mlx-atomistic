@@ -102,9 +102,9 @@ class NEBConfig:
         climb: Whether to enable the climbing image on the highest-energy
             interior image once ``climb_after_steps`` steps have completed. On a
             downhill path the image would climb past the higher endpoint. It is
-            then put back between its neighbors to try once more with small
-            steps. If it passes the endpoint again, it stops climbing while it
-            is below that endpoint.
+            then put back between its neighbors to try once more. If it passes
+            the endpoint again, it stops climbing while it is below that
+            endpoint.
         climb_after_steps: Minimum number of optimization steps before
             activating the climbing image. When ``climb=True``, convergence is
             not declared before this step.
@@ -897,7 +897,6 @@ def run_neb(
                     times_passed[end] += 1
                     trial_unwrapped[saddle_index] = trial_unwrapped[end] + 0.5 * to_inner
                     fire.reset_velocity()
-                    fire.dt = cfg.dt_init
             # Forces are evaluated from float32 positions, so larger values would overflow.
             if not float(np.max(np.abs(trial_unwrapped))) <= _MAX_FLOAT32:
                 convergence_reason, converged = "non_finite", False
