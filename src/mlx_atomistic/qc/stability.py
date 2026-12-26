@@ -535,26 +535,45 @@ def _solve_stability_channel(
     max_residual = 0.0
     negative_direction = None
     lowest_curvature = -stability_tol
+    curvatures = np.empty(k_roots)
+    symmetric = True
+    orthogonal = np.allclose(evecs.T @ evecs, np.eye(k_roots), rtol=0, atol=1e-8)
     for idx in range(k_roots):
         vec_k = evecs[:, idx]
+        length = float(np.linalg.norm(vec_k))
+        if not np.isfinite(length) or length == 0.0:
+            raise ValueError("invalid orbital stability vector")
+        vec_k = vec_k / length
         action = matvec(vec_k)
-        res_k = action - float(evals[idx]) * vec_k
+        curvature = float(vec_k @ action)
+        curvatures[idx] = curvature
+        res_k = action - curvature * vec_k
         norm_k = float(np.linalg.norm(res_k))
         if not np.isfinite(norm_k):
             raise ValueError("non-finite orbital stability residual")
         max_residual = max(max_residual, norm_k)
         # A negative Rayleigh quotient witnesses an allowed descent direction
         # even when Davidson exhausted its budget before resolving the root.
-        curvature = float(vec_k @ action) / float(vec_k @ vec_k)
-        if curvature < lowest_curvature:
+        if symmetric and curvature < lowest_curvature:
+            # A nonsymmetric action can have negative curvature even with
+            # positive eigenvalues. Check reciprocity along the residual only
+            # for an unresolved negative witness, off the converged path.
+            if norm_k > tol:
+                direction = res_k / norm_k
+                reverse = float(vec_k @ matvec(direction))
+                forward = float(direction @ action)
+                if not math.isclose(reverse, forward, abs_tol=tol, rel_tol=1e-12):
+                    symmetric = False
+                    negative_direction = None
+                    continue
             lowest_curvature = curvature
             negative_direction = vec_k
 
-    min_eval = float(evals[0])
-    converged = converged and max_residual <= tol
-    # A sign disagreement at the threshold calls for a tighter solve.
-    if negative_direction is None and min_eval < -stability_tol:
-        converged = False
+    converged = (
+        converged and symmetric and orthogonal and max_residual <= tol
+        and float(np.max(np.abs(curvatures - evals))) <= tol
+    )
+    curvatures.sort()
     rot_vec = None
     is_stable = True if converged else None
     if negative_direction is not None:
@@ -563,8 +582,8 @@ def _solve_stability_channel(
     return OrbitalStabilityResult(
         reference_kind=reference_kind,
         stability_channel=stability_channel,
-        lowest_eigenvalues=evals,
-        min_eigenvalue=min_eval,
+        lowest_eigenvalues=curvatures,
+        min_eigenvalue=float(curvatures[0]),
         is_stable=is_stable,
         unstable_rotation_vector=rot_vec,
         converged=converged,
