@@ -229,32 +229,31 @@ def test_md_performance_run_atp_case_pure_ram(
         _artifact_from_prepared_system(bad, require_production=False)
 
 
-def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path: Path) -> None:
-    """Preserve legacy implicit NPZ while supporting opt-out streaming beside outputs."""
+def test_run_mlx_zero_write_default_read_only_input_and_alias_rejection(tmp_path: Path) -> None:
+    """run_mlx writes nothing by default, respects read-only inputs, and rejects aliased outputs."""
 
     prepared = synthetic_prepared_system()
-    legacy_dir = tmp_path / "legacy_prep"
-    save_prepared_system(prepared, legacy_dir)
-    run_mlx(
-        legacy_dir,
-        steps=2,
-        sample_interval=1,
-        temperature=0.0,
-        minimize_steps=0,
-        equilibration_steps=0,
-    )
-    assert (legacy_dir / "trajectory.npz").exists()
-
     ro_dir = tmp_path / "ro_prep"
     save_prepared_system(prepared, ro_dir)
     os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
     out_dir = tmp_path / "stream_out"
     dcd_path = out_dir / "traj.dcd"
     try:
+        # Pure in-memory default writes zero files anywhere, even on read-only input.
+        default_res = run_mlx(
+            ro_dir,
+            steps=2,
+            sample_interval=1,
+            temperature=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+        assert default_res.final_state.step == 2
+        assert default_res.sampled_positions.shape[0] == 0
+
+        # Explicit dcd_out writes only DCD without hidden view.pdb or trajectory.npz.
         run_mlx(
             ro_dir,
-            save_npz=False,
-            retain_sampled_frames=False,
             dcd_out=dcd_path,
             steps=2,
             sample_interval=1,
@@ -267,7 +266,7 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
 
     assert not (ro_dir / "trajectory.npz").exists()
     assert not (ro_dir / "view.pdb").exists()
-    assert (out_dir / "view.pdb").exists()
+    assert not (out_dir / "view.pdb").exists()
     dcd = read_dcd_frames(dcd_path)
     assert dcd.n_frames == 3
 
@@ -276,7 +275,7 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
     conflict.write_bytes(b"keep")
     with pytest.raises(ValueError, match="conflicts with"):
         run_mlx(
-            legacy_dir,
+            ro_dir,
             out=conflict,
             dcd_out=conflict,
             steps=1,
@@ -287,19 +286,24 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
         )
     assert conflict.read_bytes() == b"keep"
 
-    with pytest.raises(ValueError, match="save_npz=False"):
-        run_mlx(legacy_dir, out=tmp_path / "nope.npz", save_npz=False, steps=1)
+    with pytest.raises(ValueError, match="retain_sampled_frames=True"):
+        run_mlx(
+            ro_dir,
+            out=tmp_path / "nope.npz",
+            retain_sampled_frames=False,
+            steps=1,
+        )
 
     # out=resume_checkpoint and topology_out=resume_checkpoint must fail before mutation.
     ckpt_guard = tmp_path / "resume_guard.npz"
     ckpt_guard.write_bytes(b"preserve-checkpoint")
     for kwargs in (
         {"out": ckpt_guard, "resume_checkpoint": ckpt_guard},
-        {"topology_out": ckpt_guard, "resume_checkpoint": ckpt_guard, "save_npz": False},
+        {"topology_out": ckpt_guard, "resume_checkpoint": ckpt_guard},
     ):
         with pytest.raises(ValueError, match="resume_checkpoint"):
             run_mlx(
-                legacy_dir,
+                ro_dir,
                 steps=1,
                 sample_interval=1,
                 temperature=0.0,
@@ -309,16 +313,15 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
             )
     assert ckpt_guard.read_bytes() == b"preserve-checkpoint"
 
-    # Direct --no-npz must not overwrite input prepared_system.json.
-    prep_json = legacy_dir / "prepared_system.json"
+    # Direct CLI run must not overwrite input prepared_system.json.
+    prep_json = ro_dir / "prepared_system.json"
     orig_json_bytes = prep_json.read_bytes()
     with pytest.raises(ValueError, match="protected input"):
         cli_main(
             [
                 "run",
-                str(legacy_dir),
+                str(ro_dir),
                 "--allow-nonproduction",
-                "--no-npz",
                 "--dcd-out",
                 str(prep_json),
                 "--steps",
@@ -327,19 +330,20 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
         )
     assert prep_json.read_bytes() == orig_json_bytes
 
-    # Staged dcd_out must not collide with equilibrated_prepared/prepared_system.npz.
+    # Staged dcd_out must not collide with equilibrated_out/prepared_system.npz.
     staged_collide = tmp_path / "staged_collide"
+    eq_collide = staged_collide / "equilibrated_prepared"
     with pytest.raises(ValueError, match="equilibrated_prepared_npz"):
         cli_main(
             [
                 "run",
-                str(legacy_dir),
-                "--out",
-                str(staged_collide),
+                str(ro_dir),
                 "--staged",
                 "--allow-nonproduction",
+                "--equilibrated-out",
+                str(eq_collide),
                 "--dcd-out",
-                str(staged_collide / "equilibrated_prepared" / "prepared_system.npz"),
+                str(eq_collide / "prepared_system.npz"),
                 "--minimize-steps",
                 "0",
                 "--heat-steps",
@@ -353,15 +357,33 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
     assert not staged_collide.exists()
 
 
-def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None:
-    """CLI streaming opt-outs skip NPZ and equilibrated_prepared directory creation."""
+def test_cli_zero_write_defaults_and_explicit_streaming_sinks(tmp_path: Path, capsys) -> None:
+    """CLI direct and staged runs emit zero files unless explicit sink paths are passed."""
 
     prep_dir = tmp_path / "prep"
     save_prepared_system(synthetic_prepared_system(), prep_dir)
+    before_files = set(prep_dir.iterdir())
 
-    # Direct --no-npz requires an explicit sink.
-    with pytest.raises(ValueError, match="at least one output sink"):
-        cli_main(["run", str(prep_dir), "--no-npz", "--allow-nonproduction", "--steps", "2"])
+    # Direct run with no output paths writes nothing to disk.
+    rc = cli_main(
+        [
+            "--json",
+            "run",
+            str(prep_dir),
+            "--allow-nonproduction",
+            "--steps",
+            "2",
+            "--sample-interval",
+            "1",
+            "--temperature",
+            "0.0",
+        ]
+    )
+    assert rc == 0
+    zero_direct = json.loads(capsys.readouterr().out)
+    assert zero_direct["out"] is None
+    assert zero_direct["dcd_out"] is None
+    assert set(prep_dir.iterdir()) == before_files
 
     direct_out = tmp_path / "direct_stream"
     dcd_direct = direct_out / "stream.dcd"
@@ -372,7 +394,6 @@ def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None
             "run",
             str(prep_dir),
             "--allow-nonproduction",
-            "--no-npz",
             "--dcd-out",
             str(dcd_direct),
             "--thermo-log-out",
@@ -395,21 +416,55 @@ def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None
     direct_info = json.loads(capsys.readouterr().out)
     assert direct_info["out"] is None
     assert not (direct_out / "trajectory.npz").exists()
+    assert not (direct_out / "view.pdb").exists()
     assert read_dcd_frames(dcd_direct).n_frames == 3
     assert log_direct.exists()
 
-    staged_out = tmp_path / "staged_stream"
+    # Staged run with no output paths writes nothing to disk.
     rc = cli_main(
         [
             "--json",
             "run",
             str(prep_dir),
-            "--out",
-            str(staged_out),
             "--staged",
             "--allow-nonproduction",
-            "--no-npz",
-            "--no-equilibrated-prepared",
+            "--minimize-steps",
+            "0",
+            "--heat-steps",
+            "0",
+            "--equil-steps",
+            "2",
+            "--steps",
+            "4",
+            "--sample-interval",
+            "2",
+            "--diagnostic-interval",
+            "2",
+            "--temperature",
+            "0.0",
+        ]
+    )
+    assert rc == 0
+    zero_staged = json.loads(capsys.readouterr().out)
+    assert zero_staged["npz_out"] is None
+    assert zero_staged["dcd_out"] is None
+    assert zero_staged["equilibrated_out"] is None
+    assert set(prep_dir.iterdir()) == before_files
+
+    staged_out = tmp_path / "staged_stream"
+    staged_dcd = staged_out / "production.dcd"
+    staged_log = staged_out / "thermo.csv"
+    rc = cli_main(
+        [
+            "--json",
+            "run",
+            str(prep_dir),
+            "--staged",
+            "--allow-nonproduction",
+            "--dcd-out",
+            str(staged_dcd),
+            "--thermo-log-out",
+            str(staged_log),
             "--dcd-flush-interval",
             "4",
             "--log-flush-interval",
@@ -432,12 +487,15 @@ def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None
     )
     assert rc == 0
     staged_info = json.loads(capsys.readouterr().out)
-    assert staged_info["trajectory_npz"] is None
-    assert staged_info["equilibrated_prepared_dir"] is None
+    assert staged_info["npz_out"] is None
+    assert staged_info["equilibrated_out"] is None
+    assert staged_info["topology_out"] is None
+    assert staged_info["summary_out"] is None
     assert not (staged_out / "production.npz").exists()
     assert not (staged_out / "equilibrated_prepared").exists()
-    assert read_dcd_frames(staged_info["dcd_out"]).n_frames == 3
-    assert Path(staged_info["thermo_log_out"]).exists()
+    assert not (staged_out / "view.pdb").exists()
+    assert read_dcd_frames(staged_dcd).n_frames == 3
+    assert staged_log.exists()
 
 
 def test_library_fsync_routes_through_fsync_descriptor(
@@ -540,7 +598,6 @@ def test_custom_prepared_json_is_protected_from_overwrite(tmp_path: Path) -> Non
         run_mlx(
             custom_json,
             dcd_out=custom_json,
-            save_npz=False,
             steps=1,
             sample_interval=1,
             diagnostic_interval=1,
@@ -555,7 +612,6 @@ def test_custom_prepared_json_is_protected_from_overwrite(tmp_path: Path) -> Non
         run_mlx(
             custom_json,
             dcd_out=prep_npz,
-            save_npz=False,
             steps=1,
             sample_interval=1,
             diagnostic_interval=1,
@@ -573,7 +629,7 @@ def test_custom_prepared_json_is_protected_from_overwrite(tmp_path: Path) -> Non
                 "run",
                 str(custom_json),
                 "--out",
-                str(staged_custom),
+                str(staged_custom / "production.npz"),
                 "--staged",
                 "--allow-nonproduction",
                 "--dcd-out",
@@ -753,7 +809,8 @@ def test_replicas_uint8_npz_cache_hit_and_atomic_all_replicas_save(
 
     monkeypatch.setattr(replicas_mod, "_simulate_batched_nvt", _forbid_simulate)
     summary = replicas_mod.run_ligand_receptor_replicas(
-        out_dir,
+        out=traj_path,
+        prepared_out=out_dir,
         replicas=2,
         selected_replica=0,
         steps=4,
@@ -787,13 +844,10 @@ def test_replicas_uint8_npz_cache_hit_and_atomic_all_replicas_save(
 
     monkeypatch.setattr(replicas_mod, "_max_constraint_error", _forbid_disk_error)
     rows = replicas_mod.profile_ligand_receptor_performance(
-        tmp_path / "profile_cache",
         durations_ps=(0.004,),
         replica_counts=(2,),
         dt=0.001,
         sample_interval=2,
-        write_json=False,
-        write_csv=False,
     )
     assert len(rows) == 1
     assert rows[0]["max_constraint_error_A"] == pytest.approx(1.25e-5)
@@ -833,12 +887,11 @@ def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
 
     monkeypatch.setattr(np, "load", _spy_np_load)
 
-    # 1. run_mlx reads and decompresses prepared_system.npz exactly once.
+    # 1. run_mlx reads and decompresses prepared_system.npz once and writes no hidden view.pdb.
     out_stream = tmp_path / "stream_out"
     ckpt_path = out_stream / "seg1.ckpt.npz"
     run_mlx(
         prep_dir,
-        save_npz=False,
         retain_sampled_frames=False,
         dcd_out=out_stream / "seg1.dcd",
         checkpoint_out=ckpt_path,
@@ -852,10 +905,9 @@ def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
     )
     assert len(npz_loads) == 1
     assert not (prep_dir / "view.pdb").exists()
-    view_pdb = out_stream / "view.pdb"
-    assert view_pdb.exists()
+    assert not (out_stream / "view.pdb").exists()
 
-    # 2. Resume with existing view.pdb and topology_out=None does not rewrite view.pdb.
+    # 2. Resume with topology_out=None never invokes write_view_pdb.
     pdb_writes: list[Path] = []
     orig_write_pdb = runner_mod.write_view_pdb
 
@@ -864,11 +916,9 @@ def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
         return orig_write_pdb(path, prep)
 
     monkeypatch.setattr(runner_mod, "write_view_pdb", _spy_write_pdb)
-    orig_pdb_mtime = view_pdb.stat().st_mtime_ns
     npz_loads.clear()
     run_mlx(
         prep_dir,
-        save_npz=False,
         retain_sampled_frames=False,
         dcd_out=out_stream / "seg2.dcd",
         resume_checkpoint=ckpt_path,
@@ -882,15 +932,13 @@ def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
     )
     assert len(npz_loads) == 1
     assert pdb_writes == []
-    assert view_pdb.stat().st_mtime_ns == orig_pdb_mtime
 
-    # 3. save_npz=True with retain_sampled_frames=False and out=None skips prepared_dir view.pdb.
-    no_npz_out = tmp_path / "no_npz_stream"
+    # 3. Explicit topology_out writes view.pdb only to that requested path.
+    explicit_pdb = tmp_path / "explicit_top" / "view.pdb"
     run_mlx(
         prep_dir,
-        save_npz=True,
-        retain_sampled_frames=False,
-        dcd_out=no_npz_out / "traj.dcd",
+        dcd_out=tmp_path / "explicit_top" / "traj.dcd",
+        topology_out=explicit_pdb,
         steps=1,
         sample_interval=1,
         diagnostic_interval=1,
@@ -900,7 +948,8 @@ def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
         require_production=False,
     )
     assert not (prep_dir / "view.pdb").exists()
-    assert (no_npz_out / "view.pdb").exists()
+    assert explicit_pdb.exists()
+    assert pdb_writes == [explicit_pdb]
 
     # 4. run_steered_mlx reads and decompresses prepared_system.npz exactly once.
     from dataclasses import replace

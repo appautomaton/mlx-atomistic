@@ -62,7 +62,6 @@ from mlx_atomistic.md import (
     _simulate_nvt,
     missing_analytic_virial_support,
     simulate_npt,
-    simulate_nvt,
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.mm import MMSystem
@@ -617,6 +616,7 @@ def _run_virtual_site_minimize_then_nvt(
     neighbor_manager=None,
     pressure_diagnostics=True,
     reporters=None,
+    segment_carry: _NVTSegmentCarry | None = None,
 ):
     simulation_units = {}
     if unit_system is not None:
@@ -659,8 +659,9 @@ def _run_virtual_site_minimize_then_nvt(
         kinetic_energy_scale=simulation_units.get("kinetic_energy_scale", 1.0),
         boltzmann_constant=simulation_units.get("boltzmann_constant", 1.0),
     )
+    active_carry = _NVTSegmentCarry() if segment_carry is None else segment_carry
     if protocol.equilibration_steps > 0:
-        equilibration = simulate_nvt(
+        equilibration = _simulate_nvt(
             start_positions,
             start_velocities,
             masses=masses,
@@ -682,6 +683,7 @@ def _run_virtual_site_minimize_then_nvt(
             ),
             thermostat=thermostat,
             constraints=constraints,
+            segment_carry=active_carry,
         )
         start_positions = equilibration.final_state.positions
         start_velocities = equilibration.final_state.velocities
@@ -691,7 +693,7 @@ def _run_virtual_site_minimize_then_nvt(
         seed=protocol.seed,
         rng_step_offset=protocol.equilibration_steps,
     )
-    production = simulate_nvt(
+    production = _simulate_nvt(
         start_positions,
         start_velocities,
         masses=masses,
@@ -705,6 +707,7 @@ def _run_virtual_site_minimize_then_nvt(
             diagnostic_interval=protocol.diagnostic_interval,
             compile_force_evaluator=protocol.compile_force_evaluator,
             retain_sampled_frames=protocol.retain_sampled_frames,
+            retain_diagnostics=protocol.retain_diagnostics,
             pressure_diagnostics=pressure_diagnostics,
             virtual_sites=virtual_sites,
             center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
@@ -713,6 +716,7 @@ def _run_virtual_site_minimize_then_nvt(
         thermostat=production_thermostat,
         constraints=constraints,
         reporters=reporters,
+        segment_carry=active_carry,
     )
     return SimpleNamespace(minimization=minimized, equilibration=None, production=production)
 
@@ -2157,6 +2161,7 @@ def run_mlx(
                 npt_barostat=protocol_report.metadata["npt_barostat"],
                 membrane_barostat=protocol_report.metadata["membrane_barostat"],
             )
+            captured_nvt_carry = _NVTSegmentCarry()
             if system.virtual_sites is None:
                 protocol_result = run_minimize_then_nvt(
                     run_positions,
@@ -2170,6 +2175,7 @@ def run_mlx(
                     neighbor_manager=neighbor_manager,
                     pressure_diagnostics=pressure_diagnostics,
                     reporters=active_reporters,
+                    segment_carry=captured_nvt_carry,
                 )
             else:
                 protocol_result = _run_virtual_site_minimize_then_nvt(
@@ -2185,6 +2191,7 @@ def run_mlx(
                     neighbor_manager=neighbor_manager,
                     pressure_diagnostics=pressure_diagnostics,
                     reporters=active_reporters,
+                    segment_carry=captured_nvt_carry,
                 )
             result = protocol_result.production
         else:
@@ -2257,20 +2264,20 @@ def run_mlx(
         if use_npt
         else 0
     )
-    resolved_rng_offset_end = int(
-        getattr(result, "thermostat_metadata", {}).get(
-            "rng_step_offset",
-            int(result.final_state.step),
-        )
-    )
-    captured_prng_words = (
-        None
-        if use_npt
-        or captured_nvt_carry is None
-        or captured_nvt_carry.prng_key is None
-        else _prng_key_to_words(captured_nvt_carry.prng_key)
-    )
     if checkpoint_out is not None or _capture_outputs is not None:
+        resolved_rng_offset_end = int(
+            getattr(result, "thermostat_metadata", {}).get(
+                "rng_step_offset",
+                int(result.final_state.step),
+            )
+        )
+        captured_prng_words = (
+            None
+            if use_npt
+            or captured_nvt_carry is None
+            or captured_nvt_carry.prng_key is None
+            else _prng_key_to_words(captured_nvt_carry.prng_key)
+        )
         result_cell_history_cursor = cell_history_cursor
         if use_npt:
             result_cell_history_cursor += max(npt_segment_sample_frames - 1, 0)

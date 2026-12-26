@@ -639,7 +639,7 @@ def test_run_mlx_streams_dcd_and_scalar_logs_without_ram_accumulation(tmp_path: 
     assert npz_path.exists()
     assert dcd_path.exists()
     assert csv_log.exists()
-    assert (prepared_dir / "view.pdb").exists()
+    assert not (prepared_dir / "view.pdb").exists()
 
     record = load_npz_trajectory(npz_path)
     dcd = read_dcd_frames(dcd_path)

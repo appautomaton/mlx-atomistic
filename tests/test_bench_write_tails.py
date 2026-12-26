@@ -259,8 +259,6 @@ def test_replica_profile_refreshes_prepared_once_per_row_under_force(
         minimize_steps=0,
         equilibration_steps=0,
         force=True,
-        write_json=False,
-        write_csv=False,
     )
     assert len(rows) == 2
     row_r1 = profile_dir / "0.001ps-r1"
@@ -273,12 +271,13 @@ def test_replica_profile_refreshes_prepared_once_per_row_under_force(
     ]
     assert save_calls == [row_r1, row_r2]
 
-    # Direct run_ligand_receptor_replicas(..., force=True) still refreshes prepared data.
+    # Direct run_ligand_receptor_replicas(..., prepared_out=..., force=True) refreshes prepared.
     ensure_calls.clear()
     save_calls.clear()
     direct_dir = tmp_path / "direct"
     summary = replicas_mod.run_ligand_receptor_replicas(
-        direct_dir,
+        out=direct_dir / "trajectory.npz",
+        prepared_out=direct_dir,
         replicas=1,
         steps=1,
         dt=0.001,

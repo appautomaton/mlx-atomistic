@@ -16,8 +16,9 @@ from mlx_atomistic.md import (
     NVTResult,
     RuntimeReporter,
     SimulationConfig,
+    _NVTSegmentCarry,
+    _simulate_nvt,
     kinetic_energy,
-    simulate_nvt,
 )
 from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
@@ -332,6 +333,7 @@ def run_minimize_then_nvt(
     neighbor_manager: NeighborListManager | None = None,
     pressure_diagnostics: bool = True,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
+    segment_carry: _NVTSegmentCarry | None = None,
 ) -> ProtocolResult:
     """Run minimization, optional NVT equilibration, and NVT production in MLX."""
 
@@ -373,8 +375,9 @@ def run_minimize_then_nvt(
         constraints=constraints,
         unit_system=unit_system,
     )
+    active_carry = _NVTSegmentCarry() if segment_carry is None else segment_carry
     if protocol.equilibration_steps > 0:
-        equilibration = simulate_nvt(
+        equilibration = _simulate_nvt(
             start_positions,
             start_velocities,
             masses=masses,
@@ -395,6 +398,7 @@ def run_minimize_then_nvt(
             thermostat=thermostat,
             constraints=constraints,
             neighbor_manager=neighbor_manager,
+            segment_carry=active_carry,
         )
         start_positions = equilibration.final_state.positions
         start_velocities = equilibration.final_state.velocities
@@ -419,7 +423,7 @@ def run_minimize_then_nvt(
         seed=protocol.seed,
         rng_step_offset=protocol.equilibration_steps,
     )
-    production = simulate_nvt(
+    production = _simulate_nvt(
         start_positions,
         start_velocities,
         masses=masses,
@@ -441,6 +445,7 @@ def run_minimize_then_nvt(
         constraints=constraints,
         neighbor_manager=neighbor_manager,
         reporters=reporters,
+        segment_carry=active_carry,
     )
     return ProtocolResult(
         minimization=minimized,

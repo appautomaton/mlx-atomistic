@@ -558,7 +558,6 @@ def test_runner_streaming_npt_checkpoint_resume_equivalence(
 
     prepared = _prepared_npt_fixture()
     common: dict[str, Any] = {
-        "save_npz": False,
         "retain_sampled_frames": False,
         "max_barostat_proposal_history": 4,
         "require_production": True,
@@ -689,21 +688,26 @@ def test_runner_max_barostat_proposal_history_validation_and_cursor_metadata(
 
     prepared = _prepared_npt_fixture()
     with pytest.raises(ValueError, match="max_barostat_proposal_history"):
-        run_mlx(prepared, save_npz=False, steps=2, max_barostat_proposal_history=-1)
+        run_mlx(prepared, steps=2, max_barostat_proposal_history=-1)
     with pytest.raises(ValueError, match="max_barostat_proposal_history"):
         run_mlx(
             prepared,
-            save_npz=False,
             steps=2,
             max_barostat_proposal_history=True,  # type: ignore[arg-type]
         )
 
     out_npz = tmp_path / "stream-meta.npz"
+    with pytest.raises(ValueError, match="out requires retain_sampled_frames=True"):
+        run_mlx(
+            prepared,
+            out=out_npz,
+            retain_sampled_frames=False,
+            steps=2,
+        )
     run_mlx(
         prepared,
         out=out_npz,
-        save_npz=True,
-        retain_sampled_frames=False,
+        retain_sampled_frames=True,
         max_barostat_proposal_history=4,
         require_production=True,
         steps=10,

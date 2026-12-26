@@ -1493,3 +1493,397 @@ def test_crescale_npt_and_uninitialized_checkpoint_roundtrip_zero_writes() -> No
         np.asarray(steered_pre.state.positions),
     )
     assert steered_restored.summary()["steering"] == steered_pre.summary()["steering"]
+
+
+def test_prep_workflows_zero_write_defaults_rng_continuity_and_budget_preflight() -> None:
+    """Prep runners, staged CLI, and simulation_from_prepared write zero files by default."""
+
+    from dataclasses import replace
+
+    from mlx_atomistic.prep.cli import StagedProtocolConfig, run_staged_protocol
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+    from mlx_atomistic.prep.runner import run_mlx, run_steered_mlx, simulation_from_prepared
+
+    base = synthetic_prepared_system()
+    periodic = replace(
+        base,
+        cell_lengths=np.array([14.0, 14.0, 14.0], dtype=np.float32),
+        cell_matrix=np.diag([14.0, 14.0, 14.0]).astype(np.float32),
+        molecule_ids=np.zeros((base.atom_count,), dtype=np.int32),
+    )
+
+    with _forbid_filesystem_writes():
+        # 1. simulation_from_prepared works in memory for both NVT and NPT.
+        sim_nvt = simulation_from_prepared(
+            periodic,
+            ensemble="nvt",
+            dt=0.001,
+            sample_interval=2,
+            temperature=1.0,
+            seed=17,
+            retention=RetentionPolicy.strict(max_bytes=64 * 1024),
+        )
+        sim_nvt.run(4)
+        assert sim_nvt.step == 4
+        assert sim_nvt.frames.retained_count == 3
+
+        sim_npt = simulation_from_prepared(
+            periodic,
+            ensemble="npt",
+            dt=0.001,
+            sample_interval=2,
+            temperature=1.0,
+            barostat_interval=2,
+            seed=17,
+            retention=RetentionPolicy.strict(max_bytes=64 * 1024),
+        )
+        sim_npt.run(4)
+        assert sim_npt.ensemble == "npt"
+        assert sim_npt.step == 4
+        assert sim_npt.summary()["barostat_attempts"] == 2
+
+        # 2. run_mlx equilibration advances Langevin RNG offset (no PRNG replay) + in-memory ckpt.
+        captured: dict[str, object] = {}
+        res_eq = run_mlx(
+            base,
+            steps=3,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=1.0,
+            friction=1.0,
+            seed=23,
+            minimize_steps=0,
+            equilibration_steps=4,
+            _capture_outputs=captured,
+        )
+        assert res_eq.thermostat_metadata["rng_step_offset"] == 7
+        assert res_eq.sampled_positions.shape[0] == 0
+        ckpt_mem = captured["checkpoint"]
+        assert ckpt_mem is not None
+        assert ckpt_mem.thermostat["rng_step_offset"] == 7
+        assert ckpt_mem.prng_key is not None
+
+        res_cont = run_mlx(
+            base,
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=1.0,
+            friction=1.0,
+            seed=23,
+            minimize_steps=0,
+            equilibration_steps=0,
+            resume_checkpoint=ckpt_mem,
+        )
+        assert res_cont.final_state.step == 5
+        assert res_cont.thermostat_metadata["rng_step_offset"] == 9
+
+        # 3. max_trajectory_bytes preflight fails before writing anything.
+        with pytest.raises(MemoryError, match="max_trajectory_bytes"):
+            run_mlx(
+                base,
+                out="should_not_be_created.npz",
+                steps=5,
+                sample_interval=1,
+                minimize_steps=0,
+                equilibration_steps=0,
+                max_trajectory_bytes=16,
+            )
+
+        # 4. run_staged_protocol runs purely in memory and returns live checkpoint + final_prepared.
+        staged = run_staged_protocol(
+            periodic,
+            config=StagedProtocolConfig(
+                minimize_steps=2,
+                heat_steps=2,
+                heat_stages=2,
+                equil_steps=2,
+                production_steps=4,
+                dt=0.001,
+                temperature=1.0,
+                heat_start_temperature=0.5,
+                sample_interval=2,
+                diagnostic_interval=2,
+                ensemble="nvt",
+                require_production=False,
+            ),
+        )
+        assert [row["stage"] for row in staged.summary["stages"]] == [
+            "minimize",
+            "heat",
+            "equilibrate",
+            "production",
+        ]
+        assert staged.summary["npz_out"] is None
+        assert staged.summary["dcd_out"] is None
+        assert staged.checkpoint is not None
+        assert staged.checkpoint.step == 4
+        assert staged.final_prepared.positions.shape == periodic.positions.shape
+
+        # 5. run_steered_mlx defaults to zero writes and enforces max_trajectory_bytes preflight.
+        steered_prep = replace(
+            base,
+            metadata=replace(
+                base.metadata,
+                units={
+                    "coordinates": "angstrom",
+                    "mass": "dalton",
+                    "charge": "elementary_charge",
+                    "energy": "kilojoule_per_mole",
+                    "time": "picosecond",
+                    "temperature": "kelvin",
+                },
+            ),
+        )
+        steered_res = run_steered_mlx(
+            steered_prep,
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            temperature=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+        assert steered_res.final_state.step == 2
+        with pytest.raises(MemoryError, match="max_trajectory_bytes"):
+            run_steered_mlx(
+                steered_prep,
+                out="should_not_be_created_steered.npz",
+                steps=4,
+                sample_interval=1,
+                minimize_steps=0,
+                equilibration_steps=0,
+                max_trajectory_bytes=16,
+            )
+
+
+def test_replicas_default_pure_in_memory_zero_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_ligand_receptor_replicas and profile_ligand_receptor_performance write zero files."""
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import mlx_atomistic.prep.replicas as replicas_mod
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    base_prepared = synthetic_prepared_system()
+    prepared = replace(
+        base_prepared,
+        metadata=replace(
+            base_prepared.metadata,
+            units={
+                "coordinates": "angstrom",
+                "mass": "dalton",
+                "charge": "elementary_charge",
+                "energy": "kilojoule_per_mole",
+                "time": "picosecond",
+                "temperature": "kelvin",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        replicas_mod,
+        "prepare_solvated_ligand_receptor_example",
+        lambda **_kw: prepared,
+    )
+    monkeypatch.setattr(
+        replicas_mod,
+        "validate_complete_solvated_ligand_receptor_system",
+        lambda _p: None,
+    )
+
+    def _stub_batched_nvt(positions_batch, velocities, *, masses, steps, **_kwargs):
+        pos = replicas_mod.as_mx_array(np.asarray(positions_batch, dtype=np.float32))
+        vel = replicas_mod.as_mx_array(np.asarray(velocities, dtype=np.float32))
+        masses_mx = replicas_mod.as_mx_array(np.asarray(masses, dtype=np.float32))
+        zeros = replicas_mod.as_mx_array(np.zeros((2, pos.shape[0]), dtype=np.float32))
+        steps_arr = replicas_mod.as_mx_array(np.array([0, steps], dtype=np.int32))
+        time_arr = replicas_mod.as_mx_array(
+            np.array([0.0, float(steps) * 0.001], dtype=np.float32)
+        )
+        return replicas_mod._BatchedNVTResult(
+            sampled_positions=replicas_mod.mx.stack([pos, pos]),
+            sampled_velocities=replicas_mod.mx.stack([vel, vel]),
+            sampled_steps=steps_arr,
+            sampled_time=time_arr,
+            diagnostic_steps=steps_arr,
+            diagnostic_time=time_arr,
+            potential_energy=zeros,
+            kinetic_energy=zeros,
+            total_energy=zeros,
+            temperature=zeros,
+            pair_count=replicas_mod.as_mx_array(np.zeros((2, pos.shape[0]), dtype=np.int32)),
+            rebuild_count=replicas_mod.as_mx_array(np.zeros((2, pos.shape[0]), dtype=np.int32)),
+            constraint_max_error=zeros,
+            selected_potential_energy_by_term={},
+            final_state=SimpleNamespace(
+                positions=pos,
+                velocities=vel,
+                masses=masses_mx,
+                forces=replicas_mod.mx.zeros_like(pos),
+                step=int(steps),
+                time=float(steps) * 0.001,
+            ),
+            target_temperature=300.0,
+        )
+
+    monkeypatch.setattr(replicas_mod, "_simulate_batched_nvt", _stub_batched_nvt)
+    monkeypatch.setattr(
+        replicas_mod,
+        "profile_batched_components",
+        lambda *_a, **_kw: {"force_total_ms": 0.1},
+    )
+
+    with _forbid_filesystem_writes():
+        summary = replicas_mod.run_ligand_receptor_replicas(
+            replicas=2,
+            steps=2,
+            sample_interval=1,
+            water_count=4,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+        assert summary.prepared_dir is None
+        assert summary.selected_trajectory_path is None
+        assert summary.all_replicas_trajectory_path is None
+        assert summary.selected_result is not None
+        assert summary.batched_result is not None
+
+        rows = replicas_mod.profile_ligand_receptor_performance(
+            durations_ps=(0.002,),
+            replica_counts=(2,),
+            dt=0.001,
+            sample_interval=1,
+            water_count=4,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+        assert len(rows) == 1
+        assert rows[0]["replicas"] == 2
+
+
+@pytest.mark.gpu
+def test_npt_and_steered_hot_continuation_metal_gpu_parity() -> None:
+    """Short Metal GPU check: NPT and steered MD 7 + 6 match 13 on Metal and agree with CPU."""
+
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    terms = (LennardJonesPotential(cutoff=4.0),)
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024)
+    barostat = MonteCarloBarostat(
+        pressure=0.05,
+        temperature=0.5,
+        interval=3,
+        max_log_volume_scale=0.04,
+        seed=1,
+    )
+    steer_kwargs = {
+        "ligand_indices": [0, 1],
+        "direction": [1.0, 0.0, 0.0],
+        "target_start": 1.55,
+        "target_velocity": 6.0,
+        "bias_k": 25.0,
+    }
+
+    def _run_npt(device):
+        with mx.stream(device):
+            sim_full = Simulation(
+                positions,
+                velocities,
+                masses=masses,
+                cell=cell,
+                force_terms=terms,
+                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=61),
+                barostat=barostat,
+                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
+                dt=0.002,
+                sample_interval=5,
+                diagnostic_interval=5,
+                retention=policy,
+            )
+            sim_full.run(13)
+
+            sim_split = Simulation(
+                positions,
+                velocities,
+                masses=masses,
+                cell=cell,
+                force_terms=terms,
+                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=61),
+                barostat=barostat,
+                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
+                dt=0.002,
+                sample_interval=5,
+                diagnostic_interval=5,
+                retention=policy,
+            )
+            sim_split.run(7)
+            sim_split.run(6)
+            return (
+                sim_full.frames.positions(),
+                sim_split.frames.positions(),
+                np.asarray(sim_split.state.positions),
+                np.asarray(sim_split.cell.matrix),
+            )
+
+    def _run_steered(device):
+        with mx.stream(device):
+            sim_full = Simulation.steered(
+                positions,
+                velocities,
+                masses=masses,
+                cell=cell,
+                force_terms=terms,
+                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=67),
+                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
+                dt=0.002,
+                sample_interval=5,
+                diagnostic_interval=5,
+                retention=policy,
+                **steer_kwargs,
+            )
+            sim_full.run(13)
+
+            sim_split = Simulation.steered(
+                positions,
+                velocities,
+                masses=masses,
+                cell=cell,
+                force_terms=terms,
+                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=67),
+                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
+                dt=0.002,
+                sample_interval=5,
+                diagnostic_interval=5,
+                retention=policy,
+                **steer_kwargs,
+            )
+            sim_split.run(7)
+            sim_split.run(6)
+            return (
+                sim_full.frames.positions(),
+                sim_split.frames.positions(),
+                np.asarray(sim_split.state.positions),
+                sim_split.summary()["steering"]["accumulated_work"],
+                sim_full.summary()["steering"]["accumulated_work"],
+            )
+
+    with _forbid_filesystem_writes():
+        cpu_npt_full, cpu_npt_split, cpu_npt_pos, cpu_npt_cell = _run_npt(mx.cpu)
+        gpu_npt_full, gpu_npt_split, gpu_npt_pos, gpu_npt_cell = _run_npt(mx.gpu)
+        cpu_st_full, cpu_st_split, cpu_st_pos, cpu_work, _ = _run_steered(mx.cpu)
+        gpu_st_full, gpu_st_split, gpu_st_pos, gpu_work_split, gpu_work_full = _run_steered(mx.gpu)
+
+    np.testing.assert_array_equal(cpu_npt_split, cpu_npt_full)
+    np.testing.assert_array_equal(gpu_npt_split, gpu_npt_full)
+    np.testing.assert_allclose(gpu_npt_pos, cpu_npt_pos, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gpu_npt_cell, cpu_npt_cell, rtol=1e-4, atol=1e-4)
+
+    np.testing.assert_array_equal(cpu_st_split, cpu_st_full)
+    np.testing.assert_array_equal(gpu_st_split, gpu_st_full)
+    assert gpu_work_split == gpu_work_full
+    np.testing.assert_allclose(gpu_st_pos, cpu_st_pos, rtol=1e-4, atol=1e-4)
+    assert gpu_work_split == pytest.approx(cpu_work, rel=1e-4, abs=1e-4)
