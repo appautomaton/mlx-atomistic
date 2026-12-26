@@ -63,8 +63,6 @@ _BANK = (_SIZE - 1) // 2
 _BANK2 = 1 + _BANK
 _INIT_MARKER = _BANK2 + _BANK
 _INIT_PENDING = 0xA5
-_ZERO_REST = bytes(_SIZE - 1)
-_ZERO_BANK2 = bytes(_BANK)
 _HEADER = struct.Struct("<4sII")
 _VERSION = b"MXA1"
 _ENTRY = struct.Struct("<IQQ")  # PID, kernel birth identity, absolute reservation
@@ -76,9 +74,9 @@ def _is_uncommitted_init(buf: mmap.mmap) -> bool:
         return False
     marker = buf[_INIT_MARKER]
     if marker == 0:
-        return buf[1:] == _ZERO_REST
+        return buf[1:] == bytes(_SIZE - 1)
     if marker == _INIT_PENDING:
-        return buf[_BANK2:_INIT_MARKER] == _ZERO_BANK2
+        return buf[_BANK2:_INIT_MARKER] == bytes(_BANK)
     return False
 
 
@@ -91,7 +89,7 @@ def _load(buf: mmap.mmap) -> _Rows:
     if active not in (1, 2):
         raise RuntimeError("invalid compute admission commit marker")
     start = 1 + (active - 1) * _BANK
-    version, count, checksum = _HEADER.unpack(buf[start : start + _HEADER.size])
+    version, count, checksum = _HEADER.unpack_from(buf, start)
     if version != _VERSION:
         raise RuntimeError("incompatible compute admission protocol")
     size = count * _ENTRY.size
@@ -120,8 +118,6 @@ def _commit(buf: mmap.mmap, rows: _Rows) -> None:
         buf[_INIT_MARKER] = _INIT_PENDING
         new = 1
     elif active in (1, 2):
-        if buf[_INIT_MARKER] == _INIT_PENDING:
-            buf[_INIT_MARKER] = 0
         new = 2 if active == 1 else 1
     else:
         raise RuntimeError("invalid compute admission commit marker")
@@ -129,7 +125,7 @@ def _commit(buf: mmap.mmap, rows: _Rows) -> None:
     block = _HEADER.pack(_VERSION, len(rows), zlib.crc32(data)) + data
     buf[start : start + len(block)] = block
     buf[0] = new
-    if active == 0:
+    if buf[_INIT_MARKER] == _INIT_PENDING:
         buf[_INIT_MARKER] = 0
 
 
@@ -159,8 +155,6 @@ def transact(name: str, decide: Callable[[_Rows], dict]) -> dict:
             os.close(fd)
         with view:
             old = _load(view)
-            if view[0] in (1, 2) and view[_INIT_MARKER] == _INIT_PENDING:
-                view[_INIT_MARKER] = 0
             rows = old.copy()
             result = decide(rows)
             if rows != old:

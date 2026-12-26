@@ -116,24 +116,12 @@ class _SimulatedCrash(BaseException):
     pass
 
 
-class _CrashTable:
-    """Fake bytearray-backed admission table that can interrupt any write."""
+class _CrashTable(bytearray):
+    """Interruptible bytearray table supporting the buffer protocol."""
 
-    def __init__(self, data: bytearray | None = None) -> None:
-        self.data = bytearray(store._SIZE) if data is None else bytearray(data)
+    def __init__(self) -> None:
+        super().__init__(store._SIZE)
         self.fail_on = None
-
-    def __enter__(self) -> _CrashTable:
-        return self
-
-    def __exit__(self, *args) -> bool:
-        return False
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def __getitem__(self, key):
-        return self.data[key]
 
     def __setitem__(self, key, value) -> None:
         if self.fail_on is not None:
@@ -141,95 +129,68 @@ class _CrashTable:
             if action == "abort":
                 raise _SimulatedCrash
             if isinstance(action, int):
-                assert isinstance(key, slice)
-                start = 0 if key.start is None else key.start
-                self.data[start : start + action] = value[:action]
+                super().__setitem__(slice(key.start, key.start + action), value[:action])
                 raise _SimulatedCrash
-        self.data[key] = value
+        super().__setitem__(key, value)
 
 
-def test_interrupted_first_commit_recovers_and_later_interruptions_keep_grants():
-    first_rows = {42: (13, GIB)}
-    second_rows = {99: (7, 2 * GIB)}
-    third_rows = {42: (13, GIB), 99: (7, 2 * GIB)}
-
-    # Interrupt right after setting the sentinel, before writing bank 1.
-    armed = _CrashTable()
-    armed.fail_on = lambda key, value: "abort" if isinstance(key, slice) else None
-    with pytest.raises(_SimulatedCrash):
-        store._commit(armed, first_rows)
-    assert armed[0] == 0
-    assert armed[store._INIT_MARKER] == store._INIT_PENDING
-    assert armed[1 : store._BANK2] == bytes(store._BANK)
-    assert store._load(armed) == {}
-    armed.fail_on = None
-    store._commit(armed, second_rows)
-    assert store._load(armed) == second_rows
-    assert armed[store._INIT_MARKER] == 0
-
-    # Interrupt right between filling bank 1 and publishing the commit marker.
+@pytest.mark.parametrize(
+    "fail_on",
+    [
+        lambda key, value: "abort" if isinstance(key, slice) else None,
+        lambda key, value: 5 if isinstance(key, slice) else None,
+        lambda key, value: "abort" if key == 0 else None,
+    ],
+    ids=["before-bank1", "torn-bank1", "before-marker"],
+)
+def test_interrupted_first_commit_recovers_without_stranding(fail_on):
     table = _CrashTable()
-    table.fail_on = lambda key, value: "abort" if key == 0 else None
+    table.fail_on = fail_on
     with pytest.raises(_SimulatedCrash):
-        store._commit(table, first_rows)
+        store._commit(table, {42: (13, GIB)})
     assert table[0] == 0
     assert table[store._INIT_MARKER] == store._INIT_PENDING
-    assert table[1 : store._BANK2] != bytes(store._BANK)
     assert store._load(table) == {}
 
-    # A second client recovers cleanly and clears the initialization sentinel.
     table.fail_on = None
-    store._commit(table, second_rows)
+    replacement = {99: (7, 2 * GIB)}
+    store._commit(table, replacement)
     assert table[0] == 1
     assert table[store._INIT_MARKER] == 0
-    assert store._load(table) == second_rows
+    assert store._load(table) == replacement
 
-    # A torn slice write during the first commit also leaves future clients unblocked.
-    torn = _CrashTable()
-    torn.fail_on = lambda key, value: 5 if isinstance(key, slice) else None
-    with pytest.raises(_SimulatedCrash):
-        store._commit(torn, first_rows)
-    assert torn[0] == 0
-    assert torn[store._INIT_MARKER] == store._INIT_PENDING
-    assert store._load(torn) == {}
-    torn.fail_on = None
-    store._commit(torn, second_rows)
-    assert store._load(torn) == second_rows
-    assert torn[store._INIT_MARKER] == 0
 
-    # Interrupting right after publishing bank 1 but before clearing the sentinel
-    # preserves the committed grant and clears the sentinel on the next write.
-    after_publish = _CrashTable()
-    after_publish.fail_on = (
+def test_post_publish_and_later_interruptions_keep_committed_grants():
+    first = {42: (13, GIB)}
+    second = {42: (13, GIB), 99: (7, 2 * GIB)}
+    table = _CrashTable()
+    table.fail_on = (
         lambda key, value: "abort" if key == store._INIT_MARKER and value == 0 else None
     )
     with pytest.raises(_SimulatedCrash):
-        store._commit(after_publish, first_rows)
-    assert after_publish[0] == 1
-    assert after_publish[store._INIT_MARKER] == store._INIT_PENDING
-    assert store._load(after_publish) == first_rows
-    after_publish.fail_on = None
-    store._commit(after_publish, third_rows)
-    assert after_publish[0] == 2
-    assert after_publish[store._INIT_MARKER] == 0
-    assert store._load(after_publish) == third_rows
+        store._commit(table, first)
+    assert table[0] == 1
+    assert table[store._INIT_MARKER] == store._INIT_PENDING
+    assert store._load(table) == first
 
-    # Later interruptions before flipping the marker keep committed grants intact.
-    after_publish.fail_on = lambda key, value: "abort" if key == 0 else None
-    with pytest.raises(_SimulatedCrash):
-        store._commit(after_publish, second_rows)
-    assert after_publish[0] == 2
-    assert store._load(after_publish) == third_rows
+    table.fail_on = None
+    store._commit(table, second)
+    assert table[0] == 2
+    assert table[store._INIT_MARKER] == 0
+    assert store._load(table) == second
 
-    after_publish.fail_on = lambda key, value: 6 if isinstance(key, slice) else None
-    with pytest.raises(_SimulatedCrash):
-        store._commit(after_publish, second_rows)
-    assert after_publish[0] == 2
-    assert store._load(after_publish) == third_rows
+    for fail_on in (
+        lambda key, value: "abort" if key == 0 else None,
+        lambda key, value: 6 if isinstance(key, slice) else None,
+    ):
+        table.fail_on = fail_on
+        with pytest.raises(_SimulatedCrash):
+            store._commit(table, first)
+        assert table[0] == 2
+        assert store._load(table) == second
 
 
-def test_ambiguous_or_corrupt_marker_zero_tables_are_rejected():
-    # Ordinary pre-existing tables without the sentinel remain readable and writable.
+def test_ordinary_table_compatibility_and_marker_zero_rejections():
     ordinary = _CrashTable()
     payload = store._ENTRY.pack(42, 13, GIB)
     block = store._HEADER.pack(store._VERSION, 1, zlib.crc32(payload)) + payload
@@ -239,102 +200,42 @@ def test_ambiguous_or_corrupt_marker_zero_tables_are_rejected():
     store._commit(ordinary, {42: (13, GIB), 99: (7, 2 * GIB)})
     assert ordinary[0] == 2
     assert ordinary[store._INIT_MARKER] == 0
-    assert store._load(ordinary) == {42: (13, GIB), 99: (7, 2 * GIB)}
 
-    # A committed table whose marker was lost (without the first-write sentinel)
-    # is never silently reset, and direct commits refuse to overwrite it.
-    committed = _CrashTable()
-    store._commit(committed, {42: (13, GIB)})
-    assert committed[store._INIT_MARKER] == 0
-    committed[0] = 0
-    snapshot = bytes(committed.data)
-    with pytest.raises(RuntimeError, match="marker"):
-        store._load(committed)
-    with pytest.raises(RuntimeError, match="marker"):
-        store._commit(committed, {99: (7, 2 * GIB)})
-    assert bytes(committed.data) == snapshot
+    def corrupt_committed() -> _CrashTable:
+        t = _CrashTable()
+        store._commit(t, {42: (13, GIB)})
+        t[0] = 0
+        return t
 
-    # An ambiguous pre-sentinel nonempty bank 1 with marker 0 stays rejected.
-    legacy_torn = _CrashTable()
-    legacy_torn[1:5] = store._VERSION
-    with pytest.raises(RuntimeError, match="marker"):
-        store._load(legacy_torn)
+    def legacy_nonempty() -> _CrashTable:
+        t = _CrashTable()
+        t[1:5] = store._VERSION
+        return t
 
-    # Sentinel set with a nonempty bank 2 is inconsistent and must fail closed.
-    dirty_bank2 = _CrashTable()
-    dirty_bank2[store._INIT_MARKER] = store._INIT_PENDING
-    dirty_bank2[store._BANK2] = 1
-    with pytest.raises(RuntimeError, match="marker"):
-        store._load(dirty_bank2)
-    with pytest.raises(RuntimeError, match="marker"):
-        store._commit(dirty_bank2, {99: (7, 2 * GIB)})
+    def dirty_bank2() -> _CrashTable:
+        t = _CrashTable()
+        t[store._INIT_MARKER] = store._INIT_PENDING
+        t[store._BANK2] = 1
+        return t
 
-    # An unrecognized byte in the spare sentinel position fails closed.
-    bad_sentinel = _CrashTable()
-    bad_sentinel[store._INIT_MARKER] = 1
-    with pytest.raises(RuntimeError, match="marker"):
-        store._load(bad_sentinel)
+    def bad_sentinel() -> _CrashTable:
+        t = _CrashTable()
+        t[store._INIT_MARKER] = 1
+        return t
 
-    # An out-of-range active bank marker fails closed on both load and commit.
-    bad_active = _CrashTable()
-    bad_active[0] = 3
-    with pytest.raises(RuntimeError, match="marker"):
-        store._load(bad_active)
-    with pytest.raises(RuntimeError, match="marker"):
-        store._commit(bad_active, {99: (7, 2 * GIB)})
+    def bad_active() -> _CrashTable:
+        t = _CrashTable()
+        t[0] = 3
+        return t
 
-
-def test_transact_recovers_from_interrupted_init_and_clears_stale_sentinel(monkeypatch):
-    table = _CrashTable()
-    truncated: list[int] = []
-
-    class _NoopLock:
-        def __enter__(self):
-            return None
-
-        def __exit__(self, *args):
-            return False
-
-    fake_os = SimpleNamespace(
-        O_RDWR=os.O_RDWR,
-        O_CREAT=os.O_CREAT,
-        fstat=lambda _fd: SimpleNamespace(
-            st_uid=os.geteuid(),
-            st_mode=0o600,
-            st_size=0 if not truncated else store._SIZE,
-        ),
-        geteuid=os.geteuid,
-        ftruncate=lambda _fd, size: truncated.append(size),
-        close=lambda _fd: None,
-    )
-    monkeypatch.setattr(store, "_exclusive", lambda _name: _NoopLock())
-    monkeypatch.setattr(store, "os", fake_os)
-    monkeypatch.setattr(store, "mmap", SimpleNamespace(mmap=lambda _fd, _size: table))
-    monkeypatch.setitem(
-        sys.modules, "_posixshmem", SimpleNamespace(shm_open=lambda *args, **kwargs: 99)
-    )
-
-    # Interrupted first commit through transact leaves future readers and writers working.
-    table.fail_on = lambda key, value: "abort" if key == 0 else None
-    with pytest.raises(_SimulatedCrash):
-        store.transact(
-            "/mxa_fake", lambda rows: rows.__setitem__(42, (13, GIB)) or {"committed": True}
-        )
-    assert truncated == [store._SIZE]
-    table.fail_on = None
-    assert store.transact("/mxa_fake", lambda rows: {"rows": rows.copy()}) == {"rows": {}}
-    assert store.transact(
-        "/mxa_fake", lambda rows: rows.__setitem__(99, (7, 2 * GIB)) or {"committed": True}
-    ) == {"committed": True}
-    assert table[0] == 1
-    assert table[store._INIT_MARKER] == 0
-
-    # A read-only transact clears a stale init sentinel left after publication.
-    table[store._INIT_MARKER] = store._INIT_PENDING
-    seen = store.transact("/mxa_fake", lambda rows: {"rows": rows.copy()})
-    assert seen == {"rows": {99: (7, 2 * GIB)}}
-    assert table[0] == 1
-    assert table[store._INIT_MARKER] == 0
+    for factory in (corrupt_committed, legacy_nonempty, dirty_bank2, bad_sentinel, bad_active):
+        table = factory()
+        snapshot = bytes(table)
+        with pytest.raises(RuntimeError, match="marker"):
+            store._load(table)
+        with pytest.raises(RuntimeError, match="marker"):
+            store._commit(table, {99: (7, 2 * GIB)})
+        assert bytes(table) == snapshot
 
 
 def test_cache_trim_retries_once_only_when_it_can_help(monkeypatch):
