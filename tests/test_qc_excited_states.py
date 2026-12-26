@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import math
 from dataclasses import dataclass
 
@@ -15,6 +16,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.qc import (
     MolecularSystem,
+    PointChargeField,
     QCForceTerm,
     RHFConfig,
     RIMP2GradientConfig,
@@ -735,7 +737,7 @@ def test_pyscf_reference_closed_shell_cis_and_adc2_parity(atoms, basis_name, aux
     assert cis_t.converged
     np.testing.assert_allclose(cis_t.excitation_energies, e_tt[:n_roots], rtol=0.0, atol=1e-7)
 
-    # 2. Strict RI-ADC(2) vs PySCF DF-ADC(2) (all-electron singlets, plus frozen-core).
+    # 2. Strict all-electron singlet RI-ADC(2) vs PySCF DF-ADC(2).
     myadc = adc_mod.ADC(mf)
     myadc.method = "adc(2)"
     myadc.method_type = "ee"
@@ -769,6 +771,97 @@ def test_pyscf_reference_closed_shell_cis_and_adc2_parity(atoms, basis_name, aux
         adc_t = run_ri_adc2(rhf, ints, n_roots=4, spin_state="triplet", basis=bas, tol=1e-8)
         assert adc_t.converged
         np.testing.assert_allclose(adc_t.excitation_energies, trip_ref[:4], rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.reference
+def test_pyscf_reference_frozen_core_adc2_in_point_charges(monkeypatch):
+    """Compare singlet ADC(2) with a frozen core and external charges against PySCF.
+
+    PySCF builds its own integrals, orbitals and ADC matrix. It receives only the geometry,
+    basis names, charges and number of frozen orbitals.
+    """
+
+    gto_mod, scf_mod, _, adc_mod = _load_pyscf_modules()
+    qmmm_mod = importlib.import_module("pyscf.qmmm")
+    lib_mod = importlib.import_module("pyscf.lib")
+    h5py = importlib.import_module("h5py")
+
+    # PySCF 2.15.1 writes SCF checkpoints, ADC integrals and amplitudes to temporary files.
+    # Skip the checkpoints and keep the others in memory.
+    def in_memory():
+        return h5py.File(io.BytesIO(), "w")
+
+    monkeypatch.setattr(scf_mod.hf, "MUTE_CHKFILE", True)
+    monkeypatch.setattr(lib_mod, "H5TmpFile", in_memory)
+    monkeypatch.setattr(adc_mod.radc_amplitudes, "_create_t2_h5cache", in_memory)
+
+    # The charges break both mirror planes of water and have a nonzero sum.
+    field = PointChargeField(
+        [[3.1, -1.2, 4.0], [-2.7, 3.3, -1.9], [1.4, 2.2, -4.1]], [0.6, -0.4, 0.25]
+    )
+    basis_name, aux_name = "sto-3g", "def2-svp-jkfit"
+    n_roots, tol = 3, 1e-7
+    system = _sys_from_atoms(_H2O_ANGSTROM)
+    basis = load_basis(system, basis_name)
+    vacuum = build_ri_integrals(system, basis, aux_basis=aux_name, eri_backend="cpu")
+    embedded = vacuum.with_point_charges(system, basis, field)
+    assert embedded.b_tensor is vacuum.b_tensor
+
+    mol = gto_mod.M(
+        atom=list(zip(system.symbols, system.positions_bohr.tolist(), strict=True)),
+        basis=basis_name,
+        unit="Bohr",
+        verbose=0,
+    )
+    energies = {}
+    for name, ints, n_frozen in (
+        ("vacuum", vacuum, 1),
+        ("embedded", embedded, 1),
+        ("embedded, all electrons", embedded, 0),
+    ):
+        mf = scf_mod.RHF(mol).density_fit(auxbasis=aux_name)
+        if ints is embedded:
+            mf = qmmm_mod.mm_charge(mf, field.coords_bohr, field.charges, unit="Bohr")
+        mf.conv_tol = 1e-13
+        mf.conv_tol_grad = 1e-10
+        mf.kernel()
+        assert mf.converged and mf.chkfile is None
+        ref = adc_mod.ADC(mf, frozen=n_frozen or None)
+        ref.method_type = "ee"
+        ref.kernel_gs()
+
+        # PySCF's Davidson solver only logs unconverged roots and stops above a residual of 1e-10.
+        # Diagonalize PySCF's full ADC matrix instead, so that no root is missed or unconverged.
+        solver = adc_mod.radc_ee.RADCEE(ref)
+        eris = ref.transform_integrals()
+        apply, diagonal = solver.gen_matvec(solver.get_imds(eris), eris)
+        matrix = np.column_stack([apply(row) for row in np.eye(diagonal.size)])
+        spectrum, vectors = np.linalg.eig(matrix)
+        lowest = np.argsort(spectrum.real)[: n_roots + 1]
+        spectrum, vectors = spectrum[lowest], vectors[:, lowest]
+        assert np.max(np.abs(spectrum.imag)) == 0.0 and np.min(np.diff(spectrum.real)) > 1e-3
+        np.testing.assert_allclose(matrix @ vectors, vectors * spectrum, rtol=0.0, atol=1e-12)
+        e_ref = spectrum.real[:n_roots]
+
+        rhf = run_rhf(ints, config=_TIGHT_RHF_CFG)
+        assert rhf.converged
+        ours = run_ri_adc2(rhf, ints, n_roots=n_roots, n_frozen=n_frozen, tol=1e-8, backend="cpu")
+        assert ours.converged and ours.n_occ_active == ref._nocc == 5 - n_frozen
+        # The total energy includes the interaction of the nuclei with the charges.
+        assert ours.rhf_energy == pytest.approx(mf.e_tot, rel=0.0, abs=1e-9)
+        assert ours.mp2_correlation_energy == pytest.approx(ref.e_corr, rel=0.0, abs=1e-9)
+        np.testing.assert_allclose(ours.excitation_energies, e_ref, rtol=0.0, atol=tol)
+        # Orbital signs are arbitrary, so compare the size of each normalized singles amplitude.
+        x_ours = np.abs(ours.amplitudes.reshape(n_roots, -1))
+        x_ref = np.abs(vectors[: x_ours.shape[1], :n_roots].T)
+        x_ours /= np.linalg.norm(x_ours, axis=1, keepdims=True)
+        x_ref /= np.linalg.norm(x_ref, axis=1, keepdims=True)
+        np.testing.assert_allclose(x_ours, x_ref, rtol=0.0, atol=1e-5)
+        energies[name] = e_ref
+
+    # Ignoring the charges or the frozen core would exceed the tolerance for every root.
+    for other in ("vacuum", "embedded, all electrons"):
+        assert np.min(np.abs(energies["embedded"] - energies[other])) > 100 * tol
 
 
 @pytest.mark.reference
