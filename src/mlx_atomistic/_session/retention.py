@@ -296,6 +296,7 @@ def estimate_export_bytes(
     has_neighbor_ref: bool = False,
     variable_cell: bool = False,
     metadata_bytes: int = 0,
+    checkpoint_payload_bytes: int | None = None,
 ) -> ExportEstimate:
     """Estimate payload bytes before writing an explicit output file or stream."""
 
@@ -336,9 +337,14 @@ def estimate_export_bytes(
             note="estimated NPZ archive payload including ZIP framing before zlib compression",
         )
     if normalized == "checkpoint":
-        array_bytes = atoms * (3 * 3 * 4 + 4 + (3 * 4 if has_neighbor_ref else 0))
-        zip_overhead = _NPZ_BASE_OVERHEAD_BYTES + 15 * _NPZ_ENTRY_ZIP_OVERHEAD_BYTES + meta_extra
-        estimated = array_bytes + zip_overhead
+        if checkpoint_payload_bytes is None:
+            array_bytes = atoms * (3 * 3 * 4 + 4 + (3 * 4 if has_neighbor_ref else 0))
+            payload = array_bytes + meta_extra
+        else:
+            payload = _validate_nonnegative_int(
+                checkpoint_payload_bytes, "checkpoint_payload_bytes"
+            )
+        estimated = payload + _NPZ_BASE_OVERHEAD_BYTES + 19 * _NPZ_ENTRY_ZIP_OVERHEAD_BYTES
         return ExportEstimate(
             format="checkpoint",
             estimated_bytes=estimated,
@@ -346,7 +352,7 @@ def estimate_export_bytes(
             atom_count=atoms,
             includes_velocities=True,
             includes_cells=bool(has_cell),
-            note="estimated checkpoint archive payload including ZIP framing before compression",
+            note="estimated checkpoint arrays, metadata and ZIP framing before compression",
         )
     if normalized in {"json", "csv", "jsonl"}:
         per_row = 220 if normalized != "json" else 0

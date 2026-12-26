@@ -85,6 +85,40 @@ def _resolve_session_setting(
     return explicit
 
 
+def _live_checkpoint_bytes(
+    carry: NVTHotCarry | NPTHotCarry | SteeredHotCarry, symbols: tuple[str, ...] | None
+) -> int:
+    """Estimate variable payloads from shapes and host metadata without evaluating MLX."""
+    import json
+
+    state = carry.state
+    total = state.positions.nbytes + state.velocities.nbytes + state.masses.nbytes
+    total += state.forces.nbytes if carry.boundary_valid else state.positions.nbytes
+    total += 4 * 8  # Step, time and the two checkpoint cursors.
+    if carry.cell is not None:
+        total += 12 if carry.cell.is_orthorhombic else 36
+    if carry.segment_carry.prng_key is not None:
+        total += 8
+    if carry.neighbor_manager is not None:
+        ref = carry.neighbor_manager.reference_positions
+        if ref is not None:
+            total += ref.size * 4  # The list may also contain virtual sites.
+    if symbols is not None:
+        total += 6 * len(symbols)  # Two-character element symbols in a JSON list.
+    names = [str(getattr(term, "name", type(term).__name__)) for term in carry.force_terms]
+    total += len(names) * (4 * max(map(len, names), default=0) + 64)  # UTF-32 and SHA-256.
+    if isinstance(carry, NPTHotCarry):
+        if carry.molecule_ids is not None:
+            total += carry.molecule_ids.size * 4
+        # Fixed metadata fits the archive allowance. Only history scales with steps.
+        for proposal in carry.segment_carry.proposal_history or ():
+            total += len(json.dumps(proposal)) + 2
+    elif isinstance(carry, SteeredHotCarry):
+        indices = len(carry.ligand_indices) + len(carry.reference_indices or ())
+        total += indices * (len(str(carry.n_atoms)) + 2)
+    return total
+
+
 @dataclass(frozen=True)
 class SegmentSummary:
     """Compact bounded summary returned by each ``Simulation.run`` call."""
@@ -1057,6 +1091,7 @@ class Simulation:
                 note="exact UTF-8 JSON summary bytes",
             )
         meta_bytes = 0
+        checkpoint_bytes = None
         if normalized == "npz":
             meta_bytes = len(
                 json.dumps(
@@ -1068,11 +1103,10 @@ class Simulation:
                 ).encode("utf-8")
             )
         elif normalized in {"checkpoint", "ckpt"}:
-            meta_bytes = len(
-                json.dumps(self.checkpoint().metadata, sort_keys=True).encode("utf-8")
-            )
+            checkpoint_bytes = _live_checkpoint_bytes(self._carry, self._symbols)
         return estimate_export_bytes(
             "checkpoint" if normalized == "ckpt" else normalized,
+            checkpoint_payload_bytes=checkpoint_bytes,
             n_atoms=self._carry.n_atoms,
             n_frames=self._frames.retained_count,
             has_cell=self.cell is not None,

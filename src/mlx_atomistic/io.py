@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import struct
 import tempfile
@@ -592,74 +593,82 @@ def save_simulation_checkpoint(
             previous target, protocol time). Defaults to ``None``.
     """
 
-    is_stream = hasattr(path, "write")
-    if not is_stream:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-    thermostat_payload = dict(thermostat or {})
-    if thermostat_payload.get("family") == "nose_hoover":
-        thermostat_payload.setdefault("deterministic_state", True)
-    elif "rng_step_offset" not in thermostat_payload:
-        thermostat_payload["rng_step_offset"] = int(state.step)
     materialization_start = perf_counter()
-    prng_key_arr = (
-        np.empty((0,), dtype=np.uint32)
-        if prng_key is None
-        else np.asarray(prng_key, dtype=np.uint32).reshape(-1)
+    checkpoint = SimulationCheckpoint(
+        positions=np.asarray(state.positions),
+        velocities=np.asarray(state.velocities),
+        masses=np.asarray(state.masses),
+        forces=np.asarray(state.forces),
+        step=int(state.step),
+        time=float(state.time),
+        cell=None if cell is None else _cell_payload(cell),
+        thermostat=thermostat or {},
+        barostat=barostat or {},
+        steering=steering or {},
+        molecule_ids=np.asarray([] if molecule_ids is None else molecule_ids, dtype=np.int32),
+        neighbor_reference_positions=(
+            np.empty((0, 3), dtype=np.float32)
+            if neighbor_reference_positions is None
+            else np.asarray(neighbor_reference_positions, dtype=np.float32)
+        ),
+        neighbor_policy=neighbor_policy or {},
+        neighbor_state=neighbor_state or {},
+        prng_key=None if prng_key is None else np.asarray(prng_key, dtype=np.uint32),
+        force_terms=tuple(force_terms) if force_terms is not None else (),
+        diagnostic_cursor=int(state.step if diagnostic_cursor is None else diagnostic_cursor),
+        cell_history_cursor=int(0 if cell_history_cursor is None else cell_history_cursor),
+        metadata={} if metadata is None else metadata,
     )
-    if prng_key_arr.size not in {0, 2}:
-        msg = f"prng_key must have 2 uint32 words, got shape {prng_key_arr.shape}"
-        raise ValueError(msg)
-    checkpoint_arrays = {
-        "positions": np.asarray(state.positions),
-        "velocities": np.asarray(state.velocities),
-        "masses": np.asarray(state.masses),
-        "forces": np.asarray(state.forces),
-        "molecule_ids": np.asarray(
-            [] if molecule_ids is None else molecule_ids,
-            dtype=np.int32,
-        ),
-        "neighbor_reference_positions": np.asarray(
-            (
-                np.empty((0, 3), dtype=np.float32)
-                if neighbor_reference_positions is None
-                else neighbor_reference_positions
-            ),
-            dtype=np.float32,
-        ),
-        "prng_key": prng_key_arr,
-    }
     materialization_elapsed = perf_counter() - materialization_start
     _record_checkpoint_runtime_attribution(
         runtime_sync_report,
         runtime_nonbonded_report,
         elapsed=materialization_elapsed,
     )
-    payload = {
-        **checkpoint_arrays,
-        "step": np.asarray([int(state.step)], dtype=np.int64),
-        "time": np.asarray([float(state.time)], dtype=np.float64),
-        "cell": _cell_payload(cell),
-        "thermostat_json": _encode_npz_json(thermostat_payload),
-        "barostat_json": _encode_npz_json(barostat),
-        "steering_json": _encode_npz_json(steering),
-        "neighbor_policy_json": _encode_npz_json(neighbor_policy),
-        "neighbor_state_json": _encode_npz_json(neighbor_state),
-        "force_terms": np.asarray([] if force_terms is None else list(force_terms), dtype=str),
-        "diagnostic_cursor": np.asarray(
-            [int(state.step if diagnostic_cursor is None else diagnostic_cursor)],
-            dtype=np.int64,
-        ),
-        "cell_history_cursor": np.asarray(
-            [int(0 if cell_history_cursor is None else cell_history_cursor)],
-            dtype=np.int64,
-        ),
-        "metadata_json": _encode_npz_json(metadata),
-    }
-    if is_stream:
+    payload = _simulation_checkpoint_payload(checkpoint)
+    if hasattr(path, "write"):
         np.savez_compressed(path, **payload)
     else:
         _atomic_savez_compressed(Path(path), payload)
+
+
+def _simulation_checkpoint_payload(checkpoint: SimulationCheckpoint) -> dict[str, np.ndarray]:
+    """Build the NPZ columns once, borrowing the host checkpoint's state arrays."""
+    thermostat = dict(checkpoint.thermostat)
+    if thermostat.get("family") == "nose_hoover":
+        thermostat.setdefault("deterministic_state", True)
+    else:
+        thermostat.setdefault("rng_step_offset", int(checkpoint.step))
+    key = (
+        np.empty(0, dtype=np.uint32)
+        if checkpoint.prng_key is None
+        else np.asarray(checkpoint.prng_key, dtype=np.uint32).reshape(-1)
+    )
+    if key.size not in {0, 2}:
+        raise ValueError(f"prng_key must have 2 uint32 words, got shape {key.shape}")
+    return {
+        "positions": checkpoint.positions,
+        "velocities": checkpoint.velocities,
+        "masses": checkpoint.masses,
+        "forces": checkpoint.forces,
+        "molecule_ids": np.asarray(checkpoint.molecule_ids, dtype=np.int32),
+        "neighbor_reference_positions": np.asarray(
+            checkpoint.neighbor_reference_positions, dtype=np.float32
+        ),
+        "prng_key": key,
+        "step": np.asarray([checkpoint.step], dtype=np.int64),
+        "time": np.asarray([checkpoint.time], dtype=np.float64),
+        "cell": np.asarray([] if checkpoint.cell is None else checkpoint.cell, dtype=np.float32),
+        "thermostat_json": _encode_npz_json(thermostat),
+        "barostat_json": _encode_npz_json(checkpoint.barostat),
+        "steering_json": _encode_npz_json(checkpoint.steering),
+        "neighbor_policy_json": _encode_npz_json(checkpoint.neighbor_policy),
+        "neighbor_state_json": _encode_npz_json(checkpoint.neighbor_state),
+        "force_terms": np.asarray(checkpoint.force_terms, dtype=str),
+        "diagnostic_cursor": np.asarray([checkpoint.diagnostic_cursor], dtype=np.int64),
+        "cell_history_cursor": np.asarray([checkpoint.cell_history_cursor], dtype=np.int64),
+        "metadata_json": _encode_npz_json(checkpoint.metadata),
+    }
 
 
 def _record_checkpoint_runtime_attribution(
@@ -899,6 +908,14 @@ def _dcd_unit_cell_parameters(cell: Cell) -> tuple[float, float, float, float, f
     """Convert a row-vector cell matrix into CHARMM DCD ``[A, gamma, B, beta, alpha, C]``."""
 
     matrix = np.asarray(cell.matrix, dtype=np.float64)
+    # Readers reconstruct a canonical box from lengths and angles. They cannot
+    # recover a rotated basis in the reference frame of the saved coordinates.
+    if (
+        not np.isfinite(matrix).all()
+        or np.any(np.diag(matrix) <= 0)
+        or np.any(np.triu(matrix, 1) != 0)
+    ):
+        raise ValueError("DCD cell must be finite and lower triangular with positive diagonal")
     vec_a, vec_b, vec_c = matrix[0], matrix[1], matrix[2]
     len_a = float(np.linalg.norm(vec_a))
     len_b = float(np.linalg.norm(vec_b))
@@ -1199,6 +1216,11 @@ class StreamingDCDReporter:
                 raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
 
         frame_cell = cell if cell is not None else self._default_cell
+        unit_cell = (
+            None
+            if frame_cell is None or self._has_unit_cell is False
+            else _dcd_unit_cell_parameters(frame_cell)
+        )
         n_atoms = int(coords.shape[0])
         if self._handle is None:
             if self._n_atoms is not None and self._n_atoms != n_atoms:
@@ -1230,20 +1252,12 @@ class StreamingDCDReporter:
         marker = struct.pack("<i", coord_bytes)
         frame_buf = bytearray()
         if self._has_unit_cell:
-            assert frame_cell is not None
-            len_a, gamma_deg, len_b, beta_deg, alpha_deg, len_c = _dcd_unit_cell_parameters(
-                frame_cell
-            )
+            assert unit_cell is not None
             frame_buf.extend(
                 struct.pack(
                     "<i6di",
                     _DCD_UNIT_CELL_BYTES,
-                    len_a,
-                    gamma_deg,
-                    len_b,
-                    beta_deg,
-                    alpha_deg,
-                    len_c,
+                    *unit_cell,
                     _DCD_UNIT_CELL_BYTES,
                 )
             )
@@ -1443,6 +1457,10 @@ def _read_dcd_frames_handle(handle: BinaryIO) -> DCDTrajectory:
     )
 
 
+def _json_log_value(value: Any) -> Any:
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
 class ScalarLogReporter:
     """Stream scalar thermodynamic diagnostics incrementally to CSV or JSONL.
 
@@ -1533,6 +1551,8 @@ class ScalarLogReporter:
             stage: Stage identifier such as ``"heat_1"`` or ``"production"``.
         """
 
+        if self._csv_writer is not None and not self._include_stage:
+            raise ValueError("CSV header already written. Set include_stage=True before logging.")
         self._include_stage = True
         self._stage = str(stage)
 
@@ -1590,19 +1610,41 @@ class ScalarLogReporter:
             return
         write_header = True
         if self._stream is not None:
+            if self._append and self._stream.seekable():
+                self._stream.seek(0, os.SEEK_END)
+                write_header = self._stream.tell() == 0
+            elif self._append and self._format == "csv":
+                raise ValueError("append=True requires a seekable CSV stream")
             self._handle = self._stream
         else:
             assert self._path is not None
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._append and self._path.exists() and self._path.stat().st_size > 0:
                 write_header = False
-            mode = "a" if self._append else "w"
+            mode = "w"
+            if self._append:
+                mode = "a+" if self._format == "csv" else "a"
             newline = "" if self._format == "csv" else None
             self._handle = self._path.open(mode, encoding="utf-8", newline=newline)
         if self._format == "csv":
             fields = (
                 ("stage", *self.CSV_FIELDS) if self._include_stage else self.CSV_FIELDS
             )
+            if not write_header:
+                try:
+                    if not self._handle.readable():
+                        raise ValueError("appending to a nonempty CSV requires a readable stream")
+                    self._handle.seek(0)
+                    expected = ",".join(fields)
+                    header = self._handle.readline(len(expected) + 2)
+                    self._handle.seek(0, os.SEEK_END)
+                    if header not in (expected + "\n", expected + "\r\n"):
+                        raise ValueError("existing CSV header does not match requested fields")
+                except Exception:
+                    if self._owns_handle:
+                        self._handle.close()
+                    self._handle = None
+                    raise
             self._csv_writer = csv.DictWriter(
                 self._handle,
                 fieldnames=list(fields),
@@ -1650,12 +1692,13 @@ class ScalarLogReporter:
             assert self._csv_writer is not None
             self._csv_writer.writerow(record)
         else:
+            record = {name: _json_log_value(value) for name, value in record.items()}
             if event.energy_by_term:
                 record["energy_by_term"] = {
-                    str(name): _scalar_or_none(val)
+                    str(name): _json_log_value(_scalar_or_none(val))
                     for name, val in event.energy_by_term.items()
                 }
-            self._handle.write(json.dumps(record, sort_keys=True) + "\n")
+            self._handle.write(json.dumps(record, allow_nan=False, sort_keys=True) + "\n")
         self._record_count += 1
         if self._record_count % self._flush_interval == 0:
             self._handle.flush()
