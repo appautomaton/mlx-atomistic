@@ -179,7 +179,10 @@ class RHFResult:
         total_energy: Total RHF energy including nuclear repulsion in Hartree.
         electronic_energy: Electronic RHF energy in Hartree.
         nuclear_repulsion_energy: Nuclear repulsion energy in Hartree.
-        orbital_energies: Canonical MO eigenvalues of shape ``(n_mo,)``.
+        orbital_energies: MO eigenvalues of shape ``(n_mo,)``, with the occupied
+            orbitals first. A converged state keeps its orbitals even if an
+            occupied one lies above an empty one, as can happen for separated
+            fragments. The state is stationary, but its stability is not tested.
         mo_coefficients: Canonical MO coefficient matrix ``(n_ao, n_mo)``.
         density_matrix: Closed-shell density matrix ``(n_ao, n_ao)`` with
             ``Tr(D S) == n_electrons``.
@@ -762,6 +765,25 @@ def _diagonalize_fock(
     return eps, mo_coeff, c_occ, density
 
 
+def _canonicalize_occupied_and_virtual(
+    fock: np.ndarray,
+    mo_coeff: np.ndarray,
+    n_occ: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Diagonalize the Fock matrix within each space, which leaves the density unchanged."""
+
+    energies: list[np.ndarray] = []
+    orbitals: list[np.ndarray] = []
+    for space in (mo_coeff[:, :n_occ], mo_coeff[:, n_occ:]):
+        if space.shape[1] > 0:
+            f_space = space.T @ fock @ space
+            f_space = 0.5 * f_space + 0.5 * f_space.T
+            eps, rotation = scipy.linalg.eigh(f_space, check_finite=False)
+            energies.append(eps)
+            orbitals.append(space @ rotation)
+    return np.concatenate(energies), np.concatenate(orbitals, axis=1)
+
+
 def _validate_initial_density(initial_density: np.ndarray, n_ao: int) -> np.ndarray:
     if np.iscomplexobj(initial_density):
         msg = "initial_density must be real-valued"
@@ -856,10 +878,13 @@ def run_rhf(
     e_nuc = integrals.nuclear_repulsion_energy
 
     c_occ: np.ndarray | None
+    # All orbitals of the current density. c_occ is a view of the same array.
+    mo_current: np.ndarray | None
     if initial_density is None:
-        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+        _, mo_current, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
     else:
         density = _validate_initial_density(initial_density, n_ao)
+        mo_current = None
         c_occ = None
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
@@ -945,7 +970,7 @@ def run_rhf(
                     if diis is not None and it >= cfg.diis_start
                     else fock
                 )
-                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                _, mo_next, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
                 if initial_density is not None and it == 1:
                     rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
@@ -954,6 +979,7 @@ def run_rhf(
 
                 prev_density = density
                 density = density_next
+                mo_current = mo_next
                 c_occ = c_occ_next
                 prev_e_tot = e_tot
         finally:
@@ -963,6 +989,14 @@ def run_rhf(
     # Keep e_elec and e_tot from the consistent (density, fock(density)) pair so
     # the returned energy stays variationally accurate to second order.
     eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    if converged and mo_current is not None:
+        # The lowest orbitals of this Fock matrix can describe another state than the density
+        # that converged. Separated fragments can exchange a whole electron pair this way.
+        # The energy and the Fock matrix belong to the converged density, so keep that one.
+        rms_final = float(np.linalg.norm(density_final - density)) / n_ao
+        if rms_final > cfg.density_tol:
+            eps, mo_coeff = _canonicalize_occupied_and_virtual(fock, mo_current, n_occ)
+            density_final = density
     geom_fp = getattr(integrals, "geometry_fingerprint", None)
     basis_fp = getattr(integrals, "basis_fingerprint", None)
     aux_fp = getattr(integrals, "aux_basis_fingerprint", None)

@@ -51,6 +51,7 @@ from mlx_atomistic.qc.rhf import (
     _build_exchange_half,
     _build_exchange_half_from_density,
     _build_exchange_half_from_density_ozaki,
+    _canonicalize_occupied_and_virtual,
     _diagonalize_fock,
     _MetalFP32RHFFockBuilder,
     _validate_initial_density,
@@ -1655,7 +1656,10 @@ class PolarizableRHFResult:
     Attributes:
         rhf: Converged `RHFResult` whose orbitals, eigenvalues, and Fock matrix
             include the self-consistent reaction-field operator and whose
-            ``total_energy`` matches ``total_energy``.
+            ``total_energy`` matches ``total_energy``. Occupied orbitals come
+            first, also when one of them lies above an empty orbital, as can
+            happen for separated fragments. The state is stationary, but its
+            stability is not tested.
         polarizable_field: Immutable `PolarizableSiteField` used during SCF.
         induced_dipoles_au: Read-only float64 array of shape ``(n_sites, 3)``
             containing converged induced dipole moments in atomic units.
@@ -1896,11 +1900,13 @@ def run_polarizable_ri_rhf(
     )
 
     c_occ: np.ndarray | None
+    mo_density: np.ndarray | None  # Orbitals that define ``density``, occupied first.
     if initial_density is None:
-        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+        _, mo_density, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
     else:
         density = _validate_initial_density(initial_density, n_ao)
         c_occ = None
+        mo_density = None
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
@@ -2047,7 +2053,7 @@ def run_polarizable_ri_rhf(
                     if diis is not None and it >= cfg.diis_start
                     else fock
                 )
-                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                _, mo_next, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
                 if initial_density is not None and it == 1:
                     rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
@@ -2059,6 +2065,7 @@ def run_polarizable_ri_rhf(
                 prev_mu_pol = mu_pol if has_pol else None
                 density = density_next
                 c_occ = c_occ_next
+                mo_density = mo_next
                 prev_e_tot = e_tot
         finally:
             if dipole_solver is not None:
@@ -2067,6 +2074,15 @@ def run_polarizable_ri_rhf(
                 fp32_builder.close()
 
     eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    if (
+        converged
+        and mo_density is not None
+        and float(np.linalg.norm(density_final - density)) / n_ao > cfg.density_tol
+    ):
+        # As in `run_rhf`, the lowest orbitals describe another state than the one that
+        # converged. The energies, fields and dipoles belong to the converged density.
+        eps, mo_coeff = _canonicalize_occupied_and_virtual(fock, mo_density, n_occ)
+        density_final = density
     emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
     if emb_fp is None:
         emb_fp = compute_electronic_embedding_fingerprint(pc_field)

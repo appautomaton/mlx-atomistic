@@ -1,0 +1,71 @@
+"""Check that a converged RI-UHF result describes one electronic state."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from mlx_atomistic.qc import MolecularSystem, UHFConfig, build_ri_integrals, run_uhf
+from mlx_atomistic.qc.integrals import RIIntegrals
+from mlx_atomistic.qc.uhf import UHFResult
+
+_AMINO = (["N", "H", "H"], [[0.0, 0.0, 0.0], [0.0, 1.52, 1.2], [0.1, -1.70, 1.05]])
+_HYDROXYL_FAR = (["O", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 15.0]])
+_HYDROGENS_FAR = (["H", "H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 0.0, 45.0]])
+
+
+def _assert_one_state(result: UHFResult, ints: RIIntegrals) -> None:
+    """Rebuild densities, Fock matrices, energy and S^2 from the occupied orbitals alone."""
+
+    b = ints.b_tensor
+    s = ints.overlap
+    h_core = ints.kinetic + ints.nuclear
+    counts = (result.n_alpha, result.n_beta)
+    coefficients = (result.mo_coefficients_alpha, result.mo_coefficients_beta)
+    energies = (result.mo_energies_alpha, result.mo_energies_beta)
+    stored_densities = (result.density_matrix_alpha, result.density_matrix_beta)
+    stored_focks = (result.fock_matrix_alpha, result.fock_matrix_beta)
+    densities = [c[:, :n] @ c[:, :n].T for c, n in zip(coefficients, counts, strict=True)]
+    coulomb = np.einsum("P,Pmn->mn", np.einsum("Pmn,mn->P", b, sum(densities)), b)
+    energy = ints.nuclear_repulsion_energy
+    for c, eps, n, density, stored_density, stored_fock in zip(
+        coefficients, energies, counts, densities, stored_densities, stored_focks, strict=True
+    ):
+        exchange = np.einsum("Pml,ls,Psn->mn", b, density, b, optimize=True)
+        fock = h_core + coulomb - exchange
+        energy += 0.5 * float(np.sum(density * (h_core + fock)))
+        np.testing.assert_allclose(c.T @ s @ c, np.eye(result.n_mo), rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(stored_density, density, rtol=0.0, atol=1e-12)
+        assert abs(float(np.sum(density * s)) - n) < 1e-12
+        # These differ by the last density change, which is first order in the residual.
+        np.testing.assert_allclose(stored_fock, fock, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(c.T @ fock @ c, np.diag(eps), rtol=0.0, atol=1e-7)
+    # The energy error is second order in the residual.
+    assert abs(result.total_energy - energy) < 1e-10
+    sz = 0.5 * result.spin
+    overlap = float(np.sum((densities[0] @ s) * (densities[1] @ s).T))
+    assert abs(result.s_squared - (sz * (sz + 1.0) + result.n_beta - overlap)) < 1e-10
+
+
+@pytest.mark.parametrize(
+    ("molecule", "options"),
+    [
+        (_AMINO, {}),
+        (_HYDROXYL_FAR, {}),
+        (_HYDROGENS_FAR, {"damping": 0.5, "diis_space": 0}),
+    ],
+    ids=["amino", "separated-hydroxyl", "damped-separated-hydrogens"],
+)
+def test_converged_result_is_the_state_of_its_orbitals(molecule: tuple, options: dict) -> None:
+    """Verify a bound radical and separated fragments at the default thresholds.
+
+    Without overlap the orbital gradient vanishes for every assignment of electrons to the
+    fragments. The run used to report success with the energy and the Fock matrices of one
+    assignment and the orbitals of another, one electron per spin apart.
+    """
+
+    system = MolecularSystem.from_positions(*molecule, unit="bohr", spin=1)
+    ints = build_ri_integrals(system, "sto-3g", eri_backend="cpu")
+    result = run_uhf(ints, spin=1, config=UHFConfig(backend="cpu", **options))
+    assert result.converged
+    _assert_one_state(result, ints)

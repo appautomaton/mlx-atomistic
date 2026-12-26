@@ -1919,40 +1919,50 @@ def run_uhf(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
+                        # The result holds the lowest orbitals of these unshifted Fock matrices.
+                        # Certify only if they reproduce the accepted densities. A stationary
+                        # density with an occupied orbital above an empty one does not pass.
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                            f_a, ortho, n_alpha
+                        )
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                            f_b, ortho, n_beta
+                        )
                         if cfg.level_shift > 0.0:
-                            # Verify that removing the virtual level shift does not jump
-                            # to a lower aufbau occupation before certifying convergence.
-                            _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                                f_a, ortho, n_alpha
-                            )
-                            _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                                f_b, ortho, n_beta
-                            )
                             rms_unsh = max(
                                 float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                                 float(np.linalg.norm(p_b_u - p_b)) / n_ao,
                             )
-                            if rms_unsh <= cfg.density_tol:
-                                converged = True
-                                break
-                            if it == cfg.max_iterations:
-                                break
-                            if diis is not None:
-                                diis = _JointUHFDIIS(max_space=cfg.diis_space)
-                            prev_p_a = p_a
-                            prev_p_b = p_b
-                            prev_f_a = f_a
-                            prev_f_b = f_b
-                            prev_e_tot = e_tot
-                            p_a = p_a_u
-                            p_b = p_b_u
-                            c_occ_a = c_a_u
-                            c_occ_b = c_b_u
-                            p_orth_a = p_orth_a_u
-                            p_orth_b = p_orth_b_u
-                            continue
-                        converged = True
-                        break
+                            is_same_state = rms_unsh <= cfg.density_tol
+                        else:
+                            # Electrons that change orbital. The residual that grad_tol allows
+                            # enters only in second order.
+                            moved_a = 0.5 * float(np.sum((p_orth_a_u - p_orth_a) ** 2))
+                            moved_b = 0.5 * float(np.sum((p_orth_b_u - p_orth_b) ** 2))
+                            is_same_state = max(moved_a, moved_b) <= cfg.density_tol
+                            if min(moved_a, moved_b) > cfg.density_tol:
+                                # Moving both spins at once can swap two states forever.
+                                # Move alpha first and test beta in the new field.
+                                c_b_u, p_b_u, p_orth_b_u = c_occ_b, p_b, p_orth_b
+                        if is_same_state:
+                            converged = True
+                            break
+                        if it == cfg.max_iterations:
+                            break
+                        if diis is not None:
+                            diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                        prev_p_a = p_a
+                        prev_p_b = p_b
+                        prev_f_a = f_a
+                        prev_f_b = f_b
+                        prev_e_tot = e_tot
+                        p_a = p_a_u
+                        p_b = p_b_u
+                        c_occ_a = c_a_u
+                        c_occ_b = c_b_u
+                        p_orth_a = p_orth_a_u
+                        p_orth_b = p_orth_b_u
+                        continue
 
                 if it == cfg.max_iterations and it > 1:
                     break
