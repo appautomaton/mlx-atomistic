@@ -1,18 +1,20 @@
 """Bounded trajectory handoff between trusted local Python interpreters.
 
 The publisher copies each selected sample field once. Readers borrow the same
-storage until they acknowledge the frame. Only control records cross loopback.
+storage until they acknowledge the frame. Only control records cross anonymous pipes.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import secrets
-import socket
+import select
+import stat
 import struct
 import weakref
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from multiprocessing.shared_memory import SharedMemory
 from time import monotonic
 from typing import TYPE_CHECKING, Self
@@ -25,7 +27,6 @@ from mlx_atomistic._shared_layout import _admit, _Layout, _mlx_alias, _positive,
 if TYPE_CHECKING:
     from mlx_atomistic.md import ReporterEvent
 
-_LOOPBACK = "127.0.0.1"
 _SEQUENCE = struct.Struct("!Q")
 _END = _SEQUENCE.pack(0)
 
@@ -43,27 +44,55 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _receive(peer: socket.socket, size: int, deadline: float) -> bytes:
+def _wait(fd: int, event: int, deadline: float) -> None:
+    poll = select.poll()
+    poll.register(fd, event)
+    if not poll.poll(math.ceil(_remaining(deadline) * 1000)):
+        raise TimeoutError("trajectory control deadline expired")
+
+
+def _receive(fd: int, size: int, deadline: float) -> bytes:
     result = bytearray()
     while len(result) < size:
-        peer.settimeout(_remaining(deadline))
-        chunk = peer.recv(size - len(result))
+        _remaining(deadline)
+        try:
+            chunk = os.read(fd, size - len(result))
+        except BlockingIOError:
+            _wait(fd, select.POLLIN, deadline)
+            continue
         if not chunk:
             raise ConnectionError("trajectory peer disconnected before completing the protocol")
         result.extend(chunk)
     return bytes(result)
 
 
-def _send(peer: socket.socket, data: bytes, deadline: float) -> None:
-    peer.settimeout(_remaining(deadline))
-    peer.sendall(data)
+def _send(fd: int, data: bytes, deadline: float) -> None:
+    while data:
+        _remaining(deadline)
+        try:
+            sent = os.write(fd, data)
+        except BlockingIOError:
+            _wait(fd, select.POLLOUT, deadline)
+            continue
+        if sent == 0:
+            raise ConnectionError("trajectory control pipe stopped accepting data")
+        data = data[sent:]
+
+
+def _pipe(read_owner: ExitStack, write_owner: ExitStack) -> tuple[int, int]:
+    read_fd, write_fd = os.pipe()
+    read_owner.callback(os.close, read_fd)
+    write_owner.callback(os.close, write_fd)
+    os.set_blocking(read_fd, False)
+    os.set_blocking(write_fd, False)
+    return read_fd, write_fd
 
 
 class SharedTrajectoryRing:
     """Publish samples from one Simulation to a fixed group of local readers.
 
-    Use one thread per endpoint. Pass the opaque descriptor over a trusted
-    private channel, then call wait_for_readers before advancing. Call
+    Use one thread per endpoint. Pass each reader its own anonymous pipes
+    and the opaque descriptor, then call wait_for_readers before advancing. Call
     finish to drain acknowledgments and signal success before leaving
     the context. Plain close aborts without reusing outstanding slots.
 
@@ -96,21 +125,18 @@ class SharedTrajectoryRing:
         self._timeout = _duration(timeout)
         self._readers = readers
         self._measurements = dict(measurements or {})
-        self._peers: list[socket.socket] = []
+        self._peers: list[tuple[int, int]] = []
+        self._joined = False
         self._published = self._confirmed = 0
         self._closed = False
         with ExitStack() as resources:
-            listener = resources.enter_context(socket.socket())
-            listener.bind((_LOOPBACK, 0))
-            listener.listen(readers)
-            self._listener = listener
+            self._handoffs = resources.enter_context(ExitStack())
             segment = SharedMemory(create=True, size=size)
             resources.callback(segment.close)
             resources.callback(segment.unlink)
             self._segment = segment
             self._layout = _Layout(
                 segment.name,
-                listener.getsockname()[1],
                 secrets.token_hex(16),
                 n_atoms,
                 slots,
@@ -152,19 +178,45 @@ class SharedTrajectoryRing:
         if self._closed:
             raise RuntimeError("trajectory publisher is closed")
 
+    @contextmanager
+    def reader_fds(self) -> Iterator[tuple[int, int]]:
+        """Lend one reader's pipe ends for a single subprocess launch.
+
+        Pass the tuple to Popen as pass_fds and tell the child both numbers
+        in order. Exit this context immediately after launching the child.
+        The publisher closes its copies even when launch fails.
+
+        Yields:
+            The child's notification read end and acknowledgment write end.
+        """
+        self._check_open()
+        if len(self._peers) == self._readers:
+            raise RuntimeError("all reader endpoints have been allocated")
+        try:
+            with ExitStack() as handoff:
+                self._handoffs.callback(handoff.close)
+                incoming, notify = _pipe(handoff, self._resources)
+                ack, outgoing = _pipe(self._resources, handoff)
+                self._peers.append((ack, notify))
+                yield incoming, outgoing
+        except BaseException:
+            self.close()
+            raise
+
     def wait_for_readers(self) -> None:
         """Wait for every reader to map and validate this publisher's generation."""
         self._check_open()
+        if self._joined:
+            return
+        if len(self._peers) != self._readers:
+            raise RuntimeError("allocate one reader_fds() pair for every reader")
         deadline = monotonic() + self._timeout
         try:
-            while len(self._peers) < self._readers:
-                self._listener.settimeout(_remaining(deadline))
-                peer, _ = self._listener.accept()
-                self._resources.callback(peer.close)
-                if _receive(peer, 32, deadline) != self._layout.generation.encode("ascii"):
+            self._handoffs.close()
+            for ack, _ in self._peers:
+                if _receive(ack, 32, deadline) != self._layout.generation.encode("ascii"):
                     raise ConnectionError("reader joined the wrong publisher generation")
-                self._peers.append(peer)
-            self._listener.close()
+            self._joined = True
         except BaseException:
             self.close()
             raise
@@ -172,8 +224,8 @@ class SharedTrajectoryRing:
     def _drain(self, through: int, deadline: float) -> None:
         while self._confirmed < through:
             expected = _SEQUENCE.pack(self._confirmed + 1)
-            for peer in self._peers:
-                if _receive(peer, _SEQUENCE.size, deadline) != expected:
+            for ack, _ in self._peers:
+                if _receive(ack, _SEQUENCE.size, deadline) != expected:
                     raise ConnectionError("out-of-order trajectory acknowledgment")
             self._confirmed += 1
 
@@ -208,16 +260,19 @@ class SharedTrajectoryRing:
         if event.event_type != "sample":
             return
         self._check_open()
-        if len(self._peers) != self._readers:
+        if not self._joined:
             raise RuntimeError("call wait_for_readers() before publishing samples")
         try:
             sequence = self._published + 1
-            self._drain(sequence - self._layout.slots, monotonic() + self._timeout)
+            # Keep both directions below the portable pipe capacity even for
+            # large rings, so full ACK and notification pipes cannot deadlock.
+            window = min(self._layout.slots, select.PIPE_BUF // _SEQUENCE.size)
+            self._drain(sequence - window, monotonic() + self._timeout)
             self._write(event, sequence)
             record = _SEQUENCE.pack(sequence)
             deadline = monotonic() + self._timeout
-            for peer in self._peers:
-                _send(peer, record, deadline)
+            for _, notify in self._peers:
+                _send(notify, record, deadline)
             self._published = sequence
         except BaseException:
             self.close()
@@ -227,12 +282,12 @@ class SharedTrajectoryRing:
         """Wait for all outstanding leases, send the end marker and close."""
         self._check_open()
         try:
-            if len(self._peers) != self._readers:
+            if not self._joined:
                 raise RuntimeError("cannot finish before all readers join")
             deadline = monotonic() + self._timeout
             self._drain(self._published, deadline)
-            for peer in self._peers:
-                _send(peer, _END, deadline)
+            for _, notify in self._peers:
+                _send(notify, _END, deadline)
         finally:
             self.close()
 
@@ -247,30 +302,52 @@ class SharedTrajectoryReader:
 
     Args:
         descriptor: Exact string from SharedTrajectoryRing.descriptor.
+        fds: Inherited reader_fds pair. The reader takes ownership, including
+            when validation of the descriptor or budget fails.
         max_bytes: Maximum page-rounded shared segment size to accept.
         timeout: Seconds allowed for a join, read or acknowledgment.
     """
 
-    def __init__(self, descriptor: str, *, max_bytes: int, timeout: float = 5.0) -> None:
-        layout = _Layout._parse(descriptor)
-        size = layout._size()
-        _admit(size, max_bytes)
-        self._timeout = _duration(timeout)
-        self._layout = layout
+    def __init__(
+        self,
+        descriptor: str,
+        *,
+        fds: tuple[int, int],
+        max_bytes: int,
+        timeout: float = 5.0,
+    ) -> None:
+        if (
+            len(fds) != 2
+            or fds[0] == fds[1]
+            or any(
+                type(fd) is not int or fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode)
+                for fd in fds
+            )
+        ):
+            raise ValueError("expected a pair of inherited pipe descriptors")
+        self._incoming, self._outgoing = fds
+        self._control = ExitStack()
+        for fd in fds:
+            self._control.callback(os.close, fd)
         self._sequence = 1
         self._busy = False
         self._ended = False
         self._segment: SharedMemory | None = None
-        self._peer = socket.socket()
         try:
+            for fd in fds:
+                os.set_inheritable(fd, False)
+                os.set_blocking(fd, False)
+            layout = _Layout._parse(descriptor)
+            size = layout._size()
+            _admit(size, max_bytes)
+            self._timeout = _duration(timeout)
+            self._layout = layout
             self._segment = SharedMemory(name=layout.name, track=False)
             header = layout._header()
             if self._segment.size != size or self._segment.buf[: len(header)] != header:
                 raise ValueError("segment does not match publisher layout and generation")
             deadline = monotonic() + self._timeout
-            self._peer.settimeout(self._timeout)
-            self._peer.connect((_LOOPBACK, layout.port))
-            _send(self._peer, layout.generation.encode("ascii"), deadline)
+            _send(self._outgoing, layout.generation.encode("ascii"), deadline)
         except BaseException:
             self.close()
             raise
@@ -290,7 +367,7 @@ class SharedTrajectoryReader:
         if self._busy:
             raise RuntimeError("release the current frame before reading another")
         try:
-            data = _receive(self._peer, _SEQUENCE.size, monotonic() + self._timeout)
+            data = _receive(self._incoming, _SEQUENCE.size, monotonic() + self._timeout)
             if data == _END:
                 self._ended = True
                 self.close()
@@ -307,7 +384,7 @@ class SharedTrajectoryReader:
         if self._segment is None:
             raise RuntimeError("trajectory reader is closed")
         try:
-            _send(self._peer, _SEQUENCE.pack(sequence), monotonic() + self._timeout)
+            _send(self._outgoing, _SEQUENCE.pack(sequence), monotonic() + self._timeout)
         except BaseException:
             self.close()
             raise
@@ -316,7 +393,7 @@ class SharedTrajectoryReader:
 
     def close(self) -> None:
         """Disconnect without acknowledging any outstanding lease."""
-        self._peer.close()
+        self._control.close()
         if self._segment is not None and not self._busy:
             self._segment.close()
         self._segment = None

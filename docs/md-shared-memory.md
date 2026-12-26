@@ -9,9 +9,10 @@ cannot resume the simulation from these samples. For in-process work, see
 ## Join before advancing
 
 This example uses an existing `sim` and starts one independent interpreter.
-The parent sends only the invitation through a private pipe. The reader
-computes a scalar from each frame and keeps no frame history. Size the
-timeouts for the slowest expected join, sampling interval or analysis.
+The parent passes one pair of anonymous pipe ends to the child and sends
+the invitation through standard input. The reader computes a scalar from
+each frame and keeps no frame history. Size the timeouts for the slowest
+expected join, sampling interval or analysis.
 
 ```python
 import subprocess
@@ -26,7 +27,8 @@ from mlx_atomistic.shared import SharedTrajectoryReader
 
 mx.set_default_device(mx.Device(mx.cpu, 0))
 invitation = sys.stdin.readline().strip()
-with SharedTrajectoryReader(invitation, max_bytes=64 << 20, timeout=30) as reader:
+fds = (int(sys.argv[1]), int(sys.argv[2]))
+with SharedTrajectoryReader(invitation, fds=fds, max_bytes=64 << 20, timeout=30) as reader:
     while (frame := reader.read()) is not None:
         with frame:
             mean_x = mx.mean(frame.mlx()[:, 0])
@@ -35,14 +37,14 @@ with SharedTrajectoryReader(invitation, max_bytes=64 << 20, timeout=30) as reade
 """
 
 n_atoms = sim.state.positions.shape[0]
-with (
-    SharedTrajectoryRing(n_atoms, slots=3, max_bytes=64 << 20, timeout=30) as ring,
-    subprocess.Popen(
-        [sys.executable, "-B", "-c", consumer],
-        stdin=subprocess.PIPE,
-        text=True,
-    ) as child,
-):
+with SharedTrajectoryRing(n_atoms, slots=3, max_bytes=64 << 20, timeout=30) as ring:
+    with ring.reader_fds() as fds:
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", consumer, *map(str, fds)],
+            pass_fds=fds,
+            stdin=subprocess.PIPE,
+            text=True,
+        )
     try:
         child.stdin.write(ring.descriptor + "\n")
         child.stdin.close()
@@ -58,11 +60,17 @@ with (
     finally:
         if child.poll() is None:
             child.kill()
+        child.wait(timeout=30)
+        child.stdin.close()
 ```
 
-Set `readers=N` and pass the same invitation to each of the N observers
-before `wait_for_readers()`. Membership is fixed for the generation. Each
-endpoint runs on one thread. All readers see the same ordered samples,
+Set `readers=N` and call `ring.reader_fds()` once per observer. Pass only
+that observer's pair through `pass_fds` in the order returned. Leave the
+handoff context immediately after launch to close the parent's copies.
+The child reader owns the inherited ends and closes them on exit or
+failed attachment. All readers receive the same private invitation before
+`wait_for_readers()`. Membership is fixed for the generation. Each endpoint
+runs on one thread. All readers see the same ordered samples,
 including the initial sample when the simulation emits it. Diagnostics and
 barostat events do not create extra frames.
 
@@ -86,8 +94,8 @@ cadence. The publisher never substitutes a nearby measurement.
 The publisher evaluates the selected private MLX arrays, borrows NumPy
 views with `copy=False` and makes one host assignment per selected array into
 a preallocated shared slot. Adding readers leaves this copy count unchanged.
-The control connection carries a generation token and fixed-size sequence
-numbers, never array payloads.
+The two control pipes per reader carry a generation token and fixed-size
+sequence numbers. No array payload crosses either pipe.
 
 NumPy readers alias the mapping. To borrow an MLX input, use
 `frame.mlx("positions")`, `frame.mlx("velocities")` or `frame.mlx("cell")`.
@@ -112,9 +120,11 @@ frame. Field access ends at the first release attempt.
 
 The publisher must receive the matching sequence acknowledgment from every
 reader before reusing that slot. A stalled reader applies backpressure.
+For large rings, the publisher also limits outstanding eight-byte records
+to `PIPE_BUF // 8` so both control directions can make progress.
 A control timeout, invalid acknowledgment or failed publication aborts the
 generation. The publisher never assumes that a disconnected reader is done
-with its slot. The timeout bounds socket operations only. It cannot interrupt
+with its slot. The timeout bounds pipe operations only. It cannot interrupt
 an MLX evaluation or user callback.
 
 Call `ring.finish()` to drain all acknowledgments, signal end of stream and
@@ -129,9 +139,9 @@ cleanup and keeps Python's resource tracker enabled as a crash safeguard.
 ## Budget and trust boundary
 
 On little-endian macOS and Linux this uses POSIX shared memory through
-`multiprocessing.shared_memory` and TCP on IPv4 loopback. There is no
-trajectory file, file-backed fallback, mounted RAM disk or background
-writer. Linux may expose kernel-managed POSIX names under `/dev/shm`.
+`multiprocessing.shared_memory` and anonymous kernel pipes. There is
+no network listener, trajectory file, file-backed fallback, mounted
+RAM disk or background writer. Linux may expose kernel-managed POSIX names under `/dev/shm`.
 The operating system can page or swap memory. Shared memory offers no
 guarantee of physical residency or zero system disk activity.
 
@@ -144,7 +154,7 @@ array needs `12 * n_atoms` bytes before rounding. Both endpoints require a
 positive integer `max_bytes`. The publisher checks the full allocation
 before creation. Readers check the invitation size against their budget,
 then validate the mapped size and exact versioned header before joining.
-The budget excludes private simulation arrays, process objects, socket
+The budget excludes private simulation arrays, process objects, pipe
 buffers and analysis outputs. Check the host's available shared memory
 separately.
 

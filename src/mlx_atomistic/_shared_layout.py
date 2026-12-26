@@ -48,7 +48,6 @@ def _admit(size: int, max_bytes: int) -> None:
 @dataclass(frozen=True, slots=True)
 class _Layout:
     name: str
-    port: int
     generation: str
     n_atoms: int
     slots: int
@@ -62,8 +61,6 @@ class _Layout:
             raise ValueError("unsupported trajectory layout version or dtype")
         if not isinstance(self.name, str) or not self.name or "/" in self.name:
             raise ValueError("invalid shared memory name")
-        if type(self.port) is not int or not 1 <= self.port <= 65535:
-            raise ValueError("invalid loopback port")
         if (
             not isinstance(self.generation, str)
             or len(self.generation) != 32

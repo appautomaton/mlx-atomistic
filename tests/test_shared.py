@@ -6,7 +6,6 @@ import inspect
 import json
 import mmap
 import os
-import socket
 import stat
 import struct
 import subprocess
@@ -75,8 +74,17 @@ def _ring(**options):
     return SharedTrajectoryRing(2, max_bytes=_BUDGET, **{"slots": 1, **options})
 
 
-def _reader(ring):
-    return SharedTrajectoryReader(ring.descriptor, max_bytes=_BUDGET)
+def _reader(ring, *, timeout=5.0):
+    with ring.reader_fds() as fds:
+        return SharedTrajectoryReader(
+            ring.descriptor, fds=tuple(map(os.dup, fds)), max_bytes=_BUDGET, timeout=timeout
+        )
+
+
+def _assert_closed(fds):
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
 
 def _assert_unlinked(ring):
@@ -239,7 +247,7 @@ def test_disconnect_and_invalid_ack_are_never_treated_as_release():
             if ack is None:
                 reader.close()
             else:
-                reader._peer.sendall(struct.pack("!Q", ack))
+                os.write(reader._outgoing, struct.pack("!Q", ack))
             with pytest.raises(ConnectionError):
                 ring.finish()
             assert held.positions[1, 0] == 2
@@ -248,18 +256,69 @@ def test_disconnect_and_invalid_ack_are_never_treated_as_release():
 
 def test_partial_join_is_bounded_and_publisher_generation_is_checked():
     for hello, error in [(b"0", TimeoutError), (b"?" * 32, ConnectionError)]:
-        with _ring(timeout=0.1) as ring, socket.socket() as peer:
-            peer.connect(("127.0.0.1", json.loads(ring.descriptor)["port"]))
-            peer.sendall(hello)
-            with pytest.raises(error):
-                ring.wait_for_readers()
-            _assert_unlinked(ring)
+        with _ring(timeout=0.1) as ring:
+            with ring.reader_fds() as fds:
+                outgoing = os.dup(fds[1])
+            try:
+                os.write(outgoing, hello)
+                with pytest.raises(error):
+                    ring.wait_for_readers()
+                _assert_unlinked(ring)
+            finally:
+                os.close(outgoing)
+
+
+def test_short_control_writes_complete_and_cleanup_closes_every_pipe(monkeypatch):
+    with _ring() as ring, _reader(ring) as reader:
+        ring.wait_for_readers()
+        ack, notify = ring._peers[0]
+        endpoints = (ack, notify, reader._incoming, reader._outgoing)
+        assert not any(map(os.get_blocking, endpoints))
+        original_write = os.write
+        sizes = []
+
+        def short_write(fd, data):
+            if fd in endpoints:
+                sizes.append(len(data))
+                data = data[:3]
+            return original_write(fd, data)
+
+        monkeypatch.setattr(os, "write", short_write)
+        ring(_sample())
+        reader.read().release()
+        ring.finish()
+        assert reader.read() is None
+        assert sizes == [8, 5, 2] * 3
+        _assert_closed(endpoints)
+
+
+def test_full_pipe_and_failed_launch_abort_and_release_descriptors():
+    with _ring(timeout=0.05) as ring, _reader(ring) as reader:
+        ring.wait_for_readers()
+        ack, notify = ring._peers[0]
+        assert not os.get_blocking(notify)
+        block = bytes(65536)
+        with pytest.raises(BlockingIOError):
+            while os.write(notify, block):
+                pass
+        with pytest.raises(TimeoutError):
+            ring(_sample())
+        _assert_closed((ack, notify))
+        reader.close()
+        _assert_unlinked(ring)
+
+    with _ring() as ring:
+        with pytest.raises(OSError, match="launch failed"), ring.reader_fds() as fds:
+            publisher_fds = ring._peers[0]
+            raise OSError("launch failed")
+        _assert_closed((*fds, *publisher_fds))
+        _assert_unlinked(ring)
 
 
 def test_reader_timeout_closes_without_fabricating_an_end_marker():
     with (
         _ring() as ring,
-        SharedTrajectoryReader(ring.descriptor, max_bytes=_BUDGET, timeout=0.05) as reader,
+        _reader(ring, timeout=0.05) as reader,
     ):
         ring.wait_for_readers()
         with pytest.raises(TimeoutError):
@@ -282,8 +341,11 @@ def test_rounded_budget_rejected_before_mapping(monkeypatch):
         monkeypatch.setattr(shared, "SharedMemory", forbidden)
         with pytest.raises(MemoryError):
             SharedTrajectoryRing(n_atoms, slots=2, velocities=True, max_bytes=required - 1)
-        with pytest.raises(MemoryError):
-            SharedTrajectoryReader(ring.descriptor, max_bytes=required - 1)
+        with ring.reader_fds() as fds:
+            inherited = tuple(map(os.dup, fds))
+            with pytest.raises(MemoryError):
+                SharedTrajectoryReader(ring.descriptor, fds=inherited, max_bytes=required - 1)
+            _assert_closed(inherited)
         for invalid in (0, -1, True, float("inf"), 1.0):
             with pytest.raises(ValueError):
                 SharedTrajectoryRing(1, slots=1, max_bytes=invalid)
@@ -295,7 +357,7 @@ def test_rounded_budget_rejected_before_mapping(monkeypatch):
 
 
 def test_layout_generation_and_size_are_bound_to_the_publisher():
-    with _ring() as ring:
+    with _ring() as ring, ring.reader_fds() as fds:
         for change in (
             {"n_atoms": 3},
             {"slots": 2},
@@ -307,9 +369,13 @@ def test_layout_generation_and_size_are_bound_to_the_publisher():
         ):
             data = json.loads(ring.descriptor) | change
             wrong = json.dumps(data, sort_keys=True, separators=(",", ":"))
+            inherited = tuple(map(os.dup, fds))
             with pytest.raises(ValueError):
-                SharedTrajectoryReader(wrong, max_bytes=_BUDGET)
-        with _reader(ring) as reader:
+                SharedTrajectoryReader(wrong, fds=inherited, max_bytes=_BUDGET)
+            _assert_closed(inherited)
+        with SharedTrajectoryReader(
+            ring.descriptor, fds=tuple(map(os.dup, fds)), max_bytes=_BUDGET
+        ) as reader:
             ring.wait_for_readers()
             ring.finish()
             assert reader.read() is None
@@ -392,7 +458,11 @@ from mlx_atomistic.lj import LennardJonesPotential
 device = mx.gpu if sys.argv[1] == "gpu" else mx.cpu
 mx.set_default_device(mx.Device(device, 0))
 assert mx.default_stream(mx.default_device()).device == device
-with SharedTrajectoryReader(sys.stdin.readline().strip(), max_bytes=2**20, timeout=10) as reader:
+fds = tuple(map(int, sys.argv[2:]))
+with SharedTrajectoryReader(
+    sys.stdin.readline().strip(), fds=fds, max_bytes=2**20, timeout=10
+) as reader:
+    assert not any(map(os.get_inheritable, fds))
     for step in (0, 1):
         with reader.read() as frame:
             if sys.argv[1] == "crash":
@@ -426,6 +496,12 @@ with SharedTrajectoryReader(sys.stdin.readline().strip(), max_bytes=2**20, timeo
             fx = 24 * (r**-7 - 2 * r**-13)
             np.testing.assert_allclose(np.asarray(forces), [[fx, 0, 0], [-fx, 0, 0]], rtol=3e-6)
     assert reader.read() is None
+for fd in fds:
+    try:
+        os.fstat(fd)
+    except OSError:
+        continue
+    raise AssertionError("reader left a pipe open")
 """
 )
 
@@ -434,20 +510,22 @@ with SharedTrajectoryReader(sys.stdin.readline().strip(), max_bytes=2**20, timeo
 def test_independent_reader(device):
     if device == "gpu" and not mx.metal.is_available():
         pytest.skip("requires Metal")
-    with (
-        _ring(
-            velocities=True,
-            measurements={"sum_x": lambda event: event.state.positions[1, 0]},
-            timeout=10,
-        ) as ring,
-        subprocess.Popen(
-            [sys.executable, "-B", "-c", _CHILD, device],
-            env={**os.environ, "MLX_ATOMISTIC_DEVICE": "gpu" if device == "gpu" else "cpu"},
-            stdin=subprocess.PIPE,
-            text=True,
-        ) as child,
-    ):
+    with _ring(
+        velocities=True,
+        measurements={"sum_x": lambda event: event.state.positions[1, 0]},
+        timeout=10,
+    ) as ring:
+        with ring.reader_fds() as fds:
+            assert not any(map(os.get_inheritable, fds))
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c", _CHILD, device, *map(str, fds)],
+                pass_fds=fds,
+                env={**os.environ, "MLX_ATOMISTIC_DEVICE": "gpu" if device == "gpu" else "cpu"},
+                stdin=subprocess.PIPE,
+                text=True,
+            )
         try:
+            _assert_closed(fds)
             child.stdin.write(ring.descriptor + "\n")
             child.stdin.close()
             ring.wait_for_readers()
@@ -467,3 +545,5 @@ def test_independent_reader(device):
         finally:
             if child.poll() is None:
                 child.kill()
+            child.wait(timeout=10)
+            child.stdin.close()
