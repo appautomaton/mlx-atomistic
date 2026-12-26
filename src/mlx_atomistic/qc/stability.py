@@ -626,6 +626,8 @@ def build_rhf_stability_hvp(
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
         raise ValueError(msg)
+    if rhf_result.polarizable:
+        raise ValueError("the RHF Hessian does not include polarizable embedding response")
     if not rhf_result.converged:
         msg = "rhf_result must be converged before stability analysis"
         raise ValueError(msg)
@@ -723,6 +725,8 @@ def analyze_rhf_stability(
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
         raise ValueError(msg)
+    if rhf_result.polarizable:
+        raise ValueError("the RHF Hessian does not include polarizable embedding response")
     if not rhf_result.converged:
         msg = "rhf_result must be converged before stability analysis"
         raise ValueError(msg)

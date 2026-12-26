@@ -41,6 +41,7 @@ Use the smallest handoff that preserves the required state.
 | Inspect and advance MD | [`sim.inspect()` and `sim.run(steps)`](production-md.md#interactive-in-memory-simulation-runtime) | Keep the same live session. Check the current step and time. |
 | Analyze samples in a child process | [`sim.attach_sink(ring)`](md-shared-memory.md) | Pass the reader its anonymous pipes at launch. Finish all array use before acknowledging the sample. Only the simulation owner advances the integrator. |
 | Resume periodic PBE | `run_periodic_scf(..., continue_from=result.continuation)` | Require a paused result and the same process and calculation inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
+| Move a molecule to a nearby geometry | [`project_scf_guess`](#molecular-scf-results-and-starting-guesses) | Use the same atom order, coordinate frame, charge, spin and orbital basis. Build the target integrals for the new coordinates. |
 | Change a molecular embedding field | `vacuum.with_point_charges(system, basis, field)` | Keep the quantum geometry, electron count and bases fixed. Solve the electronic state for each field. |
 
 When adding a consumer, check that observing or exporting leaves the next
@@ -53,6 +54,58 @@ Count shared storage once. Keep observation frequency independent of disk
 publication. A memory limit must never trigger an implicit spill to files,
 including files on a RAM disk. In-memory state ends with its process unless
 the caller explicitly arranges durable recovery or shared storage.
+
+### Molecular SCF results and starting guesses
+
+Use `qc.summarize_scf(result)` for RHF, UHF, ROHF, RKS or UKS. It reads
+recorded diagnostics without copying orbitals or retaining grid arrays.
+Check `converged` separately from `stability`. An untested state gives
+`"not_checked"`. An unfinished search without a negative direction gives
+`"inconclusive"`. A negative direction establishes `"unstable"` within the
+tested channel, even if the lowest root has not converged.
+
+For a converged Hartree–Fock state, pass `check_stability_with=integrals`
+to request a fresh orbital Hessian analysis. This takes extra work. Read
+`channels` for the perturbations tested and `stability_check` to distinguish
+the short ROHF screen from Davidson. `"no_instability_found"` applies only
+to those rotations. It cannot establish the lowest energy across electronic
+states. A polarizable RHF calculation needs the induced-dipole response,
+which the ordinary RHF stability operator does not provide.
+
+Here `source` and `target` are two nearby closed-shell molecular systems.
+The projection takes place on the CPU in float64. It can cost more than
+the iterations it saves on small systems, so it is opt-in.
+
+```python
+from mlx_atomistic import qc
+
+a = qc.load_basis(source, "sto-3g")
+b = qc.load_basis(target, "sto-3g")
+previous = qc.run_rhf(qc.build_ri_integrals(source, a))
+integrals = qc.build_ri_integrals(target, b)
+guess = qc.project_scf_guess(
+    previous, source_system=source, source_basis=a,
+    target_system=target, target_basis=b, target_integrals=integrals,
+)
+current = qc.run_rhf(integrals, initial_guess=guess)
+report = qc.summarize_scf(current)
+if report.converged:
+    retained = guess.occupied_overlap(current)
+```
+
+Pass `initial_guess=guess` to `run_rhf`, `run_uhf`, `run_rohf`, `run_rks`
+or `run_uks`. This checks target identity and keeps the occupied orbitals
+for the first exchange build. Match the overlap cutoff and set the
+open-shell spin explicitly. A projected UKS guess keeps automatic
+charge-transfer restarts enabled. A raw `initial_density` selects a
+state explicitly and suppresses those restarts.
+The projection rejects known unstable ROHF sources, rank loss
+and requires at least 90% retained squared norm by default for every
+occupied direction. Check the state after the new solve, particularly
+near a crossing. `min_projected_weight` measures the transfer into the
+new basis. `occupied_overlap(current)` separately checks the occupied
+spaces after convergence. A low value can reveal a state change even
+when the projection was nearly exact.
 
 ## Shared compute budget
 

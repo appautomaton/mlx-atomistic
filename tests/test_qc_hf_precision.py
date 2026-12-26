@@ -13,6 +13,8 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.polarizable_embedding import PolarizableSiteField, run_polarizable_ri_rhf
 from mlx_atomistic.qc.rhf import RHFConfig, run_rhf, run_ri_rhf
 from mlx_atomistic.qc.rohf import ROHFConfig, run_rohf
+from mlx_atomistic.qc.scf_summary import summarize_scf
+from mlx_atomistic.qc.stability import analyze_rhf_stability
 from mlx_atomistic.qc.uhf import UHFConfig, run_ri_uhf, run_uhf
 
 _H2 = MolecularSystem.from_positions(["H", "H"], [[0, 0, 0], [0, 0, 1.4]], unit="bohr")
@@ -33,6 +35,9 @@ def test_requested_fp32_falls_back_to_fp64_on_cpu() -> None:
     for result in results:
         assert result.converged and result.backend_used == "cpu"
         assert result.eri_precision == "fp64"
+    assert summarize_scf(results[2]).method == "polarizable_rhf"
+    with pytest.raises(ValueError, match="polarizable"):
+        analyze_rhf_stability(results[2], integrals.build_ri_integrals(_H2, "sto-3g"))
 
 
 def test_prebuilt_fp32_and_legacy_precision() -> None:

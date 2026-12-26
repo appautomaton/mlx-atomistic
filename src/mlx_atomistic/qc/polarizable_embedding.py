@@ -32,6 +32,7 @@ from mlx_atomistic.qc._gto_kernels import (
 from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc._validation import (
+    _scf_overlap_mask,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -1861,7 +1862,7 @@ def run_polarizable_ri_rhf(
             f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
         )
         raise ValueError(msg)
-    keep = s_evals > cfg.lindep_ao
+    keep = _scf_overlap_mask(s_evals, cfg.lindep_ao)
     n_mo = int(np.sum(keep))
     if n_mo < n_occ:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
@@ -2123,6 +2124,7 @@ def run_polarizable_ri_rhf(
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
         eri_precision=_scf_eri_precision(integrals),
+        polarizable=True,
     )
 
     mu_ro = np.ascontiguousarray(mu_ind, dtype=np.float64)
