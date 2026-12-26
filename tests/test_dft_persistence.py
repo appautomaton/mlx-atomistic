@@ -1164,6 +1164,33 @@ def test_resume_checkpoint_at_iteration_limit_is_rejected_as_ineligible(tmp_path
     assert not destination.exists()
 
 
+def test_disk_resume_uses_verified_initialization_for_adaptive_schedule(tmp_path):
+    system, mesh, config = _problem(mixer="linear")
+    config = replace(
+        config,
+        adaptive_eigensolver_tolerance=True,
+        initial_eigensolver_tolerance=1e-2,
+        davidson=replace(config.davidson, tolerance=1e-5),
+    )
+    inputs = dict(system=system, cutoff_hartree=4.0, kpoint_mesh=mesh, n_bands=1, config=config)
+    seed = run_periodic_scf(**inputs, pause_after_iteration=1)
+    guesses = dict(
+        initial_density=seed.density,
+        initial_coefficients=tuple(point.eigen.coefficients for point in seed.kpoints),
+    )
+    context = _execution_context(system, mesh, config, **guesses)
+    checkpoint = tmp_path / "warm-start"
+    run_periodic_scf_checkpointed(
+        **inputs, **guesses, execution_context=context, checkpoint_to=checkpoint,
+        checkpoint_iteration=1,
+    )
+    resumed = run_periodic_scf_checkpointed(
+        **inputs, execution_context=context, resume_from=checkpoint
+    )
+    assert resumed.history[0]["eigensolver_tolerance"] == 1e-4
+    assert resumed.iterations == config.max_iterations
+
+
 def test_resume_trajectory_equivalence_preserves_initial_mismatch_fallback(tmp_path):
     system, mesh, config = _problem(mixer="linear")
     reciprocal = ReciprocalGrid.from_real_space(system.grid)

@@ -29,6 +29,7 @@ class _PeriodicSCFContinuationState:
     down_owned_coefficients: tuple[tuple[int, mx.array], ...] = ()
     down_owned_lanes: tuple[dict[str, object], ...] = ()
     magnetization_mixer_state: _MixerCheckpointState | None = None
+    started_with_density_and_orbitals: bool = False
 
     @property
     def coefficient_map(self) -> dict[int, mx.array]:

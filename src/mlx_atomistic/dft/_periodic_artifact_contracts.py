@@ -218,8 +218,19 @@ def _coerce_identity(
     return PeriodicSCFExecutionIdentity.from_context(value)
 
 
+def _normalize_controls(values: dict[str, object]) -> None:
+    """Normalize NumPy scalars in a fresh payload, preserving existing Python identities."""
+    for key, value in values.items():
+        if isinstance(value, dict):
+            _normalize_controls(value)
+        elif isinstance(value, np.floating):
+            values[key] = float(value)
+        elif isinstance(value, np.integer):
+            values[key] = int(value)
+
+
 def _config_payload(config: PeriodicSCFConfig) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "max_iterations": config.max_iterations,
         "density_tolerance": config.density_tolerance,
         "energy_tolerance_hartree": config.energy_tolerance,
@@ -256,6 +267,8 @@ def _config_payload(config: PeriodicSCFConfig) -> dict[str, object]:
         },
         "batch_policy": config.batch_policy(),
     }
+    _normalize_controls(payload)
+    return payload
 
 
 def periodic_scf_execution_settings(

@@ -178,6 +178,33 @@ def _assert_kpoint_values(points, expected_points):
 
 
 @pytest.mark.usefixtures("forbid_persistence")
+def test_adaptive_continuation_replays_warm_start_cap_across_pauses():
+    problem = _problem()
+    seed = run_periodic_scf(**problem, pause_after_iteration=1)
+    guesses = dict(
+        initial_density=seed.density,
+        initial_coefficients=seed.continuation_coefficients,
+    )
+    problem["config"] = replace(
+        problem["config"],
+        adaptive_eigensolver_tolerance=True,
+        initial_eigensolver_tolerance=np.float32(1e-2),
+        davidson=replace(problem["config"].davidson, tolerance=np.float32(1e-5)),
+    )
+    uninterrupted = run_periodic_scf(**problem, **guesses)
+    first = run_periodic_scf(**problem, **guesses, pause_after_iteration=1)
+    assert first.history[0]["eigensolver_tolerance"] == 1e-4
+    second = run_periodic_scf(**problem, continue_from=first.continuation, pause_after_iteration=2)
+    assert second.continuation is not None
+    resumed = run_periodic_scf(**problem, continue_from=second.continuation)
+    assert resumed.iterations == uninterrupted.iterations
+    for a, b in zip(resumed.history, uninterrupted.history, strict=True):
+        assert a["eigensolver_tolerance"] == pytest.approx(b["eigensolver_tolerance"], rel=1e-6)
+    assert resumed.total_energy == pytest.approx(uninterrupted.total_energy, abs=2e-6, rel=0.0)
+    np.testing.assert_allclose(resumed.density, uninterrupted.density, atol=2e-6, rtol=0.0)
+
+
+@pytest.mark.usefixtures("forbid_persistence")
 def test_incompatible_requests_fail_before_solver(monkeypatch):
     problem = _problem()
     result = run_periodic_scf(**problem, pause_after_iteration=1)

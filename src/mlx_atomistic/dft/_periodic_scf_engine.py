@@ -284,10 +284,16 @@ def _scf_eigensolver_tolerance(
     config: PeriodicSCFConfig,
     history: Sequence[Mapping[str, object]],
     electron_count: float,
+    *,
+    started_with_density_and_orbitals: bool = False,
 ) -> float:
     if not config.adaptive_eigensolver_tolerance:
         return float(config.davidson.tolerance)
     tolerance = float(config.initial_eigensolver_tolerance)
+    if started_with_density_and_orbitals:
+        # Relax stale orbitals toward the new ionic potential before DIIS.
+        # Replay the same initial cap on resume, then check every recorded step.
+        tolerance = max(float(config.davidson.tolerance), min(tolerance, 1.0e-4))
     for row in history:
         recorded = row.get("eigensolver_tolerance")
         residual = row.get("density_residual")
@@ -517,6 +523,7 @@ class _PeriodicSCFSetup:
     magnetization_mixer: LinearMixer | None
     ewald_energy: float
     resumed: bool
+    started_with_density_and_orbitals: bool
     projector_cache: _ProjectorCache
 
 
@@ -886,25 +893,17 @@ class _PeriodicSCFController:
                 system.positions,
                 system.grid.cell,
             )
+            started_with_density_and_orbitals = (
+                initial_density is not None and initial_coefficients is not None
+                if resume_state is None
+                else resume_state.started_with_density_and_orbitals
+            )
             eigensolver_tolerance = _scf_eigensolver_tolerance(
                 scf_config,
                 history,
                 system.electron_count,
+                started_with_density_and_orbitals=started_with_density_and_orbitals,
             )
-            if (
-                resume_state is None
-                and scf_config.adaptive_eigensolver_tolerance
-                and initial_density is not None
-                and initial_coefficients is not None
-            ):
-                # Cap the initial adaptive solver tolerance on warm-started
-                # continuation runs so stale orbitals relax toward the new
-                # ionic potential instead of feeding an artificially tiny
-                # residual into Pulay DIIS.
-                eigensolver_tolerance = max(
-                    float(scf_config.davidson.tolerance),
-                    min(eigensolver_tolerance, 1.0e-4),
-                )
         setup = _PeriodicSCFSetup(
             system=system,
             kpoint_mesh=kpoint_mesh,
@@ -927,6 +926,7 @@ class _PeriodicSCFController:
             magnetization_mixer=magnetization_mixer,
             ewald_energy=ewald,
             resumed=resume_state is not None,
+            started_with_density_and_orbitals=started_with_density_and_orbitals,
             projector_cache=projector_cache,
         )
         progress = _PeriodicSCFProgress(
@@ -2035,6 +2035,7 @@ class _PeriodicSCFController:
             down_owned_results=() if spin_owned is None else spin_owned[1],
             magnetization_mixer=self.setup.magnetization_mixer,
             max_array_bytes=max_array_bytes,
+            started_with_density_and_orbitals=self.setup.started_with_density_and_orbitals,
         )
 
     def _finalize(self, iteration: int) -> PeriodicSCFResult:
