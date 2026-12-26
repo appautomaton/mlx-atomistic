@@ -750,10 +750,11 @@ def test_replicas_uint8_npz_cache_hit_and_atomic_all_replicas_save(
     decoded = replicas_mod._load_trajectory_metadata(traj_path)
     assert decoded["workflow"] == replicas_mod.REPLICA_WORKFLOW
     assert decoded["max_constraint_error_A"] == pytest.approx(1.25e-5)
-    assert not replicas_mod._selected_replica_trajectory_is_stale(
+    assert replicas_mod._matching_replica_metadata(
         traj_path,
         replicas=2,
         selected_replica=0,
+        atoms_per_replica=n_atoms,
         steps=4,
         dt=0.001,
         sample_interval=2,
@@ -763,6 +764,13 @@ def test_replicas_uint8_npz_cache_hit_and_atomic_all_replicas_save(
         restraint_k=10.0,
         constraint_max_iterations=40,
         diagnostic_interval=2,
+        temperature=300.0,
+        friction=1.0,
+        seed=7,
+        prepared_fingerprint=metadata["prepared_fingerprint"],
+        expected_frames=3,
+        expected_diagnostic_points=3,
+        all_replicas=False,
     )
 
     # Legacy string-scalar metadata_json remains decodable.

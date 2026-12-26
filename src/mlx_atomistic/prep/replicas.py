@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
 import json
+import math
 import time
-from dataclasses import dataclass
+import zipfile
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._session.retention import planned_sample_count
+from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.io import (
@@ -32,10 +38,13 @@ from mlx_atomistic.md import (
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import _bounded_metal_md_cache
+from mlx_atomistic.prep._inspect import _read_npy_header
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
     _artifact_from_prepared_system,
     _project_and_rescale_velocities,
+    _protected_prepared_inputs,
+    _validate_output_paths,
     initialize_velocities,
 )
 from mlx_atomistic.prep.schema import PreparedSystem
@@ -52,6 +61,10 @@ ALL_REPLICAS_TRAJECTORY_NAME = "replicas_trajectory.npz"
 PROFILE_JSON_NAME = "performance_profile.json"
 PROFILE_CSV_NAME = "performance_profile.csv"
 REPLICA_WORKFLOW = f"{SOLVATED_LIGAND_RECEPTOR_WORKFLOW}_replicas"
+SELECTED_REPLICA_KIND = "mlx_atomistic.prep_nvt_replicas_selected"
+ALL_REPLICAS_KIND = "mlx_atomistic.prep_nvt_replicas_all"
+ARCHIVE_ROLE_SELECTED = "selected"
+ARCHIVE_ROLE_ALL_REPLICAS = "all_replicas"
 DEFAULT_CONSTRAINT_MAX_ITERATIONS = 40
 
 
@@ -87,6 +100,7 @@ class _BatchedNVTResult:
     selected_potential_energy_by_term: dict[str, mx.array]
     final_state: SimulationState
     target_temperature: float
+    sampled_replica_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -131,31 +145,79 @@ def run_ligand_receptor_replicas(
     restraint_k: float = 10.0,
     constraint_max_iterations: int = DEFAULT_CONSTRAINT_MAX_ITERATIONS,
     diagnostic_interval: int | None = None,
+    retain_sampled_frames: bool | None = None,
+    retain_diagnostics: bool | None = None,
 ) -> ReplicaRunSummary:
     """Run independent copies of the bundled system in one MLX batched loop.
 
     Writes zero files or directories by default. Pass explicit ``out``,
     ``all_replicas_out``, or ``prepared_out`` paths to persist artifacts.
+    When no trajectory output path is requested, frame and diagnostic histories
+    default to bounded non-retaining mode unless explicitly enabled.
     """
 
-    if replicas <= 0:
-        msg = "replicas must be positive"
-        raise ValueError(msg)
-    if selected_replica < 0 or selected_replica >= replicas:
+    replicas = _require_strict_int(replicas, name="replicas", minimum=1)
+    selected_replica = _require_strict_int(
+        selected_replica,
+        name="selected_replica",
+        minimum=0,
+    )
+    if selected_replica >= replicas:
         msg = "selected_replica must be in [0, replicas)"
         raise ValueError(msg)
-    if steps < 0:
-        msg = "steps must be non-negative"
-        raise ValueError(msg)
-    if sample_interval <= 0:
-        msg = "sample_interval must be positive"
-        raise ValueError(msg)
+    steps = _require_strict_int(steps, name="steps", minimum=0)
+    dt = _require_finite_float(dt, name="dt", strictly_positive=True)
+    sample_interval = _require_strict_int(sample_interval, name="sample_interval", minimum=1)
+    temperature = _require_finite_float(temperature, name="temperature", minimum=0.0)
+    friction = _require_finite_float(friction, name="friction", minimum=0.0)
+    seed = _require_strict_int(seed, name="seed")
+    water_count = _require_strict_int(water_count, name="water_count", minimum=0)
+    minimize_steps = _require_strict_int(minimize_steps, name="minimize_steps", minimum=0)
+    equilibration_steps = _require_strict_int(
+        equilibration_steps,
+        name="equilibration_steps",
+        minimum=0,
+    )
+    restraint_k = _require_finite_float(restraint_k, name="restraint_k", minimum=0.0)
+    constraint_max_iterations = _require_strict_int(
+        constraint_max_iterations,
+        name="constraint_max_iterations",
+        minimum=1,
+    )
 
     if diagnostic_interval is None:
         diagnostic_interval = sample_interval
+    diagnostic_interval = _require_strict_int(
+        diagnostic_interval,
+        name="diagnostic_interval",
+        minimum=1,
+    )
 
     trajectory_path = None if out is None else Path(out)
     all_replicas_path = None if all_replicas_out is None else Path(all_replicas_out)
+    outputs = {"out": trajectory_path, "all_replicas_out": all_replicas_path}
+    protected = {}
+    reserved = {}
+    if isinstance(prepared, (str, Path)):
+        source = Path(prepared)
+        base = source.parent if source.is_file() else source
+        protected.update(_protected_prepared_inputs(source, base_dir=base) or {})
+        reserved["prepared"] = base
+    if prepared_out is not None:
+        base = Path(prepared_out)
+        protected.update(_protected_prepared_inputs(base, base_dir=base) or {})
+        reserved["prepared_out"] = base
+    _validate_output_paths(outputs, protected_inputs=protected, reserved_dirs=reserved)
+    has_trajectory_output = trajectory_path is not None or all_replicas_path is not None
+    effective_retain_frames = (
+        has_trajectory_output if retain_sampled_frames is None else bool(retain_sampled_frames)
+    )
+    if has_trajectory_output and not effective_retain_frames:
+        raise ValueError("out and all_replicas_out require retain_sampled_frames=True")
+    effective_retain_diagnostics = (
+        has_trajectory_output if retain_diagnostics is None else bool(retain_diagnostics)
+    )
+    effective_retain_all_replicas = all_replicas_path is not None or trajectory_path is None
     prepared_dir: Path | None = None
     generated_artifact = False
 
@@ -173,6 +235,14 @@ def run_ligand_receptor_replicas(
 
         prepared_dir = Path(prepared)
         prepared_system = load_prepared_system(prepared_dir)
+        _validate_output_paths(
+            outputs,
+            protected_inputs=_protected_prepared_inputs(
+                prepared_dir,
+                base_dir=prepared_dir.parent if prepared_dir.is_file() else prepared_dir,
+                metadata=prepared_system.metadata.to_json_dict(),
+            ),
+        )
         validate_complete_solvated_ligand_receptor_system(prepared_system)
     elif prepared_out is not None:
         prepared_force = force if refresh_prepared is None else bool(refresh_prepared)
@@ -190,24 +260,55 @@ def run_ligand_receptor_replicas(
         validate_complete_solvated_ligand_receptor_system(prepared_system)
         generated_artifact = True
 
-    if trajectory_path is not None and not force:
-        stale = _selected_replica_trajectory_is_stale(
-            trajectory_path,
-            replicas=replicas,
-            selected_replica=selected_replica,
-            steps=steps,
-            dt=dt,
-            sample_interval=sample_interval,
-            water_count=water_count,
-            minimize_steps=minimize_steps,
-            equilibration_steps=equilibration_steps,
-            restraint_k=restraint_k,
-            constraint_max_iterations=constraint_max_iterations,
-            diagnostic_interval=diagnostic_interval,
-        )
-        all_ready = all_replicas_path is None or all_replicas_path.exists()
-        if not stale and all_ready:
-            metadata = _load_trajectory_metadata(trajectory_path)
+    artifact = _artifact_from_prepared_system(prepared_system, require_production=False)
+    normalized_compat = artifact.metadata["compatibility_report"]
+    effective_water_count = _effective_water_count(prepared_system, water_count)
+    prepared_fingerprint = _prepared_system_fingerprint(
+        prepared_system,
+        compatibility_report=normalized_compat,
+    )
+    expected_frames = (
+        _scheduled_sample_count(steps, sample_interval) if effective_retain_frames else 0
+    )
+    expected_diagnostic_points = (
+        _scheduled_sample_count(steps, diagnostic_interval)
+        if effective_retain_diagnostics
+        else 1
+    )
+    cache_entries: list[tuple[Path, bool]] = []
+    if trajectory_path is not None:
+        cache_entries.append((trajectory_path, False))
+    if all_replicas_path is not None:
+        cache_entries.append((all_replicas_path, True))
+    if cache_entries and not force and not bool(refresh_prepared):
+        cached = [
+            _matching_replica_metadata(
+                path,
+                replicas=replicas,
+                selected_replica=selected_replica,
+                atoms_per_replica=prepared_system.atom_count,
+                steps=steps,
+                dt=dt,
+                sample_interval=sample_interval,
+                water_count=effective_water_count,
+                minimize_steps=minimize_steps,
+                equilibration_steps=equilibration_steps,
+                restraint_k=restraint_k,
+                constraint_max_iterations=constraint_max_iterations,
+                diagnostic_interval=diagnostic_interval,
+                temperature=temperature,
+                friction=friction,
+                seed=seed,
+                prepared_fingerprint=prepared_fingerprint,
+                expected_frames=expected_frames,
+                expected_diagnostic_points=expected_diagnostic_points,
+                all_replicas=is_all_replicas,
+            )
+            for path, is_all_replicas in cache_entries
+        ]
+        if all(item is not None for item in cached):
+            metadata = cached[0]
+            assert metadata is not None
             return ReplicaRunSummary(
                 prepared_dir=prepared_dir,
                 selected_trajectory_path=trajectory_path,
@@ -219,7 +320,6 @@ def run_ligand_receptor_replicas(
 
     from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 
-    artifact = _artifact_from_prepared_system(prepared_system, require_production=False)
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
@@ -267,6 +367,9 @@ def run_ligand_receptor_replicas(
             seed=seed + 10_000,
             unit_system=unit_system,
             selected_replica=selected_replica,
+            retain_sampled_frames=False,
+            retain_diagnostics=False,
+            retain_all_replicas=False,
         )
         positions_batch = np.asarray(equilibration.final_state.positions, dtype=np.float32)
         velocities = np.asarray(equilibration.final_state.velocities, dtype=np.float32)
@@ -287,6 +390,9 @@ def run_ligand_receptor_replicas(
         seed=seed + 20_000,
         unit_system=unit_system,
         selected_replica=selected_replica,
+        retain_sampled_frames=effective_retain_frames,
+        retain_diagnostics=effective_retain_diagnostics,
+        retain_all_replicas=effective_retain_all_replicas,
     )
     mx.eval(
         result.sampled_positions,
@@ -296,6 +402,9 @@ def run_ligand_receptor_replicas(
         result.total_energy,
         result.temperature,
         result.constraint_max_error,
+        result.final_state.positions,
+        result.final_state.velocities,
+        result.final_state.forces,
     )
     elapsed_wall_seconds = time.perf_counter() - run_started
 
@@ -313,7 +422,7 @@ def run_ligand_receptor_replicas(
         temperature=temperature,
         friction=friction,
         seed=seed,
-        water_count=water_count,
+        water_count=effective_water_count,
         minimize_steps=minimize_steps,
         equilibration_steps=equilibration_steps,
         restraint_k=restraint_k,
@@ -321,6 +430,9 @@ def run_ligand_receptor_replicas(
         diagnostic_interval=diagnostic_interval,
         elapsed_wall_seconds=elapsed_wall_seconds,
         max_constraint_error_a=max_constraint_error_a,
+        prepared_fingerprint=prepared_fingerprint,
+        frames=int(result.sampled_steps.shape[0]),
+        diagnostic_points=int(result.diagnostic_steps.shape[0]),
     )
     symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
     if trajectory_path is not None:
@@ -581,11 +693,17 @@ def _simulate_batched_nvt(
     seed: int,
     unit_system: MDUnitSystem,
     selected_replica: int,
+    retain_sampled_frames: bool = True,
+    retain_diagnostics: bool = True,
+    retain_all_replicas: bool = True,
 ) -> _BatchedNVTResult:
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
     masses_mx = as_mx_array(masses)
-    replicas = positions.shape[0]
+    replicas = int(positions.shape[0])
+    n_atoms = int(positions.shape[1])
+    retained_replicas = replicas if retain_all_replicas else 1
+    sampled_replica_index = None if retain_all_replicas else selected_replica
     force_evaluator = _make_batched_force_evaluator(
         force_terms,
         cell=cell,
@@ -614,89 +732,105 @@ def _simulate_batched_nvt(
         masses=masses_mx,
         forces=forces,
     )
-    selected_energy_by_term = _selected_energy_by_term(
-        state.positions[selected_replica],
-        force_terms,
-        cell=cell,
-    )
 
-    sampled_positions = [state.positions]
-    sampled_velocities = [state.velocities]
-    sampled_steps = [0]
-    sampled_times = [0.0]
-    diagnostic_steps = [0]
-    diagnostic_times = [0.0]
-    potential_energies = [potential_energy]
-    kinetic_value = _batched_kinetic_energy(
+    sampled_positions: list[mx.array] = []
+    sampled_velocities: list[mx.array] = []
+    sampled_steps: list[int] = []
+    sampled_times: list[float] = []
+    diagnostic_steps: list[int] = []
+    diagnostic_times: list[float] = []
+    potential_energies: list[mx.array] = []
+    kinetic_energies: list[mx.array] = []
+    temperatures: list[mx.array] = []
+    pair_counts: list[mx.array] = []
+    rebuild_counts: list[mx.array] = []
+    constraint_errors: list[mx.array] = []
+    potential_energy_by_term: dict[str, list[mx.array]] = {}
+    running_max_constraint_error = constraint_error
+    pending_eval: list[mx.array] = [
+        state.positions,
         state.velocities,
-        masses_mx,
-        kinetic_energy_scale=kinetic_energy_scale,
-    )
-    kinetic_energies = [kinetic_value]
-    temperatures = [
-        _batched_temperature(
+        state.forces,
+        potential_energy,
+        running_max_constraint_error,
+    ]
+
+    if retain_sampled_frames:
+        sampled_positions.append(
+            _select_sampled_slice(
+                state.positions,
+                selected_replica=selected_replica,
+                retain_all_replicas=retain_all_replicas,
+            )
+        )
+        sampled_velocities.append(
+            _select_sampled_slice(
+                state.velocities,
+                selected_replica=selected_replica,
+                retain_all_replicas=retain_all_replicas,
+            )
+        )
+        sampled_steps.append(0)
+        sampled_times.append(0.0)
+        pending_eval.extend((sampled_positions[-1], sampled_velocities[-1]))
+
+    def _record_diagnostic_snapshot(
+        step_value: int,
+        time_value: float,
+        pot_energy: mx.array,
+        step_constraint_error: mx.array,
+    ) -> None:
+        kinetic_value = _batched_kinetic_energy(
+            state.velocities,
+            masses_mx,
+            kinetic_energy_scale=kinetic_energy_scale,
+        )
+        temp_value = _batched_temperature(
             kinetic_value,
             dof=temperature_dof,
             boltzmann_constant=boltzmann_constant,
         )
-    ]
-    pair_counts = [
-        mx.full((replicas,), _dense_pair_count(state.positions[0]), dtype=mx.int32)
-    ]
-    rebuild_counts = [mx.zeros((replicas,), dtype=mx.int32)]
-    constraint_errors = [constraint_error]
-    potential_energy_by_term = {
-        name: [energy] for name, energy in selected_energy_by_term.items()
-    }
-    pending_eval: list[mx.array] = [
-        state.positions,
-        state.velocities,
-        potential_energy,
-        *selected_energy_by_term.values(),
-        kinetic_value,
-        temperatures[-1],
-        pair_counts[-1],
-        rebuild_counts[-1],
-        constraint_error,
-    ]
+        pair_count_value = mx.full(
+            (replicas,),
+            _dense_pair_count(state.positions[0]),
+            dtype=mx.int32,
+        )
+        rebuild_count_value = mx.zeros((replicas,), dtype=mx.int32)
+        diagnostic_steps.append(step_value)
+        diagnostic_times.append(time_value)
+        potential_energies.append(pot_energy)
+        kinetic_energies.append(kinetic_value)
+        temperatures.append(temp_value)
+        pair_counts.append(pair_count_value)
+        rebuild_counts.append(rebuild_count_value)
+        constraint_errors.append(step_constraint_error)
+        pending_eval.extend((
+            pot_energy, kinetic_value, temp_value, pair_count_value,
+            rebuild_count_value, step_constraint_error,
+        ))
+        if retain_diagnostics:
+            components = _selected_energy_by_term(
+                state.positions[selected_replica], force_terms, cell=cell
+            )
+            for name, energy in components.items():
+                potential_energy_by_term.setdefault(name, []).append(energy)
+                pending_eval.append(energy)
 
-    key = mx.random.key(seed)
-    velocity_decay = float(np.exp(-friction * dt))
-    noise_scale = float(
-        np.sqrt(
-            (1.0 - velocity_decay * velocity_decay)
-            * temperature
-            * boltzmann_constant
-            / kinetic_energy_scale
+    if retain_diagnostics or steps == 0:
+        _record_diagnostic_snapshot(0, 0.0, potential_energy, running_max_constraint_error)
+
+    if steps > 0:
+        key = mx.random.key(seed)
+        velocity_decay = float(np.exp(-friction * dt))
+        noise_scale = float(
+            np.sqrt(
+                (1.0 - velocity_decay * velocity_decay)
+                * temperature
+                * boltzmann_constant
+                / kinetic_energy_scale
+            )
         )
-    )
-    thermal_scale = noise_scale / mx.sqrt(masses_mx)[None, :, None]
-    stepper = _make_batched_baoab_stepper(
-        force_evaluator=force_evaluator,
-        constrain_step=constrain_step,
-        project_velocities=project_velocities,
-        cell=cell,
-        masses=masses_mx,
-        force_to_acceleration_scale=force_to_acceleration_scale,
-        dt=dt,
-        velocity_decay=velocity_decay,
-        thermal_scale=thermal_scale,
-        constraints=constraints,
-        compile_stepper=True,
-    )
-    try:
-        trial_positions, trial_velocities, trial_forces, trial_energy, trial_error, trial_key = (
-            stepper(state.positions, state.velocities, state.forces, key)
-        )
-        mx.eval(
-            trial_positions,
-            trial_velocities,
-            trial_forces,
-            trial_energy,
-            trial_error,
-            trial_key,
-        )
-    except Exception:
+        thermal_scale = noise_scale / mx.sqrt(masses_mx)[None, :, None]
         stepper = _make_batched_baoab_stepper(
             force_evaluator=force_evaluator,
             constrain_step=constrain_step,
@@ -708,92 +842,134 @@ def _simulate_batched_nvt(
             velocity_decay=velocity_decay,
             thermal_scale=thermal_scale,
             constraints=constraints,
-            compile_stepper=False,
+            compile_stepper=True,
         )
-
-    for step in range(1, steps + 1):
-        next_positions, next_velocities, next_forces, potential_energy, constraint_error, key = (
-            stepper(state.positions, state.velocities, state.forces, key)
-        )
-
-        state = SimulationState(
-            positions=next_positions,
-            velocities=next_velocities,
-            masses=masses_mx,
-            forces=next_forces,
-            step=step,
-            time=step * dt,
-        )
-
-        if step % sample_interval == 0 or step == steps:
-            sampled_positions.append(state.positions)
-            sampled_velocities.append(state.velocities)
-            sampled_steps.append(step)
-            sampled_times.append(state.time)
-            pending_eval.extend((state.positions, state.velocities))
-        if step % diagnostic_interval == 0 or step == steps:
-            diagnostic_steps.append(step)
-            diagnostic_times.append(state.time)
-            potential_energies.append(potential_energy)
-            selected_energy_by_term = _selected_energy_by_term(
-                state.positions[selected_replica],
-                force_terms,
+        try:
+            first_step = stepper(state.positions, state.velocities, state.forces, key)
+            mx.eval(*first_step)
+        except (RuntimeError, ValueError, TypeError, NotImplementedError):
+            first_step = None
+            stepper = _make_batched_baoab_stepper(
+                force_evaluator=force_evaluator,
+                constrain_step=constrain_step,
+                project_velocities=project_velocities,
                 cell=cell,
+                masses=masses_mx,
+                force_to_acceleration_scale=force_to_acceleration_scale,
+                dt=dt,
+                velocity_decay=velocity_decay,
+                thermal_scale=thermal_scale,
+                constraints=constraints,
+                compile_stepper=False,
             )
-            for name, energy in selected_energy_by_term.items():
-                potential_energy_by_term[name].append(energy)
-            kinetic_value = _batched_kinetic_energy(
-                state.velocities,
-                masses_mx,
-                kinetic_energy_scale=kinetic_energy_scale,
-            )
-            kinetic_energies.append(kinetic_value)
-            temperatures.append(
-                _batched_temperature(
-                    kinetic_value,
-                    dof=temperature_dof,
-                    boltzmann_constant=boltzmann_constant,
-                )
-            )
-            pair_counts.append(
-                mx.full((replicas,), _dense_pair_count(state.positions[0]), dtype=mx.int32)
-            )
-            rebuild_counts.append(mx.zeros((replicas,), dtype=mx.int32))
-            constraint_errors.append(constraint_error)
-            pending_eval.extend(
-                (
-                    potential_energy,
-                    *selected_energy_by_term.values(),
-                    kinetic_value,
-                    temperatures[-1],
-                    pair_counts[-1],
-                    rebuild_counts[-1],
-                    constraint_error,
-                )
-            )
-        if step % 25 == 0 or step == steps:
-            mx.eval(
-                state.positions,
-                state.velocities,
-                state.forces,
+
+        for step in range(1, steps + 1):
+            (
+                next_positions,
+                next_velocities,
+                next_forces,
                 potential_energy,
-                *pending_eval,
+                constraint_error,
+                key,
+            ) = (
+                first_step
+                if first_step is not None
+                else stepper(state.positions, state.velocities, state.forces, key)
             )
-            pending_eval.clear()
+            first_step = None
+
+            state = SimulationState(
+                positions=next_positions,
+                velocities=next_velocities,
+                masses=masses_mx,
+                forces=next_forces,
+                step=step,
+                time=step * dt,
+            )
+
+            if retain_sampled_frames and (step % sample_interval == 0 or step == steps):
+                sampled_positions.append(
+                    _select_sampled_slice(
+                        state.positions,
+                        selected_replica=selected_replica,
+                        retain_all_replicas=retain_all_replicas,
+                    )
+                )
+                sampled_velocities.append(
+                    _select_sampled_slice(
+                        state.velocities,
+                        selected_replica=selected_replica,
+                        retain_all_replicas=retain_all_replicas,
+                    )
+                )
+                sampled_steps.append(step)
+                sampled_times.append(state.time)
+                pending_eval.extend((sampled_positions[-1], sampled_velocities[-1]))
+            if step % diagnostic_interval == 0 or step == steps:
+                if retain_diagnostics:
+                    _record_diagnostic_snapshot(
+                        step,
+                        state.time,
+                        potential_energy,
+                        constraint_error,
+                    )
+                else:
+                    running_max_constraint_error = mx.maximum(
+                        running_max_constraint_error,
+                        constraint_error,
+                    )
+                    if step == steps:
+                        _record_diagnostic_snapshot(
+                            step,
+                            state.time,
+                            potential_energy,
+                            running_max_constraint_error,
+                        )
+            if step % 25 == 0 or step == steps:
+                mx.eval(
+                    state.positions,
+                    state.velocities,
+                    state.forces,
+                    potential_energy,
+                    running_max_constraint_error,
+                    key,
+                    *pending_eval,
+                )
+                pending_eval.clear()
 
     if pending_eval:
         mx.eval(*pending_eval)
         pending_eval.clear()
 
+    sampled_positions_series = (
+        mx.stack(sampled_positions)
+        if sampled_positions
+        else mx.zeros((0, retained_replicas, n_atoms, 3), dtype=positions.dtype)
+    )
+    sampled_velocities_series = (
+        mx.stack(sampled_velocities)
+        if sampled_velocities
+        else mx.zeros((0, retained_replicas, n_atoms, 3), dtype=velocities.dtype)
+    )
+    sampled_steps_series = (
+        mx.array(sampled_steps, dtype=mx.int32)
+        if sampled_steps
+        else mx.zeros((0,), dtype=mx.int32)
+    )
+    sampled_time_series = (
+        mx.array(sampled_times, dtype=positions.dtype)
+        if sampled_times
+        else mx.zeros((0,), dtype=positions.dtype)
+    )
     potential_energy_series = mx.stack(potential_energies)
     kinetic_energy_series = mx.stack(kinetic_energies)
     return _BatchedNVTResult(
-        sampled_positions=mx.stack(sampled_positions),
-        sampled_velocities=mx.stack(sampled_velocities),
-        sampled_steps=mx.array(sampled_steps, dtype=mx.int32),
-        sampled_time=mx.array(sampled_times),
+        sampled_positions=sampled_positions_series,
+        sampled_velocities=sampled_velocities_series,
+        sampled_steps=sampled_steps_series,
+        sampled_time=sampled_time_series,
         diagnostic_steps=mx.array(diagnostic_steps, dtype=mx.int32),
-        diagnostic_time=mx.array(diagnostic_times),
+        diagnostic_time=mx.array(diagnostic_times, dtype=positions.dtype),
         potential_energy=potential_energy_series,
         kinetic_energy=kinetic_energy_series,
         total_energy=potential_energy_series + kinetic_energy_series,
@@ -806,6 +982,7 @@ def _simulate_batched_nvt(
         },
         final_state=state,
         target_temperature=temperature,
+        sampled_replica_index=sampled_replica_index,
     )
 
 
@@ -1027,13 +1204,178 @@ def _zero_constraint_error_batch(positions: mx.array) -> mx.array:
     return mx.sum(positions[:, :, 0] * 0.0, axis=1)
 
 
+def _require_strict_int(
+    value: object,
+    *,
+    name: str,
+    minimum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be an integer"
+        raise ValueError(msg)
+    result = int(value)
+    if minimum is not None and result < minimum:
+        bound = "positive" if minimum == 1 else f">= {minimum}"
+        msg = f"{name} must be {bound}"
+        raise ValueError(msg)
+    return result
+
+
+def _require_finite_float(
+    value: object,
+    *,
+    name: str,
+    minimum: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        msg = f"{name} must be a finite number"
+        raise ValueError(msg)
+    result = float(value)
+    if not math.isfinite(result):
+        msg = f"{name} must be finite"
+        raise ValueError(msg)
+    if strictly_positive and result <= 0.0:
+        msg = f"{name} must be positive"
+        raise ValueError(msg)
+    if minimum is not None and result < minimum:
+        msg = f"{name} must be >= {minimum}"
+        raise ValueError(msg)
+    return result
+
+
+def _strict_int_equals(raw: object, expected: int) -> bool:
+    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+        return False
+    return int(raw) == expected
+
+
+def _strict_float_equals(raw: object, expected: float) -> bool:
+    # The writer stores round-trippable JSON numbers. Distinct input values
+    # describe distinct requests, even for very small integration time steps.
+    return type(raw) in (float, int) and raw == expected and math.isfinite(expected)
+
+
+def _select_sampled_slice(
+    array: mx.array,
+    *,
+    selected_replica: int,
+    retain_all_replicas: bool,
+) -> mx.array:
+    """Return all replicas or a standalone 1-replica copy for the selected replica."""
+
+    if retain_all_replicas:
+        return array
+    index = mx.array([selected_replica], dtype=mx.int32)
+    return mx.take(array, index, axis=0)
+
+
+def _scheduled_sample_count(steps: int, interval: int) -> int:
+    return planned_sample_count(0, steps, interval, include_initial=True, include_final=True)
+
+
+def _effective_water_count(prepared: PreparedSystem, fallback_water_count: int) -> int:
+    """Return the actual water count of a PreparedSystem from arrays or metadata."""
+
+    water_mask = np.asarray(prepared.water_mask, dtype=bool)
+    if water_mask.size > 0:
+        if not np.any(water_mask):
+            return 0
+        chain_ids = np.asarray(prepared.chain_ids, dtype=str)[water_mask]
+        residue_ids = np.asarray(prepared.residue_ids, dtype=np.int64)[water_mask]
+        return len(set(zip(chain_ids.tolist(), residue_ids.tolist(), strict=True)))
+    selections_water = prepared.metadata.selections.get("water_count")
+    if selections_water is not None:
+        return int(selections_water)
+    source_water = prepared.metadata.source.get("water_count")
+    if source_water is not None:
+        return int(source_water)
+    return int(fallback_water_count)
+
+
+def _prepared_system_fingerprint(
+    prepared: PreparedSystem,
+    *,
+    compatibility_report: dict[str, Any] | None = None,
+) -> str:
+    """Return a deterministic SHA-256 hex digest over PreparedSystem inputs."""
+
+    array_fields = sorted(
+        (field_info for field_info in fields(prepared) if field_info.name != "metadata"),
+        key=lambda field_info: field_info.name,
+    )
+    arrays = {item.name: np.asarray(getattr(prepared, item.name)) for item in array_fields}
+    normalized_report = (
+        normalize_compatibility_report(
+            prepared.metadata.compatibility_report,
+            source=prepared.metadata.source,
+            parameter_source=prepared.metadata.parameter_source,
+            arrays=arrays,
+        )
+        if compatibility_report is None
+        else dict(compatibility_report)
+    )
+
+    digest = hashlib.sha256()
+    meta_payload = {
+        "artifact_version": int(prepared.metadata.artifact_version),
+        "parameter_source": str(prepared.metadata.parameter_source),
+        "units": dict(prepared.metadata.units),
+        "pme_config": dict(prepared.metadata.pme_config),
+        "protocol_metadata": dict(prepared.metadata.protocol_metadata),
+        "compatibility_report": normalized_report,
+    }
+    meta_bytes = json.dumps(meta_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest.update(b"metadata:")
+    digest.update(len(meta_bytes).to_bytes(8, "little"))
+    digest.update(meta_bytes)
+
+    for item in array_fields:
+        arr = arrays[item.name]
+        header = f"{item.name}:{arr.shape}:".encode()
+        digest.update(header)
+        if arr.dtype.kind in {"U", "S", "O"}:
+            encoded = json.dumps(
+                [str(entry) for entry in arr.ravel().tolist()],
+                separators=(",", ":"),
+            ).encode("utf-8")
+            digest.update(b"str:")
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+        else:
+            canonical = np.ascontiguousarray(
+                arr.astype(arr.dtype.newbyteorder("<"), copy=False)
+            )
+            digest.update(canonical.dtype.str.encode("utf-8"))
+            digest.update(b":")
+            if canonical.size:
+                raw_view = memoryview(canonical).cast("B")
+                digest.update(len(raw_view).to_bytes(8, "little"))
+                digest.update(raw_view)
+            else:
+                digest.update((0).to_bytes(8, "little"))
+    return digest.hexdigest()
+
+
 def _select_replica_result(
     result: _BatchedNVTResult,
     selected_replica: int,
 ) -> _SelectedReplicaResult:
+    if result.sampled_replica_index is not None:
+        if result.sampled_replica_index != selected_replica:
+            msg = (
+                f"batched result only retained sampled frames for replica "
+                f"{result.sampled_replica_index}, cannot select replica {selected_replica}"
+            )
+            raise ValueError(msg)
+        sampled_positions = result.sampled_positions[:, 0]
+        sampled_velocities = result.sampled_velocities[:, 0]
+    else:
+        sampled_positions = result.sampled_positions[:, selected_replica]
+        sampled_velocities = result.sampled_velocities[:, selected_replica]
     return _SelectedReplicaResult(
-        sampled_positions=result.sampled_positions[:, selected_replica],
-        sampled_velocities=result.sampled_velocities[:, selected_replica],
+        sampled_positions=sampled_positions,
+        sampled_velocities=sampled_velocities,
         sampled_steps=result.sampled_steps,
         sampled_time=result.sampled_time,
         diagnostic_steps=result.diagnostic_steps,
@@ -1077,22 +1419,35 @@ def _replica_metadata(
     diagnostic_interval: int,
     elapsed_wall_seconds: float,
     max_constraint_error_a: float | None = None,
+    prepared_fingerprint: str | None = None,
+    frames: int | None = None,
+    diagnostic_points: int | None = None,
 ) -> dict[str, Any]:
     atoms_per_replica = prepared.atom_count
-    frames = steps // sample_interval + 1
-    if steps % sample_interval != 0:
-        frames += 1
-    diagnostic_points = steps // diagnostic_interval + 1
-    if steps % diagnostic_interval != 0:
-        diagnostic_points += 1
+    resolved_frames = (
+        _scheduled_sample_count(steps, sample_interval) if frames is None else int(frames)
+    )
+    resolved_diagnostic_points = (
+        _scheduled_sample_count(steps, diagnostic_interval)
+        if diagnostic_points is None
+        else int(diagnostic_points)
+    )
+    resolved_water_count = _effective_water_count(prepared, water_count)
+    resolved_fingerprint = (
+        _prepared_system_fingerprint(prepared)
+        if prepared_fingerprint is None
+        else str(prepared_fingerprint)
+    )
     return {
-        "kind": "mlx_atomistic.prep_nvt_replicas_selected",
+        "kind": SELECTED_REPLICA_KIND,
+        "archive_role": ARCHIVE_ROLE_SELECTED,
         "engine": "mlx_atomistic",
         "source": "mlx_atomistic",
         "workflow": REPLICA_WORKFLOW,
         "base_workflow": SOLVATED_LIGAND_RECEPTOR_WORKFLOW,
         "dataset_id": "t4l-benzene-solvated-short-range-mlx",
         "prepared_artifact_version": prepared.metadata.artifact_version,
+        "prepared_fingerprint": resolved_fingerprint,
         "parameter_source": prepared.metadata.parameter_source,
         "production_force_field": bool(
             prepared.metadata.compatibility_report.get("production_force_field", False)
@@ -1102,15 +1457,15 @@ def _replica_metadata(
         "atoms_per_replica": atoms_per_replica,
         "gpu_visible_atoms": atoms_per_replica * replicas,
         "gpu_visible_dense_pair_slots": atoms_per_replica * atoms_per_replica * replicas,
-        "frames": frames,
-        "diagnostic_points": diagnostic_points,
+        "frames": resolved_frames,
+        "diagnostic_points": resolved_diagnostic_points,
         "dt": dt,
         "steps": steps,
         "sample_interval": sample_interval,
         "temperature": temperature,
         "friction": friction,
         "seed": seed,
-        "water_count": water_count,
+        "water_count": resolved_water_count,
         "ion_count": int(np.count_nonzero(prepared.ion_mask)),
         "restraint_k": restraint_k,
         "minimize_steps": minimize_steps,
@@ -1140,22 +1495,39 @@ def _replica_metadata(
         "npt_barostat": False,
         "runtime_note": (
             "Batched independent MLX NVT replicas of the same solvated "
-            "ligand-receptor system. The selected replica is saved as trajectory.npz "
-            "for notebook visualization."
+            "ligand-receptor system. Trajectory output is opt-in."
         ),
         "warnings": prepared.metadata.warnings,
     }
 
 
 def _save_all_replicas_trajectory(
-    path: Path,
+    path: Path | BinaryIO,
     result: _BatchedNVTResult,
     *,
     symbols: tuple[str, ...],
     cell: Cell | None,
     metadata: dict[str, Any],
 ) -> None:
-    cell_array = np.asarray([] if cell is None else np.asarray(cell.lengths), dtype=np.float32)
+    if (
+        result.sampled_replica_index is not None
+        and int(result.final_state.positions.shape[0]) > 1
+    ):
+        msg = "cannot save all-replicas trajectory from a selected-replica-only result"
+        raise ValueError(msg)
+    if cell is None:
+        cell_array = np.asarray([], dtype=np.float32)
+    else:
+        matrix = np.asarray(cell.matrix, dtype=np.float32)
+        if np.array_equal(matrix, np.diag(np.diag(matrix))):
+            cell_array = np.diag(matrix).copy()
+        else:
+            cell_array = matrix.copy()
+    all_metadata = {
+        **metadata,
+        "kind": ALL_REPLICAS_KIND,
+        "archive_role": ARCHIVE_ROLE_ALL_REPLICAS,
+    }
     payload = {
         "sampled_positions": np.asarray(result.sampled_positions),
         "sampled_velocities": np.asarray(result.sampled_velocities),
@@ -1172,16 +1544,70 @@ def _save_all_replicas_trajectory(
         "constraint_max_error": np.asarray(result.constraint_max_error),
         "symbols": np.asarray(list(symbols), dtype=str),
         "cell": cell_array,
-        "metadata_json": _encode_npz_json(metadata),
+        "metadata_json": _encode_npz_json(all_metadata),
     }
-    _atomic_savez_compressed(path, payload)
+    if hasattr(path, "write"):
+        np.savez_compressed(path, **payload)
+    else:
+        _atomic_savez_compressed(Path(path), payload)
 
 
-def _selected_replica_trajectory_is_stale(
+def _load_trajectory_metadata_and_shape(
+    source: Path | io.BytesIO,
+) -> tuple[dict[str, Any], tuple[int, ...]]:
+    """Validate the archive layout without decompressing any coordinate series."""
+    with zipfile.ZipFile(source, "r") as archive:
+        info = archive.getinfo("metadata_json.npy")
+        if info.file_size > 1 << 20:
+            raise ValueError("oversized replica metadata")
+        with archive.open(info) as stream:
+            header = _read_npy_header(stream, member=info.filename, file_size=info.file_size)
+            if header.dtype != np.uint8 or len(header.shape) != 1:
+                raise ValueError("expected byte-encoded replica metadata")
+            metadata = json.loads(stream.read(header.payload_bytes))
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid replica metadata")
+        shapes = {}
+        for name, kind in (
+            ("sampled_positions", "f"), ("sampled_velocities", "f"),
+            ("sampled_steps", "iu"), ("sampled_time", "f"),
+            ("diagnostic_steps", "iu"), ("diagnostic_time", "f"),
+            ("potential_energy", "f"), ("kinetic_energy", "f"),
+            ("total_energy", "f"), ("temperature", "f"),
+            ("pair_count", "iu"), ("rebuild_count", "iu"), ("constraint_max_error", "f"),
+        ):
+            info = archive.getinfo(f"{name}.npy")
+            with archive.open(info) as stream:
+                header = _read_npy_header(stream, member=info.filename, file_size=info.file_size)
+            if header.dtype.kind not in kind:
+                raise ValueError(f"invalid {name} dtype")
+            shapes[name] = header.shape
+        shape = shapes["sampled_positions"]
+        if (
+            len(shape) not in (3, 4)
+            or shapes["sampled_velocities"] != shape
+            or shapes["sampled_steps"] != shape[:1]
+            or shapes["sampled_time"] != shape[:1]
+            or shapes["diagnostic_steps"] != (metadata.get("diagnostic_points"),)
+            or shapes["diagnostic_time"] != shapes["diagnostic_steps"]
+            or any(
+                shapes[key] != shapes["diagnostic_steps"] + shape[1:-2]
+                for key in (
+                    "potential_energy", "kinetic_energy", "total_energy", "temperature",
+                    "pair_count", "rebuild_count", "constraint_max_error",
+                )
+            )
+        ):
+            raise ValueError("inconsistent replica trajectory columns")
+    return metadata, shape
+
+
+def _matching_replica_metadata(
     path: Path,
     *,
     replicas: int,
     selected_replica: int,
+    atoms_per_replica: int,
     steps: int,
     dt: float,
     sample_interval: int,
@@ -1190,30 +1616,62 @@ def _selected_replica_trajectory_is_stale(
     equilibration_steps: int,
     restraint_k: float,
     constraint_max_iterations: int,
-    diagnostic_interval: int | None,
-) -> bool:
+    diagnostic_interval: int,
+    temperature: float,
+    friction: float,
+    seed: int,
+    prepared_fingerprint: str,
+    expected_frames: int,
+    expected_diagnostic_points: int,
+    all_replicas: bool,
+) -> dict[str, Any] | None:
     if not path.exists():
-        return True
+        return None
     try:
-        metadata = _load_trajectory_metadata(path)
-    except Exception:
-        return True
-    return not (
+        metadata, sampled_positions_shape = _load_trajectory_metadata_and_shape(path)
+    except (OSError, EOFError, KeyError, ValueError, TypeError, zipfile.BadZipFile):
+        return None
+    expected_kind = ALL_REPLICAS_KIND if all_replicas else SELECTED_REPLICA_KIND
+    expected_role = ARCHIVE_ROLE_ALL_REPLICAS if all_replicas else ARCHIVE_ROLE_SELECTED
+    expected_shape = (
+        (int(expected_frames), int(replicas), int(atoms_per_replica), 3)
+        if all_replicas
+        else (int(expected_frames), int(atoms_per_replica), 3)
+    )
+    if sampled_positions_shape != expected_shape:
+        return None
+    if not isinstance(prepared_fingerprint, str) or not prepared_fingerprint:
+        return None
+    meta_fingerprint = metadata.get("prepared_fingerprint")
+    if not isinstance(meta_fingerprint, str) or meta_fingerprint != prepared_fingerprint:
+        return None
+    matches = (
         metadata.get("source") == "mlx_atomistic"
         and metadata.get("workflow") == REPLICA_WORKFLOW
-        and int(metadata.get("replicas", -1)) == replicas
-        and int(metadata.get("selected_replica", -1)) == selected_replica
-        and int(metadata.get("steps", -1)) == steps
-        and abs(float(metadata.get("dt", -1.0)) - dt) < 1e-12
-        and int(metadata.get("sample_interval", -1)) == sample_interval
-        and int(metadata.get("water_count", -1)) == water_count
-        and int(metadata.get("minimize_steps", -1)) == minimize_steps
-        and int(metadata.get("equilibration_steps", -1)) == equilibration_steps
-        and abs(float(metadata.get("restraint_k", -1.0)) - restraint_k) < 1e-12
-        and int(metadata.get("constraint_max_iterations", -1)) == constraint_max_iterations
-        and int(metadata.get("diagnostic_interval", -1))
-        == int(sample_interval if diagnostic_interval is None else diagnostic_interval)
+        and metadata.get("kind") == expected_kind
+        and metadata.get("archive_role") == expected_role
+        and _strict_int_equals(metadata.get("replicas"), replicas)
+        and _strict_int_equals(metadata.get("selected_replica"), selected_replica)
+        and _strict_int_equals(metadata.get("atoms_per_replica"), atoms_per_replica)
+        and _strict_int_equals(metadata.get("steps"), steps)
+        and _strict_float_equals(metadata.get("dt"), dt)
+        and _strict_int_equals(metadata.get("sample_interval"), sample_interval)
+        and _strict_int_equals(metadata.get("water_count"), water_count)
+        and _strict_int_equals(metadata.get("minimize_steps"), minimize_steps)
+        and _strict_int_equals(metadata.get("equilibration_steps"), equilibration_steps)
+        and _strict_float_equals(metadata.get("restraint_k"), restraint_k)
+        and _strict_int_equals(
+            metadata.get("constraint_max_iterations"),
+            constraint_max_iterations,
+        )
+        and _strict_int_equals(metadata.get("diagnostic_interval"), diagnostic_interval)
+        and _strict_float_equals(metadata.get("temperature"), temperature)
+        and _strict_float_equals(metadata.get("friction"), friction)
+        and _strict_int_equals(metadata.get("seed"), seed)
+        and _strict_int_equals(metadata.get("frames"), expected_frames)
+        and _strict_int_equals(metadata.get("diagnostic_points"), expected_diagnostic_points)
     )
+    return metadata if matches else None
 
 
 def _load_trajectory_metadata(path: Path) -> dict[str, Any]:
