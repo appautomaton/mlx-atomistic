@@ -213,19 +213,19 @@ class Simulation:
         cls,
         checkpoint: SimulationCheckpoint,
         *,
-        force_terms: ForceTerm | Sequence[ForceTerm] | None = None,
+        force_terms: ForceTerm | Sequence[ForceTerm],
         thermostat: Thermostat | None = None,
         constraints: DistanceConstraints | None = None,
         neighbor_manager: NeighborListManager | None = None,
-        dt: float = 0.001,
-        sample_interval: int = 10,
+        dt: float | None = None,
+        sample_interval: int | None = None,
         diagnostic_interval: int | None = None,
-        evaluation_interval: int = 25,
-        block_size: int = 1,
-        pressure_diagnostics: bool = False,
+        evaluation_interval: int | None = None,
+        block_size: int | None = None,
+        pressure_diagnostics: bool | None = None,
         center_of_mass_motion_interval: int | None = None,
-        wrap_positions: bool = True,
-        compile_force_evaluator: bool = False,
+        wrap_positions: bool | None = None,
+        compile_force_evaluator: bool | None = None,
         unit_system: MDUnitSystem | None = None,
         virtual_sites: VirtualSiteManager | None = None,
         symbols: Sequence[str] | None = None,
@@ -234,40 +234,124 @@ class Simulation:
     ) -> Simulation:
         """Create a live ``Simulation`` resumed from an in-memory ``SimulationCheckpoint``.
 
+        Persisted integration settings (``dt``, intervals, ``block_size``,
+        ``wrap_positions``, ``pressure_diagnostics``, and
+        ``center_of_mass_motion_interval``) are restored from
+        ``checkpoint.metadata["session"]`` and validated against explicit
+        overrides. ``force_terms`` is required and verified against the
+        checkpoint's force-term identity.
+
         Args:
             checkpoint: Scientific checkpoint state to resume from.
             force_terms: Force term or sequence of force terms matching the
-                checkpoint. Defaults to `LennardJonesPotential`.
+                checkpoint (required; no implicit default is substituted).
             thermostat: Optional thermostat override. Defaults to restoring from
                 ``checkpoint.thermostat``.
-            constraints: Optional distance constraints. Defaults to ``None``.
+            constraints: Optional distance constraints matching the checkpoint.
+                Defaults to ``None``.
             neighbor_manager: Optional `NeighborListManager` to restore neighbor
                 reference state into. Defaults to ``None``.
-            dt: Integration timestep. Defaults to ``0.001``.
-            sample_interval: Default sampling stride in steps. Defaults to ``10``.
-            diagnostic_interval: Default diagnostic stride in steps. Defaults to
-                ``sample_interval``.
-            evaluation_interval: MLX graph materialization cadence. Defaults to ``25``.
-            block_size: Compiled Langevin block size when eligible. Defaults to ``1``.
-            pressure_diagnostics: Enable configurational virial and pressure
-                diagnostics when ``True``. Defaults to ``False``.
-            center_of_mass_motion_interval: Optional COM drift removal cadence.
+            dt: Optional timestep check. Defaults to the checkpoint's recorded
+                ``dt`` (or ``0.001`` if absent in legacy checkpoints).
+            sample_interval: Optional sampling stride. Defaults to the
+                checkpoint's recorded stride.
+            diagnostic_interval: Optional diagnostic stride. Defaults to the
+                checkpoint's recorded stride.
+            evaluation_interval: Optional MLX graph evaluation cadence. Defaults
+                to the checkpoint's recorded cadence.
+            block_size: Optional compiled Langevin block size. Defaults to the
+                checkpoint's recorded block size.
+            pressure_diagnostics: Optional pressure-diagnostics flag. Defaults to
+                the checkpoint's recorded setting.
+            center_of_mass_motion_interval: Optional COM motion removal cadence.
+                Defaults to the checkpoint's recorded cadence.
+            wrap_positions: Optional periodic wrapping flag. Defaults to the
+                checkpoint's recorded setting.
+            compile_force_evaluator: Optional force-compilation flag. Defaults to
+                the checkpoint's recorded setting.
+            unit_system: Optional `MDUnitSystem` matching the checkpoint.
                 Defaults to ``None``.
-            wrap_positions: Wrap coordinates into the periodic cell when ``True``.
-                Defaults to ``True``.
-            compile_force_evaluator: Compile force evaluation when eligible.
-                Defaults to ``False``.
-            unit_system: Optional `MDUnitSystem`. Defaults to ``None``.
-            virtual_sites: Optional `VirtualSiteManager`. Defaults to ``None``.
+            virtual_sites: Optional `VirtualSiteManager` matching the checkpoint.
+                Defaults to ``None``.
             symbols: Optional element symbols used for exports. Defaults to ``None``.
             retention: Explicit `RetentionPolicy`. Defaults to
                 ``RetentionPolicy.none()``.
             sinks: Optional initial streaming `RuntimeReporter` callbacks.
 
         Returns:
-            A resumed `Simulation` whose next `run` continues strictly from
-            ``checkpoint.step + 1`` with O(1) PRNG key restoration when present.
+            A resumed `Simulation` whose next `run` continues from the exact
+            scientific state with O(1) PRNG key restoration when present.
+
+        Raises:
+            ValueError: If ``force_terms``, ``constraints``, ``unit_system``,
+                ``virtual_sites``, or explicit integration settings conflict
+                with the checkpoint.
         """
+
+        session_meta = dict(checkpoint.metadata.get("session") or {})
+
+        recorded_dt = session_meta.get("dt", checkpoint.metadata.get("dt"))
+        if dt is None:
+            resolved_dt = 0.001 if recorded_dt is None else float(recorded_dt)
+        else:
+            if recorded_dt is not None and not np.isclose(
+                float(dt), float(recorded_dt), rtol=1e-8, atol=1e-12
+            ):
+                msg = (
+                    f"requested dt={dt} does not match checkpoint dt={recorded_dt}"
+                )
+                raise ValueError(msg)
+            resolved_dt = float(dt)
+
+        resolved_sample = (
+            int(session_meta.get("sample_interval", 10))
+            if sample_interval is None
+            else int(sample_interval)
+        )
+        resolved_diag = (
+            int(session_meta.get("diagnostic_interval", resolved_sample))
+            if diagnostic_interval is None
+            else int(diagnostic_interval)
+        )
+        resolved_eval = (
+            int(session_meta.get("evaluation_interval", 25))
+            if evaluation_interval is None
+            else int(evaluation_interval)
+        )
+        resolved_block = (
+            int(session_meta.get("block_size", 1))
+            if block_size is None
+            else int(block_size)
+        )
+        resolved_pressure = (
+            bool(session_meta.get("pressure_diagnostics", False))
+            if pressure_diagnostics is None
+            else bool(pressure_diagnostics)
+        )
+        resolved_cmm = (
+            session_meta.get("center_of_mass_motion_interval")
+            if center_of_mass_motion_interval is None
+            else center_of_mass_motion_interval
+        )
+        if wrap_positions is None:
+            resolved_wrap = bool(session_meta.get("wrap_positions", True))
+        else:
+            if "wrap_positions" in session_meta and bool(wrap_positions) != bool(
+                session_meta["wrap_positions"]
+            ):
+                msg = "requested wrap_positions does not match checkpoint wrap_positions"
+                raise ValueError(msg)
+            resolved_wrap = bool(wrap_positions)
+        resolved_compile = (
+            bool(session_meta.get("compile_force_evaluator", False))
+            if compile_force_evaluator is None
+            else bool(compile_force_evaluator)
+        )
+        resolved_symbols = (
+            symbols
+            if symbols is not None
+            else session_meta.get("symbols")
+        )
 
         carry = NVTHotCarry.from_checkpoint(
             checkpoint,
@@ -277,20 +361,20 @@ class Simulation:
             neighbor_manager=neighbor_manager,
             unit_system=unit_system,
             virtual_sites=virtual_sites,
-            compile_force_evaluator=compile_force_evaluator,
+            compile_force_evaluator=resolved_compile,
         )
         return cls(
             positions=checkpoint.positions,
             velocities=checkpoint.velocities,
-            dt=dt,
-            sample_interval=sample_interval,
-            diagnostic_interval=diagnostic_interval,
-            evaluation_interval=evaluation_interval,
-            block_size=block_size,
-            pressure_diagnostics=pressure_diagnostics,
-            center_of_mass_motion_interval=center_of_mass_motion_interval,
-            wrap_positions=wrap_positions,
-            symbols=symbols,
+            dt=resolved_dt,
+            sample_interval=resolved_sample,
+            diagnostic_interval=resolved_diag,
+            evaluation_interval=resolved_eval,
+            block_size=resolved_block,
+            pressure_diagnostics=resolved_pressure,
+            center_of_mass_motion_interval=resolved_cmm,
+            wrap_positions=resolved_wrap,
+            symbols=resolved_symbols,
             retention=retention,
             sinks=sinks,
             _carry=carry,
@@ -565,13 +649,30 @@ class Simulation:
             metadata: Optional JSON-serializable metadata attached to the checkpoint.
 
         Returns:
-            A `SimulationCheckpoint` containing scientific state and the live
-            two-word MLX PRNG key when using a Langevin thermostat.
+            A `SimulationCheckpoint` containing scientific state, integration
+            settings, force/constraint identities, and the live two-word MLX
+            PRNG key when using a Langevin thermostat.
         """
 
+        merged = dict(metadata or {})
+        session_meta = dict(merged.get("session") or {})
+        session_meta.update(
+            {
+                "dt": self._dt,
+                "sample_interval": self._sample_interval,
+                "diagnostic_interval": self._diagnostic_interval,
+                "evaluation_interval": self._evaluation_interval,
+                "block_size": self._block_size,
+                "pressure_diagnostics": self._pressure_diagnostics,
+                "center_of_mass_motion_interval": self._center_of_mass_motion_interval,
+                "wrap_positions": self._wrap_positions,
+                "symbols": None if self._symbols is None else list(self._symbols),
+            }
+        )
+        merged["session"] = session_meta
         return self._carry.to_checkpoint(
             diagnostic_cursor=self._diagnostics.last_step,
-            metadata=metadata,
+            metadata=merged,
         )
 
     def estimate_export_bytes(self, fmt: str) -> ExportEstimate:
@@ -585,11 +686,11 @@ class Simulation:
             An `ExportEstimate` with payload size and budget-checking support.
         """
 
+        import json
+
         normalized = fmt.strip().lower().lstrip(".")
         if normalized == "json":
             text = self.summary()
-            import json
-
             size = len((json.dumps(text, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             return ExportEstimate(
                 format="json",
@@ -600,8 +701,23 @@ class Simulation:
                 includes_cells=self.cell is not None,
                 note="exact UTF-8 JSON summary bytes",
             )
+        meta_bytes = 0
+        if normalized == "npz":
+            meta_bytes = len(
+                json.dumps(
+                    {
+                        "retention": self._frames.metadata(),
+                        "diagnostics_summary": self._diagnostics.summary(),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+        elif normalized in {"checkpoint", "ckpt"}:
+            meta_bytes = len(
+                json.dumps(self.checkpoint().metadata, sort_keys=True).encode("utf-8")
+            )
         return estimate_export_bytes(
-            normalized,
+            "checkpoint" if normalized == "ckpt" else normalized,
             n_atoms=self._carry.n_atoms,
             n_frames=self._frames.retained_count,
             has_cell=self.cell is not None,
@@ -611,7 +727,8 @@ class Simulation:
                 self._carry.neighbor_manager is not None
                 and self._carry.neighbor_manager.reference_positions is not None
             ),
-            variable_cell=self._frames.store_cells and self._frames.retained_count > 0,
+            variable_cell=self._frames.store_cells and self._frames.has_nonzero_cells(),
+            metadata_bytes=meta_bytes,
         )
 
     def export(
@@ -668,6 +785,7 @@ class Simulation:
                 cell=self.cell,
                 metadata=metadata,
                 max_bytes=max_bytes,
+                include_pressure=self._pressure_diagnostics,
             )
         if resolved in {"checkpoint", "ckpt"}:
             return export_checkpoint(

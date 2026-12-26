@@ -356,15 +356,6 @@ def save_npz_trajectory(
         "kinetic_energy": np.asarray(result.kinetic_energy),
         "total_energy": np.asarray(result.total_energy),
         "temperature": np.asarray(result.temperature),
-        "virial_tensor": np.asarray(
-            getattr(result, "virial_tensor", _zero_diagnostic_tensor(result))
-        ),
-        "pressure_tensor": np.asarray(
-            getattr(result, "pressure_tensor", _zero_diagnostic_tensor(result))
-        ),
-        "pressure": np.asarray(
-            getattr(result, "pressure", _zero_diagnostic_scalar(result))
-        ),
         "pair_count": np.asarray(result.pair_count),
         "rebuild_count": np.asarray(result.rebuild_count),
         "constraint_max_error": np.asarray(
@@ -372,13 +363,18 @@ def save_npz_trajectory(
         ),
         "symbols": np.asarray([] if symbols is None else list(symbols), dtype=str),
         "cell": _cell_payload(cell),
-        "cell_history": _cell_history_payload(result, cell),
         "metadata_json": _encode_npz_json(metadata),
         "energy_term_names": np.asarray(
             list(getattr(result, "potential_energy_by_term", {}).keys()),
             dtype=str,
         ),
     }
+    if getattr(result, "cell_history", None) is not None:
+        payload["cell_history"] = _cell_history_payload(result, cell)
+    for name in ("virial_tensor", "pressure_tensor", "pressure"):
+        value = getattr(result, name, None)
+        if value is not None:
+            payload[name] = np.asarray(value)
     for name, values in getattr(result, "potential_energy_by_term", {}).items():
         payload[f"energy_term::{name}"] = np.asarray(values)
     for name in [

@@ -164,29 +164,22 @@ def test_nvt_hot_continuation_misaligned_7_plus_6_matches_13_zero_writes() -> No
         assert seg2.end_step == 13
         assert seg_full.end_step == 13
 
-    # Exact same sampled steps [0, 5, 10] with no spurious step 7 frame.
+    # Exact same sampled steps [0, 5, 10] with no spurious step 7 frame (bit-exact).
     np.testing.assert_array_equal(sim_full.frames.steps(), np.array([0, 5, 10], dtype=np.int64))
     np.testing.assert_array_equal(sim_split.frames.steps(), sim_full.frames.steps())
-    np.testing.assert_allclose(sim_split.frames.positions(), sim_full.frames.positions(), atol=0.0)
-    np.testing.assert_allclose(
-        sim_split.frames.velocities(),
-        sim_full.frames.velocities(),
-        atol=0.0,
-    )
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(sim_split.frames.positions(), sim_full.frames.positions())
+    np.testing.assert_array_equal(sim_split.frames.velocities(), sim_full.frames.velocities())
+    np.testing.assert_array_equal(
         np.asarray(sim_split.state.positions),
         np.asarray(sim_full.state.positions),
-        atol=0.0,
     )
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         np.asarray(sim_split.state.velocities),
         np.asarray(sim_full.state.velocities),
-        atol=0.0,
     )
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         np.asarray(sim_split.state.forces),
         np.asarray(sim_full.state.forces),
-        atol=0.0,
     )
     # Zero duplicate constraint projection or cold neighbor rebuild across the boundary.
     assert c_split.apply_positions_calls == c_full.apply_positions_calls
@@ -262,20 +255,18 @@ def test_nvt_cold_checkpoint_roundtrip_uses_o1_prng_key_without_disk(
         )
         sim2.run(6)
 
-    # Combined frames across sim1 + sim2 equal sim_full exactly with no step-7 insertion.
+    # Combined frames across sim1 + sim2 equal sim_full bit-for-bit with no step-7 insertion.
     combined_steps = np.concatenate((sim1.frames.steps(), sim2.frames.steps()))
     combined_pos = np.concatenate((sim1.frames.positions(), sim2.frames.positions()), axis=0)
     np.testing.assert_array_equal(combined_steps, np.array([0, 5, 10], dtype=np.int64))
-    np.testing.assert_allclose(combined_pos, sim_full.frames.positions(), atol=0.0)
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(combined_pos, sim_full.frames.positions())
+    np.testing.assert_array_equal(
         np.asarray(sim2.state.positions),
         np.asarray(sim_full.state.positions),
-        atol=0.0,
     )
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         np.asarray(sim2.state.velocities),
         np.asarray(sim_full.state.velocities),
-        atol=0.0,
     )
 
 
@@ -406,6 +397,8 @@ def test_retention_modes_bounded_diagnostics_and_in_memory_exports() -> None:
         assert int(sim_none._carry.last_result.potential_energy.shape[0]) == 1
         with pytest.raises(ValueError, match="zero retained frames"):
             sim_none.export(io.BytesIO(), fmt="dcd")
+        with pytest.raises(ValueError, match="zero retained frames"):
+            sim_none.export(io.BytesIO(), fmt="npz")
 
         # Strict policy fails preflight before stepping if budget is exceeded.
         one_frame_bytes = 8 * 3 * 4 + 36 + 16
@@ -517,17 +510,196 @@ def test_nose_hoover_hot_continuation_matches_continuous() -> None:
         sim_split.run(6)
 
     np.testing.assert_array_equal(sim_split.frames.steps(), np.array([0, 5, 10], dtype=np.int64))
-    np.testing.assert_allclose(sim_split.frames.positions(), sim_full.frames.positions(), atol=0.0)
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(sim_split.frames.positions(), sim_full.frames.positions())
+    np.testing.assert_array_equal(
         np.asarray(sim_split.state.velocities),
         np.asarray(sim_full.state.velocities),
-        atol=0.0,
     )
+
+
+def test_checkpoint_restores_settings_validates_identities_and_handles_invalid_boundaries() -> None:
+    """Cover t10n review blockers 1 & 2: dt/identity preservation and uninitialized/stale forces."""
+
+    coords = np.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]], dtype=np.float32)
+    vels = np.zeros_like(coords)
+    lj_default = LennardJonesPotential()
+    lj_custom = LennardJonesPotential(epsilon=2.5)
+    thermo = LangevinThermostat(seed=11, temperature=0.5, friction=1.0)
+
+    with _forbid_filesystem_writes():
+        # 1. dt=0.002 preserved automatically by from_checkpoint; mismatched force_terms rejected.
+        sim_full = Simulation(
+            coords,
+            vels,
+            force_terms=(lj_default,),
+            thermostat=thermo,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=RetentionPolicy.strict(max_bytes=64 * 1024),
+        )
+        sim_full.run(13)
+
+        sim_a = Simulation(
+            coords,
+            vels,
+            force_terms=(lj_default,),
+            thermostat=thermo,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=RetentionPolicy.strict(max_bytes=64 * 1024),
+        )
+        sim_a.run(7)
+        ckpt = sim_a.checkpoint()
+
+        # Missing force_terms must fail (required keyword-only argument).
+        with pytest.raises(TypeError):
+            Simulation.from_checkpoint(ckpt)  # type: ignore[call-arg]
+        # Mismatched custom force parameters or dt or constraints must fail closed.
+        with pytest.raises(ValueError, match="force-term parameters"):
+            Simulation.from_checkpoint(ckpt, force_terms=(lj_custom,))
+        with pytest.raises(ValueError, match="dt"):
+            Simulation.from_checkpoint(ckpt, force_terms=(lj_default,), dt=0.001)
+        with pytest.raises(ValueError, match="constraints"):
+            Simulation.from_checkpoint(
+                ckpt,
+                force_terms=(lj_default,),
+                constraints=DistanceConstraints(pairs=[[0, 1]], distances=[1.1]),
+            )
+
+        # Restoring without explicit dt uses persisted dt=0.002 and matches bit-for-bit.
+        sim_b = Simulation.from_checkpoint(
+            ckpt,
+            force_terms=(lj_default,),
+            retention=RetentionPolicy.strict(max_bytes=64 * 1024),
+        )
+        assert sim_b.dt == pytest.approx(0.002)
+        sim_b.run(6)
+        assert sim_b.time == pytest.approx(sim_full.time, abs=1e-12)
+        np.testing.assert_array_equal(
+            np.asarray(sim_b.state.positions),
+            np.asarray(sim_full.state.positions),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(sim_b.state.velocities),
+            np.asarray(sim_full.state.velocities),
+        )
+
+        # 2a. Step-0 uninitialized checkpoint runs initial constraint projection and forces.
+        c_orig = _CountingConstraints(DistanceConstraints(pairs=[[0, 1]], distances=[1.05]))
+        c_res = _CountingConstraints(DistanceConstraints(pairs=[[0, 1]], distances=[1.05]))
+        sim_zero_orig = Simulation(
+            coords,
+            vels,
+            force_terms=(lj_default,),
+            thermostat=thermo,
+            constraints=c_orig,
+            dt=0.002,
+        )
+        ckpt_zero = sim_zero_orig.checkpoint()
+        assert ckpt_zero.metadata["session"]["initialized"] is False
+        assert ckpt_zero.metadata["session"]["boundary_valid"] is False
+        sim_zero_res = Simulation.from_checkpoint(
+            ckpt_zero,
+            force_terms=(lj_default,),
+            constraints=c_res,
+        )
+        sim_zero_orig.run(1)
+        sim_zero_res.run(1)
+        assert c_res.apply_positions_calls == c_orig.apply_positions_calls
+        np.testing.assert_array_equal(
+            np.asarray(sim_zero_res.state.positions),
+            np.asarray(sim_zero_orig.state.positions),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(sim_zero_res.state.forces),
+            np.asarray(sim_zero_orig.state.forces),
+        )
+
+        # 2b. Checkpoint immediately after set_force_terms recomputes fresh forces on resume.
+        sim_swap = Simulation(coords, vels, force_terms=(lj_default,), thermostat=thermo)
+        sim_swap.run(3)
+        sim_swap.set_force_terms((lj_custom,))
+        ckpt_swap = sim_swap.checkpoint()
+        assert ckpt_swap.metadata["session"]["initialized"] is True
+        assert ckpt_swap.metadata["session"]["boundary_valid"] is False
+        sim_swap_res = Simulation.from_checkpoint(ckpt_swap, force_terms=(lj_custom,))
+        sim_swap.run(1)
+        sim_swap_res.run(1)
+        np.testing.assert_array_equal(
+            np.asarray(sim_swap_res.state.positions),
+            np.asarray(sim_swap.state.positions),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(sim_swap_res.state.forces),
+            np.asarray(sim_swap.state.forces),
+        )
+
+
+def test_npz_hard_max_bytes_no_fake_pressure_and_chunked_dcd_export(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover t10n review blockers 3 & 4: hard NPZ ceiling, no fake zeros, zero-copy DCD export."""
+
+    coords = np.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]], dtype=np.float32)
+    vels = np.zeros_like(coords)
+    thermo = LangevinThermostat(seed=11, temperature=0.5, friction=1.0)
+
+    with _forbid_filesystem_writes():
+        sim = Simulation(
+            coords,
+            vels,
+            force_terms=(LennardJonesPotential(),),
+            thermostat=thermo,
+            sample_interval=1,
+            diagnostic_interval=1,
+            retention=RetentionPolicy.strict(max_bytes=4096),
+        )
+        sim.run(2)
+        assert sim.frames.allocated_bytes <= 4096
+
+        # Hard ceiling: actual written bytes must never exceed max_bytes.
+        full_buf = io.BytesIO()
+        sim.export(full_buf, fmt="npz")
+        actual_size = full_buf.tell()
+
+        # Verify unmeasured pressure/virial tensors are NOT fabricated as fake zeros.
+        full_buf.seek(0)
+        with np.load(full_buf, allow_pickle=False) as raw_npz:
+            assert "virial_tensor" not in raw_npz.files
+            assert "pressure_tensor" not in raw_npz.files
+            assert "pressure" not in raw_npz.files
+
+        # Budget smaller than actual archive size must fail with 0 bytes written to target.
+        tight_buf = io.BytesIO()
+        with pytest.raises(MemoryError):
+            sim.export(tight_buf, fmt="npz", max_bytes=actual_size - 1)
+        assert tight_buf.tell() == 0
+
+        # Estimate >= actual_size and succeeds under exact budget.
+        est = sim.estimate_export_bytes("npz")
+        assert est.estimated_bytes >= actual_size
+        ok_buf = io.BytesIO()
+        info = sim.export(ok_buf, fmt="npz", max_bytes=est.estimated_bytes)
+        assert ok_buf.tell() == actual_size
+        assert info["written_bytes"] == actual_size <= est.estimated_bytes
+
+        # export_dcd streams directly from chunk views without copying via frames.positions().
+        def _forbid_full_copy():
+            raise AssertionError("export_dcd must stream chunk views instead of full copy")
+
+        monkeypatch.setattr(sim.frames, "positions", _forbid_full_copy)
+        dcd_buf = io.BytesIO()
+        sim.export(dcd_buf, fmt="dcd")
+        dcd_buf.seek(0)
+        parsed = read_dcd_frames(dcd_buf)
+        assert parsed.n_frames == 3
 
 
 @pytest.mark.gpu
 def test_nvt_hot_continuation_metal_gpu_parity() -> None:
-    """Short Metal GPU check: 7 + 6 matches 13 on Metal and agrees with CPU baseline."""
+    """Short Metal GPU check: 7 + 6 matches 13 bit-for-bit on Metal and agrees with CPU."""
 
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
@@ -577,6 +749,6 @@ def test_nvt_hot_continuation_metal_gpu_parity() -> None:
         cpu_full, cpu_split, cpu_final = _run_on_device(mx.cpu)
         gpu_full, gpu_split, gpu_final = _run_on_device(mx.gpu)
 
-    np.testing.assert_allclose(gpu_split, gpu_full, atol=0.0)
-    np.testing.assert_allclose(cpu_split, cpu_full, atol=0.0)
+    np.testing.assert_array_equal(gpu_split, gpu_full)
+    np.testing.assert_array_equal(cpu_split, cpu_full)
     np.testing.assert_allclose(gpu_final, cpu_final, rtol=1e-4, atol=1e-4)

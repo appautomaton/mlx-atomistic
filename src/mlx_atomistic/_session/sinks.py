@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 from pathlib import Path
@@ -34,6 +35,61 @@ def _cell_from_matrix(matrix: np.ndarray) -> Cell | None:
     return Cell.triclinic(arr)
 
 
+class _BudgetedBytesIO(io.BytesIO):
+    """In-memory binary buffer enforcing a hard maximum byte limit during writes."""
+
+    def __init__(self, *, max_bytes: int | None, fmt: str) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+        self._fmt = fmt
+        self._max_end = 0
+
+    def write(self, b) -> int:
+        pos = self.tell()
+        end = pos + len(b)
+        if self._max_bytes is not None and end > self._max_bytes:
+            msg = (
+                f"{self._fmt} export exceeded hard max_bytes budget "
+                f"({end:,} > {self._max_bytes:,} bytes)"
+            )
+            raise MemoryError(msg)
+        written = super().write(b)
+        if end > self._max_end:
+            self._max_end = end
+        return written
+
+    @property
+    def actual_bytes(self) -> int:
+        return self._max_end
+
+
+def _commit_binary_payload(target: str | Path | BinaryIO, buf: _BudgetedBytesIO) -> int:
+    data = buf.getbuffer()
+    n_bytes = len(data)
+    if hasattr(target, "write"):
+        target.write(data)
+        return n_bytes
+    path = Path(target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return n_bytes
+
+
 def export_dcd(
     target: str | Path | BinaryIO,
     frame_store: BoundedFrameStore,
@@ -42,9 +98,10 @@ def export_dcd(
     default_cell: Cell | None = None,
     max_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Export retained frames from ``frame_store`` to a DCD file or binary stream.
+    """Export retained frames chunk-by-chunk to a DCD file or binary stream.
 
-    No companion PDB or auxiliary files are written.
+    Streams directly from retained chunk views without copying the full
+    trajectory array. Writes zero companion PDB or auxiliary files.
     """
 
     if frame_store.retained_count == 0:
@@ -54,8 +111,7 @@ def export_dcd(
         )
         raise ValueError(msg)
 
-    cells = frame_store.cells()
-    has_cell = default_cell is not None or (cells is not None and bool(np.any(cells != 0.0)))
+    has_cell = default_cell is not None or frame_store.has_nonzero_cells()
     estimate = estimate_export_bytes(
         "dcd",
         n_atoms=frame_store.n_atoms,
@@ -64,25 +120,25 @@ def export_dcd(
     )
     estimate.check_budget(max_bytes)
 
-    positions = frame_store.positions()
-    steps = frame_store.steps()
-    nsavc = int(steps[1] - steps[0]) if steps.size > 1 and int(steps[1] - steps[0]) > 0 else 1
+    first_step, _ = frame_store.first_and_last_steps()
+    nsavc = frame_store.first_step_stride()
     with StreamingDCDReporter(
         target,
         dt=dt,
         cell=default_cell,
         n_atoms=frame_store.n_atoms,
         has_unit_cell=has_cell,
-        istart=int(steps[0]),
+        istart=0 if first_step is None else first_step,
         nsavc=nsavc,
     ) as writer:
-        for idx in range(positions.shape[0]):
-            frame_cell = default_cell
-            if cells is not None:
-                parsed = _cell_from_matrix(cells[idx])
-                if parsed is not None:
-                    frame_cell = parsed
-            writer.write_frame(positions[idx], cell=frame_cell, step=int(steps[idx]))
+        for pos_chunk, _, cell_chunk, step_chunk, _ in frame_store.iter_chunk_views():
+            for idx in range(pos_chunk.shape[0]):
+                frame_cell = default_cell
+                if cell_chunk is not None:
+                    parsed = _cell_from_matrix(cell_chunk[idx])
+                    if parsed is not None:
+                        frame_cell = parsed
+                writer.write_frame(pos_chunk[idx], cell=frame_cell, step=int(step_chunk[idx]))
         written = writer.frame_count
 
     return {
@@ -90,6 +146,7 @@ def export_dcd(
         "target": None if hasattr(target, "write") else str(Path(target)),
         "written_frames": written,
         "estimated_bytes": estimate.estimated_bytes,
+        "written_bytes": estimate.estimated_bytes,
         **frame_store.metadata(),
     }
 
@@ -103,15 +160,29 @@ def export_npz(
     cell: Cell | None = None,
     metadata: dict[str, Any] | None = None,
     max_bytes: int | None = None,
+    include_pressure: bool = False,
 ) -> dict[str, Any]:
-    """Export retained frames and bounded scalar diagnostics to an NPZ file or stream."""
+    """Export retained frames and bounded scalar diagnostics to an NPZ file or stream.
 
-    if frame_store.retained_count == 0 and diagnostics.retained_records == 0:
-        msg = "cannot export NPZ with zero retained frames and zero diagnostic records"
+    Rejects empty trajectories (zero retained frames), omits unmeasured
+    virial/pressure tensors instead of fabricating zeros, and enforces
+    ``max_bytes`` strictly against actual serialized bytes before committing.
+    """
+
+    if frame_store.retained_count == 0:
+        msg = (
+            "cannot export NPZ with zero retained frames: configure RetentionPolicy.strict(...) "
+            "or RetentionPolicy.ring(...) before exporting a trajectory archive"
+        )
         raise ValueError(msg)
 
-    cells = frame_store.cells()
-    variable_cell = cells is not None and cells.shape[0] > 0
+    merged_metadata = {
+        **(metadata or {}),
+        "retention": frame_store.metadata(),
+        "diagnostics_summary": diagnostics.summary(),
+    }
+    meta_bytes = len(json.dumps(merged_metadata, sort_keys=True).encode("utf-8"))
+    variable_cell = frame_store.store_cells and frame_store.has_nonzero_cells()
     estimate = estimate_export_bytes(
         "npz",
         n_atoms=frame_store.n_atoms,
@@ -120,6 +191,7 @@ def export_npz(
         include_velocities=frame_store.policy.retain_velocities,
         n_diagnostics=diagnostics.retained_records,
         variable_cell=variable_cell,
+        metadata_bytes=meta_bytes,
     )
     estimate.check_budget(max_bytes)
 
@@ -129,6 +201,7 @@ def export_npz(
         velocities = np.empty((0, frame_store.n_atoms, 3), dtype=np.float32)
     steps = frame_store.steps().astype(np.int32)
     times = frame_store.times().astype(np.float32)
+    cells = frame_store.cells() if variable_cell else None
 
     records = diagnostics.records()
     n_diag = len(records)
@@ -152,35 +225,48 @@ def export_npz(
         kinetic_energy=_col("kinetic_energy"),
         total_energy=_col("total_energy"),
         temperature=_col("temperature"),
-        pressure=_col("pressure"),
-        virial_tensor=np.zeros((n_diag, 3, 3), dtype=np.float32),
-        pressure_tensor=np.zeros((n_diag, 3, 3), dtype=np.float32),
+        virial_tensor=None,
+        pressure_tensor=None,
+        pressure=(
+            _col("pressure")
+            if (include_pressure or diagnostics.has_pressure_measurements)
+            else None
+        ),
         pair_count=_col("pair_count", dtype=np.int32),
         rebuild_count=_col("rebuild_count", dtype=np.int32),
         constraint_max_error=_col("constraint_max_error"),
         potential_energy_by_term={},
     )
-    if variable_cell and cells is not None:
+    if cells is not None:
         payload_obj.cell_history = cells
 
-    merged_metadata = {
-        **(metadata or {}),
-        "retention": frame_store.metadata(),
-        "diagnostics_summary": diagnostics.summary(),
-    }
-    save_npz_trajectory(
-        target,
-        payload_obj,
-        symbols=symbols,
-        cell=cell,
-        metadata=merged_metadata,
-    )
+    if max_bytes is None:
+        save_npz_trajectory(
+            target,
+            payload_obj,
+            symbols=symbols,
+            cell=cell,
+            metadata=merged_metadata,
+        )
+        written_bytes: int | None = None
+    else:
+        staging = _BudgetedBytesIO(max_bytes=max_bytes, fmt="npz")
+        save_npz_trajectory(
+            staging,
+            payload_obj,
+            symbols=symbols,
+            cell=cell,
+            metadata=merged_metadata,
+        )
+        written_bytes = _commit_binary_payload(target, staging)
+
     return {
         "format": "npz",
         "target": None if hasattr(target, "write") else str(Path(target)),
         "written_frames": frame_store.retained_count,
         "written_diagnostics": n_diag,
         "estimated_bytes": estimate.estimated_bytes,
+        "written_bytes": written_bytes,
         **frame_store.metadata(),
     }
 
@@ -194,11 +280,13 @@ def export_checkpoint(
     """Serialize an in-memory ``SimulationCheckpoint`` to an explicit file or stream."""
 
     n_atoms = int(checkpoint.positions.shape[0])
+    meta_bytes = len(json.dumps(checkpoint.metadata or {}, sort_keys=True).encode("utf-8"))
     estimate = estimate_export_bytes(
         "checkpoint",
         n_atoms=n_atoms,
         has_cell=checkpoint.cell is not None,
         has_neighbor_ref=checkpoint.neighbor_reference_positions.size > 0,
+        metadata_bytes=meta_bytes,
     )
     estimate.check_budget(max_bytes)
 
@@ -207,35 +295,42 @@ def export_checkpoint(
         raw = np.asarray(checkpoint.cell, dtype=np.float32)
         cell = Cell.orthorhombic(raw) if raw.shape == (3,) else Cell.triclinic(raw)
 
-    save_simulation_checkpoint(
-        target,
-        checkpoint.state(),
-        cell=cell,
-        thermostat=checkpoint.thermostat,
-        barostat=checkpoint.barostat or None,
-        molecule_ids=(
+    kwargs: dict[str, Any] = {
+        "cell": cell,
+        "thermostat": checkpoint.thermostat,
+        "barostat": checkpoint.barostat or None,
+        "molecule_ids": (
             None if checkpoint.molecule_ids.size == 0 else checkpoint.molecule_ids
         ),
-        neighbor_policy=checkpoint.neighbor_policy,
-        neighbor_reference_positions=(
+        "neighbor_policy": checkpoint.neighbor_policy,
+        "neighbor_reference_positions": (
             None
             if checkpoint.neighbor_reference_positions.size == 0
             else checkpoint.neighbor_reference_positions
         ),
-        neighbor_state=checkpoint.neighbor_state,
-        force_terms=checkpoint.force_terms,
-        diagnostic_cursor=checkpoint.diagnostic_cursor,
-        cell_history_cursor=checkpoint.cell_history_cursor,
-        metadata=checkpoint.metadata,
-        prng_key=checkpoint.prng_key,
-        steering=checkpoint.steering or None,
-    )
+        "neighbor_state": checkpoint.neighbor_state,
+        "force_terms": checkpoint.force_terms,
+        "diagnostic_cursor": checkpoint.diagnostic_cursor,
+        "cell_history_cursor": checkpoint.cell_history_cursor,
+        "metadata": checkpoint.metadata,
+        "prng_key": checkpoint.prng_key,
+        "steering": checkpoint.steering or None,
+    }
+    if max_bytes is None:
+        save_simulation_checkpoint(target, checkpoint.state(), **kwargs)
+        written_bytes: int | None = None
+    else:
+        staging = _BudgetedBytesIO(max_bytes=max_bytes, fmt="checkpoint")
+        save_simulation_checkpoint(staging, checkpoint.state(), **kwargs)
+        written_bytes = _commit_binary_payload(target, staging)
+
     return {
         "format": "checkpoint",
         "target": None if hasattr(target, "write") else str(Path(target)),
         "step": int(checkpoint.step),
         "time": float(checkpoint.time),
         "estimated_bytes": estimate.estimated_bytes,
+        "written_bytes": written_bytes,
     }
 
 
@@ -286,4 +381,5 @@ def export_summary_json(
         "format": "json",
         "target": None if hasattr(target, "write") else str(Path(target)),
         "estimated_bytes": encoded_bytes,
+        "written_bytes": encoded_bytes,
     }

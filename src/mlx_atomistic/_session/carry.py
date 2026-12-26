@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -43,6 +45,112 @@ def _normalize_force_terms(
     if isinstance(force_terms, (list, tuple)):
         return tuple(force_terms)
     return (force_terms,)
+
+
+def _digest_value(digest: Any, value: Any) -> None:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        digest.update(canonical_json_bytes([type(value).__name__, value]))
+        return
+    if isinstance(value, np.generic):
+        digest.update(canonical_json_bytes([type(value).__name__, value.item()]))
+        return
+    if isinstance(value, (np.ndarray, mx.array)):
+        arr = np.ascontiguousarray(np.asarray(value))
+        digest.update(canonical_json_bytes(["array", arr.dtype.str, list(arr.shape)]))
+        if arr.size:
+            digest.update(memoryview(arr).cast("B"))
+        return
+    if isinstance(value, (list, tuple)):
+        digest.update(canonical_json_bytes(["seq", len(value)]))
+        for item in value:
+            _digest_value(digest, item)
+        return
+    if isinstance(value, dict):
+        digest.update(canonical_json_bytes(["dict", len(value)]))
+        for key in sorted(value.keys(), key=str):
+            digest.update(canonical_json_bytes(str(key)))
+            _digest_value(digest, value[key])
+        return
+    if is_dataclass(value) and not isinstance(value, type):
+        digest.update(canonical_json_bytes(["dataclass", type(value).__qualname__]))
+        for fld in fields(value):
+            if fld.name.startswith("_"):
+                continue
+            digest.update(canonical_json_bytes(fld.name))
+            _digest_value(digest, getattr(value, fld.name))
+        return
+    digest.update(canonical_json_bytes(["obj", type(value).__qualname__]))
+
+
+def force_terms_identity(force_terms: Sequence[ForceTerm]) -> list[dict[str, str]]:
+    """Compute a structural and parameter fingerprint for a sequence of force terms."""
+
+    identities: list[dict[str, str]] = []
+    for term in force_terms:
+        digest = hashlib.sha256()
+        digest.update(canonical_json_bytes(type(term).__qualname__))
+        if is_dataclass(term) and not isinstance(term, type):
+            for fld in fields(term):
+                if fld.name.startswith("_"):
+                    continue
+                digest.update(canonical_json_bytes(fld.name))
+                _digest_value(digest, getattr(term, fld.name))
+        elif hasattr(term, "__dict__"):
+            for key in sorted(term.__dict__.keys()):
+                if key.startswith("_"):
+                    continue
+                digest.update(canonical_json_bytes(key))
+                _digest_value(digest, term.__dict__[key])
+        identities.append(
+            {
+                "class": type(term).__qualname__,
+                "name": str(getattr(term, "name", type(term).__name__)),
+                "sha256": digest.hexdigest(),
+            }
+        )
+    return identities
+
+
+def constraints_identity(constraints: DistanceConstraints | None) -> dict[str, Any] | None:
+    """Compute a structural and parameter fingerprint for constraints."""
+
+    if constraints is None:
+        return None
+    digest = hashlib.sha256()
+    _digest_value(digest, constraints)
+    pair_count = (
+        int(np.asarray(constraints.pairs).shape[0])
+        if getattr(constraints, "pairs", None) is not None
+        else 0
+    )
+    return {
+        "class": type(constraints).__qualname__,
+        "pair_count": pair_count,
+        "sha256": digest.hexdigest(),
+    }
+
+
+def unit_system_identity(unit_system: MDUnitSystem | None) -> dict[str, float] | None:
+    """Serialize numeric unit-conversion scales for checkpoint verification."""
+
+    if unit_system is None:
+        return None
+    return {
+        "kinetic_energy_scale": float(unit_system.kinetic_energy_scale),
+        "force_to_acceleration_scale": float(unit_system.force_to_acceleration_scale),
+        "boltzmann_constant": float(unit_system.boltzmann_constant),
+    }
+
+
+def virtual_sites_identity(virtual_sites: VirtualSiteManager | None) -> dict[str, int] | None:
+    """Serialize virtual-site atom counts for checkpoint verification."""
+
+    if virtual_sites is None:
+        return None
+    return {
+        "n_total_atoms": int(virtual_sites.n_total_atoms),
+        "n_virtual_sites": int(virtual_sites.n_virtual_sites),
+    }
 
 
 def _rebuild_neighbor_manager_for_cell(
@@ -178,7 +286,7 @@ class NVTHotCarry:
         cls,
         checkpoint: SimulationCheckpoint,
         *,
-        force_terms: ForceTerm | Sequence[ForceTerm] | None = None,
+        force_terms: ForceTerm | Sequence[ForceTerm],
         thermostat: Thermostat | None = None,
         constraints: DistanceConstraints | None = None,
         neighbor_manager: NeighborListManager | None = None,
@@ -186,7 +294,41 @@ class NVTHotCarry:
         virtual_sites: VirtualSiteManager | None = None,
         compile_force_evaluator: bool = False,
     ) -> NVTHotCarry:
-        """Restore an NVT carry from a cold checkpoint with O(1) PRNG key recovery."""
+        """Restore an NVT carry from a cold checkpoint with strict validation and O(1) PRNG."""
+
+        session_meta = dict(checkpoint.metadata.get("session") or {})
+        terms = _normalize_force_terms(force_terms)
+        actual_names = tuple(
+            str(getattr(term, "name", type(term).__name__)) for term in terms
+        )
+        if checkpoint.force_terms and actual_names != checkpoint.force_terms:
+            msg = (
+                f"checkpoint force terms {checkpoint.force_terms} do not match "
+                f"provided force terms {actual_names}"
+            )
+            raise ValueError(msg)
+        saved_terms_id = session_meta.get("force_terms_identity")
+        if saved_terms_id is not None and force_terms_identity(terms) != saved_terms_id:
+            msg = "checkpoint force-term parameters do not match the provided force_terms"
+            raise ValueError(msg)
+        if (
+            "constraints_identity" in session_meta
+            and constraints_identity(constraints) != session_meta["constraints_identity"]
+        ):
+            msg = "checkpoint constraints do not match the provided constraints"
+            raise ValueError(msg)
+        if (
+            "unit_system_identity" in session_meta
+            and unit_system_identity(unit_system) != session_meta["unit_system_identity"]
+        ):
+            msg = "checkpoint unit_system does not match the provided unit_system"
+            raise ValueError(msg)
+        if (
+            "virtual_sites_identity" in session_meta
+            and virtual_sites_identity(virtual_sites) != session_meta["virtual_sites_identity"]
+        ):
+            msg = "checkpoint virtual_sites do not match the provided virtual_sites"
+            raise ValueError(msg)
 
         cell = None
         if checkpoint.cell is not None:
@@ -257,7 +399,6 @@ class NVTHotCarry:
                 )
             mx.eval(live_key)
 
-        terms = _normalize_force_terms(force_terms)
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
 
@@ -271,6 +412,17 @@ class NVTHotCarry:
                 neighbor_manager.updates_since_check = int(nstate["updates_since_check"])
             if "last_max_displacement" in nstate:
                 neighbor_manager.last_max_displacement = float(nstate["last_max_displacement"])
+
+        if "initialized" in session_meta:
+            initialized = bool(session_meta["initialized"])
+        else:
+            initialized = int(checkpoint.step) > 0
+        if "boundary_valid" in session_meta:
+            boundary_valid = bool(session_meta["boundary_valid"]) and initialized
+        else:
+            boundary_valid = bool(
+                initialized and np.any(np.asarray(checkpoint.forces) != 0.0)
+            )
 
         state = checkpoint.state()
         return cls(
@@ -288,9 +440,9 @@ class NVTHotCarry:
                 rng_step_offset=resolved_offset,
                 last_diagnostic_step=int(checkpoint.diagnostic_cursor),
             ),
-            initialized=True,
+            initialized=initialized,
             resumed_from_checkpoint=True,
-            boundary_valid=True,
+            boundary_valid=boundary_valid,
         )
 
     def invalidate_compiled_blocks(self) -> None:
@@ -551,11 +703,30 @@ class NVTHotCarry:
                 else int(self.state.step)
             )
         )
+        merged_metadata = dict(metadata or {})
+        session_meta = dict(merged_metadata.get("session") or {})
+        session_meta.update(
+            {
+                "ensemble": self.ensemble,
+                "initialized": bool(self.initialized),
+                "boundary_valid": bool(self.boundary_valid),
+                "compile_force_evaluator": bool(self.compile_force_evaluator),
+                "force_terms_identity": force_terms_identity(self.force_terms),
+                "constraints_identity": constraints_identity(self.constraints),
+                "unit_system_identity": unit_system_identity(self.unit_system),
+                "virtual_sites_identity": virtual_sites_identity(self.virtual_sites),
+            }
+        )
+        merged_metadata["session"] = session_meta
         return SimulationCheckpoint(
             positions=np.asarray(self.state.positions).copy(),
             velocities=np.asarray(self.state.velocities).copy(),
             masses=np.asarray(self.state.masses).copy(),
-            forces=np.asarray(self.state.forces).copy(),
+            forces=(
+                np.asarray(self.state.forces).copy()
+                if self.boundary_valid
+                else np.zeros_like(np.asarray(self.state.positions))
+            ),
             step=int(self.state.step),
             time=float(self.state.time),
             cell=None if raw_cell.size == 0 else raw_cell.copy(),
@@ -565,7 +736,7 @@ class NVTHotCarry:
                 str(getattr(term, "name", type(term).__name__)) for term in self.force_terms
             ),
             diagnostic_cursor=cursor,
-            metadata=dict(metadata or {}),
+            metadata=merged_metadata,
             neighbor_reference_positions=neighbor_ref,
             neighbor_state=neighbor_state,
             prng_key=prng_words,

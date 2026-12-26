@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,7 +27,9 @@ _SCALAR_DIAGNOSTIC_FIELDS: tuple[str, ...] = (
 )
 _DCD_FIXED_HEADER_BYTES = 84 + 8 + (4 + 80 + 8) + (4 + 8)
 _DCD_UNIT_CELL_RECORD_BYTES = 48 + 8
-_NPZ_METADATA_OVERHEAD_BYTES = 4096
+_NPZ_ENTRY_ZIP_OVERHEAD_BYTES = 256
+_NPZ_BASE_OVERHEAD_BYTES = 6144
+_DEFAULT_STRICT_CHUNK_TARGET_BYTES = 1024 * 1024
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
@@ -205,7 +208,7 @@ class ExportEstimate:
     Args:
         format: Normalized target format (``"dcd"``, ``"npz"``, ``"checkpoint"``,
             ``"json"``, ``"csv"``, or ``"jsonl"``).
-        estimated_bytes: Estimated uncompressed payload and framing bytes.
+        estimated_bytes: Estimated payload and framing bytes.
         frame_count: Number of trajectory frames included in the export.
         atom_count: Number of atoms per frame.
         includes_velocities: Whether atomic velocities are included.
@@ -255,6 +258,7 @@ def estimate_export_bytes(
     n_diagnostics: int = 0,
     has_neighbor_ref: bool = False,
     variable_cell: bool = False,
+    metadata_bytes: int = 0,
 ) -> ExportEstimate:
     """Estimate payload bytes before writing an explicit output file or stream."""
 
@@ -262,6 +266,7 @@ def estimate_export_bytes(
     atoms = _validate_positive_int(n_atoms, "n_atoms")
     frames = _validate_nonnegative_int(n_frames, "n_frames")
     diags = _validate_nonnegative_int(n_diagnostics, "n_diagnostics")
+    meta_extra = _validate_nonnegative_int(metadata_bytes, "metadata_bytes")
 
     if normalized == "dcd":
         per_frame = 3 * (atoms * 4 + 8) + (_DCD_UNIT_CELL_RECORD_BYTES if has_cell else 0)
@@ -281,9 +286,9 @@ def estimate_export_bytes(
             + (9 * 4 if variable_cell else 0)
             + 8
         )
-        # Uncompressed scalar diagnostics + metadata before ZIP compression.
-        diag_bytes = diags * (10 * 4 + 2 * 9 * 4)
-        estimated = frame_bytes + diag_bytes + _NPZ_METADATA_OVERHEAD_BYTES
+        diag_bytes = diags * (10 * 4)
+        zip_overhead = _NPZ_BASE_OVERHEAD_BYTES + 16 * _NPZ_ENTRY_ZIP_OVERHEAD_BYTES + meta_extra
+        estimated = frame_bytes + diag_bytes + zip_overhead
         return ExportEstimate(
             format="npz",
             estimated_bytes=estimated,
@@ -291,12 +296,12 @@ def estimate_export_bytes(
             atom_count=atoms,
             includes_velocities=bool(include_velocities),
             includes_cells=bool(has_cell),
-            note="uncompressed NPZ array payload before zlib compression",
+            note="estimated NPZ archive payload including ZIP framing before zlib compression",
         )
     if normalized == "checkpoint":
-        # positions + velocities + forces (3 * 4 * 3) + masses (4) + optional neighbor ref (12)
         array_bytes = atoms * (3 * 3 * 4 + 4 + (3 * 4 if has_neighbor_ref else 0))
-        estimated = array_bytes + _NPZ_METADATA_OVERHEAD_BYTES
+        zip_overhead = _NPZ_BASE_OVERHEAD_BYTES + 15 * _NPZ_ENTRY_ZIP_OVERHEAD_BYTES + meta_extra
+        estimated = array_bytes + zip_overhead
         return ExportEstimate(
             format="checkpoint",
             estimated_bytes=estimated,
@@ -304,11 +309,11 @@ def estimate_export_bytes(
             atom_count=atoms,
             includes_velocities=True,
             includes_cells=bool(has_cell),
-            note="uncompressed checkpoint state arrays before zlib compression",
+            note="estimated checkpoint archive payload including ZIP framing before compression",
         )
     if normalized in {"json", "csv", "jsonl"}:
         per_row = 220 if normalized != "json" else 0
-        estimated = max(512, diags * per_row + 512)
+        estimated = max(512, diags * per_row + meta_extra + 512)
         return ExportEstimate(
             format=normalized,
             estimated_bytes=estimated,
@@ -322,14 +327,27 @@ def estimate_export_bytes(
     raise ValueError(msg)
 
 
-class BoundedFrameStore:
-    """Host-memory circular or strict frame store bounded by a hard byte budget.
+@dataclass
+class _FrameChunk:
+    positions: np.ndarray
+    velocities: np.ndarray | None
+    cells: np.ndarray | None
+    steps: np.ndarray
+    times: np.ndarray
+    count: int = 0
 
-    Note:
-        Frames are copied once from materialized MLX arrays into pre-allocated
-        host NumPy buffers. On Apple Silicon unified memory this avoids keeping
-        historical frames in live MLX device graphs, while still counting toward
-        total system memory.
+    @property
+    def capacity(self) -> int:
+        return int(self.positions.shape[0])
+
+
+class BoundedFrameStore:
+    """Host-memory circular or chunked-strict frame store bounded by a hard byte budget.
+
+    Frames are copied once from materialized MLX arrays into pre-allocated host
+    NumPy buffers. In ``strict`` mode, storage grows by fixed-size chunks rather
+    than copying previous arrays, so allocated bytes never exceed ``max_bytes``.
+    In ``ring`` mode, a single fixed-capacity circular buffer is allocated once.
     """
 
     def __init__(
@@ -359,14 +377,13 @@ class BoundedFrameStore:
                 )
                 raise MemoryError(msg)
 
-        self._positions: np.ndarray | None = None
-        self._velocities: np.ndarray | None = None
-        self._cells: np.ndarray | None = None
-        self._steps: np.ndarray | None = None
-        self._times: np.ndarray | None = None
+        # Ring storage (allocated once when first frame arrives in ring mode).
+        self._ring_chunk: _FrameChunk | None = None
+        self._ring_write_index = 0
+        # Chunked storage for strict mode (never duplicates prior chunks on growth).
+        self._strict_chunks: list[_FrameChunk] = []
         self._allocated_capacity = 0
         self._count = 0
-        self._write_index = 0
         self._total_seen = 0
         self._dropped_frames = 0
 
@@ -414,7 +431,7 @@ class BoundedFrameStore:
 
     @property
     def allocated_bytes(self) -> int:
-        """Currently allocated host NumPy storage bytes."""
+        """Currently allocated host NumPy storage bytes (never exceeds ``max_bytes``)."""
 
         return self._allocated_capacity * self._per_frame_bytes
 
@@ -423,6 +440,24 @@ class BoundedFrameStore:
         """Whether per-frame 3x3 cell matrices are stored."""
 
         return self._store_cells
+
+    def _allocate_chunk(self, cap: int) -> _FrameChunk:
+        return _FrameChunk(
+            positions=np.empty((cap, self._n_atoms, 3), dtype=np.float32),
+            velocities=(
+                np.empty((cap, self._n_atoms, 3), dtype=np.float32)
+                if self._policy.retain_velocities
+                else None
+            ),
+            cells=(
+                np.empty((cap, 3, 3), dtype=np.float32)
+                if self._store_cells
+                else None
+            ),
+            steps=np.empty((cap,), dtype=np.int64),
+            times=np.empty((cap,), dtype=np.float64),
+            count=0,
+        )
 
     def preflight_segment(self, planned_new_frames: int) -> None:
         """Validate budget before allocating or executing a new run segment."""
@@ -441,59 +476,24 @@ class BoundedFrameStore:
                     f"exceeding max_bytes {self._policy.max_bytes:,}"
                 )
                 raise MemoryError(msg)
-            self._ensure_capacity(needed_frames)
-        elif self._policy.mode == "ring":
-            target = min(self._capacity, self._count + new_frames)
-            self._ensure_capacity(target)
+        elif self._policy.mode == "ring" and self._ring_chunk is None:
+            self._ring_chunk = self._allocate_chunk(self._capacity)
+            self._allocated_capacity = self._capacity
 
-    def _ensure_capacity(self, required: int) -> None:
-        if required <= self._allocated_capacity or required <= 0:
-            return
-        if self._policy.mode == "ring":
-            new_cap = self._capacity
-        else:
-            new_cap = min(self._capacity, max(required, self._allocated_capacity * 2, 16))
-        if new_cap < required:
-            msg = (
-                f"cannot allocate {required} frames inside budget capacity {self._capacity}"
-            )
+    def _ensure_strict_write_chunk(self) -> _FrameChunk:
+        if self._strict_chunks and self._strict_chunks[-1].count < self._strict_chunks[-1].capacity:
+            return self._strict_chunks[-1]
+        remaining = self._capacity - self._allocated_capacity
+        if remaining <= 0:
+            assert self._policy.max_bytes is not None
+            msg = f"strict frame retention exceeded max_bytes {self._policy.max_bytes:,}"
             raise MemoryError(msg)
-
-        new_pos = np.empty((new_cap, self._n_atoms, 3), dtype=np.float32)
-        new_vel = (
-            np.empty((new_cap, self._n_atoms, 3), dtype=np.float32)
-            if self._policy.retain_velocities
-            else None
-        )
-        new_cells = (
-            np.empty((new_cap, 3, 3), dtype=np.float32)
-            if self._store_cells
-            else None
-        )
-        new_steps = np.empty((new_cap,), dtype=np.int64)
-        new_times = np.empty((new_cap,), dtype=np.float64)
-
-        if self._count > 0:
-            ordered_pos = self.positions()
-            new_pos[: self._count] = ordered_pos
-            if new_vel is not None:
-                ordered_vel = self.velocities()
-                assert ordered_vel is not None
-                new_vel[: self._count] = ordered_vel
-            if new_cells is not None:
-                ordered_cells = self.cells()
-                assert ordered_cells is not None
-                new_cells[: self._count] = ordered_cells
-            new_steps[: self._count] = self.steps()
-            new_times[: self._count] = self.times()
-            self._write_index = self._count % new_cap
-
-        self._positions = new_pos
-        self._velocities = new_vel
-        self._cells = new_cells
-        self._steps = new_steps
-        self._times = new_times
-        self._allocated_capacity = new_cap
+        default_chunk_frames = max(1, _DEFAULT_STRICT_CHUNK_TARGET_BYTES // self._per_frame_bytes)
+        cap = min(remaining, max(16, min(default_chunk_frames, remaining)))
+        chunk = self._allocate_chunk(cap)
+        self._strict_chunks.append(chunk)
+        self._allocated_capacity += cap
+        return chunk
 
     def append(
         self,
@@ -510,6 +510,30 @@ class BoundedFrameStore:
         if self._policy.mode == "none":
             self._dropped_frames += 1
             return
+
+        pos_np = np.asarray(positions, dtype=np.float32)
+        if pos_np.shape != (self._n_atoms, 3):
+            msg = f"expected positions shape {(self._n_atoms, 3)}, got {pos_np.shape}"
+            raise ValueError(msg)
+        vel_np: np.ndarray | None = None
+        if self._policy.retain_velocities:
+            if velocities is None:
+                msg = "retain_velocities=True requires frame velocities"
+                raise ValueError(msg)
+            vel_np = np.asarray(velocities, dtype=np.float32)
+            if vel_np.shape != (self._n_atoms, 3):
+                msg = f"expected velocities shape {(self._n_atoms, 3)}, got {vel_np.shape}"
+                raise ValueError(msg)
+        cell_np = (
+            None
+            if not self._store_cells
+            else (
+                np.zeros((3, 3), dtype=np.float32)
+                if cell is None
+                else np.asarray(cell.matrix, dtype=np.float32)
+            )
+        )
+
         if self._policy.mode == "strict":
             if self._count >= self._capacity:
                 assert self._policy.max_bytes is not None
@@ -518,43 +542,38 @@ class BoundedFrameStore:
                     f"at step {step}"
                 )
                 raise MemoryError(msg)
-            self._ensure_capacity(self._count + 1)
-        else:
-            self._ensure_capacity(min(self._capacity, self._count + 1))
-
-        assert self._positions is not None
-        assert self._steps is not None
-        assert self._times is not None
-
-        pos_np = np.asarray(positions, dtype=np.float32)
-        if pos_np.shape != (self._n_atoms, 3):
-            msg = f"expected positions shape {(self._n_atoms, 3)}, got {pos_np.shape}"
-            raise ValueError(msg)
-
-        idx = self._write_index
-        self._positions[idx] = pos_np
-        if self._velocities is not None:
-            if velocities is None:
-                msg = "retain_velocities=True requires frame velocities"
-                raise ValueError(msg)
-            vel_np = np.asarray(velocities, dtype=np.float32)
-            if vel_np.shape != (self._n_atoms, 3):
-                msg = f"expected velocities shape {(self._n_atoms, 3)}, got {vel_np.shape}"
-                raise ValueError(msg)
-            self._velocities[idx] = vel_np
-        if self._cells is not None:
-            if cell is None:
-                self._cells[idx] = 0.0
-            else:
-                self._cells[idx] = np.asarray(cell.matrix, dtype=np.float32)
-        self._steps[idx] = int(step)
-        self._times[idx] = float(time)
-
-        if self._count < self._allocated_capacity:
+            chunk = self._ensure_strict_write_chunk()
+            idx = chunk.count
+            chunk.positions[idx] = pos_np
+            if chunk.velocities is not None and vel_np is not None:
+                chunk.velocities[idx] = vel_np
+            if chunk.cells is not None and cell_np is not None:
+                chunk.cells[idx] = cell_np
+            chunk.steps[idx] = int(step)
+            chunk.times[idx] = float(time)
+            chunk.count += 1
             self._count += 1
+            return
+
+        # Ring mode: single fixed allocation, zero resize copies.
+        if self._ring_chunk is None:
+            self._ring_chunk = self._allocate_chunk(self._capacity)
+            self._allocated_capacity = self._capacity
+        ring = self._ring_chunk
+        idx = self._ring_write_index
+        ring.positions[idx] = pos_np
+        if ring.velocities is not None and vel_np is not None:
+            ring.velocities[idx] = vel_np
+        if ring.cells is not None and cell_np is not None:
+            ring.cells[idx] = cell_np
+        ring.steps[idx] = int(step)
+        ring.times[idx] = float(time)
+        if self._count < ring.capacity:
+            self._count += 1
+            ring.count = self._count
         else:
             self._dropped_frames += 1
-        self._write_index = (idx + 1) % self._allocated_capacity
+        self._ring_write_index = (idx + 1) % ring.capacity
 
     def __call__(self, event: ReporterEvent) -> None:
         """Consume a runtime reporter event, recording ``"sample"`` frames."""
@@ -569,79 +588,169 @@ class BoundedFrameStore:
             cell=event.cell,
         )
 
-    def _ordered_indices(self) -> np.ndarray:
+    def iter_chunk_views(
+        self,
+    ) -> Iterator[
+        tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]
+    ]:
+        """Yield zero-copy chronological views ``(positions, velocities, cells, steps, times)``."""
+
         if self._count == 0:
-            return np.empty((0,), dtype=np.int64)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return np.arange(self._count, dtype=np.int64)
-        return np.concatenate(
-            (
-                np.arange(self._write_index, self._allocated_capacity, dtype=np.int64),
-                np.arange(0, self._write_index, dtype=np.int64),
+            return
+        if self._policy.mode == "strict":
+            for chunk in self._strict_chunks:
+                if chunk.count == 0:
+                    continue
+                n = chunk.count
+                yield (
+                    chunk.positions[:n],
+                    None if chunk.velocities is None else chunk.velocities[:n],
+                    None if chunk.cells is None else chunk.cells[:n],
+                    chunk.steps[:n],
+                    chunk.times[:n],
+                )
+            return
+        ring = self._ring_chunk
+        if ring is None:
+            return
+        if self._count < ring.capacity or self._ring_write_index == 0:
+            n = self._count
+            yield (
+                ring.positions[:n],
+                None if ring.velocities is None else ring.velocities[:n],
+                None if ring.cells is None else ring.cells[:n],
+                ring.steps[:n],
+                ring.times[:n],
             )
+            return
+        split = self._ring_write_index
+        yield (
+            ring.positions[split:],
+            None if ring.velocities is None else ring.velocities[split:],
+            None if ring.cells is None else ring.cells[split:],
+            ring.steps[split:],
+            ring.times[split:],
         )
+        yield (
+            ring.positions[:split],
+            None if ring.velocities is None else ring.velocities[:split],
+            None if ring.cells is None else ring.cells[:split],
+            ring.steps[:split],
+            ring.times[:split],
+        )
+
+    def first_and_last_steps(self) -> tuple[int | None, int | None]:
+        """Return ``(first_step, last_step)`` in O(1) without copying frame arrays."""
+
+        if self._count == 0:
+            return None, None
+        first_step: int | None = None
+        last_step: int | None = None
+        for _, _, _, steps_view, _ in self.iter_chunk_views():
+            if steps_view.size == 0:
+                continue
+            if first_step is None:
+                first_step = int(steps_view[0])
+            last_step = int(steps_view[-1])
+        return first_step, last_step
+
+    def first_step_stride(self) -> int:
+        """Infer initial step stride between the first two retained frames in O(1)."""
+
+        first: int | None = None
+        for _, _, _, steps_view, _ in self.iter_chunk_views():
+            for val in steps_view:
+                ival = int(val)
+                if first is None:
+                    first = ival
+                else:
+                    delta = ival - first
+                    return delta if delta > 0 else 1
+        return 1
+
+    def has_nonzero_cells(self) -> bool:
+        """Check whether any retained frame stores a non-zero periodic cell matrix."""
+
+        if not self._store_cells or self._count == 0:
+            return False
+        for _, _, cells_view, _, _ in self.iter_chunk_views():
+            if cells_view is not None and bool(np.any(cells_view != 0.0)):
+                return True
+        return False
 
     def positions(self) -> np.ndarray:
         """Return retained positions in chronological order, shape ``(n_frames, n_atoms, 3)``."""
 
-        if self._count == 0 or self._positions is None:
+        if self._count == 0:
             return np.empty((0, self._n_atoms, 3), dtype=np.float32)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return self._positions[: self._count].copy()
-        return self._positions[self._ordered_indices()]
+        chunks = [pos for pos, _, _, _, _ in self.iter_chunk_views()]
+        if len(chunks) == 1:
+            return chunks[0].copy()
+        return np.concatenate(chunks, axis=0)
 
     def velocities(self) -> np.ndarray | None:
         """Return retained velocities in chronological order, or ``None`` if disabled."""
 
         if not self._policy.retain_velocities:
             return None
-        if self._count == 0 or self._velocities is None:
+        if self._count == 0:
             return np.empty((0, self._n_atoms, 3), dtype=np.float32)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return self._velocities[: self._count].copy()
-        return self._velocities[self._ordered_indices()]
+        chunks = [vel for _, vel, _, _, _ in self.iter_chunk_views() if vel is not None]
+        if len(chunks) == 1:
+            return chunks[0].copy()
+        return np.concatenate(chunks, axis=0)
 
     def cells(self) -> np.ndarray | None:
         """Return retained per-frame 3x3 cell matrices, or ``None`` when unstored."""
 
         if not self._store_cells:
             return None
-        if self._count == 0 or self._cells is None:
+        if self._count == 0:
             return np.empty((0, 3, 3), dtype=np.float32)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return self._cells[: self._count].copy()
-        return self._cells[self._ordered_indices()]
+        chunks = [cells for _, _, cells, _, _ in self.iter_chunk_views() if cells is not None]
+        if len(chunks) == 1:
+            return chunks[0].copy()
+        return np.concatenate(chunks, axis=0)
 
     def steps(self) -> np.ndarray:
         """Return retained step indices in chronological order."""
 
-        if self._count == 0 or self._steps is None:
+        if self._count == 0:
             return np.empty((0,), dtype=np.int64)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return self._steps[: self._count].copy()
-        return self._steps[self._ordered_indices()]
+        chunks = [steps for _, _, _, steps, _ in self.iter_chunk_views()]
+        if len(chunks) == 1:
+            return chunks[0].copy()
+        return np.concatenate(chunks, axis=0)
 
     def times(self) -> np.ndarray:
         """Return retained simulation times in chronological order."""
 
-        if self._count == 0 or self._times is None:
+        if self._count == 0:
             return np.empty((0,), dtype=np.float64)
-        if self._count < self._allocated_capacity or self._write_index == 0:
-            return self._times[: self._count].copy()
-        return self._times[self._ordered_indices()]
+        chunks = [times for _, _, _, _, times in self.iter_chunk_views()]
+        if len(chunks) == 1:
+            return chunks[0].copy()
+        return np.concatenate(chunks, axis=0)
 
     def clear(self) -> None:
-        """Release retained frame counts while keeping allocation capacity bounded."""
+        """Reset retained frame counts and drop strict chunks."""
 
+        self._strict_chunks.clear()
+        if self._ring_chunk is not None:
+            self._ring_chunk.count = 0
+            self._ring_write_index = 0
+        else:
+            self._allocated_capacity = 0
+        if self._policy.mode == "strict":
+            self._allocated_capacity = 0
         self._count = 0
-        self._write_index = 0
         self._total_seen = 0
         self._dropped_frames = 0
 
     def metadata(self) -> dict[str, Any]:
         """Return exact provenance metadata describing retained and dropped frames."""
 
-        steps_arr = self.steps()
+        first_step, last_step = self.first_and_last_steps()
         return {
             "retention_mode": self._policy.mode,
             "max_bytes": self._policy.max_bytes,
@@ -653,8 +762,8 @@ class BoundedFrameStore:
             "retained_frames": self._count,
             "total_seen_frames": self._total_seen,
             "dropped_frames": self._dropped_frames,
-            "first_retained_step": None if steps_arr.size == 0 else int(steps_arr[0]),
-            "last_retained_step": None if steps_arr.size == 0 else int(steps_arr[-1]),
+            "first_retained_step": first_step,
+            "last_retained_step": last_step,
         }
 
 
@@ -713,6 +822,7 @@ class BoundedDiagnosticSummary:
         self._last_step: int | None = None
         self._last_time: float | None = None
         self._latest_record: dict[str, Any] | None = None
+        self._has_pressure_measurements = False
 
     @property
     def max_records(self) -> int:
@@ -751,6 +861,12 @@ class BoundedDiagnosticSummary:
         return self._last_time
 
     @property
+    def has_pressure_measurements(self) -> bool:
+        """Whether any observed diagnostic event carried measured pressure."""
+
+        return self._has_pressure_measurements
+
+    @property
     def latest(self) -> dict[str, Any] | None:
         """Copy of the most recent diagnostic record, or ``None`` if empty."""
 
@@ -767,6 +883,12 @@ class BoundedDiagnosticSummary:
         if event.event_type != "diagnostic":
             return
         volume = None if event.cell is None else _to_float_or_none(event.cell.volume)
+        pressure_val = _to_float_or_none(event.pressure)
+        virial_present = event.virial_tensor is not None and bool(
+            np.any(np.asarray(event.virial_tensor) != 0.0)
+        )
+        if pressure_val is not None and (pressure_val != 0.0 or virial_present):
+            self._has_pressure_measurements = True
         record: dict[str, Any] = {
             "step": int(event.step),
             "time": float(event.time),
@@ -775,7 +897,7 @@ class BoundedDiagnosticSummary:
             "kinetic_energy": _to_float_or_none(event.kinetic_energy),
             "total_energy": _to_float_or_none(event.total_energy),
             "temperature": _to_float_or_none(event.temperature),
-            "pressure": _to_float_or_none(event.pressure),
+            "pressure": pressure_val,
             "volume": volume,
             "pair_count": _to_float_or_none(event.pair_count),
             "rebuild_count": _to_float_or_none(event.rebuild_count),
@@ -818,3 +940,4 @@ class BoundedDiagnosticSummary:
         self._last_step = None
         self._last_time = None
         self._latest_record = None
+        self._has_pressure_measurements = False
