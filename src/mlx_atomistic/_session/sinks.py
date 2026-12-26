@@ -66,7 +66,9 @@ def export_dcd(
     estimate.check_budget(max_bytes)
 
     first_step, _ = frame_store.first_and_last_steps()
-    nsavc = frame_store.first_step_stride()
+    nsavc = frame_store.uniform_step_stride()
+    if nsavc is None and frame_store.retained_count > 1:
+        raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
     with StreamingDCDReporter(
         target,
         dt=dt,
@@ -74,7 +76,7 @@ def export_dcd(
         n_atoms=frame_store.n_atoms,
         has_unit_cell=has_cell,
         istart=0 if first_step is None else first_step,
-        nsavc=nsavc,
+        nsavc=nsavc or 1,
     ) as writer:
         for pos_chunk, _, cell_chunk, step_chunk, _ in frame_store.iter_chunk_views():
             for idx in range(pos_chunk.shape[0]):
@@ -92,6 +94,7 @@ def export_dcd(
         "written_frames": written,
         "estimated_bytes": estimate.estimated_bytes,
         "written_bytes": estimate.estimated_bytes,
+        "retained_step_stride": nsavc,
         **frame_store.metadata(),
     }
 
@@ -122,7 +125,10 @@ def export_npz(
 
     merged_metadata = {
         **(metadata or {}),
-        "retention": frame_store.metadata(),
+        "retention": {
+            **frame_store.metadata(),
+            "retained_step_stride": frame_store.uniform_step_stride(),
+        },
         "diagnostics_summary": diagnostics.summary(),
     }
     encoded_metadata = _encode_npz_json(merged_metadata)
@@ -175,7 +181,7 @@ def export_npz(
         "written_diagnostics": len(records),
         "estimated_bytes": estimate.estimated_bytes,
         "written_bytes": written_bytes,
-        **frame_store.metadata(),
+        **merged_metadata["retention"],
     }
 
 

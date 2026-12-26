@@ -11,7 +11,7 @@ import numpy as np
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import ReporterEvent
 
-RetentionMode = Literal["none", "strict", "ring"]
+RetentionMode = Literal["none", "strict", "ring", "decimate"]
 
 _DCD_FIXED_HEADER_BYTES = 84 + 8 + (4 + 80 + 8) + (4 + 8)
 _DCD_UNIT_CELL_RECORD_BYTES = 48 + 8
@@ -42,11 +42,9 @@ class RetentionPolicy:
         mode: Frame retention mode, one of ``"none"`` (current state and bounded
             summary only), ``"strict"`` (retain all sampled frames up to
             ``max_bytes``, failing before execution if exceeded), or ``"ring"``
-            (fixed-capacity circular buffer bounded by ``max_bytes``). Defaults
-            to ``"none"``.
-        max_bytes: Hard host-memory byte budget for retained frames. Required
-            when ``mode`` is ``"strict"`` or ``"ring"``. Ignored when ``mode``
-            is ``"none"`` (must be ``None`` or non-negative).
+            (keep recent samples) or ``"decimate"`` (double the sampling stride
+            whenever the fixed buffer fills). Defaults to ``"none"``.
+        max_bytes: Hard host-memory byte budget required for any frame retention.
         retain_velocities: Whether retained frames also store float32 velocities
             alongside coordinates. Defaults to ``False``.
         max_diagnostic_records: Maximum number of recent scalar diagnostic
@@ -61,8 +59,8 @@ class RetentionPolicy:
     diagnostic_block_size: int | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in {"none", "strict", "ring"}:
-            msg = f"unsupported retention mode {self.mode!r}, expected 'none', 'strict', or 'ring'"
+        if self.mode not in {"none", "strict", "ring", "decimate"}:
+            msg = f"unsupported retention mode {self.mode!r}"
             raise ValueError(msg)
         if self.mode == "none":
             if self.max_bytes is not None:
@@ -167,6 +165,34 @@ class RetentionPolicy:
 
         return cls(
             mode="ring",
+            max_bytes=max_bytes,
+            retain_velocities=retain_velocities,
+            max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
+        )
+
+    @classmethod
+    def decimate(
+        cls,
+        *,
+        max_bytes: int,
+        retain_velocities: bool = False,
+        max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
+    ) -> RetentionPolicy:
+        """Keep the first sample and progressively thin later samples in place.
+
+        Args:
+            max_bytes: Host storage budget for at least two frames.
+            retain_velocities: Store velocities alongside coordinates.
+            max_diagnostic_records: Maximum recent rows and completed blocks per history.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
+
+        Returns:
+            A retention policy that never changes integration or reporter cadence.
+        """
+        return cls(
+            mode="decimate",
             max_bytes=max_bytes,
             retain_velocities=retain_velocities,
             max_diagnostic_records=max_diagnostic_records,
@@ -350,14 +376,27 @@ class _FrameChunk:
     def capacity(self) -> int:
         return int(self.positions.shape[0])
 
+    def keep_even_rows(self) -> None:
+        """Compact in place without allocating a second trajectory or overlapping views."""
+        kept = (self.count + 1) // 2
+        # Row zero stays put. Each destination range ends before its source begins.
+        start = 1
+        while start < kept:
+            stop = min(2 * start, kept)
+            for values in (self.positions, self.velocities, self.cells, self.steps, self.times):
+                if values is not None:
+                    values[start:stop] = values[2 * start : 2 * stop : 2]
+            start = stop
+        self.count = kept
+
 
 class BoundedFrameStore:
-    """Host-memory circular or chunked-strict frame store bounded by a hard byte budget.
+    """Host-memory frame store bounded by a hard byte budget.
 
     Frames are copied once from materialized MLX arrays into pre-allocated host
     NumPy buffers. In ``strict`` mode, storage grows by fixed-size chunks rather
     than copying previous arrays, so allocated bytes never exceed ``max_bytes``.
-    In ``ring`` mode, a single fixed-capacity circular buffer is allocated once.
+    The ring and decimation policies each use one fixed-capacity allocation.
     """
 
     def __init__(
@@ -387,15 +426,17 @@ class BoundedFrameStore:
                 )
                 raise MemoryError(msg)
 
-        # Ring storage (allocated once when first frame arrives in ring mode).
-        self._ring_chunk: _FrameChunk | None = None
-        self._ring_write_index = 0
+        if policy.mode == "decimate" and self._capacity < 2:
+            raise MemoryError("decimation requires a budget for at least two frames")
+
+        self._fixed_chunk: _FrameChunk | None = None
+        self._write_index = 0
         # Chunked storage for strict mode (never duplicates prior chunks on growth).
         self._strict_chunks: list[_FrameChunk] = []
         self._allocated_capacity = 0
         self._count = 0
         self._total_seen = 0
-        self._dropped_frames = 0
+        self._sample_stride = 1
 
     @property
     def policy(self) -> RetentionPolicy:
@@ -429,9 +470,8 @@ class BoundedFrameStore:
 
     @property
     def dropped_frames(self) -> int:
-        """Frames not kept due to ``none`` mode or ``ring`` overwrite."""
-
-        return self._dropped_frames
+        """Number of observed frames no longer available in this store."""
+        return self._total_seen - self._count
 
     @property
     def per_frame_bytes(self) -> int:
@@ -459,11 +499,7 @@ class BoundedFrameStore:
                 if self._policy.retain_velocities
                 else None
             ),
-            cells=(
-                np.empty((cap, 3, 3), dtype=np.float32)
-                if self._store_cells
-                else None
-            ),
+            cells=(np.empty((cap, 3, 3), dtype=np.float32) if self._store_cells else None),
             steps=np.empty((cap,), dtype=np.int64),
             times=np.empty((cap,), dtype=np.float64),
             count=0,
@@ -486,8 +522,8 @@ class BoundedFrameStore:
                     f"exceeding max_bytes {self._policy.max_bytes:,}"
                 )
                 raise MemoryError(msg)
-        elif self._policy.mode == "ring" and self._ring_chunk is None:
-            self._ring_chunk = self._allocate_chunk(self._capacity)
+        elif self._fixed_chunk is None:
+            self._fixed_chunk = self._allocate_chunk(self._capacity)
             self._allocated_capacity = self._capacity
 
     def _ensure_strict_write_chunk(self) -> _FrameChunk:
@@ -516,10 +552,18 @@ class BoundedFrameStore:
     ) -> None:
         """Record one sampled frame according to the configured retention policy."""
 
-        self._total_seen += 1
-        if self._policy.mode == "none":
-            self._dropped_frames += 1
+        index = self._total_seen
+        if self._policy.mode == "none" or index % self._sample_stride:
+            self._total_seen += 1
             return
+        if self._policy.mode == "decimate" and self._count == self._capacity:
+            assert self._fixed_chunk is not None
+            self._fixed_chunk.keep_even_rows()
+            self._count = self._write_index = self._fixed_chunk.count
+            self._sample_stride *= 2
+            if index % self._sample_stride:
+                self._total_seen += 1
+                return
 
         pos_np = np.asarray(positions, dtype=np.float32)
         if pos_np.shape != (self._n_atoms, 3):
@@ -545,45 +589,27 @@ class BoundedFrameStore:
         )
 
         if self._policy.mode == "strict":
-            if self._count >= self._capacity:
-                assert self._policy.max_bytes is not None
-                msg = (
-                    f"strict frame retention exceeded max_bytes {self._policy.max_bytes:,} "
-                    f"at step {step}"
-                )
-                raise MemoryError(msg)
             chunk = self._ensure_strict_write_chunk()
             idx = chunk.count
-            chunk.positions[idx] = pos_np
-            if chunk.velocities is not None and vel_np is not None:
-                chunk.velocities[idx] = vel_np
-            if chunk.cells is not None and cell_np is not None:
-                chunk.cells[idx] = cell_np
-            chunk.steps[idx] = int(step)
-            chunk.times[idx] = float(time)
+        else:
+            if self._fixed_chunk is None:
+                self.preflight_segment(1)
+            assert self._fixed_chunk is not None
+            chunk = self._fixed_chunk
+            idx = self._write_index
+            self._write_index = (idx + 1) % chunk.capacity
+
+        chunk.positions[idx] = pos_np
+        if chunk.velocities is not None and vel_np is not None:
+            chunk.velocities[idx] = vel_np
+        if chunk.cells is not None and cell_np is not None:
+            chunk.cells[idx] = cell_np
+        chunk.steps[idx] = int(step)
+        chunk.times[idx] = float(time)
+        self._total_seen += 1
+        if chunk.count < chunk.capacity:
             chunk.count += 1
             self._count += 1
-            return
-
-        # Ring mode: single fixed allocation, zero resize copies.
-        if self._ring_chunk is None:
-            self._ring_chunk = self._allocate_chunk(self._capacity)
-            self._allocated_capacity = self._capacity
-        ring = self._ring_chunk
-        idx = self._ring_write_index
-        ring.positions[idx] = pos_np
-        if ring.velocities is not None and vel_np is not None:
-            ring.velocities[idx] = vel_np
-        if ring.cells is not None and cell_np is not None:
-            ring.cells[idx] = cell_np
-        ring.steps[idx] = int(step)
-        ring.times[idx] = float(time)
-        if self._count < ring.capacity:
-            self._count += 1
-            ring.count = self._count
-        else:
-            self._dropped_frames += 1
-        self._ring_write_index = (idx + 1) % ring.capacity
 
     def __call__(self, event: ReporterEvent) -> None:
         """Consume a runtime reporter event, recording ``"sample"`` frames."""
@@ -600,9 +626,7 @@ class BoundedFrameStore:
 
     def iter_chunk_views(
         self,
-    ) -> Iterator[
-        tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]
-    ]:
+    ) -> Iterator[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]]:
         """Yield zero-copy chronological views ``(positions, velocities, cells, steps, times)``."""
 
         if self._count == 0:
@@ -620,10 +644,10 @@ class BoundedFrameStore:
                     chunk.times[:n],
                 )
             return
-        ring = self._ring_chunk
+        ring = self._fixed_chunk
         if ring is None:
             return
-        if self._count < ring.capacity or self._ring_write_index == 0:
+        if self._count < ring.capacity or self._write_index == 0:
             n = self._count
             yield (
                 ring.positions[:n],
@@ -633,7 +657,7 @@ class BoundedFrameStore:
                 ring.times[:n],
             )
             return
-        split = self._ring_write_index
+        split = self._write_index
         yield (
             ring.positions[split:],
             None if ring.velocities is None else ring.velocities[split:],
@@ -654,29 +678,31 @@ class BoundedFrameStore:
 
         if self._count == 0:
             return None, None
-        first_step: int | None = None
-        last_step: int | None = None
-        for _, _, _, steps_view, _ in self.iter_chunk_views():
-            if steps_view.size == 0:
-                continue
-            if first_step is None:
-                first_step = int(steps_view[0])
-            last_step = int(steps_view[-1])
-        return first_step, last_step
+        if self._policy.mode == "strict":
+            last = self._strict_chunks[-1]
+            return int(self._strict_chunks[0].steps[0]), int(last.steps[last.count - 1])
+        chunk = self._fixed_chunk
+        assert chunk is not None
+        first = self._write_index if self._count == self._capacity else 0
+        return int(chunk.steps[first]), int(chunk.steps[self._write_index - 1])
 
-    def first_step_stride(self) -> int:
-        """Infer initial step stride between the first two retained frames in O(1)."""
-
-        first: int | None = None
-        for _, _, _, steps_view, _ in self.iter_chunk_views():
-            for val in steps_view:
-                ival = int(val)
-                if first is None:
-                    first = ival
-                else:
-                    delta = ival - first
-                    return delta if delta > 0 else 1
-        return 1
+    def uniform_step_stride(self) -> int | None:
+        """Return the exact step spacing, or None for irregular or single-frame samples."""
+        if self._count < 2:
+            return None
+        first, last = self.first_and_last_steps()
+        assert first is not None and last is not None
+        stride, remainder = divmod(last - first, self._count - 1)
+        if remainder or stride <= 0:
+            return None
+        expected = first
+        for _, _, _, steps, _ in self.iter_chunk_views():
+            for start in range(0, len(steps), 4096):
+                block = steps[start : start + 4096]
+                if int(block[0]) != expected or np.any(np.diff(block) != stride):
+                    return None
+                expected += len(block) * stride
+        return stride
 
     def has_nonzero_cells(self) -> bool:
         """Check whether any retained frame stores a non-zero periodic cell matrix."""
@@ -746,16 +772,16 @@ class BoundedFrameStore:
         """Reset retained frame counts and drop strict chunks."""
 
         self._strict_chunks.clear()
-        if self._ring_chunk is not None:
-            self._ring_chunk.count = 0
-            self._ring_write_index = 0
+        if self._fixed_chunk is not None:
+            self._fixed_chunk.count = 0
+            self._write_index = 0
         else:
             self._allocated_capacity = 0
         if self._policy.mode == "strict":
             self._allocated_capacity = 0
         self._count = 0
         self._total_seen = 0
-        self._dropped_frames = 0
+        self._sample_stride = 1
 
     def metadata(self) -> dict[str, Any]:
         """Return exact provenance metadata describing retained and dropped frames."""
@@ -771,7 +797,8 @@ class BoundedFrameStore:
             "capacity_frames": self._capacity,
             "retained_frames": self._count,
             "total_seen_frames": self._total_seen,
-            "dropped_frames": self._dropped_frames,
+            "dropped_frames": self.dropped_frames,
+            "sample_event_stride": self._sample_stride,
             "first_retained_step": first_step,
             "last_retained_step": last_step,
         }
