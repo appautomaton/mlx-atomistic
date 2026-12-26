@@ -2163,6 +2163,7 @@ def run_mlx(
                 diagnostic_interval=diagnostic_interval,
                 compile_force_evaluator=compile_force_evaluator,
                 retain_sampled_frames=effective_retain_sampled_frames,
+                retain_diagnostics=effective_retain_diagnostics,
                 center_of_mass_motion_interval=cmm_interval,
                 ensemble=protocol_report.metadata["ensemble"],
                 proof_mode=protocol_report.metadata["proof_mode"],

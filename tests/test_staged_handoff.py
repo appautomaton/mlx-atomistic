@@ -134,3 +134,32 @@ def test_prepared_npt_checkpoint_resumes_both_random_streams_without_replay(monk
     assert actual.thermostat == expected.thermostat
     assert actual.barostat["rng_state"] == expected.barostat["rng_state"]
     assert actual.barostat["attempts"] == expected.barostat["attempts"] == 3
+
+
+@pytest.mark.parametrize(("minimize", "equilibrate"), [(1, 0), (0, 2), (1, 2)])
+def test_prepared_nvt_respects_diagnostic_retention_after_preparation(minimize, equilibrate):
+    """The setup protocol must not override the production retention policy."""
+    prepared = _prepared("nvt")
+
+    def run(**kwargs):
+        return runner.run_mlx(
+            prepared,
+            steps=5,
+            sample_interval=2,
+            diagnostic_interval=1,
+            temperature=1.0,
+            minimize_steps=minimize,
+            equilibration_steps=equilibrate,
+            **kwargs,
+        )
+
+    bounded = run()
+    full = run(retain_diagnostics=True)
+    frames_only = run(retain_diagnostics=False, retain_sampled_frames=True)
+    np.testing.assert_array_equal(np.asarray(bounded.diagnostic_steps), [5])
+    np.testing.assert_array_equal(np.asarray(frames_only.diagnostic_steps), [5])
+    np.testing.assert_array_equal(np.asarray(frames_only.sampled_steps), [0, 2, 4, 5])
+    np.testing.assert_array_equal(np.asarray(full.diagnostic_steps), np.arange(6))
+    np.testing.assert_array_equal(
+        np.asarray(bounded.final_state.positions), np.asarray(full.final_state.positions)
+    )
