@@ -7,6 +7,7 @@ storage until they acknowledge the frame. Only control records cross anonymous p
 from __future__ import annotations
 
 import math
+import mmap
 import os
 import secrets
 import select
@@ -100,11 +101,38 @@ def _pipe(read_owner: ExitStack, write_owner: ExitStack) -> tuple[int, int]:
     return read_fd, write_fd
 
 
+class _Attachment:
+    """A reader's mapping of a publisher's segment, with no way to unlink its name.
+
+    CPython 3.13 SharedMemory unlinks the name if an attach fails, even with track=False.
+    Check the owner and the size first, so that an unexpected segment is never mapped.
+    """
+
+    __slots__ = ("buf",)
+
+    def __init__(self, name: str, size: int) -> None:
+        import _posixshmem
+
+        fd = _posixshmem.shm_open("/" + name, os.O_RDWR, mode=0o600)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise PermissionError("trajectory segment must be private to the current user")
+            if info.st_size != size:
+                raise ValueError("segment does not match publisher layout and generation")
+            self.buf = mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+
+    def close(self) -> None:
+        self.buf.close()
+
+
 class _ReaderState:
     __slots__ = ("busy", "segment")
 
     def __init__(self) -> None:
-        self.segment: SharedMemory | None = None
+        self.segment: _Attachment | None = None
         self.busy = False
 
 
@@ -381,9 +409,9 @@ class SharedTrajectoryReader:
             _admit(size, max_bytes)
             self._timeout = _duration(timeout)
             self._layout = layout
-            self._state.segment = SharedMemory(name=layout.name, track=False)
+            self._state.segment = _Attachment(layout.name, size)
             header = layout._header()
-            if self._state.segment.size != size or self._state.segment.buf[: len(header)] != header:
+            if self._state.segment.buf[: len(header)] != header:
                 raise ValueError("segment does not match publisher layout and generation")
             deadline = monotonic() + self._timeout
             _send(self._outgoing, layout.generation.encode("ascii"), deadline)
@@ -444,7 +472,7 @@ class SharedFrame:
     release. Step, time and scalars are independent Python values.
     """
 
-    def __init__(self, reader: SharedTrajectoryReader, segment: SharedMemory, sequence: int):
+    def __init__(self, reader: SharedTrajectoryReader, segment: _Attachment, sequence: int):
         self._reader = reader
         self._sequence = sequence
         self._stream: mx.Stream | None = None
@@ -453,8 +481,8 @@ class SharedFrame:
         )
         self._arrays = reader._layout._views(segment, sequence, has_cell)
         self._roots = [weakref.ref(array) for array in self._arrays.values()]
-        # np.ndarray(buffer=...) alone cannot keep SharedMemory.close() from
-        # unmapping an escaped view. Pin the mapping to each root on abort.
+        # np.ndarray(buffer=...) holds no buffer export, so closing the mapping
+        # would unmap an escaped view. Pin the mapping to each root on abort.
         for array in self._arrays.values():
             weakref.finalize(array, _keep_mapping, segment).atexit = False
         self._released = False
@@ -532,5 +560,5 @@ class SharedFrame:
         self._released = True
 
 
-def _keep_mapping(segment: SharedMemory) -> None:
+def _keep_mapping(segment: _Attachment) -> None:
     """Hold the mapping until the last borrowed array disappears, even on abort."""
