@@ -86,6 +86,10 @@ The interpreter owns the live state. A new process cannot recover it from a
 shared Python environment. `sim.checkpoint()` creates an in-memory restart
 point. Only an explicitly exported checkpoint can survive process exit.
 
+For an independent analysis process, attach a
+[shared-memory trajectory reader](md-shared-memory.md) before advancing.
+The simulation owner keeps the live state and sends only requested samples.
+
 ### Choose what to retain before running
 
 - `RetentionPolicy.none()` (the default) retains only the current state and a
