@@ -1,16 +1,18 @@
-"""Inputs of built-in models that a checkpoint must read explicitly.
+"""Checkpoint inputs and units of built-in models.
 
-The checkpoint identity covers public fields. The classes below also keep
+The checkpoint identity covers public fields. Some built-in classes also keep
 scientific inputs in private attributes, or sit inside another force term.
 Classes are matched by qualified name, so no model module is imported here.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
+
+from mlx_atomistic.units import SUPPORTED_REAL_UNITS, MDUnitSystem
 
 _Reader = Callable[[Any], dict[str, Any]]
 
@@ -81,6 +83,10 @@ _INPUTS: dict[str, _Reader] = {
 }
 
 
+def _class_name(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 def model_inputs(value: object) -> dict[str, Any] | None:
     """Return the scientific inputs of a known built-in model.
 
@@ -96,7 +102,7 @@ def model_inputs(value: object) -> dict[str, Any] | None:
     readers = [
         _INPUTS[name]
         for cls in reversed(type(value).__mro__)
-        if (name := f"{cls.__module__}.{cls.__qualname__}") in _INPUTS
+        if (name := _class_name(cls)) in _INPUTS
     ]
     if not readers:
         return None
@@ -104,3 +110,57 @@ def model_inputs(value: object) -> dict[str, Any] | None:
     for reader in readers:
         inputs.update(reader(value))
     return inputs
+
+
+def _own_units(term: Any) -> tuple[str, str]:
+    return term.unit, term.energy_unit
+
+
+# The units of the positions a term reads and of the energies it returns.
+_UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
+    "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
+    # The model itself returns eV. Any other scale is a conversion by the caller.
+    "mlx_atomistic.tensornet2.AceFFForceTerm": lambda term: (
+        "angstrom",
+        "eV" if term.energy_scale == 1.0 else "kJ/mol",
+    ),
+    "mlx_atomistic.qc.grad.QCForceTerm": _own_units,
+    "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _own_units,
+    "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _own_units,
+    "mlx_atomistic.qc.excited_grad.CISForceTerm": _own_units,
+    "mlx_atomistic.qc.dispersion.D3ForceTerm": _own_units,
+}
+
+
+def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | None) -> None:
+    """Reject a built-in model that is set up for other units than the simulation.
+
+    Only models passed directly are checked. Adapters, subclasses and terms of the caller
+    can convert units, so they pass. So does a unit system without physical labels.
+
+    Args:
+        terms: Force terms of the simulation.
+        unit_system: Units of the simulation, or ``None`` if it has none.
+
+    Raises:
+        ValueError: If a model reads or returns another physical unit.
+    """
+
+    if unit_system is None:
+        return
+    lengths, energies = SUPPORTED_REAL_UNITS["coordinates"], SUPPORTED_REAL_UNITS["energy"]
+    for term in terms:
+        declared = _UNITS.get(_class_name(type(term)))
+        if declared is None:
+            continue
+        length, energy = declared(term)
+        if unit_system.coordinates in lengths and unit_system.coordinates != length:
+            raise ValueError(
+                f"force term {term.name!r} reads positions in {length}, "
+                f"but unit_system has {unit_system.coordinates}"
+            )
+        if unit_system.energy in energies and energy not in energies:
+            raise ValueError(
+                f"force term {term.name!r} returns energies in {energy}, "
+                f"but unit_system has {unit_system.energy}"
+            )

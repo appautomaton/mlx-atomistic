@@ -1,4 +1,4 @@
-"""Checkpoint identity of built-in model terms.
+"""Checkpoint identity and units of built-in model terms.
 
 All models are tiny and random. Most cases only save and restore, so no model runs.
 """
@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.simulation as simulation_module
 from mlx_atomistic._session import carry, model_contracts
 from mlx_atomistic._session.carry import force_terms_identity
 from mlx_atomistic.forcefields import HarmonicBondPotential
@@ -39,6 +40,7 @@ from tests.helpers.tensornet2_numpy_oracle import (
     make_synthetic_tensornet2_fixture,
 )
 
+EV = 96.48533212331002  # One eV in kJ/mol.
 WATER = [8, 1, 1]
 POSITIONS = np.array(
     [[0.0, 0.0, 0.1], [0.0, 0.8, -0.5], [0.0, -0.8, -0.5], [2.0, 0.0, 0.0], [3.0, 1.0, 0.0]],
@@ -217,7 +219,97 @@ def test_identities_of_other_terms_are_unchanged(monkeypatch):
         assert force_terms_identity([term]) == previous_identity(term, monkeypatch)
 
 
+NANOMETER = MDUnitSystem(coordinates="nanometer")
+MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
+    "PET in nm": (pet, NANOMETER, "positions in angstrom"),
+    "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
+    "AceFF in nm": (lambda: aceff(energy_scale=EV), NANOMETER, "positions in angstrom"),
+    "QC in bohr": (
+        lambda: QCForceTerm(["O", "H", "H"], "sto-3g", unit="bohr"),
+        MDUnitSystem(),
+        "positions in bohr",
+    ),
+    "KS in hartree": (
+        lambda: KSForceTerm(["O", "H", "H"], "sto-3g", energy_unit="hartree"),
+        MDUnitSystem(),
+        "energies in hartree",
+    ),
+    "D3 in nm": (lambda: D3ForceTerm(["O", "H", "H"]), NANOMETER, "positions in angstrom"),
+}
+
+
+@pytest.mark.parametrize("case", MISMATCHED)
+def test_model_in_other_units_is_rejected_before_use(case, monkeypatch):
+    build, units, message = MISMATCHED[case]
+    term = build()
+    with pytest.raises(ValueError, match=message):
+        simulation(term, unit_system=units)
+    with pytest.raises(ValueError, match=message):
+        Simulation.steered(
+            POSITIONS[:3],
+            np.zeros((3, 3), np.float32),
+            ligand_indices=[0],
+            direction=[1.0, 0.0, 0.0],
+            target_start=0.0,
+            target_velocity=0.0,
+            bias_k=1.0,
+            force_terms=term,
+            unit_system=units,
+        )
+
+    live = simulation(HarmonicBondPotential([[0, 1]], [2.0], [1.0]), unit_system=units)
+    before = live._carry.force_terms
+    with pytest.raises(ValueError, match=message):
+        live.set_force_terms(term)
+    assert live._carry.force_terms is before
+
+    # An older version could save this session.
+    with monkeypatch.context() as patch:
+        patch.setattr(simulation_module, "require_model_units", lambda *_: None)
+        saved = simulation(term, unit_system=units).checkpoint()
+    with pytest.raises(ValueError, match=message):
+        Simulation.from_checkpoint(saved, force_terms=build())
+
+
+class ScaledPET(PETForceTerm):
+    """Read positions in nanometers, as an adapter of the caller could do."""
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        energy, forces = super().energy_forces(10.0 * positions, cell, pairs)
+        return energy, 10.0 * forces
+
+
+class BohrTerm:
+    """Convert its units internally, and describe them in its own way."""
+
+    name = "custom"
+    unit, energy_unit = "bohr", "hartree"
+
+
+@pytest.mark.parametrize(
+    ("build", "units"),
+    [
+        (pet, MDUnitSystem()),
+        (lambda: aceff(energy_scale=EV), MDUnitSystem()),
+        (lambda: solute(units=NANOMETER), NANOMETER),
+        (lambda: capped(pet(CLUSTER), units=NANOMETER), NANOMETER),
+        (lambda: ScaledPET(synthetic_weights(), WATER), NANOMETER),
+        (mlip, NANOMETER),
+        (BohrTerm, MDUnitSystem()),
+        (aceff, MDUnitSystem(energy="electronvolt")),
+        (pet, MDUnitSystem(coordinates="reduced", energy="reduced")),
+        (aceff, None),
+        (lambda: QCForceTerm(["O", "H", "H"], "sto-3g", unit="bohr"), None),
+    ],
+)
+def test_converted_custom_and_unlabeled_units_still_work(build, units):
+    term = build()
+    live = simulation(term, unit_system=units)
+    live.set_force_terms(term)
+    assert live._carry.force_terms == (term,)
+
+
 def test_every_listed_model_class_exists():
-    for name in model_contracts._INPUTS:
+    for name in {*model_contracts._INPUTS, *model_contracts._UNITS}:
         module, _, cls = name.rpartition(".")
         assert isinstance(getattr(importlib.import_module(module), cls), type), name
