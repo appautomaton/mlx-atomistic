@@ -98,6 +98,7 @@ from mlx_atomistic.dft.xc import (
     XCResult,
     _float64_grid_dot,
     _float64_grid_integral,
+    _float64_grid_reductions,
     _float64_scaled_diff_norm,
 )
 
@@ -253,12 +254,37 @@ def _get_or_build_fixed_cell_plan(
     return plan
 
 
-def _xc_energy_float64(xc_result: XCResult | SpinXCResult, dv: float) -> float:
-    """Reduce exchange-correlation total energy in float64 on CPU."""
-
-    if hasattr(xc_result, "total_energy_float64"):
-        return float(xc_result.total_energy_float64(dv))
-    return _float64_grid_integral(xc_result.energy_density, dv)
+def _scf_grid_energies(
+    density: mx.array,
+    hartree: mx.array,
+    xc_result: XCResult | SpinXCResult,
+    dv: float,
+    *,
+    spin_densities: tuple[mx.array, mx.array] | None = None,
+) -> tuple[float, float, float]:
+    """Compute Hartree, XC and density-potential energies at one fixed density."""
+    if spin_densities is None:
+        products = ((density, xc_result.potential),)
+    else:
+        products = (
+            (spin_densities[0], xc_result.up_potential),
+            (spin_densities[1], xc_result.down_potential),
+        )
+    if type(xc_result) in (XCResult, SpinXCResult):
+        coulomb, xc_energy, *channels = _float64_grid_reductions(
+            dv, (density, hartree), (xc_result.energy_density, None), *products
+        )
+    else:
+        # A custom functional can define its own integration rule.
+        coulomb = _float64_grid_dot(density, hartree, dv)
+        xc_energy = (
+            float(xc_result.total_energy_float64(dv))
+            if hasattr(xc_result, "total_energy_float64")
+            else _float64_grid_integral(xc_result.energy_density, dv)
+        )
+        channels = [_float64_grid_dot(left, right, dv) for left, right in products]
+    density_xc = channels[0] if spin_densities is None else channels[0] + channels[1]
+    return 0.5 * coulomb, xc_energy, density_xc
 
 
 def _next_scf_eigensolver_tolerance(
@@ -1196,9 +1222,9 @@ class _PeriodicSCFController:
             )
             for result in owned_results
         )
-        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
-        xc_energy = _xc_energy_float64(xc_result, dv)
-        density_xc = _float64_grid_dot(self.progress.density, xc_result.potential, dv)
+        hartree_energy, xc_energy, density_xc = _scf_grid_energies(
+            self.progress.density, hartree, xc_result, dv
+        )
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
         )
@@ -1356,19 +1382,8 @@ class _PeriodicSCFController:
             for channel_results in resolved_channels
             for result in channel_results
         )
-        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
-        xc_energy = _xc_energy_float64(xc_result, dv)
-        current_spin = self.progress.spin_densities
-        if current_spin is None:
-            raise RuntimeError("spin energy evaluation has no channel densities")
-        density_xc = _float64_grid_dot(
-            current_spin[0],
-            xc_result.up_potential,
-            dv,
-        ) + _float64_grid_dot(
-            current_spin[1],
-            xc_result.down_potential,
-            dv,
+        hartree_energy, xc_energy, density_xc = _scf_grid_energies(
+            self.progress.density, hartree, xc_result, dv, spin_densities=current_spin
         )
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
