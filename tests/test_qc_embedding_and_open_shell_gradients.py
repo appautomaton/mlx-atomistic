@@ -293,6 +293,85 @@ def _central_fd_qm_and_mm(
     return grad_qm, grad_mm
 
 
+def test_fixed_geometry_embedding_shares_ri_factors_and_matches_fresh_build(monkeypatch):
+    system = _make_system(_H2O_BOHR)
+    basis = load_basis(system, "sto-3g")
+    field = PointChargeField(_MM_COORDS_BOHR, _MM_CHARGES)
+    options = dict(aux_basis_mp2="def2-svp-ri", eri_backend="cpu", schwarz_tol=1e-10)
+    vacuum = build_ri_integrals(system, basis, **options)
+    fresh = build_ri_integrals(system, basis, point_charges=field, **options)
+    assert vacuum.b_tensor_mp2 is not None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Changing the field must not rebuild or refreeze three-center factors")
+
+    kernels = importlib.import_module("mlx_atomistic.qc.integrals")
+    for name in ("compute_eri_2c_matrix", "_compute_eri_3c_with_info", "_freeze_ri_b_tensor"):
+        monkeypatch.setattr(kernels, name, forbidden)
+
+    embedded = vacuum.with_point_charges(system, basis, field)
+    for name in ("b_tensor", "b_tensor_mp2", "overlap", "kinetic"):
+        assert getattr(embedded, name) is getattr(vacuum, name)
+        assert not getattr(embedded, name).flags.writeable
+    assert not embedded.nuclear.flags.writeable
+    assert embedded.point_charges is field and vacuum.point_charges is None
+    np.testing.assert_array_equal(embedded.nuclear, fresh.nuclear)
+    assert embedded.nuclear_repulsion_energy == fresh.nuclear_repulsion_energy
+    for name in (
+        "eri_precision",
+        "eri_schwarz_tol",
+        "eri_schwarz_tol_mp2",
+        "basis_fingerprint",
+        "aux_basis_fingerprint",
+        "aux_basis_mp2_fingerprint",
+        "geometry_basis_fingerprint",
+        "electronic_embedding_fingerprint",
+        "core_hamiltonian_fingerprint",
+    ):
+        assert getattr(embedded, name) == getattr(fresh, name)
+    electronic = vacuum.with_point_charges(system, basis, replace(field, include_nuc_mm=False))
+    assert electronic.nuclear_repulsion_energy == vacuum.nuclear_repulsion_energy
+    assert electronic.nuclear_repulsion_energy != embedded.nuclear_repulsion_energy
+    assert electronic.core_hamiltonian_fingerprint == embedded.core_hamiltonian_fingerprint
+    assert electronic.electronic_embedding_fingerprint == embedded.electronic_embedding_fingerprint
+    assert vacuum.core_hamiltonian_fingerprint != embedded.core_hamiltonian_fingerprint
+
+
+def test_fixed_geometry_embedding_rejects_wrong_inputs_before_contraction(monkeypatch):
+    system = _make_system(_H2O_BOHR)
+    basis = load_basis(system, "sto-3g")
+    field = PointChargeField(_MM_COORDS_BOHR, _MM_CHARGES)
+    vacuum = build_ri_integrals(system, basis, eri_backend="cpu")
+    embedded = vacuum.with_point_charges(system, basis, field)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Reject incompatible reuse before computing the new potential")
+
+    kernels = importlib.import_module("mlx_atomistic.qc.integrals")
+    monkeypatch.setattr(kernels, "compute_point_charge_attraction", forbidden)
+    moved = replace(system, positions_bohr=system.positions_bohr + 0.1)
+    with pytest.raises(ValueError, match="geometry"):
+        vacuum.with_point_charges(moved, load_basis(moved, "sto-3g"), field)
+    with pytest.raises(ValueError, match="orbital basis"):
+        vacuum.with_point_charges(system, load_basis(system, "6-31g*"), field)
+    with pytest.raises(ValueError, match="electron count"):
+        vacuum.with_point_charges(replace(system, charge=1, spin=1), basis, field)
+    with pytest.raises(ValueError, match="original vacuum"):
+        embedded.with_point_charges(system, basis, field)
+    # Removing the field label leaves its potential in the matrix.
+    with pytest.raises(ValueError, match="original vacuum"):
+        replace(embedded, point_charges=None).with_point_charges(system, basis, field)
+    vacuum.b_tensor.setflags(write=True)
+    with pytest.raises(ValueError, match="read-only"):
+        vacuum.with_point_charges(system, basis, field)
+    vacuum.b_tensor.setflags(write=False)
+    vacuum.nuclear.setflags(write=True)
+    vacuum.nuclear[0, 0] += 0.1
+    vacuum.nuclear.setflags(write=False)
+    with pytest.raises(ValueError, match="one-electron integrals have changed"):
+        vacuum.with_point_charges(system, basis, field)
+
+
 def test_point_charge_field_validation_and_primitives() -> None:
     """Validate PointChargeField, nuclear-MM, V_mm, and electronic QM/MM kernels."""
 

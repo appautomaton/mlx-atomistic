@@ -154,6 +154,32 @@ charges does not reproduce periodic electrostatics by construction. Compare
 spectra, state ordering and mutant shifts against a larger quantum region
 or [responsive embedding](https://doi.org/10.1021/acs.jctc.5b00650).
 
+For a charge-selection comparison at one fixed geometry, build the vacuum
+integrals once. Derive both fields from the original vacuum object and solve
+the electronic state separately in each field.
+
+```python
+vacuum = qc.build_ri_integrals(system, basis, aux_basis=aux_basis)
+states = []
+for field in (shell_field, full_box_field):
+    embedded = vacuum.with_point_charges(system, basis, field)
+    ground = qc.run_rks(embedded, basis, grid, functional="pbe0")
+    if not ground.converged:
+        raise RuntimeError("Embedding comparison requires a converged reference")
+    roots = qc.run_ri_tda(
+        ground, embedded, system=system, basis=basis, aux_basis=aux_basis, grid=grid
+    )
+    if not roots.converged:
+        raise RuntimeError("The excitation solver did not converge")
+    states.append((ground, roots))
+```
+
+Here `basis` is the orbital `BasisSet`. The example uses PBE0 to show data
+reuse. Match state character before comparing energies. Rebuild the vacuum
+integrals after moving any QM atom, changing the quantum region or changing
+either basis. The historical ADC(2) values above require a separate
+comparison with that method.
+
 ## 4. Select the ensemble solver before a blind test
 
 Compare a range-separated hybrid (`CAM-B3LYP`) and a global hybrid
