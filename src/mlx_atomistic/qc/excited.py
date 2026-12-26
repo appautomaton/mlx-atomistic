@@ -638,7 +638,7 @@ def _certify_orthogonal_complement(
         and diag_floor_ok
         and float(np.linalg.norm(au0 - diag * u0)) <= 1e-13 * max(1.0, float(np.linalg.norm(au0)))
     ):
-        diag_confirmed = True
+        diag_confirmed = rem_dim == 1
         if rem_dim >= 2 and steps < max_steps:
             u1 = _orth_single_against(u_conv, u_buf, k_u, rng.standard_normal(n_dim))
             if u1 is not None:
@@ -655,6 +655,8 @@ def _certify_orthogonal_complement(
             comb_diag = _check_combined(u_cur, au_cur, h_cur)
             if comb_diag is not None:
                 return "found", comb_diag[0], comb_diag[1], steps
+            if not _projected_symmetry_ok(u_cur, au_cur, h_cur):
+                return "unresolved", empty, empty, steps
             return "certified", empty, empty, steps
 
     while True:
@@ -700,12 +702,9 @@ def _certify_orthogonal_complement(
             if comb_hit is not None:
                 return "found", comb_hit[0], comb_hit[1], steps
 
-        if exhausted_space:
+        if exhausted_space or (search_conv and n_krylov >= _ROOT_CHECK_KRYLOV_VECTORS):
             if not _projected_symmetry_ok(u_cur, au_cur, h_cur):
                 return "unresolved", empty, empty, steps
-            return "certified", empty, empty, steps
-
-        if search_conv and n_krylov >= _ROOT_CHECK_KRYLOV_VECTORS:
             return "certified", empty, empty, steps
 
         if steps >= max_steps:
@@ -902,17 +901,18 @@ def _davidson_eigensolver_impl(
             if not certify_complement:
                 converged = True
                 break
-            if v_sub.shape[1] >= n_dim:
-                skew_full = 0.5 * (h_raw - h_raw.T)
-                mat_scale = float(np.max(np.linalg.norm(h_proj, axis=0))) if h_proj.size else 0.0
-                if anti_tol_val is None:
-                    sym_ok = float(np.max(np.linalg.norm(skew_full, axis=0))) <= max(
-                        tol_val, 1e-12 * mat_scale
-                    )
-                else:
-                    sym_ok = float(np.max(np.abs(skew_full))) <= max(
-                        anti_tol_val, 1e-5 * mat_scale
-                    )
+            # Check all directions already sampled, including trial vectors
+            # outside the requested Ritz space. Their skew can be invisible
+            # to the residuals of the requested roots.
+            skew = h_raw - h_proj
+            mat_scale = float(np.max(np.linalg.norm(h_proj, axis=0)))
+            if anti_tol_val is None:
+                sym_ok = float(np.max(np.linalg.norm(skew, axis=0))) <= max(
+                    tol_val, 1e-12 * mat_scale
+                )
+            else:
+                sym_ok = float(np.max(np.abs(skew))) <= max(anti_tol_val, 1e-5 * mat_scale)
+            if not sym_ok or v_sub.shape[1] >= n_dim:
                 converged = sym_ok
                 break
             rem_probe_budget = max_it - probe_steps_used
@@ -937,7 +937,24 @@ def _davidson_eigensolver_impl(
             if probe_status == "certified":
                 converged = True
                 break
-            if probe_status != "found" or it == max_it:
+            if probe_status != "found":
+                break
+            if it == max_it:
+                # Keep the better trial space even when another iteration is
+                # unavailable. The probe supplied orthogonal columns and their
+                # images, so this costs no new operator applications. The
+                # expanded space has not been certified and remains unconverged.
+                reduced = np.block([
+                    [best_evecs.T @ au_conv, best_evecs.T @ probe_avs],
+                    [probe_vecs.T @ au_conv, probe_vecs.T @ probe_avs],
+                ])
+                values, rotation = scipy.linalg.eigh(
+                    0.5 * (reduced + reduced.T), check_finite=False
+                )
+                best_evals = values[:n_req]
+                best_evecs = (
+                    best_evecs @ rotation[:n_req, :n_req] + probe_vecs @ rotation[n_req:, :n_req]
+                )
                 break
             # Probe vectors lie in U_conv^perp and may overlap unrequested columns
             # of v_sub, so project against v_sub (or their operator images) first.
