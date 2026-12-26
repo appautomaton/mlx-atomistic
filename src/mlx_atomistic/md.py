@@ -2118,6 +2118,33 @@ def _stack_or_empty(
     return mx.zeros((0, *tail_shape), dtype=dtype)
 
 
+def _stack_pressure_diagnostics(
+    virials: list[mx.array],
+    tensors: list[mx.array],
+    pressures: list[mx.array],
+    *,
+    count: int,
+    dtype: mx.Dtype,
+    virial_measured: bool,
+    pressure_measured: bool,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Keep measured rows aligned and share one scalar across omitted fields."""
+    zero = None if virial_measured and pressure_measured else _zero_scalar(dtype)
+
+    def series(values: list[mx.array], measured: bool, shape: tuple[int, ...]) -> mx.array:
+        if not measured:
+            return _broadcast_zero_series(count, tail_shape=shape, dtype=dtype, zero_scalar=zero)
+        if len(values) != count:
+            raise RuntimeError("measured pressure or virial rows do not match the diagnostic axis")
+        return _stack_or_empty(values, tail_shape=shape, dtype=dtype)
+
+    return (
+        series(virials, virial_measured, (3, 3)),
+        series(tensors, pressure_measured, (3, 3)),
+        series(pressures, pressure_measured, ()),
+    )
+
+
 def _array_or_empty(
     items: list[int] | list[float],
     *,
@@ -3551,9 +3578,14 @@ def simulate_nve(
                 )
             pending_diagnostic_eval.clear()
     _flush_reporters(reporters_tuple)
-    n_diag = len(diagnostic_steps)
-    unmeasured_zero = (
-        None if (virial_measured and pressure_measured) else _zero_scalar(positions.dtype)
+    virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
+        virials,
+        pressure_tensors,
+        pressures,
+        count=len(diagnostic_steps),
+        dtype=positions.dtype,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
     )
     potential_energy_series = mx.stack(potential_energies)
     kinetic_energy_series = mx.stack(kinetic_energies)
@@ -3582,36 +3614,9 @@ def simulate_nve(
             else {}
         ),
         temperature=mx.stack(temperatures),
-        virial_tensor=(
-            mx.stack(virials)
-            if virial_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(3, 3),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
-        pressure_tensor=(
-            mx.stack(pressure_tensors)
-            if pressure_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(3, 3),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
-        pressure=(
-            mx.stack(pressures)
-            if pressure_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
+        virial_tensor=virial_series,
+        pressure_tensor=tensor_series,
+        pressure=pressure_series,
         pair_count=mx.array(pair_counts, dtype=mx.int32),
         rebuild_count=mx.array(rebuild_counts, dtype=mx.int32),
         constraint_max_error=mx.stack(constraint_errors),
@@ -5226,9 +5231,14 @@ def _simulate_nvt(
             segment_carry.langevin_block_signature = block_signature
         if diagnostic_steps:
             segment_carry.last_diagnostic_step = int(diagnostic_steps[-1])
-    n_diag = len(diagnostic_steps)
-    unmeasured_zero = (
-        None if (virial_measured and pressure_measured) else _zero_scalar(positions.dtype)
+    virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
+        virials,
+        pressure_tensors,
+        pressures,
+        count=len(diagnostic_steps),
+        dtype=positions.dtype,
+        virial_measured=virial_measured,
+        pressure_measured=pressure_measured,
     )
     potential_energy_series = _stack_or_empty(
         potential_energies,
@@ -5269,40 +5279,9 @@ def _simulate_nvt(
             else {}
         ),
         temperature=_stack_or_empty(temperatures, tail_shape=(), dtype=positions.dtype),
-        virial_tensor=(
-            _stack_or_empty(virials, tail_shape=(3, 3), dtype=positions.dtype)
-            if virial_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(3, 3),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
-        pressure_tensor=(
-            _stack_or_empty(
-                pressure_tensors,
-                tail_shape=(3, 3),
-                dtype=positions.dtype,
-            )
-            if pressure_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(3, 3),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
-        pressure=(
-            _stack_or_empty(pressures, tail_shape=(), dtype=positions.dtype)
-            if pressure_measured
-            else _broadcast_zero_series(
-                n_diag,
-                tail_shape=(),
-                dtype=positions.dtype,
-                zero_scalar=unmeasured_zero,
-            )
-        ),
+        virial_tensor=virial_series,
+        pressure_tensor=tensor_series,
+        pressure=pressure_series,
         pair_count=_array_or_empty(pair_counts, dtype=mx.int32),
         rebuild_count=_array_or_empty(rebuild_counts, dtype=mx.int32),
         constraint_max_error=_stack_or_empty(

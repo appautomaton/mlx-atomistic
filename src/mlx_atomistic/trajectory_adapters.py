@@ -6,18 +6,57 @@ MLX engine remains dependency-light.
 
 from __future__ import annotations
 
+from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
-from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.units import MDUnitSystem
 
 if TYPE_CHECKING:
-    from mlx_atomistic.io import TrajectoryRecord
     from mlx_atomistic.md import ReporterEvent
-    from mlx_atomistic.prep.notebook import PreparedTrajectoryRecord
+
+
+class _TopologyMetadata(Protocol):
+    @property
+    def units(self) -> dict: ...
+
+
+class _TopologyArrays(Protocol):
+    """Structural input so viewer code never imports the preparation layer."""
+
+    symbols: np.ndarray
+    atom_names: np.ndarray
+    atom_types: np.ndarray
+    masses: np.ndarray
+    charges: np.ndarray
+    chain_ids: np.ndarray
+    residue_names: np.ndarray
+    residue_ids: np.ndarray
+    ligand_mask: np.ndarray
+    bonds: np.ndarray
+    cell_lengths: np.ndarray
+    cell_matrix: np.ndarray
+
+    @property
+    def atom_count(self) -> int: ...
+
+    @property
+    def metadata(self) -> _TopologyMetadata: ...
+
+    def validate(self) -> None: ...
+
+
+class _SampledFrames(Protocol):
+    """Columns shared by native trajectory records and lightweight notebook records."""
+
+    sampled_positions: np.ndarray
+    sampled_time: np.ndarray
+    symbols: tuple[str, ...]
+    cell: np.ndarray | None
+    cell_history: np.ndarray | None
+    metadata: dict
 
 
 class OptionalTrajectoryDependencyError(RuntimeError):
@@ -55,7 +94,7 @@ def load_mdanalysis_universe(
     return mda.Universe(str(topology_path), str(trajectory_path), **kwargs)
 
 
-def _topology_starts(prepared: PreparedSystem) -> tuple[np.ndarray, np.ndarray]:
+def _topology_starts(prepared: _TopologyArrays) -> tuple[np.ndarray, np.ndarray]:
     """Mark contiguous chains and residues without sorting or merging reused IDs."""
 
     prepared.validate()
@@ -66,7 +105,7 @@ def _topology_starts(prepared: PreparedSystem) -> tuple[np.ndarray, np.ndarray]:
     return chain, residue
 
 
-def _mdanalysis_topology(mda, prepared: PreparedSystem):
+def _mdanalysis_topology(mda, prepared: _TopologyArrays):
     chain, residue = _topology_starts(prepared)
     universe = mda.Universe.empty(
         prepared.atom_count,
@@ -94,7 +133,7 @@ def _mdanalysis_topology(mda, prepared: PreparedSystem):
     return universe
 
 
-def mdtraj_topology_from_prepared(prepared: PreparedSystem):
+def mdtraj_topology_from_prepared(prepared: _TopologyArrays):
     """Build an MDTraj topology in prepared atom order, including the explicit bonds."""
 
     md = _import_mdtraj()
@@ -171,9 +210,9 @@ def _angstrom_scale(units: dict) -> float:
 
 
 def _dimensions(
-    topology: str | Path | PreparedSystem, cell_angstrom: np.ndarray | None, count: int
+    topology: str | Path | _TopologyArrays, cell_angstrom: np.ndarray | None, count: int
 ) -> np.ndarray | None:
-    if cell_angstrom is None and isinstance(topology, PreparedSystem):
+    if cell_angstrom is None and not isinstance(topology, (str, PathLike)):
         cell_angstrom = topology.cell_matrix if topology.cell_matrix.size else topology.cell_lengths
         if not cell_angstrom.size:
             return None
@@ -204,7 +243,7 @@ def _dimensions(
 
 
 def mdanalysis_universe_from_arrays(
-    topology_path: str | Path | PreparedSystem,
+    topology_path: str | Path | _TopologyArrays,
     positions_angstrom: np.ndarray,
     *,
     time_ps: np.ndarray | None = None,
@@ -221,7 +260,7 @@ def mdanalysis_universe_from_arrays(
     mda = _import_mdanalysis()
     universe = (
         _mdanalysis_topology(mda, topology_path)
-        if isinstance(topology_path, PreparedSystem)
+        if not isinstance(topology_path, (str, PathLike))
         else mda.Universe(str(topology_path))
     )
     coordinates = _coordinates(positions_angstrom, len(universe.atoms))
@@ -237,7 +276,7 @@ def mdanalysis_universe_from_arrays(
 
 
 def mdtraj_trajectory_from_arrays(
-    topology_path: str | Path | PreparedSystem,
+    topology_path: str | Path | _TopologyArrays,
     positions_angstrom: np.ndarray,
     *,
     time_ps: np.ndarray | None = None,
@@ -254,7 +293,7 @@ def mdtraj_trajectory_from_arrays(
     md = _import_mdtraj()
     topology = (
         mdtraj_topology_from_prepared(topology_path)
-        if isinstance(topology_path, PreparedSystem)
+        if not isinstance(topology_path, (str, PathLike))
         else md.load(str(topology_path)).topology
     )
     xyz = _coordinates(positions_angstrom, topology.n_atoms)
@@ -271,10 +310,10 @@ def mdtraj_trajectory_from_arrays(
 
 
 def _record_arrays(
-    topology: str | Path | PreparedSystem, record: TrajectoryRecord | PreparedTrajectoryRecord
+    topology: str | Path | _TopologyArrays, record: _SampledFrames
 ) -> tuple[np.ndarray, np.ndarray | None]:
     units = {}
-    if isinstance(topology, PreparedSystem):
+    if not isinstance(topology, (str, PathLike)):
         if record.symbols and tuple(topology.symbols) != record.symbols:
             raise ValueError("prepared system symbols do not match trajectory symbols")
         units = topology.metadata.units
@@ -290,8 +329,8 @@ def _record_arrays(
 
 
 def trajectory_record_to_mdanalysis(
-    topology_path: str | Path | PreparedSystem,
-    record: TrajectoryRecord | PreparedTrajectoryRecord,
+    topology_path: str | Path | _TopologyArrays,
+    record: _SampledFrames,
 ):
     """Convert a native MLX trajectory record into an MDAnalysis Universe."""
 
@@ -305,8 +344,8 @@ def trajectory_record_to_mdanalysis(
 
 
 def trajectory_record_to_mdtraj(
-    topology_path: str | Path | PreparedSystem,
-    record: TrajectoryRecord | PreparedTrajectoryRecord,
+    topology_path: str | Path | _TopologyArrays,
+    record: _SampledFrames,
 ):
     """Convert native positions and periodic cells to MDTraj's nanometer convention."""
 
@@ -324,7 +363,7 @@ class _StreamingXTCReporter:
 
     _needs_energy_by_term = False
 
-    def __init__(self, path: str | Path, prepared: PreparedSystem):
+    def __init__(self, path: str | Path, prepared: _TopologyArrays):
         self._writer = _import_mdtraj().formats.XTCTrajectoryFile
         self._path = Path(path)
         self._scale = np.float32(_angstrom_scale(prepared.metadata.units) / 10.0)
@@ -356,8 +395,8 @@ class _StreamingXTCReporter:
 
 
 def write_mdtraj_trajectory(
-    topology_path: str | Path | PreparedSystem,
-    record: TrajectoryRecord,
+    topology_path: str | Path | _TopologyArrays,
+    record: _SampledFrames,
     trajectory_path: str | Path,
     *,
     file_format: str | None = None,
