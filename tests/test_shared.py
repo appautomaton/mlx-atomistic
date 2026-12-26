@@ -347,6 +347,7 @@ def test_rounded_budget_rejected_before_mapping(monkeypatch):
             pytest.fail("mapping attempted before budget validation")
 
         monkeypatch.setattr(shared, "SharedMemory", forbidden)
+        monkeypatch.setattr(shared, "_Attachment", forbidden)
         with pytest.raises(MemoryError):
             SharedTrajectoryRing(n_atoms, slots=2, velocities=True, max_bytes=required - 1)
         assert grants == [required]
@@ -676,14 +677,15 @@ def test_idle_reader_gc_cleans_up_pipes_and_mapping_without_close():
         ring(_sample())
         reader.read().release()
         pipe_fds = (reader._incoming, reader._outgoing)
-        shm_fd = reader._state.segment._fd
+        mapping = reader._state.segment.buf
         reader_ref = weakref.ref(reader)
 
         del reader
         gc.collect()
 
         assert reader_ref() is None
-        _assert_closed((*pipe_fds, shm_fd))
+        assert mapping.closed
+        _assert_closed(pipe_fds)
         with pytest.raises(ConnectionError):
             ring.finish()
 
@@ -695,7 +697,7 @@ def test_busy_reader_gc_closes_pipes_while_preserving_multi_field_live_aliases()
         ring(_sample())
         frame = reader.read()
         pipe_fds = (reader._incoming, reader._outgoing)
-        shm_fd = reader._state.segment._fd
+        mapping_ref = weakref.ref(reader._state.segment.buf)
         reader_ref = weakref.ref(reader)
         frame_ref = weakref.ref(frame)
         pos = frame.positions
@@ -712,20 +714,20 @@ def test_busy_reader_gc_closes_pipes_while_preserving_multi_field_live_aliases()
             ring.finish()
 
         # Both escaped aliases remain safely mapped after reader GC.
-        os.fstat(shm_fd)
+        assert not mapping_ref().closed
         assert pos[1, 0] == 2.0
         assert vel[1, 0] == -2.0
 
         # Dropping the first alias must not unmap storage needed by the second.
         del pos
         gc.collect()
-        os.fstat(shm_fd)
+        assert not mapping_ref().closed
         assert vel[1, 0] == -2.0
 
         # Dropping the final alias closes the reader mapping cleanly.
         del vel
         gc.collect()
-        _assert_closed((shm_fd,))
+        assert mapping_ref() is None
 
 
 def test_busy_reader_gc_preserves_live_mlx_dlpack_alias():
@@ -743,7 +745,7 @@ def test_busy_reader_gc_preserves_live_mlx_dlpack_alias():
             raise
         lazy = mx.sum(mx_pos)
         pipe_fds = (reader._incoming, reader._outgoing)
-        shm_fd = reader._state.segment._fd
+        mapping_ref = weakref.ref(reader._state.segment.buf)
         reader_ref = weakref.ref(reader)
 
         del mx_pos, frame, reader
@@ -756,7 +758,7 @@ def test_busy_reader_gc_preserves_live_mlx_dlpack_alias():
 
         del lazy
         gc.collect()
-        _assert_closed((shm_fd,))
+        assert mapping_ref() is None
 
 
 def test_read_frame_init_failure_closes_segment_immediately():
@@ -768,7 +770,6 @@ def test_read_frame_init_failure_closes_segment_immediately():
         struct.pack_into("<Q", ring._segment.buf, header_offset, 999)
         seg = reader._state.segment
         assert seg is not None
-        shm_fd = seg._fd
         pipe_fds = (reader._incoming, reader._outgoing)
 
         with pytest.raises(RuntimeError, match="sequence mismatch"):
@@ -776,9 +777,8 @@ def test_read_frame_init_failure_closes_segment_immediately():
 
         assert reader._state.segment is None
         assert not reader._state.busy
-        assert seg._mmap is None
-        assert seg._fd == -1
-        _assert_closed((*pipe_fds, shm_fd))
+        assert seg.buf.closed
+        _assert_closed(pipe_fds)
 
 
 def test_reader_fds_pre_yield_failure_and_double_close_idempotency(monkeypatch):
@@ -807,28 +807,27 @@ def test_reader_fds_pre_yield_failure_and_double_close_idempotency(monkeypatch):
     reader2 = _reader(ring2)
     ring2.wait_for_readers()
     pipe_fds = (*ring2._peers[0], reader2._incoming, reader2._outgoing)
-    reader_shm_fd = reader2._state.segment._fd
+    mapping = reader2._state.segment.buf
     ring_shm_fd = ring2._segment._fd
     reader2.close()
     reader2.close()
     ring2.close()
     ring2.close()
-    _assert_closed((*pipe_fds, reader_shm_fd, ring_shm_fd))
+    assert mapping.closed
+    _assert_closed((*pipe_fds, ring_shm_fd))
     _assert_unlinked(ring2)
 
     # Reader __init__ failure after attaching closes both pipes and mapping.
-    attached: list[SharedMemory] = []
-    real_shm = shared.SharedMemory
+    attached = []
+    real_attachment = shared._Attachment
 
-    def track_shm(*args, **kwargs):
-        seg = real_shm(*args, **kwargs)
-        if not kwargs.get("create", False):
-            attached.append(seg)
-        return seg
+    def track_attachment(*args):
+        attached.append(real_attachment(*args))
+        return attached[-1]
 
     with _ring() as ring3, ring3.reader_fds() as fds:
         inherited = tuple(map(os.dup, fds))
-        monkeypatch.setattr(shared, "SharedMemory", track_shm)
+        monkeypatch.setattr(shared, "_Attachment", track_attachment)
         monkeypatch.setattr(
             shared,
             "_send",
@@ -837,8 +836,7 @@ def test_reader_fds_pre_yield_failure_and_double_close_idempotency(monkeypatch):
         with pytest.raises(TimeoutError, match="join timeout"):
             SharedTrajectoryReader(ring3.descriptor, fds=inherited, max_bytes=_BUDGET)
         assert len(attached) == 1
-        assert attached[0]._mmap is None
-        assert attached[0]._fd == -1
+        assert attached[0].buf.closed
         _assert_closed(inherited)
 
 
@@ -847,19 +845,19 @@ def test_frame_release_buffer_error_and_context_abort_keep_alias_safe():
         with _reader(ring) as reader:
             ring.wait_for_readers()
             ring(_sample())
-            shm_fd = reader._state.segment._fd
+            mapping_ref = weakref.ref(reader._state.segment.buf)
             pipe_fds = (reader._incoming, reader._outgoing)
             with pytest.raises(BufferError, match="still live"), reader.read() as frame:
                 escaped = frame.positions
             del frame
         # Reader context exited and closed pipes while escaped view stays mapped.
         _assert_closed(pipe_fds)
-        os.fstat(shm_fd)
+        assert not mapping_ref().closed
         assert escaped[1, 0] == 2.0
 
         del escaped
         gc.collect()
-        _assert_closed((shm_fd,))
+        assert mapping_ref() is None
 
 
 def test_frame_release_ack_failure_closes_pipes_and_segment():
@@ -869,7 +867,6 @@ def test_frame_release_ack_failure_closes_pipes_and_segment():
         frame = reader.read()
         seg = reader._state.segment
         assert seg is not None
-        shm_fd = seg._fd
         pipe_fds = (reader._incoming, reader._outgoing)
         # Close the publisher so sending the release ACK fails with BrokenPipeError.
         ring.close()
@@ -879,6 +876,5 @@ def test_frame_release_ack_failure_closes_pipes_and_segment():
 
         assert reader._state.segment is None
         assert not reader._state.busy
-        assert seg._mmap is None
-        assert seg._fd == -1
-        _assert_closed((*pipe_fds, shm_fd))
+        assert seg.buf.closed
+        _assert_closed(pipe_fds)
