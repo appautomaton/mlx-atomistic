@@ -423,7 +423,6 @@ def _potential_energy_for_virial(
     virtual_sites: VirtualSiteManager | None = None,
 ) -> mx.array:
     candidate_terms = force_terms
-    candidate_pairs = pairs
     uses_pme = any(getattr(term, "electrostatics", None) == "pme" for term in force_terms)
     if uses_pme:
         candidate_terms = _cell_bound_force_terms(
@@ -432,28 +431,33 @@ def _potential_energy_for_virial(
             rebuild_plans=True,
         )
     if pairs is not None:
-        # Compact diagnostics may have zero skin. Compression can bring a pair
-        # across the cutoff, including when the original candidate list is empty.
-        cutoffs = [
-            float(term.cutoff)
-            for term in candidate_terms
-            if getattr(term, "cutoff", None) is not None
-        ]
-        if cutoffs:
+        # Compression can admit pairs even when the original list was empty.
+        # Never narrow the supplied interaction set for a term without a cutoff.
+        cutoffs = tuple(getattr(term, "cutoff", None) for term in candidate_terms)
+        finite = tuple(value is not None and np.isfinite(float(value)) for value in cutoffs)
+        if any(finite):
+            eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
             candidate_pairs = build_neighbor_list(
-                _neighbor_evaluation_positions(positions, virtual_sites, cell=cell),
+                eval_positions,
                 cell,
-                cutoff=max(cutoffs),
+                cutoff=max(float(c) for c, use in zip(cutoffs, finite, strict=True) if use),
                 skin=0.0,
                 backend="mlx_cell_blocks" if isinstance(pairs, NeighborBlocks) else None,
             ).diagnostic_pairs
-        elif uses_pme:
+            total = None
+            for term, use_cutoff in zip(candidate_terms, finite, strict=True):
+                energy, _ = term.energy_forces(
+                    eval_positions, cell, pairs=candidate_pairs if use_cutoff else pairs
+                )
+                total = energy if total is None else total + energy
+            return total
+        if uses_pme:
             raise ValueError("PME virial oracle requires an explicit direct-space cutoff")
     energy, _ = _energy_forces_from_terms(
         positions,
         candidate_terms,
         cell=cell,
-        pairs=candidate_pairs,
+        pairs=pairs,
         virtual_sites=virtual_sites,
     )
     return energy

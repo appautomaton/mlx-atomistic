@@ -893,6 +893,23 @@ def test_lazy_pme_analytic_virial_reuses_one_compact_strain_shell(monkeypatch):
     )
 
 
+def test_finite_strain_preserves_uncut_pairs_in_mixed_force_terms():
+    positions = mx.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=mx.float32)
+    cell = Cell.cubic(10.0)
+    terms = (LennardJonesPotential(cutoff=2.5), CoulombPotential(charges=[1.0, 1.0]))
+
+    def virial(pairs):
+        return finite_difference_configurational_virial_oracle(
+            positions, mx.zeros_like(positions), terms, cell=cell, pairs=pairs
+        )
+
+    compact = virial(mx.array([[0, 1]], dtype=mx.int32))
+    assert float(compact[0, 0]) == pytest.approx(1.0 / 3.0, abs=3e-5)
+    np.testing.assert_allclose(compact, virial(None), atol=1e-6)
+    # An intentionally empty uncut candidate list must also stay empty.
+    assert float(virial(mx.zeros((0, 2), dtype=mx.int32))[0, 0]) == 0.0
+
+
 def test_finite_strain_rebuilds_compact_pairs_across_the_cutoff():
     positions = mx.array([[0.0, 0.0, 0.0], [2.501, 0.0, 0.0]], dtype=mx.float32)
     cell = Cell.cubic(8.0)
