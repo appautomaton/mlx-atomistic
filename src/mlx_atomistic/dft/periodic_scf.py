@@ -106,10 +106,10 @@ def run_periodic_scf(
         initial_density: Optional starting density on the FFT grid.
         initial_coefficients: Optional orbital stack per k-point.
         observer: Optional progress, synchronized timing, and work observer.
-        pause_after_iteration: Accepted, unconverged iteration at which to pause.
-            The iteration must precede the configured limit and follow any
-            continued iteration. A paused production PBE result contains a
-            continuation handle.
+        pause_after_iteration: Accepted iteration at which to pause a production
+            PBE calculation. The iteration must precede the configured limit and
+            follow any continued iteration. If SCF converges by that iteration,
+            the result is converged and carries no continuation handle.
         continue_from: Same-process handle returned by a paused run. Requires the
             same calculation inputs and excludes initial density and orbitals.
         continuation_max_array_bytes: Optional positive limit on array storage
@@ -120,7 +120,7 @@ def run_periodic_scf(
 
     Raises:
         TypeError: If a continuation handle has the wrong type.
-        ValueError: If continuation inputs differ or the pause boundary is unavailable.
+        ValueError: If continuation inputs differ or the pause controls are invalid.
         MemoryError: If the requested snapshot would exceed its array storage limit.
     """
 
@@ -205,12 +205,7 @@ def run_periodic_scf(
         resume_state=resume_state,
         pause=pause,
     )
-    if pause is None:
-        return result
-    if captured is None:
-        msg = "SCF converged before a continuation could be captured at the requested boundary"
-        raise ValueError(msg)
-    return replace(result, continuation=captured)
+    return result if captured is None else replace(result, continuation=captured)
 
 
 def _run_periodic_scf_fixed_topology(

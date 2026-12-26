@@ -241,7 +241,8 @@ def test_pause_checks_array_limit_before_copy(monkeypatch):
 
 
 @pytest.mark.usefixtures("forbid_persistence")
-def test_convergence_takes_precedence_over_pause(monkeypatch):
+@pytest.mark.parametrize("requested_iteration", [2, 3])
+def test_convergence_takes_precedence_over_pause(monkeypatch, requested_iteration):
     problem = _problem()
     problem["config"] = replace(
         problem["config"],
@@ -250,8 +251,12 @@ def test_convergence_takes_precedence_over_pause(monkeypatch):
         energy_tolerance=1.0,
     )
     monkeypatch.setattr(periodic_resume, "_continuation_state_from_boundary", _unexpected)
-    with pytest.raises(ValueError, match="converged before a continuation could be captured"):
-        run_periodic_scf(**problem, pause_after_iteration=2)
+    result = run_periodic_scf(**problem, pause_after_iteration=requested_iteration)
+    assert result.status == "converged"
+    assert result.converged
+    assert result.iterations == 2
+    assert result.timing_admission_status == "fresh"
+    assert result.continuation is None
 
 
 @pytest.mark.usefixtures("forbid_persistence")
