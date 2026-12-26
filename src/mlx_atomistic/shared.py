@@ -81,11 +81,40 @@ def _send(fd: int, data: bytes, deadline: float) -> None:
 
 def _pipe(read_owner: ExitStack, write_owner: ExitStack) -> tuple[int, int]:
     read_fd, write_fd = os.pipe()
-    read_owner.callback(os.close, read_fd)
-    write_owner.callback(os.close, write_fd)
+    registered_read = False
+    registered_write = False
+    try:
+        read_owner.callback(os.close, read_fd)
+        registered_read = True
+        write_owner.callback(os.close, write_fd)
+        registered_write = True
+    except BaseException:
+        if not registered_read:
+            os.close(read_fd)
+        if not registered_write:
+            os.close(write_fd)
+        raise
     os.set_blocking(read_fd, False)
     os.set_blocking(write_fd, False)
     return read_fd, write_fd
+
+
+class _ReaderState:
+    __slots__ = ("busy", "segment")
+
+    def __init__(self) -> None:
+        self.segment: SharedMemory | None = None
+        self.busy = False
+
+
+def _close_reader_resources(control: ExitStack, state: _ReaderState) -> None:
+    try:
+        control.close()
+    finally:
+        segment = state.segment
+        state.segment = None
+        if segment is not None and not state.busy:
+            segment.close()
 
 
 class SharedTrajectoryRing:
@@ -146,6 +175,8 @@ class SharedTrajectoryRing:
             header = self._layout._header()
             segment.buf[: len(header)] = header
             self._resources = resources.pop_all()
+        # ExitStack has no __del__, so bind GC cleanup without referencing self.
+        self._finalizer = weakref.finalize(self, self._resources.close)
 
     @staticmethod
     def required_bytes(n_atoms: int, *, slots: int, velocities: bool = False) -> int:
@@ -294,7 +325,7 @@ class SharedTrajectoryRing:
     def close(self) -> None:
         """Stop publishing and unlink once, without declaring a successful drain."""
         self._closed = True
-        self._resources.close()
+        self._finalizer()
 
 
 class SharedTrajectoryReader:
@@ -329,10 +360,14 @@ class SharedTrajectoryReader:
         self._control = ExitStack()
         for fd in fds:
             self._control.callback(os.close, fd)
+        self._state = _ReaderState()
+        # Bind GC cleanup to detached state so self stays collectible and live
+        # frame aliases keep the shared mapping pinned on busy abort.
+        self._finalizer = weakref.finalize(
+            self, _close_reader_resources, self._control, self._state
+        )
         self._sequence = 1
-        self._busy = False
         self._ended = False
-        self._segment: SharedMemory | None = None
         try:
             for fd in fds:
                 os.set_inheritable(fd, False)
@@ -342,9 +377,9 @@ class SharedTrajectoryReader:
             _admit(size, max_bytes)
             self._timeout = _duration(timeout)
             self._layout = layout
-            self._segment = SharedMemory(name=layout.name, track=False)
+            self._state.segment = SharedMemory(name=layout.name, track=False)
             header = layout._header()
-            if self._segment.size != size or self._segment.buf[: len(header)] != header:
+            if self._state.segment.size != size or self._state.segment.buf[: len(header)] != header:
                 raise ValueError("segment does not match publisher layout and generation")
             deadline = monotonic() + self._timeout
             _send(self._outgoing, layout.generation.encode("ascii"), deadline)
@@ -362,9 +397,10 @@ class SharedTrajectoryReader:
         """Wait for the next lease or return None after a successful drain."""
         if self._ended:
             return None
-        if self._segment is None:
+        segment = self._state.segment
+        if segment is None:
             raise RuntimeError("trajectory reader is closed")
-        if self._busy:
+        if self._state.busy:
             raise RuntimeError("release the current frame before reading another")
         try:
             data = _receive(self._incoming, _SEQUENCE.size, monotonic() + self._timeout)
@@ -374,29 +410,27 @@ class SharedTrajectoryReader:
                 return None
             if data != _SEQUENCE.pack(self._sequence):
                 raise ConnectionError("out-of-order trajectory sample")
-            self._busy = True
-            return SharedFrame(self, self._segment, self._sequence)
+            frame = SharedFrame(self, segment, self._sequence)
+            self._state.busy = True
+            return frame
         except BaseException:
             self.close()
             raise
 
     def _ack(self, sequence: int) -> None:
-        if self._segment is None:
+        if self._state.segment is None:
             raise RuntimeError("trajectory reader is closed")
+        self._state.busy = False
         try:
             _send(self._outgoing, _SEQUENCE.pack(sequence), monotonic() + self._timeout)
         except BaseException:
             self.close()
             raise
         self._sequence += 1
-        self._busy = False
 
     def close(self) -> None:
         """Disconnect without acknowledging any outstanding lease."""
-        self._control.close()
-        if self._segment is not None and not self._busy:
-            self._segment.close()
-        self._segment = None
+        self._finalizer()
 
 
 class SharedFrame:
