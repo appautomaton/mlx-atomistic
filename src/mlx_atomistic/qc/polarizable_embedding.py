@@ -53,7 +53,9 @@ from mlx_atomistic.qc.rhf import (
     _build_exchange_half_from_density_ozaki,
     _diagonalize_fock,
     _MetalFP32RHFFockBuilder,
+    _orbitals_of_final_state,
     _validate_initial_density,
+    _warn_if_start_was_left,
 )
 
 __all__ = [
@@ -1655,7 +1657,10 @@ class PolarizableRHFResult:
     Attributes:
         rhf: Converged `RHFResult` whose orbitals, eigenvalues, and Fock matrix
             include the self-consistent reaction-field operator and whose
-            ``total_energy`` matches ``total_energy``.
+            ``total_energy`` matches ``total_energy``. Occupied orbitals come
+            first, also when one of them lies above an empty orbital, as can
+            happen for separated fragments. This raises a ``RuntimeWarning``.
+            The state is stationary, but its stability is not tested.
         polarizable_field: Immutable `PolarizableSiteField` used during SCF.
         induced_dipoles_au: Read-only float64 array of shape ``(n_sites, 3)``
             containing converged induced dipole moments in atomic units.
@@ -1767,7 +1772,8 @@ def run_polarizable_ri_rhf(
             shape ``(polarizable_field.n_sites, 3)`` in atomic units applied at
             the polarizable MM sites.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
-            matrix.
+            matrix. A ``RuntimeWarning`` is raised if the run converges to
+            another state than a stationary one given here.
 
     Returns:
         Frozen `PolarizableRHFResult` containing converged energies, induced
@@ -1896,11 +1902,15 @@ def run_polarizable_ri_rhf(
     )
 
     c_occ: np.ndarray | None
+    # All orbitals of the current density. c_occ is a view of the same array.
+    mo_current: np.ndarray | None
     if initial_density is None:
-        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+        _, mo_current, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
     else:
         density = _validate_initial_density(initial_density, n_ao)
+        mo_current = None
         c_occ = None
+    start: np.ndarray | None = None  # A stationary initial_density that the SCF leaves.
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
@@ -2047,18 +2057,21 @@ def run_polarizable_ri_rhf(
                     if diis is not None and it >= cfg.diis_start
                     else fock
                 )
-                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                _, mo_next, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
                 if initial_density is not None and it == 1:
                     rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
                         converged = True
                         break
+                    if max_err <= cfg.grad_tol:
+                        start = density
 
                 prev_density = density
                 prev_mu = mu_ind
                 prev_mu_pol = mu_pol if has_pol else None
                 density = density_next
                 c_occ = c_occ_next
+                mo_current = mo_next
                 prev_e_tot = e_tot
         finally:
             if dipole_solver is not None:
@@ -2066,7 +2079,13 @@ def run_polarizable_ri_rhf(
             if fp32_builder is not None:
                 fp32_builder.close()
 
-    eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    # The energies, fields and dipoles belong to the density of the last Fock build.
+    name = "Polarizable RI-RHF"
+    eps, mo_coeff, density_final = _orbitals_of_final_state(
+        name, fock, ortho, density, mo_current if converged else None, n_occ, cfg
+    )
+    if converged and start is not None:
+        _warn_if_start_was_left(name, (0.5 * start,) * 2, (0.5 * density_final,) * 2, overlap)
     emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
     if emb_fp is None:
         emb_fp = compute_electronic_embedding_fingerprint(pc_field)

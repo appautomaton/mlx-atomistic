@@ -45,6 +45,7 @@ from mlx_atomistic.qc.integrals import (
     build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.rhf import _warn_if_start_was_left
 
 UHFBackend = Literal["cpu", "ozaki", "mlx_fp32"]
 
@@ -234,7 +235,9 @@ class UHFResult:
     float64 arrays.
 
     Attributes:
-        converged: Whether all SCF convergence criteria were satisfied.
+        converged: Whether all SCF convergence criteria were satisfied. The
+            occupied orbitals are then the lowest ones of the stored Fock
+            matrices, which carry no level shift.
         iterations: Number of SCF iterations executed.
         total_energy: Total UHF energy including nuclear repulsion in Hartree.
         electronic_energy: Electronic UHF energy in Hartree.
@@ -1656,6 +1659,9 @@ def run_uhf(
         config: Optional `UHFConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
+            The run does not keep a stationary state with an occupied orbital
+            above an empty one, and raises a ``RuntimeWarning`` if it converges
+            to another state than a stationary one given here.
         point_charges: Optional classical `PointChargeField` for autonomous
             `MolecularSystem` builds. Forbidden when ``system_or_integrals`` is
             a prebuilt `RIIntegrals`.
@@ -1817,6 +1823,7 @@ def run_uhf(
     prev_p_b: np.ndarray | None = None
     prev_f_a: np.ndarray | None = None
     prev_f_b: np.ndarray | None = None
+    start: tuple[np.ndarray, np.ndarray] | None = None  # A stationary start that the SCF leaves.
 
     converged = False
     iterations = 0
@@ -1919,40 +1926,50 @@ def run_uhf(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
+                        # The result holds the lowest orbitals of these unshifted Fock matrices.
+                        # Certify only if they reproduce the accepted densities. A stationary
+                        # density with an occupied orbital above an empty one does not pass.
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                            f_a, ortho, n_alpha
+                        )
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                            f_b, ortho, n_beta
+                        )
                         if cfg.level_shift > 0.0:
-                            # Verify that removing the virtual level shift does not jump
-                            # to a lower aufbau occupation before certifying convergence.
-                            _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                                f_a, ortho, n_alpha
-                            )
-                            _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                                f_b, ortho, n_beta
-                            )
                             rms_unsh = max(
                                 float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                                 float(np.linalg.norm(p_b_u - p_b)) / n_ao,
                             )
-                            if rms_unsh <= cfg.density_tol:
-                                converged = True
-                                break
-                            if it == cfg.max_iterations:
-                                break
-                            if diis is not None:
-                                diis = _JointUHFDIIS(max_space=cfg.diis_space)
-                            prev_p_a = p_a
-                            prev_p_b = p_b
-                            prev_f_a = f_a
-                            prev_f_b = f_b
-                            prev_e_tot = e_tot
-                            p_a = p_a_u
-                            p_b = p_b_u
-                            c_occ_a = c_a_u
-                            c_occ_b = c_b_u
-                            p_orth_a = p_orth_a_u
-                            p_orth_b = p_orth_b_u
-                            continue
-                        converged = True
-                        break
+                            is_same_state = rms_unsh <= cfg.density_tol
+                        else:
+                            # Electrons that change orbital. The residual that grad_tol allows
+                            # enters only in second order.
+                            moved_a = 0.5 * float(np.sum((p_orth_a_u - p_orth_a) ** 2))
+                            moved_b = 0.5 * float(np.sum((p_orth_b_u - p_orth_b) ** 2))
+                            is_same_state = max(moved_a, moved_b) <= cfg.density_tol
+                            if min(moved_a, moved_b) > cfg.density_tol:
+                                # Moving both spins at once can swap two states forever.
+                                # Move alpha first and test beta in the new field.
+                                c_b_u, p_b_u, p_orth_b_u = c_occ_b, p_b, p_orth_b
+                        if is_same_state:
+                            converged = True
+                            break
+                        if it == cfg.max_iterations:
+                            break
+                        if diis is not None:
+                            diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                        prev_p_a = p_a
+                        prev_p_b = p_b
+                        prev_f_a = f_a
+                        prev_f_b = f_b
+                        prev_e_tot = e_tot
+                        p_a = p_a_u
+                        p_b = p_b_u
+                        c_occ_a = c_a_u
+                        c_occ_b = c_b_u
+                        p_orth_a = p_orth_a_u
+                        p_orth_b = p_orth_b_u
+                        continue
 
                 if it == cfg.max_iterations and it > 1:
                     break
@@ -2015,6 +2032,8 @@ def run_uhf(
                     ):
                         converged = True
                         break
+                    if initial_density is not None:
+                        start = (p_a, p_b)
                     if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
                         # Escape non-aufbau initial_density instead of letting level_shift lock it.
                         c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
@@ -2043,6 +2062,8 @@ def run_uhf(
     # Diagonalize the final unextrapolated, unshifted Fock matrices for canonical MOs.
     eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
     eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    if converged and start is not None:
+        _warn_if_start_was_left("RI-UHF", start, (p_a_f, p_b_f), overlap)
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
         c_orth_occ_a_f,
         c_orth_occ_b_f,
