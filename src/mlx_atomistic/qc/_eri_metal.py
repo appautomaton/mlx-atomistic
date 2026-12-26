@@ -13,7 +13,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.qc._backend import bounded_qc_allocator
+from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._boys import boys_f
 from mlx_atomistic.qc._gto_kernels import (
     _IGNORE_FP,
@@ -1114,11 +1114,8 @@ def _bounded_eri_metal_allocator(chunk_bytes: int) -> Iterator[None]:
             yield
             return
         target_cache = min(_METAL_CACHE_CAP_BYTES, max(64 << 20, 4 * chunk_bytes))
-        prev_cache = mx.set_cache_limit(target_cache)
-        try:
+        with bounded_qc_cache(target_cache):
             yield
-        finally:
-            mx.set_cache_limit(prev_cache)
 
 
 def _eval_eri3c_bucket_cpu_f64(

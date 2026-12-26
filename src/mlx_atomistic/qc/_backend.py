@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from typing import Literal
 
 import mlx.core as mx
@@ -50,8 +50,28 @@ def _effective_qc_allocator_limits() -> tuple[int, int]:
 
 
 @contextmanager
+def _stricter_limit(set_limit: Callable[[int], int], requested: int) -> Iterator[None]:
+    """Apply the smaller of the current and requested limit, then restore the current one."""
+
+    # MLX reports the current cache limit only when it is replaced.
+    previous = set_limit(requested)
+    try:
+        if previous < requested:
+            set_limit(previous)
+        yield
+    finally:
+        set_limit(previous)
+
+
+def bounded_qc_cache(limit_bytes: int) -> AbstractContextManager[None]:
+    """Bound the Metal buffer cache without relaxing a stricter caller limit."""
+
+    return _stricter_limit(mx.set_cache_limit, limit_bytes)
+
+
+@contextmanager
 def bounded_qc_allocator() -> Iterator[None]:
-    """Bound Metal allocator memory and cache during QC GPU work and restore them."""
+    """Bound Metal memory and cache during QC GPU work without relaxing caller limits."""
 
     if not mx.metal.is_available():
         yield
@@ -62,17 +82,8 @@ def bounded_qc_allocator() -> Iterator[None]:
         yield
         return
     memory_limit, cache_limit = _effective_qc_allocator_limits()
-    previous_memory = mx.set_memory_limit(memory_limit)
-    try:
-        previous_cache = mx.set_cache_limit(cache_limit)
-    except Exception:
-        mx.set_memory_limit(previous_memory)
-        raise
-    try:
+    with _stricter_limit(mx.set_memory_limit, memory_limit), bounded_qc_cache(cache_limit):
         yield
-    finally:
-        mx.set_cache_limit(previous_cache)
-        mx.set_memory_limit(previous_memory)
 
 
 def _require_nonneg_int(value: object, name: str) -> int:

@@ -13,7 +13,7 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic.qc._backend import bounded_qc_allocator
+from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import plan_exchange
 from mlx_atomistic.qc._gto_kernels import (
@@ -1261,9 +1261,8 @@ class _PolarizableDipoleSolver:
             )
             # Center coordinates in float64 before float32 cast to prevent origin-shift loss.
             pos_centered = self.pos_pol - np.mean(self.pos_pol, axis=0, keepdims=True)
-            prev_cache = mx.set_cache_limit(_POL_METAL_CACHE_LIMIT_BYTES)
-            try:
-                with mx.stream(mx.gpu):
+            with bounded_qc_cache(_POL_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
+                try:
                     pos_gpu = mx.array(
                         np.ascontiguousarray(pos_centered, dtype=np.float32),
                         dtype=mx.float32,
@@ -1291,12 +1290,10 @@ class _PolarizableDipoleSolver:
                     g_max = float(np.max(g_row))
                     if g_max >= _FP32_GERSHGORIN_CERT_LIMIT:
                         _lanczos_verify_spd(self._apply_a_gpu, self.sqrt_alpha, 1.0 + g_max)
-            except Exception:
-                self._pos_gpu = None
-                self._isa_gpu = None
-                raise
-            finally:
-                mx.set_cache_limit(prev_cache)
+                except Exception:
+                    self._pos_gpu = None
+                    self._isa_gpu = None
+                    raise
             return
 
         max_pair, g_row = _scan_dipole_stability_cpu(
@@ -1354,20 +1351,16 @@ class _PolarizableDipoleSolver:
 
         if self.backend == "mlx_fp32":
             eff_tol = max(tol, _METAL_FP32_CG_TOL_FLOOR)
-            prev_cache = mx.set_cache_limit(_POL_METAL_CACHE_LIMIT_BYTES)
-            try:
-                with mx.stream(mx.gpu):
-                    mu_pol, ax_final = _run_pcg_loop(
-                        self._apply_a_gpu,
-                        self.alpha_pol,
-                        e_pol,
-                        b_norm=b_norm,
-                        tol=eff_tol,
-                        max_iter=max_iter,
-                        initial_guess=initial_guess,
-                    )
-            finally:
-                mx.set_cache_limit(prev_cache)
+            with bounded_qc_cache(_POL_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
+                mu_pol, ax_final = _run_pcg_loop(
+                    self._apply_a_gpu,
+                    self.alpha_pol,
+                    e_pol,
+                    b_norm=b_norm,
+                    tol=eff_tol,
+                    max_iter=max_iter,
+                    initial_guess=initial_guess,
+                )
         else:
             mu_pol, ax_final = _run_pcg_loop(
                 self._apply_a_cpu,

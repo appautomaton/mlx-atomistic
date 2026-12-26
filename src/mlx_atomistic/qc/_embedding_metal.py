@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.qc._backend import bounded_qc_allocator
+from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._gto_kernels import (
     _IGNORE_FP,
     _NUC_SCRATCH_CAP_BYTES,
@@ -578,11 +578,8 @@ def _bounded_embedding_metal_allocator(chunk_bytes: int) -> Iterator[None]:
             yield
             return
         target_cache = min(_METAL_CACHE_CAP_BYTES, max(64 << 20, 4 * chunk_bytes))
-        prev_cache = mx.set_cache_limit(target_cache)
-        try:
+        with bounded_qc_cache(target_cache):
             yield
-        finally:
-            mx.set_cache_limit(prev_cache)
 
 
 def _fp32_safe_array(arr: np.ndarray, *, max_limit: float = _FP32_SAFE_COEFF_MAX) -> bool:
