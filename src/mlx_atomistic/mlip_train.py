@@ -852,12 +852,29 @@ def _batch_slice(
     return pos, z, cells
 
 
+def _descriptor_workspace_values(config: BehlerParrinelloConfig, atoms: int) -> int:
+    pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
+    angular_terms = (
+        len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
+    )
+    if angular_terms:
+        centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
+        pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
+    return pair_values + 4 * atoms * config.descriptor_dim
+
+
 def _fit_descriptor_stats(
     config: BehlerParrinelloConfig, dataset: MLIPDataset, *, batch_size: int = 64
 ) -> tuple[np.ndarray, np.ndarray]:
     batch_size_int = _require_int(batch_size, "batch_size", minimum=1)
     _validate_species_in_config(dataset.atomic_numbers, config)
-    z_mat, dim = dataset.atomic_numbers_matrix(), config.descriptor_dim
+    dim = config.descriptor_dim
+    peak_batch = min(dataset.n_frames, batch_size_int)
+    descriptor_bytes = 4 * peak_batch * _descriptor_workspace_values(config, dataset.n_atoms)
+    # Host FP64 batch copy, centered-square staging, and retained mean/m2 accumulators.
+    stats_staging_bytes = 24 * peak_batch * dataset.n_atoms * dim + 40 * dim
+    _admission.admit(additional_bytes=descriptor_bytes + stats_staging_bytes)
+    z_mat = dataset.atomic_numbers_matrix()
     count, mean, m2 = 0, np.zeros(dim, dtype=np.float64), np.zeros(dim, dtype=np.float64)
     with _bounded_metal_cache():
         for start in range(0, dataset.n_frames, batch_size_int):
@@ -959,16 +976,9 @@ class BehlerParrinelloMLP(nn.Module):
     ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
         config = self._config
         batch, atoms = vec.shape[:2]
-        pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
-        angular_terms = (
-            len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
-        )
-        if angular_terms:
-            centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
-            pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
-        atom_values = atoms * (4 * self._descriptor_dim + 3 * sum(config.hidden_dims))
+        values = _descriptor_workspace_values(config, atoms) + 3 * atoms * sum(config.hidden_dims)
         itemsize = 8 if vec.dtype == mx.float64 else 4
-        self._inference_admission.check(itemsize * batch * (pair_values + atom_values))
+        self._inference_admission.check(itemsize * batch * values)
         descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, config)
         norm_desc = (descriptors - self.descriptor_mean) / self.descriptor_std
         batch_size, n_atoms, _ = descriptors.shape

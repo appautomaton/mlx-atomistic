@@ -288,24 +288,32 @@ def test_mlip_train_and_evaluate_scope_repeated_batches_without_leaking(monkeypa
         group_ids=np.array(["g0", "g0", "g1", "g1"]),
     )
 
+    # Default train_mlip path (standardize_descriptors=True) denies before pair geometry.
+    orig_geom = mlip_train._positions_to_batch_geometry
+    monkeypatch.setattr(mlip_train, "_positions_to_batch_geometry", _unexpected_work)
+    monkeypatch.setattr(_admission, "admit", _deny)
+    with pytest.raises(MemoryError, match="test budget exhausted"):
+        mlip_train.train_mlip(model, dataset, epochs=2, batch_size=2)
+    monkeypatch.setattr(mlip_train, "_positions_to_batch_geometry", orig_geom)
+    monkeypatch.setattr(_admission, "admit", grant)
+
+    # Default train_mlip does one standardization preflight and one scoped train/val check.
+    grants.clear()
+    mlip_train.train_mlip(model, dataset, val_data=dataset, epochs=2, batch_size=2)
+    assert model.is_descriptor_standardized
+    assert len(grants) == 2
+
+    # Warm-start train_mlip revalidates once for the new scope without per-batch IPC.
+    grants.clear()
+    mlip_train.train_mlip(model, dataset, val_data=dataset, epochs=2, batch_size=2)
+    assert len(grants) == 1
+
     # evaluate_mlip admits once across all batches at steady size, then revalidates on a new call.
     grants.clear()
     mlip_train.evaluate_mlip(model, dataset, batch_size=2)
     assert len(grants) == 1
     mlip_train.evaluate_mlip(model, dataset, batch_size=2)
     assert len(grants) == 2
-
-    # train_mlip keeps train batches and per-epoch validation in one scope.
-    grants.clear()
-    mlip_train.train_mlip(
-        model,
-        dataset,
-        val_data=dataset,
-        epochs=2,
-        batch_size=2,
-        standardize_descriptors=False,
-    )
-    assert len(grants) == 1
 
     # After train_mlip exits its scope, loose inference calls revalidate before descriptors.
     monkeypatch.setattr(mlip_train, "_compute_descriptors_batch", _unexpected_work)
