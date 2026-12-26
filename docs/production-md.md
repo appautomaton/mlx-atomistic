@@ -94,6 +94,23 @@ Resume a prepared or staged checkpoint with `run_mlx(resume_checkpoint=...)`.
 These two entry points verify different restart records. A session or prepared
 NVT checkpoint without its boundary checksum requires a fresh start.
 
+A session checkpoint identifies the complete model of these built-in terms.
+
+| Term | Inputs that must match |
+| --- | --- |
+| PET, AceFF, `MLIPForceTerm` with `BehlerParrinelloMLP`, and the ML/MM terms | Parameters, elements, active atoms, periodic axes and model settings |
+| `PeriodicDFTForceTerm` | Pseudopotential content, symbols, grid, cutoff, k-points, functional, SCF settings, default cell and length unit |
+
+Session checkpoints of these terms from earlier versions stop at resume. They
+do not record which model produced the saved forces, so start those runs again.
+Checkpoints of other terms are unaffected. A custom callable or model object is
+still compared by its class name only. A periodic DFT term with a custom
+functional can be saved but not resumed.
+
+The density history of a periodic DFT term is not saved. The first SCF after a
+resume starts cold, so expect agreement with an unbroken run within the SCF
+convergence and not identical steps.
+
 For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
 The simulation owner keeps the live state and sends only requested samples.
