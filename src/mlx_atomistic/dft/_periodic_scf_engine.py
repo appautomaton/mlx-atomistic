@@ -1324,12 +1324,13 @@ class _PeriodicSCFController:
             target_channels = []
             raw_counts = []
             for channel_index, results in enumerate(resolved_channels):
+                orbital_densities = solved[channel_index][2]
                 target = _density_from_kpoints(
                     results,
-                    occupation=None,
+                    occupation=None if orbital_densities is None else 1.0,
                     policy=self.setup.compact_policy,
                     observer=self.setup.observer,
-                    orbital_densities=None,
+                    orbital_densities=orbital_densities,
                     symmetry_plan=self.setup.density_symmetry_plan,
                 )
                 raw_count = _float64_grid_integral(target, dv)
@@ -1508,6 +1509,25 @@ class _PeriodicSCFController:
             raise ValueError(msg)
         return hartree, xc_result, effective_snapshot
 
+    def _fills_every_band(self, channel_index: int | None) -> bool:
+        """Return whether each computed band is known to be occupied before the eigensolve.
+
+        Direct validation rotates the bands after its inverse FFT. Only the density of all
+        bands is unchanged by that rotation, so a partly filled channel cannot reuse it.
+        Smearing sets the occupations after every k-point is solved.
+        """
+
+        if self.setup.config.smearing is not None:
+            return False
+        if channel_index is None:
+            return True
+        spin = self.setup.spin
+        if spin is None or spin.magnetization is None:
+            return False
+        moment = float(spin.magnetization) * (1.0 if channel_index == 0 else -1.0)
+        channel_count = 0.5 * (self.setup.system.electron_count + moment)
+        return abs(channel_count - self.setup.band_count) <= 1.0e-10
+
     def _solve_owned_kpoints(
         self,
         iteration: int,
@@ -1554,10 +1574,8 @@ class _PeriodicSCFController:
             or self.progress.eigensolver_tolerance
             <= float(self.setup.config.davidson.tolerance)
         )
-        capture_orbital_density = (
-            require_direct_validation
-            and self.setup.config.smearing is None
-            and channel_index is None
+        capture_orbital_density = require_direct_validation and self._fills_every_band(
+            channel_index
         )
         requests = tuple(
             _DavidsonLaneRequest(

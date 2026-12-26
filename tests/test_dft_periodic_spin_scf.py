@@ -399,3 +399,75 @@ def test_spin_scf_paired_mesh_initial_coefficients_time_reversal_admission(monke
             n_bands=1,
             config=spin_config,
         )
+
+
+@pytest.mark.parametrize(
+    ("magnetization", "n_bands", "smearing", "filled_channels"),
+    [
+        (0.0, 2, None, 2),
+        # Three up bands are full. One of three down bands is occupied.
+        (2.0, 3, None, 1),
+        (0.0, 2, PeriodicFermiDiracSmearing(width_hartree=0.01), 0),
+    ],
+    ids=["both-filled", "one-partly-filled", "smeared"],
+)
+def test_filled_spin_channels_reuse_the_validated_orbital_density(
+    monkeypatch, magnetization, n_bands, smearing, filled_channels
+):
+    """Compare with a separate inverse FFT per channel, and count the FFTs that this saves."""
+
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (12, 12, 12),
+        ((1.6, 1.6, 3.0), (4.4, 1.6, 3.4), (1.6, 4.4, 3.8), (4.4, 4.4, 4.2)),
+        _hydrogen_gth(),
+    )
+    # Time reversal leaves one owned k-point.
+    mesh = KPointMesh(
+        (
+            KPoint((-0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        )
+    )
+    cycles = 3
+    config = PeriodicSCFConfig(
+        max_iterations=cycles,
+        density_tolerance=1.0e-12,
+        mixer="linear",
+        spin=PeriodicCollinearSpinConfig(magnetization=magnetization),
+        smearing=smearing,
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=30, tolerance=1.0e-4, max_subspace_size=12
+        ),
+    )
+
+    def solve():
+        observer = RuntimeObserver(detail_events=False)
+        result = run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=n_bands,
+            config=config,
+            observer=observer,
+        )
+        assert len(result.history) == cycles
+        return result, observer.snapshot()["work_counters"]
+
+    reused, reused_work = solve()
+    monkeypatch.setattr(
+        scf_engine._PeriodicSCFController, "_fills_every_band", lambda self, channel_index: False
+    )
+    separate, separate_work = solve()
+
+    saved = separate_work["fft_vector_equivalents"] - reused_work["fft_vector_equivalents"]
+    assert saved == cycles * filled_channels * n_bands
+    assert reused_work["hpsi_vector_equivalents"] == separate_work["hpsi_vector_equivalents"]
+    assert reused.total_energy == pytest.approx(separate.total_energy, abs=2.0e-6)
+    for channel, reference in zip(reused.spin_channels, separate.spin_channels, strict=True):
+        assert channel.electron_count == pytest.approx(reference.electron_count, abs=1.0e-6)
+        np.testing.assert_allclose(
+            np.asarray(channel.density), np.asarray(reference.density), rtol=0.0, atol=1.0e-6
+        )
