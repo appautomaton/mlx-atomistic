@@ -119,6 +119,17 @@ def _darwin_host_memory() -> tuple[int, int, bool]:
     return total, min(total, available), pressure != _DISPATCH_MEMORYPRESSURE_NORMAL
 
 
+def _darwin_live_pid_absent(lib: ctypes.CDLL, pid: int) -> bool:
+    # PROC_PIDT_SHORTBSDINFO with arg=0 searches only live processes before
+    # proc_security_policy runs, returning ESRCH for reaped or zombie PIDs.
+    info = (ctypes.c_uint32 * 16)()
+    ctypes.set_errno(0)
+    result = lib.proc_pidinfo(
+        pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
+    )
+    return result == 0 and ctypes.get_errno() == errno.ESRCH
+
+
 def _darwin_process_usage(pid: int) -> tuple[int, int] | None:
     lib = _darwin_libproc()
     usage = _RUsageInfoV0()
@@ -127,16 +138,14 @@ def _darwin_process_usage(pid: int) -> tuple[int, int] | None:
         error = ctypes.get_errno()
         if error == errno.ESRCH:
             return None
+        # Permission denied alone never proves death. Only a follow-up ESRCH
+        # from the live-process table proves the PID has exited or is a zombie.
+        if error == errno.EPERM and _darwin_live_pid_absent(lib, pid):
+            return None
         raise OSError(error, f"proc_pid_rusage({pid}): {os.strerror(error)}")
     if usage.exit_abstime:
         # XNU caches exit rusage before removing the process from its live list.
-        # PROC_PIDT_SHORTBSDINFO with arg=0 searches only live processes.
-        info = (ctypes.c_uint32 * 16)()
-        ctypes.set_errno(0)
-        result = lib.proc_pidinfo(
-            pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)
-        )
-        if result == 0 and ctypes.get_errno() == errno.ESRCH:
+        if _darwin_live_pid_absent(lib, pid):
             return None
         raise OSError(f"could not confirm exit of process {pid}")
     if not usage.start_abstime:

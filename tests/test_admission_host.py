@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib.util
 import os
 import select
@@ -78,6 +80,128 @@ def test_darwin_pressure_and_conservative_available(monkeypatch, pressure, expec
     monkeypatch.setattr(host, "_sysctl_int", sysctl_int)
     monkeypatch.setattr(host, "_darwin_free_pages", lambda: 8)
     assert host._darwin_host_memory() == (1 << 30, 8 * os.sysconf("SC_PAGE_SIZE"), expected)
+
+
+def _mock_darwin_libproc(monkeypatch, *, rusage_fn, pidinfo_fn):
+    calls: list[tuple] = []
+
+    class _FakeLibProc:
+        def proc_pid_rusage(self, pid, flavor, usage_ptr):
+            calls.append(("rusage", pid, flavor))
+            return rusage_fn(pid, flavor, usage_ptr._obj)
+
+        def proc_pidinfo(self, pid, flavor, arg, buf_ptr, size):
+            calls.append(("pidinfo", pid, flavor, arg, size))
+            return pidinfo_fn(pid, flavor, arg, buf_ptr._obj, size)
+
+    monkeypatch.setattr(host, "_darwin_libproc", lambda: _FakeLibProc())
+    return calls
+
+
+def test_darwin_process_usage_live_esrch_and_cached_exit(monkeypatch) -> None:
+    def live_rusage(_pid, _flavor, usage):
+        usage.start_abstime = 4200
+        usage.physical_footprint = 8 << 20
+        usage.exit_abstime = 0
+        return 0
+
+    calls = _mock_darwin_libproc(
+        monkeypatch, rusage_fn=live_rusage, pidinfo_fn=lambda *_: pytest.fail("unexpected pidinfo")
+    )
+    assert host._darwin_process_usage(321) == (4200, 8 << 20)
+    assert calls == [("rusage", 321, host._RUSAGE_INFO_V0)]
+
+    def missing_rusage(_pid, _flavor, _usage):
+        ctypes.set_errno(errno.ESRCH)
+        return -1
+
+    calls = _mock_darwin_libproc(
+        monkeypatch,
+        rusage_fn=missing_rusage,
+        pidinfo_fn=lambda *_: pytest.fail("unexpected pidinfo"),
+    )
+    assert host._darwin_process_usage(321) is None
+    assert calls == [("rusage", 321, host._RUSAGE_INFO_V0)]
+
+    def exited_rusage(_pid, _flavor, usage):
+        usage.start_abstime = 4200
+        usage.exit_abstime = 4300
+        return 0
+
+    def absent_pidinfo(_pid, _flavor, _arg, _buf, _size):
+        ctypes.set_errno(errno.ESRCH)
+        return 0
+
+    calls = _mock_darwin_libproc(
+        monkeypatch, rusage_fn=exited_rusage, pidinfo_fn=absent_pidinfo
+    )
+    assert host._darwin_process_usage(321) is None
+    assert calls == [
+        ("rusage", 321, host._RUSAGE_INFO_V0),
+        ("pidinfo", 321, host._PROC_PIDT_SHORTBSDINFO, 0, 64),
+    ]
+
+    _mock_darwin_libproc(
+        monkeypatch, rusage_fn=exited_rusage, pidinfo_fn=lambda _p, _f, _a, _b, size: size
+    )
+    with pytest.raises(OSError, match="confirm exit"):
+        host._darwin_process_usage(321)
+
+
+def test_darwin_eperm_only_treats_esrch_live_probe_as_dead(monkeypatch) -> None:
+    def eperm_rusage(_pid, _flavor, _usage):
+        ctypes.set_errno(errno.EPERM)
+        return -1
+
+    # EPERM followed by ESRCH from live-only SHORTBSDINFO proves the PID is dead or a zombie.
+    def absent_pidinfo(_pid, _flavor, _arg, _buf, _size):
+        ctypes.set_errno(errno.ESRCH)
+        return 0
+
+    calls = _mock_darwin_libproc(
+        monkeypatch, rusage_fn=eperm_rusage, pidinfo_fn=absent_pidinfo
+    )
+    assert host._darwin_process_usage(555) is None
+    assert calls == [
+        ("rusage", 555, host._RUSAGE_INFO_V0),
+        ("pidinfo", 555, host._PROC_PIDT_SHORTBSDINFO, 0, 64),
+    ]
+
+    # Live process returned by SHORTBSDINFO (such as cross-UID PID reuse) fails closed.
+    calls = _mock_darwin_libproc(
+        monkeypatch, rusage_fn=eperm_rusage, pidinfo_fn=lambda _p, _f, _a, _b, size: size
+    )
+    with pytest.raises(PermissionError) as live_exc:
+        host._darwin_process_usage(555)
+    assert live_exc.value.errno == errno.EPERM
+    assert calls == [
+        ("rusage", 555, host._RUSAGE_INFO_V0),
+        ("pidinfo", 555, host._PROC_PIDT_SHORTBSDINFO, 0, 64),
+    ]
+
+    # EPERM on SHORTBSDINFO (such as sandbox or MACF denial) never proves death.
+    def eperm_pidinfo(_pid, _flavor, _arg, _buf, _size):
+        ctypes.set_errno(errno.EPERM)
+        return 0
+
+    _mock_darwin_libproc(monkeypatch, rusage_fn=eperm_rusage, pidinfo_fn=eperm_pidinfo)
+    with pytest.raises(PermissionError) as denied_exc:
+        host._darwin_process_usage(555)
+    assert denied_exc.value.errno == errno.EPERM
+
+    # Other errors from proc_pid_rusage fail closed without probing SHORTBSDINFO.
+    def eacces_rusage(_pid, _flavor, _usage):
+        ctypes.set_errno(errno.EACCES)
+        return -1
+
+    _mock_darwin_libproc(
+        monkeypatch,
+        rusage_fn=eacces_rusage,
+        pidinfo_fn=lambda *_: pytest.fail("unexpected pidinfo"),
+    )
+    with pytest.raises(PermissionError) as access_exc:
+        host._darwin_process_usage(555)
+    assert access_exc.value.errno == errno.EACCES
 
 
 def test_linux_host_uses_ancestor_cgroup_headroom(monkeypatch) -> None:
