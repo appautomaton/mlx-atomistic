@@ -223,8 +223,8 @@ def run_staged_protocol(
             checkpoint.
         topology_out: Optional path for writing a ``view.pdb`` topology
             snapshot.
-        equilibrated_out: Optional directory for persisting the intermediate
-            equilibrated `PreparedSystem` between equilibration and production.
+        equilibrated_out: Optional directory for a copy of the equilibrated
+            `PreparedSystem`. Production always uses the live in-memory object.
         summary_out: Optional path for writing the JSON stage summary.
         retain_sampled_frames: Retain production frames in memory. Defaults to
             ``True`` when ``npz_out`` is given and ``False`` otherwise.
@@ -577,12 +577,8 @@ def run_staged_protocol(
             )
 
         # Stage 4: unrestrained production with optional streaming sinks.
-        prod_input: Path | PreparedSystem
         if eq_dir is not None:
             save_prepared_system(current_prepared, eq_dir)
-            prod_input = eq_dir
-        else:
-            prod_input = current_prepared
         prod_cell = _cell_from_prepared(current_prepared)
         protocol_overrides = (
             {
@@ -614,7 +610,7 @@ def run_staged_protocol(
             if thermo_reporter is not None:
                 prod_reporters.append(thermo_reporter)
             prod_res = run_mlx(
-                prod_input,
+                current_prepared,
                 out=npz_out,
                 retain_sampled_frames=effective_retain_frames,
                 retain_diagnostics=effective_retain_diagnostics,
