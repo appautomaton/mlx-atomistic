@@ -304,11 +304,42 @@ def test_cases_cannot_stand_in_for_each_other():
         oncv.silicon_oncv_case("equilibrium")
 
 
-def test_force_block_with_more_atoms_is_refused():
-    extra = "    atom    3 type  1   force =     0.0    0.0    0.0\n"
-    text = REFERENCE_OUTPUT.replace("     The non-local", f"{extra}     The non-local")
-    with pytest.raises(ValueError, match="force atom ordering"):
-        QE.parse_qe_output(text, atom_count=2)
+def test_only_the_complete_total_force_block_is_accepted():
+    heading = "     Forces acting on atoms (cartesian axes, Ry/au):\n"
+    first = "     atom    1 type  1   force =     0.01000000   -0.02000000    0.03000000\n"
+    second = "     atom    2 type  1   force =    -0.01000000    0.02000000   -0.03000000\n"
+    total = heading + first + second
+    assert REFERENCE_OUTPUT.count(total) == 1
+    expected = QE.parse_qe_output(REFERENCE_OUTPUT, atom_count=2)
+
+    spaced = REFERENCE_OUTPUT.replace(total, f"{heading}\n{first}{second}")
+    assert QE.parse_qe_output(spaced, atom_count=2) == expected
+    # The contributions stay in every output below and must never replace the total.
+    for block, message in (
+        (heading, "force array is missing"),
+        (first + second, "force array is missing"),
+        (heading + first, "force atom ordering"),
+        (heading + second + first, "force atom ordering"),
+        (heading + first + "\n" + second, "force atom ordering"),
+        (total + second.replace("atom    2", "atom    3"), "force atom ordering"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            QE.parse_silicon_oncv_output(
+                REFERENCE_OUTPUT.replace(total, block), case_id="reference"
+            )
+
+
+def test_kpoint_weights_are_checked_with_their_vectors():
+    lines = KPOINT_LINES.splitlines()
+    lines[0] = lines[0].replace("0.0312500", "0.0412500")
+    lines[1] = lines[1].replace("0.0312500", "0.0212500")
+    unequal = REFERENCE_OUTPUT.replace(KPOINT_LINES, "\n".join(lines))
+    # The native weights sum to 1, while QE prints a sum of 2.
+    halved = REFERENCE_OUTPUT.replace("0.0312500", "0.0156250")
+    for text in (unequal, halved):
+        assert text != REFERENCE_OUTPUT
+        with pytest.raises(ValueError, match="'reference': k points$"):
+            QE.parse_silicon_oncv_output(text, case_id="reference")
 
 
 @pytest.mark.parametrize(

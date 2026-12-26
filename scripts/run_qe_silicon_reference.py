@@ -270,6 +270,27 @@ def render_silicon_oncv_input(
     )
 
 
+def _total_forces(output: str, atom_count: int) -> np.ndarray:
+    # High verbosity prints every force contribution after the total, in the same format.
+    # Only rows directly below the last total heading belong to the total.
+    _, heading, tail = output.rpartition("Forces acting on atoms (cartesian axes, Ry/au):")
+    pattern = re.compile(
+        rf"\s*atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*"
+        rf"({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*"
+    )
+    rows = []
+    for line in tail.lstrip().splitlines() if heading else ():
+        match = pattern.fullmatch(line)
+        if match is None:
+            break
+        rows.append(match.groups())
+    if not rows:
+        raise ValueError("QE complete force array is missing")
+    if [int(row[0]) for row in rows] != list(range(1, atom_count + 1)):
+        raise ValueError("QE force atom ordering is incomplete")
+    return np.asarray([[_float(value) for value in row[1:]] for row in rows], dtype=np.float64)
+
+
 def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
     """Parse one complete PWscf SCF output into normalized units.
 
@@ -290,12 +311,7 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         output,
         flags=re.MULTILINE,
     )
-    # High verbosity prints every force contribution after the total, in the same format.
-    force_matches = re.findall(
-        rf"atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*"
-        rf"({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})",
-        output.rpartition("Forces acting on atoms")[2],
-    )
+    forces = _total_forces(output, atom_count)
     accuracy_matches = re.findall(
         rf"estimated scf accuracy\s*<\s*({_NUMBER})\s+Ry",
         output,
@@ -324,18 +340,6 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         raise ValueError("QE SCF did not converge")
     if "JOB DONE." not in output:
         raise ValueError("QE job completion marker is missing")
-    if len(force_matches) < atom_count:
-        raise ValueError("QE complete force array is missing")
-    forces = np.asarray(
-        [[_float(value) for value in row[1:]] for row in force_matches[:atom_count]],
-        dtype=np.float64,
-    )
-    atom_indices = [int(row[0]) for row in force_matches[: atom_count + 1]]
-    if atom_indices not in (
-        list(range(1, atom_count + 1)),
-        [*range(1, atom_count + 1), 1],
-    ):
-        raise ValueError("QE force atom ordering is incomplete")
     stress = np.asarray(stress_rows, dtype=np.float64)
     if stress.shape != (3, 3):
         raise ValueError("QE complete stress tensor is missing")
@@ -385,7 +389,8 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
     alat = float(np.linalg.norm(case.cell_bohr[0]))
     ecutwfc = CUTOFF_HARTREE / RYDBERG_TO_HARTREE
     vector = rf"\(\s*({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)"
-    kpoints = [point.vector for point in silicon_oncv_kpoint_mesh().points]
+    # QE weights sum to 2 without spin polarization. The native weights sum to 1.
+    kpoints = [(*point.vector, 2.0 * point.weight) for point in silicon_oncv_kpoint_mesh().points]
     # Tolerances cover the printed digits only. Exact values use zero.
     checks = (
         ("atom count", r"atoms/cell\s*=\s*(\d+)", 2, 0.0),
@@ -406,7 +411,12 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
             len(kpoints),
             0.0,
         ),
-        ("k points", rf"\bk\(\s*\d+\)\s*=\s*{vector}", kpoints, 1e-7),
+        (
+            "k points",
+            rf"\bk\(\s*\d+\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
+            kpoints,
+            1e-7,
+        ),
         ("lattice scale", rf"celldm\(1\)\s*=\s*({_NUMBER})", alat, 1e-6),
         ("cell", rf"\ba\(\d\)\s*=\s*{vector}", case.cell_bohr / alat, 1e-6),
         ("positions", rf"\btau\(\s*\d+\)\s*=\s*{vector}", case.positions_bohr / alat, 1e-7),
