@@ -18,14 +18,26 @@ from mlx_atomistic.pet_weights import PET_CHECKPOINTS, load_pet_checkpoint, load
 from tests.helpers import pet_gate_limits as limits
 from tests.helpers.metal import metal_device
 from tests.helpers.pet_numpy_oracle import PETOracle, read_structures
+from tests.helpers.pet_statistics import (
+    LabeledStructure,
+    compare_pet_sample_cpu_fp64,
+    read_labeled,
+)
 from tests.helpers.pet_synthetic import SETTINGS, synthetic_weights
 from tests.test_pet import CELL, EV, NUMBERS, POSITIONS, cluster, results
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/pet_jax"
+XS1 = "pet-mad-xs-v1.6.0"
+XS1_FILE = ROOT / "results/models/pet_mad_xs_v1_6_0/original/pet-mad-xs-v1.6.0.ckpt"
 XS2 = "pet-mad-xs-v2.0.0"
 XS_FILE = ROOT / "results/models/pet_mad_xs_v2_0_0/original/pet-mad-xs-v2.0.0.ckpt"
+MAD_FILE = ROOT / "results/models/mad_1_6_r2scan/mad-1.6-r2scan-test.xyz"
 PREDICTIONS = FIXTURE / "test_mini_pet-mad-xs-v2.0.npz"
+# First 3 stress-labeled and 3 non-stress-labeled 3D periodic structures with natoms <= 6 in
+# numpy.random.default_rng(limits.P9_SEED).permutation(limits.P9_STRUCTURES), selected strictly
+# by input header metadata (natoms, pbc, presence of stress key) without inspecting DFT values.
+MATCHED_MAD_PLACES = (20425, 18941, 18136, 8900, 7119, 5550)
 
 
 def test_center_weights_and_reverse_derivatives():
@@ -279,3 +291,177 @@ def test_larger_v2_metal_matches_directional_reference(size, baseline, monkeypat
             assert all(x <= y for x, y in zip(errors, limits.FP32_LIMITS[baseline], strict=True))
         finally:
             mx.set_cache_limit(previous)
+
+
+def test_cpu_fp64_observable_conventions_and_negative_controls_in_ram(monkeypatch):
+    """Verify RAM XYZ parsing, CPU FP64 observable units/offset, and negative controls."""
+    cols = "Properties=species:S:1:pos:R:3:forces:R:3"
+    lat = 'Lattice="4.0 0.3 0.0 0.0 4.2 0.2 0.0 0.0 4.4"'
+    stress_txt = 'stress="0.01 -0.002 0.0 -0.002 0.02 0.001 0.0 0.001 -0.015"'
+    stream = io.StringIO(
+        f'2\n{lat} {cols} {stress_txt} frame_id=11 subset=mc3d_rattled '
+        'atomization_energy=-3.0 pbc="T T T"\nSi 0 0 0 1 0 0\nO 1.6 0.2 0.1 -1 0 0\n'
+        f'2\n{lat} {cols} frame_id=12 subset=mc3d atomization_energy=-3.0 pbc="T T T"\n'
+        "Si 0 0 0 0 1 0\nO 1.7 0.1 0.2 0 -1 0\n"
+    )
+    parsed = read_labeled(stream, [0, 1], 2)
+    assert [(item.subset, item.frame_id) for item in parsed] == [("mc3d_rattled", 11), ("mc3d", 12)]
+    assert parsed[0].stress is not None and parsed[1].stress is None
+    with pytest.raises(ValueError, match="symmetric"):
+        read_labeled(
+            io.StringIO(
+                f'1\n{lat} {cols} stress="0 1 0 0 0 0 0 0 0" frame_id=0 subset=s '
+                'atomization_energy=-1.0 pbc="T T T"\nSi 0 0 0 0 0 0\n'
+            ),
+            [0],
+            1,
+        )
+
+    raw = synthetic_weights()
+    cfg = replace(raw.config, smooth_attention_cutoff=True, neighbor_range=(8, 32))
+    weights = replace(raw, config=cfg, nsp_composition_energies=raw.composition_energies - 0.8)
+    term = PETForceTerm(
+        weights,
+        NUMBERS,
+        pbc=(True, True, True),
+        solver="upstream",
+        dtype=mx.float64,
+        num_neighbors=8,
+        energy_reference="nsp",
+    )
+    energy_kj, forces_kj, virial_kj = term.energy_forces_virial(POSITIONS, CELL)
+    mx.eval(energy_kj, forces_kj, virial_kj)
+    ae_ev = float(term.per_atom_energies(POSITIONS, CELL).sum()) / EV
+    assert ae_ev == pytest.approx(float(energy_kj) / EV + float(term._composition.sum()), abs=1e-13)
+    forces_ev = np.asarray(forces_kj, dtype=np.float64) / EV
+    virial_np = np.asarray(virial_kj, dtype=np.float64)
+    volume = abs(float(np.linalg.det(CELL)))
+    stress_ev = -0.5 * (virial_np + virial_np.T) / (EV * volume)
+    sample = [
+        LabeledStructure(
+            "mc3d_rattled", NUMBERS, POSITIONS, CELL, (True,) * 3, ae_ev, forces_ev, 1, stress_ev
+        ),
+        LabeledStructure("mc3d", NUMBERS, POSITIONS, CELL, (True,) * 3, ae_ev, forces_ev, 2, None),
+    ]
+
+    routes = []
+    orig_attn = PETModel._attention
+
+    def spy(self, name, tokens, bias):
+        routes.append((mx.default_device().type, tokens.dtype))
+        return orig_attn(self, name, tokens, bias)
+
+    monkeypatch.setattr(PETModel, "_attention", spy)
+    matched = compare_pet_sample_cpu_fp64(
+        weights, sample, num_neighbors=8, energy_reference="nsp", solver="upstream"
+    )
+    assert routes and set(routes) == {(mx.DeviceType.cpu, mx.float64)}
+    assert matched[0].energy_mae_mev_per_atom < 1e-9
+    assert matched[0].force_mae_mev_per_angstrom < 1e-9
+    assert matched[0].stress_mae_mev_per_angstrom3 is not None
+    assert matched[0].stress_mae_mev_per_angstrom3 < 1e-9
+    assert matched[1].stress_mae_mev_per_angstrom3 is None
+
+    # Negative controls: wrong isolated-atom reference, flipped virial sign, and raw kJ/mol units.
+    wrong_ref = compare_pet_sample_cpu_fp64(
+        weights, sample, num_neighbors=8, energy_reference="default", solver="upstream"
+    )
+    assert wrong_ref[0].energy_mae_mev_per_atom == pytest.approx(800.0, abs=1e-9)
+    assert wrong_ref[0].force_mae_mev_per_angstrom < 1e-9
+    assert wrong_ref[0].stress_mae_mev_per_angstrom3 < 1e-9
+
+    mean_abs_stress = float(np.mean(np.abs(stress_ev)))
+    assert mean_abs_stress > 0.0
+    flipped = compare_pet_sample_cpu_fp64(
+        weights,
+        [replace(sample[0], stress=-stress_ev)],
+        num_neighbors=8,
+        energy_reference="nsp",
+        solver="upstream",
+    )
+    assert flipped[0].stress_mae_mev_per_angstrom3 == pytest.approx(
+        2e3 * mean_abs_stress, rel=1e-12
+    )
+
+    unscaled = compare_pet_sample_cpu_fp64(
+        weights,
+        [replace(sample[0], forces=forces_ev * EV)],
+        num_neighbors=8,
+        energy_reference="nsp",
+        solver="upstream",
+    )
+    assert unscaled[0].force_mae_mev_per_angstrom > 1e3 * float(np.mean(np.abs(forces_ev)))
+
+
+@pytest.mark.data
+def test_xs_v2_vs_v1_6_matched_mad_sample_cpu_fp64(xs_weights, monkeypatch):
+    """Compare PET-MAD XS v2.0.0 and v1.6.0 on six predetermined MAD-1.6 crystals in CPU FP64."""
+    if not XS1_FILE.is_file():
+        pytest.skip("PET-MAD XS v1.6.0 checkpoint is not installed")
+    if not MAD_FILE.is_file():
+        pytest.skip("mad-1.6-r2scan-test.xyz is not installed")
+    assert MAD_FILE.stat().st_size == limits.P9_FILE_BYTES
+    with open(MAD_FILE, "rb") as raw_file:
+        assert hashlib.file_digest(raw_file, "sha256").hexdigest() == limits.P9_FILE_SHA256
+
+    xs1_weights = load_pet_checkpoint(XS1_FILE, XS1)
+    sample = read_labeled(MAD_FILE, MATCHED_MAD_PLACES, limits.P9_STRUCTURES)
+    assert [(item.subset, item.frame_id, len(item.numbers)) for item in sample] == [
+        ("mc3d_rattled", 30634, 4),
+        ("mc3d_rattled", 13769, 6),
+        ("mc3d_rattled", 4210, 4),
+        ("binary_random", 80433, 3),
+        ("binary_random", 60491, 3),
+        ("binary_random", 43298, 2),
+    ]
+
+    routes = []
+    orig_attn = PETModel._attention
+
+    def spy(self, name, tokens, bias):
+        routes.append((mx.default_device().type, tokens.dtype))
+        return orig_attn(self, name, tokens, bias)
+
+    monkeypatch.setattr(PETModel, "_attention", spy)
+    v16_errors = compare_pet_sample_cpu_fp64(xs1_weights, sample, solver="upstream")
+    v20_errors = compare_pet_sample_cpu_fp64(
+        xs_weights, sample, num_neighbors=16, energy_reference="nsp", solver="upstream"
+    )
+    assert routes and set(routes) == {(mx.DeviceType.cpu, mx.float64)}
+
+    for model_errors in (v16_errors, v20_errors):
+        for idx, row in enumerate(model_errors):
+            assert row.energy_mae_mev_per_atom < 100.0
+            assert row.force_mae_mev_per_angstrom < 250.0
+            if idx < 3:
+                assert row.stress_mae_mev_per_angstrom3 is not None
+                assert row.stress_mae_mev_per_angstrom3 < 10.0
+            else:
+                assert row.stress_mae_mev_per_angstrom3 is None
+
+    # Negative control 1: spin-polarized v2 default zero mismatches non-spin-polarized labels.
+    v20_sp_errors = compare_pet_sample_cpu_fp64(
+        xs_weights, sample, num_neighbors=16, energy_reference="default", solver="upstream"
+    )
+    for matched_row, sp_row in zip(v20_errors, v20_sp_errors, strict=True):
+        assert sp_row.energy_mae_mev_per_atom > 500.0
+        assert sp_row.force_mae_mev_per_angstrom == pytest.approx(
+            matched_row.force_mae_mev_per_angstrom, abs=1e-12
+        )
+        if matched_row.stress_mae_mev_per_angstrom3 is None:
+            assert sp_row.stress_mae_mev_per_angstrom3 is None
+        else:
+            assert sp_row.stress_mae_mev_per_angstrom3 == pytest.approx(
+                matched_row.stress_mae_mev_per_angstrom3, abs=1e-12
+            )
+
+    # Negative control 2: flipping the virial-to-stress sign breaks every stress-labeled crystal.
+    flipped_sample = [replace(item, stress=-item.stress) for item in sample[:3]]
+    v20_flipped = compare_pet_sample_cpu_fp64(
+        xs_weights, flipped_sample, num_neighbors=16, energy_reference="nsp", solver="upstream"
+    )
+    for matched_row, flipped_row in zip(v20_errors[:3], v20_flipped, strict=True):
+        assert (
+            flipped_row.stress_mae_mev_per_angstrom3
+            > 10.0 * matched_row.stress_mae_mev_per_angstrom3
+        )
