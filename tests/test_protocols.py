@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LennardJonesPotential
 from mlx_atomistic.protocols import (
@@ -176,6 +177,32 @@ def test_minimize_then_nvt_protocol_rejects_supported_npt_runtime_request():
     assert report.metadata["required_entry_point"] == "simulate_npt"
     with pytest.raises(ProtocolCompatibilityError, match="npt_requires_simulate_npt"):
         protocol.compatibility_report(raise_on_blockers=True)
+
+
+@pytest.mark.parametrize("has_bonds", [True, False])
+def test_protocol_auto_pressure_distinguishes_empty_constraints(has_bonds):
+    positions, velocities, masses, cell, potential = _small_periodic_fixture()
+    result = run_minimize_then_nvt(
+        positions, velocities, masses, potential, cell=cell,
+        constraints=DistanceConstraints([(0, 1)] if has_bonds else [], distances=1.2),
+        protocol=MinimizeThenNVTProtocol(
+            minimize_steps=0, equilibration_steps=0, production_steps=0
+        ),
+    )
+    assert result.production.pressure_measured == (not has_bonds)
+    assert result.protocol_metadata["pressure_diagnostics_reason"] == (
+        "disabled_constraints_without_molecular_pressure" if has_bonds else None
+    )
+
+
+def test_protocol_explicit_invalid_pressure_fails_before_minimization():
+    positions, velocities, masses, cell, _ = _small_periodic_fixture()
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        run_minimize_then_nvt(
+            positions, velocities, masses, _ExplodingPotential(), cell=cell,
+            constraints=DistanceConstraints([(0, 1)], distances=1.2),
+            pressure_diagnostics=True,
+        )
 
 
 def test_run_minimize_then_nvt_exposes_nvt_protocol_metadata():

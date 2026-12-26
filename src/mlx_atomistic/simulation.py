@@ -52,6 +52,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationState,
     Thermostat,
+    _resolve_pressure_diagnostics,
 )
 from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
@@ -297,6 +298,17 @@ class Simulation:
         else:
             carry = _carry
 
+        if pressure_diagnostics and carry.cell is not None:
+            _resolve_pressure_diagnostics(
+                True,
+                cell=carry.cell,
+                constraints=carry.constraints,
+                virtual_sites=carry.virtual_sites,
+                topology=(
+                    carry.segment_carry.barostat_topology
+                    if isinstance(carry, NPTHotCarry) else None
+                ),
+            )
         self._carry = carry
         self._advance_incomplete = False
         self._dt = float(dt)
@@ -816,6 +828,11 @@ class Simulation:
         """
 
         self._require_committed_state()
+        if self._pressure_diagnostics and cell is not None and self.cell is None:
+            _resolve_pressure_diagnostics(
+                True, cell=cell, constraints=self._carry.constraints,
+                virtual_sites=self._carry.virtual_sites,
+            )
         if self._retention.mode == "none" or isinstance(self._carry, NPTHotCarry):
             self._carry.set_cell(cell)
             return

@@ -85,6 +85,7 @@ from mlx_atomistic.neighbors import (
     NeighborList,
     NeighborListManager,
     _bounded_metal_md_cache,
+    build_neighbor_list,
 )
 from mlx_atomistic.nonbonded import (
     _MoleculeReduction,
@@ -423,35 +424,31 @@ def _potential_energy_for_virial(
 ) -> mx.array:
     candidate_terms = force_terms
     candidate_pairs = pairs
-    if any(getattr(term, "electrostatics", None) == "pme" for term in force_terms):
+    uses_pme = any(getattr(term, "electrostatics", None) == "pme" for term in force_terms)
+    if uses_pme:
         candidate_terms = _cell_bound_force_terms(
             force_terms,
             cell,
             rebuild_plans=True,
         )
-        if isinstance(pairs, NeighborBlocks):
-            cutoffs = [
-                float(term.cutoff)
-                for term in candidate_terms
-                if getattr(term, "cutoff", None) is not None
-            ]
-            if not cutoffs:
-                msg = "PME virial oracle requires an explicit direct-space cutoff"
-                raise ValueError(msg)
-            evaluation_positions = _neighbor_evaluation_positions(
-                positions,
-                virtual_sites,
-                cell=cell,
-            )
-            candidate_manager = NeighborListManager(
+    if pairs is not None:
+        # Compact diagnostics may have zero skin. Compression can bring a pair
+        # across the cutoff, including when the original candidate list is empty.
+        cutoffs = [
+            float(term.cutoff)
+            for term in candidate_terms
+            if getattr(term, "cutoff", None) is not None
+        ]
+        if cutoffs:
+            candidate_pairs = build_neighbor_list(
+                _neighbor_evaluation_positions(positions, virtual_sites, cell=cell),
                 cell,
                 cutoff=max(cutoffs),
                 skin=0.0,
-                backend="mlx_cell_blocks",
-            )
-            candidate_pairs = candidate_manager.update(
-                evaluation_positions,
+                backend="mlx_cell_blocks" if isinstance(pairs, NeighborBlocks) else None,
             ).diagnostic_pairs
+        elif uses_pme:
+            raise ValueError("PME virial oracle requires an explicit direct-space cutoff")
     energy, _ = _energy_forces_from_terms(
         positions,
         candidate_terms,
@@ -2194,6 +2191,58 @@ class _PreparedBarostatTopology:
     constraint_projection_required: bool
 
 
+def _resolve_pressure_diagnostics(
+    requested: bool | None,
+    *,
+    cell: Cell | None,
+    constraints: DistanceConstraints | None,
+    virtual_sites: VirtualSiteManager | None,
+    molecule_ids: object | None = None,
+    topology: _PreparedBarostatTopology | None = None,
+) -> tuple[bool, str | None]:
+    """Omit unsupported automatic measurements and reject explicit requests."""
+
+    if requested is not None and not requested:
+        return False, None
+    if cell is None:
+        return True, None
+    if topology is not None:
+        molecule_ids = topology.molecule_labels
+    if virtual_sites is not None and virtual_sites.n_virtual_sites:
+        labels = None if molecule_ids is None else np.asarray(molecule_ids)
+        for site in virtual_sites.virtual_sites:
+            parents = getattr(site, "parent_atoms", ())
+            if labels is None or not parents or any(
+                labels[index] != labels[parents[0]] for index in parents[1:]
+            ):
+                if requested:
+                    raise ValueError(
+                        "periodic pressure diagnostics require molecule_ids grouping "
+                        "all parents of each virtual site"
+                    )
+                return False, "disabled_virtual_sites_without_molecular_pressure"
+    if constraints is not None and constraints.pairs.shape[0]:
+        # Intramolecular constraints cancel only in the molecular tensor.
+        # Reuse the NPT coverage check when the barostat has already run it.
+        uncovered = (
+            topology.constraint_projection_required
+            if topology is not None
+            else molecule_ids is None or _barostat_constraint_projection_required(
+                constraints,
+                molecule_ids=molecule_ids,
+                particle_count=len(molecule_ids),
+            )
+        )
+        if uncovered:
+            if requested:
+                raise ValueError(
+                    "periodic pressure diagnostics require molecule_ids covering "
+                    "all constrained bonds"
+                )
+            return False, "disabled_constraints_without_molecular_pressure"
+    return True, None
+
+
 @dataclass
 class _NPTHotSegmentCarry:
     """Carry live NPT PRNGs, barostat state, prepared pipeline, and boundary caches."""
@@ -3030,6 +3079,9 @@ def simulate_nve(
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
     if config.pressure_diagnostics:
+        _resolve_pressure_diagnostics(
+            True, cell=cell, constraints=constraints, virtual_sites=virtual_sites
+        )
         _validate_pressure_virial_support(
             unnamed_terms,
             virial_mode=config.pressure_virial_mode,
@@ -3746,6 +3798,11 @@ def _simulate_nvt(
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
     if config.pressure_diagnostics:
+        if barostat_topology is None:
+            _resolve_pressure_diagnostics(
+                True, cell=cell, constraints=constraints, virtual_sites=virtual_sites,
+                molecule_ids=molecule_ids,
+            )
         _validate_pressure_virial_support(
             unnamed_terms,
             virial_mode=config.pressure_virial_mode,
@@ -5462,6 +5519,11 @@ def _simulate_npt(
             "use MonteCarloBarostat."
         )
         raise ValueError(msg)
+    if config.pressure_diagnostics:
+        _resolve_pressure_diagnostics(
+            True, cell=cell, constraints=constraints, virtual_sites=config.virtual_sites,
+            topology=barostat_topology,
+        )
     molecule_labels = barostat_topology.molecule_labels
     molecule_count = barostat_topology.molecule_count
     reporters_tuple = _normalize_reporters(reporters)

@@ -62,6 +62,7 @@ from mlx_atomistic.md import (
     _NVTSegmentCarry,
     _prng_key_from_words,
     _prng_key_to_words,
+    _resolve_pressure_diagnostics,
     _simulate_npt,
     _simulate_nvt,
     missing_analytic_virial_support,
@@ -1871,6 +1872,14 @@ def run_mlx(
         pressure_diagnostics_reason = (
             None if pressure_diagnostics else "disabled_bound_pme_without_analytic_virial"
         )
+    if pressure_diagnostics:
+        pressure_diagnostics, pressure_diagnostics_reason = _resolve_pressure_diagnostics(
+            None,
+            cell=system.cell,
+            constraints=constraints,
+            virtual_sites=system.virtual_sites,
+            molecule_ids=system.molecule_ids if use_npt else None,
+        )
     hmr_state = artifact.hmr_state
     cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     compile_force_evaluator = _compile_force_evaluator_safe(force_terms)
@@ -3430,6 +3439,7 @@ def run_steered_mlx(
             cell=system.cell,
             constraints=constraints,
             unit_system=unit_system,
+            pressure_diagnostics=False,
         )
         minimize_steps = int(protocol_result.minimization.steps)
         start_state = protocol_result.production.final_state

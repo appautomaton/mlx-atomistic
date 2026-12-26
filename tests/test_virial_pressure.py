@@ -9,6 +9,7 @@ from mlx_atomistic.charmm_terms import (
     CHARMMNBFIXPairOverridePotential,
     CHARMMUreyBradleyPotential,
 )
+from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.forcefields import (
     CoulombPotential,
@@ -22,6 +23,7 @@ from mlx_atomistic.forcefields import (
 from mlx_atomistic.io import load_npz_trajectory, save_npz_trajectory
 from mlx_atomistic.md import (
     LennardJonesPotential,
+    MonteCarloBarostat,
     SimulationConfig,
     analytic_configurational_virial_tensor,
     finite_difference_configurational_virial_oracle,
@@ -29,6 +31,7 @@ from mlx_atomistic.md import (
     missing_analytic_virial_support,
     missing_virial_support,
     pressure_tensor,
+    simulate_npt,
     simulate_nve,
     simulate_nvt,
     validate_analytic_virial_support,
@@ -38,6 +41,7 @@ from mlx_atomistic.md import (
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.nonbonded import molecularly_strained_positions
 from mlx_atomistic.pme import PMEConfig
+from mlx_atomistic.simulation import Simulation
 from mlx_atomistic.topology import Topology
 
 
@@ -887,6 +891,98 @@ def test_lazy_pme_analytic_virial_reuses_one_compact_strain_shell(monkeypatch):
         rtol=7.0e-3,
         atol=3.0e-4,
     )
+
+
+def test_finite_strain_rebuilds_compact_pairs_across_the_cutoff():
+    positions = mx.array([[0.0, 0.0, 0.0], [2.501, 0.0, 0.0]], dtype=mx.float32)
+    cell = Cell.cubic(8.0)
+    terms = (LennardJonesPotential(cutoff=2.5),)
+    manager = NeighborListManager(cell, cutoff=2.5, skin=0.0)
+    pairs = manager.update(positions).diagnostic_pairs
+    assert pairs.shape == (0, 2)
+
+    def virial(candidates):
+        return finite_difference_configurational_virial_oracle(
+            positions, mx.zeros_like(positions), terms, cell=cell, pairs=candidates
+        )
+
+    dense = virial(None)
+    assert float(dense[0, 0]) < -0.02
+    np.testing.assert_allclose(virial(pairs), dense, atol=1e-6)
+    assert manager.neighbor_list.diagnostic_pairs is pairs
+
+
+@pytest.mark.parametrize("integrator", [simulate_nve, simulate_nvt, simulate_npt])
+def test_periodic_pressure_rejects_uncovered_constraints_before_projection(integrator):
+    positions, velocities, cell, _ = _periodic_fixture()
+    constraints = DistanceConstraints([(0, 1), (2, 3)], distances=1.2)
+    kwargs = {"molecule_ids": [0, 0, 1, 2]} if integrator is simulate_npt else {}
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        integrator(
+            positions, velocities, cell=cell, constraints=constraints,
+            config=SimulationConfig(steps=0, pressure_diagnostics=True), **kwargs,
+        )
+
+
+@pytest.mark.parametrize(
+    ("npt", "labels", "measured"),
+    [(False, [0, 0], False), (True, [0, 1], False), (True, [0, 0], True)]
+)
+def test_prepared_constrained_pressure_uses_only_effective_groups(
+    monkeypatch, npt, labels, measured
+):
+    from dataclasses import replace
+
+    from mlx_atomistic.prep import runner
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    source = synthetic_prepared_system()
+    prepared = replace(
+        source, constraints=source.bonds, constraint_distance=source.bond_length,
+        molecule_ids=np.asarray(labels, dtype=np.int32),
+        cell_lengths=np.full(3, 24.0, dtype=np.float32),
+    )
+    captured = {}
+
+    def capture_output(target, result, **kwargs):
+        captured.update(kwargs["metadata"])
+
+    monkeypatch.setattr(runner, "_save_trajectory", capture_output)
+    result = runner.run_mlx(
+        prepared, out="in-memory.npz", steps=0, minimize_steps=0, equilibration_steps=0,
+        temperature=1.0, restraint_k=0.0,
+        protocol_overrides=(
+            {"ensemble": "NPT", "proof_mode": "short_npt", "barostat": "monte_carlo",
+             "npt_barostat": True} if npt else None
+        ),
+    )
+    assert result.pressure_measured is measured and result.virial_measured is measured
+    assert captured["pressure_diagnostics"] is measured
+    assert captured["pressure_diagnostics_reason"] == (
+        None if measured else "disabled_constraints_without_molecular_pressure"
+    )
+
+
+def test_session_constrained_pressure_requires_groups_and_keeps_measured_zero():
+    # Both atoms rotate about a stationary center of mass. The molecular kinetic
+    # tensor is zero, even though the atomic kinetic tensor is nonzero.
+    positions = mx.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0]])
+    velocities = mx.array([[0.0, 0.5, 0.0], [0.0, -0.5, 0.0]])
+    kwargs = dict(
+        cell=Cell.cubic(8.0), constraints=DistanceConstraints([(0, 1)], distances=1.0),
+        pressure_diagnostics=True,
+        force_terms=HarmonicBondPotential([(0, 1)], k=2.0, length=1.0),
+    )
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        Simulation(positions, velocities, **kwargs)
+    observed = []
+    session = Simulation(
+        positions, velocities, barostat=MonteCarloBarostat(), molecule_ids=[0, 0], **kwargs
+    )
+    session.run(0, reporters=(observed.append,))
+    initial = next(event for event in observed if event.event_type == "diagnostic")
+    assert initial.pressure is not None and float(initial.pressure) == pytest.approx(0.0)
+    np.testing.assert_array_equal(initial.pressure_tensor, np.zeros((3, 3)))
 
 
 def test_bound_pme_virial_oracle_rebuilds_candidate_plan_and_neighbors():
