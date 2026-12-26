@@ -382,6 +382,7 @@ def test_overlap_psd_freeze_symmetrization_and_diis_hardening():
         kinetic=np.eye(2),
         nuclear=-np.eye(2),
         b_tensor=b_small,
+        b_tensor_mp2=None,
         nuclear_repulsion_energy=0.0,
         n_electrons=2,
         n_ao=2,
