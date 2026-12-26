@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import itertools
+import json
 import sys
 from hashlib import md5, sha256
 from pathlib import Path
@@ -40,10 +41,21 @@ KPOINT_LINES = "\n".join(
     for index, (x, y, z) in enumerate(itertools.product(KPOINT_AXIS, repeat=3), start=1)
 )
 
+FUNCTIONAL = "     Exchange-correlation= PBE"
+SECOND_SITE = "2        Si     tau(   2) = (   0.3535534"
+
 # The layout, lattice rows and atom rows follow a real QE diamond-cell output.
+# QE prints the functional twice because the rendered input sets input_dft.
 # The first stress row pairs values that QE printed together in Ry/bohr^3 and kbar.
 REFERENCE_OUTPUT = f"""
      Program PWSCF v.7.6 starts on  1Jan2026 at  0: 0: 0
+
+     IMPORTANT: XC functional enforced from input :
+     Exchange-correlation= PBE
+                           (   1   4   3   4   0   0   0)
+     Any further DFT definition will be discarded
+     Please, verify this is what you really want
+
      bravais-lattice index     =            0
      lattice parameter (alat)  =       7.2478  a.u.
      unit-cell volume          =     269.2227 (a.u.)^3
@@ -53,9 +65,11 @@ REFERENCE_OUTPUT = f"""
      number of Kohn-Sham states=            4
      kinetic-energy cutoff     =      40.0000  Ry
      charge density cutoff     =     160.0000  Ry
+     scf convergence threshold =      1.0E-12
      Exchange-correlation= PBE
                            (   1   4   3   4   0   0   0)
      celldm(1)=   7.247845  celldm(2)=   0.000000  celldm(3)=   0.000000
+     celldm(4)=   0.000000  celldm(5)=   0.000000  celldm(6)=   0.000000
      crystal axes: (cart. coord. in units of alat)
                a(1) = (   0.000000   0.707107   0.707107 )
                a(2) = (   0.707107   0.000000   0.707107 )
@@ -75,6 +89,9 @@ REFERENCE_OUTPUT = f"""
                        cryst. coord.
 {KPOINT_LINES}
      Dense  grid:    11849 G-vectors     FFT dimensions: (  32,  32,  32)
+     total energy              =     -14.90000000 Ry
+     estimated scf accuracy    <       0.07000000 Ry
+     End of self-consistent calculation
 !    total energy              =     -15.00000000 Ry
      estimated scf accuracy    <          1.0E-13 Ry
      convergence has been achieved in   9 iterations
@@ -87,10 +104,16 @@ REFERENCE_OUTPUT = f"""
      The SCF correction term to forces
      atom    1 type  1   force =     0.00000001    0.00000001    0.00000001
      atom    2 type  1   force =     0.00000001    0.00000001    0.00000001
+     Total force =     0.052915     Total SCF correction =     0.000000
           total   stress  (Ry/bohr**3)                   (kbar)     P=      -88.26
   -0.00132089   0.00010000  -0.00020000         -194.31       14.71      -29.42
    0.00010000   0.00040000   0.00030000           14.71       58.84       44.13
   -0.00020000   0.00030000  -0.00087911          -29.42       44.13     -129.32
+
+     kinetic stress (kbar)   2140.00     10.00     20.00
+                               10.00   2140.00     30.00
+                               20.00     30.00   2140.00
+
      JOB DONE.
 """
 
@@ -274,7 +297,9 @@ def test_native_stress_is_minus_the_strain_derivative_for_the_strained_case():
     ("old", "new", "name"),
     [
         ("8e512d7f", "00000000", "pseudopotential"),
-        ("= PBE", "= PBESOL", "functional"),
+        (f"input :\n{FUNCTIONAL}", f"input :\n{FUNCTIONAL}SOL", "functional"),
+        (f"1.0E-12\n{FUNCTIONAL}", f"1.0E-12\n{FUNCTIONAL}SOL", "functional"),
+        ("threshold =      1.0E-12", "threshold =      1.0E-08", "convergence threshold"),
         ("atoms/cell      =            2", "atoms/cell      =            8", "atom count"),
         ("=         8.00", "=        32.00", "electron count"),
         ("states=            4", "states=            8", "band count"),
@@ -284,9 +309,15 @@ def test_native_stress_is_minus_the_strain_derivative_for_the_strained_case():
         ("k points=    64", "k points=    10", "k-point count or occupations"),
         ("k points=    64", "k points=    64  gaussian smearing", "k-point count or occupations"),
         ("k(    1) = (  -0.3750000", "k(    1) = (   0.0000000", "k points"),
+        ("k(    2)", "k(    1)", "k points"),
         ("7.247845", "7.732372", "lattice scale"),
         ("a(3) = (   0.707107", "a(3) = (  -0.707107", "cell"),
+        ("a(2) =", "a(1) =", "cell"),
         ("tau(   2) = (   0.3535534", "tau(   2) = (   0.3621767", "positions"),
+        ("tau(   2) = (   0.3535534", "tau(   1) = (   0.3535534", "positions"),
+        (SECOND_SITE, SECOND_SITE.replace("2        Si", "1        Si"), "positions"),
+        (SECOND_SITE, SECOND_SITE.replace("Si", "C "), "species"),
+        (SECOND_SITE, f"3  C  tau(   3) = ( 0.1 0.1 0.1 )\n{SECOND_SITE}", "species, positions"),
     ],
 )
 def test_output_from_another_calculation_is_refused(old, new, name):
@@ -327,6 +358,88 @@ def test_only_the_complete_total_force_block_is_accepted():
             QE.parse_silicon_oncv_output(
                 REFERENCE_OUTPUT.replace(total, block), case_id="reference"
             )
+
+
+def _until(marker: str) -> str:
+    assert REFERENCE_OUTPUT.count(marker) == 1
+    return REFERENCE_OUTPUT.partition(marker)[0]
+
+
+# Each text holds every required value, but not from one finished calculation.
+@pytest.mark.parametrize(
+    ("output", "message"),
+    [
+        (REFERENCE_OUTPUT + _until("     bravais"), "version appears 2 times"),
+        (
+            REFERENCE_OUTPUT + _until("     Forces acting").replace("-15.0", "-14.0"),
+            "version appears 2 times",
+        ),
+        ("     JOB DONE.\n" + _until("     JOB DONE."), "completion marker is out of order"),
+        (
+            _until("     JOB DONE.") + REFERENCE_OUTPUT[len(_until("!    total energy")) :],
+            "total energy appears 2 times",
+        ),
+    ],
+    ids=["restarted", "restarted-to-energy", "earlier-job-end", "second-ionic-step"],
+)
+def test_only_one_finished_single_point_job_is_accepted(output, message):
+    with pytest.raises(ValueError, match=message):
+        QE.parse_qe_output(output, atom_count=2)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        # QE prints this with scf_must_converge = .false. after the last allowed iteration.
+        ("<          1.0E-13 Ry", "<       0.00031000 Ry", "did not converge"),
+        ("<          1.0E-13 Ry", "<         -1.0E-13 Ry", "did not converge"),
+        ("<          1.0E-13 Ry", "<       -1.0E+999 Ry", "scf accuracy"),
+        ("threshold =      1.0E-12", "threshold =     1.0E+999", "convergence threshold"),
+        ("achieved in   9 iterations", "achieved in   0 iterations", "did not converge"),
+        ("     estimated scf accuracy    <          1.0E-13 Ry\n", "", "scf accuracy"),
+        ("<          1.0E-13 Ry", "<              NaN Ry", "scf accuracy"),
+        ("     convergence has been achieved in   9 iterations\n", "", "convergence is missing"),
+        ("achieved in   9 iterations", "achieved in   * iterations", "convergence is missing"),
+        ("has been achieved in   9", "NOT achieved after 100", "did not converge"),
+        ("-15.00000000 Ry", "***************** Ry", "total energy"),
+        ("-15.00000000 Ry", "NaN Ry", "total energy"),
+        ("atoms/cell      =            2", "atoms/cell      =            3", "2 atoms"),
+    ],
+)
+def test_a_damaged_or_unconverged_job_is_refused(old, new, message):
+    assert REFERENCE_OUTPUT.count(old) == 1
+    with pytest.raises(ValueError, match=message):
+        QE.parse_qe_output(REFERENCE_OUTPUT.replace(old, new), atom_count=2)
+
+
+def test_fortran_exponents_are_read_and_a_zero_threshold_is_refused():
+    assert REFERENCE_OUTPUT.count("1.0E-1") == 2
+    fortran = REFERENCE_OUTPUT.replace("1.0E-1", "1.0D-1")
+    expected = QE.parse_silicon_oncv_output(REFERENCE_OUTPUT, case_id="reference")
+    assert QE.parse_silicon_oncv_output(fortran, case_id="reference") == expected
+    with pytest.raises(ValueError, match="did not converge"):
+        QE.parse_qe_output(REFERENCE_OUTPUT.replace("1.0E-1", "0.0E-1"), atom_count=2)
+
+
+def test_only_the_complete_total_stress_block_is_accepted():
+    head, _, tail = REFERENCE_OUTPUT.partition("P=      -88.26\n")
+    rows, contributions = tail.split("\n\n", 1)
+    first, second, third = rows.splitlines()
+    assert contributions.lstrip().startswith("kinetic stress")
+    for damaged in (
+        [],
+        [first, second],
+        [first, second, "", third],
+        [first.replace("0.00010000", "0.0001 0000"), second, third],
+        [first.replace("-0.00020000", "-0.0002****"), second, third],
+        [first.replace("-0.00020000", "        NaN"), second, third],
+        ["   9.87654321" + first, second, third],
+        [first, second, third, third],
+    ):
+        text = "\n".join([f"{head}P=      -88.26", *damaged, "", contributions])
+        assert text != REFERENCE_OUTPUT
+        with pytest.raises(ValueError, match="complete stress tensor is missing"):
+            QE.parse_qe_output(text, atom_count=2)
 
 
 def test_kpoint_weights_are_checked_with_their_vectors():
@@ -379,6 +492,16 @@ def test_cli_prints_one_input_and_keeps_the_gth_arguments_separate(monkeypatch, 
         with pytest.raises(SystemExit):
             QE.main(arguments)
         assert message in capsys.readouterr().err
+
+
+def test_cli_binds_the_printed_values_to_the_output_bytes(monkeypatch, capsys):
+    content = REFERENCE_OUTPUT.encode()
+    monkeypatch.setattr(Path, "read_bytes", lambda _self: content)
+    QE.main(["--oncv-case", "reference", "--qe-output", "silicon.out"])
+    printed = json.loads(capsys.readouterr().out)
+
+    assert printed.pop("output_sha256") == sha256(content).hexdigest()
+    assert printed == QE.parse_silicon_oncv_output(REFERENCE_OUTPUT, case_id="reference")
 
 
 @pytest.mark.data

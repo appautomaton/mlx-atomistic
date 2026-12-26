@@ -47,7 +47,18 @@ from mlx_atomistic.benchmarks.dft_silicon_parity import (
 
 RYDBERG_TO_HARTREE = 0.5
 RYDBERG_PER_BOHR3_TO_GPA = 14710.513242194795
+ONCV_CONV_THR_RYDBERG = 1e-12
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
+# One single-point job prints each of these lines once, in this order.
+_JOB_LINES = {
+    "version": r"Program\s+PWSCF\s+v\.(\S+)",
+    "convergence threshold": r"(?:scf\s+)?convergence threshold\s*=(.*)",
+    "total energy": r"!+\s+total energy\s*=(.*)",
+    "SCF convergence": r"convergence has been achieved in\s+(\d+)\s+iterations?",
+    "force array": r"Forces acting on atoms \(cartesian axes, Ry/au\):",
+    "stress tensor": r"total\s+stress\s+\(Ry/bohr\*\*3\).*",
+    "completion marker": r"JOB DONE\.",
+}
 
 
 def _canonical_json(payload: dict[str, Any]) -> bytes:
@@ -254,7 +265,7 @@ def render_silicon_oncv_input(
             "fft_shape": FFT_SHAPE,
             "ecutwfc_rydberg": CUTOFF_HARTREE / RYDBERG_TO_HARTREE,
             "ecutrho_rydberg": 4.0 * CUTOFF_HARTREE / RYDBERG_TO_HARTREE,
-            "conv_thr_rydberg": 1e-12,
+            "conv_thr_rydberg": ONCV_CONV_THR_RYDBERG,
             "electron_maxstep": 100,
             "mixing_beta": 0.7,
             "occupations": "fixed",
@@ -270,29 +281,42 @@ def render_silicon_oncv_input(
     )
 
 
-def _total_forces(output: str, atom_count: int) -> np.ndarray:
-    # High verbosity prints every force contribution after the total, in the same format.
-    # Only rows directly below the last total heading belong to the total.
-    _, heading, tail = output.rpartition("Forces acting on atoms (cartesian axes, Ry/au):")
-    pattern = re.compile(
-        rf"\s*atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*"
-        rf"({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*"
-    )
+def _job_lines(output: str) -> dict[str, re.Match[str]]:
+    found: dict[str, re.Match[str]] = {}
+    position = 0
+    for name, pattern in _JOB_LINES.items():
+        matches = list(re.finditer(rf"(?m)^[ \t]*{pattern}", output))
+        if not matches:
+            raise ValueError(f"QE {name} is missing")
+        if len(matches) > 1:
+            raise ValueError(f"QE {name} appears {len(matches)} times in a single-point output")
+        if matches[0].start() < position:
+            raise ValueError(f"QE {name} is out of order")
+        position = matches[0].end()
+        found[name] = matches[0]
+    return found
+
+
+def _printed_number(text: str, name: str, unit: str = "") -> float:
+    match = re.fullmatch(rf"\s*({_NUMBER})\s*{unit}\s*", text)
+    if match is None or not math.isfinite(_float(match[1])):
+        raise ValueError(f"QE {name} is not a finite number")
+    return _float(match[1])
+
+
+def _rows_below(output: str, heading: re.Match[str], row: str) -> list[tuple[str, ...]]:
+    # High verbosity prints every contribution after the total, so the first other line ends it.
     rows = []
-    for line in tail.lstrip().splitlines() if heading else ():
-        match = pattern.fullmatch(line)
+    for line in output[heading.end() :].lstrip().splitlines():
+        match = re.fullmatch(row, line)
         if match is None:
             break
         rows.append(match.groups())
-    if not rows:
-        raise ValueError("QE complete force array is missing")
-    if [int(row[0]) for row in rows] != list(range(1, atom_count + 1)):
-        raise ValueError("QE force atom ordering is incomplete")
-    return np.asarray([[_float(value) for value in row[1:]] for row in rows], dtype=np.float64)
+    return rows
 
 
 def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
-    """Parse one complete PWscf SCF output into normalized units.
+    """Parse the output of one complete PWscf single-point job into normalized units.
 
     Args:
         output: PWscf standard output text.
@@ -302,48 +326,46 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         Normalized version, convergence, energy, force, and stress payload.
 
     Raises:
-        ValueError: If required complete evidence is absent or non-finite.
+        ValueError: If a required value is absent, damaged or non-finite, if the
+            SCF did not reach its threshold, or if the text holds parts of
+            several jobs or ionic steps.
     """
 
-    version_matches = re.findall(r"Program\s+PWSCF\s+v\.([^\s]+)", output)
-    energy_matches = re.findall(
-        rf"^\s*!\s+total energy\s*=\s*({_NUMBER})\s+Ry",
-        output,
-        flags=re.MULTILINE,
-    )
-    forces = _total_forces(output, atom_count)
-    accuracy_matches = re.findall(
-        rf"estimated scf accuracy\s*<\s*({_NUMBER})\s+Ry",
-        output,
-    )
-    iteration_matches = re.findall(
-        r"convergence has been achieved in\s+(\d+)\s+iterations?",
-        output,
-    )
-    stress_header = list(re.finditer(r"total\s+stress\s+\(Ry/bohr\*\*3\)", output))
-    stress_rows: list[list[float]] = []
-    if stress_header:
-        tail = output[stress_header[-1].end() :]
-        for line in tail.splitlines():
-            values = re.findall(_NUMBER, line)
-            if len(values) >= 6:
-                stress_rows.append([_float(value) for value in values[:3]])
-                if len(stress_rows) == 3:
-                    break
-            elif stress_rows:
-                break
-    if not version_matches:
-        raise ValueError("QE version is missing")
-    if not energy_matches:
-        raise ValueError("QE total energy is missing")
-    if "convergence has been achieved" not in output or "convergence NOT achieved" in output:
+    if "convergence NOT achieved" in output:
         raise ValueError("QE SCF did not converge")
-    if "JOB DONE." not in output:
-        raise ValueError("QE job completion marker is missing")
-    stress = np.asarray(stress_rows, dtype=np.float64)
-    if stress.shape != (3, 3):
+    job = _job_lines(output)
+    declared_counts = re.findall(r"number of atoms/cell\s*=(.*)", output)
+    if any(count.strip() != str(atom_count) for count in declared_counts):
+        raise ValueError(f"QE output does not describe {atom_count} atoms")
+    energy = _printed_number(job["total energy"][1], "total energy", "Ry")
+    # The final accuracy follows the final energy. Earlier ones belong to other iterations.
+    accuracies = re.findall(
+        r"estimated scf accuracy\s*<(.*)",
+        output[job["total energy"].end() : job["SCF convergence"].start()],
+    )
+    if len(accuracies) != 1:
+        raise ValueError("QE final scf accuracy is missing")
+    accuracy = _printed_number(accuracies[0], "final scf accuracy", "Ry")
+    threshold = _printed_number(job["convergence threshold"][1], "convergence threshold")
+    iterations = int(job["SCF convergence"][1])
+    # With scf_must_converge = .false. QE reports convergence after any last iteration.
+    if not (0.0 <= accuracy <= threshold and threshold > 0.0 and iterations > 0):
+        raise ValueError("QE SCF did not converge to its own threshold")
+
+    vector = r"\s+".join([f"({_NUMBER})"] * 3)
+    force_row = rf"\s*atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*{vector}\s*"
+    force_rows = _rows_below(output, job["force array"], force_row)
+    if not force_rows:
+        raise ValueError("QE complete force array is missing")
+    if [int(row[0]) for row in force_rows] != list(range(1, atom_count + 1)):
+        raise ValueError("QE force atom ordering is incomplete")
+    forces = np.asarray([[_float(value) for value in row[1:]] for row in force_rows])
+    # Each stress row holds three values in Ry/bohr^3 and the same three in kbar.
+    stress_rows = _rows_below(output, job["stress tensor"], rf"\s*{vector}\s+{vector}\s*")
+    if len(stress_rows) != 3:
         raise ValueError("QE complete stress tensor is missing")
-    energy_hartree = _float(energy_matches[-1]) * RYDBERG_TO_HARTREE
+    stress = np.asarray([[_float(value) for value in row[:3]] for row in stress_rows])
+    energy_hartree = energy * RYDBERG_TO_HARTREE
     forces_hartree_per_bohr = forces * RYDBERG_TO_HARTREE
     stress_gpa = stress * RYDBERG_PER_BOHR3_TO_GPA
     if not (
@@ -353,13 +375,11 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
     ):
         raise ValueError("QE output contains non-finite normalized values")
     return {
-        "qe_version": version_matches[-1],
+        "qe_version": job["version"][1],
         "converged": True,
         "complete": True,
-        "iterations": int(iteration_matches[-1]) if iteration_matches else None,
-        "estimated_scf_accuracy_rydberg": (
-            _float(accuracy_matches[-1]) if accuracy_matches else None
-        ),
+        "iterations": iterations,
+        "estimated_scf_accuracy_rydberg": accuracy,
         "total_energy_hartree": energy_hartree,
         "forces_hartree_per_bohr": forces_hartree_per_bohr.tolist(),
         "stress_gpa": stress_gpa.tolist(),
@@ -389,8 +409,14 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
     alat = float(np.linalg.norm(case.cell_bohr[0]))
     ecutwfc = CUTOFF_HARTREE / RYDBERG_TO_HARTREE
     vector = rf"\(\s*({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)"
+    # The expected rows start with the numbers that QE prints for sites, axes and k points.
     # QE weights sum to 2 without spin polarization. The native weights sum to 1.
-    kpoints = [(*point.vector, 2.0 * point.weight) for point in silicon_oncv_kpoint_mesh().points]
+    kpoints = [
+        (index, *point.vector, 2.0 * point.weight)
+        for index, point in enumerate(silicon_oncv_kpoint_mesh().points, start=1)
+    ]
+    axes = [(index, *row) for index, row in enumerate(case.cell_bohr / alat, start=1)]
+    sites = [(index, index, *row) for index, row in enumerate(case.positions_bohr / alat, start=1)]
     # Tolerances cover the printed digits only. Exact values use zero.
     checks = (
         ("atom count", r"atoms/cell\s*=\s*(\d+)", 2, 0.0),
@@ -398,6 +424,12 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
         ("band count", r"Kohn-Sham states\s*=\s*(\d+)", OCCUPIED_BAND_COUNT, 0.0),
         ("wavefunction cutoff", rf"kinetic-energy cutoff\s*=\s*({_NUMBER})", ecutwfc, 0.0),
         ("density cutoff", rf"density cutoff\s*=\s*({_NUMBER})", 4.0 * ecutwfc, 0.0),
+        (
+            "convergence threshold",
+            rf"convergence threshold\s*=\s*({_NUMBER})",
+            ONCV_CONV_THR_RYDBERG,
+            0.0,
+        ),
         (
             "FFT grid",
             r"FFT dimensions:\s*\(\s*(\d+),\s*(\d+),\s*(\d+)\)",
@@ -413,28 +445,32 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
         ),
         (
             "k points",
-            rf"\bk\(\s*\d+\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
+            rf"\bk\(\s*(\d+)\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
             kpoints,
             1e-7,
         ),
         ("lattice scale", rf"celldm\(1\)\s*=\s*({_NUMBER})", alat, 1e-6),
-        ("cell", rf"\ba\(\d\)\s*=\s*{vector}", case.cell_bohr / alat, 1e-6),
-        ("positions", rf"\btau\(\s*\d+\)\s*=\s*{vector}", case.positions_bohr / alat, 1e-7),
+        ("cell", rf"\ba\((\d)\)\s*=\s*{vector}", axes, 1e-6),
+        ("positions", rf"(\d+)\s+\S+\s+tau\(\s*(\d+)\)\s*=\s*{vector}", sites, 1e-7),
     )
     mismatches = []
     if re.findall(r"MD5 check sum:\s*([0-9a-f]{32})", output) != [UPF_MD5]:
         mismatches.append("pseudopotential")
+    # QE prints the functional once more when the input sets input_dft.
     labels = re.findall(r"Exchange-correlation\s*=\s*(.+)", output)
-    if [label.split() for label in labels] not in ([["PBE"]], [["SLA", "PW", "PBX", "PBC"]]):
+    pbe = (["PBE"], ["SLA", "PW", "PBX", "PBC"])
+    if not labels or any(label.split() not in pbe for label in labels):
         mismatches.append("functional")
     # High verbosity prints atoms and k points in Cartesian, then crystal coordinates.
     sections = {
         "positions": output.partition("cryst. coord.")[0],
         "k points": output.rpartition("cryst. coord.")[2],
     }
+    if re.findall(r"(\S+)\s+tau\(", sections["positions"]) != ["Si", "Si"]:
+        mismatches.append("species")
     for name, pattern, expected, tolerance in checks:
         matches = re.findall(pattern, sections.get(name, output))
-        found = np.asarray(matches, dtype=np.float64).ravel()
+        found = np.asarray([_float(value) for value in np.ravel(matches)])
         target = np.asarray(expected, dtype=np.float64).ravel()
         if found.shape != target.shape or np.max(np.abs(found - target)) > tolerance:
             mismatches.append(name)
@@ -775,7 +811,9 @@ def main(argv: list[str] | None = None) -> None:
         if used:
             parser.error(f"--oncv-case cannot be combined with {', '.join(used)}")
         if args.qe_output is not None:
-            payload = parse_silicon_oncv_output(args.qe_output.read_text(), case_id=args.oncv_case)
+            content = args.qe_output.read_bytes()
+            payload = parse_silicon_oncv_output(content.decode(), case_id=args.oncv_case)
+            payload["output_sha256"] = hashlib.sha256(content).hexdigest()
             print(json.dumps(payload, indent=2, sort_keys=True))
             return
         scratch = Path("results/qe-silicon-oncv")
