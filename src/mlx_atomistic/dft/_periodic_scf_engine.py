@@ -699,6 +699,7 @@ class _PeriodicSCFController:
                     )
                     spin_previous_states = None
                 else:
+                    admitted_ownership: TimeReversalOwnership | None = None
                     channel_states = []
                     for channel_bases in spin_bases:
                         channel_ownership, states = _admit_initial_time_reversal(
@@ -707,10 +708,18 @@ class _PeriodicSCFController:
                             initial_coefficients,
                             n_bands=band_count,
                         )
-                        if channel_ownership.to_dict() != ownership.to_dict():
+                        if admitted_ownership is None:
+                            admitted_ownership = channel_ownership
+                        elif (
+                            channel_ownership is not admitted_ownership
+                            and channel_ownership.to_dict()
+                            != admitted_ownership.to_dict()
+                        ):
                             msg = "spin channels produced inconsistent time-reversal ownership"
                             raise ValueError(msg)
                         channel_states.append(states)
+                    if admitted_ownership is not None:
+                        ownership = admitted_ownership
                     spin_previous_states = (channel_states[0], channel_states[1])
                     previous_states = channel_states[0]
             else:

@@ -45,20 +45,43 @@ def _mesh() -> KPointMesh:
     return KPointMesh((KPoint((0.0, 0.0, 0.0)),))
 
 
-def _mock_elastic_runtime(monkeypatch, *, target_length: float = 6.0):
+def _mock_elastic_runtime(
+    monkeypatch,
+    *,
+    target_length: float = 6.0,
+    force_constant: float = 0.0,
+    mock_ionic_runtime: bool = False,
+):
     import mlx_atomistic.dft.periodic_cell_optimization as module
+    import mlx_atomistic.dft.periodic_optimization as opt_module
 
     target_volume = target_length**3
+    target_frac = np.asarray(((0.5, 0.5, 0.5),), dtype=np.float64)
     calls: list[dict[str, object]] = []
     results: list[PeriodicSCFResult] = []
 
-    def make_scf(system: PeriodicDFTSystem) -> PeriodicSCFResult:
+    def ionic_delta(system: PeriodicDFTSystem) -> np.ndarray:
+        matrix = np.asarray(system.grid.cell.matrix, dtype=np.float64)
+        return np.asarray(system.positions, dtype=np.float64) - target_frac @ matrix
+
+    def make_scf(
+        system: PeriodicDFTSystem,
+        basis_integer_g=None,
+    ) -> PeriodicSCFResult:
         volume = float(system.grid.volume)
         logarithmic_volume = float(np.log(volume / target_volume))
         energy = 0.5 * logarithmic_volume**2
+        if force_constant:
+            delta = ionic_delta(system)
+            energy += 0.5 * force_constant * float(np.sum(delta * delta))
+        active_g = (
+            np.asarray(((0, 0, 0),), dtype=np.int32)
+            if basis_integer_g is None
+            else np.asarray(basis_integer_g[0], dtype=np.int32)
+        )
         basis = SimpleNamespace(
-            active_integer_g=np.asarray(((0, 0, 0),), dtype=np.int32),
-            active_count=1,
+            active_integer_g=active_g,
+            active_count=int(active_g.shape[0]),
         )
         eigen = SimpleNamespace(_compact_coefficients=object())
         return PeriodicSCFResult(
@@ -77,22 +100,43 @@ def _mock_elastic_runtime(monkeypatch, *, target_length: float = 6.0):
             system_fingerprint=system.fingerprint,
         )
 
-    def run_scf(system, **kwargs):
-        result = make_scf(system)
-        calls.append(
-            {
-                "system": system,
-                "initial_density": kwargs.get("initial_density"),
-                "initial_coefficients": kwargs.get("initial_coefficients"),
-                "basis_integer_g": kwargs.get("basis_integer_g"),
-            }
+    def make_run_scf(caller: str):
+        def run_scf(system, **kwargs):
+            result = make_scf(system, kwargs.get("basis_integer_g"))
+            calls.append(
+                {
+                    "caller": caller,
+                    "system": system,
+                    "initial_density": kwargs.get("initial_density"),
+                    "initial_coefficients": kwargs.get("initial_coefficients"),
+                    "basis_integer_g": kwargs.get("basis_integer_g"),
+                }
+            )
+            results.append(result)
+            return result
+
+        return run_scf
+
+    def forces(system, _result):
+        values = mx.array((-force_constant * ionic_delta(system)).astype(np.float32))
+        zeros = mx.zeros_like(values)
+        return PeriodicForceResult(
+            forces=values,
+            local=values,
+            nonlocal_force=zeros,
+            ion_ewald=zeros,
+            timings={"total": 0.1},
+            provenance={"test": "elastic-harmonic"},
         )
-        results.append(result)
-        return result
 
     def stress(system, *, config, base_result, **_kwargs):
         volume = float(system.grid.volume)
-        pressure = -float(np.log(volume / target_volume)) / volume
+        virial = (
+            force_constant * float(np.sum(ionic_delta(system) ** 2)) / 3.0
+            if force_constant
+            else 0.0
+        )
+        pressure = -(float(np.log(volume / target_volume)) + virial) / volume
         return PeriodicStressResult(
             stress=np.eye(3) * pressure,
             pressure=pressure,
@@ -104,9 +148,15 @@ def _mock_elastic_runtime(monkeypatch, *, target_length: float = 6.0):
             continuation_density_uses=0,
         )
 
-    monkeypatch.setattr(module, "run_periodic_scf", run_scf)
-    monkeypatch.setattr(module, "_run_periodic_scf_fixed_topology", run_scf)
+    cell_scf = make_run_scf("cell")
+    monkeypatch.setattr(module, "run_periodic_scf", cell_scf)
+    monkeypatch.setattr(module, "_run_periodic_scf_fixed_topology", cell_scf)
     monkeypatch.setattr(module, "periodic_analytic_stress", stress)
+    if mock_ionic_runtime:
+        ionic_scf = make_run_scf("ionic")
+        monkeypatch.setattr(opt_module, "run_periodic_scf", ionic_scf)
+        monkeypatch.setattr(opt_module, "_run_periodic_scf_fixed_topology", ionic_scf)
+        monkeypatch.setattr(opt_module, "periodic_scf_forces", forces)
     return calls, results, make_scf
 
 
@@ -185,11 +235,17 @@ def test_coupled_relaxation_composes_fixed_cell_ionic_optimizer(monkeypatch):
     calls, _results, make_scf = _mock_elastic_runtime(monkeypatch)
     import mlx_atomistic.dft.periodic_cell_optimization as module
 
-    ionic_calls: list[object] = []
+    ionic_calls: list[tuple[object, object, object]] = []
 
     def optimize_ions(system, **kwargs):
-        ionic_calls.append(kwargs.get("initial_density"))
-        scf = make_scf(system)
+        ionic_calls.append(
+            (
+                kwargs.get("initial_density"),
+                kwargs.get("initial_coefficients"),
+                kwargs.get("initial_scf"),
+            )
+        )
+        scf = kwargs.get("initial_scf") or make_scf(system)
         zeros = mx.zeros((len(system.positions), 3))
         force = PeriodicForceResult(
             forces=zeros,
@@ -205,7 +261,7 @@ def test_coupled_relaxation_composes_fixed_cell_ionic_optimizer(monkeypatch):
             final_system=system,
             final_scf=scf,
             final_force=force,
-            scf_evaluations=1,
+            scf_evaluations=0 if kwargs.get("initial_scf") is not None else 1,
             steps=(),
         )
 
@@ -224,10 +280,13 @@ def test_coupled_relaxation_composes_fixed_cell_ionic_optimizer(monkeypatch):
     )
 
     assert result.status == "converged"
-    assert result.ionic_scf_evaluations == len(ionic_calls)
-    assert result.scf_evaluations == len(calls) + len(ionic_calls)
-    assert ionic_calls[0] is None
-    assert all(seed is not None for seed in ionic_calls[1:])
+    assert result.ionic_scf_evaluations == 1
+    assert result.scf_evaluations == len(calls) + 1
+    assert ionic_calls[0] == (None, None, None)
+    assert all(
+        density is None and coeffs is None and scf is not None
+        for density, coeffs, scf in ionic_calls[1:]
+    )
 
 
 def test_cell_checkpoint_resume_matches_uninterrupted(tmp_path, monkeypatch):
@@ -355,3 +414,132 @@ def test_real_scf_cell_relaxation_expands_a_compressed_crystal_to_zero_pressure(
     # The energy change of a step is the work of the mean pressure.
     work = 0.5 * (first.pressure + last.pressure) * (last.volume - first.volume)
     assert first.energy - last.energy == pytest.approx(work, rel=0.06)
+
+
+def test_coupled_relaxation_avoids_duplicate_scf_and_respects_reuse_scf_state(
+    monkeypatch,
+):
+    from mlx_atomistic.dft import PeriodicGeometryOptimizationConfig
+
+    # reuse_scf_state=True with zero forces reuses every accepted cell-trial SCF.
+    calls, _results, _make_scf = _mock_elastic_runtime(
+        monkeypatch,
+        force_constant=0.0,
+        mock_ionic_runtime=True,
+    )
+    reused = optimize_periodic_cell(
+        _system(),
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=1,
+        config=_config(
+            relaxation_mode="ions_and_cell",
+            ionic_config=PeriodicGeometryOptimizationConfig(
+                max_steps=3,
+                reuse_scf_state=True,
+            ),
+        ),
+        scf_config=PeriodicSCFConfig(max_iterations=4),
+    )
+    assert reused.status == "converged"
+    assert reused.ionic_scf_evaluations == 1
+    assert reused.scf_evaluations == len(calls) == 1 + reused.line_search_evaluations
+    for prev, curr in zip(calls, calls[1:], strict=False):
+        assert prev["system"].fingerprint != curr["system"].fingerprint
+
+    # reuse_scf_state=False with nonzero forces does not crash, skips duplicate
+    # candidate SCF, and never warm-starts ionic step >= 1.
+    cold_calls, _results, _make_scf = _mock_elastic_runtime(
+        monkeypatch,
+        force_constant=0.05,
+        mock_ionic_runtime=True,
+    )
+    cold = optimize_periodic_cell(
+        _system(),
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=1,
+        config=_config(
+            max_steps=3,
+            relaxation_mode="ions_and_cell",
+            ionic_config=PeriodicGeometryOptimizationConfig(
+                max_steps=2,
+                initial_step_size=1.0,
+                max_step=0.2,
+                reuse_scf_state=False,
+            ),
+        ),
+        scf_config=PeriodicSCFConfig(max_iterations=4),
+    )
+    assert cold.status in {"converged", "max_steps"}
+    assert len(cold.steps) >= 1
+    assert cold.scf_evaluations == len(cold_calls)
+    for prev, curr in zip(cold_calls, cold_calls[1:], strict=False):
+        assert prev["system"].fingerprint != curr["system"].fingerprint
+    ionic_calls = [call for call in cold_calls if call["caller"] == "ionic"]
+    assert len(ionic_calls) == cold.ionic_scf_evaluations >= 2
+    assert all(
+        call["initial_density"] is None and call["initial_coefficients"] is None
+        for call in ionic_calls
+    )
+
+
+def test_coupled_relaxation_resume_with_reuse_scf_state_false_gates_resume_density(
+    monkeypatch,
+):
+    import mlx_atomistic.dft.periodic_cell_optimization as cell_module
+    from mlx_atomistic.dft import PeriodicGeometryOptimizationConfig
+    from mlx_atomistic.dft._periodic_cell_optimization_state import (
+        _PeriodicCellContinuationState,
+    )
+
+    calls, _results, _make_scf = _mock_elastic_runtime(
+        monkeypatch,
+        force_constant=0.0,
+        mock_ionic_runtime=True,
+    )
+    initial = _system()
+    cell = np.diag([5.7, 5.7, 5.7])
+    frac = np.asarray(((0.2, 0.3, 0.4),), dtype=np.float64)
+    resumed_state = _PeriodicCellContinuationState(
+        completed_step=1,
+        cell=cell,
+        positions=frac @ cell,
+        fractional_positions=frac,
+        density=mx.full(initial.grid.shape, 0.05),
+        energy=0.01,
+        stress=np.eye(3) * 1.0e-3,
+        forces=np.zeros((1, 3), dtype=np.float64),
+        steps=(),
+        scf_evaluations=2,
+        stress_evaluations=2,
+        line_search_evaluations=1,
+        ionic_scf_evaluations=1,
+        lineage=("parent-sha",),
+    )
+    monkeypatch.setattr(
+        cell_module,
+        "_load_periodic_cell_checkpoint",
+        lambda *_args, **_kwargs: resumed_state,
+    )
+    result = optimize_periodic_cell(
+        initial,
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=1,
+        config=_config(
+            max_steps=4,
+            relaxation_mode="ions_and_cell",
+            ionic_config=PeriodicGeometryOptimizationConfig(
+                max_steps=2,
+                reuse_scf_state=False,
+            ),
+        ),
+        scf_config=PeriodicSCFConfig(max_iterations=4),
+        resume_from="in-memory-checkpoint",
+    )
+
+    assert result.status in {"converged", "max_steps"}
+    assert calls[0]["caller"] == "ionic"
+    assert calls[0]["initial_density"] is None
+    assert calls[0]["initial_coefficients"] is None

@@ -378,3 +378,101 @@ def test_real_scf_relaxation_lowers_the_energy_by_the_work_of_the_forces():
     assert moved[0, 0] < -0.2
     np.testing.assert_allclose(moved[1], -moved[0], atol=1.0e-5)
     np.testing.assert_allclose(moved[:, 1:], 0.0, atol=1.0e-5)
+
+
+def test_fixed_topology_initial_scf_reuses_step_zero_and_fails_closed():
+    from mlx_atomistic.dft import run_periodic_scf
+    from mlx_atomistic.dft.periodic_optimization import (
+        _optimize_periodic_geometry_fixed_topology,
+        _PeriodicGeometryController,
+    )
+
+    helium = PseudopotentialData(
+        element="He",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=2.0,
+        gth_rloc=0.3,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    system = PeriodicDFTSystem((5.0, 5.0, 5.0), (6, 6, 6), ((2.5, 2.5, 2.5),), helium)
+    mesh = KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+    scf_config = PeriodicSCFConfig(
+        max_iterations=25,
+        density_tolerance=1.0e-4,
+        energy_tolerance=1.0e-5,
+        orbital_tolerance=1.0e-4,
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=25,
+            tolerance=5.0e-5,
+            max_subspace_size=12,
+        ),
+    )
+    base_scf = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=scf_config,
+    )
+    basis_g = tuple(
+        np.asarray(point.basis.active_integer_g, dtype=np.int32)
+        for point in base_scf.kpoints
+    )
+    kwargs = {
+        "cutoff_hartree": 2.5,
+        "kpoint_mesh": mesh,
+        "n_bands": 1,
+        "scf_config": scf_config,
+        "xc_functional": None,
+        "observer": None,
+        "initial_density": None,
+        "initial_coefficients": None,
+        "basis_integer_g": basis_g,
+        "initial_scf": base_scf,
+    }
+
+    for reuse_scf_state in (True, False):
+        reused = _optimize_periodic_geometry_fixed_topology(
+            system,
+            config=PeriodicGeometryOptimizationConfig(
+                max_steps=2,
+                reuse_scf_state=reuse_scf_state,
+            ),
+            **kwargs,
+        )
+        assert reused.status == "converged"
+        assert reused.final_scf is base_scf
+        assert reused.scf_evaluations == 0
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _optimize_periodic_geometry_fixed_topology(
+            system,
+            config=PeriodicGeometryOptimizationConfig(max_steps=2),
+            **{**kwargs, "initial_density": base_scf.density},
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _PeriodicGeometryController.create(
+            system,
+            config=PeriodicGeometryOptimizationConfig(max_steps=2),
+            checkpoint_to=None,
+            checkpoint_step=None,
+            resume_from="dummy-checkpoint",
+            provenance=None,
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="exact system"):
+        _optimize_periodic_geometry_fixed_topology(
+            system.with_positions(((2.6, 2.5, 2.5),)),
+            config=PeriodicGeometryOptimizationConfig(max_steps=2),
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="integer-G topology"):
+        _optimize_periodic_geometry_fixed_topology(
+            system,
+            config=PeriodicGeometryOptimizationConfig(max_steps=2),
+            **{
+                **kwargs,
+                "basis_integer_g": (np.asarray(((0, 0, 0),), dtype=np.int32),),
+            },
+        )
