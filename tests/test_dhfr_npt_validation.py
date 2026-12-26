@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -278,12 +279,23 @@ def test_staged_runner_cli_requires_declared_stage_seed_pair():
 def test_target_resume_evidence_requires_exact_continuation():
     from scripts import run_openmm_mlx_dhfr_npt as runner
 
-    def result(values, *, final):
+    unset = object()
+
+    def result(
+        values,
+        *,
+        final,
+        pressure_measured=True,
+        virial_measured=True,
+        pressure_override=unset,
+    ):
         scalar = np.asarray(values, dtype=np.float32)
         vector = scalar[:, None]
-        matrix = scalar[:, None, None]
+        matrix = np.broadcast_to(scalar[:, None, None], (len(scalar), 3, 3))
         final_vector = np.asarray([final], dtype=np.float32)
         return SimpleNamespace(
+            pressure_measured=pressure_measured,
+            virial_measured=virial_measured,
             final_state=SimpleNamespace(
                 positions=final_vector,
                 velocities=final_vector,
@@ -301,7 +313,7 @@ def test_target_resume_evidence_requires_exact_continuation():
             temperature=scalar,
             virial_tensor=matrix,
             pressure_tensor=matrix,
-            pressure=scalar,
+            pressure=scalar if pressure_override is unset else pressure_override,
             constraint_max_error=scalar,
             sampled_steps=scalar.astype(np.int32),
             diagnostic_steps=scalar.astype(np.int32),
@@ -328,8 +340,66 @@ def test_target_resume_evidence_requires_exact_continuation():
         split_step=125,
     )
 
+    assert set(evidence) == {
+        "passed",
+        "split_step",
+        "tolerance",
+        "maximum_abs_error",
+        "final_state_max_abs_errors",
+        "sampled_max_abs_errors",
+        "energy_term_max_abs_errors",
+        "index_fields_match",
+        "barostat_and_rng_state_match",
+    }
     assert evidence["passed"] is True
     assert evidence["maximum_abs_error"] == 0.0
+
+    # Unmeasured pressure or virial diagnostics must fail closed on snapshot creation.
+    for kwargs, match in (
+        ({"pressure_measured": False}, "measured MLX pressure"),
+        ({"virial_measured": False}, "measured MLX virial"),
+        ({"pressure_override": None}, "non-null pressure"),
+        (
+            {"pressure_override": np.zeros((0,), dtype=np.float32)},
+            "measured pressure samples",
+        ),
+    ):
+        with pytest.raises(DHFRNPTValidationError, match=match):
+            runner._mlx_resume_snapshot(result([0.0, 1.0], final=1.0, **kwargs))
+
+    malformed = result([0.0, 1.0], final=1.0)
+    malformed.pressure_tensor = np.zeros((2, 1, 1), dtype=np.float32)
+    with pytest.raises(DHFRNPTValidationError, match="pressure_tensor"):
+        runner._mlx_resume_snapshot(malformed)
+
+    with pytest.raises(DHFRNPTValidationError, match="resumed snapshot"):
+        runner._mlx_resume_parity_evidence(
+            continuous=continuous,
+            first=first,
+            resumed={**resumed, "pressure_measured": False},
+            split_step=125,
+        )
+
+    nan_resumed = runner._mlx_resume_snapshot(
+        result([1.0, 2.0], final=2.0, pressure_override=np.asarray([1.0, np.nan], dtype=np.float32))
+    )
+    nan_evidence = runner._mlx_resume_parity_evidence(
+        continuous=continuous,
+        first=first,
+        resumed=nan_resumed,
+        split_step=125,
+    )
+    assert nan_evidence["passed"] is False
+    assert math.isnan(nan_evidence["maximum_abs_error"])
+
+    with pytest.raises(DHFRNPTValidationError, match="shape mismatch"):
+        runner._mlx_resume_parity_evidence(
+            continuous=continuous,
+            first=first,
+            resumed=runner._mlx_resume_snapshot(result([1.0], final=2.0)),
+            split_step=125,
+        )
+
     resumed["final_state"]["positions"][0] = 2.1
     failed = runner._mlx_resume_parity_evidence(
         continuous=continuous,
@@ -338,6 +408,76 @@ def test_target_resume_evidence_requires_exact_continuation():
         split_step=125,
     )
     assert failed["passed"] is False
+
+
+def _npt_summary_fixture(**overrides):
+    base = {
+        "pressure_measured": True,
+        "virial_measured": True,
+        "volume": np.asarray([1000.0, 1005.0], dtype=np.float32),
+        "diagnostic_steps": np.arange(3),
+        "temperature": np.asarray([300.0, 301.0, 299.0], dtype=np.float32),
+        "pressure": np.zeros((3,), dtype=np.float32),
+        "total_energy": np.asarray([-10.0, -9.5, -10.5], dtype=np.float32),
+        "cell_history": np.stack(
+            [np.diag([10.0, 10.0, 10.0]), np.diag([10.0, 10.0, 10.05])],
+            axis=0,
+        ).astype(np.float32),
+        "sampled_positions": np.zeros((2, 2, 3), dtype=np.float32),
+        "sampled_velocities": np.zeros((2, 2, 3), dtype=np.float32),
+        "constraint_max_error": np.zeros((3,), dtype=np.float32),
+        "barostat_attempts": 1,
+        "barostat_accepted": 1,
+        "barostat_metadata": {"final_pme_plan_fingerprints": ["fp"]},
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "drop_attr", "match"),
+    [
+        ({"pressure_measured": False}, None, "measured MLX pressure"),
+        ({"virial_measured": False}, None, "measured MLX virial"),
+        ({}, "pressure_measured", "measured MLX pressure"),
+        ({"pressure_measured": 1}, None, "measured MLX pressure"),
+        ({"pressure": None}, None, "non-null measured MLX pressure"),
+        ({"pressure": np.zeros((0,), dtype=np.float32)}, None, "matching diagnostic steps"),
+        ({"pressure": np.zeros((2,), dtype=np.float32)}, None, "matching diagnostic steps"),
+        ({"diagnostic_steps": np.arange(2)}, None, "matching diagnostic steps"),
+    ],
+)
+def test_mlx_npt_summary_rejects_unmeasured_or_invalid_pressure(
+    overrides,
+    drop_attr: str | None,
+    match: str,
+):
+    from scripts import run_openmm_mlx_dhfr_npt as runner
+
+    fixture = _npt_summary_fixture(**overrides)
+    if drop_attr is not None:
+        delattr(fixture, drop_attr)
+    with pytest.raises(DHFRNPTValidationError, match=match):
+        runner._mlx_npt_summary(fixture, atom_count=2)
+
+
+def test_mlx_npt_summary_accepts_measured_zero_and_flags_non_finite():
+    from scripts import run_openmm_mlx_dhfr_npt as runner
+
+    zero_summary = runner._mlx_npt_summary(_npt_summary_fixture(), atom_count=2)
+    assert zero_summary["pressure_measured"] is True
+    assert zero_summary["finite"] is True
+    assert zero_summary["mean_pressure_bar"] == 0.0
+    assert zero_summary["maximum_abs_pressure_bar"] == 0.0
+
+    nan_summary = runner._mlx_npt_summary(
+        _npt_summary_fixture(pressure=np.asarray([0.0, np.nan, 0.0], dtype=np.float32)),
+        atom_count=2,
+    )
+    assert nan_summary["pressure_measured"] is True
+    assert nan_summary["finite"] is False
+    assert math.isnan(nan_summary["mean_pressure_bar"])
+    assert math.isnan(nan_summary["maximum_abs_pressure_bar"])
 
 
 @pytest.mark.reference

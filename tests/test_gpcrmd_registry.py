@@ -1288,14 +1288,15 @@ def test_gpcrmd_run_mlx_exports_tiny_amber_fixture_trajectory(
     assert np.isfinite(record.sampled_positions).all()
     assert np.isfinite(record.total_energy).all()
     assert np.isfinite(record.temperature).all()
-    assert np.isfinite(record.pressure).all()
+    assert record.pressure_measured is False
     assert payload["run_metadata"]["kind"] == "gpcrmd_mlx_nvt"
     assert payload["run_metadata"]["workflow"] == "run_gpcrmd_mlx"
     assert payload["run_metadata"]["gpcrmd_target_id"] == target.target_id
     assert payload["diagnostic_summary"]["positions_finite"] is True
     assert payload["diagnostic_summary"]["total_energy_finite"] is True
     assert payload["diagnostic_summary"]["temperature_finite"] is True
-    assert payload["diagnostic_summary"]["pressure_finite"] is True
+    assert payload["diagnostic_summary"]["pressure_measured"] is False
+    assert payload["diagnostic_summary"]["pressure_finite"] is None
 
 
 def test_gpcrmd_run_mlx_blocks_existing_trajectory_before_reimporting_different_target(
@@ -1723,3 +1724,47 @@ def test_gpcrmd_source_protocol_benchmark_blocks_manifest_drift(tmp_path: Path):
     assert payload["cases"][0]["phase"] == "validation"
     assert payload["cases"][0]["integration_steps_per_s"] is None
     assert not (tmp_path / "blocked-source-protocol" / "warmup" / "trajectory.npz").exists()
+
+
+@pytest.mark.parametrize(
+    ("pressure_measured", "pressure", "expected_measured", "expected_finite"),
+    [
+        (False, np.zeros((3,), dtype=np.float32), False, None),
+        (None, np.zeros((3,), dtype=np.float32), False, None),
+        (1, np.zeros((3,), dtype=np.float32), False, None),
+        (True, None, False, None),
+        (True, np.zeros((3,), dtype=np.float32), True, True),
+        (True, np.asarray([0.0, np.nan, 0.0], dtype=np.float32), True, False),
+        (True, np.zeros((0,), dtype=np.float32), True, False),
+        (True, np.zeros((2,), dtype=np.float32), True, False),
+    ],
+)
+def test_trajectory_diagnostic_summary_pressure_measurement_semantics(
+    pressure_measured,
+    pressure,
+    expected_measured: bool,
+    expected_finite: bool | None,
+):
+    from types import SimpleNamespace
+
+    from mlx_atomistic.prep.runner import _trajectory_diagnostic_summary
+
+    diag = np.zeros((3,), dtype=np.float32)
+    fields = {
+        "sampled_positions": np.zeros((2, 2, 3), dtype=np.float32),
+        "sampled_velocities": np.zeros((2, 2, 3), dtype=np.float32),
+        "total_energy": diag,
+        "potential_energy": diag,
+        "kinetic_energy": diag,
+        "temperature": diag,
+        "pressure": pressure,
+        "constraint_max_error": diag,
+        "potential_energy_by_term": {},
+    }
+    if pressure_measured is not None:
+        fields["pressure_measured"] = pressure_measured
+
+    summary = _trajectory_diagnostic_summary(SimpleNamespace(**fields))
+
+    assert summary["pressure_measured"] is expected_measured
+    assert summary["pressure_finite"] is expected_finite
