@@ -12,6 +12,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from weakref import WeakKeyDictionary
 
 if __package__:
     from ._admission_host import host_memory, process_usage
@@ -32,12 +33,13 @@ _local = (0, 0)
 class Workspace:
     """Admit a workspace on first use and when its estimated high-water mark grows."""
 
-    def __init__(self) -> None:
-        self._covered = (0, -1)
-
     def check(self, workspace_bytes: int) -> None:
+        scope = _workspace.get()
+        if scope is None:
+            admit(additional_bytes=workspace_bytes)
+            return
         pid = os.getpid()
-        owner, covered_bytes = self._covered
+        owner, covered_bytes = scope.covered.get(self, (0, -1))
         if owner == pid and workspace_bytes <= covered_bytes:
             return
         admit(additional_bytes=workspace_bytes)
@@ -45,19 +47,30 @@ class Workspace:
 
     def cover(self, workspace_bytes: int) -> None:
         """Record scratch explicitly included in a successful stage forecast."""
+        scope = _workspace.get()
+        if scope is None:
+            return
         pid = os.getpid()
-        owner, covered_bytes = self._covered
+        owner, covered_bytes = scope.covered.get(self, (0, -1))
         if owner != pid or workspace_bytes > covered_bytes:
-            self._covered = (pid, workspace_bytes)
+            scope.covered[self] = (pid, workspace_bytes)
 
 
-_workspace: ContextVar[Workspace | None] = ContextVar("compute_workspace", default=None)
+class _Scope:
+    """Scratch coverage for one active calculation, keyed weakly by Workspace."""
+
+    def __init__(self) -> None:
+        self.default = Workspace()
+        self.covered: WeakKeyDictionary[Workspace, tuple[int, int]] = WeakKeyDictionary()
+
+
+_workspace: ContextVar[_Scope | None] = ContextVar("compute_workspace", default=None)
 
 
 @contextmanager
 def workspace_scope() -> Iterator[None]:
     """Reuse sequential scratch only within the current calculation."""
-    token = _workspace.set(Workspace())
+    token = _workspace.set(_Scope())
     try:
         yield
     finally:
@@ -66,18 +79,18 @@ def workspace_scope() -> Iterator[None]:
 
 def cover_workspace(workspace_bytes: int) -> None:
     """Mark a stage's scratch as paid after reserving its entire working set."""
-    scoped = _workspace.get()
-    if scoped is not None:
-        scoped.cover(workspace_bytes)
+    scope = _workspace.get()
+    if scope is not None:
+        scope.default.cover(workspace_bytes)
 
 
 def ensure_workspace(workspace_bytes: int) -> None:
     """An absolute process grant is not free space for another computation."""
-    scoped = _workspace.get()
-    if scoped is None:
+    scope = _workspace.get()
+    if scope is None:
         admit(additional_bytes=workspace_bytes)
     else:
-        scoped.check(workspace_bytes)
+        scope.default.check(workspace_bytes)
 
 
 class _Denied(MemoryError):

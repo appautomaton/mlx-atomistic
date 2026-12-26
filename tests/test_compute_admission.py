@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import mmap
 import os
 import secrets
 import select
 import subprocess
 import sys
+import weakref
 import zlib
 from contextlib import ExitStack, suppress
 from types import SimpleNamespace
@@ -89,6 +91,81 @@ def test_standalone_workspace_is_growth_and_only_explicitly_paid_scratch_is_reus
         gate.ensure_workspace(80 << 20)
     gate.ensure_workspace(64 << 20)
     assert requests == [64 << 20, 80 << 20, 64 << 20]
+
+
+def test_workspace_scoping_categories_nesting_fork_exceptions_and_weak_lifetime(monkeypatch):
+    requests: list[int] = []
+    deny_above = [1 << 60]
+    current_pid = [os.getpid()]
+
+    def fake_admit(*, additional_bytes: int) -> int:
+        requests.append(additional_bytes)
+        if additional_bytes > deny_above[0]:
+            raise MemoryError("budget exceeded")
+        return additional_bytes
+
+    monkeypatch.setattr(gate, "admit", fake_admit)
+    monkeypatch.setattr(gate, "os", SimpleNamespace(getpid=lambda: current_pid[0]))
+
+    ws_a = gate.Workspace()
+    ws_b = gate.Workspace()
+
+    # Loose direct calls outside a scope always revalidate, even after cover().
+    ws_a.cover(64 << 20)
+    ws_a.check(64 << 20)
+    ws_a.check(64 << 20)
+    assert requests == [64 << 20, 64 << 20]
+    requests.clear()
+
+    # Separate categories inside one scope do not cover each other's overlapping scratch.
+    with gate.workspace_scope():
+        gate.cover_workspace(64 << 20)
+        gate.ensure_workspace(64 << 20)
+        ws_a.check(64 << 20)
+        ws_a.check(64 << 20)
+        ws_b.check(64 << 20)
+        ws_b.check(64 << 20)
+        assert requests == [64 << 20, 64 << 20]
+
+        # Nested scope revalidates independently and never leaks growth back to outer.
+        with gate.workspace_scope():
+            ws_a.check(64 << 20)
+            ws_a.check(80 << 20)
+            ws_a.check(80 << 20)
+        assert requests == [64 << 20, 64 << 20, 64 << 20, 80 << 20]
+        ws_a.check(64 << 20)
+        assert len(requests) == 4
+        ws_a.check(80 << 20)
+        assert len(requests) == 5
+
+        # Denied growth is not cached, and a forked PID must revalidate.
+        deny_above[0] = 80 << 20
+        with pytest.raises(MemoryError):
+            ws_a.check(96 << 20)
+        with pytest.raises(MemoryError):
+            ws_a.check(96 << 20)
+        assert requests[-2:] == [96 << 20, 96 << 20]
+        deny_above[0] = 1 << 60
+
+        current_pid[0] += 1
+        ws_a.check(64 << 20)
+        assert requests[-1] == 64 << 20
+
+        # Weakly keyed coverage never retains transient owners during or after a scope.
+        ephemeral = gate.Workspace()
+        ref = weakref.ref(ephemeral)
+        ephemeral.check(32 << 20)
+        del ephemeral
+        gc.collect()
+        assert ref() is None
+
+    # Exception exit still clears the active scope so subsequent calls revalidate.
+    with pytest.raises(RuntimeError), gate.workspace_scope():
+        ws_a.check(64 << 20)
+        raise RuntimeError("abort")
+    before = len(requests)
+    ws_a.check(64 << 20)
+    assert len(requests) == before + 1
 
 
 def test_incomplete_writer_and_incompatible_protocol_do_not_reset_live_grants():
