@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from typing import Literal
 
 import mlx.core as mx
@@ -39,6 +40,7 @@ from mlx_atomistic.qc._validation import (
     compute_electronic_embedding_fingerprint,
     compute_geometry_basis_fingerprint,
     compute_geometry_fingerprint,
+    validate_integrals_identity,
 )
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import (
@@ -552,12 +554,29 @@ def _validate_one_electron_and_scalars(
     return overlap, kinetic, nuclear, e_nuc, n_elec
 
 
+def _add_point_charges(
+    system: MolecularSystem,
+    basis: BasisSet,
+    nuclear: np.ndarray,
+    field: PointChargeField,
+    *,
+    backend: Literal["auto", "cpu", "metal"],
+) -> tuple[np.ndarray, float]:
+    energy = system.nuclear_repulsion_energy + nuclear_mm_repulsion_energy(system, field)
+    if field.n_charges:
+        nuclear = nuclear + compute_point_charge_attraction(field, basis, backend=backend)
+    elif backend == "metal":
+        # An explicit device request must still resolve for an empty field.
+        compute_point_charge_attraction(field, basis, backend=backend)
+    return nuclear, energy
+
+
 @dataclass(frozen=True)
 class RIIntegrals:
     """One-electron and three-center RI integrals in float64 atomic units.
 
-    All integral arrays stored on an instance are defensively copied,
-    symmetrized, and marked read-only.
+    Integral arrays are symmetric and read-only. At fixed geometry,
+    `with_point_charges` shares field-independent arrays across embeddings.
 
     Attributes:
         overlap: Read-only symmetric positive-semidefinite AO overlap matrix of
@@ -617,6 +636,11 @@ class RIIntegrals:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     eri_schwarz_tol_mp2: float | None = None
+    # Only a vacuum build establishes this identity. Replacing point_charges
+    # on an embedded dataclass cannot remove the potential from its matrix.
+    _vacuum_core_fingerprint: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.point_charges is not None and not isinstance(
@@ -692,6 +716,75 @@ class RIIntegrals:
         """Return whether classical MM point charges are embedded in these integrals."""
 
         return self.point_charges is not None
+
+    def with_point_charges(
+        self,
+        system: MolecularSystem,
+        basis: BasisSet,
+        point_charges: PointChargeField,
+    ) -> RIIntegrals:
+        """Embed one external field at fixed geometry using vacuum RI factors.
+
+        Call this on the same vacuum result from `build_ri_integrals` for each
+        field. Only the point-charge potential and nuclear-MM energy are
+        evaluated, in CPU float64. Solve the electronic state for each field.
+
+        Args:
+            system: Original QM geometry and electron count.
+            basis: Original orbital basis, including shell order.
+            point_charges: External charges and nuclear-MM energy convention.
+
+        Returns:
+            A new container sharing the read-only overlap, kinetic and RI
+            arrays, including any separate MP2 factors and their precision.
+
+        Raises:
+            ValueError: If the source is not an original vacuum build, the
+                inputs disagree, or the integral arrays are writable.
+        """
+        if not isinstance(system, MolecularSystem) or not isinstance(basis, BasisSet):
+            raise ValueError("Expected the original MolecularSystem and orbital BasisSet")
+        if not isinstance(point_charges, PointChargeField):
+            raise ValueError("point_charges must be a PointChargeField")
+        if self.has_point_charges or self._vacuum_core_fingerprint is None:
+            raise ValueError("Use the original vacuum integrals from build_ri_integrals")
+        validate_integrals_identity(self, system=system, basis=basis)
+        if self.n_electrons != system.n_electrons:
+            raise ValueError("Vacuum integrals have a different electron count")
+        shared = (self.overlap, self.kinetic, self.nuclear, self.b_tensor, self.b_tensor_mp2)
+        if any(a is not None and a.flags.writeable for a in shared):
+            raise ValueError("Vacuum integral arrays must be read-only")
+        if self._vacuum_core_fingerprint != compute_core_hamiltonian_fingerprint(
+            self.overlap, self.kinetic, self.nuclear
+        ):
+            raise ValueError("Vacuum one-electron integrals have changed")
+        nuclear, energy = _add_point_charges(
+            system, basis, self.nuclear, point_charges, backend="cpu"
+        )
+        _check_matrix_finite_and_symmetric(nuclear, "nuclear")
+        if not np.isfinite(energy):
+            raise ValueError("Embedded nuclear repulsion energy must be finite")
+        nuclear = _symmetrize_matrix(nuclear)
+        nuclear.setflags(write=False)
+
+        # dataclasses.replace would revalidate and potentially copy both large
+        # three-center factors. Update only the field-dependent values.
+        result = copy(self)
+        object.__setattr__(result, "_vacuum_core_fingerprint", None)
+        object.__setattr__(result, "nuclear", nuclear)
+        object.__setattr__(result, "nuclear_repulsion_energy", energy)
+        object.__setattr__(result, "point_charges", point_charges)
+        object.__setattr__(
+            result,
+            "electronic_embedding_fingerprint",
+            compute_electronic_embedding_fingerprint(point_charges),
+        )
+        object.__setattr__(
+            result,
+            "core_hamiltonian_fingerprint",
+            compute_core_hamiltonian_fingerprint(self.overlap, self.kinetic, nuclear),
+        )
+        return result
 
     @property
     def n_ao(self) -> int:
@@ -1163,22 +1256,16 @@ def build_ri_integrals(
     overlap = compute_overlap_matrix(orb_basis)
     kinetic = compute_kinetic_matrix(orb_basis)
     nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
-    e_nuc_total = system.nuclear_repulsion_energy
-    if point_charges is not None:
-        emb_backend = "cpu" if eri_precision == "fp64" else eri_backend
-        e_nuc_total = e_nuc_total + nuclear_mm_repulsion_energy(system, point_charges)
-        if point_charges.n_charges > 0:
-            nuclear = nuclear + compute_point_charge_attraction(
-                point_charges,
-                orb_basis,
-                backend=emb_backend,
-            )
-        elif emb_backend == "metal":
-            compute_point_charge_attraction(
-                point_charges,
-                orb_basis,
-                backend=emb_backend,
-            )
+    if point_charges is None:
+        e_nuc_total = system.nuclear_repulsion_energy
+    else:
+        nuclear, e_nuc_total = _add_point_charges(
+            system,
+            orb_basis,
+            nuclear,
+            point_charges,
+            backend="cpu" if eri_precision == "fp64" else eri_backend,
+        )
     ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
         overlap,
         kinetic,
@@ -1285,4 +1372,6 @@ def build_ri_integrals(
     object.__setattr__(instance, "core_hamiltonian_fingerprint", hcore_fp)
     object.__setattr__(instance, "eri_schwarz_tol", eri_s_tol_scf)
     object.__setattr__(instance, "eri_schwarz_tol_mp2", eri_s_tol_mp2)
+    if point_charges is None:
+        object.__setattr__(instance, "_vacuum_core_fingerprint", hcore_fp)
     return instance

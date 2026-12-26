@@ -20,6 +20,26 @@ future spec explicitly changes that boundary.
   [`src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt`](../src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt)).
   OpenMM and LAMMPS never sit on the runtime or preparation path.
 
+## Calculation state and outputs
+
+Pass arrays or validated result objects directly between stages in one
+process. Keep ownership local to the calculation. Worktrees share installed
+dependencies, but a shared Python environment gives separate processes no
+access to each other's arrays.
+
+| Operation | What the next stage may assume |
+| --- | --- |
+| Reuse immutable data | Check every input that defines the reused quantity. At fixed QM geometry and basis, external point charges change the one-electron potential and nuclear energy. The electron repulsion factors remain reusable. |
+| Warm start | A density or orbital guess starts a new solve. Recheck convergence and state identity. |
+| Continue a paused calculation | Restore a compatible accepted state, including the iteration cursor and required solver history. Reject stale or incomplete state. |
+| Export or recover | Write only requested outputs, recovery checkpoints or scientific evidence. Exporting a snapshot must leave the running calculation unchanged. |
+
+Account for simultaneously live arrays, scratch space and retained samples.
+Count shared storage once. Keep observation frequency independent of disk
+publication. A memory limit must never trigger an implicit spill to files,
+including files on a RAM disk. In-memory state ends with its process unless
+the caller explicitly arranges durable recovery or shared storage.
+
 ## Scope of the native tools
 
 - Supply classical parameters for novel ligands through templates, custom

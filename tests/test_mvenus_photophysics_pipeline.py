@@ -717,43 +717,18 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert d3_res.forces is not None
     assert float(np.max(np.abs(np.sum(d3_res.forces, axis=0)))) < 1e-12
 
+    # This fixture varies only the field. Real geometry changes need fresh factors.
+    vacuum = qc.build_ri_integrals(chromophore, basis, aux_basis=aux_basis, eri_backend="cpu")
+    ints_wt = vacuum.with_point_charges(chromophore, basis, periodic_wt.compensated_field)
+    ints_mut = vacuum.with_point_charges(chromophore, basis, periodic_mut.compensated_field)
+    assert ints_wt.b_tensor is ints_mut.b_tensor is vacuum.b_tensor
+    assert ints_wt.core_hamiltonian_fingerprint != ints_mut.core_hamiltonian_fingerprint
     rks_cfg = qc.RKSConfig(functional="pbe0", backend="cpu", grid_backend="cpu")
-    rks_wt = qc.run_ri_rks(
-        chromophore,
-        basis,
-        aux_basis=aux_basis,
-        grid=grid,
-        config=rks_cfg,
-        point_charges=periodic_wt.compensated_field,
-        eri_backend="cpu",
-    )
-    rks_mut = qc.run_ri_rks(
-        chromophore,
-        basis,
-        aux_basis=aux_basis,
-        grid=grid,
-        config=rks_cfg,
-        point_charges=periodic_mut.compensated_field,
-        eri_backend="cpu",
-    )
+    rks_wt = qc.run_rks(ints_wt, basis, grid, config=rks_cfg)
+    rks_mut = qc.run_rks(ints_mut, basis, grid, config=rks_cfg)
     assert rks_wt.converged and rks_mut.converged
     assert math.isfinite(rks_wt.total_energy + d3_res.energy)
     assert math.isfinite(rks_mut.total_energy + d3_res.energy)
-
-    ints_wt = qc.build_ri_integrals(
-        chromophore,
-        basis,
-        aux_basis=aux_basis,
-        point_charges=periodic_wt.compensated_field,
-        eri_backend="cpu",
-    )
-    ints_mut = qc.build_ri_integrals(
-        chromophore,
-        basis,
-        aux_basis=aux_basis,
-        point_charges=periodic_mut.compensated_field,
-        eri_backend="cpu",
-    )
 
     tda_s_wt = qc.run_ri_tda(
         rks_wt,

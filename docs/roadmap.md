@@ -40,6 +40,24 @@ with physically justified boundaries for predictions.
    measurement protocol, then reveal the held-out observation. Check the
    mechanism against independent evidence before assigning a slow component.
 
+## In-memory calculation workflows
+
+Keep each solver's state in the process that owns it. Use the
+[runtime boundaries](./runtime-boundaries.md#calculation-state-and-outputs)
+to distinguish reuse, continuation and durable recovery.
+
+- **Molecular QC.** On a fixed frame, vary the embedding field without
+  rebuilding the density-fitting factors. Verify state assignments and
+  gradients against independent builds before extending reuse to other
+  response operators. Retain the independent precision check near close roots.
+- **Periodic DFT.** Check split and uninterrupted self-consistent field
+  (SCF) iterations with spin, mixing and occupations. Reject incompatible
+  continuation inputs before the next iteration. Preserve existing file
+  checkpoints for recovery after process exit.
+- **Diagnostics and benchmarks.** Bound retained event history. Keep short
+  in-process probes free of temporary density files. Preserve explicit
+  reference artifacts and process isolation for formal validation.
+
 ## Molecular QC architecture
 
 Keep molecule-specific choices outside solver code. Preserve separate
