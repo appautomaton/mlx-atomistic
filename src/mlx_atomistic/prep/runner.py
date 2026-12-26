@@ -1767,8 +1767,8 @@ def run_mlx(
     restraint_k: float = 5.0,
     receptor_mass_scale: float = 1.0,
     require_production: bool = False,
-    minimize_steps: int = 50,
-    equilibration_steps: int = 100,
+    minimize_steps: int | None = None,
+    equilibration_steps: int | None = None,
     constraint_max_iterations: int = 4,
     diagnostic_interval: int | None = None,
     neighbor_skin: float | None = None,
@@ -1793,7 +1793,12 @@ def run_mlx(
     max_trajectory_bytes: int | None = None,
     _capture_outputs: dict[str, Any] | None = None,
 ):
-    """Run an MLX NVT or NPT simulation in memory; write only explicitly requested outputs."""
+    """Run prepared MD in memory and write only explicitly requested outputs.
+
+    Fresh NVT runs default to 50 minimization and 100 equilibration steps.
+    Direct NPT and checkpoint runs start at the supplied boundary. Use
+    ``run_staged_protocol`` for an NPT run with preparation stages.
+    """
 
     del nonbonded_cutoff, coulomb_constant
     if receptor_mass_scale != 1.0:
@@ -1821,6 +1826,21 @@ def run_mlx(
         effective_protocol,
         raise_on_blockers=True,
     )
+    use_npt = protocol_report.ensemble == "NPT"
+    production_only = use_npt or resume_checkpoint is not None
+    if minimize_steps is None:
+        minimize_steps = 0 if production_only else 50
+    if equilibration_steps is None:
+        equilibration_steps = 0 if production_only else 100
+    if minimize_steps < 0 or equilibration_steps < 0:
+        raise ValueError("minimize_steps and equilibration_steps must be non-negative")
+    if production_only and (minimize_steps or equilibration_steps):
+        if resume_checkpoint is not None:
+            raise ValueError("checkpoint continuation cannot repeat preparation stages")
+        raise ValueError(
+            "direct NPT requires zero preparation steps. Use run_staged_protocol or --staged "
+            "for minimization or equilibration"
+        )
     selected_barostat_mode = str(protocol_report.metadata["barostat_mode"])
     if (
         barostat_mode is not None
@@ -1896,6 +1916,11 @@ def run_mlx(
                 "specify a distinct per-segment DCD output path"
             )
             raise ValueError(msg)
+        if xtc_out is not None and Path(xtc_out).exists():
+            raise ValueError(
+                f"resume_checkpoint cannot overwrite existing xtc_out {xtc_out}, "
+                "specify a distinct per-segment XTC output path"
+            )
         if thermo_log_out is not None and Path(thermo_log_out).exists():
             msg = (
                 f"resume_checkpoint cannot overwrite existing thermo_log_out {thermo_log_out}, "
@@ -1924,7 +1949,6 @@ def run_mlx(
         constraint_max_iterations=constraint_max_iterations,
         eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
     )
-    use_npt = protocol_report.metadata["ensemble"] == "NPT"
     force_terms = _bind_initial_pme_plans(
         force_terms,
         system.cell,
@@ -2045,8 +2069,6 @@ def run_mlx(
                 if observed != checkpoint.metadata["npt_boundary_sha256"]:
                     raise ValueError("NPT resume checkpoint boundary checksum mismatch")
                 resume_forces = checkpoint.forces
-        minimize_steps = 0
-        equilibration_steps = 0
     else:
         velocities = _initialize_system_velocities(
             system,
@@ -2247,6 +2269,7 @@ def run_mlx(
                     reporters=active_reporters,
                     segment_carry=captured_nvt_carry,
                 )
+            minimize_steps = int(protocol_result.minimization.steps)
             result = protocol_result.production
         else:
             captured_nvt_carry = _NVTSegmentCarry(prng_key=resume_prng_key)
@@ -2518,7 +2541,7 @@ def run_mlx(
             "pressure_diagnostics_reason": pressure_diagnostics_reason,
             "elapsed_wall_seconds": elapsed_wall_seconds,
             "integration_steps_per_second": (
-                (steps + minimize_steps + equilibration_steps) / elapsed_wall_seconds
+                (steps + equilibration_steps) / elapsed_wall_seconds
                 if elapsed_wall_seconds > 0.0
                 else None
             ),
@@ -3514,6 +3537,7 @@ def run_steered_mlx(
             constraints=constraints,
             unit_system=unit_system,
         )
+        minimize_steps = int(protocol_result.minimization.steps)
         start_state = protocol_result.production.final_state
         start_positions = start_state.positions
         start_velocities = start_state.velocities
@@ -3597,7 +3621,7 @@ def run_steered_mlx(
             "diagnostic_interval": diagnostic_interval,
             "elapsed_wall_seconds": elapsed_wall_seconds,
             "integration_steps_per_second": (
-                (steps + minimize_steps + equilibration_steps) / elapsed_wall_seconds
+                (steps + equilibration_steps) / elapsed_wall_seconds
                 if elapsed_wall_seconds > 0.0
                 else None
             ),
