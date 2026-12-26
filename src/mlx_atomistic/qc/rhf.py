@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -46,6 +47,11 @@ RHFResolvedBackend = Literal["cpu", "ozaki", "mlx_fp32"]
 _RHF_HOST_BUFFER_CAP_BYTES = 128 << 20
 _RHF_GPU_FP32_SLAB_CAP_BYTES = 256 << 20
 _RHF_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
+
+# A start density counts as one state if its occupations are 0 or 1 to this accuracy.
+_START_OCCUPATION_TOL = 1e-6
+# Electrons that change orbital between two states. A different state moves at least one.
+_MOVED_ELECTRONS = 0.5
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
@@ -182,7 +188,8 @@ class RHFResult:
         orbital_energies: MO eigenvalues of shape ``(n_mo,)``, with the occupied
             orbitals first. A converged state keeps its orbitals even if an
             occupied one lies above an empty one, as can happen for separated
-            fragments. The state is stationary, but its stability is not tested.
+            fragments. This raises a ``RuntimeWarning``. The state is
+            stationary, but its stability is not tested.
         mo_coefficients: Canonical MO coefficient matrix ``(n_ao, n_mo)``.
         density_matrix: Closed-shell density matrix ``(n_ao, n_ao)`` with
             ``Tr(D S) == n_electrons``.
@@ -765,23 +772,86 @@ def _diagonalize_fock(
     return eps, mo_coeff, c_occ, density
 
 
-def _canonicalize_occupied_and_virtual(
+def _orbitals_of_final_state(
+    name: str,
     fock: np.ndarray,
-    mo_coeff: np.ndarray,
+    ortho: np.ndarray,
+    density: np.ndarray,
+    converged_orbitals: np.ndarray | None,
     n_occ: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Diagonalize the Fock matrix within each space, which leaves the density unchanged."""
+    config: RHFConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return orbital energies, coefficients and density that belong to the final Fock matrix.
 
+    The lowest orbitals of a converged Fock matrix can describe another state than the density
+    that converged. Separated fragments can exchange a whole electron pair this way. The energy
+    and the Fock matrix belong to the converged density, so that state is kept. Its orbitals are
+    then rotated only within the occupied and within the virtual space.
+
+    Args:
+        name: Method name used in the warning.
+        fock: Unextrapolated Fock matrix built from ``density``.
+        ortho: Orthogonalizer of shape ``(n_ao, n_mo)``.
+        density: Density of the last Fock build.
+        converged_orbitals: Orbitals that define ``density``, occupied first. ``None`` selects
+            the lowest orbitals, for a run that did not converge or an accepted start density.
+        n_occ: Number of occupied orbitals.
+        config: Thresholds of the run.
+    """
+
+    eps, mo_coeff, _, lowest = _diagonalize_fock(fock, ortho, n_occ)
+    if (
+        converged_orbitals is None
+        or float(np.linalg.norm(lowest - density)) / density.shape[0] <= config.density_tol
+    ):
+        return eps, mo_coeff, lowest
     energies: list[np.ndarray] = []
     orbitals: list[np.ndarray] = []
-    for space in (mo_coeff[:, :n_occ], mo_coeff[:, n_occ:]):
+    for space in (converged_orbitals[:, :n_occ], converged_orbitals[:, n_occ:]):
         if space.shape[1] > 0:
             f_space = space.T @ fock @ space
-            f_space = 0.5 * f_space + 0.5 * f_space.T
-            eps, rotation = scipy.linalg.eigh(f_space, check_finite=False)
-            energies.append(eps)
+            values, rotation = scipy.linalg.eigh(
+                0.5 * f_space + 0.5 * f_space.T, check_finite=False
+            )
+            energies.append(values)
             orbitals.append(space @ rotation)
-    return np.concatenate(energies), np.concatenate(orbitals, axis=1)
+    eps = np.concatenate(energies)
+    if 0 < n_occ < eps.size and eps[n_occ - 1] > eps[n_occ] + config.grad_tol:
+        msg = (
+            f"{name} converged to a stationary state with an occupied orbital above an empty "
+            "one, as can happen for separated fragments. Its stability is not tested, and a "
+            "lower state may exist."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    return eps, np.concatenate(orbitals, axis=1), density
+
+
+def _warn_if_start_was_left(
+    name: str,
+    start: tuple[np.ndarray, ...],
+    final: tuple[np.ndarray, ...],
+    overlap: np.ndarray,
+) -> None:
+    """Warn if a stationary ``initial_density`` was replaced by another state.
+
+    Both hold one density per spin with occupations of 0 or 1. A start with other occupations
+    or electron counts, such as a zero matrix, is only a guess and gives no warning.
+    """
+
+    moved = 0.0
+    for p_start, p_final in zip(start, final, strict=True):
+        ps_start = p_start @ overlap
+        count = float(np.sum(p_final * overlap))
+        for occupation_sum in (np.trace(ps_start), np.sum(ps_start * ps_start.T)):
+            if abs(float(occupation_sum) - count) > _START_OCCUPATION_TOL:
+                return
+        moved += count - float(np.sum(ps_start * (p_final @ overlap).T))
+    if moved > _MOVED_ELECTRONS:
+        msg = (
+            f"{name} did not keep the stationary state given as initial_density, because one of "
+            "its occupied orbitals lies above an empty one. It returns another state."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
 
 def _validate_initial_density(initial_density: np.ndarray, n_ao: int) -> np.ndarray:
@@ -819,7 +889,9 @@ def run_rhf(
         integrals: Validated `RIIntegrals` container with an even electron count.
         config: Optional `RHFConfig`. Uses automatic dispatch when omitted.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
-            matrix. Uses the core Hamiltonian guess when omitted.
+            matrix. Uses the core Hamiltonian guess when omitted. A
+            ``RuntimeWarning`` is raised if the run converges to another state
+            than a stationary one given here.
 
     Returns:
         Converged energies, canonical orbitals, density matrix, unextrapolated
@@ -886,6 +958,7 @@ def run_rhf(
         density = _validate_initial_density(initial_density, n_ao)
         mo_current = None
         c_occ = None
+    start: np.ndarray | None = None  # A stationary initial_density that the SCF leaves.
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
@@ -976,6 +1049,8 @@ def run_rhf(
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
                         converged = True
                         break
+                    if max_err <= cfg.grad_tol:
+                        start = density
 
                 prev_density = density
                 density = density_next
@@ -988,15 +1063,11 @@ def run_rhf(
 
     # Keep e_elec and e_tot from the consistent (density, fock(density)) pair so
     # the returned energy stays variationally accurate to second order.
-    eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
-    if converged and mo_current is not None:
-        # The lowest orbitals of this Fock matrix can describe another state than the density
-        # that converged. Separated fragments can exchange a whole electron pair this way.
-        # The energy and the Fock matrix belong to the converged density, so keep that one.
-        rms_final = float(np.linalg.norm(density_final - density)) / n_ao
-        if rms_final > cfg.density_tol:
-            eps, mo_coeff = _canonicalize_occupied_and_virtual(fock, mo_current, n_occ)
-            density_final = density
+    eps, mo_coeff, density_final = _orbitals_of_final_state(
+        "RI-RHF", fock, ortho, density, mo_current if converged else None, n_occ, cfg
+    )
+    if converged and start is not None:
+        _warn_if_start_was_left("RI-RHF", (0.5 * start,) * 2, (0.5 * density_final,) * 2, overlap)
     geom_fp = getattr(integrals, "geometry_fingerprint", None)
     basis_fp = getattr(integrals, "basis_fingerprint", None)
     aux_fp = getattr(integrals, "aux_basis_fingerprint", None)

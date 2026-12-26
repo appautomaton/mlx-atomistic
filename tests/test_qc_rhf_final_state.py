@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.mp2 import run_rimp2
 from mlx_atomistic.qc.rhf import RHFConfig, run_rhf
 
 
@@ -21,7 +23,8 @@ def test_converged_result_keeps_the_state_that_converged() -> None:
     )
     ints = build_ri_integrals(system, "sto-3g", eri_backend="cpu")
     config = RHFConfig(backend="cpu")
-    result = run_rhf(ints, config=config)
+    with pytest.warns(RuntimeWarning, match="occupied orbital above an empty one"):
+        result = run_rhf(ints, config=config)
     assert result.converged is True
 
     # Rebuild every quantity from the returned orbitals alone.
@@ -44,3 +47,25 @@ def test_converged_result_keeps_the_state_that_converged() -> None:
     assert float(np.max(np.abs(fock_mo[n:, :n]))) <= config.grad_tol
     fock_mo[n:, :n] = fock_mo[:n, n:] = 0.0
     assert float(np.max(np.abs(fock_mo))) < 1e-8
+
+    # The empty level below the occupied one leaves no valid MP2 denominators.
+    assert result.orbital_energies[n - 1] > result.orbital_energies[n]
+    with pytest.raises(ValueError, match="strictly positive virtual-occupied"):
+        run_rimp2(result, ints)
+
+
+def test_leaving_a_given_stationary_state_is_reported() -> None:
+    """Verify two distant hydrogen atoms with both electrons placed on the first one."""
+
+    system = MolecularSystem.from_positions(
+        ["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 18.0]], unit="bohr"
+    )
+    ints = build_ri_integrals(system, "sto-3g", eri_backend="cpu")
+    start = np.diag([2.0, 0.0])
+    with (
+        pytest.warns(RuntimeWarning, match="occupied orbital above an empty one"),
+        pytest.warns(RuntimeWarning, match="did not keep the stationary state"),
+    ):
+        result = run_rhf(ints, config=RHFConfig(backend="cpu"), initial_density=start)
+    assert result.converged
+    np.testing.assert_allclose(result.density_matrix, np.diag([0.0, 2.0]), rtol=0.0, atol=1e-6)

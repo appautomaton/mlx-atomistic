@@ -69,3 +69,19 @@ def test_converged_result_is_the_state_of_its_orbitals(molecule: tuple, options:
     result = run_uhf(ints, spin=1, config=UHFConfig(backend="cpu", **options))
     assert result.converged
     _assert_one_state(result, ints)
+
+
+def test_leaving_a_given_stationary_state_is_reported() -> None:
+    """Verify three distant hydrogen atoms that start as an anion, an atom and a proton."""
+
+    system = MolecularSystem.from_positions(*_HYDROGENS_FAR, unit="bohr", spin=1)
+    ints = build_ri_integrals(system, "sto-3g", eri_backend="cpu")
+    start = (np.diag([1.0, 1.0, 0.0]), np.diag([1.0, 0.0, 0.0]))
+    config = UHFConfig(backend="cpu")
+    with pytest.warns(RuntimeWarning, match="did not keep the stationary state"):
+        result = run_uhf(ints, spin=1, config=config, initial_density=start)
+    assert result.converged
+    _assert_one_state(result, ints)
+    # Three neutral atoms have one electron each.
+    electrons = np.diag((result.density_matrix_alpha + result.density_matrix_beta) @ ints.overlap)
+    np.testing.assert_allclose(electrons, np.ones(3), rtol=0.0, atol=1e-6)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import numpy as np
 import pytest
 
@@ -60,9 +62,11 @@ def test_converged_result_is_the_state_of_its_orbitals(
     positions, charges = sites
     field = PolarizableSiteField(positions, charges, [8.0, 5.0, 6.5][: len(charges)])
     config = RHFConfig(backend="cpu")
-    result = run_polarizable_ri_rhf(
-        system, basis, polarizable_field=field, rhf_config=config, eri_backend="cpu"
-    )
+    inversion = pytest.warns(RuntimeWarning, match="occupied orbital above an empty one")
+    with inversion if is_separated else nullcontext():
+        result = run_polarizable_ri_rhf(
+            system, basis, polarizable_field=field, rhf_config=config, eri_backend="cpu"
+        )
     assert result.converged is True
     rhf = result.rhf
     n_occ = rhf.n_occ
