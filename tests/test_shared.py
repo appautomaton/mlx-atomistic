@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import mmap
@@ -10,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import weakref
 from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 
@@ -547,3 +549,236 @@ def test_independent_reader(device):
                 child.kill()
             child.wait(timeout=10)
             child.stdin.close()
+
+
+def test_ring_gc_cleans_up_pipes_and_shm_without_close():
+    ring = _ring()
+    with ring.reader_fds():
+        pass
+    peer_fds = ring._peers[0]
+    shm_fd = ring._segment._fd
+    shm_name = json.loads(ring.descriptor)["name"]
+    ring_ref = weakref.ref(ring)
+
+    del ring
+    gc.collect()
+
+    assert ring_ref() is None
+    _assert_closed((*peer_fds, shm_fd))
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=shm_name, track=False)
+
+
+def test_idle_reader_gc_cleans_up_pipes_and_mapping_without_close():
+    with _ring() as ring:
+        reader = _reader(ring)
+        ring.wait_for_readers()
+        ring(_sample())
+        reader.read().release()
+        pipe_fds = (reader._incoming, reader._outgoing)
+        shm_fd = reader._state.segment._fd
+        reader_ref = weakref.ref(reader)
+
+        del reader
+        gc.collect()
+
+        assert reader_ref() is None
+        _assert_closed((*pipe_fds, shm_fd))
+        with pytest.raises(ConnectionError):
+            ring.finish()
+
+
+def test_busy_reader_gc_closes_pipes_while_preserving_multi_field_live_aliases():
+    with _ring(velocities=True) as ring:
+        reader = _reader(ring)
+        ring.wait_for_readers()
+        ring(_sample())
+        frame = reader.read()
+        pipe_fds = (reader._incoming, reader._outgoing)
+        shm_fd = reader._state.segment._fd
+        reader_ref = weakref.ref(reader)
+        frame_ref = weakref.ref(frame)
+        pos = frame.positions
+        vel = frame.velocities
+        assert vel is not None
+
+        del frame, reader
+        gc.collect()
+
+        assert frame_ref() is None
+        assert reader_ref() is None
+        _assert_closed(pipe_fds)
+        with pytest.raises(ConnectionError):
+            ring.finish()
+
+        # Both escaped aliases remain safely mapped after reader GC.
+        os.fstat(shm_fd)
+        assert pos[1, 0] == 2.0
+        assert vel[1, 0] == -2.0
+
+        # Dropping the first alias must not unmap storage needed by the second.
+        del pos
+        gc.collect()
+        os.fstat(shm_fd)
+        assert vel[1, 0] == -2.0
+
+        # Dropping the final alias closes the reader mapping cleanly.
+        del vel
+        gc.collect()
+        _assert_closed((shm_fd,))
+
+
+def test_busy_reader_gc_preserves_live_mlx_dlpack_alias():
+    with _ring() as ring:
+        reader = _reader(ring)
+        ring.wait_for_readers()
+        ring(_sample())
+        frame = reader.read()
+        try:
+            mx_pos = frame.mlx()
+        except NotImplementedError:
+            reader.close()
+            if sys.platform == "linux":
+                pytest.skip("This Linux MLX build cannot borrow a DLPack buffer")
+            raise
+        lazy = mx.sum(mx_pos)
+        pipe_fds = (reader._incoming, reader._outgoing)
+        shm_fd = reader._state.segment._fd
+        reader_ref = weakref.ref(reader)
+
+        del mx_pos, frame, reader
+        gc.collect()
+
+        assert reader_ref() is None
+        _assert_closed(pipe_fds)
+        mx.eval(lazy)
+        assert float(lazy) == 2.0
+
+        del lazy
+        gc.collect()
+        _assert_closed((shm_fd,))
+
+
+def test_read_frame_init_failure_closes_segment_immediately():
+    with _ring() as ring, _reader(ring) as reader:
+        ring.wait_for_readers()
+        ring(_sample())
+        # Corrupt the slot sequence header so SharedFrame.__init__ raises.
+        header_offset = ring._layout._offset(1) + 40
+        struct.pack_into("<Q", ring._segment.buf, header_offset, 999)
+        seg = reader._state.segment
+        assert seg is not None
+        shm_fd = seg._fd
+        pipe_fds = (reader._incoming, reader._outgoing)
+
+        with pytest.raises(RuntimeError, match="sequence mismatch"):
+            reader.read()
+
+        assert reader._state.segment is None
+        assert not reader._state.busy
+        assert seg._mmap is None
+        assert seg._fd == -1
+        _assert_closed((*pipe_fds, shm_fd))
+
+
+def test_reader_fds_pre_yield_failure_and_double_close_idempotency(monkeypatch):
+    # Pre-yield failure on second pipe creation closes all partial resources.
+    created_fds: list[int] = []
+    real_pipe = os.pipe
+
+    def fail_second_pipe():
+        if created_fds:
+            raise OSError("simulated EMFILE")
+        pair = real_pipe()
+        created_fds.extend(pair)
+        return pair
+
+    ring = _ring()
+    shm_fd = ring._segment._fd
+    monkeypatch.setattr(os, "pipe", fail_second_pipe)
+    with pytest.raises(OSError, match="EMFILE"), ring.reader_fds():
+        pytest.fail("reader_fds must not yield after pipe creation failure")
+    monkeypatch.setattr(os, "pipe", real_pipe)
+    _assert_closed((*created_fds, shm_fd))
+    _assert_unlinked(ring)
+
+    # Double close is idempotent on both publisher and reader.
+    ring2 = _ring()
+    reader2 = _reader(ring2)
+    ring2.wait_for_readers()
+    pipe_fds = (*ring2._peers[0], reader2._incoming, reader2._outgoing)
+    reader_shm_fd = reader2._state.segment._fd
+    ring_shm_fd = ring2._segment._fd
+    reader2.close()
+    reader2.close()
+    ring2.close()
+    ring2.close()
+    _assert_closed((*pipe_fds, reader_shm_fd, ring_shm_fd))
+    _assert_unlinked(ring2)
+
+    # Reader __init__ failure after attaching closes both pipes and mapping.
+    attached: list[SharedMemory] = []
+    real_shm = shared.SharedMemory
+
+    def track_shm(*args, **kwargs):
+        seg = real_shm(*args, **kwargs)
+        if not kwargs.get("create", False):
+            attached.append(seg)
+        return seg
+
+    with _ring() as ring3, ring3.reader_fds() as fds:
+        inherited = tuple(map(os.dup, fds))
+        monkeypatch.setattr(shared, "SharedMemory", track_shm)
+        monkeypatch.setattr(
+            shared,
+            "_send",
+            lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError("join timeout")),
+        )
+        with pytest.raises(TimeoutError, match="join timeout"):
+            SharedTrajectoryReader(ring3.descriptor, fds=inherited, max_bytes=_BUDGET)
+        assert len(attached) == 1
+        assert attached[0]._mmap is None
+        assert attached[0]._fd == -1
+        _assert_closed(inherited)
+
+
+def test_frame_release_buffer_error_and_context_abort_keep_alias_safe():
+    with _ring() as ring:
+        with _reader(ring) as reader:
+            ring.wait_for_readers()
+            ring(_sample())
+            shm_fd = reader._state.segment._fd
+            pipe_fds = (reader._incoming, reader._outgoing)
+            with pytest.raises(BufferError, match="still live"), reader.read() as frame:
+                escaped = frame.positions
+            del frame
+        # Reader context exited and closed pipes while escaped view stays mapped.
+        _assert_closed(pipe_fds)
+        os.fstat(shm_fd)
+        assert escaped[1, 0] == 2.0
+
+        del escaped
+        gc.collect()
+        _assert_closed((shm_fd,))
+
+
+def test_frame_release_ack_failure_closes_pipes_and_segment():
+    with _ring() as ring, _reader(ring) as reader:
+        ring.wait_for_readers()
+        ring(_sample())
+        frame = reader.read()
+        seg = reader._state.segment
+        assert seg is not None
+        shm_fd = seg._fd
+        pipe_fds = (reader._incoming, reader._outgoing)
+        # Close the publisher so sending the release ACK fails with BrokenPipeError.
+        ring.close()
+
+        with pytest.raises(BrokenPipeError):
+            frame.release()
+
+        assert reader._state.segment is None
+        assert not reader._state.busy
+        assert seg._mmap is None
+        assert seg._fd == -1
+        _assert_closed((*pipe_fds, shm_fd))
