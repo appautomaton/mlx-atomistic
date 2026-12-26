@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 
 QE_REPORT_SCHEMA = "mlx-atomistic.dft-silicon-qe-reference.v1"
-COMPARISON_SCHEMA = "mlx-atomistic.dft-silicon-comparison.v1"
+# Version 1 subtracted the two stresses without aligning their signs.
+COMPARISON_SCHEMA = "mlx-atomistic.dft-silicon-comparison.v2"
 HARTREE_TO_EV = 27.211386245988
 HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM = 51.422067476325886
 NORMALIZED_UNITS = {
@@ -18,6 +19,12 @@ NORMALIZED_UNITS = {
     "force": "hartree/bohr",
     "stress": "gigapascal",
     "lattice_constant": "angstrom",
+}
+# The MLX workload stores (dE/dstrain) / (3V). QE prints the opposite sign.
+STRESS_SIGN_CONVENTIONS = {
+    "mlx_report": "tension-positive",
+    "qe_report": "compression-positive",
+    "comparison": "compression-positive",
 }
 
 
@@ -147,7 +154,12 @@ def compare_silicon_reports(
         out: Comparison JSON output path.
 
     Returns:
-        Strict blocked, failed, or passed comparison payload.
+        Strict blocked, failed, or passed comparison payload. Stress tensors in
+        the payload are compression-positive.
+
+    Raises:
+        ValueError: If ``out`` holds a comparison with another schema. It is
+            left unchanged, because its stress check used other signs.
     """
 
     manifest = _read_json(manifest_path)
@@ -169,8 +181,12 @@ def compare_silicon_reports(
         },
         "tolerances": dict(manifest["comparison_tolerances"]),
         "normalized_units": dict(NORMALIZED_UNITS),
+        "stress_sign_conventions": dict(STRESS_SIGN_CONVENTIONS),
     }
     output = Path(out)
+    if output.exists() and _read_json(output).get("schema_version") != COMPARISON_SCHEMA:
+        msg = f"refusing to replace a comparison with another schema: {output}"
+        raise ValueError(msg)
     output.parent.mkdir(parents=True, exist_ok=True)
     if blockers:
         report = {**base, "status": "blocked", "blockers": blockers, "metrics": {}}
@@ -210,7 +226,7 @@ def compare_silicon_reports(
 
         stress_rows = []
         for case_id in ("strain_minus", "strain_plus"):
-            mlx_stress = _finite_array(
+            mlx_stress = -_finite_array(
                 mlx["cases"][case_id]["stress_gpa"],
                 (3, 3),
                 f"MLX {case_id} stress",
@@ -223,6 +239,8 @@ def compare_silicon_reports(
             stress_rows.append(
                 {
                     "case_id": case_id,
+                    "mlx_stress_gpa": mlx_stress.tolist(),
+                    "qe_stress_gpa": qe_stress.tolist(),
                     "maximum_component_error_gpa": float(np.max(np.abs(mlx_stress - qe_stress))),
                 }
             )
