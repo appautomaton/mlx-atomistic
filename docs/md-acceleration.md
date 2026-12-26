@@ -50,12 +50,13 @@ tests passed. Raw evidence is under
 | `mlx_cell_pairs` | general large orthorhombic systems | device-built exact pairs |
 | `mlx_cell_blocks` | fixed-shape compatibility and diagnostics | padded blocks |
 | `mlx_cell_tiles` | explicit/checkpoint-compatible Metal fallback | exact masked 4-by-4 force tiles |
-| `mlx_interaction32` | measured fixed-cell Metal PME default | retained device-built 32-atom schedule |
+| `mlx_interaction32` | default for eligible prepared Metal PME runs | retained device-built 32-atom schedule |
 
 The general `auto` policy selects dense pairs below its atom limit and cell
 pairs above it. The prepared production selector chooses `mlx_interaction32`
-only inside the validated fixed-cell PME envelope. Unsupported devices, cells,
-PME settings, topology surfaces, and atom counts retain tiles or compact pairs.
+under the
+[conditions in the engine guide](./metal-interaction-engine.md#when-a-run-uses-this-engine),
+which also lists the fallback for every other PME run.
 
 The tile builder now has four distinct granularities:
 
@@ -187,9 +188,13 @@ The promotion follow-up added force parity and a 750-step trajectory smoke gate
 for all six release systems. Every trajectory passed with no fallback and
 20--40 measured Neighbor rebuilds. Isolated, position-balanced low-power runs
 for the newly covered systems measured 28.2--33.2% improvements on 30k TIP3P
-water, 30.9--33.8% on 90k TIP3P water, and 17.4--27.6% on ApoA1. The unstable
-47,116-atom JAC midpoint remains on `mlx_cell_tiles`, so default promotion is
-bounded to the measured 23,000--31,000 and 90,000--100,000 atom windows.
+water, 30.9--33.8% on 90k TIP3P water, and 17.4--27.6% on ApoA1. The
+47,116-atom JAC midpoint was unstable, so the promotion of 2026-08-15 kept it on
+`mlx_cell_tiles` and was bounded to the measured 23,000--31,000 and
+90,000--100,000 atom windows (`historical-frozen`). The
+[current conditions](./metal-interaction-engine.md#when-a-run-uses-this-engine)
+replaced these windows on 2026-12-23. These measurements do not establish a gain
+at other sizes or in NPT.
 
 The canonical local performance gate is documented in
 [`md-suite.md`](./benchmarks/md-suite.md). Long-form physics and reference
@@ -491,8 +496,6 @@ must remove complete SIMD work items or improve useful-pair arithmetic rather
 than add divergent lane-level branches. Builder capacity admission remains too
 small to justify native C++ work.
 
-The 32-atom engine is now the default inside the bounded, measured fixed-cell
-Metal PME envelope. Existing checkpoints continue to pin their recorded
-backend, and every unsupported configuration retains the previous fallback.
-See
-[`metal-interaction-engine.md`](./metal-interaction-engine.md).
+The 32-atom engine is now the default for eligible prepared Metal PME runs. See
+[when a run uses it](./metal-interaction-engine.md#when-a-run-uses-this-engine)
+for the conditions, the fallbacks and the resume rules.
