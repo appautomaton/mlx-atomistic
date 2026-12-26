@@ -826,6 +826,24 @@ def _orbitals_of_final_state(
     return eps, np.concatenate(orbitals, axis=1), density
 
 
+def _stationary_start_moved(
+    start: tuple[np.ndarray, ...],
+    current: tuple[np.ndarray, ...],
+    overlap: np.ndarray,
+) -> float | None:
+    """Return electrons moved from an idempotent ``start``, or ``None`` for a general guess."""
+
+    moved = 0.0
+    for p_start, p_current in zip(start, current, strict=True):
+        ps_start = p_start @ overlap
+        count = float(np.sum(p_current * overlap))
+        for occupation_sum in (np.trace(ps_start), np.sum(ps_start * ps_start.T)):
+            if abs(float(occupation_sum) - count) > _START_OCCUPATION_TOL:
+                return None
+        moved += count - float(np.sum(ps_start * (p_current @ overlap).T))
+    return moved
+
+
 def _warn_if_start_was_left(
     name: str,
     start: tuple[np.ndarray, ...],
@@ -838,15 +856,8 @@ def _warn_if_start_was_left(
     or electron counts, such as a zero matrix, is only a guess and gives no warning.
     """
 
-    moved = 0.0
-    for p_start, p_final in zip(start, final, strict=True):
-        ps_start = p_start @ overlap
-        count = float(np.sum(p_final * overlap))
-        for occupation_sum in (np.trace(ps_start), np.sum(ps_start * ps_start.T)):
-            if abs(float(occupation_sum) - count) > _START_OCCUPATION_TOL:
-                return
-        moved += count - float(np.sum(ps_start * (p_final @ overlap).T))
-    if moved > _MOVED_ELECTRONS:
+    moved = _stationary_start_moved(start, final, overlap)
+    if moved is not None and moved > _MOVED_ELECTRONS:
         msg = (
             f"{name} did not keep the stationary state given as initial_density, because one of "
             "its occupied orbitals lies above an empty one. It returns another state."

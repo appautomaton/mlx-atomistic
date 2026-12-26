@@ -45,7 +45,11 @@ from mlx_atomistic.qc.integrals import (
     build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import MolecularSystem
-from mlx_atomistic.qc.rhf import _warn_if_start_was_left
+from mlx_atomistic.qc.rhf import (
+    _MOVED_ELECTRONS,
+    _stationary_start_moved,
+    _warn_if_start_was_left,
+)
 
 UHFBackend = Literal["cpu", "ozaki", "mlx_fp32"]
 
@@ -1797,6 +1801,7 @@ def run_uhf(
 
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
+    init_pair: tuple[np.ndarray, np.ndarray] | None = None
     if initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
@@ -1808,6 +1813,7 @@ def run_uhf(
         )
     else:
         p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        init_pair = (p_a, p_b)
         c_occ_a = None
         c_occ_b = None
         s_x = overlap @ ortho
@@ -1824,6 +1830,14 @@ def run_uhf(
     prev_f_a: np.ndarray | None = None
     prev_f_b: np.ndarray | None = None
     start: tuple[np.ndarray, np.ndarray] | None = None  # A stationary start that the SCF leaves.
+    dual_escape_seen = cfg.level_shift == 0.0
+    final_orbitals: (
+        tuple[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        ]
+        | None
+    ) = None
 
     converged = False
     iterations = 0
@@ -1929,12 +1943,12 @@ def run_uhf(
                         # The result holds the lowest orbitals of these unshifted Fock matrices.
                         # Certify only if they reproduce the accepted densities. A stationary
                         # density with an occupied orbital above an empty one does not pass.
-                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                            f_a, ortho, n_alpha
-                        )
-                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                            f_b, ortho, n_beta
-                        )
+                        unsh_a = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+                        unsh_b = _diagonalize_spin_fock(f_b, ortho, n_beta)
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = unsh_a
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = unsh_b
+                        moved_a = 0.5 * float(np.sum((p_orth_a_u - p_orth_a) ** 2))
+                        moved_b = 0.5 * float(np.sum((p_orth_b_u - p_orth_b) ** 2))
                         if cfg.level_shift > 0.0:
                             rms_unsh = max(
                                 float(np.linalg.norm(p_a_u - p_a)) / n_ao,
@@ -1944,18 +1958,24 @@ def run_uhf(
                         else:
                             # Electrons that change orbital. The residual that grad_tol allows
                             # enters only in second order.
-                            moved_a = 0.5 * float(np.sum((p_orth_a_u - p_orth_a) ** 2))
-                            moved_b = 0.5 * float(np.sum((p_orth_b_u - p_orth_b) ** 2))
                             is_same_state = max(moved_a, moved_b) <= cfg.density_tol
-                            if min(moved_a, moved_b) > cfg.density_tol:
+                        if is_same_state:
+                            final_orbitals = (unsh_a, unsh_b)
+                            converged = True
+                            break
+                        del unsh_a, unsh_b
+                        if it == cfg.max_iterations:
+                            break
+                        if init_pair is not None and start is None:
+                            moved_init = _stationary_start_moved(init_pair, (p_a, p_b), overlap)
+                            if moved_init is not None and moved_init <= _MOVED_ELECTRONS:
+                                start = (p_a, p_b)
+                        if min(moved_a, moved_b) > cfg.density_tol:
+                            if dual_escape_seen:
                                 # Moving both spins at once can swap two states forever.
                                 # Move alpha first and test beta in the new field.
                                 c_b_u, p_b_u, p_orth_b_u = c_occ_b, p_b, p_orth_b
-                        if is_same_state:
-                            converged = True
-                            break
-                        if it == cfg.max_iterations:
-                            break
+                            dual_escape_seen = True
                         if diis is not None:
                             diis = _JointUHFDIIS(max_space=cfg.diis_space)
                         prev_p_a = p_a
@@ -2003,13 +2023,17 @@ def run_uhf(
                 # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density)
                 # using unshifted aufbau orbitals plus energy and electron-count checks.
                 if it == 1 and max_err <= cfg.grad_tol:
-                    if cfg.level_shift > 0.0:
-                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                            f_a, ortho, n_alpha
+                    unsh_1 = (
+                        (
+                            _diagonalize_spin_fock(f_a, ortho, n_alpha),
+                            _diagonalize_spin_fock(f_b, ortho, n_beta),
                         )
-                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                            f_b, ortho, n_beta
-                        )
+                        if cfg.level_shift > 0.0
+                        else None
+                    )
+                    if unsh_1 is not None:
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = unsh_1[0]
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = unsh_1[1]
                     else:
                         c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
                         c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
@@ -2030,12 +2054,18 @@ def run_uhf(
                         and de1 <= cfg.energy_tol
                         and tr_err <= cfg.density_tol
                     ):
+                        final_orbitals = unsh_1
                         converged = True
                         break
+                    del unsh_1
                     if initial_density is not None:
                         start = (p_a, p_b)
                     if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
                         # Escape non-aufbau initial_density instead of letting level_shift lock it.
+                        moved_1a = 0.5 * float(np.sum((p_orth_a_u - p_orth_a) ** 2))
+                        moved_1b = 0.5 * float(np.sum((p_orth_b_u - p_orth_b) ** 2))
+                        if min(moved_1a, moved_1b) > cfg.density_tol:
+                            dual_escape_seen = True
                         c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
                         c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
                         if diis is not None:
@@ -2060,8 +2090,13 @@ def run_uhf(
                 fp32_builder.close()
 
     # Diagonalize the final unextrapolated, unshifted Fock matrices for canonical MOs.
-    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    if final_orbitals is not None:
+        unsh_a, unsh_b = final_orbitals
+    else:
+        unsh_a = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+        unsh_b = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = unsh_a
+    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = unsh_b
     if converged and start is not None:
         _warn_if_start_was_left("RI-UHF", start, (p_a_f, p_b_f), overlap)
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
