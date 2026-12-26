@@ -53,6 +53,10 @@ def test_convergence_is_separate_from_channel_stability(pair):
         "rhf_to_uhf_triplet": "unstable",
     }
     assert summarize_scf(state) == plain
+    unchecked = (("rhf_internal_singlet", "not_checked"),)
+    assert replace(plain, channels=unchecked).stability == "not_checked"
+    partial = unchecked + (("rhf_to_uhf_triplet", "no_instability_found"),)
+    assert replace(plain, channels=partial).stability == "inconclusive"
     incomplete = replace(state, converged=False)
     assert not summarize_scf(incomplete).converged
     with pytest.raises(ValueError, match="converged"):

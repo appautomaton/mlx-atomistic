@@ -36,6 +36,7 @@ from mlx_atomistic.qc._ump2_metal import (
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
+    _scf_overlap_mask,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     _validate_scf_guess,
@@ -1794,7 +1795,7 @@ def run_uhf(
             f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
         )
         raise ValueError(msg)
-    keep = s_evals > cfg.lindep_ao
+    keep = _scf_overlap_mask(s_evals, cfg.lindep_ao)
     n_mo = int(np.sum(keep))
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"

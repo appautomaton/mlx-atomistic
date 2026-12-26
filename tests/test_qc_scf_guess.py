@@ -229,6 +229,10 @@ def test_projected_weight_does_not_hide_a_change_of_occupied_state(restricted):
     guess = sg.project_scf_guess(result, **_args(source, source))
     assert guess.min_projected_weight == pytest.approx(1.0)
     assert guess.occupied_overlap(result) == pytest.approx(1.0)
+    damaged = guess.occupied_coefficients[0].copy()
+    damaged[:, 0] *= 1.5
+    with pytest.raises(ValueError, match="invalid occupied-space"):
+        replace(guess, occupied_coefficients=(damaged,)).occupied_overlap(result)
     mo = result.mo_coefficients.copy()
     mo[:, [0, -1]] = mo[:, [-1, 0]]
     c = mo[:, : result.n_occ]
@@ -469,6 +473,17 @@ def test_lindep_zero_and_ill_conditioned_projection():
     np.testing.assert_allclose(
         guess_zero.initial_density, guess_ref.initial_density, rtol=0, atol=1e-12
     )
+    # Projection and a new solve must keep exactly the same virtual dimension.
+    rohf = run_rohf(src_ints, config=ROHFConfig(backend="cpu"))
+    tgt_ints = build_ri_integrals(target, dup_tgt, eri_backend="cpu")
+    projected = sg.project_scf_guess(
+        rohf, source_system=source, source_basis=dup_src,
+        target_system=target, target_basis=dup_tgt, target_integrals=tgt_ints, lindep_ao=0.0,
+    )
+    solved = run_rohf(
+        tgt_ints, config=ROHFConfig(backend="cpu", lindep_ao=0.0), initial_guess=projected,
+    )
+    assert solved.converged and solved.n_mo == projected.initial_mo_coefficients.shape[1]
 
     # 2. Condition-number-scaled rank floor rejects roundoff-sized singular values at threshold=0.
     rng = np.random.default_rng(7)

@@ -36,6 +36,7 @@ from mlx_atomistic.qc._rohf_newton import (
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
+    _scf_overlap_mask,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     _validate_scf_guess,
@@ -1072,7 +1073,7 @@ def run_rohf(
             f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
         )
         raise ValueError(msg)
-    keep = s_evals > cfg.lindep_ao
+    keep = _scf_overlap_mask(s_evals, cfg.lindep_ao)
     n_mo = int(np.sum(keep))
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
@@ -1183,7 +1184,9 @@ def run_rohf(
         # even a saddle point and even with stability="follow".
         iterations = 1
         point = lowest = evaluate(u_orth)
-        is_callers_state = point.max_err <= cfg.grad_tol
+        # Explicit orbitals can pin a chosen stationary state. A projected
+        # starting guess still allows the requested saddle escape.
+        is_callers_state = initial_guess is None and point.max_err <= cfg.grad_tol
         if is_callers_state:
             n_diis = 0
 

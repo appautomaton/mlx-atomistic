@@ -11,6 +11,7 @@ import scipy.linalg
 from mlx_atomistic import _admission
 from mlx_atomistic.qc._supplied_results import validate_supplied_density
 from mlx_atomistic.qc._validation import (
+    _scf_overlap_mask,
     compute_geometry_basis_fingerprint,
     validate_integrals_identity,
     validate_scf_identity,
@@ -116,7 +117,7 @@ class SCFGuess:
         if isinstance(result, ROHFResult) and orbitals is not None:
             # Check the closed span as well as the full alpha span.
             weights = [
-                scipy.linalg.svdvals(orbitals[:, :k].T @ s @ occupied[0][:, :k])[-1] ** 2
+                _minimum_weight(orbitals[:, :k], s, occupied[0][:, :k])
                 for k in (beta, alpha) if k
             ]
         elif (
@@ -124,16 +125,23 @@ class SCFGuess:
             and len(occupied) == len(self.occupied_coefficients)
         ):
             weights = [
-                scipy.linalg.svdvals(old.T @ s @ new)[-1] ** 2
+                _minimum_weight(old, s, new)
                 for old, new in zip(self.occupied_coefficients, occupied, strict=True)
                 if new.shape[1]
             ]
         else:
             raise ValueError("orbital layout does not match the guess")
-        weight = min(weights, default=1.0)
-        if not -_ORTHO_TOL <= weight <= 1 + _ORTHO_TOL:
-            raise ValueError("invalid occupied-space overlap")
-        return float(np.clip(weight, 0.0, 1.0))
+        return min(weights, default=1.0)
+
+
+def _minimum_weight(old: np.ndarray, s: np.ndarray, new: np.ndarray) -> float:
+    if old.shape != new.shape:
+        raise ValueError("incompatible occupied-space dimensions")
+    singular = scipy.linalg.svdvals(old.T @ s @ new)
+    # The Gram error is bounded entrywise for each input frame.
+    if not np.all(np.isfinite(singular)) or singular[0] > 1 + 2 * old.shape[1] * _ORTHO_TOL:
+        raise ValueError("invalid occupied-space overlap")
+    return min(1.0, float(singular[-1]) ** 2)
 
 
 def _occupations(result: _Result) -> tuple[int, int]:
@@ -374,8 +382,7 @@ def project_scf_guess(
             "target overlap must be positive semidefinite with positive maximum eigenvalue, "
             f"got eigenvalue range [{float(values[0]):.3e}, {float(values[-1]):.3e}]"
         )
-    eig_floor = n * np.finfo(float).eps * float(values[-1])
-    keep = values > max(lindep, eig_floor)
+    keep = _scf_overlap_mask(values, lindep)
     if np.count_nonzero(keep) < channels[0].shape[1]:
         raise ValueError("target overlap rank is too small for the occupied space")
     kept_values = values[keep]

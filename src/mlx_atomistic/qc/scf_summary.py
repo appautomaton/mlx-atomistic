@@ -69,12 +69,14 @@ class SCFSummary:
     @property
     def stability(self) -> _Verdict:
         """Summarize checked channels, giving priority to any negative witness."""
-        if not self.channels:
+        if not self.channels or not self.converged:
             return "not_checked"
         outcomes = {status for _, status in self.channels}
+        if outcomes == {"not_checked"}:
+            return "not_checked"
         if "unstable" in outcomes:
             return "unstable"
-        if "inconclusive" in outcomes:
+        if outcomes != {"no_instability_found"}:
             return "inconclusive"
         return "no_instability_found"
 
@@ -125,7 +127,7 @@ def summarize_scf(
             (m.stability_channel, "no_instability_found" if m.status == "stable" else m.status)
             for m in measurements
         )
-    elif isinstance(result, ROHFResult) and result.stability != "not_checked":
+    elif isinstance(result, ROHFResult) and result.converged and result.stability != "not_checked":
         check = "screen"
         outcome = "inconclusive" if result.stability == "marginal" else result.stability
         channels = (("rohf_internal", outcome),)
