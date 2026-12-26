@@ -1769,7 +1769,7 @@ def run_mlx(
     require_production: bool = False,
     minimize_steps: int | None = None,
     equilibration_steps: int | None = None,
-    constraint_max_iterations: int = 4,
+    constraint_max_iterations: int | None = None,
     diagnostic_interval: int | None = None,
     neighbor_skin: float | None = None,
     neighbor_check_interval: int = 1,
@@ -1943,6 +1943,19 @@ def run_mlx(
     platform_boundary = _platform_boundary_metadata()
     if diagnostic_interval is None:
         diagnostic_interval = sample_interval if require_production else 1
+    checkpoint = None
+    if resume_checkpoint is not None:
+        checkpoint = (
+            resume_checkpoint
+            if isinstance(resume_checkpoint, SimulationCheckpoint)
+            else load_simulation_checkpoint(resume_checkpoint)
+        )
+    if constraint_max_iterations is None:
+        constraint_max_iterations = (
+            4
+            if checkpoint is None
+            else int(checkpoint.metadata.get("constraint_max_iterations", 4))
+        )
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
@@ -1996,7 +2009,6 @@ def run_mlx(
     )
     boltzmann_constant = 1.0 if unit_system is None else unit_system.boltzmann_constant
     pressure_internal = _pressure_atm_to_internal(pressure_atm, unit_system)
-    checkpoint = None
     run_positions = np.asarray(system.positions, dtype=np.float32)
     run_cell = system.cell
     barostat_state = None
@@ -2013,12 +2025,7 @@ def run_mlx(
             constraint_max_iterations=constraint_max_iterations,
         )
     resume_prng_key = None
-    if resume_checkpoint is not None:
-        checkpoint = (
-            resume_checkpoint
-            if isinstance(resume_checkpoint, SimulationCheckpoint)
-            else load_simulation_checkpoint(resume_checkpoint)
-        )
+    if checkpoint is not None:
         if _capture_outputs is not None:
             _capture_outputs["resumed_checkpoint"] = checkpoint
         _validate_resume_checkpoint(
@@ -2070,13 +2077,18 @@ def run_mlx(
                     raise ValueError("NPT resume checkpoint boundary checksum mismatch")
                 resume_forces = checkpoint.forces
     else:
-        velocities = _initialize_system_velocities(
-            system,
-            masses,
-            temperature=temperature,
-            seed=seed,
-            kinetic_energy_scale=kinetic_energy_scale,
-            boltzmann_constant=boltzmann_constant,
+        # An explicit stage boundary can legitimately have zero velocities.
+        velocities = (
+            _initialize_system_velocities(
+                system,
+                masses,
+                temperature=temperature,
+                seed=seed,
+                kinetic_energy_scale=kinetic_energy_scale,
+                boltzmann_constant=boltzmann_constant,
+            )
+            if rescale_initial_velocities
+            else np.asarray(system.velocities, dtype=np.float32)
         )
         velocities = _project_and_rescale_velocities(
             velocities,
@@ -2765,6 +2777,11 @@ def _protocol_with_overrides(
     effective = {**source, **requested}
     source_decision = validate_md_protocol_request(source)
     validation_decision = validate_md_protocol_request(effective)
+    # A CLI request matching the source ensemble must retain its source identity.
+    if source_decision.accepted and source_decision.metadata == validation_decision.metadata:
+        overrides = None
+        requested = {}
+        effective = source
     differences = {
         name: {
             "source": deepcopy(source.get(name)),
@@ -3408,6 +3425,8 @@ def run_steered_mlx(
 ):
     """Run MLX steered NVT in memory; write an NPZ trajectory only when ``out`` is given."""
 
+    if minimize_steps < 0 or equilibration_steps < 0:
+        raise ValueError("minimize_steps and equilibration_steps must be non-negative")
     if isinstance(prepared, (str, Path)):
         prepared_dir = Path(prepared)
         artifact = load_prepared_mlx_artifact(prepared_dir, require_production=False)

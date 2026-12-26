@@ -266,3 +266,36 @@ def test_resume_rejects_existing_xtc_before_loading_checkpoint(monkeypatch):
     monkeypatch.setattr(runner, "load_simulation_checkpoint", lambda *args: pytest.fail())
     with pytest.raises(ValueError, match="overwrite existing xtc_out"):
         runner.run_mlx(_prepared("nvt"), resume_checkpoint="resume.npz", xtc_out=existing)
+
+
+def test_source_nvt_stage_checkpoint_resumes_with_its_constraint_limit():
+    prepared = _prepared("nvt")
+    prepared = replace(
+        prepared, constraints=prepared.bonds, constraint_distance=prepared.bond_length
+    )
+    config = cli.StagedProtocolConfig(
+        minimize_steps=0, heat_steps=0, equil_steps=0, production_steps=1,
+        temperature=1.0, require_production=False,
+    )
+    staged = cli.run_staged_protocol(prepared, config=config)
+    assert staged.checkpoint.metadata["protocol_identity"]["kind"] == "source"
+    options = dict(
+        steps=0, dt=config.dt, seed=config.seed + 1000, temperature=config.temperature,
+        restraint_k=0.0, resume_checkpoint=staged.checkpoint,
+    )
+    resumed = runner.run_mlx(prepared, **options)
+    assert resumed.final_state.step == 1
+    with pytest.raises(ValueError, match="force identity"):
+        runner.run_mlx(prepared, constraint_max_iterations=4, **options)
+
+
+@pytest.mark.parametrize("initial", [0.0, 1e-12, 0.1])
+def test_explicit_velocity_boundary_never_seeds_or_rescales(initial, monkeypatch):
+    prepared = _prepared("nvt")
+    prepared = replace(prepared, velocities=np.full_like(prepared.velocities, initial))
+    monkeypatch.setattr(runner, "_initialize_system_velocities", lambda *a, **kw: pytest.fail())
+    result = runner.run_mlx(
+        prepared, steps=0, minimize_steps=0, equilibration_steps=0,
+        rescale_initial_velocities=False,
+    )
+    np.testing.assert_array_equal(result.final_state.velocities, prepared.velocities)

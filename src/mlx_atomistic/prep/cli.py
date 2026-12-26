@@ -399,6 +399,7 @@ def run_staged_protocol(
                 current_prepared,
                 positions=pos_np,
                 reference_positions=pos_np.copy(),
+                velocities=np.zeros_like(pos_np) if min_res.steps else current_prepared.velocities,
             )
             stages_summary.append(
                 {
@@ -637,7 +638,9 @@ def run_staged_protocol(
                 pressure_atm=config.pressure_atm,
                 barostat_interval=config.barostat_interval,
                 barostat_mode=config.barostat_mode if ensemble == "npt" else None,
-                rescale_initial_velocities=not (config.heat_steps or config.equil_steps),
+                rescale_initial_velocities=not (
+                    config.heat_steps or config.equil_steps or np.any(current_prepared.velocities)
+                ),
                 constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
                 restraint_k=0.0,
                 require_production=config.require_production,
@@ -957,7 +960,6 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         pressure_atm=args.pressure_atm,
         barostat_interval=args.barostat_interval,
         barostat_mode=args.barostat_mode if ensemble == "npt" else None,
-        constraint_max_iterations=_CONSTRAINT_MAX_ITERATIONS,
         restraint_k=0.0 if args.restraint_k is None else args.restraint_k,
         require_production=not args.allow_nonproduction,
         minimize_steps=0 if args.minimize_steps is None else args.minimize_steps,
