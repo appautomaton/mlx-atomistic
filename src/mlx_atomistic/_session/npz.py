@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
+from io import RawIOBase
 from itertools import chain
 from pathlib import Path
 from typing import BinaryIO
@@ -35,7 +36,7 @@ def needs_cell_history(frames: BoundedFrameStore, cell: np.ndarray) -> bool:
     return False
 
 
-class _ForwardWriter:
+class _ForwardWriter(RawIOBase):
     """Give ZIP the same append-only layout for counting, files, and pipes."""
 
     def __init__(self, target: BinaryIO | None, limit: int | None) -> None:
@@ -62,9 +63,8 @@ class _ForwardWriter:
         self.size += size
         return size
 
-    def flush(self) -> None:
-        # The caller owns the stream. Path publication flushes once before rename.
-        pass
+    def writable(self) -> bool:
+        return True
 
 
 def _write_member(
@@ -129,17 +129,31 @@ def write_npz(
     include_cells: bool,
     max_bytes: int | None,
 ) -> int:
+    """Stream a trajectory from retained frame views and scalar arrays."""
+    return write_archive(
+        target,
+        lambda writer: _encode(writer, frames, arrays, include_cells=include_cells),
+        max_bytes=max_bytes,
+    )
+
+
+def write_archive(
+    target: str | Path | BinaryIO,
+    encode: Callable[[_ForwardWriter], None],
+    *,
+    max_bytes: int | None,
+) -> int:
     """Stream once to the destination, measuring compressed size first for a hard cap."""
     limit = None if max_bytes is None else _validate_nonnegative_int(max_bytes, "max_bytes")
     if limit is not None:
         # An uncompressed estimate can overstate or understate the final ZIP size.
         # A counting pass keeps the destination untouched without staging the archive.
-        _encode(_ForwardWriter(None, limit), frames, arrays, include_cells=include_cells)
+        encode(_ForwardWriter(None, limit))
 
     output = (
         nullcontext(target) if hasattr(target, "write") else _atomic_binary_writer(Path(target))
     )
     with output as stream:
         writer = _ForwardWriter(stream, limit)
-        _encode(writer, frames, arrays, include_cells=include_cells)
+        encode(writer)
         return writer.size

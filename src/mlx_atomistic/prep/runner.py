@@ -20,6 +20,7 @@ import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
+from mlx_atomistic._session.npz import write_archive
 from mlx_atomistic._session.retention import estimate_export_bytes, planned_sample_count
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
@@ -1645,7 +1646,7 @@ def _protected_prepared_inputs(
     return protected
 
 
-def _check_trajectory_output_budget(
+def _preflight_trajectory_outputs(
     *,
     n_atoms: int,
     steps: int,
@@ -1655,11 +1656,11 @@ def _check_trajectory_output_budget(
     dcd_requested: bool,
     npz_requested: bool,
     max_trajectory_bytes: int | None,
-) -> int:
-    """Validate planned trajectory export byte budget before creating files or stepping."""
+) -> int | None:
+    """Check planned output size and reserve the exact DCD bytes before NPZ export."""
 
     if max_trajectory_bytes is None:
-        return 0
+        return None
     if (
         isinstance(max_trajectory_bytes, bool)
         or not isinstance(max_trajectory_bytes, (int, np.integer))
@@ -1675,14 +1676,15 @@ def _check_trajectory_output_budget(
         include_initial=True,
         include_final=True,
     )
-    total_bytes = 0
+    dcd_bytes = 0
     if dcd_requested:
-        total_bytes += estimate_export_bytes(
+        dcd_bytes = estimate_export_bytes(
             "dcd",
             n_atoms=n_atoms,
             n_frames=n_frames,
             has_cell=has_cell,
         ).estimated_bytes
+    total_bytes = dcd_bytes
     if npz_requested:
         total_bytes += estimate_export_bytes(
             "npz",
@@ -1699,7 +1701,21 @@ def _check_trajectory_output_budget(
             f"({n_frames} frames x {n_atoms} atoms), exceeding max_trajectory_bytes {limit:,}"
         )
         raise MemoryError(msg)
-    return total_bytes
+    return limit - dcd_bytes if npz_requested else None
+
+
+def _save_trajectory(
+    target: str | Path, result: Any, *, max_bytes: int | None, **kwargs: Any
+) -> None:
+    """Count actual compressed bytes under a cap, including metadata and diagnostics."""
+    if max_bytes is None:
+        save_npz_trajectory(target, result, **kwargs)
+        return
+    write_archive(
+        target,
+        lambda stream: save_npz_trajectory(stream, result, **kwargs),
+        max_bytes=max_bytes,
+    )
 
 
 def run_mlx(
@@ -1821,6 +1837,8 @@ def run_mlx(
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
         raise ValueError(msg)
+    if xtc_out is not None and max_trajectory_bytes is not None:
+        raise ValueError("max_trajectory_bytes supports DCD and NPZ only, not xtc_out")
     if xtc_out is not None and topology_out is None:
         msg = "xtc_out requires an explicit topology_out path"
         raise ValueError(msg)
@@ -2048,8 +2066,9 @@ def run_mlx(
             virtual_sites=system.virtual_sites,
         )
 
+    npz_budget = None
     if dcd_out is not None or effective_out is not None:
-        _check_trajectory_output_budget(
+        npz_budget = _preflight_trajectory_outputs(
             n_atoms=artifact.atom_count,
             steps=steps,
             sample_interval=sample_interval,
@@ -2537,9 +2556,10 @@ def run_mlx(
         metadata["platform_boundary"] = platform_boundary
         trajectory_cell = result.final_cell if use_npt else system.cell
         trajectory_symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
-        save_npz_trajectory(
+        _save_trajectory(
             effective_out,
             result,
+            max_bytes=npz_budget,
             symbols=trajectory_symbols,
             cell=trajectory_cell,
             metadata=metadata,
@@ -3413,7 +3433,7 @@ def run_steered_mlx(
         msg = "steered MLX does not support virtual sites"
         raise ValueError(msg)
     if out is not None and max_trajectory_bytes is not None:
-        _check_trajectory_output_budget(
+        _preflight_trajectory_outputs(
             max_trajectory_bytes=max_trajectory_bytes,
             n_atoms=int(np.asarray(system.positions).shape[0]),
             start_step=0,
@@ -3593,9 +3613,10 @@ def run_steered_mlx(
             ],
         }
         metadata.update(protocol_report.metadata)
-        save_npz_trajectory(
+        _save_trajectory(
             out,
             result,
+            max_bytes=max_trajectory_bytes,
             symbols=tuple(str(item) for item in prepared_system.symbols.tolist()),
             cell=system.cell,
             metadata=metadata,

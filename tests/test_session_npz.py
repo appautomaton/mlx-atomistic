@@ -53,7 +53,6 @@ def test_chunked_npz_preserves_retained_rows(monkeypatch, ring, velocities):
 
     for name in ("positions", "velocities", "times", "steps", "cells"):
         monkeypatch.setattr(frames, name, reject)
-    monkeypatch.setattr(sinks, "_BudgetedBytesIO", reject)
     stream = io.BytesIO()
     result = sinks.export_npz(
         stream,
@@ -182,3 +181,114 @@ def test_append_only_npz_handles_short_writes_and_stops_on_failure():
     with pytest.raises(OSError, match="simulated output failure"):
         sinks.export_npz(failing, frames, diag)
     assert failing.attempts == 5
+
+
+def test_prepared_npz_counts_compressed_metadata_before_opening_path(monkeypatch):
+    """Metadata can push a small trajectory well past its preflight estimate."""
+    from mlx_atomistic.prep import runner
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    published = []
+
+    @contextmanager
+    def capture(path):
+        published.append(io.BytesIO())
+        yield published[-1]
+
+    monkeypatch.setattr(npz, "_atomic_binary_writer", capture)
+    prepared = synthetic_prepared_system()
+    label = np.random.default_rng(1).bytes(12000).hex()
+
+    def export(limit):
+        runner.run_mlx(
+            prepared,
+            out="in-memory.npz",
+            steps=2,
+            sample_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            temperature=1.0,
+            max_trajectory_bytes=limit,
+            metadata_overrides={"label": label},
+        )
+
+    with pytest.raises(MemoryError, match="max_bytes"):
+        export(12000)
+    assert not published
+    export(32000)
+    assert len(published) == 1
+    stream = published[0]
+    assert 12000 < stream.tell() <= 32000
+    stream.seek(0)
+    record = load_npz_trajectory(stream)
+    assert record.metadata["label"] == label
+    np.testing.assert_array_equal(record.sampled_steps, [0, 1, 2])
+
+
+def test_staged_npz_reserves_dcd_bytes_from_shared_limit(monkeypatch):
+    from mlx_atomistic.io import StreamingDCDReporter
+    from mlx_atomistic.prep import cli
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    limit = 32000
+    dcd_stream = io.BytesIO()
+    npz_stream = io.BytesIO()
+    budgets = []
+    run = cli.run_mlx
+
+    def capture_budget(*args, **kwargs):
+        budgets.append(kwargs["max_trajectory_bytes"])
+        return run(*args, **kwargs)
+
+    @contextmanager
+    def capture_npz(path):
+        yield npz_stream
+
+    def capture_dcd(path, **kwargs):
+        return StreamingDCDReporter(dcd_stream, **kwargs)
+
+    monkeypatch.setattr(cli, "run_mlx", capture_budget)
+    monkeypatch.setattr(cli, "StreamingDCDReporter", capture_dcd)
+    monkeypatch.setattr(npz, "_atomic_binary_writer", capture_npz)
+    config = cli.StagedProtocolConfig(
+        minimize_steps=0,
+        heat_steps=0,
+        equil_steps=0,
+        production_steps=5,
+        sample_interval=2,
+        diagnostic_interval=1,
+        temperature=1.0,
+        require_production=False,
+    )
+    result = cli.run_staged_protocol(
+        synthetic_prepared_system(),
+        config=config,
+        npz_out="in-memory.npz",
+        dcd_out="in-memory.dcd",
+        max_trajectory_bytes=limit,
+    )
+    dcd_size = dcd_stream.getbuffer().nbytes
+    assert budgets == [limit - dcd_size]
+    assert result.summary["stages"][-1]["dcd_frames"] == 4
+    assert 0 < npz_stream.tell() <= limit - dcd_size
+
+
+def test_checkpoint_accepts_exact_size_and_rejects_one_byte_less():
+    from mlx_atomistic.io import load_simulation_checkpoint
+    from mlx_atomistic.simulation import Simulation
+
+    coords = np.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]], dtype=np.float32)
+    sim = Simulation(coords, np.zeros_like(coords))
+    sim.run(2)
+    full = io.BytesIO()
+    size = sim.export(full, fmt="checkpoint")["written_bytes"]
+    assert size == full.tell()
+    stream = io.BytesIO()
+    with pytest.raises(MemoryError, match="max_bytes"):
+        sim.export(stream, fmt="checkpoint", max_bytes=size - 1)
+    assert stream.tell() == 0
+    sim.export(stream, fmt="checkpoint", max_bytes=size)
+    assert stream.tell() == size
+    stream.seek(0)
+    loaded = load_simulation_checkpoint(stream)
+    np.testing.assert_array_equal(loaded.prng_key, sim.checkpoint().prng_key)

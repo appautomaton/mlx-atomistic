@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import tempfile
 from pathlib import Path
@@ -10,7 +9,7 @@ from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
-from mlx_atomistic._session.npz import needs_cell_history, write_npz
+from mlx_atomistic._session.npz import needs_cell_history, write_archive, write_npz
 from mlx_atomistic._session.retention import (
     BoundedDiagnosticSummary,
     BoundedFrameStore,
@@ -34,61 +33,6 @@ def _cell_from_matrix(matrix: np.ndarray) -> Cell | None:
     if np.allclose(arr, np.diag(np.diag(arr)), atol=1e-6):
         return Cell.orthorhombic(np.diag(arr))
     return Cell.triclinic(arr)
-
-
-class _BudgetedBytesIO(io.BytesIO):
-    """In-memory binary buffer enforcing a hard maximum byte limit during writes."""
-
-    def __init__(self, *, max_bytes: int | None, fmt: str) -> None:
-        super().__init__()
-        self._max_bytes = max_bytes
-        self._fmt = fmt
-        self._max_end = 0
-
-    def write(self, b) -> int:
-        pos = self.tell()
-        end = pos + len(b)
-        if self._max_bytes is not None and end > self._max_bytes:
-            msg = (
-                f"{self._fmt} export exceeded hard max_bytes budget "
-                f"({end:,} > {self._max_bytes:,} bytes)"
-            )
-            raise MemoryError(msg)
-        written = super().write(b)
-        if end > self._max_end:
-            self._max_end = end
-        return written
-
-    @property
-    def actual_bytes(self) -> int:
-        return self._max_end
-
-
-def _commit_binary_payload(target: str | Path | BinaryIO, buf: _BudgetedBytesIO) -> int:
-    data = buf.getbuffer()
-    n_bytes = len(data)
-    if hasattr(target, "write"):
-        target.write(data)
-        return n_bytes
-    path = Path(target)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.tmp-",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(data)
-            handle.flush()
-        tmp_path.replace(path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-    return n_bytes
 
 
 def export_dcd(
@@ -252,7 +196,6 @@ def export_checkpoint(
         has_neighbor_ref=checkpoint.neighbor_reference_positions.size > 0,
         metadata_bytes=meta_bytes,
     )
-    estimate.check_budget(max_bytes)
 
     cell = None
     if checkpoint.cell is not None:
@@ -280,13 +223,12 @@ def export_checkpoint(
         "prng_key": checkpoint.prng_key,
         "steering": checkpoint.steering or None,
     }
-    if max_bytes is None:
-        save_simulation_checkpoint(target, checkpoint.state(), **kwargs)
-        written_bytes: int | None = None
-    else:
-        staging = _BudgetedBytesIO(max_bytes=max_bytes, fmt="checkpoint")
-        save_simulation_checkpoint(staging, checkpoint.state(), **kwargs)
-        written_bytes = _commit_binary_payload(target, staging)
+    state = checkpoint.state()
+    written_bytes = write_archive(
+        target,
+        lambda writer: save_simulation_checkpoint(writer, state, **kwargs),
+        max_bytes=max_bytes,
+    )
 
     return {
         "format": "checkpoint",

@@ -52,7 +52,7 @@ from mlx_atomistic.prep.io import (
     write_view_pdb,
 )
 from mlx_atomistic.prep.runner import (
-    _check_trajectory_output_budget,
+    _preflight_trajectory_outputs,
     _pressure_atm_to_internal,
     _production_neighbor_manager,
     _protected_prepared_inputs,
@@ -314,8 +314,9 @@ def run_staged_protocol(
         ),
         reserved_dirs=staged_reserved_dirs or None,
     )
+    npz_budget = None
     if max_trajectory_bytes is not None and (npz_out is not None or dcd_out is not None):
-        _check_trajectory_output_budget(
+        npz_budget = _preflight_trajectory_outputs(
             max_trajectory_bytes=max_trajectory_bytes,
             n_atoms=prepared_system.atom_count,
             start_step=0,
@@ -612,6 +613,7 @@ def run_staged_protocol(
             prod_res = run_mlx(
                 current_prepared,
                 out=npz_out,
+                max_trajectory_bytes=npz_budget,
                 retain_sampled_frames=effective_retain_frames,
                 retain_diagnostics=effective_retain_diagnostics,
                 steps=config.production_steps,
