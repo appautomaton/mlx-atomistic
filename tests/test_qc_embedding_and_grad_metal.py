@@ -312,6 +312,53 @@ def test_embedding_and_grad_auto_routing(monkeypatch: pytest.MonkeyPatch) -> Non
         resolve_grad_backend("metal", n_ao=10, n_aux=10)
 
 
+def test_vacuum_embedding_validates_device_even_for_an_empty_field(monkeypatch):
+    system = _sys_from_atoms(_H2O_ANGSTROM)
+    basis = load_basis(system, "sto-3g")
+    vacuum = build_ri_integrals(system, basis, eri_backend="cpu")
+    empty = PointChargeField(np.empty((0, 3)), np.empty(0))
+    with pytest.raises(ValueError, match="backend"):
+        vacuum.with_point_charges(system, basis, empty, backend="invalid")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Metal"):
+        vacuum.with_point_charges(system, basis, empty, backend="metal")
+
+
+@pytest.mark.gpu
+def test_fixed_geometry_embedding_dispatches_real_metal_chunks(monkeypatch):
+    """Straddle the 64-charge threshold with whole waters on a Metal default device."""
+    system = _sys_from_atoms(_H2O_ANGSTROM)
+    basis = load_basis(system, "sto-3g")
+    vacuum = build_ri_integrals(system, basis, eri_backend="cpu")
+    small = _make_neutral_water_shell_field(21)
+    large = _make_neutral_water_shell_field(22)
+    calls = []
+    evaluate = _emb_metal_mod._eval_r_hat_sum_metal
+
+    def observe(*args, **kwargs):
+        value = evaluate(*args, **kwargs)
+        calls.append(mx.default_device().type)
+        return value
+
+    monkeypatch.setattr(_emb_metal_mod, "_eval_r_hat_sum_metal", observe)
+    with metal_device(monkeypatch):
+        large_cpu = vacuum.with_point_charges(system, basis, large)
+        small_cpu = vacuum.with_point_charges(system, basis, small, backend="auto")
+        assert calls == []
+        for field, mode, expected in ((large, "auto", large_cpu), (small, "metal", small_cpu)):
+            calls.clear()
+            got = vacuum.with_point_charges(system, basis, field, backend=mode)
+            assert calls and all(device == mx.DeviceType.gpu for device in calls)
+            assert got.b_tensor is vacuum.b_tensor
+            assert got.nuclear_repulsion_energy == expected.nuclear_repulsion_energy
+            np.testing.assert_allclose(
+                got.nuclear - vacuum.nuclear,
+                expected.nuclear - vacuum.nuclear,
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+
 def test_grad_and_force_term_eri_option_validation_and_forwarding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
