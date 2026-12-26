@@ -34,6 +34,20 @@ access to each other's arrays.
 | Continue a paused calculation | Restore a compatible accepted state, including the iteration cursor and required solver history. Reject stale or incomplete state. |
 | Export or recover | Write only requested outputs, recovery checkpoints or scientific evidence. Exporting a snapshot must leave the running calculation unchanged. |
 
+Use the smallest handoff that preserves the required state.
+
+| Next action | Entry point | Check before proceeding |
+| --- | --- | --- |
+| Inspect and advance MD | [`sim.inspect()` and `sim.run(steps)`](production-md.md#interactive-in-memory-simulation-runtime) | Keep the same live session. Check the current step and time. |
+| Analyze samples in a child process | [`sim.attach_sink(ring)`](md-shared-memory.md) | Pass the reader its anonymous pipes at launch. Finish all array use before acknowledging the sample. Only the simulation owner advances the integrator. |
+| Resume periodic PBE | `run_periodic_scf(..., continue_from=result.continuation)` | Require a paused result and the same process and calculation inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
+| Change a molecular embedding field | `vacuum.with_point_charges(system, basis, field)` | Keep the quantum geometry, electron count and bases fixed. Solve the electronic state for each field. |
+
+When adding a consumer, check that observing or exporting leaves the next
+scientific result unchanged. Compare continuations with uninterrupted runs
+and reused calculations with independent builds. Check copies, retained
+bytes and calls to expensive kernels as well as numerical agreement.
+
 Account for simultaneously live arrays, scratch space and retained samples.
 Count shared storage once. Keep observation frequency independent of disk
 publication. A memory limit must never trigger an implicit spill to files,

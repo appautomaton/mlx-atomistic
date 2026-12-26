@@ -46,6 +46,10 @@ Keep each solver's state in the process that owns it. Use the
 [runtime boundaries](./runtime-boundaries.md#calculation-state-and-outputs)
 to distinguish reuse, continuation and durable recovery.
 
+- **Molecular dynamics.** Use a [live session](production-md.md#interactive-in-memory-simulation-runtime)
+  for decisions between segments. Use [shared samples](md-shared-memory.md)
+  only for independent observers. Check that adding readers leaves the
+  trajectory and random streams unchanged and adds no frame copies.
 - **Molecular QC.** On a fixed frame, vary the embedding field without
   rebuilding the density-fitting factors. Verify state assignments and
   gradients against independent builds before extending reuse to other

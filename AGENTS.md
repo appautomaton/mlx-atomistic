@@ -65,6 +65,10 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   `uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py`
   before pushing doc or API changes.
 
+For RAM handoffs across MD, periodic DFT and molecular QC, follow the
+[calculation state and output contract](docs/runtime-boundaries.md#calculation-state-and-outputs).
+Distinguish resuming a solver, reusing immutable inputs and observing samples.
+
 ## MD handoff between decisions
 
 For an interactive MD run, use one persistent Python process and keep the
