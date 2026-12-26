@@ -70,6 +70,8 @@ def _moments() -> dict[str, _Moments]:
 class BoundedDiagnosticSummary:
     """Accumulate all diagnostic events while keeping only bounded recent rows and means."""
 
+    _needs_energy_by_term = False
+
     def __init__(
         self,
         *,

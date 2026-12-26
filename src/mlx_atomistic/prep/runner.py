@@ -9,11 +9,12 @@ import os
 import time
 from collections.abc import Mapping
 from contextlib import ExitStack
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TextIO
 
 import mlx.core as mx
 import numpy as np
@@ -1646,11 +1647,17 @@ def _protected_prepared_inputs(
     return protected
 
 
+# Only the CLI installs a stream. A staged run announces the combined plan
+# before preparation and consumes the notice before calling the production runner.
+_trajectory_notice: ContextVar[TextIO | None] = ContextVar("trajectory_notice", default=None)
+
+
 def _preflight_trajectory_outputs(
     *,
     n_atoms: int,
     steps: int,
     sample_interval: int,
+    diagnostic_interval: int,
     start_step: int,
     has_cell: bool,
     dcd_requested: bool,
@@ -1659,16 +1666,16 @@ def _preflight_trajectory_outputs(
 ) -> int | None:
     """Check planned output size and reserve the exact DCD bytes before NPZ export."""
 
-    if max_trajectory_bytes is None:
+    notice = _trajectory_notice.get()
+    if max_trajectory_bytes is None and notice is None:
         return None
-    if (
+    if max_trajectory_bytes is not None and (
         isinstance(max_trajectory_bytes, bool)
         or not isinstance(max_trajectory_bytes, (int, np.integer))
         or int(max_trajectory_bytes) < 0
     ):
         msg = "max_trajectory_bytes must be a non-negative integer"
         raise ValueError(msg)
-    limit = int(max_trajectory_bytes)
     n_frames = planned_sample_count(
         start_step,
         steps,
@@ -1684,17 +1691,39 @@ def _preflight_trajectory_outputs(
             n_frames=n_frames,
             has_cell=has_cell,
         ).estimated_bytes
-    total_bytes = dcd_bytes
+    npz_bytes = 0
     if npz_requested:
-        total_bytes += estimate_export_bytes(
+        npz_bytes = estimate_export_bytes(
             "npz",
             n_atoms=n_atoms,
             n_frames=n_frames,
             has_cell=has_cell,
             include_velocities=True,
-            n_diagnostics=n_frames,
+            n_diagnostics=planned_sample_count(
+                start_step, steps, diagnostic_interval, include_initial=True, include_final=True
+            ),
             variable_cell=has_cell,
         ).estimated_bytes
+    if notice is not None:
+        parts = []
+        if dcd_requested:
+            parts.append(f"DCD {dcd_bytes:,} bytes (positions)")
+        if npz_requested:
+            parts.append(
+                f"NPZ ~{npz_bytes:,} bytes before compression "
+                "(positions, velocities and diagnostics)"
+            )
+        print(
+            f"Trajectory: {n_frames:,} frames x {n_atoms:,} atoms, "
+            f"sample interval {sample_interval} steps. " + " + ".join(parts),
+            file=notice,
+            flush=True,
+        )
+        _trajectory_notice.set(None)
+    if max_trajectory_bytes is None:
+        return None
+    total_bytes = dcd_bytes + npz_bytes
+    limit = int(max_trajectory_bytes)
     if total_bytes > limit:
         msg = (
             f"planned trajectory export needs approximately {total_bytes:,} bytes "
@@ -2073,6 +2102,7 @@ def run_mlx(
             steps=steps,
             sample_interval=sample_interval,
             start_step=initial_step,
+            diagnostic_interval=diagnostic_interval,
             has_cell=run_cell is not None,
             dcd_requested=dcd_out is not None,
             npz_requested=effective_out is not None,
@@ -3439,6 +3469,7 @@ def run_steered_mlx(
             start_step=0,
             steps=steps,
             sample_interval=sample_interval,
+            diagnostic_interval=diagnostic_interval,
             has_cell=system.cell is not None,
             dcd_requested=False,
             npz_requested=True,

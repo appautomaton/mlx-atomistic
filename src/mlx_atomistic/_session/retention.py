@@ -399,6 +399,8 @@ class BoundedFrameStore:
     The ring and decimation policies each use one fixed-capacity allocation.
     """
 
+    _needs_energy_by_term = False
+
     def __init__(
         self,
         *,

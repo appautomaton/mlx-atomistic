@@ -94,6 +94,10 @@ point. Only an explicitly exported checkpoint can survive process exit.
   retained host NumPy frames would exceed the declared byte budget.
 - `RetentionPolicy.ring(max_bytes=...)` retains the latest chronological frames
   within the byte budget.
+- `RetentionPolicy.decimate(max_bytes=...)` keeps the first sample and doubles
+  the stride through sample events whenever the buffer fills. It needs space
+  for two frames. This changes only the retained history. The integrator and
+  attached reporters keep their original cadence.
 - `sim.estimate_export_bytes(fmt)` reports estimated payload bytes before
   exporting, and `sim.export(target, fmt=..., max_bytes=...)` writes DCD,
   compressed streaming NPZ, cold checkpoints, or JSON summaries only to an
@@ -111,6 +115,53 @@ Frames that were never retained or have been overwritten cannot be exported.
 The retention budget covers frame storage. An export limit applies to the
 encoded output. A capped NPZ export measures compressed bytes before opening
 the destination, which takes an additional compression pass.
+
+With decimation, `sample_event_stride` counts sample events, including any
+requested off-grid final samples. NPZ preserves the actual steps and times.
+DCD requires equally spaced steps and rejects an irregular series before
+opening a file. Velocities are retained only with `retain_velocities=True`.
+
+When you request `--out` or `--dcd-out`, the CLI prints one estimate to standard
+error before opening any output. It shows the sample interval, frame and atom
+counts, exact DCD bytes, and estimated NPZ bytes before compression for the
+requested formats. Standard output remains valid JSON with `--json`. Use
+`--max-trajectory-bytes` to reject an oversized plan before the run.
+
+### Review a long run without retaining its trajectory
+
+The scalar summary uses online means and sample variances across all observed
+diagnostics. Each field counts finite measurements separately. An unmeasured
+pressure has count zero, while measured zero pressure is a valid observation.
+
+```python
+from mlx_atomistic import RetentionPolicy
+from mlx_atomistic.prep import simulation_from_prepared, synthetic_prepared_system
+
+sim = simulation_from_prepared(
+    synthetic_prepared_system(), temperature=1.0, diagnostic_interval=1,
+    retention=RetentionPolicy.none(max_diagnostic_records=8, diagnostic_block_size=4),
+)
+sim.run(7)
+sim.run(6)
+energy = sim.diagnostics.summary()["stats"]["total_energy"]
+print(energy["mean"], energy["sample_variance"])
+print(sim.diagnostics.block_means())
+print(sim.memory_usage())
+```
+
+A block spans four diagnostic events here and can cross a segment boundary.
+The last eight individual observations and the last eight complete block means
+are kept independently. Set `max_diagnostic_records=0` to keep just the latest
+observation and aggregate statistics. A checkpoint restores integration state.
+A new session starts fresh histories and statistics.
+
+For a boundary check, pass `max_working_set_bytes` to `sim.run`. It counts
+process-wide MLX active and cached bytes plus this session's projected NumPy
+frame allocation, including unused capacity. The first check precedes frame
+allocation. Subsequent checks occur at most `evaluation_interval` steps apart.
+On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
+from the last committed step. The sampled peak excludes temporary allocations
+between checks, other host allocations and OS swap.
 
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.
