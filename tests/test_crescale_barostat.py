@@ -752,3 +752,65 @@ def test_crescale_triclinic_membrane_anisotropic_and_constraint_molecule_guards(
         rx = final_H[0, 0] / float(H_tri[0, 0])
         ry = final_H[1, 1] / float(H_tri[1, 1])
         assert rx == pytest.approx(ry, rel=1e-5, abs=1e-5)
+
+
+@pytest.mark.parametrize("barostat", [None, CRescaleBarostat(interval=1)])
+def test_session_uses_full_analytic_pressure_when_supported(monkeypatch, barostat):
+    import mlx_atomistic.md as md
+    from mlx_atomistic.simulation import Simulation
+
+    cell = Cell.cubic(8.5)
+    pos, vel, masses, term = _small_nonbonded_fluid(cell=cell, n_grid=2, use_pme=True)
+    observed = []
+
+    def record(event):
+        if event.event_type == "diagnostic":
+            observed.append(np.asarray(event.virial_tensor))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected finite difference pressure oracle")
+
+    monkeypatch.setattr(md, "finite_difference_configurational_virial_oracle", forbidden)
+    session = Simulation(
+        pos, vel, masses=masses, cell=cell, force_terms=term,
+        thermostat=LangevinThermostat(temperature=1.0, seed=11),
+        barostat=barostat, sample_interval=1, pressure_diagnostics=True,
+    )
+    session.run(1, reporters=(record,))
+    assert len(observed) == 2
+    expected = term.bind_pme_plan(cell).analytic_virial_tensor(
+        mx.array(pos), cell=cell, pairs=None, masses=mx.array(masses), molecule_ids=None
+    )
+    np.testing.assert_allclose(observed[0], np.asarray(expected), atol=1e-5, rtol=1e-5)
+    assert np.any(np.abs(np.triu(observed[0], 1)) > 1e-7)
+
+
+def test_crescale_rebinds_one_tiled_pipeline_across_cell_changes(monkeypatch):
+    import mlx_atomistic.md as md
+
+    cell = Cell.cubic(8.5)
+    pos, vel, masses, term = _small_nonbonded_fluid(cell=cell, n_grid=2, use_pme=False)
+    pos[1] = pos[0] + np.asarray([1.2, 0.1, 0.1], dtype=np.float32)
+    manager = NeighborListManager(cell, cutoff=3.0, skin=0.3, backend="mlx_cell_tiles")
+    builds = []
+    prepare = md._PreparedForcePipeline.prepare
+
+    def count(*args, **kwargs):
+        builds.append(kwargs["cell"])
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(md._PreparedForcePipeline, "prepare", staticmethod(count))
+    result = simulate_npt(
+        pos, vel, masses=masses, cell=cell, force_terms=(term,),
+        neighbor_manager=manager,
+        config=SimulationConfig(dt=0.001, steps=2, sample_interval=2, diagnostic_interval=2),
+        thermostat=LangevinThermostat(seed=11),
+        barostat=CRescaleBarostat(interval=1, seed=17),
+    )
+    assert result.barostat_attempts == 2
+    assert manager.cell is result.final_cell
+    assert manager.neighbor_list.tiles is not None
+    assert builds == [cell]
+    _, expected = term.energy_forces(result.final_state.positions, cell=result.final_cell)
+    assert float(mx.max(mx.abs(expected))) > 0.01
+    np.testing.assert_allclose(result.final_state.forces, expected, atol=1e-6, rtol=1e-5)

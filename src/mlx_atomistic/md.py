@@ -1737,6 +1737,7 @@ def _evaluate_energy_forces_for_neighbor_list(
     virtual_sites: VirtualSiteManager | None = None,
     need_energy: bool = True,
     need_forces: bool = True,
+    prepared_pipeline: _PreparedForcePipeline | None = None,
 ) -> tuple[mx.array | None, mx.array | None]:
     """Evaluate potential energy and optional forces without forcing pair materialization."""
 
@@ -1755,7 +1756,8 @@ def _evaluate_energy_forces_for_neighbor_list(
                 ),
             )
         if neighbor_list.interaction32 is not None or neighbor_list.tiles is not None:
-            binding = _PreparedForcePipeline.prepare(
+            binding = _reuse_or_prepare_force_pipeline(
+                prepared_pipeline,
                 force_terms,
                 cell=cell,
                 virtual_sites=virtual_sites,
@@ -5747,6 +5749,7 @@ def _simulate_npt(
                     virtual_sites=config.virtual_sites,
                     molecule_ids=molecule_labels,
                     barostat_topology=barostat_topology,
+                    prepared_pipeline=live_prepared_pipeline,
                 )
             else:
                 (
@@ -7266,6 +7269,7 @@ def _apply_crescale_barostat_step(
     virtual_sites: VirtualSiteManager | None = None,
     molecule_ids: object | None = None,
     barostat_topology: _PreparedBarostatTopology | None = None,
+    prepared_pipeline: _PreparedForcePipeline | None = None,
 ) -> tuple[
     SimulationState,
     Cell,
@@ -7407,8 +7411,7 @@ def _apply_crescale_barostat_step(
             new_eval_positions,
             new_cell,
         )
-        neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
-        new_neighbor_list = neighbor_manager.neighbor_list
+        new_neighbor_list = candidate_neighbor_manager.neighbor_list
     else:
         new_neighbor_list = None
     _, new_forces = _evaluate_energy_forces_for_neighbor_list(
@@ -7419,9 +7422,12 @@ def _apply_crescale_barostat_step(
         virtual_sites=virtual_sites,
         need_energy=False,
         need_forces=True,
+        prepared_pipeline=prepared_pipeline,
     )
     assert new_forces is not None
     mx.eval(new_positions, new_velocities, new_forces, constraint_error)
+    if neighbor_manager is not None:
+        neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
     proposal = BarostatProposal(
         scale_factors=scale_factors,
         axis=None,
