@@ -64,6 +64,7 @@ BASELINE_CROSSING_TESTS: frozenset[str] = frozenset(
         "tests/test_ozaki_precision.py",
         "tests/test_paired_variants.py",
         "tests/test_runtime_boundaries.py",
+        "tests/test_session_model_contracts.py",
         "tests/test_site_docs.py",
         "tests/test_wave_e_gpu_residency.py",
         "tests/test_resp1_gates.py",
@@ -77,6 +78,7 @@ REQUIRED_CROSSING_TESTS: frozenset[str] = BASELINE_CROSSING_TESTS | {SELECTOR_CO
 REVIEWED_APP_CONSUMERS: frozenset[str] = frozenset(
     {
         "src/mlx_atomistic/__init__.py",
+        "src/mlx_atomistic/_session/model_contracts.py",
         "src/mlx_atomistic/mlmm.py",
         "src/mlx_atomistic/prep/builder/_molecules.py",
         "src/mlx_atomistic/prep/paired_variants.py",
