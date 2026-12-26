@@ -25,6 +25,51 @@ Use all electrons for RHF. Reserve the 19 frozen core orbitals for later
 correlated or excited-state comparisons. Never combine the vacuum record
 with MM charges from another geometry.
 
+The [PySCF reference tests](../tests/test_qc_excited_states.py) compare
+ADC(2) excitation energies on small molecules including water and
+formaldehyde. Before interpreting a chromophore shift, match the geometry,
+point charges, orbital and auxiliary bases, frozen core, spin and state
+character in an independent calculation. A passing vacuum RHF check leaves
+that comparison open.
+
+## Check the prepared pocket
+
+Inspect the same atom selection before and after relaxation. Use the
+in-memory `PreparedSystem` for each stage. The radius is a diagnostic choice,
+not a binding criterion. Retain any experimentally supported bound ions.
+
+```python
+import numpy as np
+from mlx_atomistic.prep import audit_pocket_environment
+
+anchors = np.flatnonzero(
+    (prepared.chain_ids == "A")
+    & (prepared.residue_ids == 66)
+    & (prepared.residue_names == "CR2")
+)
+report = audit_pocket_environment(prepared, anchors, radius_angstrom=8.0)
+contacts = [ion for ion in report["ions"] if ion["near_pocket"]]
+```
+
+`historical-frozen` In the 39,710-atom prepared input (SHA-256 prefixes
+`c510217284e6` for metadata and `6156ba76fdc6` for arrays), Na⁺ indices
+39649 and 39664 were 5.20 and 2.99 Å from the nearest CR2 atoms, respectively.
+Indices are zero-based, and the 29 anchors include hydrogen. Within 8 Å of
+each ion there were 107 and 92 receptor heavy atoms. The largest count for
+any other ion was 39. These are pre-production coordinates. The original
+placement log is unavailable, so the initial sites and spectral effect
+remain unresolved.
+
+New native solvations record the seed, solute translation, replaced water
+candidate, initial ion coordinates and the distance limits applied at
+placement. The nearest input atom may belong to a retained water or ion.
+The candidate index refers to the filtered solvent pool, not a crystal water
+ID. The `ionic_strength_m` input is a target. Check the actual ion counts,
+including counterions. Compare water oxygen locations with the aligned crystal
+structure. Inspect explicit polar hydrogens and confirm the protonation
+model independently. Record the actual salts and concentrations before
+assigning a buffer label.
+
 ## Historical calculations
 
 `historical-frozen` The exploratory 7PNN runs on an MD snapshot used a

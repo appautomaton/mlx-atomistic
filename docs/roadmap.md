@@ -14,6 +14,7 @@ for the scientific comparisons. Proposed criteria below are `project-derived`.
 | --- | --- |
 | Compare the capped 7PNN chromophore (Q0) with PySCF | Solve both codes on the [same unrelaxed 31-atom input](../tests/fixtures/qc/README.md#mvenus_q0_7pnnjson). Require converged density-fitted RHF, total energies within `1e-8` Ha and occupied orbital energies within `1e-6` Ha. Retain the inputs, settings and signed differences. |
 | Fit the optical decay | Fit resolved pump-off traces at several secondary intensities. Inspect residual curvature and report the uncertainty on the zero-intensity rate. Keep one measured intensity hidden. |
+| Qualify the prepared protein | [Inspect the pocket](./mvenus-validation.md#check-the-prepared-pocket) before and after relaxation. Resolve two sodium contacts in the historical input. Document the origin of waters and ions, protonation choices, buffer composition and charge balance. |
 | Isolate the effect of embedding | Change only the MM charge selection on one frame. Match the same excited state and document the selected atoms, total charge and energy change before varying the quantum region. |
 | Verify CI test selection | Compare proposed and actual coverage on eligible and broad pull requests. Check for missed cross-module failures on main before enabling narrower runs. Keep [broad fallback](./testing.md) for uncertain inputs. |
 

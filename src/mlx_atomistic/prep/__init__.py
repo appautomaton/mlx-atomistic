@@ -98,6 +98,7 @@ if TYPE_CHECKING:
         extract_nested_qm_regions,
         parse_point_mutation,
     )
+    from mlx_atomistic.prep.pocket_audit import audit_pocket_environment
     from mlx_atomistic.prep.prepare import (
         MissingPrepDependencyError,
         ProductionPrepNotImplementedError,
@@ -241,6 +242,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.prep.paired_variants",
         "audit_chromophore_linkages",
     ),
+    "audit_pocket_environment": ("mlx_atomistic.prep.pocket_audit", "audit_pocket_environment"),
     "bioemu2_sample_to_structure": (
         "mlx_atomistic.prep.builder",
         "bioemu2_sample_to_structure",
@@ -429,6 +431,7 @@ __all__ = [
     "apply_hydrogen_mass_repartitioning",
     "attempt_gpcrmd_prepared_artifact_import",
     "audit_chromophore_linkages",
+    "audit_pocket_environment",
     "bioemu2_sample_to_structure",
     "build_charmm_psf_mass_prelude",
     "build_covalent_mlmm_system",

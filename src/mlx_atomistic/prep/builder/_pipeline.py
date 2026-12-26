@@ -219,6 +219,8 @@ def prepare_pdb(
     )
 
     source_meta = dict(prepared.metadata.source)
+    if solvate:
+        source_meta["solvation"] = built.metadata["solvation"]
     source_meta["builder_summary"] = {
         "removed_altlocs": cleaned.removed_altlocs,
         "kept_waters": cleaned.kept_waters,

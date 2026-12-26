@@ -497,6 +497,9 @@ def test_native_ff14sb_solvated_pme_and_cpu_md(tmp_path: Path) -> None:
     )
 
     assert prepared.atom_count > 500
+    solvation = prepared.metadata.source["solvation"]
+    assert solvation["seed"] == 7
+    assert len(solvation["ion_placements"]) == np.count_nonzero(prepared.ion_mask)
     assert np.any(prepared.water_mask)
     assert np.any(prepared.ion_mask)
     assert abs(float(np.sum(prepared.charges))) < 1e-4
@@ -883,6 +886,19 @@ def test_solvate_and_ionize_box_shapes_and_clearances() -> None:
 
     # Two ASP residues give net charge -2 -> exactly 2 more NA than CL.
     assert ion_names.count("NA") - ion_names.count("CL") == 2
+    trace = solv.metadata["solvation"]
+    assert trace["seed"] == 42
+    placements = trace["ion_placements"]
+    assert [item["ion"] for item in placements] == ion_names
+    assert len({item["water_candidate_index"] for item in placements}) == len(ion_names)
+    for row in placements:
+        delta = solute_arr - np.asarray(row["initial_position_angstrom"])
+        delta -= np.round(delta / box) * box
+        distances = np.linalg.norm(delta, axis=1)
+        actual = float(np.min(distances))
+        assert row["nearest_input_atom_angstrom"] == pytest.approx(actual)
+        assert distances[row["nearest_input_atom_index"]] == pytest.approx(actual)
+        assert actual >= row["input_atom_cutoff_angstrom"]
 
 
 def test_prepare_molecule_from_file_formats_and_conversions(tmp_path: Path) -> None:
