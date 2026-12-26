@@ -1,6 +1,6 @@
 """Internal modular building blocks for the interactive Simulation runtime."""
 
-from mlx_atomistic._session.carry import NVTHotCarry
+from mlx_atomistic._session.carry import NPTHotCarry, NVTHotCarry, SteeredHotCarry
 from mlx_atomistic._session.retention import (
     BoundedDiagnosticSummary,
     BoundedFrameStore,
@@ -21,8 +21,10 @@ __all__ = [
     "BoundedDiagnosticSummary",
     "BoundedFrameStore",
     "ExportEstimate",
+    "NPTHotCarry",
     "NVTHotCarry",
     "RetentionPolicy",
+    "SteeredHotCarry",
     "estimate_export_bytes",
     "export_checkpoint",
     "export_dcd",

@@ -28,11 +28,21 @@ from mlx_atomistic.force_evaluation import (
 )
 from mlx_atomistic.md import (
     LangevinThermostat,
+    ReporterEvent,
+    RuntimeReporter,
     SimulationConfig,
     SimulationState,
     _advance_prng_key,
+    _array_or_empty,
     _constrained_position_step,
+    _flush_reporters,
     _is_diagnostic_step,
+    _normalize_reporters,
+    _notify_reporters,
+    _record_diagnostic_value,
+    _stack_or_empty,
+    _thermostat_metadata,
+    _validate_neighbor_manager_cell,
     _zero_constraint_error,
 )
 from mlx_atomistic.neighbors import NeighborListManager
@@ -423,6 +433,19 @@ class SteeredNVTResult:
     target_temperature: float
 
 
+@dataclass
+class _SteeredSegmentCarry:
+    """Carry live steered-NVT PRNG state, protocol progress, and boundary scalars."""
+
+    prng_key: mx.array | None = None
+    rng_step_offset: int | None = None
+    accumulated_work: mx.array | None = None
+    previous_target: float | None = None
+    protocol_time: float = 0.0
+    boundary_constraint_error: mx.array | None = None
+    last_diagnostic_step: int | None = None
+
+
 def simulate_steered_nvt(
     positions,
     velocities,
@@ -443,10 +466,61 @@ def simulate_steered_nvt(
 ) -> SteeredNVTResult:
     """Run Langevin NVT while steering a ligand COM projection."""
 
+    return _simulate_steered_nvt(
+        positions,
+        velocities,
+        masses=masses,
+        ligand_indices=ligand_indices,
+        direction=direction,
+        target_start=target_start,
+        target_velocity=target_velocity,
+        k=k,
+        reference_indices=reference_indices,
+        cell=cell,
+        force_terms=force_terms,
+        neighbor_manager=neighbor_manager,
+        config=config,
+        thermostat=thermostat,
+        constraints=constraints,
+    )
+
+
+def _simulate_steered_nvt(
+    positions,
+    velocities,
+    *,
+    masses=None,
+    ligand_indices,
+    direction,
+    target_start: float,
+    target_velocity: float,
+    k: float,
+    reference_indices: Sequence[int] | None = None,
+    cell: Cell | None = None,
+    force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...] | None = None,
+    neighbor_manager: NeighborListManager | None = None,
+    config: SimulationConfig | None = None,
+    thermostat: LangevinThermostat | None = None,
+    constraints: DistanceConstraints | None = None,
+    reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
+    initial_forces: mx.array | None = None,
+    initial_constraint_error: mx.array | None = None,
+    resumed_boundary: bool = False,
+    record_initial_frame: bool = True,
+    record_final_frame_always: bool = True,
+    retain_sampled_frames: bool | None = None,
+    retain_diagnostics: bool | None = None,
+    segment_carry: _SteeredSegmentCarry | None = None,
+) -> SteeredNVTResult:
+    """Run steered Langevin NVT with optional hot continuation and streaming reporters."""
+
     if config is None:
         config = SimulationConfig()
     if thermostat is None:
         thermostat = LangevinThermostat()
+    if not isinstance(thermostat, LangevinThermostat):
+        msg = "steered NVT requires a LangevinThermostat"
+        raise TypeError(msg)
     if force_terms is None:
         msg = "force_terms are required for steered NVT"
         raise ValueError(msg)
@@ -455,36 +529,79 @@ def simulate_steered_nvt(
         raise ValueError(msg)
     base_terms = _as_force_terms(force_terms)
     named_base_terms = _named_force_terms(base_terms)
+    reporters_tuple = _normalize_reporters(reporters)
+    keep_samples = (
+        bool(config.retain_sampled_frames)
+        if retain_sampled_frames is None
+        else bool(retain_sampled_frames)
+    )
+    keep_diagnostics = (
+        bool(config.retain_diagnostics)
+        if retain_diagnostics is None
+        else bool(retain_diagnostics)
+    )
 
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
     masses = as_mx_array([1.0] * positions.shape[0]) if masses is None else as_mx_array(masses)
+    protocol_time = 0.0 if segment_carry is None else float(segment_carry.protocol_time)
+    initial_target = float(target_start + target_velocity * protocol_time)
     bias = _bias(
         ligand_indices,
         direction,
-        target_start,
+        initial_target,
         k,
         masses,
         reference_indices=reference_indices,
     )
-    constraint_error = _zero_constraint_error(positions)
-    if constraints is not None:
+    reuse_boundary = not record_initial_frame
+    if initial_constraint_error is not None:
+        constraint_error = initial_constraint_error
+    else:
+        constraint_error = _zero_constraint_error(positions)
+    if constraints is not None and resumed_boundary:
+        constraint_error = constraints.max_error(positions, cell)
+    elif constraints is not None and not reuse_boundary:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
     temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
 
-    neighbor_list = neighbor_manager.update(positions) if neighbor_manager is not None else None
+    if neighbor_manager is None:
+        neighbor_list = None
+    elif (
+        reuse_boundary or (resumed_boundary and initial_forces is not None)
+    ) and neighbor_manager.neighbor_list is not None:
+        _validate_neighbor_manager_cell(neighbor_manager, cell)
+        neighbor_list = neighbor_manager.neighbor_list
+    else:
+        neighbor_list = neighbor_manager.update(positions)
     pairs = None if neighbor_list is None else neighbor_list.pairs
     pair_count = _dense_pair_count(positions) if neighbor_list is None else neighbor_list.pair_count
     rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
 
-    potential_energy, forces, energy_by_term = _energy_forces_with_bias_by_term(
-        positions,
-        named_base_terms,
-        bias,
-        cell=cell,
-        pairs=pairs,
-    )
+    if not record_initial_frame:
+        potential_energy = None
+        if initial_forces is not None:
+            forces = as_mx_array(initial_forces)
+        else:
+            potential_energy, forces = _energy_forces_with_bias(
+                positions,
+                base_terms,
+                bias,
+                cell=cell,
+                pairs=pairs,
+            )
+        energy_by_term: dict[str, mx.array] | None = {}
+    else:
+        potential_energy, forces, energy_by_term = _energy_forces_with_bias_by_term(
+            positions,
+            named_base_terms,
+            bias,
+            cell=cell,
+            pairs=pairs,
+        )
+        if resumed_boundary and initial_forces is not None:
+            forces = as_mx_array(initial_forces)
     state = SimulationState(
         positions=positions,
         velocities=velocities,
@@ -494,49 +611,23 @@ def simulate_steered_nvt(
         time=config.initial_time,
     )
 
-    cv = bias.collective_variable(state.positions, cell=cell)
-    bias_energy = bias.potential_energy(state.positions, cell=cell)
-    accumulated_work = cv * 0.0
+    if segment_carry is not None and segment_carry.accumulated_work is not None:
+        accumulated_work = as_mx_array(segment_carry.accumulated_work)
+    else:
+        accumulated_work = mx.array(0.0, dtype=positions.dtype)
 
-    sampled_positions = [state.positions]
-    sampled_velocities = [state.velocities]
-    sampled_steps = [config.initial_step]
-    sampled_times = [config.initial_time]
-    sampled_cv = [cv]
-    sampled_target = [as_mx_array(target_start)]
-    sampled_bias_energy = [bias_energy]
-    sampled_work = [accumulated_work]
-    diagnostic_steps = [config.initial_step]
-    diagnostic_times = [config.initial_time]
-    diagnostic_cv = [cv]
-    diagnostic_target = [as_mx_array(target_start)]
-    diagnostic_bias_energy = [bias_energy]
-    diagnostic_work = [accumulated_work]
-    potential_energies = [potential_energy]
-    potential_energy_by_term = {name: [energy] for name, energy in energy_by_term.items()}
-    kinetic_energies = [
-        kinetic_energy(state.velocities, masses, kinetic_energy_scale=config.kinetic_energy_scale)
-    ]
-    temperatures = [
-        instantaneous_temperature(
-            state.velocities,
-            masses,
-            dof=temperature_dof,
-            kinetic_energy_scale=config.kinetic_energy_scale,
-            boltzmann_constant=config.boltzmann_constant,
-        )
-    ]
-    pair_counts = [pair_count]
-    rebuild_counts = [rebuild_count]
-    constraint_errors = [constraint_error]
+    if segment_carry is not None and segment_carry.rng_step_offset is not None:
+        rng_step_offset = int(segment_carry.rng_step_offset)
+    elif thermostat.rng_step_offset is not None:
+        rng_step_offset = int(thermostat.rng_step_offset)
+    else:
+        rng_step_offset = int(config.initial_step)
 
-    key = _local_prng_key(thermostat.seed)
-    rng_step_offset = (
-        config.initial_step
-        if thermostat.rng_step_offset is None
-        else thermostat.rng_step_offset
-    )
-    key = _advance_prng_key(key, rng_step_offset)
+    if segment_carry is not None and segment_carry.prng_key is not None:
+        key = segment_carry.prng_key
+    else:
+        key = _advance_prng_key(_local_prng_key(thermostat.seed), rng_step_offset)
+
     velocity_decay = exp(-thermostat.friction * config.dt)
     noise_scale = sqrt(
         (1.0 - velocity_decay * velocity_decay)
@@ -544,7 +635,120 @@ def simulate_steered_nvt(
         * config.boltzmann_constant
         / config.kinetic_energy_scale
     )
-    previous_target = target_start
+    previous_target = (
+        initial_target
+        if segment_carry is None or segment_carry.previous_target is None
+        else float(segment_carry.previous_target)
+    )
+    thermostat_metadata = _thermostat_metadata(
+        thermostat,
+        dof=temperature_dof,
+        boltzmann_constant=config.boltzmann_constant,
+        rng_step_offset=rng_step_offset,
+    )
+
+    sampled_positions: list[mx.array] = []
+    sampled_velocities: list[mx.array] = []
+    sampled_steps: list[int] = []
+    sampled_times: list[float] = []
+    sampled_cv: list[mx.array] = []
+    sampled_target: list[mx.array] = []
+    sampled_bias_energy: list[mx.array] = []
+    sampled_work: list[mx.array] = []
+    diagnostic_steps: list[int] = []
+    diagnostic_times: list[float] = []
+    diagnostic_cv: list[mx.array] = []
+    diagnostic_target: list[mx.array] = []
+    diagnostic_bias_energy: list[mx.array] = []
+    diagnostic_work: list[mx.array] = []
+    potential_energies: list[mx.array] = []
+    potential_energy_by_term: dict[str, list[mx.array]] = {}
+    kinetic_energies: list[mx.array] = []
+    temperatures: list[mx.array] = []
+    pair_counts: list[int] = []
+    rebuild_counts: list[int] = []
+    constraint_errors: list[mx.array] = []
+
+    if record_initial_frame:
+        cv = bias.collective_variable(state.positions, cell=cell)
+        bias_energy = bias.potential_energy(state.positions, cell=cell)
+        initial_target_arr = mx.array(initial_target, dtype=positions.dtype)
+        if keep_samples or reporters_tuple:
+            mx.eval(state.positions, state.velocities)
+        if keep_samples:
+            sampled_positions.append(state.positions)
+            sampled_velocities.append(state.velocities)
+            sampled_steps.append(config.initial_step)
+            sampled_times.append(config.initial_time)
+            sampled_cv.append(cv)
+            sampled_target.append(initial_target_arr)
+            sampled_bias_energy.append(bias_energy)
+            sampled_work.append(accumulated_work)
+        _record_diagnostic_value(diagnostic_steps, config.initial_step, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_times, config.initial_time, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_target, initial_target_arr, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
+        assert potential_energy is not None
+        _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
+        if energy_by_term is not None:
+            for name, energy in energy_by_term.items():
+                _record_diagnostic_value(
+                    potential_energy_by_term.setdefault(name, []),
+                    energy,
+                    retain=keep_diagnostics,
+                )
+        init_ke = kinetic_energy(
+            state.velocities,
+            masses,
+            kinetic_energy_scale=config.kinetic_energy_scale,
+        )
+        init_temp = instantaneous_temperature(
+            state.velocities,
+            masses,
+            dof=temperature_dof,
+            kinetic_energy_scale=config.kinetic_energy_scale,
+            boltzmann_constant=config.boltzmann_constant,
+        )
+        _record_diagnostic_value(kinetic_energies, init_ke, retain=keep_diagnostics)
+        _record_diagnostic_value(temperatures, init_temp, retain=keep_diagnostics)
+        _record_diagnostic_value(pair_counts, pair_count, retain=keep_diagnostics)
+        _record_diagnostic_value(rebuild_counts, rebuild_count, retain=keep_diagnostics)
+        _record_diagnostic_value(constraint_errors, constraint_error, retain=keep_diagnostics)
+        if reporters_tuple:
+            _notify_reporters(
+                reporters_tuple,
+                ReporterEvent(
+                    ensemble="steered_nvt",
+                    event_type="sample",
+                    step=config.initial_step,
+                    time=config.initial_time,
+                    state=state,
+                    thermostat=thermostat_metadata,
+                    cell=cell,
+                ),
+            )
+            _notify_reporters(
+                reporters_tuple,
+                ReporterEvent(
+                    ensemble="steered_nvt",
+                    event_type="diagnostic",
+                    step=config.initial_step,
+                    time=config.initial_time,
+                    state=state,
+                    potential_energy=potential_energy,
+                    kinetic_energy=init_ke,
+                    total_energy=potential_energy + init_ke,
+                    temperature=init_temp,
+                    energy_by_term={} if energy_by_term is None else energy_by_term,
+                    pair_count=pair_count,
+                    rebuild_count=rebuild_count,
+                    constraint_max_error=constraint_error,
+                    thermostat=thermostat_metadata,
+                    cell=cell,
+                ),
+            )
 
     for local_step in range(1, config.steps + 1):
         current_step = config.initial_step + local_step
@@ -552,7 +756,7 @@ def simulate_steered_nvt(
         acceleration = config.force_to_acceleration_scale * state.forces / masses[:, None]
         velocities_half = state.velocities + 0.5 * config.dt * acceleration
         next_positions = state.positions + 0.5 * config.dt * velocities_half
-        if cell is not None:
+        if cell is not None and config.wrap_positions:
             next_positions = cell.wrap(next_positions)
 
         keys = mx.random.split(key, 2)
@@ -562,7 +766,7 @@ def simulate_steered_nvt(
         thermostatted_velocities = velocity_decay * velocities_half + thermal_scale * noise
 
         next_positions = next_positions + 0.5 * config.dt * thermostatted_velocities
-        if cell is not None:
+        if cell is not None and config.wrap_positions:
             next_positions = cell.wrap(next_positions)
         constraint_error = _zero_constraint_error(next_positions)
         if constraints is not None:
@@ -587,13 +791,16 @@ def simulate_steered_nvt(
         )
         rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
 
-        target = target_start + target_velocity * (local_step * config.dt)
-        bias = replace(bias, target=float(target))
+        target = float(target_start + target_velocity * (protocol_time + local_step * config.dt))
+        bias = replace(bias, target=target)
+        is_final_local = local_step == config.steps
+        is_recorded_final = record_final_frame_always and is_final_local
         diagnostic_step = _is_diagnostic_step(
             current_step,
             config,
-            final=local_step == config.steps,
+            final=is_recorded_final,
         )
+        sample_step = current_step % config.sample_interval == 0 or is_recorded_final
         if diagnostic_step:
             potential_energy, next_forces, energy_by_term = _energy_forces_with_bias_by_term(
                 next_positions,
@@ -634,76 +841,193 @@ def simulate_steered_nvt(
             step=current_step,
             time=current_time,
         )
+        if reporters_tuple and (sample_step or diagnostic_step):
+            thermostat_metadata = _thermostat_metadata(
+                thermostat,
+                dof=temperature_dof,
+                boltzmann_constant=config.boltzmann_constant,
+                rng_step_offset=rng_step_offset + local_step,
+            )
 
-        if current_step % config.sample_interval == 0 or local_step == config.steps:
-            sampled_positions.append(state.positions)
-            sampled_velocities.append(state.velocities)
-            sampled_steps.append(current_step)
-            sampled_times.append(state.time)
-            sampled_cv.append(cv)
-            sampled_target.append(as_mx_array(target))
-            sampled_bias_energy.append(bias_energy)
-            sampled_work.append(accumulated_work)
+        target_arr = (
+            mx.array(target, dtype=positions.dtype)
+            if (sample_step or diagnostic_step)
+            else None
+        )
+        if sample_step:
+            if keep_samples or reporters_tuple or is_final_local:
+                mx.eval(state.positions, state.velocities)
+            if keep_samples:
+                assert target_arr is not None
+                sampled_positions.append(state.positions)
+                sampled_velocities.append(state.velocities)
+                sampled_steps.append(current_step)
+                sampled_times.append(state.time)
+                sampled_cv.append(cv)
+                sampled_target.append(target_arr)
+                sampled_bias_energy.append(bias_energy)
+                sampled_work.append(accumulated_work)
+            if reporters_tuple:
+                _notify_reporters(
+                    reporters_tuple,
+                    ReporterEvent(
+                        ensemble="steered_nvt",
+                        event_type="sample",
+                        step=current_step,
+                        time=state.time,
+                        state=state,
+                        thermostat=thermostat_metadata,
+                        cell=cell,
+                    ),
+                )
         if diagnostic_step:
-            diagnostic_steps.append(current_step)
-            diagnostic_times.append(state.time)
-            diagnostic_cv.append(cv)
-            diagnostic_target.append(as_mx_array(target))
-            diagnostic_bias_energy.append(bias_energy)
-            diagnostic_work.append(accumulated_work)
-            potential_energies.append(potential_energy)
+            assert target_arr is not None
+            ke = kinetic_energy(
+                state.velocities,
+                masses,
+                kinetic_energy_scale=config.kinetic_energy_scale,
+            )
+            temp = instantaneous_temperature(
+                state.velocities,
+                masses,
+                dof=temperature_dof,
+                kinetic_energy_scale=config.kinetic_energy_scale,
+                boltzmann_constant=config.boltzmann_constant,
+            )
+            _record_diagnostic_value(diagnostic_steps, current_step, retain=keep_diagnostics)
+            _record_diagnostic_value(diagnostic_times, state.time, retain=keep_diagnostics)
+            _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
+            _record_diagnostic_value(diagnostic_target, target_arr, retain=keep_diagnostics)
+            _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
+            _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
+            _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
             if energy_by_term is not None:
                 for name, energy in energy_by_term.items():
-                    potential_energy_by_term[name].append(energy)
-            kinetic_energies.append(
-                kinetic_energy(
-                    state.velocities,
-                    masses,
-                    kinetic_energy_scale=config.kinetic_energy_scale,
+                    _record_diagnostic_value(
+                        potential_energy_by_term.setdefault(name, []),
+                        energy,
+                        retain=keep_diagnostics,
+                    )
+            _record_diagnostic_value(kinetic_energies, ke, retain=keep_diagnostics)
+            _record_diagnostic_value(temperatures, temp, retain=keep_diagnostics)
+            _record_diagnostic_value(pair_counts, pair_count, retain=keep_diagnostics)
+            _record_diagnostic_value(rebuild_counts, rebuild_count, retain=keep_diagnostics)
+            _record_diagnostic_value(constraint_errors, constraint_error, retain=keep_diagnostics)
+            if reporters_tuple:
+                _notify_reporters(
+                    reporters_tuple,
+                    ReporterEvent(
+                        ensemble="steered_nvt",
+                        event_type="diagnostic",
+                        step=current_step,
+                        time=state.time,
+                        state=state,
+                        potential_energy=potential_energy,
+                        kinetic_energy=ke,
+                        total_energy=potential_energy + ke,
+                        temperature=temp,
+                        energy_by_term={} if energy_by_term is None else energy_by_term,
+                        pair_count=pair_count,
+                        rebuild_count=rebuild_count,
+                        constraint_max_error=constraint_error,
+                        thermostat=thermostat_metadata,
+                        cell=cell,
+                    ),
                 )
+        if current_step % config.evaluation_interval == 0 or local_step == config.steps:
+            mx.eval(
+                state.positions,
+                state.velocities,
+                state.forces,
+                potential_energy,
+                cv,
+                accumulated_work,
+                key,
             )
-            temperatures.append(
-                instantaneous_temperature(
-                    state.velocities,
-                    masses,
-                    dof=temperature_dof,
-                    kinetic_energy_scale=config.kinetic_energy_scale,
-                    boltzmann_constant=config.boltzmann_constant,
-                )
-            )
-            pair_counts.append(pair_count)
-            rebuild_counts.append(rebuild_count)
-            constraint_errors.append(constraint_error)
-        if local_step % config.evaluation_interval == 0 or local_step == config.steps:
-            mx.eval(state.positions, state.velocities, state.forces, potential_energy, cv)
 
-    potential_energy_series = mx.stack(potential_energies)
-    kinetic_energy_series = mx.stack(kinetic_energies)
+    if segment_carry is not None:
+        mx.eval(
+            key,
+            accumulated_work,
+            constraint_error,
+            state.positions,
+            state.velocities,
+            state.forces,
+        )
+        segment_carry.prng_key = key
+        segment_carry.rng_step_offset = int(rng_step_offset) + int(config.steps)
+        segment_carry.accumulated_work = accumulated_work
+        segment_carry.previous_target = float(previous_target)
+        segment_carry.protocol_time = float(protocol_time + config.steps * config.dt)
+        segment_carry.boundary_constraint_error = constraint_error
+        if diagnostic_steps:
+            segment_carry.last_diagnostic_step = int(diagnostic_steps[-1])
+
+    _flush_reporters(reporters_tuple)
+    potential_energy_series = _stack_or_empty(
+        potential_energies,
+        tail_shape=(),
+        dtype=positions.dtype,
+    )
+    kinetic_energy_series = _stack_or_empty(
+        kinetic_energies,
+        tail_shape=(),
+        dtype=positions.dtype,
+    )
     return SteeredNVTResult(
-        sampled_positions=mx.stack(sampled_positions),
-        sampled_velocities=mx.stack(sampled_velocities),
-        sampled_steps=mx.array(sampled_steps, dtype=mx.int32),
-        sampled_time=mx.array(sampled_times),
-        diagnostic_steps=mx.array(diagnostic_steps, dtype=mx.int32),
-        diagnostic_time=mx.array(diagnostic_times),
+        sampled_positions=_stack_or_empty(
+            sampled_positions,
+            tail_shape=(positions.shape[0], 3),
+            dtype=positions.dtype,
+        ),
+        sampled_velocities=_stack_or_empty(
+            sampled_velocities,
+            tail_shape=(velocities.shape[0], 3),
+            dtype=positions.dtype,
+        ),
+        sampled_steps=_array_or_empty(sampled_steps, dtype=mx.int32),
+        sampled_time=_array_or_empty(sampled_times, dtype=positions.dtype),
+        diagnostic_steps=_array_or_empty(diagnostic_steps, dtype=mx.int32),
+        diagnostic_time=_array_or_empty(diagnostic_times, dtype=positions.dtype),
         potential_energy=potential_energy_series,
         kinetic_energy=kinetic_energy_series,
         total_energy=potential_energy_series + kinetic_energy_series,
         potential_energy_by_term={
-            name: mx.stack(energies) for name, energies in potential_energy_by_term.items()
+            name: _stack_or_empty(energies, tail_shape=(), dtype=positions.dtype)
+            for name, energies in potential_energy_by_term.items()
         },
-        temperature=mx.stack(temperatures),
-        pair_count=mx.array(pair_counts, dtype=mx.int32),
-        rebuild_count=mx.array(rebuild_counts, dtype=mx.int32),
-        constraint_max_error=mx.stack(constraint_errors),
-        sampled_cv=mx.stack(sampled_cv),
-        sampled_target=mx.stack(sampled_target),
-        sampled_bias_energy=mx.stack(sampled_bias_energy),
-        sampled_work=mx.stack(sampled_work),
-        diagnostic_cv=mx.stack(diagnostic_cv),
-        diagnostic_target=mx.stack(diagnostic_target),
-        diagnostic_bias_energy=mx.stack(diagnostic_bias_energy),
-        diagnostic_work=mx.stack(diagnostic_work),
+        temperature=_stack_or_empty(temperatures, tail_shape=(), dtype=positions.dtype),
+        pair_count=_array_or_empty(pair_counts, dtype=mx.int32),
+        rebuild_count=_array_or_empty(rebuild_counts, dtype=mx.int32),
+        constraint_max_error=_stack_or_empty(
+            constraint_errors,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
+        sampled_cv=_stack_or_empty(sampled_cv, tail_shape=(), dtype=positions.dtype),
+        sampled_target=_stack_or_empty(sampled_target, tail_shape=(), dtype=positions.dtype),
+        sampled_bias_energy=_stack_or_empty(
+            sampled_bias_energy,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
+        sampled_work=_stack_or_empty(sampled_work, tail_shape=(), dtype=positions.dtype),
+        diagnostic_cv=_stack_or_empty(diagnostic_cv, tail_shape=(), dtype=positions.dtype),
+        diagnostic_target=_stack_or_empty(
+            diagnostic_target,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
+        diagnostic_bias_energy=_stack_or_empty(
+            diagnostic_bias_energy,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
+        diagnostic_work=_stack_or_empty(
+            diagnostic_work,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
         final_state=state,
         target_temperature=thermostat.temperature,
     )

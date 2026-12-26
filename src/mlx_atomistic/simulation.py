@@ -1,9 +1,9 @@
 """Lightweight interactive simulation session with zero default disk writes.
 
-`Simulation` wraps an algorithm-specific hot carry (starting with NVT, with NPT
-and steered MD added via the same carry protocol), bounded in-memory frame and
-diagnostic retention, and explicit opt-in export helpers. It intentionally has
-no dependency on `mlx_atomistic.prep` or optional visualization libraries.
+`Simulation` wraps an algorithm-specific hot carry (NVT, NPT, or steered NVT),
+bounded in-memory frame and diagnostic retention, and explicit opt-in export
+helpers. It intentionally has no dependency on `mlx_atomistic.prep` or optional
+visualization libraries.
 """
 
 from __future__ import annotations
@@ -16,7 +16,14 @@ from typing import Any, BinaryIO, TextIO
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic._session.carry import NVTHotCarry
+from mlx_atomistic._session.carry import (
+    NPTHotCarry,
+    NVTHotCarry,
+    SteeredHotCarry,
+    _restore_and_validate_unit_system,
+    _validate_checkpoint_constraints_and_virtual_sites,
+    _validate_checkpoint_force_terms,
+)
 from mlx_atomistic._session.retention import (
     BoundedDiagnosticSummary,
     BoundedFrameStore,
@@ -36,6 +43,8 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.io import SimulationCheckpoint
 from mlx_atomistic.md import (
+    Barostat,
+    LangevinThermostat,
     RuntimeReporter,
     SimulationState,
     Thermostat,
@@ -44,6 +53,33 @@ from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.units import MDUnitSystem
 from mlx_atomistic.virtual_sites import VirtualSiteManager
+
+
+def _resolve_session_setting(
+    name: str,
+    explicit: Any,
+    session_meta: dict[str, Any],
+    default: Any,
+    *,
+    is_float: bool = False,
+) -> Any:
+    if explicit is None:
+        return session_meta.get(name, default)
+    if name in session_meta:
+        saved = session_meta[name]
+        if is_float:
+            if saved is None or not np.isclose(
+                float(explicit),
+                float(saved),
+                rtol=1e-12,
+                atol=1e-12,
+            ):
+                msg = f"{name}={explicit!r} does not match checkpoint session value {saved!r}"
+                raise ValueError(msg)
+        elif explicit != saved:
+            msg = f"{name}={explicit!r} does not match checkpoint session value {saved!r}"
+            raise ValueError(msg)
+    return explicit
 
 
 @dataclass(frozen=True)
@@ -95,6 +131,13 @@ class Simulation:
             `LennardJonesPotential`.
         thermostat: Thermostat instance (`LangevinThermostat` or
             `NoseHooverThermostat`). Defaults to `LangevinThermostat()`.
+        barostat: Optional `MonteCarloBarostat` or `CRescaleBarostat`. When
+            provided, the session runs in the NPT ensemble with an `NPTHotCarry`.
+            Defaults to ``None`` (NVT ensemble).
+        molecule_ids: Optional contiguous per-atom molecule identifiers used for
+            NPT barostat scaling. Defaults to ``None``.
+        barostat_state: Optional serialized persistent barostat state used to
+            initialize an NPT session. Defaults to ``None``.
         constraints: Optional distance constraints. Defaults to ``None``.
         neighbor_manager: Optional `NeighborListManager` reused across segments.
             Defaults to ``None``.
@@ -133,6 +176,9 @@ class Simulation:
         cell: Cell | None = None,
         force_terms: ForceTerm | Sequence[ForceTerm] | None = None,
         thermostat: Thermostat | None = None,
+        barostat: Barostat | None = None,
+        molecule_ids: object | None = None,
+        barostat_state: dict[str, Any] | None = None,
         constraints: DistanceConstraints | None = None,
         neighbor_manager: NeighborListManager | None = None,
         dt: float = 0.001,
@@ -166,22 +212,50 @@ class Simulation:
             raise ValueError(msg)
 
         if _carry is None:
-            carry = NVTHotCarry.create(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=force_terms,
-                thermostat=thermostat,
-                constraints=constraints,
-                neighbor_manager=neighbor_manager,
-                unit_system=unit_system,
-                virtual_sites=virtual_sites,
-                compile_force_evaluator=compile_force_evaluator,
-                initial_step=initial_step,
-                initial_time=initial_time,
-                rng_step_offset=rng_step_offset,
-            )
+            if barostat is not None:
+                carry: Any = NPTHotCarry.create(
+                    positions,
+                    velocities,
+                    masses=masses,
+                    cell=cell,
+                    force_terms=force_terms,
+                    thermostat=thermostat,
+                    barostat=barostat,
+                    molecule_ids=molecule_ids,
+                    barostat_state=barostat_state,
+                    constraints=constraints,
+                    neighbor_manager=neighbor_manager,
+                    unit_system=unit_system,
+                    virtual_sites=virtual_sites,
+                    compile_force_evaluator=compile_force_evaluator,
+                    center_of_mass_motion_interval=center_of_mass_motion_interval,
+                    initial_step=initial_step,
+                    initial_time=initial_time,
+                    rng_step_offset=rng_step_offset,
+                )
+            else:
+                if barostat_state is not None:
+                    msg = "barostat_state requires an explicit barostat"
+                    raise ValueError(msg)
+                if molecule_ids is not None:
+                    msg = "molecule_ids require an explicit barostat"
+                    raise ValueError(msg)
+                carry = NVTHotCarry.create(
+                    positions,
+                    velocities,
+                    masses=masses,
+                    cell=cell,
+                    force_terms=force_terms,
+                    thermostat=thermostat,
+                    constraints=constraints,
+                    neighbor_manager=neighbor_manager,
+                    unit_system=unit_system,
+                    virtual_sites=virtual_sites,
+                    compile_force_evaluator=compile_force_evaluator,
+                    initial_step=initial_step,
+                    initial_time=initial_time,
+                    rng_step_offset=rng_step_offset,
+                )
         else:
             carry = _carry
 
@@ -209,12 +283,139 @@ class Simulation:
         self._sinks: list[RuntimeReporter] = list(sinks)
 
     @classmethod
+    def steered(
+        cls,
+        positions: Any,
+        velocities: Any,
+        *,
+        ligand_indices: Any,
+        direction: Any,
+        target_start: float,
+        target_velocity: float,
+        bias_k: float,
+        reference_indices: Sequence[int] | None = None,
+        masses: Any | None = None,
+        cell: Cell | None = None,
+        force_terms: ForceTerm | Sequence[ForceTerm] | None = None,
+        thermostat: LangevinThermostat | None = None,
+        constraints: DistanceConstraints | None = None,
+        neighbor_manager: NeighborListManager | None = None,
+        dt: float = 0.001,
+        sample_interval: int = 10,
+        diagnostic_interval: int | None = None,
+        evaluation_interval: int = 25,
+        wrap_positions: bool = True,
+        compile_force_evaluator: bool = False,
+        unit_system: MDUnitSystem | None = None,
+        symbols: Sequence[str] | None = None,
+        retention: RetentionPolicy | None = None,
+        sinks: Sequence[RuntimeReporter] = (),
+        initial_step: int = 0,
+        initial_time: float = 0.0,
+        rng_step_offset: int | None = None,
+    ) -> Simulation:
+        """Create an interactive steered Langevin NVT session with continuous work tracking.
+
+        Args:
+            positions: Initial atomic positions, shape ``(n_atoms, 3)``.
+            velocities: Initial atomic velocities, shape ``(n_atoms, 3)``.
+            ligand_indices: Non-empty 1D integer atom indices of the steered
+                group.
+            direction: Non-zero 3D steering axis vector.
+            target_start: Initial collective-variable target value at protocol
+                time zero.
+            target_velocity: Rate of change of the steering target per unit
+                time.
+            bias_k: Non-negative harmonic steering spring constant.
+            reference_indices: Optional disjoint reference atom indices for
+                relative center-of-mass steering. Defaults to ``None``.
+            masses: Per-atom masses, shape ``(n_atoms,)``. Defaults to unit
+                masses.
+            cell: Optional periodic simulation cell. Defaults to ``None``.
+            force_terms: Base force term or sequence of force terms. Defaults to
+                `LennardJonesPotential`.
+            thermostat: `LangevinThermostat` instance. Defaults to
+                `LangevinThermostat()`.
+            constraints: Optional distance constraints. Defaults to ``None``.
+            neighbor_manager: Optional `NeighborListManager` reused across
+                segments. Defaults to ``None``.
+            dt: Default integration timestep. Defaults to ``0.001``.
+            sample_interval: Default sampling stride in steps. Defaults to
+                ``10``.
+            diagnostic_interval: Default diagnostic stride in steps. Defaults to
+                ``sample_interval``.
+            evaluation_interval: MLX graph materialization cadence. Defaults to
+                ``25``.
+            wrap_positions: Wrap coordinates into the periodic cell when
+                ``True``. Defaults to ``True``.
+            compile_force_evaluator: Compile force evaluation when eligible.
+                Defaults to ``False``.
+            unit_system: Optional `MDUnitSystem`. Defaults to ``None``.
+            symbols: Optional element symbols used for exports. Defaults to
+                ``None``.
+            retention: Explicit `RetentionPolicy` for in-memory frame and
+                diagnostic storage. Defaults to ``RetentionPolicy.none()``.
+            sinks: Optional initial streaming `RuntimeReporter` callbacks.
+            initial_step: Initial integration step index. Defaults to ``0``.
+            initial_time: Initial simulation time. Defaults to ``0.0``.
+            rng_step_offset: Optional explicit Langevin PRNG step offset.
+                Defaults to ``None``.
+
+        Returns:
+            A live steered-MD `Simulation` backed by `SteeredHotCarry`.
+        """
+
+        carry = SteeredHotCarry.create(
+            positions,
+            velocities,
+            ligand_indices=ligand_indices,
+            direction=direction,
+            target_start=target_start,
+            target_velocity=target_velocity,
+            bias_k=bias_k,
+            reference_indices=reference_indices,
+            masses=masses,
+            cell=cell,
+            force_terms=force_terms,
+            thermostat=thermostat,
+            constraints=constraints,
+            neighbor_manager=neighbor_manager,
+            unit_system=unit_system,
+            compile_force_evaluator=compile_force_evaluator,
+            initial_step=initial_step,
+            initial_time=initial_time,
+            rng_step_offset=rng_step_offset,
+        )
+        return cls(
+            positions=positions,
+            velocities=velocities,
+            dt=dt,
+            sample_interval=sample_interval,
+            diagnostic_interval=diagnostic_interval,
+            evaluation_interval=evaluation_interval,
+            wrap_positions=wrap_positions,
+            symbols=symbols,
+            retention=retention,
+            sinks=sinks,
+            _carry=carry,
+        )
+
+    @classmethod
     def from_checkpoint(
         cls,
         checkpoint: SimulationCheckpoint,
         *,
         force_terms: ForceTerm | Sequence[ForceTerm],
         thermostat: Thermostat | None = None,
+        barostat: Barostat | None = None,
+        molecule_ids: object | None = None,
+        barostat_state: dict[str, Any] | None = None,
+        ligand_indices: Any | None = None,
+        direction: Any | None = None,
+        target_start: float | None = None,
+        target_velocity: float | None = None,
+        bias_k: float | None = None,
+        reference_indices: Sequence[int] | None = None,
         constraints: DistanceConstraints | None = None,
         neighbor_manager: NeighborListManager | None = None,
         dt: float | None = None,
@@ -247,33 +448,55 @@ class Simulation:
                 checkpoint (required; no implicit default is substituted).
             thermostat: Optional thermostat override. Defaults to restoring from
                 ``checkpoint.thermostat``.
+            barostat: Optional barostat for NPT checkpoints. Defaults to
+                restoring from ``checkpoint.barostat`` when present.
+            molecule_ids: Optional per-atom molecule identifiers for NPT
+                checkpoints. Defaults to ``checkpoint.molecule_ids``.
+            barostat_state: Optional serialized barostat state override.
+                Defaults to ``checkpoint.barostat``.
+            ligand_indices: Optional steered ligand atom indices. Defaults to
+                restoring from ``checkpoint.steering``.
+            direction: Optional 3D steering axis vector. Defaults to restoring
+                from ``checkpoint.steering``.
+            target_start: Optional initial steering target. Defaults to
+                restoring from ``checkpoint.steering``.
+            target_velocity: Optional steering target velocity. Defaults to
+                restoring from ``checkpoint.steering``.
+            bias_k: Optional harmonic steering spring constant. Defaults to
+                restoring from ``checkpoint.steering``.
+            reference_indices: Optional reference atom indices for relative COM
+                steering. Defaults to restoring from ``checkpoint.steering``.
             constraints: Optional distance constraints matching the checkpoint.
                 Defaults to ``None``.
             neighbor_manager: Optional `NeighborListManager` to restore neighbor
                 reference state into. Defaults to ``None``.
-            dt: Optional timestep check. Defaults to the checkpoint's recorded
-                ``dt`` (or ``0.001`` if absent in legacy checkpoints).
-            sample_interval: Optional sampling stride. Defaults to the
-                checkpoint's recorded stride.
-            diagnostic_interval: Optional diagnostic stride. Defaults to the
-                checkpoint's recorded stride.
-            evaluation_interval: Optional MLX graph evaluation cadence. Defaults
-                to the checkpoint's recorded cadence.
-            block_size: Optional compiled Langevin block size. Defaults to the
-                checkpoint's recorded block size.
-            pressure_diagnostics: Optional pressure-diagnostics flag. Defaults to
-                the checkpoint's recorded setting.
-            center_of_mass_motion_interval: Optional COM motion removal cadence.
-                Defaults to the checkpoint's recorded cadence.
-            wrap_positions: Optional periodic wrapping flag. Defaults to the
-                checkpoint's recorded setting.
+            dt: Optional integration timestep override verified against saved
+                session metadata. Defaults to restoring from checkpoint.
+            sample_interval: Optional sampling stride verified against saved
+                session metadata. Defaults to restoring from checkpoint.
+            diagnostic_interval: Optional diagnostic stride verified against
+                saved session metadata. Defaults to restoring from checkpoint.
+            evaluation_interval: Optional MLX graph materialization cadence
+                verified against saved session metadata. Defaults to restoring
+                from checkpoint.
+            block_size: Optional compiled Langevin block size verified against
+                saved session metadata. Defaults to restoring from checkpoint.
+            pressure_diagnostics: Optional virial and pressure diagnostics flag
+                verified against saved session metadata. Defaults to restoring
+                from checkpoint.
+            center_of_mass_motion_interval: Optional COM drift removal cadence
+                verified against saved session metadata. Defaults to restoring
+                from checkpoint.
+            wrap_positions: Optional coordinate wrapping flag verified against
+                saved session metadata. Defaults to restoring from checkpoint.
             compile_force_evaluator: Optional force-compilation flag. Defaults to
                 the checkpoint's recorded setting.
-            unit_system: Optional `MDUnitSystem` matching the checkpoint.
-                Defaults to ``None``.
-            virtual_sites: Optional `VirtualSiteManager` matching the checkpoint.
-                Defaults to ``None``.
-            symbols: Optional element symbols used for exports. Defaults to ``None``.
+            unit_system: Optional `MDUnitSystem` verified against saved session
+                metadata. Defaults to restoring from checkpoint.
+            virtual_sites: Optional `VirtualSiteManager` verified against saved
+                session metadata. Defaults to ``None``.
+            symbols: Optional element symbols used for exports. Defaults to
+                restoring from checkpoint session metadata when present.
             retention: Explicit `RetentionPolicy`. Defaults to
                 ``RetentionPolicy.none()``.
             sinks: Optional initial streaming `RuntimeReporter` callbacks.
@@ -283,96 +506,161 @@ class Simulation:
             scientific state with O(1) PRNG key restoration when present.
 
         Raises:
-            ValueError: If ``force_terms``, ``constraints``, ``unit_system``,
-                ``virtual_sites``, or explicit integration settings conflict
-                with the checkpoint.
+            ValueError: If ``force_terms`` is ``None`` or mismatches the
+                checkpoint, if session settings or physics constraints disagree
+                with the checkpoint, or if NPT and steering are combined.
         """
 
-        session_meta = dict(checkpoint.metadata.get("session") or {})
+        raw_session = checkpoint.metadata.get("session")
+        session_meta = dict(raw_session) if isinstance(raw_session, dict) else {}
+        if "dt" not in session_meta and "dt" in checkpoint.metadata:
+            session_meta["dt"] = checkpoint.metadata["dt"]
 
-        recorded_dt = session_meta.get("dt", checkpoint.metadata.get("dt"))
-        if dt is None:
-            resolved_dt = 0.001 if recorded_dt is None else float(recorded_dt)
-        else:
-            if recorded_dt is not None and not np.isclose(
-                float(dt), float(recorded_dt), rtol=1e-8, atol=1e-12
-            ):
-                msg = (
-                    f"requested dt={dt} does not match checkpoint dt={recorded_dt}"
-                )
-                raise ValueError(msg)
-            resolved_dt = float(dt)
-
-        resolved_sample = (
-            int(session_meta.get("sample_interval", 10))
-            if sample_interval is None
-            else int(sample_interval)
+        resolved_dt = float(
+            _resolve_session_setting("dt", dt, session_meta, 0.001, is_float=True)
         )
-        resolved_diag = (
-            int(session_meta.get("diagnostic_interval", resolved_sample))
-            if diagnostic_interval is None
-            else int(diagnostic_interval)
+        resolved_sample_interval = int(
+            _resolve_session_setting("sample_interval", sample_interval, session_meta, 10)
         )
-        resolved_eval = (
-            int(session_meta.get("evaluation_interval", 25))
-            if evaluation_interval is None
-            else int(evaluation_interval)
+        resolved_diag_interval = int(
+            _resolve_session_setting(
+                "diagnostic_interval",
+                diagnostic_interval,
+                session_meta,
+                resolved_sample_interval,
+            )
         )
-        resolved_block = (
-            int(session_meta.get("block_size", 1))
-            if block_size is None
-            else int(block_size)
+        resolved_eval_interval = int(
+            _resolve_session_setting(
+                "evaluation_interval",
+                evaluation_interval,
+                session_meta,
+                25,
+            )
         )
-        resolved_pressure = (
-            bool(session_meta.get("pressure_diagnostics", False))
-            if pressure_diagnostics is None
-            else bool(pressure_diagnostics)
+        resolved_block_size = int(
+            _resolve_session_setting("block_size", block_size, session_meta, 1)
         )
-        resolved_cmm = (
-            session_meta.get("center_of_mass_motion_interval")
-            if center_of_mass_motion_interval is None
-            else center_of_mass_motion_interval
+        resolved_pressure_diag = bool(
+            _resolve_session_setting(
+                "pressure_diagnostics",
+                pressure_diagnostics,
+                session_meta,
+                False,
+            )
         )
-        if wrap_positions is None:
-            resolved_wrap = bool(session_meta.get("wrap_positions", True))
-        else:
-            if "wrap_positions" in session_meta and bool(wrap_positions) != bool(
-                session_meta["wrap_positions"]
-            ):
-                msg = "requested wrap_positions does not match checkpoint wrap_positions"
-                raise ValueError(msg)
-            resolved_wrap = bool(wrap_positions)
-        resolved_compile = (
-            bool(session_meta.get("compile_force_evaluator", False))
+        com_default = (
+            checkpoint.barostat.get("center_of_mass_motion_interval")
+            if checkpoint.barostat
+            else None
+        )
+        resolved_com_interval = _resolve_session_setting(
+            "center_of_mass_motion_interval",
+            center_of_mass_motion_interval,
+            session_meta,
+            com_default,
+        )
+        resolved_wrap = bool(
+            _resolve_session_setting("wrap_positions", wrap_positions, session_meta, True)
+        )
+        resolved_compile = bool(
+            session_meta.get("compile_force_evaluator", False)
             if compile_force_evaluator is None
-            else bool(compile_force_evaluator)
+            else compile_force_evaluator
         )
         resolved_symbols = (
-            symbols
-            if symbols is not None
-            else session_meta.get("symbols")
+            symbols if symbols is not None else session_meta.get("symbols")
         )
 
-        carry = NVTHotCarry.from_checkpoint(
-            checkpoint,
-            force_terms=force_terms,
-            thermostat=thermostat,
+        validated_terms = _validate_checkpoint_force_terms(checkpoint, force_terms)
+        _validate_checkpoint_constraints_and_virtual_sites(
+            session_meta,
             constraints=constraints,
-            neighbor_manager=neighbor_manager,
-            unit_system=unit_system,
             virtual_sites=virtual_sites,
-            compile_force_evaluator=resolved_compile,
         )
+        resolved_unit_system = _restore_and_validate_unit_system(session_meta, unit_system)
+
+        has_explicit_steering = any(
+            item is not None
+            for item in (
+                ligand_indices,
+                direction,
+                target_start,
+                target_velocity,
+                bias_k,
+                reference_indices,
+            )
+        )
+        saved_ensemble = session_meta.get("ensemble")
+        is_steered = (
+            bool(checkpoint.steering)
+            or has_explicit_steering
+            or saved_ensemble == "steered_nvt"
+        )
+        is_npt = (
+            barostat is not None
+            or bool(checkpoint.barostat)
+            or barostat_state is not None
+            or saved_ensemble == "npt"
+        )
+        if is_steered and is_npt:
+            msg = "cannot combine NPT barostat and steered MD in the same checkpoint resume"
+            raise ValueError(msg)
+
+        if is_steered:
+            carry: Any = SteeredHotCarry.from_checkpoint(
+                checkpoint,
+                force_terms=validated_terms,
+                thermostat=thermostat,
+                ligand_indices=ligand_indices,
+                direction=direction,
+                target_start=target_start,
+                target_velocity=target_velocity,
+                bias_k=bias_k,
+                reference_indices=reference_indices,
+                constraints=constraints,
+                neighbor_manager=neighbor_manager,
+                unit_system=resolved_unit_system,
+                virtual_sites=virtual_sites,
+                compile_force_evaluator=resolved_compile,
+            )
+        elif is_npt:
+            carry = NPTHotCarry.from_checkpoint(
+                checkpoint,
+                force_terms=validated_terms,
+                thermostat=thermostat,
+                barostat=barostat,
+                molecule_ids=molecule_ids,
+                barostat_state=barostat_state,
+                constraints=constraints,
+                neighbor_manager=neighbor_manager,
+                unit_system=resolved_unit_system,
+                virtual_sites=virtual_sites,
+                compile_force_evaluator=resolved_compile,
+                center_of_mass_motion_interval=resolved_com_interval,
+            )
+        else:
+            carry = NVTHotCarry.from_checkpoint(
+                checkpoint,
+                force_terms=validated_terms,
+                thermostat=thermostat,
+                constraints=constraints,
+                neighbor_manager=neighbor_manager,
+                unit_system=resolved_unit_system,
+                virtual_sites=virtual_sites,
+                compile_force_evaluator=resolved_compile,
+            )
+
         return cls(
             positions=checkpoint.positions,
             velocities=checkpoint.velocities,
             dt=resolved_dt,
-            sample_interval=resolved_sample,
-            diagnostic_interval=resolved_diag,
-            evaluation_interval=resolved_eval,
-            block_size=resolved_block,
-            pressure_diagnostics=resolved_pressure,
-            center_of_mass_motion_interval=resolved_cmm,
+            sample_interval=resolved_sample_interval,
+            diagnostic_interval=resolved_diag_interval,
+            evaluation_interval=resolved_eval_interval,
+            block_size=resolved_block_size,
+            pressure_diagnostics=resolved_pressure_diag,
+            center_of_mass_motion_interval=resolved_com_interval,
             wrap_positions=resolved_wrap,
             symbols=resolved_symbols,
             retention=retention,
@@ -609,10 +897,11 @@ class Simulation:
 
         Returns:
             Dict containing step, time, ensemble, atom count, frame retention
-            metadata, and running diagnostic summary statistics.
+            metadata, running diagnostic summary statistics, and optional NPT
+            barostat or steered-MD progress metadata.
         """
 
-        return {
+        payload: dict[str, Any] = {
             "ensemble": self.ensemble,
             "n_atoms": self._carry.n_atoms,
             "step": self.step,
@@ -622,6 +911,13 @@ class Simulation:
             "frames": self._frames.metadata(),
             "diagnostics": self._diagnostics.summary(),
         }
+        if isinstance(self._carry, NPTHotCarry):
+            payload["barostat_attempts"] = int(self._carry.barostat_attempts)
+            payload["barostat_accepted"] = int(self._carry.barostat_accepted)
+            payload["barostat_metadata"] = self._carry.barostat_metadata()
+        elif isinstance(self._carry, SteeredHotCarry):
+            payload["steering"] = self._carry.steering_summary()
+        return payload
 
     def inspect(self) -> SimulationSnapshot:
         """Return an in-memory snapshot for interactive inspection before deciding next steps.
@@ -658,14 +954,14 @@ class Simulation:
         session_meta = dict(merged.get("session") or {})
         session_meta.update(
             {
-                "dt": self._dt,
-                "sample_interval": self._sample_interval,
-                "diagnostic_interval": self._diagnostic_interval,
-                "evaluation_interval": self._evaluation_interval,
-                "block_size": self._block_size,
-                "pressure_diagnostics": self._pressure_diagnostics,
+                "dt": float(self._dt),
+                "sample_interval": int(self._sample_interval),
+                "diagnostic_interval": int(self._diagnostic_interval),
+                "evaluation_interval": int(self._evaluation_interval),
+                "block_size": int(self._block_size),
+                "pressure_diagnostics": bool(self._pressure_diagnostics),
                 "center_of_mass_motion_interval": self._center_of_mass_motion_interval,
-                "wrap_positions": self._wrap_positions,
+                "wrap_positions": bool(self._wrap_positions),
                 "symbols": None if self._symbols is None else list(self._symbols),
             }
         )

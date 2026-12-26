@@ -12,19 +12,31 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic._session.carry as carry_mod
 import mlx_atomistic.md as md_mod
+import mlx_atomistic.steering as steering_mod
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
-from mlx_atomistic.forcefields import HarmonicBondPotential, PositionalRestraintPotential
+from mlx_atomistic.forcefields import (
+    HarmonicBondPotential,
+    NonbondedPotential,
+    PositionalRestraintPotential,
+)
 from mlx_atomistic.io import (
     load_npz_trajectory,
     load_simulation_checkpoint,
     read_dcd_frames,
 )
 from mlx_atomistic.lj import LennardJonesPotential
-from mlx_atomistic.md import LangevinThermostat, NoseHooverThermostat
+from mlx_atomistic.md import (
+    CRescaleBarostat,
+    LangevinThermostat,
+    MonteCarloBarostat,
+    NoseHooverThermostat,
+)
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.simulation import RetentionPolicy, Simulation
+from mlx_atomistic.units import MDUnitSystem
 
 
 @contextmanager
@@ -752,3 +764,732 @@ def test_nvt_hot_continuation_metal_gpu_parity() -> None:
     np.testing.assert_array_equal(gpu_split, gpu_full)
     np.testing.assert_array_equal(cpu_split, cpu_full)
     np.testing.assert_allclose(gpu_final, cpu_final, rtol=1e-4, atol=1e-4)
+
+
+def test_npt_hot_continuation_misaligned_7_plus_6_matches_13_zero_writes() -> None:
+    """NPT 7 + 6 matches unbroken 13 across accepted and rejected Monte Carlo barostat moves."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    pairs = np.array([[0, 1], [2, 3]], dtype=np.int32)
+    bond_lengths = np.array([1.1, 1.1], dtype=np.float32)
+    molecule_ids = np.array([0, 0, 1, 1, 2, 2, 3, 4], dtype=np.int32)
+    terms = (
+        LennardJonesPotential(cutoff=4.0),
+        HarmonicBondPotential(
+            bonds=np.array([[4, 5]], dtype=np.int32),
+            k=[50.0],
+            length=[1.1],
+        ),
+    )
+    barostat = MonteCarloBarostat(
+        pressure=0.05,
+        temperature=0.5,
+        interval=3,
+        max_log_volume_scale=0.08,
+        seed=1,
+    )
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024, retain_velocities=True)
+
+    with _forbid_filesystem_writes():
+        c_full = _CountingConstraints(DistanceConstraints(pairs=pairs, distances=bond_lengths))
+        nbr_full = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2)
+        sim_full = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=19),
+            barostat=barostat,
+            molecule_ids=molecule_ids,
+            constraints=c_full,
+            neighbor_manager=nbr_full,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        seg_full = sim_full.run(13)
+
+        c_split = _CountingConstraints(DistanceConstraints(pairs=pairs, distances=bond_lengths))
+        nbr_split = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2)
+        sim_split = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=19),
+            barostat=barostat,
+            molecule_ids=molecule_ids,
+            constraints=c_split,
+            neighbor_manager=nbr_split,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        barostat_rng_before = sim_split._carry.segment_carry.barostat_rng
+        seg1 = sim_split.run(7)
+        assert seg1.ensemble == "npt"
+        assert seg1.end_step == 7
+        np.testing.assert_array_equal(sim_split.frames.steps(), np.array([0, 5], dtype=np.int64))
+        assert sim_split._carry.segment_carry.barostat_rng is barostat_rng_before
+
+        seg2 = sim_split.run(6)
+        assert seg2.start_step == 7
+        assert seg2.end_step == 13
+        assert seg_full.end_step == 13
+        assert sim_split._carry.segment_carry.barostat_rng is barostat_rng_before
+
+        summary_full = sim_full.summary()
+        summary_split = sim_split.summary()
+        json_buf = io.StringIO()
+        sim_split.export(json_buf, fmt="json")
+        parsed_json = json.loads(json_buf.getvalue())
+
+    # Confirm both accepted and rejected moves happened on both sides of the split.
+    history = summary_full["barostat_metadata"]["proposal_history"]
+    pre_split_decisions = {rec["accepted"] for rec in history if rec["step"] <= 7}
+    post_split_decisions = {rec["accepted"] for rec in history if rec["step"] > 7}
+    assert pre_split_decisions == {0, 1}
+    assert post_split_decisions == {0, 1}
+    assert summary_split["barostat_attempts"] == summary_full["barostat_attempts"] == 4
+    assert summary_split["barostat_accepted"] == summary_full["barostat_accepted"] == 2
+    assert parsed_json["barostat_attempts"] == 4
+    assert parsed_json["barostat_accepted"] == 2
+    assert parsed_json["barostat_metadata"]["attempts"] == 4
+
+    # Bit-exact parity across sampled steps, positions, velocities, cells, and final state.
+    np.testing.assert_array_equal(sim_full.frames.steps(), np.array([0, 5, 10], dtype=np.int64))
+    np.testing.assert_array_equal(sim_split.frames.steps(), sim_full.frames.steps())
+    np.testing.assert_array_equal(sim_split.frames.positions(), sim_full.frames.positions())
+    np.testing.assert_array_equal(sim_split.frames.velocities(), sim_full.frames.velocities())
+    np.testing.assert_array_equal(sim_split.frames.cells(), sim_full.frames.cells())
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.positions),
+        np.asarray(sim_full.state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.velocities),
+        np.asarray(sim_full.state.velocities),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.forces),
+        np.asarray(sim_full.state.forces),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.cell.matrix),
+        np.asarray(sim_full.cell.matrix),
+    )
+    assert c_split.apply_positions_calls == c_full.apply_positions_calls
+    assert nbr_split.rebuild_count == nbr_full.rebuild_count
+
+
+def test_npt_cold_checkpoint_roundtrip_uses_o1_prng_key_without_disk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-memory NPT checkpoint round-trips barostat and restores PRNG key in O(1)."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    pairs = np.array([[0, 1], [2, 3]], dtype=np.int32)
+    bond_lengths = np.array([1.1, 1.1], dtype=np.float32)
+    molecule_ids = np.array([0, 0, 1, 1, 2, 2, 3, 4], dtype=np.int32)
+    terms = (
+        LennardJonesPotential(cutoff=4.0),
+        HarmonicBondPotential(
+            bonds=np.array([[4, 5]], dtype=np.int32),
+            k=[50.0],
+            length=[1.1],
+        ),
+    )
+    barostat = MonteCarloBarostat(
+        pressure=0.05,
+        temperature=0.5,
+        interval=3,
+        max_log_volume_scale=0.08,
+        seed=1,
+    )
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024, retain_velocities=True)
+
+    with _forbid_filesystem_writes():
+        sim_full = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=19),
+            barostat=barostat,
+            molecule_ids=molecule_ids,
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        sim_full.run(13)
+
+        sim1 = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=19),
+            barostat=barostat,
+            molecule_ids=molecule_ids,
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        sim1.run(7)
+        ckpt_stream = io.BytesIO()
+        sim1.export(ckpt_stream, fmt="checkpoint")
+        ckpt_stream.seek(0)
+        loaded_ckpt = load_simulation_checkpoint(ckpt_stream)
+
+        assert loaded_ckpt.prng_key is not None
+        assert loaded_ckpt.prng_key.shape == (2,)
+        assert loaded_ckpt.prng_key.dtype == np.uint32
+        assert loaded_ckpt.thermostat["rng_step_offset"] == 7
+        assert loaded_ckpt.barostat["attempts"] == 2
+        assert loaded_ckpt.barostat["accepted"] == 1
+        assert "rng_state" in loaded_ckpt.barostat
+        assert loaded_ckpt.cell_history_cursor == 1
+        np.testing.assert_array_equal(loaded_ckpt.molecule_ids, molecule_ids)
+
+        session_meta = loaded_ckpt.metadata["session"]
+        assert session_meta["ensemble"] == "npt"
+        assert session_meta["initialized"] is True
+        assert session_meta["boundary_valid"] is True
+        assert session_meta["dt"] == pytest.approx(0.002)
+        assert session_meta["sample_interval"] == 5
+        assert session_meta["diagnostic_interval"] == 5
+        assert session_meta["has_constraints"] is True
+        assert session_meta["constraint_pair_count"] == 2
+        assert session_meta["has_virtual_sites"] is False
+        assert session_meta["unit_system"] is None
+
+        def _forbid_linear_advance(*args, **kwargs):
+            raise AssertionError("O(1) PRNG key restore must not invoke _advance_prng_key")
+
+        monkeypatch.setattr(md_mod, "_advance_prng_key", _forbid_linear_advance)
+        monkeypatch.setattr(carry_mod, "_advance_prng_key", _forbid_linear_advance)
+
+        # Session settings, barostat, and molecule_ids restore automatically from checkpoint.
+        sim2 = Simulation.from_checkpoint(
+            loaded_ckpt,
+            force_terms=terms,
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            retention=policy,
+        )
+        assert sim2.ensemble == "npt"
+        assert sim2.dt == pytest.approx(0.002)
+        sim2.run(6)
+        ckpt2 = sim2.checkpoint()
+        ckpt_full = sim_full.checkpoint()
+
+    combined_steps = np.concatenate((sim1.frames.steps(), sim2.frames.steps()))
+    combined_pos = np.concatenate((sim1.frames.positions(), sim2.frames.positions()), axis=0)
+    combined_cells = np.concatenate((sim1.frames.cells(), sim2.frames.cells()), axis=0)
+    np.testing.assert_array_equal(combined_steps, np.array([0, 5, 10], dtype=np.int64))
+    np.testing.assert_array_equal(combined_pos, sim_full.frames.positions())
+    np.testing.assert_array_equal(combined_cells, sim_full.frames.cells())
+    np.testing.assert_array_equal(
+        np.asarray(sim2.state.positions),
+        np.asarray(sim_full.state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim2.state.velocities),
+        np.asarray(sim_full.state.velocities),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim2.state.forces),
+        np.asarray(sim_full.state.forces),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim2.cell.matrix),
+        np.asarray(sim_full.cell.matrix),
+    )
+    assert sim2.summary()["barostat_attempts"] == sim_full.summary()["barostat_attempts"] == 4
+    assert sim2.summary()["barostat_accepted"] == sim_full.summary()["barostat_accepted"] == 2
+    assert ckpt2.cell_history_cursor == ckpt_full.cell_history_cursor == 2
+
+
+def test_npt_invalidation_for_temperature_cell_force_terms_and_session_validation() -> None:
+    """NPT invalidates compiled blocks on temp change and forces on cell or term edits."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    lj = LennardJonesPotential(cutoff=4.0)
+    barostat = MonteCarloBarostat(
+        pressure=0.05,
+        temperature=0.5,
+        interval=4,
+        max_log_volume_scale=0.04,
+        seed=3,
+    )
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024)
+
+    with _forbid_filesystem_writes():
+        sim = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=(lj,),
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=41),
+            barostat=barostat,
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.5),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            block_size=4,
+            retention=policy,
+        )
+        sim.run(6)
+        exec_before = sim._carry.segment_carry.langevin_block_executor
+        assert exec_before is not None
+        prng_before = np.asarray(sim._carry.segment_carry.prng_key, dtype=np.uint32).copy()
+        baro_rng_obj = sim._carry.segment_carry.barostat_rng
+        baro_state_before = dict(baro_rng_obj.bit_generator.state)
+
+        # 1. set_temperature updates both thermostat and barostat and drops compiled blocks.
+        sim.set_temperature(1.8)
+        assert sim._carry.thermostat.temperature == pytest.approx(1.8)
+        assert sim._carry.barostat.temperature == pytest.approx(1.8)
+        assert sim._carry.segment_carry.langevin_block_executor is None
+        assert sim._carry.boundary_valid is True
+        assert sim._carry.segment_carry.barostat_rng is baro_rng_obj
+
+        sim.run(4)
+        assert sim._carry.segment_carry.langevin_block_executor is not None
+        assert sim._carry.segment_carry.langevin_block_executor is not exec_before
+        prng_after = np.asarray(sim._carry.segment_carry.prng_key, dtype=np.uint32)
+        assert not np.array_equal(prng_after, prng_before)
+        assert sim._carry.segment_carry.barostat_rng is baro_rng_obj
+        assert dict(baro_rng_obj.bit_generator.state) != baro_state_before
+        assert sim.summary()["barostat_metadata"]["temperature"] == pytest.approx(1.8)
+
+        # 2. set_cell invalidates cached forces and rebuilds neighbor cell cleanly.
+        sim.set_cell(Cell.cubic(11.0))
+        assert sim._carry.boundary_valid is False
+        assert sim._carry.segment_carry.boundary_forces is None
+        assert sim._carry.segment_carry.prepared_force_pipeline is None
+        assert sim._carry.segment_carry.langevin_block_executor is None
+        assert sim._carry.neighbor_manager is not None
+        assert sim._carry.neighbor_manager.neighbor_list is None
+        sim.run(2)
+        assert sim.step == 12
+        assert sim._carry.boundary_valid is True
+
+        # 3. set_force_terms invalidates cached forces and preserves boundary_valid=False in ckpt.
+        forces_before = np.asarray(sim.state.forces).copy()
+        bond = HarmonicBondPotential(
+            bonds=np.array([[0, 1]], dtype=np.int32),
+            k=[40.0],
+            length=[1.5],
+        )
+        sim.set_force_terms((lj, bond))
+        assert sim._carry.boundary_valid is False
+        assert sim._carry.segment_carry.boundary_forces is None
+        assert sim._carry.segment_carry.prepared_force_pipeline is None
+
+        invalidated_ckpt = sim.checkpoint()
+        assert invalidated_ckpt.metadata["session"]["boundary_valid"] is False
+        resumed_invalid = Simulation.from_checkpoint(
+            invalidated_ckpt,
+            force_terms=(lj, bond),
+            neighbor_manager=NeighborListManager(sim.cell, cutoff=4.0, skin=1.5),
+            retention=policy,
+        )
+        assert resumed_invalid._carry.boundary_valid is False
+        assert resumed_invalid._carry.segment_carry.boundary_forces is None
+        resumed_invalid.run(2)
+        assert resumed_invalid._carry.boundary_valid is True
+        assert not np.allclose(np.asarray(resumed_invalid.state.forces), forces_before, atol=1e-2)
+
+        # 4. Session validation failures on from_checkpoint.
+        with pytest.raises(TypeError):
+            Simulation.from_checkpoint(invalidated_ckpt)  # type: ignore[call-arg]
+        with pytest.raises(ValueError, match="force_terms must be provided explicitly"):
+            Simulation.from_checkpoint(invalidated_ckpt, force_terms=None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="do not match checkpoint force_terms"):
+            Simulation.from_checkpoint(invalidated_ckpt, force_terms=(lj,))
+        with pytest.raises(ValueError, match="dt="):
+            Simulation.from_checkpoint(invalidated_ckpt, force_terms=(lj, bond), dt=0.005)
+        with pytest.raises(ValueError, match="sample_interval="):
+            Simulation.from_checkpoint(
+                invalidated_ckpt,
+                force_terms=(lj, bond),
+                sample_interval=3,
+            )
+        with pytest.raises(ValueError, match="without a unit_system"):
+            Simulation.from_checkpoint(
+                invalidated_ckpt,
+                force_terms=(lj, bond),
+                unit_system=MDUnitSystem(),
+            )
+
+
+def test_steered_hot_continuation_misaligned_7_plus_6_matches_13_zero_writes() -> None:
+    """Steered MD 7 + 6 matches unbroken 13 with continuous work, target, and protocol time."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    pairs = np.array([[2, 3]], dtype=np.int32)
+    bond_lengths = np.array([1.1], dtype=np.float32)
+    terms = (
+        LennardJonesPotential(cutoff=4.0),
+        HarmonicBondPotential(
+            bonds=np.array([[4, 5]], dtype=np.int32),
+            k=[50.0],
+            length=[1.1],
+        ),
+    )
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024, retain_velocities=True)
+    steer_kwargs = {
+        "ligand_indices": [0, 1],
+        "direction": [1.0, 0.0, 0.0],
+        "target_start": 1.55,
+        "target_velocity": 8.0,
+        "bias_k": 35.0,
+    }
+
+    with _forbid_filesystem_writes():
+        c_full = _CountingConstraints(DistanceConstraints(pairs=pairs, distances=bond_lengths))
+        nbr_full = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2)
+        sim_full = Simulation.steered(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=29),
+            constraints=c_full,
+            neighbor_manager=nbr_full,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+            **steer_kwargs,
+        )
+        seg_full = sim_full.run(13)
+
+        c_split = _CountingConstraints(DistanceConstraints(pairs=pairs, distances=bond_lengths))
+        nbr_split = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2)
+        sim_split = Simulation.steered(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=29),
+            constraints=c_split,
+            neighbor_manager=nbr_split,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+            **steer_kwargs,
+        )
+        seg1 = sim_split.run(7)
+        assert seg1.ensemble == "steered_nvt"
+        assert seg1.end_step == 7
+        np.testing.assert_array_equal(sim_split.frames.steps(), np.array([0, 5], dtype=np.int64))
+        mid_steering = sim_split.summary()["steering"]
+        assert mid_steering["protocol_time"] == pytest.approx(7 * 0.002)
+        assert mid_steering["previous_target"] == pytest.approx(1.55 + 8.0 * 7 * 0.002)
+
+        seg2 = sim_split.run(6)
+        assert seg2.start_step == 7
+        assert seg2.end_step == 13
+        assert seg_full.end_step == 13
+
+        summary_full = sim_full.summary()
+        summary_split = sim_split.summary()
+        json_buf = io.StringIO()
+        sim_split.export(json_buf, fmt="json")
+        parsed_json = json.loads(json_buf.getvalue())
+
+    np.testing.assert_array_equal(sim_full.frames.steps(), np.array([0, 5, 10], dtype=np.int64))
+    np.testing.assert_array_equal(sim_split.frames.steps(), sim_full.frames.steps())
+    np.testing.assert_array_equal(sim_split.frames.positions(), sim_full.frames.positions())
+    np.testing.assert_array_equal(sim_split.frames.velocities(), sim_full.frames.velocities())
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.positions),
+        np.asarray(sim_full.state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.velocities),
+        np.asarray(sim_full.state.velocities),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_split.state.forces),
+        np.asarray(sim_full.state.forces),
+    )
+    assert summary_split["steering"] == summary_full["steering"]
+    assert summary_split["steering"]["protocol_time"] == pytest.approx(13 * 0.002)
+    assert summary_split["steering"]["previous_target"] == pytest.approx(1.55 + 8.0 * 13 * 0.002)
+    assert summary_split["steering"]["accumulated_work"] != 0.0
+    assert parsed_json["steering"] == summary_split["steering"]
+    assert sim_split.diagnostics.total_records == sim_full.diagnostics.total_records == 3
+    assert c_split.apply_positions_calls == c_full.apply_positions_calls
+    assert nbr_split.rebuild_count == nbr_full.rebuild_count
+
+
+def test_steered_cold_checkpoint_roundtrip_uses_o1_prng_key_without_disk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-memory steered checkpoint restores work, target, protocol time, and PRNG key in O(1)."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    pairs = np.array([[2, 3]], dtype=np.int32)
+    bond_lengths = np.array([1.1], dtype=np.float32)
+    terms = (LennardJonesPotential(cutoff=4.0),)
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024, retain_velocities=True)
+    steer_kwargs = {
+        "ligand_indices": [0, 1],
+        "direction": [1.0, 0.0, 0.0],
+        "target_start": 1.55,
+        "target_velocity": 8.0,
+        "bias_k": 35.0,
+    }
+
+    with _forbid_filesystem_writes():
+        sim_full = Simulation.steered(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=37),
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+            **steer_kwargs,
+        )
+        sim_full.run(13)
+
+        sim1 = Simulation.steered(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=37),
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+            **steer_kwargs,
+        )
+        sim1.run(7)
+        ckpt_stream = io.BytesIO()
+        sim1.export(ckpt_stream, fmt="checkpoint")
+        ckpt_stream.seek(0)
+        loaded_ckpt = load_simulation_checkpoint(ckpt_stream)
+
+        assert loaded_ckpt.prng_key is not None
+        assert loaded_ckpt.prng_key.shape == (2,)
+        assert loaded_ckpt.prng_key.dtype == np.uint32
+        assert loaded_ckpt.thermostat["rng_step_offset"] == 7
+        assert loaded_ckpt.steering["protocol_time"] == pytest.approx(7 * 0.002)
+        assert loaded_ckpt.steering["previous_target"] == pytest.approx(1.55 + 8.0 * 7 * 0.002)
+        assert loaded_ckpt.steering["ligand_indices"] == [0, 1]
+        assert loaded_ckpt.metadata["session"]["ensemble"] == "steered_nvt"
+        assert loaded_ckpt.metadata["session"]["initialized"] is True
+        assert loaded_ckpt.metadata["session"]["boundary_valid"] is True
+
+        def _forbid_linear_advance(*args, **kwargs):
+            raise AssertionError("O(1) PRNG key restore must not invoke _advance_prng_key")
+
+        monkeypatch.setattr(md_mod, "_advance_prng_key", _forbid_linear_advance)
+        monkeypatch.setattr(carry_mod, "_advance_prng_key", _forbid_linear_advance)
+        monkeypatch.setattr(steering_mod, "_advance_prng_key", _forbid_linear_advance)
+
+        # Steering protocol and session settings restore directly from checkpoint.
+        sim2 = Simulation.from_checkpoint(
+            loaded_ckpt,
+            force_terms=terms,
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            retention=policy,
+        )
+        assert sim2.ensemble == "steered_nvt"
+        assert sim2.dt == pytest.approx(0.002)
+        sim2.run(6)
+
+        # Verify invalidation and strict steering validation.
+        with pytest.raises(ValueError, match="bias_k does not match"):
+            Simulation.from_checkpoint(
+                loaded_ckpt,
+                force_terms=terms,
+                constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+                bias_k=99.0,
+            )
+        with pytest.raises(ValueError, match="requires distance constraints"):
+            Simulation.from_checkpoint(loaded_ckpt, force_terms=terms)
+
+        sim2.set_temperature(1.5)
+        assert sim2._carry.thermostat.temperature == pytest.approx(1.5)
+        sim2.set_cell(Cell.cubic(11.0))
+        assert sim2._carry.boundary_valid is False
+        sim2.set_force_terms(terms)
+        assert sim2._carry.boundary_valid is False
+        sim2.run(2)
+        assert sim2.step == 15
+        assert sim2._carry.boundary_valid is True
+
+    combined_steps = np.concatenate((sim1.frames.steps(), sim2.frames.steps()[:1]))
+    combined_pos = np.concatenate((sim1.frames.positions(), sim2.frames.positions()[:1]), axis=0)
+    np.testing.assert_array_equal(combined_steps, np.array([0, 5, 10], dtype=np.int64))
+    np.testing.assert_array_equal(combined_pos, sim_full.frames.positions())
+    # Compare step-13 state before the post-parity invalidation steps by checking sim2's run(6)
+    # against a fresh restore.
+    with _forbid_filesystem_writes():
+        sim2_exact = Simulation.from_checkpoint(
+            loaded_ckpt,
+            force_terms=terms,
+            constraints=DistanceConstraints(pairs=pairs, distances=bond_lengths),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            retention=policy,
+        )
+        sim2_exact.run(6)
+    np.testing.assert_array_equal(
+        np.asarray(sim2_exact.state.positions),
+        np.asarray(sim_full.state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim2_exact.state.velocities),
+        np.asarray(sim_full.state.velocities),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim2_exact.state.forces),
+        np.asarray(sim_full.state.forces),
+    )
+    assert sim2_exact.summary()["steering"] == sim_full.summary()["steering"]
+
+
+def test_crescale_npt_and_uninitialized_checkpoint_roundtrip_zero_writes() -> None:
+    """CRescale NPT matches 7 + 6 vs 13, and pre-step-0 checkpoints preserve initialized=False."""
+
+    positions, velocities, masses, cell = _lj_periodic_fixture()
+    n_atoms = int(positions.shape[0])
+    terms = (
+        NonbondedPotential(
+            sigma=np.full((n_atoms,), 1.0, dtype=np.float32),
+            epsilon=np.full((n_atoms,), 0.4, dtype=np.float32),
+            charges=np.zeros((n_atoms,), dtype=np.float32),
+            cutoff=4.0,
+            lj_shift=True,
+            electrostatics="cutoff",
+        ),
+    )
+    barostat = CRescaleBarostat(
+        pressure=0.05,
+        temperature=0.5,
+        tau_p=1.0,
+        compressibility=1.0e-2,
+        interval=3,
+        seed=13,
+    )
+    policy = RetentionPolicy.strict(max_bytes=1024 * 1024, retain_velocities=True)
+
+    with _forbid_filesystem_writes():
+        sim_full = Simulation(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=23),
+            barostat=barostat,
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        # Capture checkpoint BEFORE step 0 runs: initialized and boundary_valid must stay False.
+        pre_buf = io.BytesIO()
+        sim_full.export(pre_buf, fmt="checkpoint")
+        pre_buf.seek(0)
+        pre_ckpt = load_simulation_checkpoint(pre_buf)
+        assert pre_ckpt.metadata["session"]["initialized"] is False
+        assert pre_ckpt.metadata["session"]["boundary_valid"] is False
+
+        sim_from_pre = Simulation.from_checkpoint(
+            pre_ckpt,
+            force_terms=terms,
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=2),
+            retention=policy,
+        )
+        assert sim_from_pre._carry.initialized is False
+        assert sim_from_pre._carry.boundary_valid is False
+
+        sim_full.run(13)
+        sim_from_pre.run(7)
+        sim_from_pre.run(6)
+
+        # Also verify uninitialized steered checkpoint preserves initialized=False.
+        steered_pre = Simulation.steered(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=terms,
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=23),
+            ligand_indices=[0, 1],
+            direction=[1.0, 0.0, 0.0],
+            target_start=1.55,
+            target_velocity=4.0,
+            bias_k=20.0,
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=policy,
+        )
+        steered_buf = io.BytesIO()
+        steered_pre.export(steered_buf, fmt="checkpoint")
+        steered_buf.seek(0)
+        steered_ckpt = load_simulation_checkpoint(steered_buf)
+        assert steered_ckpt.metadata["session"]["initialized"] is False
+        assert steered_ckpt.metadata["session"]["boundary_valid"] is False
+        steered_restored = Simulation.from_checkpoint(
+            steered_ckpt,
+            force_terms=terms,
+            retention=policy,
+        )
+        assert steered_restored._carry.initialized is False
+        assert steered_restored._carry.boundary_valid is False
+        steered_pre.run(6)
+        steered_restored.run(6)
+
+    np.testing.assert_array_equal(sim_from_pre.frames.steps(), np.array([0, 5, 10], dtype=np.int64))
+    np.testing.assert_array_equal(sim_from_pre.frames.positions(), sim_full.frames.positions())
+    np.testing.assert_array_equal(sim_from_pre.frames.cells(), sim_full.frames.cells())
+    np.testing.assert_array_equal(
+        np.asarray(sim_from_pre.state.positions),
+        np.asarray(sim_full.state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sim_from_pre.cell.matrix),
+        np.asarray(sim_full.cell.matrix),
+    )
+    assert sim_from_pre.summary()["barostat_attempts"] == 4
+    assert sim_from_pre.summary()["barostat_accepted"] == 4
+    np.testing.assert_array_equal(
+        np.asarray(steered_restored.state.positions),
+        np.asarray(steered_pre.state.positions),
+    )
+    assert steered_restored.summary()["steering"] == steered_pre.summary()["steering"]
