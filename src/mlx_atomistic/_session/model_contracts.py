@@ -41,9 +41,12 @@ def _behler_parrinello(model: Any) -> dict[str, Any]:
 def _pseudopotential(pseudo: Any) -> dict[str, Any]:
     from mlx_atomistic.dft._periodic_artifact_contracts import _single_pseudopotential_payload
 
-    # The solver integrates each projector on its own grid, which the payload leaves out.
+    payload = _single_pseudopotential_payload(pseudo)
+    if payload.get("format") == "upf":
+        # UPF v2 content_sha256 already hashes each projector's radii and weights.
+        return payload
     grids = [projector.radial_grid for projector in pseudo.nonlocal_projectors]
-    return {**_single_pseudopotential_payload(pseudo), "projector_grids": grids}
+    return {**payload, "projector_grids": grids}
 
 
 def _periodic_dft(term: Any) -> dict[str, Any]:
