@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import exp, isfinite, sqrt
+from math import exp, isclose, isfinite, sqrt
 from typing import Any
 
 import mlx.core as mx
@@ -18,7 +18,9 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     SimulationState,
-    simulate_nvt,
+    _local_prng_key,
+    _NVTSegmentCarry,
+    _simulate_nvt,
 )
 from mlx_atomistic.neighbors import NeighborListManager
 
@@ -107,15 +109,20 @@ def simulate_replica_exchange(
 ) -> ReplicaExchangeResult:
     """Run adjacent-pair temperature or Hamiltonian replica exchange.
 
-    `force_terms` may be one shared force-term set or one explicit nested force-term
-    set per replica, e.g. `[(term_a,), (term_b,)]`.
-    When `lambdas` is provided with a shared lambda-scalable nonbonded term, per-replica
-    soft-core nonbonded terms are created for Hamiltonian exchange.
+    ``force_terms`` may be one shared force-term set or one explicit nested
+    force-term set per replica, e.g. ``[(term_a,), (term_b,)]``. When
+    ``lambdas`` is provided with a shared lambda-scalable nonbonded term,
+    per-replica soft-core nonbonded terms are created for Hamiltonian exchange.
+
+    Each call starts new per-replica Langevin random streams derived from
+    ``seed``. Streams persist across swaps within that call. Passing final
+    states into another call does not restore the previous random streams.
     """
 
     if config is None:
         config = SimulationConfig()
     _validate_supported_runtime_inputs(
+        config=config,
         neighbor_manager=neighbor_manager,
         constraints=constraints,
         reporters=reporters,
@@ -127,6 +134,24 @@ def simulate_replica_exchange(
     if len(states) < 2:
         msg = "replica exchange requires at least two replicas"
         raise ValueError(msg)
+    for index, state in enumerate(states):
+        if int(state.step) != int(config.initial_step):
+            msg = (
+                f"replica {index} state.step ({state.step}) must match "
+                f"config.initial_step ({config.initial_step})"
+            )
+            raise ValueError(msg)
+        if not isclose(
+            float(state.time),
+            float(config.initial_time),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            msg = (
+                f"replica {index} state.time ({state.time}) must match "
+                f"config.initial_time ({config.initial_time})"
+            )
+            raise ValueError(msg)
     temps = tuple(float(temperature) for temperature in temperatures)
     if len(temps) != len(states):
         msg = "temperatures must match the number of replicas"
@@ -137,12 +162,17 @@ def simulate_replica_exchange(
     lambda_values = _normalize_lambdas(lambdas, len(states))
     term_sets = _replica_force_terms(force_terms, len(states), lambda_values)
     rng = np.random.default_rng(seed)
+    carries = _initial_replica_carries(len(states), seed=seed)
 
-    energy_history = [_state_energies(states, term_sets, cell=cell)]
+    current_states, initial_energies = _evaluate_initial_states(
+        states,
+        term_sets,
+        cell=cell,
+    )
+    energy_history = [initial_energies]
     state_indices = list(range(len(states)))
     state_index_history = [list(state_indices)]
     attempts: list[SwapAttempt] = []
-    current_states = states
 
     completed = 0
     swap_round = 0
@@ -156,7 +186,7 @@ def simulate_replica_exchange(
                 cell=cell,
                 config=config,
                 steps=chunk_steps,
-                seed=None if seed is None else seed + index + 1009 * completed,
+                carry=carries[index],
                 thermostat_friction=thermostat_friction,
             )
             for index, state in enumerate(current_states)
@@ -192,6 +222,25 @@ def simulate_replica_exchange(
     )
 
 
+def _initial_replica_carries(
+    count: int,
+    *,
+    seed: int | None,
+) -> tuple[_NVTSegmentCarry, ...]:
+    """Create independent persistent PRNG carry state for each replica slot."""
+
+    if seed is not None:
+        split_keys = mx.random.split(mx.random.key(seed), count)
+        mx.eval(split_keys)
+        return tuple(
+            _NVTSegmentCarry(prng_key=split_keys[index], rng_step_offset=0)
+            for index in range(count)
+        )
+    random_keys = [_local_prng_key(None) for _ in range(count)]
+    mx.eval(*random_keys)
+    return tuple(_NVTSegmentCarry(prng_key=key, rng_step_offset=0) for key in random_keys)
+
+
 def _run_replica_chunk(
     state: SimulationState,
     terms: tuple[ForceTerm, ...],
@@ -200,16 +249,21 @@ def _run_replica_chunk(
     cell: Cell | None,
     config: SimulationConfig,
     steps: int,
-    seed: int | None,
+    carry: _NVTSegmentCarry,
     thermostat_friction: float,
 ) -> tuple[SimulationState, float]:
+    end_interval = max(1, state.step + steps + 1)
     chunk_config = replace(
         config,
         steps=steps,
         initial_step=state.step,
         initial_time=state.time,
+        sample_interval=end_interval,
+        diagnostic_interval=end_interval,
+        retain_sampled_frames=False,
+        retain_diagnostics=False,
     )
-    result = simulate_nvt(
+    result = _simulate_nvt(
         state.positions,
         state.velocities,
         masses=state.masses,
@@ -219,8 +273,14 @@ def _run_replica_chunk(
         thermostat=LangevinThermostat(
             temperature=temperature,
             friction=thermostat_friction,
-            seed=seed,
+            seed=None,
+            rng_step_offset=0 if carry.rng_step_offset is None else carry.rng_step_offset,
         ),
+        initial_forces=state.forces,
+        resumed_boundary=True,
+        record_initial_frame=False,
+        record_final_frame_always=True,
+        segment_carry=carry,
     )
     return result.final_state, float(np.asarray(result.potential_energy[-1]))
 
@@ -272,6 +332,12 @@ def _attempt_adjacent_swaps(
                 term_sets[right],
                 cell=cell,
                 pairs=None,
+            )
+            mx.eval(
+                energy_left_at_right_arr,
+                forces_left_at_right,
+                energy_right_at_left_arr,
+                forces_right_at_left,
             )
             energy_left_at_right = float(np.asarray(energy_left_at_right_arr))
             energy_right_at_left = float(np.asarray(energy_right_at_left_arr))
@@ -341,26 +407,31 @@ def _rescale_state_temperature(
     return replace(state, velocities=velocities, forces=forces)
 
 
-def _state_energies(
+def _evaluate_initial_states(
     states: tuple[SimulationState, ...],
     term_sets: tuple[tuple[ForceTerm, ...], ...],
     *,
     cell: Cell | None,
-) -> list[float]:
-    return [
-        _potential_energy(state.positions, terms, cell=cell)
-        for state, terms in zip(states, term_sets, strict=True)
-    ]
-
-
-def _potential_energy(
-    positions: mx.array,
-    terms: tuple[ForceTerm, ...],
-    *,
-    cell: Cell | None,
-) -> float:
-    energy, _ = _energy_forces_from_terms(positions, terms, cell=cell, pairs=None)
-    return float(np.asarray(energy))
+) -> tuple[tuple[SimulationState, ...], list[float]]:
+    updated_states: list[SimulationState] = []
+    energies: list[float] = []
+    for state, terms in zip(states, term_sets, strict=True):
+        positions = as_mx_array(state.positions)
+        velocities = as_mx_array(state.velocities)
+        masses = as_mx_array(state.masses)
+        energy, forces = _energy_forces_from_terms(positions, terms, cell=cell, pairs=None)
+        mx.eval(energy, forces)
+        updated_states.append(
+            replace(
+                state,
+                positions=positions,
+                velocities=velocities,
+                masses=masses,
+                forces=forces,
+            )
+        )
+        energies.append(float(np.asarray(energy)))
+    return tuple(updated_states), energies
 
 
 def _normalize_lambdas(
@@ -459,6 +530,7 @@ def replica_exchange_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_supported_runtime_inputs(
     *,
+    config: SimulationConfig,
     neighbor_manager: NeighborListManager | None,
     constraints: DistanceConstraints | None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None,
@@ -471,6 +543,9 @@ def _validate_supported_runtime_inputs(
         raise ValueError(msg)
     if reporters is not None:
         msg = "replica exchange does not yet support reporters"
+        raise ValueError(msg)
+    if config.virtual_sites is not None:
+        msg = "simulate_replica_exchange does not support virtual_sites"
         raise ValueError(msg)
 
 
