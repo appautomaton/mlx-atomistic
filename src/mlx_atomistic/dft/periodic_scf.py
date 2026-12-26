@@ -113,7 +113,8 @@ def run_periodic_scf(
         continue_from: Same-process handle returned by a paused run. Requires the
             same calculation inputs and excludes initial density and orbitals.
         continuation_max_array_bytes: Optional positive limit on array storage
-            owned by a new handle. Requires ``pause_after_iteration``.
+            owned by a new handle. Requires ``pause_after_iteration``. Solver
+            workspaces, retained results and the MLX cache have separate costs.
 
     Returns:
         Periodic SCF result with complete weighted k-point diagnostics.
@@ -122,6 +123,17 @@ def run_periodic_scf(
         TypeError: If a continuation handle has the wrong type.
         ValueError: If continuation inputs differ or the pause controls are invalid.
         MemoryError: If the requested snapshot would exceed its array storage limit.
+
+    Examples:
+        Use the same physical and solver inputs for both calls. Supply any
+        starting guess only on the first call. The second call continues
+        with the saved mixing history and orbitals. A calculation that
+        converged early needs no further work. Use a durable checkpoint
+        to survive process exit.
+
+        >>> result = run_periodic_scf(**inputs, pause_after_iteration=2)
+        >>> if result.continuation is not None:
+        ...     result = run_periodic_scf(**inputs, continue_from=result.continuation)
     """
 
     if continuation_max_array_bytes is not None and (

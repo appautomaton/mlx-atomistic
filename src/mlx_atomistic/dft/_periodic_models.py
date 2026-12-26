@@ -943,7 +943,8 @@ class PeriodicSCFResult:
         if self.spin_channels:
             msg = (
                 "continuation_coefficients is only defined for unpolarized SCF "
-                "results. Use checkpoint resume for collinear spin continuation."
+                "results. Use a paused result's continuation handle or a checkpoint "
+                "to resume both spin channels."
             )
             raise ValueError(msg)
         if self.time_reversal_ownership is None:
