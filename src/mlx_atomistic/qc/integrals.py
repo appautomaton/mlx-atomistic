@@ -11,8 +11,9 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
-from mlx_atomistic.qc import _dispatch
+from mlx_atomistic.qc import _dispatch, _memory
 from mlx_atomistic.qc._backend import (
     ensure_ozaki_available,
     max_width_for_ozaki,
@@ -58,12 +59,7 @@ _CENTER_MATCH_TOL = 1e-12
 _DEFAULT_COMPUTE_ERI_3C_METAL = compute_eri_3c_metal
 
 
-def _as_real_f64_contiguous(
-    value: np.ndarray,
-    name: str,
-    *,
-    copy: bool = False,
-) -> np.ndarray:
+def _as_real_array(value: np.ndarray, name: str) -> np.ndarray:
     if np.iscomplexobj(value):
         msg = f"{name} must be real-valued"
         raise ValueError(msg)
@@ -71,9 +67,37 @@ def _as_real_f64_contiguous(
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
         msg = f"{name} must contain real numeric values, got dtype {arr.dtype}"
         raise ValueError(msg)
+    return arr
+
+
+def _as_real_f64_contiguous(
+    value: np.ndarray,
+    name: str,
+    *,
+    copy: bool = False,
+) -> np.ndarray:
+    arr = _as_real_array(value, name)
     if copy:
         return np.array(arr, dtype=np.float64, copy=True, order="C")
     return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _contiguous_ri_factor(raw: np.ndarray) -> np.ndarray:
+    """Borrow checked FP64 factors and reserve a full copy only for other layouts."""
+    if raw.dtype == np.float64 and raw.flags.c_contiguous:
+        return raw
+    _admission.admit(additional_bytes=8 * raw.size)
+    return np.ascontiguousarray(raw, dtype=np.float64)
+
+
+def _correlation_factor(value: np.ndarray, n_ao: int) -> tuple[np.ndarray, bool]:
+    """Validate an explicit MP2 or CC factor before converting its storage."""
+    raw = _as_real_array(value, "b_tensor")
+    if raw.ndim != 3 or raw.shape[0] < 1 or raw.shape[1:] != (n_ao, n_ao):
+        msg = f"b_tensor must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, got {raw.shape}"
+        raise ValueError(msg)
+    factor = _contiguous_ri_factor(raw)
+    return factor, _check_chunked_finite_and_symmetric(factor, "b_tensor") > 0.0
 
 
 def _symmetrize_matrix(matrix: np.ndarray) -> np.ndarray:
@@ -310,8 +334,8 @@ def build_ri_b_tensor(
         msg = "build_ri_b_tensor backend='metal' requires Apple Silicon Metal GPU"
         raise RuntimeError(msg)
 
-    j2c = _as_real_f64_contiguous(metric_2c, "metric_2c")
-    eri = _as_real_f64_contiguous(eri_3c, "eri_3c")
+    j2c = _as_real_array(metric_2c, "metric_2c")
+    eri = _as_real_array(eri_3c, "eri_3c")
     if j2c.ndim != 2 or j2c.shape[0] != j2c.shape[1] or j2c.shape[0] < 1:
         msg = f"metric_2c must have square shape (n_aux, n_aux) with n_aux >= 1, got {j2c.shape}"
         raise ValueError(msg)
@@ -323,6 +347,13 @@ def build_ri_b_tensor(
         raise ValueError(msg)
     n_ao = eri.shape[1]
 
+    # Validate the borrowed views before reserving any FP64 staging copies.
+    conversions = sum(
+        a.size for a in (eri, j2c) if a.dtype != np.float64 or not a.flags.c_contiguous
+    )
+    _admission.ensure_workspace(8 * (2 * eri.size + 3 * j2c.size + conversions))
+    j2c = np.ascontiguousarray(j2c, dtype=np.float64)
+    eri = np.ascontiguousarray(eri, dtype=np.float64)
     _check_matrix_finite_and_symmetric(j2c, "metric_2c")
     _check_chunked_finite_and_symmetric(eri, "eri_3c")
     j2c_sym = _symmetrize_matrix(j2c)
@@ -1048,6 +1079,7 @@ def compute_eri_2c(aux_basis: BasisSet) -> np.ndarray:
     return compute_eri_2c_matrix(aux_basis)
 
 
+@_admission.workspace_scope()
 def compute_eri_3c(
     basis: BasisSet,
     aux_basis: BasisSet,
@@ -1105,6 +1137,7 @@ def compute_eri_3c(
         msg = f"backend must be 'auto', 'cpu', or 'metal', got {backend!r}"
         raise ValueError(msg)
 
+    _admission.ensure_workspace(8 * aux_basis.n_ao * basis.n_ao**2)
     if backend == "cpu" or precision == "fp64":
         return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
     if can_use_metal_eri_3c(basis, aux_basis):
@@ -1118,6 +1151,7 @@ def compute_eri_3c(
     return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
 
 
+@_admission.workspace_scope()
 def build_ri_integrals(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -1263,6 +1297,10 @@ def build_ri_integrals(
         )
         raise ValueError(msg)
 
+    separate_mp2 = mp2_aux is not None and mp2_aux.shells != scf_aux.shells
+    _memory.admit_integrals(
+        orb_basis.n_ao, scf_aux.n_ao, mp2_aux.n_ao if separate_mp2 else 0
+    )
     overlap = compute_overlap_matrix(orb_basis)
     kinetic = compute_kinetic_matrix(orb_basis)
     nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
@@ -1326,7 +1364,7 @@ def build_ri_integrals(
 
     b_tensor_mp2: np.ndarray | None = None
     mp2_info: Eri3cExecutionInfo | None = None
-    if mp2_aux is not None and mp2_aux.shells != scf_aux.shells:
+    if separate_mp2:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
         eri3c_mp2, mp2_info = _compute_eri_3c_with_info(
             orb_basis,

@@ -11,6 +11,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki import metal as _ozaki_metal
 from mlx_atomistic._ozaki.policy import (
@@ -22,6 +23,7 @@ from mlx_atomistic._ozaki.policy import (
     choose_prefix,
 )
 from mlx_atomistic._ozaki.tiles import GROUP, TILE_K, _padded
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
     ensure_metal_fp32_available,
@@ -1351,6 +1353,161 @@ def _cpu_accumulate_block(
     return e_os, e_ss
 
 
+def _partition_stripes(
+    indices: list[int] | range,
+    block_bytes: dict[int, int],
+    cap_bytes: int,
+) -> list[list[int]]:
+    stripes: list[list[int]] = []
+    cur: list[int] = []
+    cur_bytes = 0
+    for idx in indices:
+        b_bytes = block_bytes[idx]
+        if cur and cur_bytes + b_bytes > cap_bytes:
+            stripes.append(cur)
+            cur = [idx]
+            cur_bytes = b_bytes
+        else:
+            cur.append(idx)
+            cur_bytes += b_bytes
+    if cur:
+        stripes.append(cur)
+    return stripes
+
+
+def _admit_ozaki_pack_phase(
+    b_a: np.ndarray,
+    b_b: np.ndarray,
+    ranges_a: list[tuple[int, int]],
+    ranges_b: list[tuple[int, int]],
+    stripes: list[list[int]],
+    *,
+    depth: int,
+    target_prefix: Literal[16, 18],
+    eff_budget: int,
+    need_cpu_bufs: bool,
+    has_gemm_fallback: bool,
+    eps_count: int,
+    same_spin: bool = True,
+) -> None:
+    n_va, n_aux = int(b_a.shape[1]), int(b_a.shape[2])
+    n_vb = int(b_b.shape[1])
+    max_bi = max((i1 - i0 for i0, i1 in ranges_a), default=0)
+    max_bj = max((j1 - j0 for j0, j1 in ranges_b), default=0)
+    max_m, max_n = max_bi * n_va, max_bj * n_vb
+    cpu_bufs = 32 * n_va * n_vb if need_cpu_bufs else 0
+    peak = cpu_bufs + (8 * max_m * max_n if need_cpu_bufs else 0)
+    if has_gemm_fallback and min(max_m, max_n, n_aux) > 0:
+        inp = input_usage(max_m, max_n, n_aux, False, shared=False).peak_bytes
+        tile = tile_usage(max_m, max_n, n_aux, (target_prefix,)).peak_bytes
+        c_a = b_a.dtype == np.dtype(np.float64) and b_a.flags.c_contiguous
+        c_b = b_b.dtype == np.dtype(np.float64) and b_b.flags.c_contiguous
+        copy_ab = (0 if c_a else 8 * max_m * n_aux) + (0 if c_b else 8 * max_n * n_aux)
+        peak = max(peak, cpu_bufs + 8 * max_m * max_n + copy_ab + min(eff_budget, inp + tile))
+
+    if stripes and max_n > 0 and n_aux > 0:
+        def _pack_transient(arr: np.ndarray, rows: int, pm: int) -> int:
+            le_f64, c_ord = arr.dtype == np.dtype("<f8"), bool(arr.flags.c_contiguous)
+            per_elem = 0 if (le_f64 and c_ord) else (8 if (le_f64 or c_ord) else arr.itemsize + 8)
+            return (
+                int(per_elem) * rows * n_aux
+                + max(32, 8 * rows * n_aux)
+                + 8 * max(8, 3 * rows)
+                + 4 * pm
+                + 48
+            )
+
+        base = cpu_bufs + 8 * eps_count
+        peak = max(peak, base + 16 * eps_count)
+        max_pn = _ozaki_padded_extent(max_n, depth)
+        in_stripe_only = same_spin and len(stripes) == 1
+        rhs_ret = target_prefix * depth * max_pn + (0 if in_stripe_only else 4 * max_pn)
+        rhs_trans = 32 if in_stripe_only else _pack_transient(b_b, max_n, max_pn)
+        nt_a, nt_b = (n_va + 15) // 16, (n_vb + 15) // 16
+        n_ab = (nt_a * (nt_a + 1) // 2) if same_spin else (nt_a * nt_b)
+        max_groups = max(1, min(max_bi * max_bj * n_ab, _MAX_REDUCE_GROUPS))
+        reduce_live = 64 * max_groups + (76 if same_spin else 112)
+        for stripe in stripes:
+            stripe_ret = max_pm = 0
+            for ib in stripe:
+                m = (ranges_a[ib][1] - ranges_a[ib][0]) * n_va
+                pm = _ozaki_padded_extent(m, depth)
+                ret_i = target_prefix * pm * depth + 4 * pm
+                peak = max(peak, base + stripe_ret + ret_i + _pack_transient(b_a, m, pm))
+                stripe_ret += ret_i
+                max_pm = max(max_pm, pm)
+            pair_live = (target_prefix + 8) * max_pm * max_pn + reduce_live
+            peak = max(peak, base + stripe_ret + rhs_ret + max(rhs_trans, pair_live))
+
+    if peak > 0:
+        _admission.admit(additional_bytes=int(peak))
+
+
+def _admit_fp32_pack_phase(
+    b_a: np.ndarray | mx.array,
+    b_b: np.ndarray | mx.array,
+    ranges_a: list[tuple[int, int]],
+    ranges_b: list[tuple[int, int]],
+    stripes: list[list[int]],
+    *,
+    use_mpp: bool,
+    eps_count: int,
+    same_spin: bool = True,
+) -> None:
+    n_va, n_aux = int(b_a.shape[1]), int(b_a.shape[2])
+    n_vb = int(b_b.shape[1])
+    if not stripes or not ranges_b or n_va <= 0 or n_vb <= 0 or n_aux <= 0:
+        return
+
+    def _blk_bytes(arr: np.ndarray | mx.array, rows: int) -> tuple[int, int, int]:
+        pm = _fp32_padded_extent(rows) if use_mpp else rows
+        if isinstance(arr, mx.array):
+            if arr.dtype == mx.float32:
+                return pm, (0 if pm == rows else 4 * pm * n_aux), 0
+            return pm, 4 * pm * n_aux, (0 if pm == rows else 4 * rows * n_aux)
+        ret = 4 * pm * n_aux
+        is_c_f32 = pm == rows and arr.dtype == np.dtype(np.float32) and arr.flags.c_contiguous
+        return pm, ret, (0 if is_c_f32 else ret)
+
+    eps_df, peak = 8 * eps_count, 24 * eps_count
+    max_bi = max(i1 - i0 for i0, i1 in ranges_a)
+    max_bj = max(j1 - j0 for j0, j1 in ranges_b)
+    max_n = max_bj * n_vb
+    if same_spin and len(stripes) == 1:
+        max_pn, rhs_ret, rhs_stage = (_fp32_padded_extent(max_n) if use_mpp else max_n), 0, 0
+    else:
+        max_pn, rhs_ret, rhs_stage = _blk_bytes(b_b, max_n)
+    nt_a, nt_b = (n_va + 15) // 16, (n_vb + 15) // 16
+    n_ab = (nt_a * (nt_a + 1) // 2) if same_spin else (nt_a * nt_b)
+    max_groups = max(1, min(max_bi * max_bj * n_ab, _MAX_REDUCE_GROUPS))
+    desc = (32 if use_mpp else 1) + (44 if same_spin else 48)
+    is_gpu_a = isinstance(b_a, mx.array)
+
+    for stripe in stripes:
+        stripe_ret = lazy_stage = 0
+        pms: list[int] = []
+        for ib in stripe:
+            pm, ret_i, stage_i = _blk_bytes(b_a, (ranges_a[ib][1] - ranges_a[ib][0]) * n_va)
+            pms.append(pm)
+            if is_gpu_a:
+                stripe_ret += ret_i
+                lazy_stage += stage_i
+            else:
+                peak = max(peak, eps_df + stripe_ret + ret_i + stage_i)
+                stripe_ret += ret_i
+        if is_gpu_a:
+            peak = max(peak, eps_df + stripe_ret + lazy_stage)
+        pms.sort(reverse=True)
+        batch_live = (
+            sum(4 * pm * max_pn + 16 * max_groups + desc for pm in pms[:_FP32_BATCH_BLOCKS])
+            + 48 * max_groups
+        )
+        peak = max(peak, eps_df + stripe_ret + rhs_ret + max(rhs_stage, batch_live))
+
+    if peak > 0:
+        _admission.admit(additional_bytes=int(peak))
+
+
 def run_rimp2_ozaki_metal(
     b_iap: np.ndarray,
     eps_occ: np.ndarray,
@@ -1407,8 +1564,27 @@ def run_rimp2_ozaki_metal(
     prepack_s = 0.0
     contract_reduce_s = 0.0
 
-    # Handle any non-prepacked pairs (small crossover or multi-slab/multi-tile fallback).
     need_cpu_bufs = any(mode != "gpu_prepacked" for mode in pair_mode.values())
+    has_gemm_fallback = any(mode == "qc_gemm_fallback" for mode in pair_mode.values())
+    sorted_gpu = sorted(gpu_blocks)
+    stripes = _partition_stripes(
+        sorted_gpu,
+        {
+            b: target_prefix
+            * _ozaki_padded_extent((ranges[b][1] - ranges[b][0]) * n_virt, depth)
+            * depth
+            for b in sorted_gpu
+        },
+        pack_cap,
+    )
+    _admit_ozaki_pack_phase(
+        b_iap, b_iap, ranges, ranges, stripes,
+        depth=depth, target_prefix=target_prefix, eff_budget=eff_budget,
+        need_cpu_bufs=need_cpu_bufs, has_gemm_fallback=has_gemm_fallback,
+        eps_count=int(eps_occ.size) + int(eps_vir.size),
+    )
+
+    # Handle any non-prepacked pairs (small crossover or multi-slab/multi-tile fallback).
     if need_cpu_bufs:
         eps_vv = eps_vir[:, None] + eps_vir[None, :]
         iajb_buf = np.empty((n_virt, n_virt), dtype=np.float64)
@@ -1466,25 +1642,6 @@ def run_rimp2_ozaki_metal(
             profile["prepack_s"] = float(profile.get("prepack_s", 0.0)) + prepack_s
             profile["contract_reduce_s"] = contract_reduce_s
         return e_os, e_ss, gemm_infos
-
-    # Partition GPU block indices into memory-bounded stripes.
-    sorted_gpu_blocks = sorted(gpu_blocks)
-    stripes: list[list[int]] = []
-    cur_stripe: list[int] = []
-    cur_bytes = 0
-    for b_idx in sorted_gpu_blocks:
-        bi = ranges[b_idx][1] - ranges[b_idx][0]
-        pm = _ozaki_padded_extent(bi * n_virt, depth)
-        blk_bytes = target_prefix * pm * depth
-        if cur_stripe and cur_bytes + blk_bytes > pack_cap:
-            stripes.append(cur_stripe)
-            cur_stripe = [b_idx]
-            cur_bytes = blk_bytes
-        else:
-            cur_stripe.append(b_idx)
-            cur_bytes += blk_bytes
-    if cur_stripe:
-        stripes.append(cur_stripe)
 
     with mx.stream(mx.gpu):
         eps_occ_df = _split_f64_to_df_gpu(eps_occ)
@@ -1688,13 +1845,27 @@ def run_rimp2_mlx_fp32(
         # Use exact IEEE-754 FP32 MPP matmul2d (relaxed_precision=false) on
         # Apple10, and exact FP32 matmul_fp32 on earlier or unrecognized GPUs.
         use_mpp = _supports_mpp_fp32()
+        stripes = _partition_stripes(
+            range(n_blocks),
+            {
+                b: 4
+                * (
+                    _fp32_padded_extent((ranges[b][1] - ranges[b][0]) * n_virt)
+                    if use_mpp
+                    else (ranges[b][1] - ranges[b][0]) * n_virt
+                )
+                * n_aux
+                for b in range(n_blocks)
+            },
+            cap_bytes,
+        )
+        _admit_fp32_pack_phase(
+            b_iap, b_iap, ranges, ranges, stripes,
+            use_mpp=use_mpp, eps_count=int(eps_occ.size) + int(eps_vir.size),
+        )
 
         def _mpp_fits_int32(pm: int, pn: int) -> bool:
             return max(pm, pn, n_aux, pm * pn, pm * n_aux, pn * n_aux) < 2**31
-
-        def _block_rows(bi: int) -> int:
-            m = bi * n_virt
-            return _fp32_padded_extent(m) if use_mpp else m
 
         def _upload_fp32_block(i0: int, i1: int) -> tuple[mx.array, int, int]:
             bi = i1 - i0
@@ -1720,22 +1891,6 @@ def run_rimp2_mlx_fp32(
                 return mx.array(arr, dtype=mx.float32), pm, int(arr.nbytes)
             arr = np.ascontiguousarray(raw, dtype=np.float32)
             return mx.array(arr, dtype=mx.float32), m, int(arr.nbytes)
-
-        stripes: list[list[int]] = []
-        cur_stripe: list[int] = []
-        cur_bytes = 0
-        for b_idx in range(n_blocks):
-            bi = ranges[b_idx][1] - ranges[b_idx][0]
-            blk_bytes = 4 * _block_rows(bi) * n_aux
-            if cur_stripe and cur_bytes + blk_bytes > cap_bytes:
-                stripes.append(cur_stripe)
-                cur_stripe = [b_idx]
-                cur_bytes = blk_bytes
-            else:
-                cur_stripe.append(b_idx)
-                cur_bytes += blk_bytes
-        if cur_stripe:
-            stripes.append(cur_stripe)
 
         eps_occ_df = _split_f64_to_df_gpu(eps_occ)
         eps_vir_df = _split_f64_to_df_gpu(eps_vir)

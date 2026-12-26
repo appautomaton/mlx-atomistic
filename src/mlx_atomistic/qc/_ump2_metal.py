@@ -25,11 +25,14 @@ from mlx_atomistic.qc._mp2_metal import (
     _FP32_CAP_BYTES,
     _MAX_REDUCE_GROUPS,
     _PACK_CAP_BYTES,
+    _admit_fp32_pack_phase,
+    _admit_ozaki_pack_phase,
     _fp32_padded_extent,
     _mpp_fp32_kernel,
     _ozaki_padded_extent,
     _ozaki_single_tile_fits,
     _pack_ozaki_block,
+    _partition_stripes,
     _record_memory_peak,
     _split_f64_to_df_gpu,
     _sum_partials_host,
@@ -716,13 +719,26 @@ def run_riump2_os_mlx_fp32(
 
     with mx.stream(mx.gpu):
         use_mpp = _supports_mpp_fp32()
+        stripes_a = _partition_stripes(
+            range(len(ranges_a)),
+            {
+                ib: 4
+                * (_fp32_padded_extent((i1 - i0) * n_va) if use_mpp else (i1 - i0) * n_va)
+                * n_aux
+                for ib, (i0, i1) in enumerate(ranges_a)
+            },
+            cap_bytes,
+        )
+        eps_total = (
+            int(eps_occ_a.size) + int(eps_vir_a.size) + int(eps_occ_b.size) + int(eps_vir_b.size)
+        )
+        _admit_fp32_pack_phase(
+            b_iap_a, b_iap_b, ranges_a, ranges_b, stripes_a,
+            use_mpp=use_mpp, eps_count=eps_total, same_spin=False,
+        )
 
         def _mpp_fits_int32(pm: int, pn: int) -> bool:
             return max(pm, pn, n_aux, pm * pn, pm * n_aux, pn * n_aux) < 2**31
-
-        def _block_rows(count: int, n_vir: int) -> int:
-            m = count * n_vir
-            return _fp32_padded_extent(m) if use_mpp else m
 
         def _upload_fp32_block(
             b_iap: np.ndarray | mx.array,
@@ -752,21 +768,6 @@ def run_riump2_os_mlx_fp32(
                 return mx.array(arr, dtype=mx.float32), padded_rows, int(arr.nbytes)
             arr = np.ascontiguousarray(raw, dtype=np.float32)
             return mx.array(arr, dtype=mx.float32), rows, int(arr.nbytes)
-
-        stripes_a: list[list[int]] = []
-        cur_stripe: list[int] = []
-        cur_bytes = 0
-        for ib, (i0, i1) in enumerate(ranges_a):
-            blk_bytes = 4 * _block_rows(i1 - i0, n_va) * n_aux
-            if cur_stripe and cur_bytes + blk_bytes > cap_bytes:
-                stripes_a.append(cur_stripe)
-                cur_stripe = [ib]
-                cur_bytes = blk_bytes
-            else:
-                cur_stripe.append(ib)
-                cur_bytes += blk_bytes
-        if cur_stripe:
-            stripes_a.append(cur_stripe)
 
         eps_occ_a_df = _split_f64_to_df_gpu(eps_occ_a)
         eps_vir_a_df = _split_f64_to_df_gpu(eps_vir_a)
@@ -981,6 +982,28 @@ def run_riump2_os_ozaki_metal(
     contract_reduce_s = 0.0
 
     need_cpu_bufs = any(mode != "gpu_prepacked" for mode in pair_mode.values())
+    has_gemm_fallback = any(mode == "qc_gemm_fallback" for mode in pair_mode.values())
+    sorted_gpu_a = sorted(gpu_blocks_a)
+    stripes_a = _partition_stripes(
+        sorted_gpu_a,
+        {
+            ib: target_prefix
+            * _ozaki_padded_extent((ranges_a[ib][1] - ranges_a[ib][0]) * n_va, depth)
+            * depth
+            for ib in sorted_gpu_a
+        },
+        pack_cap,
+    )
+    eps_total = (
+        int(eps_occ_a.size) + int(eps_vir_a.size) + int(eps_occ_b.size) + int(eps_vir_b.size)
+    )
+    _admit_ozaki_pack_phase(
+        b_iap_a, b_iap_b, ranges_a, ranges_b, stripes_a,
+        depth=depth, target_prefix=target_prefix, eff_budget=eff_budget,
+        need_cpu_bufs=need_cpu_bufs, has_gemm_fallback=has_gemm_fallback,
+        eps_count=eps_total, same_spin=False,
+    )
+
     if need_cpu_bufs:
         eps_vv = eps_vir_a[:, None] + eps_vir_b[None, :]
         iajb_buf = np.empty((n_va, n_vb), dtype=np.float64)
@@ -1038,24 +1061,6 @@ def run_riump2_os_ozaki_metal(
             profile["os_prepack_s"] = prepack_s
             profile["os_contract_reduce_s"] = contract_reduce_s
         return e_os, gemm_infos
-
-    sorted_gpu_a = sorted(gpu_blocks_a)
-    stripes_a: list[list[int]] = []
-    cur_stripe: list[int] = []
-    cur_bytes = 0
-    for ib in sorted_gpu_a:
-        bi = ranges_a[ib][1] - ranges_a[ib][0]
-        pm = _ozaki_padded_extent(bi * n_va, depth)
-        blk_bytes = target_prefix * pm * depth
-        if cur_stripe and cur_bytes + blk_bytes > pack_cap:
-            stripes_a.append(cur_stripe)
-            cur_stripe = [ib]
-            cur_bytes = blk_bytes
-        else:
-            cur_stripe.append(ib)
-            cur_bytes += blk_bytes
-    if cur_stripe:
-        stripes_a.append(cur_stripe)
 
     with mx.stream(mx.gpu):
         eps_occ_a_df = _split_f64_to_df_gpu(eps_occ_a)

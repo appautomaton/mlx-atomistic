@@ -13,6 +13,8 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
@@ -25,8 +27,10 @@ from mlx_atomistic.qc.excited import (
 )
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
+    _as_real_array,
     _as_real_f64_contiguous,
     _check_chunked_finite_and_symmetric,
+    _contiguous_ri_factor,
     _symmetrize_matrix,
     _validate_basis_matches_system,
 )
@@ -2223,14 +2227,23 @@ def _prepare_metal_ri_factors(
     """
 
     remaining = _RI_CHUNK_CAP_BYTES
-    prepared: list[mx.array | np.ndarray | None] = []
+    # The caller still owns all host factors during upload. Count only the
+    # resident subset and the largest simultaneous FP32 staging copy.
+    staging = 0
+    uploads = []
+    for index, factor in enumerate(factors):
+        if factor is not None and 0 < factor.size * 4 <= remaining:
+            upload = factor.size * 4
+            remaining -= upload
+            staging = max(staging, _RI_CHUNK_CAP_BYTES - remaining + upload)
+            uploads.append((index, factor))
+    if not uploads:
+        return factors
+    _admission.admit(additional_bytes=staging)
+    prepared: list[mx.array | np.ndarray | None] = list(factors)
     with _metal_cache_guard(), mx.stream(mx.gpu):
-        for factor in factors:
-            if factor is None or not factor.size or factor.size * 4 > remaining:
-                prepared.append(factor)
-                continue
-            prepared.append(_upload_ri_factor(factor))
-            remaining -= factor.size * 4
+        for index, factor in uploads:
+            prepared[index] = _upload_ri_factor(factor)
     return tuple(prepared)
 
 
@@ -2537,13 +2550,13 @@ def _wrap_trusted_b_lr_tensor(
     if w_val < 0.0:
         msg = f"omega must be nonnegative, got {w_val!r}"
         raise ValueError(msg)
-    arr = _as_real_f64_contiguous(tensor, "b_lr_tensor")
+    arr = _as_real_array(tensor, "b_lr_tensor")
     n_ao = orb_basis.n_ao
     if arr.ndim != 3 or arr.shape[1:] != (n_ao, n_ao):
         msg = f"b_lr_tensor must have shape (n_aux_lr, {n_ao}, {n_ao}), got {arr.shape}"
         raise ValueError(msg)
     return _ValidatedLRTensor(
-        tensor=arr,
+        tensor=_contiguous_ri_factor(arr),
         orb_basis_fingerprint=compute_basis_fingerprint(orb_basis),
         aux_basis_fingerprint=compute_basis_fingerprint(aux_basis),
         omega=w_val,
@@ -2567,9 +2580,7 @@ def _coerce_3d_f64_lr_array(
     *,
     require_nonempty: bool,
 ) -> np.ndarray:
-    raw = np.asarray(value)
-    if np.iscomplexobj(raw) or raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
-        _as_real_f64_contiguous(value, "b_lr_tensor")
+    raw = _as_real_array(value, "b_lr_tensor")
     min_aux = 1 if require_nonempty else 0
     if raw.ndim != 3 or raw.shape[0] < min_aux or raw.shape[1:] != (n_ao, n_ao):
         if require_nonempty:
@@ -2583,7 +2594,7 @@ def _coerce_3d_f64_lr_array(
                 f"(n_aux_lr, {n_ao}, {n_ao}), got {raw.shape}"
             )
         raise ValueError(msg)
-    return _as_real_f64_contiguous(raw, "b_lr_tensor")
+    return _contiguous_ri_factor(raw)
 
 
 def _resolve_basis_and_grid(
@@ -3725,6 +3736,11 @@ def run_ri_tda(
     beta_lr = spec.lr_exchange_beta
     need_k = alpha_hf != 0.0
     need_lr = beta_lr != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    _memory.admit_mo_blocks(
+        ((n_occ_act, n_virt),),
+        exchange_aux=(integrals.n_aux if need_k else 0) + (b_lr.shape[0] if need_lr else 0),
+        transition_aux=integrals.n_aux if is_singlet else 0,
+    )
 
     b_ov = (
         _transform_b_mo_block(integrals.b_tensor, c_act, c_vir, backend=resolved_backend)
@@ -4014,6 +4030,12 @@ def run_ri_tddft(
     beta_lr = spec.lr_exchange_beta
     need_k = alpha_hf != 0.0
     need_lr = beta_lr != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    _memory.admit_mo_blocks(
+        ((n_occ_act, n_virt),),
+        exchange_aux=(integrals.n_aux if need_k else 0) + (b_lr.shape[0] if need_lr else 0),
+        transition_aux=(integrals.n_aux if is_singlet or need_k else 0)
+        + (b_lr.shape[0] if need_lr else 0),
+    )
 
     b_ov = (
         _transform_b_mo_block(integrals.b_tensor, c_act, c_vir, backend=resolved_backend)
@@ -4401,6 +4423,11 @@ def run_ri_utda(
     beta_lr = spec.lr_exchange_beta
     need_k = alpha_hf != 0.0
     need_lr = beta_lr != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    _memory.admit_mo_blocks(
+        tuple((o, v) for o, v in ((noa, nva), (nob, nvb)) if o and v),
+        exchange_aux=(integrals.n_aux if need_k else 0) + (b_lr.shape[0] if need_lr else 0),
+        transition_aux=integrals.n_aux,
+    )
 
     bov_a = (
         _transform_b_mo_block(integrals.b_tensor, c_oa, c_va, backend=resolved_backend)
@@ -4895,6 +4922,11 @@ def run_ri_sftda(
     beta_lr = spec.lr_exchange_beta
     need_k = alpha_hf != 0.0
     need_lr = beta_lr != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    _memory.admit_mo_blocks(
+        ((noa, nvb),),
+        exchange_aux=(integrals.n_aux if need_k else 0) + (b_lr.shape[0] if need_lr else 0),
+        transition_aux=0,
+    )
 
     boo_a = (
         _transform_b_mo_block(integrals.b_tensor, c_oa, c_oa, backend=resolved_backend)

@@ -12,6 +12,7 @@ from typing import Any, Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.qc._eri_metal import apply_eri_3c_schwarz_mask
 from mlx_atomistic.qc._grad_metal import (
@@ -89,12 +90,15 @@ from mlx_atomistic.qc.grad import (
     _merge_schwarz_tol,
     _merge_schwarz_tol_with_explicit,
     _MetricFactor,
+    _relaxed_density_bytes,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
     _resolve_grad_eri_options,
     _resolve_scf_schwarz_state,
     _ri_jk_response,
+    _scf_density_bytes,
     _solve_cphf_zvector,
+    _transition_density_bytes,
     _validate_point_charges_for_integrals,
     _verify_or_align_b_gauge,
 )
@@ -552,6 +556,18 @@ def _build_cis_r_response_ao(
         with _open_cis_response_executor(b_scf) as local_exec:
             return local_exec.apply(r_ao, symmetric=False, c_j=2.0 * delta_s, c_k=-1.0)
     return cpu_ri_exec.apply(r_ao, symmetric=False, c_j=2.0 * delta_s, c_k=-1.0)
+
+
+def _cis_density_bytes(
+    n_ao: int, factor: _MetricFactor, n_occ: int, n_occ_act: int, n_virt: int
+) -> int:
+    """Count the separable build, then the transition exchange added to its ``gamma_3c``."""
+
+    dense = 8 * factor.n_aux * n_ao**2
+    return max(
+        _relaxed_density_bytes(n_ao, factor, n_occ),
+        dense + _transition_density_bytes(n_ao, factor, n_occ_act, n_virt),
+    )
 
 
 def _build_cis_r_2e_densities(
@@ -1506,6 +1522,7 @@ def _run_ri_cis_gradient_once(
             exact = exact + compute_point_charge_attraction(pc_field, orb_basis, backend="cpu")
         # Contract the raw integrals directly. A second full RI tensor is not needed.
         n_ao = orb_basis.n_ao
+        _admission.admit(additional_bytes=int(3 * 8 * raw.shape[0] * n_ao * n_occ))
         raw_flat = raw.reshape(raw.shape[0], n_ao * n_ao)
         density = 2.0 * (c_occ @ c_occ.T)
         fitted = factor_scf.apply_inv_sqrt((raw_flat @ density.ravel())[:, None])
@@ -1894,6 +1911,8 @@ def _run_ri_cis_gradient_once(
         w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
         w_hf = 0.5 * w_hf + 0.5 * w_hf.T
 
+    n_ao = orb_basis.n_ao
+    _admission.admit(additional_bytes=_scf_density_bytes(n_ao, factor_scf, n_occ))
     gamma_3c_rhf, gamma_2c_rhf = _build_rhf_2e_densities(
         b_scf,
         factor_scf,
@@ -2011,6 +2030,9 @@ def _run_ri_cis_gradient_once(
     w_cis_ao = 0.5 * w_cis_ao + 0.5 * w_cis_ao.T
 
     # 3. Separable (P_rel * D_hf) and non-separable (R * R) 2e auxiliary densities.
+    _admission.admit(
+        additional_bytes=_cis_density_bytes(n_ao, factor_scf, n_occ, n_occ_act, n_virt)
+    )
     gamma_3c_cis, gamma_2c_cis = _build_mp2_separable_scf_densities(
         b_scf,
         factor_scf,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Literal
 
@@ -17,7 +17,11 @@ from mlx_atomistic._ozaki.packing import gram_source
 from mlx_atomistic._ozaki.policy import HEADROOM, MAX_WORKSPACE, Hardware, blas_provider
 from mlx_atomistic._ozaki.tiles import TILE_M, TILE_N, Geometry
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
-from mlx_atomistic.core import _bounded_metal_limit_bytes, _metal_working_set_bytes
+from mlx_atomistic.core import (
+    _bounded_metal_limit_bytes,
+    _metal_working_set_bytes,
+    _stricter_limit,
+)
 
 QCGemmBackend = Literal["cpu", "ozaki"]
 
@@ -47,20 +51,6 @@ def _effective_qc_allocator_limits() -> tuple[int, int]:
         working_set_bytes=working_set,
     )
     return memory_limit, cache_limit
-
-
-@contextmanager
-def _stricter_limit(set_limit: Callable[[int], int], requested: int) -> Iterator[None]:
-    """Apply the smaller of the current and requested limit, then restore the current one."""
-
-    # MLX reports the current cache limit only when it is replaced.
-    previous = set_limit(requested)
-    try:
-        if previous < requested:
-            set_limit(previous)
-        yield
-    finally:
-        set_limit(previous)
 
 
 def bounded_qc_cache(limit_bytes: int) -> AbstractContextManager[None]:

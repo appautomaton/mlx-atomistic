@@ -1063,10 +1063,20 @@ def test_ozaki_and_mlx_fp32_gpu_edge_shapes_multistripe_and_multislab(ozaki_gpu,
     assert abs(eo_fp_ms - r_cpu.opposite_spin_energy) <= 1e-5
     assert abs(es_fp_ms - r_cpu.same_spin_energy) <= 1e-5
 
-    # Multi-slab k > SLAB_K fallback through qc_gemm on GPU.
+    # This long Gaussian product exceeds the prefix-16 rounding error bound.
     k_multi = SLAB_K + 16
     a_ms = rng.standard_normal((4, k_multi))
     b_ms = rng.standard_normal((4, k_multi))
+    guarded, guard = qc_gemm(
+        a_ms, b_ms, op_b="T", backend="ozaki", target_prefix=16, min_dim=0, min_ops=0
+    )
+    assert guard.route == "blas" and "dynamic range" in guard.reason
+    np.testing.assert_allclose(guarded, a_ms @ b_ms.T, rtol=0.0, atol=1e-10)
+
+    # Keep the same shape and nonzero tail on a binary grid that needs no rounding.
+    a_ms = np.ldexp(np.rint(np.ldexp(a_ms, 20)), -20)
+    b_ms = np.ldexp(np.rint(np.ldexp(b_ms, 20)), -20)
+    assert np.any(a_ms[:, SLAB_K:] @ b_ms[:, SLAB_K:].T)
     prod_ms, info_ms = qc_gemm(
         a_ms,
         b_ms,

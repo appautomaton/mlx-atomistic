@@ -12,6 +12,7 @@ import numpy as np
 import scipy.linalg
 import scipy.sparse.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.qc._eri_metal import (
     apply_eri_3c_schwarz_mask,
@@ -28,6 +29,7 @@ from mlx_atomistic.qc._grad_metal import (
     validate_grad_backend,
 )
 from mlx_atomistic.qc._gto_grad_kernels import (
+    _ERI3C_GRAD_SCRATCH_CAP_BYTES,
     contract_1e_gradients,
     contract_eri_2c_gradient,
     contract_eri_3c_gradient,
@@ -81,6 +83,7 @@ from mlx_atomistic.qc.molecule import (
 )
 from mlx_atomistic.qc.mp2 import RIMP2Config, _build_b_iap
 from mlx_atomistic.qc.rhf import (
+    _RHF_HOST_BUFFER_CAP_BYTES,
     RHFConfig,
     RHFResult,
     _build_exchange_half_from_density,
@@ -1155,6 +1158,9 @@ def _build_b_from_factor(
     """Build ``B`` from ``factor`` and fall back to ``eigh`` if Cholesky solve overflows."""
 
     n_aux, n_ao, _ = eri_3c.shape
+    # The raw integrals are live. The solve and its contiguous copy overlap.
+    blocks = 2 * min(n_aux, 64) * n_ao**2
+    _admission.admit(additional_bytes=int(2 * eri_3c.nbytes + 8 * (blocks + 3 * n_aux**2)))
     eri_2d = eri_3c.reshape(n_aux, n_ao * n_ao)
     active_factor = factor
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
@@ -2492,6 +2498,113 @@ def _solve_uhf_cphf_zvector(
         return xa, xb, converged, iters, res_true
 
 
+def _grad_block_rows(n_rows: int, row_words: int) -> int:
+    """Return the rows of one streamed float64 block under the host buffer cap."""
+
+    return max(1, min(n_rows, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * row_words)))
+
+
+def _scf_density_bytes(n_ao: int, factor: _MetricFactor, *occupied: int) -> int:
+    """Count ``gamma_3c``, held occupied pairs and one streamed exchange block.
+
+    Spins run in sequence, so only the largest channel counts. Pass no
+    channels when the build has no exact exchange. The derivative contraction
+    follows and holds ``gamma_3c`` with one block of its own.
+    """
+
+    n_aux = factor.n_aux
+    n_occ = max(occupied, default=0)
+    words = 0
+    if n_occ > 0:
+        held = 6 if factor.has_dropped else 4
+        rows = _grad_block_rows(n_aux, n_ao * n_occ)
+        words = held * n_aux * n_occ**2 + rows * (2 * n_ao**2 + 2 * n_ao * n_occ)
+    build = 8 * (words + 5 * n_aux**2)
+    return int(8 * n_aux * n_ao**2 + max(build, _ERI3C_GRAD_SCRATCH_CAP_BYTES))
+
+
+def _relaxed_density_bytes(n_ao: int, factor: _MetricFactor, *occupied: int) -> int:
+    """Count ``gamma_3c`` and AO-occupied factors for a relaxed difference density.
+
+    ``gamma_3c`` starts as a sum of two dense products. With two spins, the
+    factors of the first spin overlap those of the second.
+    """
+
+    n_aux = factor.n_aux
+    n_occ = max(occupied)
+    dense = n_aux * n_ao**2
+    half = n_aux * n_ao * n_occ
+    held = 8 if factor.has_dropped else (3 if len(occupied) == 1 else 5)
+    rows = _grad_block_rows(n_aux, n_ao * n_occ)
+    streamed = rows * (2 * n_ao**2 + n_ao * n_occ)
+    build = 8 * (max(dense + 3 * half, held * half + streamed) + 5 * n_aux**2)
+    return int(8 * dense + max(build, _ERI3C_GRAD_SCRATCH_CAP_BYTES))
+
+
+def _transition_density_bytes(
+    n_ao: int, factor: _MetricFactor, n_occ_act: int, n_virt: int
+) -> int:
+    """Count held pair factors and streamed blocks of an excited-state exchange density.
+
+    The caller counts ``gamma_3c``, because CIS and TDA hold a different number of them.
+    """
+
+    n_aux = factor.n_aux
+    pairs = (9 if factor.has_dropped else 6) * n_aux * n_occ_act * n_virt
+    rows = _grad_block_rows(n_aux, n_ao * max(n_occ_act, n_virt))
+    aux_rows = _grad_block_rows(n_aux, n_ao**2)
+    streamed = 2 * rows * n_ao * n_virt + aux_rows * (
+        3 * n_ao**2 + n_ao * (n_occ_act + n_virt) + n_occ_act**2 + n_virt**2
+    )
+    return int(8 * (pairs + streamed + 5 * n_aux**2))
+
+
+def _mp2_amplitude_bytes(
+    b_scf: np.ndarray, n_mo: int, factor: _MetricFactor, *channels: tuple[int, int]
+) -> int:
+    """Count retained ``(i, a, P)`` factors and the amplitudes of one occupied orbital.
+
+    The last Lagrangian block stays bound while the closed-shell CPU response streams
+    its own. The open-shell response has an executor that admits its workspace.
+    """
+
+    n_aux_scf, n_ao, _ = b_scf.shape
+    n_pairs = sum(occ * virt for occ, virt in channels)
+    # The transformed integrals and both orders of their density are held together.
+    words = 3 * n_pairs * factor.n_eff
+    if factor.has_dropped:
+        assert factor.evals_drop is not None
+        words += n_pairs * (factor.n_aux + 2 * factor.evals_drop.size)
+    # Each step names its slices, so those of the previous step are still live.
+    copies = 10 if len(channels) == 1 else 12
+    words += copies * max(occ for occ, _ in channels) * max(virt for _, virt in channels) ** 2
+    rows = _grad_block_rows(factor.n_eff, n_ao * n_mo)
+    words += rows * n_ao * sum(2 * occ + virt for occ, virt in channels)
+    # The Lagrangian and relaxation keep about sixteen dense matrices per spin.
+    words += 16 * len(channels) * n_ao**2
+    if len(channels) == 1:
+        words += n_ao**2 * max(1, min(n_aux_scf, _RHF_HOST_BUFFER_CAP_BYTES // (8 * n_ao**2)))
+    return int(8 * words)
+
+
+def _mp2_density_bytes(
+    n_ao: int,
+    factor_mp2: _MetricFactor,
+    factor_scf: _MetricFactor,
+    occupied: tuple[int, ...],
+    *channels: tuple[int, int],
+) -> int:
+    """Count the MP2 pair density, which stays live through the separable build."""
+
+    n_aux = factor_mp2.n_aux
+    n_occ = max(occ for occ, _ in channels)
+    pairs = sorted(n_aux * occ * virt for occ, virt in channels)
+    held = (5 if factor_mp2.has_dropped else 4) * pairs[-1] + sum(pairs[:-1])
+    rows = _grad_block_rows(n_aux, n_ao * n_occ)
+    words = n_aux * n_ao**2 + held + 5 * n_aux**2 + rows * (2 * n_ao**2 + n_ao * n_occ)
+    return int(8 * words) + _relaxed_density_bytes(n_ao, factor_scf, *occupied)
+
+
 def _build_rhf_2e_densities(
     b_scf: np.ndarray,
     factor_scf: _MetricFactor,
@@ -3071,6 +3184,7 @@ def run_rhf_gradient(
         w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
         w_hf = 0.5 * w_hf + 0.5 * w_hf.T
 
+    _admission.admit(additional_bytes=_scf_density_bytes(orb_basis.n_ao, factor_scf, n_occ))
     gamma_3c, gamma_2c = _build_rhf_2e_densities(
         b_scf,
         factor_scf,
@@ -3453,6 +3567,7 @@ def run_rimp2_gradient(
         w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
         w_hf = 0.5 * w_hf + 0.5 * w_hf.T
 
+    _admission.admit(additional_bytes=_scf_density_bytes(orb_basis.n_ao, factor_scf, n_occ))
     gamma_3c_rhf, gamma_2c_rhf = _build_rhf_2e_densities(
         b_scf,
         factor_scf,
@@ -3664,6 +3779,9 @@ def run_rimp2_gradient(
     n_eff_mp2 = factor_mp2.n_eff
     n_aux_mp2 = factor_mp2.n_aux
 
+    _admission.admit(
+        additional_bytes=_mp2_amplitude_bytes(b_scf, n_mo, factor_mp2, (n_occ_act, n_virt))
+    )
     # Build b_iap (n_occ_act, n_virt, n_eff_mp2) and accumulate P^(2)_act, P^(2)_vir, Gamma_{ia,P}.
     b_iap = _build_b_iap(b_mp2, c_act, c_vir)
     b_iap_2d = b_iap.reshape(n_occ_act * n_virt, n_eff_mp2)
@@ -3827,6 +3945,11 @@ def run_rimp2_gradient(
     w2_ao = 0.5 * w2_ao + 0.5 * w2_ao.T
 
     # Non-separable MP2 3-center and 2-center auxiliary densities on mp2_aux.
+    _admission.admit(
+        additional_bytes=_mp2_density_bytes(
+            n_ao, factor_mp2, factor_scf, (n_occ,), (n_occ_act, n_virt)
+        )
+    )
     tilde_gamma_2d = factor_mp2.apply_inv_sqrt_t(gamma_pia.reshape(n_eff_mp2, n_occ_act * n_virt))
     tilde_gamma = tilde_gamma_2d.reshape(n_aux_mp2, n_occ_act, n_virt)
     b_pia_2d = np.ascontiguousarray(b_iap.transpose(2, 0, 1)).reshape(
@@ -4281,6 +4404,9 @@ def run_uhf_gradient(
         w_uhf = w_uhf + dropped_ao.uhf_delta_w(fock_a, d_a, fock_b, d_b)
         w_uhf = 0.5 * w_uhf + 0.5 * w_uhf.T
 
+    _admission.admit(
+        additional_bytes=_scf_density_bytes(orb_basis.n_ao, factor_scf, n_alpha, n_beta)
+    )
     gamma_3c, gamma_2c = _build_uhf_2e_densities(
         b_scf,
         factor_scf,
@@ -4724,6 +4850,9 @@ def run_riump2_gradient(
         w_uhf = w_uhf + dropped_ao.uhf_delta_w(fock_a, d_a, fock_b, d_b)
         w_uhf = 0.5 * w_uhf + 0.5 * w_uhf.T
 
+    _admission.admit(
+        additional_bytes=_scf_density_bytes(orb_basis.n_ao, factor_scf, n_alpha, n_beta)
+    )
     gamma_3c_uhf, gamma_2c_uhf = _build_uhf_2e_densities(
         b_scf,
         factor_scf,
@@ -4966,6 +5095,9 @@ def run_riump2_gradient(
     n_aux_mp2 = factor_mp2.n_aux
     need_a = has_aa or has_ab
     need_b = has_bb or has_ab
+    _admission.admit(
+        additional_bytes=_mp2_amplitude_bytes(b_scf, n_mo, factor_mp2, (n_oa, n_va), (n_ob, n_vb))
+    )
 
     b_iap_a = (
         _build_spin_b_iap(b_mp2, c_act_a, c_vir_a)
@@ -5302,6 +5434,11 @@ def run_riump2_gradient(
     w2_ao = 0.5 * w2_ao + 0.5 * w2_ao.T
 
     # Non-separable MP2 3-center and 2-center auxiliary densities on mp2_aux.
+    _admission.admit(
+        additional_bytes=_mp2_density_bytes(
+            n_ao, factor_mp2, factor_scf, (n_alpha, n_beta), (n_oa, n_va), (n_ob, n_vb)
+        )
+    )
     gamma_3c_mp2 = np.zeros((n_aux_mp2, n_ao, n_ao), dtype=np.float64)
     gamma_2c_mp2 = np.zeros((n_aux_mp2, n_aux_mp2), dtype=np.float64)
     drop_num = (

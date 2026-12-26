@@ -63,7 +63,8 @@ def _auto_host(workspace: int) -> tuple[Hardware, int] | None:
         host = metal.hardware()
         Geometry(1, 1, 1, 16).admit(host, workspace)
         limit, _ = _effective_qc_allocator_limits()
-        free = min(limit, host.recommended_bytes) - mx.get_active_memory() - mx.get_cache_memory()
+        limit = min(limit, host.recommended_bytes, mx.get_memory_limit())
+        free = limit - mx.get_active_memory() - mx.get_cache_memory()
     except (RuntimeError, MemoryError):
         # Unsupported hardware or unavailable allocator telemetry. No kernel
         # has run yet. Numerical and execution failures must still propagate.

@@ -14,6 +14,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki.tiles import GROUP, _padded
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._eri_metal import (
@@ -50,7 +51,12 @@ from mlx_atomistic.qc._gto_kernels import (
 from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _mpp_fp32_kernel
 from mlx_atomistic.qc._spherical import cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc.basis import BasisSet
-from mlx_atomistic.qc.integrals import _as_real_f64_contiguous, _validate_nonneg_real
+from mlx_atomistic.qc.integrals import (
+    _as_real_array,
+    _as_real_f64_contiguous,
+    _contiguous_ri_factor,
+    _validate_nonneg_real,
+)
 
 GradBackend = Literal["auto", "cpu", "metal"]
 
@@ -458,6 +464,7 @@ def _gpu_matmul_fp32_batched(a: mx.array, b: mx.array) -> mx.array:
     raise RuntimeError(msg)
 
 
+@_admission.workspace_scope()
 def compute_eri_3c_for_grad(
     basis: BasisSet,
     aux_basis: BasisSet,
@@ -509,6 +516,8 @@ def compute_eri_3c_for_grad(
             msg = "compute_eri_3c_for_grad backend='metal' requires Apple Silicon Metal GPU"
             raise RuntimeError(msg)
         if precision == "fp32":
+            # The other routes pass the same check inside compute_eri_3c.
+            _admission.ensure_workspace(8 * aux_basis.n_ao * basis.n_ao**2)
             return compute_eri_3c_metal(
                 basis,
                 aux_basis,
@@ -653,10 +662,11 @@ def _exchange_slab_k_gpu(
 
 
 def _validate_b_tensor_for_cphf(b_tensor: np.ndarray) -> np.ndarray:
-    arr = _as_real_f64_contiguous(b_tensor, "b_tensor")
+    arr = _as_real_array(b_tensor, "b_tensor")
     if arr.ndim != 3 or arr.shape[1] != arr.shape[2] or arr.shape[1] < 1:
         msg = f"b_tensor must have shape (n_aux, n_ao, n_ao), got {arr.shape}"
         raise ValueError(msg)
+    arr = _contiguous_ri_factor(arr)
     _check_finite_array(arr, "b_tensor")
     return arr
 
@@ -717,6 +727,14 @@ class _BaseCPHFMetalOperator:
             ),
         )
 
+        # One admission covers every response of the solve. The upload holds a host and a
+        # GPU copy of the resident tensor or slab. Exchange then works in smaller sub-slabs.
+        row_bytes = 4 * self._n_ao**2
+        held = (self._n_aux if self._resident else self._slab_size) * row_bytes
+        exchange = min(held, max(row_bytes, _CPHF_EXCH_SCRATCH_CAP_BYTES))
+        _admission.admit(
+            additional_bytes=int(held + max(held, 4 * exchange) + 64 * self._n_ao**2)
+        )
         self._allocator_cm = bounded_qc_allocator()
         self._allocator_cm.__enter__()
         try:
@@ -1696,10 +1714,14 @@ def contract_eri_3c_gradient_metal(
 
     n_ao = basis.n_ao
     n_aux = aux_basis.n_ao
-    g3 = _as_real_f64_contiguous(gamma_3c, "gamma_3c")
+    g3 = _as_real_array(gamma_3c, "gamma_3c")
     if g3.shape != (n_aux, n_ao, n_ao):
         msg = f"gamma_3c must have shape {(n_aux, n_ao, n_ao)}, got {g3.shape}"
         raise ValueError(msg)
+    copies = int(g3.dtype != np.float64 or not g3.flags.c_contiguous) + int(s_tol > 0.0)
+    if copies:
+        _admission.admit(additional_bytes=8 * g3.size * copies)
+    g3 = np.ascontiguousarray(g3, dtype=np.float64)
     _check_finite_array(g3, "gamma_3c")
     if s_tol > 0.0:
         g3 = apply_eri_3c_schwarz_mask(

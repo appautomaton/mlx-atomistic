@@ -12,6 +12,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.qc._eri_metal import apply_eri_3c_schwarz_mask
 from mlx_atomistic.qc._grad_metal import (
@@ -90,6 +91,7 @@ from mlx_atomistic.qc.grad import (
     _resolve_bases_for_gradient,
     _resolve_grad_eri_options,
     _resolve_scf_schwarz_state,
+    _scf_density_bytes,
     _validate_optional_eri_backend,
     _validate_optional_eri_precision,
     _validate_optional_nonneg_real,
@@ -98,8 +100,10 @@ from mlx_atomistic.qc.grad import (
 )
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
+    _as_real_array,
     _as_real_f64_contiguous,
     _check_matrix_finite_and_symmetric,
+    _contiguous_ri_factor,
     _symmetrize_matrix,
     _validate_basis_matches_system,
     _validate_nonneg_real,
@@ -1881,6 +1885,7 @@ def _factorize_metric_2c_lr(
     )
 
 
+@_admission.workspace_scope()
 def _prepare_lr_factor_and_b(
     orb_basis: BasisSet,
     scf_aux: BasisSet,
@@ -1906,7 +1911,7 @@ def _prepare_lr_factor_and_b(
         empty = np.zeros((0, n_ao, n_ao), dtype=np.float64)
         empty.setflags(write=False)
         if b_tensor_lr is not None:
-            b_arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+            b_arr = _as_real_array(b_tensor_lr, "b_tensor_lr")
             if b_arr.shape != (0, n_ao, n_ao):
                 msg = (
                     f"b_tensor_lr shape {b_arr.shape} does not match empty "
@@ -1915,7 +1920,12 @@ def _prepare_lr_factor_and_b(
                 raise ValueError(msg)
         return None, empty, None
 
+    raw_bytes = 8 * n_aux * n_ao**2
     if b_tensor_lr is None:
+        # The projected factor joins the raw integrals. Symmetrizing it streams 64 rows.
+        blocks = 2 * min(n_aux, 64) * n_ao**2
+        _admission.admit(additional_bytes=int(2 * raw_bytes + 8 * (blocks + n_aux**2)))
+        _admission.cover_workspace(raw_bytes)
         eri_3c_lr_raw = compute_eri_3c_lr(
             orb_basis,
             scf_aux,
@@ -1932,13 +1942,14 @@ def _prepare_lr_factor_and_b(
         b_lr.setflags(write=False)
         return factor_lr, b_lr, eri_3c_lr_raw
 
-    b_arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+    b_arr = _as_real_array(b_tensor_lr, "b_tensor_lr")
     if b_arr.shape != (factor_lr.n_eff, n_ao, n_ao):
         msg = (
             f"b_tensor_lr shape {b_arr.shape} does not match expected "
             f"({factor_lr.n_eff}, {n_ao}, {n_ao})"
         )
         raise ValueError(msg)
+    b_arr = _contiguous_ri_factor(b_arr)
     _check_finite_array(b_arr, "b_tensor_lr")
 
     # Verify supplied b_tensor_lr matches the expected (basis, aux_basis, omega) gauge.
@@ -1970,11 +1981,11 @@ def _prepare_lr_factor_and_b(
         )
         raise ValueError(msg)
 
-    eri_3c_lr_raw = (
-        compute_eri_3c_lr(orb_basis, scf_aux, omega, pair_screen_tol=screen_tol)
-        if factor_lr.has_dropped
-        else None
-    )
+    eri_3c_lr_raw = None
+    if factor_lr.has_dropped:
+        _admission.admit(additional_bytes=int(raw_bytes))
+        _admission.cover_workspace(raw_bytes)
+        eri_3c_lr_raw = compute_eri_3c_lr(orb_basis, scf_aux, omega, pair_screen_tol=screen_tol)
     return factor_lr, b_arr, eri_3c_lr_raw
 
 
@@ -3034,6 +3045,19 @@ def run_rks_gradient(
         w_mat = w_mat + dropped_ao.rhf_delta_w(fock_ao, d_mat)
         w_mat = 0.5 * w_mat + 0.5 * w_mat.T
 
+    n_ao = orb_basis.n_ao
+    occupied = (n_occ,)
+    density_bytes = _scf_density_bytes(
+        n_ao, factor_scf, *(occupied if spec.hf_exchange_alpha != 0.0 else ())
+    )
+    has_lr_density = need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0
+    if has_lr_density:
+        # The full-range gamma_3c stays live while the long-range densities are built.
+        density_bytes = max(
+            density_bytes,
+            8 * factor_scf.n_aux * n_ao**2 + _scf_density_bytes(n_ao, factor_lr, *occupied),
+        )
+    _admission.admit(additional_bytes=density_bytes)
     gamma_3c, gamma_2c = _build_rks_2e_densities(
         b_scf,
         factor_scf,
@@ -3073,7 +3097,7 @@ def run_rks_gradient(
         in_place=True,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c, n_atoms=system.n_atoms)
 
-    if need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0:
+    if has_lr_density:
         gamma_3c_lr, gamma_2c_lr = _build_rks_lr_exchange_densities(
             b_lr,
             factor_lr,
@@ -3518,6 +3542,19 @@ def run_uks_gradient(
         w_uks = w_uks + dropped_ao.uhf_delta_w(fock_a, d_a, fock_b, d_b)
         w_uks = 0.5 * w_uks + 0.5 * w_uks.T
 
+    n_ao = orb_basis.n_ao
+    occupied = (c_occ_a.shape[1], c_occ_b.shape[1])
+    density_bytes = _scf_density_bytes(
+        n_ao, factor_scf, *(occupied if spec.hf_exchange_alpha != 0.0 else ())
+    )
+    has_lr_density = need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0
+    if has_lr_density:
+        # The full-range gamma_3c stays live while the long-range densities are built.
+        density_bytes = max(
+            density_bytes,
+            8 * factor_scf.n_aux * n_ao**2 + _scf_density_bytes(n_ao, factor_lr, *occupied),
+        )
+    _admission.admit(additional_bytes=density_bytes)
     gamma_3c, gamma_2c = _build_uks_2e_densities(
         b_scf,
         factor_scf,
@@ -3558,7 +3595,7 @@ def run_uks_gradient(
         in_place=True,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c, n_atoms=system.n_atoms)
 
-    if need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0:
+    if has_lr_density:
         gamma_3c_lr, gamma_2c_lr = _build_uks_lr_exchange_densities(
             b_lr,
             factor_lr,

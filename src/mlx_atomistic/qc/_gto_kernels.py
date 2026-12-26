@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._boys import boys_f
 from mlx_atomistic.qc._spherical import (
     cart_exponents,
@@ -1094,6 +1095,7 @@ def compute_eri_3c_tensor(
     aux_subs = _expand_basis(aux_basis)
     n_ao = basis.n_ao
     n_aux = aux_basis.n_ao
+    _admission.ensure_workspace(8 * n_aux * n_ao**2)
     out = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
 
     ao_buckets = _group_shell_pairs_by_l(ao_subs)

@@ -10,8 +10,12 @@ import mlx.core as mx
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._backend import bounded_qc_allocator
-from mlx_atomistic.qc._excited_metal import _transform_dipole_ao_ov
+from mlx_atomistic.qc._excited_metal import (
+    _metal_mo_transform_workspace_bytes,
+    _transform_dipole_ao_ov,
+)
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet
@@ -869,6 +873,23 @@ def _build_rocis_blocks(
     n_v = n_mo - n_closed_tot - n_o
     has_cvt = bool(include_cv_triplet and n_o >= 1 and n_c > 0 and n_v > 0)
 
+    n_aux, n_ao, _ = b_tensor.shape
+    width = max(n_c, n_o, n_v)
+    pair_width = n_c * n_o + n_c * n_v + n_o * n_v
+    diagonal_width = n_c**2 + n_o**2 + n_v**2
+    if backend == "mlx_fp32":
+        scratch = _metal_mo_transform_workspace_bytes(
+            n_aux, n_ao, width, chunk_cap_bytes=chunk_cap_bytes
+        )
+        itemsize = 4
+    else:
+        row_bytes = 8 * (n_ao * width + width**2)
+        scratch = 2 * min(n_aux * row_bytes, max(row_bytes, chunk_cap_bytes))
+        itemsize = 8
+    one_body = 8 * (n_ao * (n_c + n_o + n_v + width) + 4 * diagonal_width + pair_width)
+    workspace = one_body + itemsize * n_aux * (diagonal_width + pair_width) + scratch
+    _admission.admit(additional_bytes=workspace)
+
     c_mat = rohf_result.mo_coefficients
     c_c = np.ascontiguousarray(c_mat[:, n_frozen:n_closed_tot], dtype=np.float64)
     c_o = np.ascontiguousarray(c_mat[:, n_closed_tot : n_closed_tot + n_o], dtype=np.float64)
@@ -900,7 +921,6 @@ def _build_rocis_blocks(
     ko_cc = _symmetrize(fb_cc - fa_cc) if n_c > 0 else np.empty((0, 0), dtype=np.float64)
     ko_vv = _symmetrize(fb_vv - fa_vv) if n_v > 0 else np.empty((0, 0), dtype=np.float64)
 
-    n_aux = int(b_tensor.shape[0])
     b_dtype = np.float32 if backend == "mlx_fp32" else np.float64
 
     need_cc = n_c > 0 and (n_o > 0 or n_v > 0)
@@ -1140,6 +1160,9 @@ class _ROCISCPUOperator:
         n_c, n_o, n_v, n_aux = blocks.n_c, blocks.n_o, blocks.n_v, blocks.n_aux
         bytes_per_p = max(1, 8 * (2 * n_c * n_o + 2 * n_o * n_v + 3 * n_c * n_v))
         self.p_blk = max(1, min(n_aux, chunk_cap_bytes // bytes_per_p))
+        # Exchange also keeps the transposed open-open factor for this slab.
+        scratch = min(n_aux, self.p_blk) * (2 * bytes_per_p + 8 * n_o**2)
+        _admission.admit(additional_bytes=scratch)
 
     def diag(self) -> np.ndarray:
         return _rocis_diag_from_blocks(self.blocks)
@@ -1275,6 +1298,13 @@ class _ROCISMetalOperator:
             ),
         )
         self.p_blk = max(1, min(n_aux, chunk_cap_bytes // bytes_per_p))
+
+        # Resident buffers are shared by the contractions. The serial slab
+        # also holds reordered intermediates even when input factors are resident.
+        scratch = 4 * min(n_aux, self.p_blk) * (
+            n_c**2 + n_o**2 + n_v**2 + 3 * n_c * n_o + 3 * n_o * n_v + 4 * n_c * n_v
+        )
+        _admission.admit(additional_bytes=(total_b_bytes if self._resident else 0) + scratch)
 
         self._b_cc_gpu: mx.array | None = None
         self._b_co_gpu: mx.array | None = None

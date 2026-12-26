@@ -10,12 +10,15 @@ from typing import Any, Literal
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._excited_metal import (
     ClosedShellADC2MetalOps,
     ClosedShellCISMetalOperator,
     ExcitedBackend,
     OpenShellUADC2MetalOps,
     OpenShellUCISMetalOperator,
+    _metal_mo_transform_workspace_bytes,
     _transform_dipole_ao_blocks,
     _transform_dipole_ao_ov,
     resolve_excited_backend,
@@ -1886,6 +1889,52 @@ def _transform_b_mo_block(
     return out
 
 
+def _admit_excited_mo_blocks(
+    b_tensor: np.ndarray,
+    channels: tuple[tuple[int, int], ...],
+    backend: Literal["cpu", "metal"],
+) -> None:
+    active = tuple((occ, virt) for occ, virt in channels if occ and virt)
+    n_aux, n_ao, _ = b_tensor.shape
+    width = max(max(channel) for channel in active)
+    if backend == "metal":
+        scratch = _metal_mo_transform_workspace_bytes(n_aux, n_ao, width)
+    else:
+        half_row_bytes = 8 * n_ao * width
+        scratch = 2 * min(n_aux * half_row_bytes, max(half_row_bytes, _HALF_TRANSFORM_CAP_BYTES))
+    _memory.admit_mo_blocks(
+        active,
+        exchange_aux=n_aux,
+        transition_aux=n_aux,
+        itemsize=4 if backend == "metal" else 8,
+        extra_bytes=scratch,
+    )
+
+
+def _open_shell_spin_blocks(
+    b_tensor: np.ndarray,
+    c_occ: np.ndarray,
+    c_virt: np.ndarray,
+    backend: Literal["cpu", "metal"],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n_occ, n_virt = c_occ.shape[1], c_virt.shape[1]
+    if n_occ and n_virt:
+        return (
+            _transform_b_mo_block(b_tensor, c_occ, c_occ, backend=backend),
+            _transform_b_mo_block(b_tensor, c_occ, c_virt, backend=backend),
+            _transform_b_mo_block(b_tensor, c_virt, c_virt, backend=backend),
+        )
+    # Consumers skip exchange for a spin with no singles. The ov shape still
+    # supplies the shared auxiliary dimension even when alpha is inactive.
+    n_aux = b_tensor.shape[0]
+    scalar = np.zeros((), dtype=np.float32 if backend == "metal" else np.float64)
+    return (
+        np.broadcast_to(scalar, (n_aux, n_occ, n_occ)),
+        np.broadcast_to(scalar, (n_aux, n_occ, n_virt)),
+        np.broadcast_to(scalar, (n_aux, n_virt, n_virt)),
+    )
+
+
 def _resolve_dipole_ao(
     n_ao: int,
     orb_basis: BasisSet | None,
@@ -2207,7 +2256,8 @@ def _closed_shell_cis_blocks(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     n_occ = rhf.n_occ
     n_mo = rhf.n_mo
-    _validate_closed_shell_active_space(rhf, n_frozen)
+    occ, virt = _validate_closed_shell_active_space(rhf, n_frozen)
+    _admit_excited_mo_blocks(b_tensor, ((occ, virt),), backend)
 
     c_act = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
@@ -2516,6 +2566,29 @@ def run_ri_cis(
     )
 
 
+def _adc2_cpu_workspace_bytes(
+    occ: int, virt: int, aux: int, *, dense: bool, singlet: bool
+) -> int:
+    """Peak FP64 storage after the MO factors have been built."""
+    ov = occ * virt
+    factor = aux * ov
+    # Keep one reordered B throughout. Small matrices include self-energies,
+    # energy sums, singles and the three Cartesian dipole components.
+    retained = factor + 5 * (occ**2 + virt**2) + 8 * ov
+    if dense:
+        # Keep g and t2, plus their spin-adapted forms for a singlet. The
+        # folded action needs two couplings, an inverse and three products.
+        retained += (4 if singlet else 2) * ov**2
+        scratch = factor + 6 * ov**2
+    else:
+        # ISR transition moments use a dressed factor and occupied slices.
+        # Pair folding holds two factors and only virtual-by-virtual tiles.
+        scratch = max(factor + 8 * occ * virt**2, 2 * factor + 10 * virt**2)
+    # The final projection holds the dressed response, both matrix
+    # products and their difference, after the doubles scratch is released.
+    return 8 * (retained + max(scratch, 4 * factor))
+
+
 class _ClosedShellADC2Context:
     """Reusable RI intermediates for closed-shell CIS(D) and strict RI-ADC(2)."""
 
@@ -2563,6 +2636,9 @@ class _ClosedShellADC2Context:
         self.b_vv_scf = b_vv_scf
 
         if integrals.b_tensor_mp2 is not None:
+            _admit_excited_mo_blocks(
+                integrals.b_tensor_mp2, ((self.n_occ_act, self.n_virt),), backend
+            )
             self.b_oo = _transform_b_mo_block(
                 integrals.b_tensor_mp2, c_act, c_act, backend=backend
             )
@@ -2629,6 +2705,7 @@ class _ClosedShellADC2Context:
                 is_singlet=self.is_singlet,
                 b_oo_gpu=self._cis_metal._b_oo_gpu if share_oovv and self._cis_metal else None,
                 b_vv_gpu=self._cis_metal._b_vv_gpu if share_oovv and self._cis_metal else None,
+                cis_workspace_bytes=self._cis_metal._workspace_bytes if self._cis_metal else 0,
             )
             (
                 self.e_mp2_corr,
@@ -2637,15 +2714,20 @@ class _ClosedShellADC2Context:
             ) = self._adc2_metal.precompute_mp2_and_self_energies()
             return
 
+        # Stream by occupied index above the existing four-index cache cap.
+        n4_bytes = 8 * self.n_dim**2
+        self._dense_4index = n4_bytes <= _DENSE_4INDEX_CAP_BYTES
+        _admission.admit(
+            additional_bytes=_adc2_cpu_workspace_bytes(
+                self.n_occ_act, self.n_virt, self.n_aux,
+                dense=self._dense_4index, singlet=self.is_singlet,
+            )
+        )
         self.b_ov_2d = np.ascontiguousarray(
             self.b_ov.transpose(1, 2, 0).reshape(self.n_dim, self.n_aux),
             dtype=np.float64,
         )
         self.b_ov_iap = self.b_ov_2d.reshape(self.n_occ_act, self.n_virt, self.n_aux)
-
-        # Decide whether to cache dense 4-index (ia|jb) and t2 (<= 64 MiB) or stream by i.
-        n4_bytes = 8 * self.n_occ_act * self.n_occ_act * self.n_virt * self.n_virt
-        self._dense_4index = n4_bytes <= _DENSE_4INDEX_CAP_BYTES
 
         self._precompute_mp2_and_self_energies()
 
@@ -2674,8 +2756,10 @@ class _ClosedShellADC2Context:
                 g_flat.reshape(no, nv, no, nv).transpose(0, 2, 1, 3),
                 dtype=np.float64,
             )
+            del g_flat
             d_mp2 = eo[:, None, None, None] + eo[None, :, None, None] - eps_vv[None, None, :, :]
             t2_4d = g_4d / d_mp2
+            del d_mp2
             t2_tilde = 2.0 * t2_4d - t2_4d.transpose(0, 1, 3, 2)
             self.e_mp2_corr = float(np.sum(g_4d * t2_tilde))
             s_oo = -0.5 * np.einsum("ikcd,jkcd->ij", t2_tilde, g_4d)
@@ -2707,6 +2791,7 @@ class _ClosedShellADC2Context:
             tt_v = tt_i.transpose(1, 0, 2).reshape(nv, no * nv)
             g_v = g_i.transpose(1, 0, 2).reshape(nv, no * nv)
             s_vv -= 0.5 * (tt_v @ g_v.T)
+            del g_i, d_i, t_i, tt_i, tt_2d, g_2d, tt_v, g_v
         self.e_mp2_corr = e_mp2
         self.sigma_oo = s_oo + s_oo.T
         self.sigma_vv = s_vv + s_vv.T
@@ -2755,9 +2840,11 @@ class _ClosedShellADC2Context:
                 t_tk = 2.0 * t_k - t_k.transpose(0, 2, 1)
                 y1[k] = np.einsum("jbc,jb->c", g_tk, x_mat)
                 y2[k] = np.einsum("jbc,jb->c", t_tk, x_mat)
+                del g_tk, t_tk
             else:
                 y1[k] = np.einsum("jcb,jb->c", g_k, x_mat)
                 y2[k] = np.einsum("jcb,jb->c", t_k, x_mat)
+            del g_k, d_k, t_k
         for i in range(no):
             # g_i[k, a, c] = (i a | k c)
             g_i = (self.b_ov_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
@@ -2769,8 +2856,10 @@ class _ClosedShellADC2Context:
                 sig[i] += 0.5 * (
                     np.einsum("kac,kc->a", t_ti, y1) + np.einsum("kac,kc->a", g_ti, y2)
                 )
+                del g_ti, t_ti
             else:
                 sig[i] += 0.5 * (np.einsum("kca,kc->a", t_i, y1) + np.einsum("kca,kc->a", g_i, y2))
+            del g_i, d_i, t_i
         return sig
 
     def apply_folded_doubles(
@@ -2800,22 +2889,28 @@ class _ClosedShellADC2Context:
         # Dressed RI factor: B_tilde[Q, i, a] = (X @ B_vv[Q] - B_oo[Q] @ X)[i, a]
         b_tilde = np.matmul(x_mat, self.b_vv) - np.matmul(self.b_oo, x_mat)  # (n_aux, no, nv)
         bt_iap = np.ascontiguousarray(b_tilde.transpose(1, 2, 0), dtype=np.float64)
+        del b_tilde
 
         if self._dense_4index:
             bt_2d = bt_iap.reshape(self.n_dim, n_aux)
             w = (bt_2d @ self.b_ov_2d.T).reshape(no, nv, no, nv).transpose(0, 2, 1, 3)
+            del bt_2d, bt_iap
             u_aa = w - w.transpose(0, 1, 3, 2) - w.transpose(1, 0, 2, 3) + w.transpose(1, 0, 3, 2)
             u_ab = w + s_sign * w.transpose(1, 0, 3, 2)
+            del w
             denom = (
                 eps_vv[None, None, :, :] - eo[:, None, None, None] - eo[None, :, None, None] - omega
             )
             inv_d = _safe_inv_denom(denom)
+            del denom
             e_fold = -float(np.sum((0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)) * inv_d))
             x2_n2 = float(np.sum((0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)) * (inv_d * inv_d)))
             if not return_sigma:
                 return None, e_fold, x2_n2
             z_4d = -(u_aa + u_ab) * inv_d
+            del u_aa, u_ab, inv_d
             v_iap = z_4d.transpose(0, 2, 1, 3).reshape(self.n_dim, self.n_dim) @ self.b_ov_2d
+            del z_4d
             v_qia = v_iap.reshape(no, nv, n_aux).transpose(2, 0, 1)
             sig = np.sum(np.matmul(v_qia, self.b_vv) - np.matmul(self.b_oo, v_qia), axis=0)
             return sig, e_fold, x2_n2
@@ -2832,6 +2927,7 @@ class _ClosedShellADC2Context:
                 w_ji = w_ij if i == j else (bt_iap[j] @ bo_i.T)
                 u_aa_ij = w_ij - w_ij.T - w_ji + w_ji.T
                 u_ab_ij = w_ij + s_sign * w_ji.T
+                del w_ij, w_ji
                 d_ij = eps_vv - (eo[i] + eo[j] + omega)
                 inv_d = _safe_inv_denom(d_ij)
                 weight = 1.0 if i == j else 2.0
@@ -2851,9 +2947,13 @@ class _ClosedShellADC2Context:
                         u_ab_ji = s_sign * u_ab_ij.T
                         z_ji = -(u_aa_ji + u_ab_ji) * inv_d
                         v_iap[j] += z_ji @ bo_i
+                        del u_aa_ji, u_ab_ji, z_ji
+                    del z_ij
+                del u_aa_ij, u_ab_ij, d_ij, inv_d
 
         if v_iap is None:
             return None, e_fold, x2_n2
+        del bt_iap, bt_i
         v_qia = v_iap.transpose(2, 0, 1)
         sig = np.sum(np.matmul(v_qia, self.b_vv) - np.matmul(self.b_oo, v_qia), axis=0)
         return sig, e_fold, x2_n2
@@ -2935,6 +3035,7 @@ class _ClosedShellADC2Context:
         # 1st-order ground-state t2 de-excitation and excited-state doubles terms.
         b_tilde = np.matmul(x1_norm, self.b_vv) - np.matmul(self.b_oo, x1_norm)
         bt_iap = np.ascontiguousarray(b_tilde.transpose(1, 2, 0), dtype=np.float64)
+        del b_tilde
         if self._dense_4index:
             assert self.t2_tilde_4d is not None
             tdip += math.sqrt(2.0) * np.einsum("ia,ijab,xjb->x", x1_norm, self.t2_tilde_4d, r_ov)
@@ -2944,6 +3045,7 @@ class _ClosedShellADC2Context:
                 .transpose(0, 2, 1, 3)
             )
             u_ab = w + w.transpose(1, 0, 3, 2)
+            del w
             denom = (
                 eps_vv[None, None, :, :] - eo[:, None, None, None] - eo[None, :, None, None] - omega
             )
@@ -2963,12 +3065,15 @@ class _ClosedShellADC2Context:
             t_i = g_i / d_mp2_i
             tt_i = 2.0 * t_i - t_i.transpose(0, 2, 1)
             vo_eff += np.einsum("a,jab->jb", x1_norm[i], tt_i)
+            del g_i, d_mp2_i, t_i
             w_i = (bt_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
             w_ji = (bt_iap.reshape(self.n_dim, n_aux) @ self.b_ov_iap[i].T).reshape(no, nv, nv)
             u_ab_i = w_i + w_ji.transpose(0, 2, 1)
+            del w_i, w_ji
             d_ex_i = eps_vv[None, :, :] - (eo[i] + eo[:, None, None] + omega)
             inv_d = _safe_inv_denom(d_ex_i)
             y_ab_i = -u_ab_i * inv_d
+            del u_ab_i, d_ex_i, inv_d
             # d_oo[k, j] -= sqrt(2) * sum_{a,b} y_ab[k, i, a, b] * tt[j, i, a, b]
             y_2d = y_ab_i.reshape(no, nv * nv)
             tt_2d = tt_i.reshape(no, nv * nv)
@@ -2976,6 +3081,7 @@ class _ClosedShellADC2Context:
             y_v = y_ab_i.transpose(1, 0, 2).reshape(nv, no * nv)
             tt_v = tt_i.transpose(1, 0, 2).reshape(nv, no * nv)
             d_vv += math.sqrt(2.0) * (y_v @ tt_v.T)
+            del y_2d, tt_2d, y_v, tt_v, tt_i, y_ab_i
         tdip += math.sqrt(2.0) * np.einsum("jb,xjb->x", vo_eff, r_ov)
         tdip += np.einsum("ij,xij->x", d_oo, r_oo) + np.einsum("ab,xab->x", d_vv, r_vv)
         return tdip
@@ -3761,7 +3867,8 @@ def _open_shell_cis_blocks(
     np.ndarray,
     np.ndarray,
 ]:
-    _validate_open_shell_active_space(uhf, n_frozen)
+    noa, nva, nob, nvb = _validate_open_shell_active_space(uhf, n_frozen)
+    _admit_excited_mo_blocks(b_tensor, ((noa, nva), (nob, nvb)), backend)
     n_mo = uhf.n_mo
     c_oa = np.ascontiguousarray(
         uhf.mo_coefficients_alpha[:, n_frozen : uhf.n_alpha], dtype=np.float64
@@ -3776,26 +3883,8 @@ def _open_shell_cis_blocks(
     e_ob = np.ascontiguousarray(uhf.mo_energies_beta[n_frozen : uhf.n_beta], dtype=np.float64)
     e_vb = np.ascontiguousarray(uhf.mo_energies_beta[uhf.n_beta : n_mo], dtype=np.float64)
 
-    b_dtype = np.float32 if backend == "metal" else np.float64
-    n_aux = int(b_tensor.shape[0])
-    noa, nva = c_oa.shape[1], c_va.shape[1]
-    nob, nvb = c_ob.shape[1], c_vb.shape[1]
-    if noa > 0 and nva > 0:
-        boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa, backend=backend)
-        bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va, backend=backend)
-        bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va, backend=backend)
-    else:
-        boo_a = np.empty((n_aux, noa, noa), dtype=b_dtype)
-        bov_a = np.empty((n_aux, noa, nva), dtype=b_dtype)
-        bvv_a = np.empty((n_aux, nva, nva), dtype=b_dtype)
-    if nob > 0 and nvb > 0:
-        boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob, backend=backend)
-        bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb, backend=backend)
-        bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb, backend=backend)
-    else:
-        boo_b = np.empty((n_aux, nob, nob), dtype=b_dtype)
-        bov_b = np.empty((n_aux, nob, nvb), dtype=b_dtype)
-        bvv_b = np.empty((n_aux, nvb, nvb), dtype=b_dtype)
+    boo_a, bov_a, bvv_a = _open_shell_spin_blocks(b_tensor, c_oa, c_va, backend)
+    boo_b, bov_b, bvv_b = _open_shell_spin_blocks(b_tensor, c_ob, c_vb, backend)
     return (
         c_oa,
         c_va,
@@ -4210,24 +4299,13 @@ class _OpenShellUADC2Context:
 
         if integrals.b_tensor_mp2 is not None:
             b_corr = integrals.b_tensor_mp2
-            b_dtype = np.float32 if backend == "metal" else np.float64
-            n_aux_corr = int(b_corr.shape[0])
-            if self.na1 > 0:
-                self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa, backend=backend)
-                self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va, backend=backend)
-                self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va, backend=backend)
-            else:
-                self.boo_a = np.empty((n_aux_corr, self.noa, self.noa), dtype=b_dtype)
-                self.bov_a = np.empty((n_aux_corr, self.noa, self.nva), dtype=b_dtype)
-                self.bvv_a = np.empty((n_aux_corr, self.nva, self.nva), dtype=b_dtype)
-            if self.nb1 > 0:
-                self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob, backend=backend)
-                self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb, backend=backend)
-                self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb, backend=backend)
-            else:
-                self.boo_b = np.empty((n_aux_corr, self.nob, self.nob), dtype=b_dtype)
-                self.bov_b = np.empty((n_aux_corr, self.nob, self.nvb), dtype=b_dtype)
-                self.bvv_b = np.empty((n_aux_corr, self.nvb, self.nvb), dtype=b_dtype)
+            _admit_excited_mo_blocks(b_corr, ((self.noa, self.nva), (self.nob, self.nvb)), backend)
+            self.boo_a, self.bov_a, self.bvv_a = _open_shell_spin_blocks(
+                b_corr, c_oa, c_va, backend
+            )
+            self.boo_b, self.bov_b, self.bvv_b = _open_shell_spin_blocks(
+                b_corr, c_ob, c_vb, backend
+            )
         else:
             self.boo_a, self.bov_a, self.bvv_a = boo_a_scf, bov_a_scf, bvv_a_scf
             self.boo_b, self.bov_b, self.bvv_b = boo_b_scf, bov_b_scf, bvv_b_scf
@@ -4289,6 +4367,7 @@ class _OpenShellUADC2Context:
                 bvv_a_gpu=self._ucis_metal._bvv_a_gpu if share_oovv else None,
                 boo_b_gpu=self._ucis_metal._boo_b_gpu if share_oovv else None,
                 bvv_b_gpu=self._ucis_metal._bvv_b_gpu if share_oovv else None,
+                cis_workspace_bytes=self._ucis_metal._workspace_bytes,
             )
             (
                 self.e_ump2_corr,
@@ -4299,6 +4378,15 @@ class _OpenShellUADC2Context:
             ) = self._uadc2_metal.precompute_ump2_and_self_energies()
             return
 
+        aa, bb, ab = self.na1**2, self.nb1**2, self.na1 * self.nb1
+        # Denominators, integrals and amplitudes persist for all three sectors.
+        # The folded action retains same-spin intermediates while building the
+        # mixed sector, plus temporary products and safe-denominator work.
+        doubles = 3 * (aa + bb + ab) + 5 * (aa + bb) + 6 * ab + 2 * max(aa, bb, ab)
+        # Reordered ov factors and dressed/folded factors share the same layout.
+        ov_work = self.n_aux * (3 * self.n_dim + max(self.na1, self.nb1))
+        self_energies = 3 * (self.noa**2 + self.nva**2 + self.nob**2 + self.nvb**2)
+        _admission.admit(additional_bytes=8 * (doubles + ov_work + self_energies))
         self.bov_a_2d = np.ascontiguousarray(
             self.bov_a.transpose(1, 2, 0).reshape(self.na1, self.n_aux), dtype=np.float64
         )
