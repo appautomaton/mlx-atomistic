@@ -24,6 +24,8 @@ from mlx_atomistic._session.carry import (
     _session_boundary_identity,
     _validate_checkpoint_constraints_and_virtual_sites,
     _validate_checkpoint_force_terms,
+    _validate_pressure_terms,
+    _validate_steered_pressure,
 )
 from mlx_atomistic._session.memory import SessionMemory
 from mlx_atomistic._session.npz import plan_cell_export
@@ -298,7 +300,9 @@ class Simulation:
         else:
             carry = _carry
 
-        if pressure_diagnostics and carry.cell is not None:
+        if pressure_diagnostics:
+            if isinstance(carry, SteeredHotCarry):
+                _validate_steered_pressure(pressure_diagnostics)
             _resolve_pressure_diagnostics(
                 True,
                 cell=carry.cell,
@@ -309,6 +313,7 @@ class Simulation:
                     if isinstance(carry, NPTHotCarry) else None
                 ),
             )
+            _validate_pressure_terms(carry.force_terms, carry.virtual_sites)
         self._carry = carry
         self._advance_incomplete = False
         self._dt = float(dt)
@@ -364,6 +369,7 @@ class Simulation:
         sample_interval: int = 10,
         diagnostic_interval: int | None = None,
         evaluation_interval: int = 25,
+        pressure_diagnostics: bool = False,
         wrap_positions: bool = True,
         compile_force_evaluator: bool = False,
         unit_system: MDUnitSystem | None = None,
@@ -406,6 +412,7 @@ class Simulation:
                 ``sample_interval``.
             evaluation_interval: MLX graph materialization cadence. Defaults to
                 ``25``.
+            pressure_diagnostics: Must be ``False``. Steered NVT cannot measure pressure.
             wrap_positions: Wrap coordinates into the periodic cell when
                 ``True``. Defaults to ``True``.
             compile_force_evaluator: Compile force evaluation when eligible.
@@ -425,6 +432,7 @@ class Simulation:
             A live steered-MD `Simulation` backed by `SteeredHotCarry`.
         """
 
+        _validate_steered_pressure(pressure_diagnostics)
         carry = SteeredHotCarry.create(
             positions,
             velocities,
@@ -675,6 +683,8 @@ class Simulation:
             raise ValueError(msg)
 
         if is_steered:
+            # Reject before restoring the caller's neighbor manager.
+            _validate_steered_pressure(resolved_pressure_diag)
             carry: Any = SteeredHotCarry.from_checkpoint(
                 checkpoint,
                 force_terms=validated_terms,
@@ -742,6 +752,15 @@ class Simulation:
         return str(self._carry.ensemble)
 
     @property
+    def advance_incomplete(self) -> bool:
+        """Whether a segment is in progress or failed before its state was committed.
+
+        A memory stop at a completed step leaves this false. After an interrupted
+        advance, restore a checkpoint taken before the failure.
+        """
+        return self._advance_incomplete
+
+    @property
     def step(self) -> int:
         """Current integration step."""
 
@@ -757,24 +776,28 @@ class Simulation:
     def state(self) -> SimulationState:
         """Current live ``SimulationState``."""
 
+        self._require_committed_state()
         return self._carry.state
 
     @property
     def cell(self) -> Cell | None:
         """Current periodic cell, or ``None`` for non-periodic runs."""
 
+        self._require_committed_state()
         return self._carry.cell
 
     @property
     def frames(self) -> BoundedFrameStore:
         """Bounded host-memory frame store."""
 
+        self._require_committed_state()
         return self._frames
 
     @property
     def diagnostics(self) -> BoundedDiagnosticSummary:
         """Bounded running scalar diagnostic summary."""
 
+        self._require_committed_state()
         return self._diagnostics
 
     @property
@@ -833,21 +856,22 @@ class Simulation:
                 True, cell=cell, constraints=self._carry.constraints,
                 virtual_sites=self._carry.virtual_sites,
             )
-        if self._retention.mode == "none" or isinstance(self._carry, NPTHotCarry):
-            self._carry.set_cell(cell)
-            return
         replacement = None
-        if (self.cell is None) != (cell is None):
+        if (
+            self._retention.mode != "none"
+            and not isinstance(self._carry, NPTHotCarry)
+            and (self.cell is None) != (cell is None)
+        ):
             if self._frames.retained_count:
                 raise ValueError("clear retained frames before changing periodicity")
             replacement = BoundedFrameStore(
                 n_atoms=self._carry.n_atoms, policy=self._retention, fixed_cell=cell
             )
-        elif cell is not self.cell:
-            self._frames.prepare_cell_change()
-        self._carry.set_cell(cell)
+        # The frame store materializes fixed cells on the first differing sample.
+        self._carry.set_cell(cell, pressure_diagnostics=self._pressure_diagnostics)
         if replacement is not None:
             self._frames = replacement
+        self._diagnostics.invalidate_latest()
 
     def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
         """Replace force terms (for example restraint changes) and invalidate cached forces.
@@ -857,7 +881,8 @@ class Simulation:
         """
 
         self._require_committed_state()
-        self._carry.set_force_terms(force_terms)
+        self._carry.set_force_terms(force_terms, pressure_diagnostics=self._pressure_diagnostics)
+        self._diagnostics.invalidate_latest()
 
     def minimize(
         self,
@@ -904,6 +929,7 @@ class Simulation:
             )
         mx.eval(new_pos, new_vel)
         self._carry.update_state(positions=new_pos, velocities=new_vel, reset_neighbors=True)
+        self._diagnostics.invalidate_latest()
         return result
 
     def _require_committed_state(self) -> None:
@@ -961,6 +987,8 @@ class Simulation:
         if diag_stride <= 0:
             msg = "diagnostic_interval must be positive"
             raise ValueError(msg)
+        if self._pressure_diagnostics:
+            _validate_pressure_terms(self._carry.force_terms, self._carry.virtual_sites)
 
         start_step = self.step
         include_initial = not self._carry.initialized
@@ -1126,6 +1154,7 @@ class Simulation:
 
         import json
 
+        self._require_committed_state()
         normalized = fmt.strip().lower().lstrip(".")
         if normalized == "json":
             text = self.summary()
