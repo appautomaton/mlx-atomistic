@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import math
+import tracemalloc
+import weakref
 from dataclasses import replace
 
 import mlx.core as mx
@@ -29,6 +32,8 @@ from mlx_atomistic.qc import (
     run_ri_uadc2,
     run_ri_ucis,
 )
+from mlx_atomistic.qc._spherical import n_cart
+from mlx_atomistic.qc.basis import BasisSet, BasisShell
 
 
 def _lih_system(bond_angstrom: float = 1.60) -> MolecularSystem:
@@ -649,3 +654,125 @@ def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
         )
         np.testing.assert_allclose(row_norms, 1.0, rtol=0.0, atol=1e-13)
     assert saw_unmatched is True
+
+
+def _basis(*shapes: tuple[int, int, int]) -> BasisSet:
+    """Build shells from angular momentum, primitive count and contraction count."""
+    shells = tuple(
+        BasisShell.from_raw(
+            atom_index=index,
+            center_bohr=np.array([0.4 * index, 0.0, 0.1]),
+            angular_momentum=ang,
+            exponents=0.3 * 2.0 ** np.arange(n_prim),
+            raw_coefficients=np.eye(n_prim, n_contr) + 0.1,
+        )
+        for index, (ang, n_prim, n_contr) in enumerate(shapes)
+    )
+    n_ao = sum(shell.n_functions for shell in shells)
+    max_l = max(ang for ang, _, _ in shapes)
+    return BasisSet("test", "orbital", True, shells, n_ao, max_l)
+
+
+def test_cross_overlap_forecast_takes_the_result_and_its_largest_bucket():
+    def bucket(ref, target):
+        return state_tracking_mod._cross_overlap_bytes(ref, target) - 8 * ref.n_ao * target.n_ao
+
+    shapes = ((0, 6, 3), (1, 4, 2), (4, 3, 2))
+    pairs = itertools.product(map(_basis, shapes), repeat=2)
+    assert bucket(_basis(*shapes), _basis(*shapes)) == max(bucket(*pair) for pair in pairs)
+    # Two shells of one kind share a bucket, so four times as many pairs are alive.
+    assert bucket(_basis(shapes[2], shapes[2]), _basis(shapes[2], shapes[2])) == 4 * bucket(
+        _basis(shapes[2]), _basis(shapes[2])
+    )
+
+
+def test_cross_overlap_is_refused_before_any_array_exists(monkeypatch):
+    basis, requests = _basis((0, 6, 3), (4, 3, 2)), []
+
+    def deny(*, additional_bytes):
+        requests.append(additional_bytes)
+        raise MemoryError("insufficient headroom")
+
+    monkeypatch.setattr(state_tracking_mod._admission, "admit", deny)
+    monkeypatch.setattr(state_tracking_mod, "_expand_basis", None)
+    monkeypatch.setattr(state_tracking_mod, "np", None)
+    with pytest.raises(MemoryError, match="insufficient headroom"):
+        compute_cross_ao_overlap(basis, basis)
+    assert requests == [state_tracking_mod._cross_overlap_bytes(basis, basis)]
+
+
+@pytest.mark.parametrize("target_ang", [0, 5])
+def test_cross_overlap_request_covers_the_scratch_of_one_large_shell_pair(target_ang, monkeypatch):
+    # A single pair fills its bucket, so arrays that outlive the pair loop cannot hide.
+    ref, target = _basis((0, 64, 1)), _basis((target_ang, 64, 1))
+    ref, target = (
+        replace(basis, shells=(replace(basis.shells[0], exponents=np.geomspace(0.1, 20.0, 64)),))
+        for basis in (ref, target)
+    )
+    requests = []
+    monkeypatch.setattr(
+        state_tracking_mod._admission, "admit", lambda **request: requests.append(request)
+    )
+    tracemalloc.start()
+    try:
+        compute_cross_ao_overlap(ref, target)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak <= requests[0]["additional_bytes"]
+
+
+@pytest.mark.parametrize(
+    ("ref_shapes", "target_shapes"),
+    [
+        # The largest bucket peaks in its products, contracted blocks or Hermite tables.
+        (((0, 6, 3), (4, 3, 2)), ((1, 4, 2), (4, 3, 2))),
+        (((2, 1, 1),) * 6, ((2, 1, 1),) * 5),
+        (((5, 6, 1),), ((0, 6, 1),)),
+    ],
+    ids=["contracted-and-g", "single-primitive-d", "h-and-s"],
+)
+def test_cross_overlap_request_covers_its_live_arrays(ref_shapes, target_shapes, monkeypatch):
+    union, split = _basis(*ref_shapes, *target_shapes), len(ref_shapes)
+    ref, target = (
+        replace(
+            union,
+            shells=shells,
+            n_ao=sum(shell.n_functions for shell in shells),
+            max_l=max(shell.angular_momentum for shell in shells),
+        )
+        for shells in (union.shells[:split], union.shells[split:])
+    )
+    requests, live, tables, products = [], [], [], []
+    hermite, transform = state_tracking_mod._hermite_e_1d, state_tracking_mod._transform_2d_block
+
+    def table_bytes():
+        return sum(table.nbytes for alive in tables if (table := alive()) is not None)
+
+    def watched_hermite(l_a, l_b, p, pa, pb):
+        # Exponent, coefficient and two displacement vectors coexist with every table.
+        table = hermite(l_a, l_b, p, pa, pb)
+        tables.append(weakref.ref(table))
+        pairs, kept = 8 * p.nbytes, table[:, :, 0].nbytes
+        live.append(pairs + table_bytes() + 2 * kept)
+        products[:] = [pairs + 3 * kept + p.nbytes * n_cart(l_a) * n_cart(l_b)]
+        return table
+
+    def watched_transform(block, *args, **kwargs):
+        result = transform(block, *args, **kwargs)
+        blocks = block.nbytes + (result is not block) * result.nbytes
+        live.append(products[0] + table_bytes() + blocks)
+        return result
+
+    monkeypatch.setattr(
+        state_tracking_mod._admission, "admit", lambda **request: requests.append(request)
+    )
+    monkeypatch.setattr(state_tracking_mod, "_hermite_e_1d", watched_hermite)
+    monkeypatch.setattr(state_tracking_mod, "_transform_2d_block", watched_transform)
+    overlap = compute_cross_ao_overlap(ref, target)
+
+    held = overlap.nbytes + max(live)
+    assert [list(request) for request in requests] == [["additional_bytes"]]
+    assert held <= requests[0]["additional_bytes"] < 1.6 * held
+    expected = compute_overlap(union)[: ref.n_ao, ref.n_ao :]
+    np.testing.assert_allclose(overlap, expected, rtol=1e-12, atol=1e-13)
