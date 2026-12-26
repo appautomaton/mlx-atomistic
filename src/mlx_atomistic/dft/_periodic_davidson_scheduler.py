@@ -181,6 +181,36 @@ class _DavidsonScheduler:
         )
         return min(bucket, _finite_lane_capacity(lane_count, self.batch_cap))
 
+    def can_capture_densities(
+        self,
+        operators: Sequence[PeriodicKohnShamOperator],
+        states: Sequence[_CompactLaneState],
+        n_bands: int,
+    ) -> bool:
+        """Return whether the largest possible submission may also keep its orbital densities.
+
+        Capture is optional, so a byte limit that admits only the plain Hamiltonian must not
+        reject the solve. The lanes are taken as one group, which is an upper bound because a
+        split into groups can only lower the lane capacity.
+        """
+
+        widest = max(states, key=lambda state: state.layout.active_count)
+        lane_capacity = self._bounded_lane_capacity(len(states))
+        try:
+            batch = _CompactBatch.from_states(
+                (widest,),
+                policy=self._policy,
+                lane_capacity=lane_capacity,
+                vector_capacity=max(n_bands, *(state.vector_count for state in states)),
+            )
+        except ValueError:
+            return False
+        selected = tuple(operators[:lane_capacity])
+        estimate = PeriodicKohnShamOperator._estimated_batch_transient_bytes(
+            selected, batch, captured_density_lanes=len(selected)
+        )
+        return estimate <= self._policy.max_transient_bytes
+
     def bind(self, tickets: Sequence[_DavidsonApplicationTicket]) -> None:
         """Freeze compatible submission capacities for one Davidson solve."""
 

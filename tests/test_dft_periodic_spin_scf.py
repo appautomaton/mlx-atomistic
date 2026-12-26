@@ -399,3 +399,110 @@ def test_spin_scf_paired_mesh_initial_coefficients_time_reversal_admission(monke
             n_bands=1,
             config=spin_config,
         )
+
+
+def _solve_four_hydrogens(*, n_bands: int, **options):
+    """Run three SCF cycles of a small cell and return the result with its observation."""
+
+    # Time reversal leaves one owned k-point.
+    mesh = KPointMesh(
+        (
+            KPoint((-0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        )
+    )
+    observer = RuntimeObserver(detail_events=False)
+    result = run_periodic_scf(
+        PeriodicDFTSystem(
+            (6.0, 6.0, 6.0),
+            (12, 12, 12),
+            ((1.6, 1.6, 3.0), (4.4, 1.6, 3.4), (1.6, 4.4, 3.8), (4.4, 4.4, 4.2)),
+            _hydrogen_gth(),
+        ),
+        cutoff_hartree=4.0,
+        kpoint_mesh=mesh,
+        n_bands=n_bands,
+        config=PeriodicSCFConfig(
+            max_iterations=3,
+            density_tolerance=1.0e-12,
+            mixer="linear",
+            davidson=PeriodicDavidsonConfig(
+                max_iterations=30, tolerance=1.0e-4, max_subspace_size=12
+            ),
+            **options,
+        ),
+        observer=observer,
+    )
+    assert len(result.history) == 3
+    return result, observer.snapshot()
+
+
+def _use_separate_density_fft(monkeypatch) -> None:
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+
+    monkeypatch.setattr(
+        scf_engine._PeriodicSCFController, "_fills_every_band", lambda self, channel_index: False
+    )
+
+
+@pytest.mark.parametrize(
+    ("magnetization", "n_bands", "smearing", "filled_channels"),
+    [
+        (0.0, 2, None, 2),
+        # Three up bands are full. One of three down bands is occupied.
+        (2.0, 3, None, 1),
+        (0.0, 2, PeriodicFermiDiracSmearing(width_hartree=0.01), 0),
+    ],
+    ids=["both-filled", "one-partly-filled", "smeared"],
+)
+def test_filled_spin_channels_reuse_the_validated_orbital_density(
+    monkeypatch, magnetization, n_bands, smearing, filled_channels
+):
+    """Compare with a separate inverse FFT per channel, and count the FFTs that this saves."""
+
+    options = {
+        "n_bands": n_bands,
+        "spin": PeriodicCollinearSpinConfig(magnetization=magnetization),
+        "smearing": smearing,
+    }
+    reused, reused_observation = _solve_four_hydrogens(**options)
+    _use_separate_density_fft(monkeypatch)
+    separate, separate_observation = _solve_four_hydrogens(**options)
+
+    reused_work = reused_observation["work_counters"]
+    separate_work = separate_observation["work_counters"]
+    saved = separate_work["fft_vector_equivalents"] - reused_work["fft_vector_equivalents"]
+    assert saved == 3 * filled_channels * n_bands
+    assert reused_work["hpsi_vector_equivalents"] == separate_work["hpsi_vector_equivalents"]
+    assert reused.total_energy == pytest.approx(separate.total_energy, abs=2.0e-6)
+    for channel, reference in zip(reused.spin_channels, separate.spin_channels, strict=True):
+        assert channel.electron_count == pytest.approx(reference.electron_count, abs=1.0e-6)
+        np.testing.assert_allclose(
+            np.asarray(channel.density), np.asarray(reference.density), rtol=0.0, atol=1.0e-6
+        )
+
+
+def test_spin_density_reuse_never_needs_a_larger_byte_limit(monkeypatch):
+    """A limit that just fits the separate FFT must still run, without the optional reuse."""
+
+    options = {
+        "n_bands": 2,
+        "spin": PeriodicCollinearSpinConfig(),
+        # With one lane per batch, the density step leaves no spare room for the capture.
+        "kpoint_batch_size": 1,
+    }
+    with monkeypatch.context() as patch:
+        _use_separate_density_fft(patch)
+        separate, observation = _solve_four_hydrogens(**options)
+    needed = observation["memory"]["peak_temporary_bytes"]
+    separate_ffts = observation["work_counters"]["fft_vector_equivalents"]
+
+    tight, observation = _solve_four_hydrogens(max_batch_transient_bytes=needed, **options)
+    assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts
+    assert tight.total_energy == separate.total_energy
+
+    # One captured lane holds one float32 value per grid point.
+    roomy = needed + 4 * 12**3
+    _, observation = _solve_four_hydrogens(max_batch_transient_bytes=roomy, **options)
+    assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts - 3 * 2 * 2
+    assert observation["memory"]["peak_temporary_bytes"] <= roomy
