@@ -23,11 +23,20 @@ OpenMM/OpenCL (`1.2221 ms/step`) on the matched JAC 94k protocol, MLX measured
 [MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md)
 for the complete decision history.
 
-Workloads outside the fixed-cell orthorhombic PME envelope (such as triclinic
-`Cell` minimum-image runs, orthorhombic Monte Carlo NPT via `MonteCarloBarostat`
-and `simulate_npt`, virtual-site systems, streaming `.dcd` export, or optional
-`mlx_atomistic.ase` and `mlx_atomistic.bomd` workflows) retain their exact MLX
-or fallback tile/pair paths cleanly without invoking `mlx_interaction32`.
+Prepared production runs select `mlx_interaction32` by eligibility. It requires
+the Metal device, an orthorhombic cell and one compatible PME force term. The
+atom count, cutoff and PME settings must be supported, atom-pair NBFIX must be
+absent, and the shortest box edge must exceed twice the sum of cutoff and skin.
+Fixed-cell NVT and Monte Carlo NPT follow the same rules, but a new NPT run
+needs a 10% margin on that length. A run outside these conditions keeps the
+tile, compact-pair or cell-list route. The choice of outputs, such as streaming
+`.dcd` export, does not decide the backend.
+
+A resumed run keeps the backend that its checkpoint recorded and stops if that
+backend is no longer eligible. A resumed NPT run does not need the 10% margin
+again. During NPT, a volume move that would make the box too small for the
+backend is rejected. The timings above are for fixed-cell NVT and do not
+describe NPT.
 
 The historical checkpoint numbers below (`historical-frozen` milestones from
 2026-08-14 through 2026-08-16) document the staged evidence that authorized

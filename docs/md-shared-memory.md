@@ -132,14 +132,16 @@ unlink the segment. Only the explicit end marker makes `read()` return
 `None`. Plain `close()` or leaving the publisher context without finishing
 aborts the stream. Closing a reader with a live lease sends no acknowledgment.
 An outstanding view pins its local mapping even if the publisher unlinks the
-name. Discard it promptly. Readers attach with `track=False` so their Python
-resource trackers cannot unlink the producer's segment. The producer owns
-cleanup and keeps Python's resource tracker enabled as a crash safeguard.
+name. Discard it promptly. A reader cannot unlink the name, so a failed
+attachment leaves the segment available to the publisher, the other readers
+and a later retry. Only the publisher removes the segment. It keeps Python's
+resource tracker enabled as a crash safeguard.
 
 ## Budget and trust boundary
 
-On little-endian macOS and Linux this uses POSIX shared memory through
-`multiprocessing.shared_memory` and anonymous kernel pipes. There is
+On little-endian macOS and Linux this uses POSIX shared memory and anonymous
+kernel pipes. The publisher creates the segment with
+`multiprocessing.shared_memory`, and readers open it directly. There is
 no network listener, trajectory file, file-backed fallback, mounted
 RAM disk or background writer. Linux may expose kernel-managed POSIX names under `/dev/shm`.
 The operating system can page or swap memory. Shared memory offers no
@@ -152,8 +154,10 @@ one page for its cell, header and scalar values, then one page-rounded
 array for positions and another if velocities are enabled. Each vector
 array needs `12 * n_atoms` bytes before rounding. Both endpoints require a
 positive integer `max_bytes`. The publisher checks the full allocation
-before creation. Readers check the invitation size against their budget,
-then validate the mapped size and exact versioned header before joining.
+before creation. Readers check the invitation size against their budget.
+Before mapping, they check that the segment belongs to the current user, is
+private to that user and has exactly the expected size. They validate the
+versioned header before joining.
 The budget excludes private simulation arrays, process objects, pipe
 buffers and analysis outputs. Check the host's available shared memory
 separately.
