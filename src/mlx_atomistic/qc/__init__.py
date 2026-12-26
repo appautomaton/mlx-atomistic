@@ -42,7 +42,11 @@ if TYPE_CHECKING:
     )
     from mlx_atomistic.qc.embedding_comparison import (
         EmbeddingComparisonResult,
+        EmbeddingShiftGradientResult,
+        EmbeddingSubspaceComparisonResult,
+        compare_pbe0_tda_embedding_subspace,
         compare_pbe0_tda_embeddings,
+        compute_pbe0_tda_embedding_shift_gradient,
     )
     from mlx_atomistic.qc.embedding_selection import (
         EmbeddingShell,
@@ -395,6 +399,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.embedding_comparison",
         "EmbeddingComparisonResult",
     ),
+    "EmbeddingShiftGradientResult": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "EmbeddingShiftGradientResult",
+    ),
+    "EmbeddingSubspaceComparisonResult": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "EmbeddingSubspaceComparisonResult",
+    ),
     "EmbeddingShell": ("mlx_atomistic.qc.embedding_selection", "EmbeddingShell"),
     "EnsembleFrameExcitation": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
@@ -601,6 +613,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.prediction_protocol",
         "compare_dark_state_mechanisms",
     ),
+    "compare_pbe0_tda_embedding_subspace": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_pbe0_tda_embedding_subspace",
+    ),
     "compare_pbe0_tda_embeddings": (
         "mlx_atomistic.qc.embedding_comparison",
         "compare_pbe0_tda_embeddings",
@@ -642,6 +658,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "compute_optical_modulation_curve",
     ),
     "compute_overlap": ("mlx_atomistic.qc.integrals", "compute_overlap"),
+    "compute_pbe0_tda_embedding_shift_gradient": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compute_pbe0_tda_embedding_shift_gradient",
+    ),
     "compute_periodic_ewald_potential": (
         "mlx_atomistic.qc.periodic_embedding",
         "compute_periodic_ewald_potential",
@@ -888,6 +908,8 @@ __all__ = [
     "EmbeddingBackend",
     "EmbeddingComparisonResult",
     "EmbeddingShell",
+    "EmbeddingShiftGradientResult",
+    "EmbeddingSubspaceComparisonResult",
     "EnsembleFrameExcitation",
     "EnsembleStokesShiftResult",
     "EwaldBackend",
@@ -1042,6 +1064,7 @@ __all__ = [
     "check_model_applicability",
     "cluster_weighted_conformers",
     "compare_dark_state_mechanisms",
+    "compare_pbe0_tda_embedding_subspace",
     "compare_pbe0_tda_embeddings",
     "compare_triplet_references",
     "compute_aux_schwarz_bounds",
@@ -1062,6 +1085,7 @@ __all__ = [
     "compute_nuclear_attraction",
     "compute_optical_modulation_curve",
     "compute_overlap",
+    "compute_pbe0_tda_embedding_shift_gradient",
     "compute_periodic_ewald_potential",
     "compute_permanent_mm_field",
     "compute_point_charge_attraction",
