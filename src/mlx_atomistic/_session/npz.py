@@ -13,27 +13,33 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 
 from mlx_atomistic._session.retention import BoundedFrameStore, _validate_nonnegative_int
+from mlx_atomistic.core import Cell
 from mlx_atomistic.io import _atomic_binary_writer
 
 # A ring view may span the entire trajectory. Bound each call into zlib even then.
 _BLOCK_BYTES = 256 * 1024
 
 
-def needs_cell_history(frames: BoundedFrameStore, cell: np.ndarray) -> bool:
-    """A fixed cell is reconstructed by the reader from the single cell field."""
-    if not frames.store_cells:
-        return False
-    if cell.size == 0:
-        return frames.has_nonzero_cells()
-    matrix = np.diag(cell) if cell.shape == (3,) else cell
+def plan_cell_export(frames: BoundedFrameStore, cell: Cell | None) -> tuple[np.ndarray, bool]:
+    """Return a lossless cell payload and whether frames need an additional history."""
+    if cell is None:
+        cell = frames.fixed_cell
+    if cell is None:
+        return np.empty(0, dtype=np.float32), frames.has_nonzero_cells()
+    matrix = np.asarray(cell.matrix, dtype=np.float32)
+    # An imported 90-degree box can have tiny nonzero off-diagonal entries.
+    diagonal = np.diag(matrix)
+    payload = diagonal.copy() if np.array_equal(matrix, np.diag(diagonal)) else matrix
+    if not frames.store_cells or cell is frames.fixed_cell:
+        return payload, False
     # Bound the comparison mask even for an unbroken, very large ring view.
     rows = max(1, _BLOCK_BYTES // matrix.nbytes)
     for _, _, cells, _, _ in frames.iter_chunk_views():
         if cells is not None:
             for start in range(0, len(cells), rows):
                 if np.any(cells[start : start + rows] != matrix):
-                    return True
-    return False
+                    return payload, True
+    return payload, False
 
 
 class _ForwardWriter(RawIOBase):
@@ -83,10 +89,17 @@ def _write_member(
             if chunk.dtype != dtype or chunk.shape[1:] != shape[1:] or dtype.hasobject:
                 raise ValueError(f"Unexpected dtype or shape in {name}")
             rows += len(chunk)
-            if chunk.size:
+            if not chunk.size:
+                continue
+            if chunk.flags.c_contiguous:
                 data = memoryview(chunk).cast("B")
                 for start in range(0, len(data), _BLOCK_BYTES):
                     member.write(data[start : start + _BLOCK_BYTES])
+            else:
+                # Slice the C-order iterator to bound staging even for a broadcast box.
+                block = max(1, _BLOCK_BYTES // dtype.itemsize)
+                for start in range(0, chunk.size, block):
+                    member.write(memoryview(chunk.flat[start : start + block]).cast("B"))
         if rows != shape[0]:
             raise ValueError(f"Expected {shape[0]} rows for {name}, got {rows}")
 
@@ -118,7 +131,7 @@ def _encode(
             shape = (frames.retained_count, *first.shape[1:])
             _write_member(archive, name, shape, first.dtype, chain((first,), views))
         for name, array in arrays.items():
-            _write_member(archive, name, array.shape, array.dtype, (np.ascontiguousarray(array),))
+            _write_member(archive, name, array.shape, array.dtype, (array,))
 
 
 def write_npz(

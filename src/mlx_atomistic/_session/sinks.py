@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
-from mlx_atomistic._session.npz import needs_cell_history, write_archive, write_npz
+from mlx_atomistic._session.npz import plan_cell_export, write_archive, write_npz
 from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
     BoundedFrameStore,
@@ -20,7 +21,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
     SimulationCheckpoint,
     StreamingDCDReporter,
-    _cell_payload,
+    _atomic_binary_writer,
     _encode_npz_json,
     save_simulation_checkpoint,
 )
@@ -69,8 +70,11 @@ def export_dcd(
     nsavc = frame_store.uniform_step_stride()
     if nsavc is None and frame_store.retained_count > 1:
         raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
-    with StreamingDCDReporter(
-        target,
+    output = (
+        nullcontext(target) if hasattr(target, "write") else _atomic_binary_writer(Path(target))
+    )
+    with output as stream, StreamingDCDReporter(
+        stream,
         dt=dt,
         cell=default_cell,
         n_atoms=frame_store.n_atoms,
@@ -132,13 +136,12 @@ def export_npz(
         "diagnostics_summary": diagnostics.summary(),
     }
     encoded_metadata = _encode_npz_json(merged_metadata)
-    cell_array = _cell_payload(cell)
-    variable_cell = needs_cell_history(frame_store, cell_array)
+    cell_array, variable_cell = plan_cell_export(frame_store, cell)
     estimate = estimate_export_bytes(
         "npz",
         n_atoms=frame_store.n_atoms,
         n_frames=frame_store.retained_count,
-        has_cell=cell is not None or variable_cell,
+        has_cell=cell_array.size > 0 or variable_cell,
         include_velocities=frame_store.policy.retain_velocities,
         n_diagnostics=diagnostics.retained_records,
         variable_cell=variable_cell,

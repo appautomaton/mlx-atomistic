@@ -334,8 +334,9 @@ def run_staged_protocol(
         reserved_dirs=staged_reserved_dirs or None,
     )
     npz_budget = None
+    dcd_stride = None
     if npz_out is not None or dcd_out is not None:
-        npz_budget = _preflight_trajectory_outputs(
+        npz_budget, dcd_stride = _preflight_trajectory_outputs(
             max_trajectory_bytes=max_trajectory_bytes,
             n_atoms=prepared_system.atom_count,
             start_step=0,
@@ -616,7 +617,7 @@ def run_staged_protocol(
                         cell=prod_cell,
                         flush_interval=dcd_flush_interval,
                         n_atoms=current_prepared.atom_count,
-                        nsavc=config.sample_interval,
+                        nsavc=dcd_stride,
                     )
                 )
                 prod_reporters.append(dcd_reporter)
