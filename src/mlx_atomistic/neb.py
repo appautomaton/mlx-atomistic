@@ -202,9 +202,10 @@ class NEBResult:
         barrier_status: What the barriers mean. ``"resolved"`` is a converged
             climbing image above both endpoints. ``"not_converged"`` covers
             every unconverged exit. ``"below_endpoints"`` is a converged band
-            with no interior image above both endpoints beyond energy rounding,
-            such as a downhill path. A barrier narrower than the image spacing
-            is not excluded. ``"not_climbed"`` is a converged band above
+            with no interior image above both endpoints, such as a downhill path.
+            A rise within energy rounding, or within ``max_neb_force`` times the
+            distance to the higher endpoint, does not count. A barrier narrower
+            than the image spacing is not excluded. ``"not_climbed"`` is a converged band above
             both endpoints without a climbing image, which generally
             underestimates the saddle energy. ``"not_assessed"`` is the default
             of a result that ``run_neb`` did not create.
@@ -775,11 +776,16 @@ def run_neb(
         climbed: bool = False,
     ) -> NEBResult:
         saddle_e = float(energies_arr[saddle_idx])
-        rounding = _BARRIER_NOISE_ULPS * energy_eps * float(np.max(np.abs(energies_arr)))
+        # A smaller rise is energy rounding, or work the residual force can account for.
+        higher = 0 if energies_arr[0] >= energies_arr[-1] else n_images - 1
+        distance = float(np.sum(np.linalg.norm(unwrapped[saddle_idx] - unwrapped[higher], axis=1)))
+        resolution = max_force * distance + _BARRIER_NOISE_ULPS * energy_eps * float(
+            np.max(np.abs(energies_arr))
+        )
         status: BarrierStatus
         if not converged:
             status = "not_converged"
-        elif not saddle_e - max(float(energies_arr[0]), float(energies_arr[-1])) > rounding:
+        elif not saddle_e - float(energies_arr[higher]) > resolution:
             status = "below_endpoints"
         else:
             status = "resolved" if climbed else "not_climbed"

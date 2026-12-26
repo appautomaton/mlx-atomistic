@@ -818,12 +818,10 @@ def test_climbing_finds_a_barrier_hidden_before_the_first_image(reactant, n_imag
 
 
 def test_barrier_status_separates_flat_and_unrefined_bands():
-    band = np.array([[[x, 0.0, 0.0]] for x in (-1.0, -0.5, 0.1, 0.5, 1.0)], dtype=np.float32)
-
-    # A band without climbing converges here with its highest image beside the saddle.
-    config = NEBConfig(climb=False, force_tolerance=10.0)
-    result = run_neb(band, DoubleWell1D(), config=config)
-    assert result.converged and result.saddle_energy < 1.0
+    # Evenly spaced images without climbing converge on both sides of the saddle at E = 1.
+    band = interpolate_neb_path(np.array([[-1.0, 0.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]), 4)
+    result = run_neb(band, DoubleWell1D(), config=NEBConfig(climb=False, force_tolerance=1e-3))
+    assert result.converged and result.saddle_energy == pytest.approx((8.0 / 9.0) ** 2, abs=1e-5)
     assert result.barrier_status == "not_climbed" and not result.has_resolved_barrier
 
     class RoundingNoise:
@@ -836,6 +834,20 @@ def test_barrier_status_separates_flat_and_unrefined_bands():
     flat = run_neb(band, RoundingNoise(), config=NEBConfig(spring_constant=1e-6))
     assert flat.converged and flat.forward_barrier > 0.0
     assert flat.barrier_status == "below_endpoints"
+
+    class Trough:
+        """A valley floor along x with no barrier, ``E = 0.5 y^2``."""
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            y = positions[0, 1]
+            zero = mx.zeros_like(y)
+            return 0.5 * y * y, mx.stack([zero, -y, zero])[None]
+
+    # The middle image sits slightly up the wall. Its energy is only unconverged force.
+    band = np.array([[[-1.0, 0.0, 0.0]], [[0.0, 0.01, 0.0]], [[1.0, 0.0, 0.0]]], dtype=np.float32)
+    trough = run_neb(band, Trough(), config=NEBConfig(climb_after_steps=0))
+    assert trough.converged and 4e-5 < trough.forward_barrier < 6e-5
+    assert trough.barrier_status == "below_endpoints"
 
 
 def test_each_image_evaluation_reads_one_energy_and_one_force_array(monkeypatch):
