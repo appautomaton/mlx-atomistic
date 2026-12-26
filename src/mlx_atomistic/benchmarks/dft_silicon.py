@@ -703,7 +703,8 @@ def isotropic_stress_tensor(
 
     Returns:
         Symmetry-complete ``3x3`` stress tensor in GPa using
-        ``sigma_ii = (dE/dstrain)/(3V)`` and zero shear components.
+        ``sigma_ii = (dE/dstrain)/(3V)`` and zero shear components. Tension is
+        positive, which is opposite to QE and to the periodic stress solver.
     """
 
     if lattice_bohr <= 0.0 or strain_step <= 0.0:

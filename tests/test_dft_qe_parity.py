@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
-from mlx_atomistic.benchmarks.dft_silicon import prepare_workload
+from mlx_atomistic.benchmarks.dft_silicon import isotropic_stress_tensor, prepare_workload
 from mlx_atomistic.benchmarks.dft_silicon_parity import (
+    COMPARISON_SCHEMA,
     NORMALIZED_UNITS,
     QE_REPORT_SCHEMA,
     compare_silicon_reports,
@@ -192,13 +194,13 @@ def _matching_reports(manifest: dict) -> tuple[dict, dict]:
                 "complete": True,
                 "converged": True,
                 "total_energy_hartree": energy,
-                "stress_gpa": stress_minus,
+                "stress_gpa": (-np.asarray(stress_minus)).tolist(),
             },
             "strain_plus": {
                 "complete": True,
                 "converged": True,
                 "total_energy_hartree": energy,
-                "stress_gpa": stress_plus,
+                "stress_gpa": (-np.asarray(stress_plus)).tolist(),
             },
             "volume_scan": {"complete": True, "fit": fit},
         },
@@ -268,3 +270,118 @@ def test_strict_comparator_rejects_partial_force_arrays(tmp_path):
     assert report["status"] == "blocked"
     assert report["blockers"][0].startswith("normalized_payload_invalid:")
     assert report["metrics"] == {}
+
+
+def _analytic_stress_reports(manifest: dict) -> tuple[dict, dict, dict[str, float]]:
+    # E = B (V - V0)^2 / (2 V0) has the exact pressure P = -dE/dV = -B (V - V0) / V0.
+    bulk_modulus = 0.0033
+    lattice = manifest["system"]["lattice_constant_bohr"]
+    volume = lattice**3
+    mlx, qe = _matching_reports(manifest)
+    pressures = {}
+
+    def energy(length):
+        return bulk_modulus * (length**3 - volume) ** 2 / (2.0 * volume)
+
+    for case_id, strain in (("strain_minus", -0.01), ("strain_plus", 0.01)):
+        length = lattice * (1.0 + strain)
+        pressure = -bulk_modulus * (length**3 - volume) / volume
+        native = isotropic_stress_tensor(energy, length, strain_step=1e-4)
+        mlx["cases"][case_id]["stress_gpa"] = native.tolist()
+        printed = _qe_output().splitlines()
+        start = next(i for i, line in enumerate(printed) if line.startswith("total   stress")) + 1
+        for row in range(3):
+            values = [2.0 * pressure if row == column else 0.0 for column in range(3)]
+            printed[start + row] = " ".join(f"{value:.12f}" for value in [*values, 0.0, 0.0, 0.0])
+        parsed = QE_HELPER.parse_qe_output("\n".join(printed), atom_count=8)
+        qe["cases"][case_id]["stress_gpa"] = parsed["stress_gpa"]
+        pressures[case_id] = pressure * 29421.02648438959
+    return mlx, qe, pressures
+
+
+def _compare(tmp_path: Path, prepared: dict, mlx: dict, qe: dict, name: str = "comparison.json"):
+    mlx_path = tmp_path / "mlx.json"
+    qe_path = tmp_path / "qe.json"
+    mlx_path.write_text(json.dumps(mlx))
+    qe_path.write_text(json.dumps(qe))
+    return compare_silicon_reports(
+        manifest_path=prepared["workload_manifest"],
+        mlx_report_path=mlx_path,
+        qe_report_path=qe_path,
+        out=tmp_path / name,
+    )
+
+
+def test_comparator_aligns_analytic_compression_and_tension(tmp_path):
+    prepared, manifest = _prepared(tmp_path)
+    mlx, qe, pressures = _analytic_stress_reports(manifest)
+    assert pressures["strain_minus"] > 2.0
+    assert pressures["strain_plus"] < -2.0
+
+    report = _compare(tmp_path, prepared, mlx, qe)
+
+    assert report["status"] == "passed"
+    assert report["schema_version"] == "mlx-atomistic.dft-silicon-comparison.v2"
+    assert report["stress_sign_conventions"] == {
+        "mlx_report": "tension-positive",
+        "qe_report": "compression-positive",
+        "comparison": "compression-positive",
+    }
+    assert report["metrics"]["stress"]["maximum_component_error_gpa"] < 1e-4
+    for row in report["metrics"]["stress"]["cases"]:
+        expected = pressures[row["case_id"]] * np.eye(3)
+        np.testing.assert_allclose(row["mlx_stress_gpa"], expected, atol=1e-4)
+        np.testing.assert_allclose(row["qe_stress_gpa"], expected, atol=1e-4)
+        # The source reports keep their own signs.
+        np.testing.assert_allclose(mlx["cases"][row["case_id"]]["stress_gpa"], -expected, atol=1e-4)
+
+
+def test_comparator_fails_when_one_program_has_the_wrong_pressure_sign(tmp_path):
+    prepared, manifest = _prepared(tmp_path)
+    mlx, qe, pressures = _analytic_stress_reports(manifest)
+    for case_id in pressures:
+        # Equal raw numbers passed before the signs were aligned.
+        qe["cases"][case_id]["stress_gpa"] = mlx["cases"][case_id]["stress_gpa"]
+
+    report = _compare(tmp_path, prepared, mlx, qe)
+
+    assert report["status"] == "failed"
+    assert report["blockers"] == ["stress_tolerance_exceeded"]
+    np.testing.assert_allclose(
+        report["metrics"]["stress"]["maximum_component_error_gpa"],
+        2.0 * max(abs(value) for value in pressures.values()),
+        atol=2e-4,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mlx_shear", "qe_shear", "status"),
+    [(0.0, 0.5, "failed"), (0.5, 0.5, "failed"), (-0.5, 0.5, "passed")],
+)
+def test_comparator_checks_shear_with_the_same_sign_rule(tmp_path, mlx_shear, qe_shear, status):
+    prepared, manifest = _prepared(tmp_path)
+    mlx, qe, _ = _analytic_stress_reports(manifest)
+    for payload, shear in ((mlx, mlx_shear), (qe, qe_shear)):
+        stress = np.asarray(payload["cases"]["strain_plus"]["stress_gpa"])
+        stress[0, 1] = stress[1, 0] = shear
+        payload["cases"]["strain_plus"]["stress_gpa"] = stress.tolist()
+
+    report = _compare(tmp_path, prepared, mlx, qe)
+
+    assert report["status"] == status
+    assert report["blockers"] == ([] if status == "passed" else ["stress_tolerance_exceeded"])
+
+
+def test_comparator_keeps_an_older_comparison_unchanged(tmp_path):
+    prepared, manifest = _prepared(tmp_path)
+    mlx, qe, _ = _analytic_stress_reports(manifest)
+    older = tmp_path / "older.json"
+    content = json.dumps({"schema_version": "mlx-atomistic.dft-silicon-comparison.v1"})
+    older.write_text(content)
+
+    with pytest.raises(ValueError, match="another schema"):
+        _compare(tmp_path, prepared, mlx, qe, "older.json")
+
+    assert older.read_text() == content
+    for _ in range(2):
+        assert _compare(tmp_path, prepared, mlx, qe)["schema_version"] == COMPARISON_SCHEMA
