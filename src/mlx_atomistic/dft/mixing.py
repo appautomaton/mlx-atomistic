@@ -318,6 +318,9 @@ class PulayDIISMixer:
             last_coefficients=tuple(self._last_coefficients),
         )
 
+    def _checkpoint_array_bytes(self) -> int:
+        return sum(values.nbytes for values in (*self._densities, *self._residuals))
+
     def _restore_checkpoint_state(
         self,
         state: _MixerCheckpointState,

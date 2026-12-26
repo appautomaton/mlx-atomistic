@@ -2734,6 +2734,30 @@ def test_fixed_density_compare_seal_blocks_wrong_eigenvalues(tmp_path, monkeypat
     assert inspect_generation(tmp_path / "wrong-eigenvalues")["complete"] is True
 
 
+@pytest.mark.parametrize("limit,expected", [(None, [1, 2, 3]), (2, [2, 3]), (0, [])])
+def test_runtime_observer_retention_keeps_callbacks_and_counters(limit, expected):
+    delivered = []
+    observer = RuntimeObserver(callback=delivered.append, max_events=limit)
+    for iteration in range(1, 4):
+        observer.emit("scf_iteration", iteration=iteration)
+        observer.add_work("hpsi_calls", 1)
+    snapshot = observer.snapshot()
+    assert [row["sequence"] for row in delivered] == [1, 2, 3]
+    assert [row["sequence"] for row in snapshot["events"]] == expected
+    assert len(observer._events) == len(expected)
+    assert snapshot["work_counters"]["hpsi_calls"] == 3
+    if limit is None:
+        assert "omitted_events" not in snapshot
+    else:
+        assert snapshot["omitted_events"] == 3 - len(expected)
+
+
+def test_runtime_observer_rejects_invalid_trace_limits():
+    for bad in (True, -1, 1.5):
+        with pytest.raises(ValueError, match="max_events"):
+            RuntimeObserver(max_events=bad)
+
+
 def test_runtime_observer_reconciles_exclusive_phases_and_counters():
     current = [0.0]
     delivered = []

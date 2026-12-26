@@ -1102,6 +1102,18 @@ def load_periodic_scf_checkpoint(
         grid_shape=system.grid.shape,
     )
     scalars = _load_checkpoint_scalars(metadata)
+    # The validated execution identity already records how the first solve
+    # started, including for checkpoints written before RAM continuation.
+    initialization = _require_mapping(
+        identity.execution_contract["initialization"], "initialization"
+    )
+    density_source, orbital_source = initialization.get("density"), initialization.get("orbitals")
+    started_with_density_and_orbitals = (
+        isinstance(density_source, Mapping)
+        and density_source.get("kind") == "caller-supplied-density"
+        and isinstance(orbital_source, Mapping)
+        and orbital_source.get("kind") == "caller-supplied-explicit-kpoint-coefficients"
+    )
     state = _PeriodicSCFContinuationState(
         completed_iteration=scalars.completed_iteration,
         density=mx.array(density),
@@ -1110,6 +1122,7 @@ def load_periodic_scf_checkpoint(
         previous_energy=scalars.previous_energy,
         energy_by_term=scalars.energy_terms,
         history=scalars.history,
+        started_with_density_and_orbitals=started_with_density_and_orbitals,
         mixer_state=mixer_state,
         ownership=scalars.ownership,
         lineage=(*scalars.lineage, str(manifest["manifest_sha256"])),

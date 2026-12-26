@@ -37,7 +37,23 @@ def _continuation_state_from_boundary(
     spin_densities: tuple[mx.array, mx.array] | None = None,
     down_owned_results: Sequence[PeriodicKPointResult] = (),
     magnetization_mixer: LinearMixer | None = None,
+    max_array_bytes: int | None = None,
+    started_with_density_and_orbitals: bool = False,
 ) -> _PeriodicSCFContinuationState:
+    if max_array_bytes is not None:
+        array_bytes = (1 + len(spin_densities or ())) * density.size * 4
+        array_bytes += sum(
+            result.eigen.eigenvalues.size * result.basis.active_count * 8
+            for result in (*owned_results, *down_owned_results)
+        )
+        if isinstance(mixer, PulayDIISMixer):
+            array_bytes += mixer._checkpoint_array_bytes()
+        if array_bytes > max_array_bytes:
+            msg = (
+                f"periodic SCF continuation requires {array_bytes} array bytes, "
+                f"exceeding the {max_array_bytes}-byte limit"
+            )
+            raise MemoryError(msg)
     owned_coefficients, owned_lanes = _capture_owned_results(owned_results)
     if spin_densities is None:
         down_owned_coefficients: tuple[tuple[int, mx.array], ...] = ()
@@ -72,6 +88,7 @@ def _continuation_state_from_boundary(
         down_owned_coefficients=down_owned_coefficients,
         down_owned_lanes=down_owned_lanes,
         magnetization_mixer_state=magnetization_mixer_state,
+        started_with_density_and_orbitals=started_with_density_and_orbitals,
     )
 
 

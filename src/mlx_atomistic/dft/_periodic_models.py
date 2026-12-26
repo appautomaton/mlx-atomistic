@@ -25,7 +25,10 @@ from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
 
 if TYPE_CHECKING:
-    from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
+    from mlx_atomistic.dft._periodic_state import (
+        PeriodicSCFContinuation,
+        _PeriodicSCFContinuationState,
+    )
 
 
 _ANGSTROM_TO_BOHR = 1.8897261254578281
@@ -857,7 +860,8 @@ class PeriodicSCFResult:
 
     ``total_energy`` is the variational free energy when smearing is active and
     the internal energy otherwise. ``internal_energy`` always excludes the
-    electronic entropy correction.
+    electronic entropy correction. ``continuation`` holds a process-local
+    next-iteration handle when ``status`` is ``paused``.
     """
 
     converged: bool
@@ -911,6 +915,11 @@ class PeriodicSCFResult:
         repr=False,
         compare=False,
     )
+    continuation: PeriodicSCFContinuation | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     @property
     def owned_kpoints(self) -> tuple[PeriodicKPointResult, ...]:
@@ -934,7 +943,8 @@ class PeriodicSCFResult:
         if self.spin_channels:
             msg = (
                 "continuation_coefficients is only defined for unpolarized SCF "
-                "results. Use checkpoint resume for collinear spin continuation."
+                "results. Use a paused result's continuation handle or a checkpoint "
+                "to resume both spin channels."
             )
             raise ValueError(msg)
         if self.time_reversal_ownership is None:
