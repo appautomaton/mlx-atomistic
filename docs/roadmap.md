@@ -1,14 +1,34 @@
 # Engineering roadmap
 
+Build reusable tools for molecular dynamics (MD), molecular quantum
+chemistry (QC) and periodic density functional theory (DFT). Keep model
+versions, reference inputs and acceptance thresholds with each scientific
+case. See the [delivery history](./delivery-history.md) for implemented
+capabilities and their limits.
+
+## Next checks
+
+`project-derived` Start with the smallest comparison that could change a
+decision. The materials and electronic structure checks can run independently.
+
+| Decision | First check | When to proceed |
+| --- | --- | --- |
+| Evaluate a new interatomic potential | Use [PET-MAD XS v1.6](./pet-mad.md) as a baseline on a distorted crystal and a short compression path. Fix the energy reference and stress convention. | Check the same weights against the upstream implementation, then compare forces and stress with independent DFT data. Count edges, padding and live bytes on Metal. |
+| Use a potential for ion migration | Check one periodic vacancy hop with the [nudged elastic band solver](../src/mlx_atomistic/neb.py). Retain both endpoint energies, the saddle, the force residual and any failure. | Compare forward and reverse barriers with a converged independent path. Validate transport separately before reporting diffusivity or conductivity. |
+| Optimize periodic DFT | Compare a local-potential application and the retained real-space orbitals on the same small cell. Then check a split and uninterrupted self-consistent field calculation. | Preserve normalization, energy, occupations and the final residual. Require fewer transfers, transforms or simultaneous buffers on the actual device. |
+| Extend electronic response | Hold geometry and basis fixed. Change only the external charges and match the same excitation in a common orbital frame. | Compare gradients with independent integral builds and check near-degenerate subspaces before expanding reuse. |
+| Verify CI test selection | Compare proposed and actual coverage on eligible and broad pull requests. Check for missed cross-module failures on main before enabling narrower runs. Keep [broad fallback](./testing.md) for uncertain inputs. |
+
+Run small numerical controls on CPU and verify the production kernel on
+[the intended device](./testing.md#device-placement). For a performance change, require less work
+at matched accuracy or better accuracy at the same cost.
+A larger time step alone cannot establish faster sampling at the same error.
+
+## mVenus validation
+
 The next mVenus milestone is to **predict the delayed-fluorescence decay
 rate at a light intensity withheld from calibration**. Start with the
 independent molecular and optical checks below. They can run in parallel.
-
-This page lists open work. See the [delivery history](./delivery-history.md)
-for merged changes and their limits, and the [validation protocol](./mvenus-validation.md)
-for the scientific comparisons. Proposed criteria below are `project-derived`.
-
-## Next checks
 
 | Work | Evidence needed to close it |
 | --- | --- |
@@ -16,9 +36,6 @@ for the scientific comparisons. Proposed criteria below are `project-derived`.
 | Fit the optical decay | Fit resolved pump-off traces at several secondary intensities. Inspect residual curvature and report the uncertainty on the zero-intensity rate. Keep one measured intensity hidden. |
 | Qualify the prepared protein | [Inspect the pocket](./mvenus-validation.md#check-the-prepared-pocket) before and after relaxation. Resolve two sodium contacts in the historical input. Document the origin of waters and ions, protonation choices, buffer composition and charge balance. |
 | Isolate the effect of embedding | Change only the MM charge selection on one frame. Match the same excited state and document the selected atoms, total charge and energy change before varying the quantum region. |
-| Verify CI test selection | Compare proposed and actual coverage on eligible and broad pull requests. Check for missed cross-module failures on main before enabling narrower runs. Keep [broad fallback](./testing.md) for uncertain inputs. |
-
-## mVenus validation
 
 Follow the [measurement and molecular protocol](./mvenus-validation.md).
 The Q0 vacuum comparison checks numerical agreement. Use a protein model
@@ -51,17 +68,14 @@ to distinguish reuse, continuation and durable recovery.
   for decisions between segments. Use [shared samples](md-shared-memory.md)
   only for independent observers. Check that adding readers leaves the
   trajectory and random streams unchanged and adds no frame copies.
-- **Molecular QC.** On a fixed frame, vary the embedding field without
-  rebuilding the density-fitting factors. Verify state assignments and
-  gradients against independent builds before extending reuse to other
-  response operators. Retain the independent precision check near close roots.
-- **Periodic DFT.** Check split and uninterrupted self-consistent field
-  (SCF) iterations with spin, mixing and occupations. Reject incompatible
-  continuation inputs before the next iteration. Preserve existing file
-  checkpoints for recovery after process exit.
-- **Diagnostics and benchmarks.** Bound retained event history. Keep short
-  in-process probes free of temporary density files. Preserve explicit
-  reference artifacts and process isolation for formal validation.
+- **Molecular QC.** Keep the independent precision check near close roots.
+  Reuse only factors whose geometry, basis and precision still match.
+- **Periodic DFT.** Account for simultaneously live solver workspaces,
+  retained snapshots and Metal caches. Check spin and smearing on the target
+  device before scaling up.
+- **Diagnostics and benchmarks.** Keep short in-process probes free of
+  temporary density files. Preserve requested reference artifacts and process
+  isolation for formal validation.
 
 ## Molecular QC architecture
 
