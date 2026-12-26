@@ -2,10 +2,11 @@
 
 ## Status
 
-The 32-atom engine is now the default Molecular Dynamics (MD) backend for the
-measured fixed-cell Metal PME envelope. It is named `mlx_interaction32` and
-uses a retained device-built schedule. Production keeps `mlx_cell_tiles` and
-`mlx_cell_pairs` as explicit, checkpoint-compatible fallback routes.
+The 32-atom engine is the default Molecular Dynamics (MD) backend for prepared
+Metal PME runs that meet the [conditions below](#when-a-run-uses-this-engine).
+It is named `mlx_interaction32` and uses a retained device-built schedule.
+Production keeps `mlx_cell_tiles` and `mlx_cell_pairs` as explicit,
+checkpoint-compatible fallback routes.
 
 The backend owns retained device capacity, fail-closed overflow,
 Neighbor generation identity, the recurring direct-force schedule, and lazy
@@ -21,22 +22,8 @@ GPCRmd 729 (92,001 atoms, CHARMM NBFIX and CMAP). Against single-precision
 OpenMM/OpenCL (`1.2221 ms/step`) on the matched JAC 94k protocol, MLX measured
 `1.8150 ms/step` for a `1.485x` wall ratio. See the
 [MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md)
-for the complete decision history.
-
-Prepared production runs select `mlx_interaction32` by eligibility. It requires
-the Metal device, an orthorhombic cell and one compatible PME force term. The
-atom count, cutoff and PME settings must be supported, atom-pair NBFIX must be
-absent, and the shortest box edge must exceed twice the sum of cutoff and skin.
-Fixed-cell NVT and Monte Carlo NPT follow the same rules, but a new NPT run
-needs a 10% margin on that length. A run outside these conditions keeps the
-tile, compact-pair or cell-list route. The choice of outputs, such as streaming
-`.dcd` export, does not decide the backend.
-
-A resumed run keeps the backend that its checkpoint recorded and stops if that
-backend is no longer eligible. A resumed NPT run does not need the 10% margin
-again. During NPT, a volume move that would make the box too small for the
-backend is rejected. The timings above are for fixed-cell NVT and do not
-describe NPT.
+for the complete decision history. These timings cover fixed-cell NVT at the
+listed sizes and do not describe other sizes or NPT.
 
 The historical checkpoint numbers below (`historical-frozen` milestones from
 2026-08-14 through 2026-08-16) document the staged evidence that authorized
@@ -81,6 +68,51 @@ No C++ extension or additional package is justified at the current boundary.
 MLX custom Metal kernels can express the required prototypes. A native
 extension becomes relevant only if a measured allocation, synchronization, or
 dispatch boundary cannot be removed through MLX and Metal.
+
+## When a run uses this engine
+
+This section describes the selector for prepared runs with
+`require_production=True`. Eligibility says that the backend is supported. It
+does not predict the speed at a size or in an ensemble that was not measured.
+
+A new run selects `mlx_interaction32` when all of these conditions hold.
+Lengths are in Angstrom.
+
+| Input | Condition |
+| --- | --- |
+| Device | The default MLX device is the GPU |
+| Cell | Periodic and orthorhombic |
+| Force terms | Exactly one nonbonded term with lazy pairs. It uses PME with a bound plan, and its topology has the atom count of the system |
+| Atoms | At least 2,000. The selector sets no upper limit |
+| Cutoff | From 6 to 15, both included |
+| PME assignment order | 2, 4 or 5 |
+| Skin | Greater than 0. The default is 5.5 for a cutoff below 10 and 3.5 from 10 upward |
+| NBFIX | No atom-pair overrides. CHARMM type-pair NBFIX is supported |
+| Shortest box edge | Greater than `2 * (cutoff + skin) + 0.0001` with a fixed cell, or `2.2 * (cutoff + skin) + 0.0001` for a new NPT run |
+
+With the default skin and a 9 A cutoff, the edge must exceed 29 A with a fixed
+cell and 31.9 A for a new NPT run. The outputs of a run, such as a streamed
+`.dcd` file, do not affect the choice.
+
+Other PME runs use an exact fallback.
+
+| Case | Backend |
+| --- | --- |
+| Only the force-term condition fails | `mlx_cell_tiles` |
+| Another condition fails in an orthorhombic cell | `mlx_cell_pairs` |
+| The cell is not orthorhombic | `periodic_cell_list` |
+
+A run stops for every backend if the PME real-space cutoff differs from the
+nonbonded cutoff, or if that cutoff is not smaller than half the shortest
+perpendicular cell height.
+
+A resumed `run_mlx` run keeps the backend in its checkpoint and never switches
+to another one. A checkpoint with `mlx_interaction32` must still meet the
+conditions above, and one with `mlx_cell_tiles` must meet all except the
+force-term condition. Otherwise the run stops. Both use the fixed-cell box
+limit, also in NPT, because the box can shrink after the start. Other recorded
+backends are kept without these checks. During an NPT run with
+`mlx_interaction32`, a volume move that would break this limit is rejected.
 
 ## Why 32 Atoms
 
@@ -473,10 +505,11 @@ previously uncovered release systems:
 | ApoA1 | 27.6% faster | 17.4% faster |
 
 The 47,116-atom JAC midpoint was directionally non-regressing but unstable
-(0.5% and 23.1%), so it remains on `mlx_cell_tiles`. This is why the production
-selector admits the measured 23,000--31,000 and 90,000--100,000 atom windows
-rather than claiming one continuous range. Old checkpoints pin their recorded
-backend; new eligible runs select `mlx_interaction32`.
+(0.5% and 23.1%). The promotion of 2026-08-15 (`historical-frozen` at `9ccd616`)
+therefore kept it on `mlx_cell_tiles` and admitted only the measured
+23,000--31,000 and 90,000--100,000 atom windows. Since 2026-12-23 (`02e5b6c`),
+the [current conditions](#when-a-run-uses-this-engine) replace these windows.
+These measurements do not establish a gain at other sizes or in NPT.
 
 ### Two-level Verlet force schedule
 
