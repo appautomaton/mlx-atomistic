@@ -863,7 +863,25 @@ def _run_mlx_resume_parity(
     return evidence, artifacts
 
 
+def _is_true_flag(value: Any) -> bool:
+    return isinstance(value, bool | np.bool_) and bool(value)
+
+
+def _require_measured_pressure(
+    result: Any,
+    *,
+    context: str,
+) -> None:
+    if not _is_true_flag(getattr(result, "pressure_measured", None)):
+        msg = f"{context} requires measured MLX pressure diagnostics"
+        raise DHFRNPTValidationError(msg)
+    if not _is_true_flag(getattr(result, "virial_measured", None)):
+        msg = f"{context} requires measured MLX virial diagnostics"
+        raise DHFRNPTValidationError(msg)
+
+
 def _mlx_resume_snapshot(result) -> dict[str, Any]:
+    _require_measured_pressure(result, context="DHFR NPT resume validation")
     sampled_fields = (
         "sampled_positions",
         "sampled_velocities",
@@ -882,16 +900,45 @@ def _mlx_resume_snapshot(result) -> dict[str, Any]:
         "diagnostic_steps",
         "pair_count",
     )
+    for name in ("virial_tensor", "pressure_tensor", "pressure"):
+        if getattr(result, name, None) is None:
+            msg = f"DHFR NPT resume validation requires non-null {name} samples"
+            raise DHFRNPTValidationError(msg)
+    sampled = {
+        name: np.asarray(getattr(result, name)).copy()
+        for name in sampled_fields
+    }
+    diag_shape = sampled["temperature"].shape
+    if (
+        sampled["pressure"].ndim != 1
+        or sampled["pressure"].size == 0
+        or sampled["pressure"].shape != diag_shape
+    ):
+        msg = (
+            "DHFR NPT resume validation requires measured pressure samples "
+            "matching diagnostic steps"
+        )
+        raise DHFRNPTValidationError(msg)
+    for name in ("virial_tensor", "pressure_tensor"):
+        if (
+            sampled[name].ndim != 3
+            or sampled[name].size == 0
+            or sampled[name].shape[0] != diag_shape[0]
+        ):
+            msg = (
+                f"DHFR NPT resume validation requires measured {name} samples "
+                "matching diagnostic steps"
+            )
+            raise DHFRNPTValidationError(msg)
     return {
+        "pressure_measured": True,
+        "virial_measured": True,
         "final_state": {
             name: np.asarray(getattr(result.final_state, name)).copy()
             for name in ("positions", "velocities", "forces")
         },
         "final_cell": np.asarray(result.final_cell.matrix).copy(),
-        "sampled": {
-            name: np.asarray(getattr(result, name)).copy()
-            for name in sampled_fields
-        },
+        "sampled": sampled,
         "potential_energy_by_term": {
             name: np.asarray(values).copy()
             for name, values in result.potential_energy_by_term.items()
@@ -912,13 +959,32 @@ def _mlx_resume_parity_evidence(
     resumed: dict[str, Any],
     split_step: int,
 ) -> dict[str, Any]:
+    for label, snapshot in (
+        ("continuous", continuous),
+        ("first", first),
+        ("resumed", resumed),
+    ):
+        if not (
+            _is_true_flag(snapshot.get("pressure_measured"))
+            and _is_true_flag(snapshot.get("virial_measured"))
+        ):
+            msg = (
+                f"DHFR NPT resume validation requires measured MLX pressure and "
+                f"virial diagnostics in the {label} snapshot"
+            )
+            raise DHFRNPTValidationError(msg)
     tolerance = 1.0e-6
 
     def max_abs(left, right) -> float:
-        delta = np.abs(
-            np.asarray(left, dtype=np.float64)
-            - np.asarray(right, dtype=np.float64)
-        )
+        left_arr = np.asarray(left, dtype=np.float64)
+        right_arr = np.asarray(right, dtype=np.float64)
+        if left_arr.shape != right_arr.shape:
+            msg = (
+                f"DHFR NPT resume parity shape mismatch: "
+                f"{left_arr.shape} != {right_arr.shape}"
+            )
+            raise DHFRNPTValidationError(msg)
+        delta = np.abs(left_arr - right_arr)
         return float(np.max(delta)) if delta.size else 0.0
 
     final_errors = {
@@ -995,16 +1061,17 @@ def _mlx_resume_parity_evidence(
         and resumed["proposal_history"] == continuous["proposal_history"]
         and resumed["rng_state"] == continuous["rng_state"]
     )
-    maximum_error = max(
-        (
-            *final_errors.values(),
-            *sampled_errors.values(),
-            *term_errors.values(),
-        )
+    all_errors = (
+        *final_errors.values(),
+        *sampled_errors.values(),
+        *term_errors.values(),
     )
+    all_finite = all(math.isfinite(error) for error in all_errors)
+    maximum_error = max(all_errors) if all_finite else float("nan")
     return {
         "passed": (
-            maximum_error <= tolerance
+            all_finite
+            and maximum_error <= tolerance
             and index_fields_match
             and metadata_match
         ),
@@ -1020,14 +1087,29 @@ def _mlx_resume_parity_evidence(
 
 
 def _mlx_npt_summary(result, *, atom_count: int) -> dict[str, Any]:
+    _require_measured_pressure(result, context="DHFR NPT validation")
     volumes = np.asarray(result.volume, dtype=np.float64)
     initial_volume = float(volumes[0])
     volume_ratios = volumes / initial_volume
     temperatures = np.asarray(result.temperature, dtype=np.float64)
+    raw_pressure = getattr(result, "pressure", None)
+    if raw_pressure is None:
+        msg = "DHFR NPT validation requires non-null measured MLX pressure samples"
+        raise DHFRNPTValidationError(msg)
     pressures_bar = (
-        np.asarray(result.pressure, dtype=np.float64)
+        np.asarray(raw_pressure, dtype=np.float64)
         * PRESSURE_KJ_MOL_A3_TO_BAR
     )
+    if (
+        pressures_bar.ndim != 1
+        or pressures_bar.size == 0
+        or pressures_bar.shape != temperatures.shape
+    ):
+        msg = (
+            "DHFR NPT validation requires measured MLX pressure samples "
+            "matching diagnostic steps"
+        )
+        raise DHFRNPTValidationError(msg)
     total_energies = np.asarray(result.total_energy, dtype=np.float64)
     cells = np.asarray(result.cell_history, dtype=np.float64)
     finite = _all_finite(
@@ -1043,6 +1125,7 @@ def _mlx_npt_summary(result, *, atom_count: int) -> dict[str, Any]:
     )
     return {
         "finite": finite,
+        "pressure_measured": True,
         "sample_count": int(cells.shape[0]),
         "barostat_attempts": int(result.barostat_attempts),
         "barostat_accepted": int(result.barostat_accepted),

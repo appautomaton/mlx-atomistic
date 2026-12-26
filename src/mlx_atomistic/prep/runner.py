@@ -3241,12 +3241,26 @@ def _trajectory_diagnostic_summary(record: TrajectoryRecord) -> dict[str, Any]:
     potential_energy = np.asarray(record.potential_energy)
     kinetic_energy = np.asarray(record.kinetic_energy)
     temperature = np.asarray(record.temperature)
-    pressure = np.asarray(record.pressure)
+    raw_pressure = getattr(record, "pressure", None)
+    raw_pressure_measured = getattr(record, "pressure_measured", None)
+    pressure_measured = (
+        isinstance(raw_pressure_measured, bool | np.bool_)
+        and bool(raw_pressure_measured)
+        and raw_pressure is not None
+    )
+    pressure = np.asarray(raw_pressure) if pressure_measured else None
     constraint_error = np.asarray(record.constraint_max_error)
     term_finite = {
         name: bool(np.all(np.isfinite(np.asarray(values))))
         for name, values in record.potential_energy_by_term.items()
     }
+    pressure_finite: bool | None
+    if pressure is None:
+        pressure_finite = None
+    elif pressure.ndim != 1 or pressure.shape != total_energy.shape:
+        pressure_finite = False
+    else:
+        pressure_finite = bool(np.all(np.isfinite(pressure)))
     return {
         "sampled_frame_count": int(positions.shape[0]),
         "atom_count": int(positions.shape[1]) if positions.ndim == 3 else None,
@@ -3257,7 +3271,8 @@ def _trajectory_diagnostic_summary(record: TrajectoryRecord) -> dict[str, Any]:
         "kinetic_energy_finite": bool(np.all(np.isfinite(kinetic_energy))),
         "total_energy_finite": bool(np.all(np.isfinite(total_energy))),
         "temperature_finite": bool(np.all(np.isfinite(temperature))),
-        "pressure_finite": bool(np.all(np.isfinite(pressure))),
+        "pressure_measured": pressure_measured,
+        "pressure_finite": pressure_finite,
         "energy_terms_finite": term_finite,
         "final_total_energy": _last_float(total_energy),
         "final_temperature": _last_float(temperature),
