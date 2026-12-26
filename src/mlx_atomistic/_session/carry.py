@@ -47,9 +47,14 @@ from mlx_atomistic.md import (
     _simulate_nvt,
     _validate_barostat_cell_support,
     _validate_dynamic_cell_cutoffs,
+    missing_analytic_virial_support,
     validate_analytic_virial_support,
 )
 from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.runtime import (
+    VIRIAL_SUPPORT_ANALYTIC,
+    VIRIAL_SUPPORT_FINITE_DIFFERENCE_ORACLE,
+)
 from mlx_atomistic.steering import (
     SteeredCOMBiasPotential,
     SteeredNVTResult,
@@ -58,6 +63,17 @@ from mlx_atomistic.steering import (
 )
 from mlx_atomistic.units import MDUnitSystem
 from mlx_atomistic.virtual_sites import VirtualSiteManager
+
+
+def _pressure_mode(
+    enabled: bool, terms: tuple[ForceTerm, ...], sites: VirtualSiteManager | None
+) -> str:
+    """Use the full analytic tensor only when every term supports the current geometry."""
+    if enabled and not (sites and sites.n_virtual_sites) and not missing_analytic_virial_support(
+        terms
+    ):
+        return VIRIAL_SUPPORT_ANALYTIC
+    return VIRIAL_SUPPORT_FINITE_DIFFERENCE_ORACLE
 
 
 def _normalize_force_terms(
@@ -510,6 +526,9 @@ class NVTHotCarry:
             evaluation_interval=evaluation_interval,
             compile_force_evaluator=self.compile_force_evaluator,
             pressure_diagnostics=pressure_diagnostics,
+            pressure_virial_mode=_pressure_mode(
+                pressure_diagnostics, self.force_terms, self.virtual_sites
+            ),
             initial_step=self.state.step,
             initial_time=self.state.time,
             virtual_sites=self.virtual_sites,
@@ -1755,6 +1774,9 @@ class NPTHotCarry:
             evaluation_interval=evaluation_interval,
             compile_force_evaluator=self.compile_force_evaluator,
             pressure_diagnostics=pressure_diagnostics,
+            pressure_virial_mode=_pressure_mode(
+                pressure_diagnostics, self.force_terms, self.virtual_sites
+            ),
             initial_step=self.state.step,
             initial_time=self.state.time,
             virtual_sites=self.virtual_sites,
