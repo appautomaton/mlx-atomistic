@@ -8,6 +8,7 @@ Classes are matched by qualified name, so no model module is imported here.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from math import isclose
 from typing import Any
 
 import numpy as np
@@ -43,6 +44,7 @@ def _public_fields(_: Any) -> dict[str, Any]:
 
 def _without_last_result(_: Any) -> dict[str, Any]:
     # A new term has no result yet, and its identity must equal that of a used one.
+    # The reference state for root tracking is public and stays in the identity.
     return {"last_result": None, "last_tracking": None}
 
 
@@ -116,14 +118,24 @@ def _own_units(term: Any) -> tuple[str, str]:
     return term.unit, term.energy_unit
 
 
+def _aceff_units(term: Any) -> tuple[str, str]:
+    # The term exists, so its module is already loaded.
+    from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA, OPENMM_ML_ADAPTER_EV_TO_KJ_MOL
+
+    # The tolerance covers FP32 storage and factors given with five digits.
+    scale = term.energy_scale
+    if any(
+        isclose(scale, factor, rel_tol=1e-5)
+        for factor in (EV_TO_KJ_MOL_CODATA, OPENMM_ML_ADAPTER_EV_TO_KJ_MOL)
+    ):
+        return "angstrom", "kJ/mol"
+    return "angstrom", f"eV with energy_scale={scale:g}"
+
+
 # The units of the positions a term reads and of the energies it returns.
 _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
     "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
-    # The model itself returns eV. Any other scale is a conversion by the caller.
-    "mlx_atomistic.tensornet2.AceFFForceTerm": lambda term: (
-        "angstrom",
-        "eV" if term.energy_scale == 1.0 else "kJ/mol",
-    ),
+    "mlx_atomistic.tensornet2.AceFFForceTerm": _aceff_units,
     "mlx_atomistic.qc.grad.QCForceTerm": _own_units,
     "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _own_units,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _own_units,
@@ -149,6 +161,7 @@ def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | Non
     if unit_system is None:
         return
     lengths, energies = SUPPORTED_REAL_UNITS["coordinates"], SUPPORTED_REAL_UNITS["energy"]
+    remedy = "Set the term to these units or pass an adapter that converts them"
     for term in terms:
         declared = _UNITS.get(_class_name(type(term)))
         if declared is None:
@@ -157,10 +170,10 @@ def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | Non
         if unit_system.coordinates in lengths and unit_system.coordinates != length:
             raise ValueError(
                 f"force term {term.name!r} reads positions in {length}, "
-                f"but unit_system has {unit_system.coordinates}"
+                f"but unit_system has {unit_system.coordinates}. {remedy}"
             )
         if unit_system.energy in energies and energy not in energies:
             raise ValueError(
                 f"force term {term.name!r} returns energies in {energy}, "
-                f"but unit_system has {unit_system.energy}"
+                f"but unit_system has {unit_system.energy}. {remedy}"
             )

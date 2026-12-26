@@ -32,7 +32,13 @@ from mlx_atomistic.qc.grad import QCForceTerm
 from mlx_atomistic.qc.mol_ks_grad import KSForceTerm
 from mlx_atomistic.qc.mol_tda_grad import TDAForceTerm
 from mlx_atomistic.simulation import Simulation
-from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
+from mlx_atomistic.tensornet2 import (
+    EV_TO_KJ_MOL_CODATA,
+    OPENMM_ML_ADAPTER_EV_TO_KJ_MOL,
+    AceFFForceTerm,
+    TensorNet2Config,
+    TensorNet2Weights,
+)
 from mlx_atomistic.units import MDUnitSystem
 from tests.helpers.pet_synthetic import synthetic_weights
 from tests.helpers.tensornet2_numpy_oracle import (
@@ -40,7 +46,6 @@ from tests.helpers.tensornet2_numpy_oracle import (
     make_synthetic_tensornet2_fixture,
 )
 
-EV = 96.48533212331002  # One eV in kJ/mol.
 WATER = [8, 1, 1]
 POSITIONS = np.array(
     [[0.0, 0.0, 0.1], [0.0, 0.8, -0.5], [0.0, -0.8, -0.5], [2.0, 0.0, 0.0], [3.0, 1.0, 0.0]],
@@ -198,6 +203,9 @@ def test_excited_state_identity_ignores_the_last_result(term_type, monkeypatch):
     assert force_terms_identity([used]) == force_terms_identity([fresh])
     # Checkpoints of a term without a result stay valid.
     assert force_terms_identity([fresh]) == previous_identity(fresh, monkeypatch)
+    # The reference state decides which root the next step follows.
+    used.reference_amplitudes = np.ones((1, 1))
+    assert force_terms_identity([used]) != force_terms_identity([fresh])
 
 
 def test_identities_of_other_terms_are_unchanged(monkeypatch):
@@ -223,7 +231,17 @@ NANOMETER = MDUnitSystem(coordinates="nanometer")
 MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
     "PET in nm": (pet, NANOMETER, "positions in angstrom"),
     "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
-    "AceFF in nm": (lambda: aceff(energy_scale=EV), NANOMETER, "positions in angstrom"),
+    "AceFF in kcal/mol": (
+        lambda: aceff(energy_scale=23.06055),
+        MDUnitSystem(),
+        "energy_scale=23.06.*adapter",
+    ),
+    "AceFF doubled": (lambda: aceff(energy_scale=2.0), MDUnitSystem(), "energy_scale=2,"),
+    "AceFF in nm": (
+        lambda: aceff(energy_scale=EV_TO_KJ_MOL_CODATA),
+        NANOMETER,
+        "positions in angstrom",
+    ),
     "QC in bohr": (
         lambda: QCForceTerm(["O", "H", "H"], "sto-3g", unit="bohr"),
         MDUnitSystem(),
@@ -290,7 +308,10 @@ class BohrTerm:
     ("build", "units"),
     [
         (pet, MDUnitSystem()),
-        (lambda: aceff(energy_scale=EV), MDUnitSystem()),
+        (lambda: aceff(energy_scale=EV_TO_KJ_MOL_CODATA), MDUnitSystem()),
+        (lambda: aceff(energy_scale=np.float32(EV_TO_KJ_MOL_CODATA)), MDUnitSystem()),
+        (lambda: aceff(energy_scale=OPENMM_ML_ADAPTER_EV_TO_KJ_MOL), MDUnitSystem()),
+        (lambda: aceff(energy_scale=96.485), MDUnitSystem()),
         (lambda: solute(units=NANOMETER), NANOMETER),
         (lambda: capped(pet(CLUSTER), units=NANOMETER), NANOMETER),
         (lambda: ScaledPET(synthetic_weights(), WATER), NANOMETER),
