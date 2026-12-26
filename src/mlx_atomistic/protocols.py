@@ -17,6 +17,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     _NVTSegmentCarry,
+    _resolve_pressure_diagnostics,
     _simulate_nvt,
     kinetic_energy,
 )
@@ -333,16 +334,24 @@ def run_minimize_then_nvt(
     unit_system: MDUnitSystem | None = None,
     neighbor_manager: NeighborListManager | None = None,
     virtual_sites: VirtualSiteManager | None = None,
-    pressure_diagnostics: bool = True,
+    pressure_diagnostics: bool | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     segment_carry: _NVTSegmentCarry | None = None,
 ) -> ProtocolResult:
-    """Run minimization, optional NVT equilibration, and NVT production in MLX."""
+    """Run minimization, optional NVT equilibration, and NVT production in MLX.
+
+    With ``pressure_diagnostics=None``, omit periodic measurements that would
+    strain constrained bonds or virtual sites without molecular groups. Set
+    ``True`` to require support before minimization or ``False`` to skip them.
+    """
 
     if protocol is None:
         protocol = MinimizeThenNVTProtocol()
     protocol_report = protocol.compatibility_report(raise_on_blockers=True)
     simulation_units = _simulation_unit_kwargs(unit_system)
+    pressure_diagnostics, pressure_reason = _resolve_pressure_diagnostics(
+        pressure_diagnostics, cell=cell, constraints=constraints, virtual_sites=virtual_sites
+    )
 
     minimized = minimize_energy(
         positions,
@@ -456,7 +465,11 @@ def run_minimize_then_nvt(
         minimization=minimized,
         equilibration=equilibration,
         production=production,
-        protocol_metadata=protocol_report.metadata,
+        protocol_metadata={
+            **protocol_report.metadata,
+            "pressure_diagnostics": pressure_diagnostics,
+            "pressure_diagnostics_reason": pressure_reason,
+        },
     )
 
 

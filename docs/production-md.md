@@ -86,6 +86,14 @@ The interpreter owns the live state. A new process cannot recover it from a
 shared Python environment. `sim.checkpoint()` creates an in-memory restart
 point. Only an explicitly exported checkpoint can survive process exit.
 
+Resume a session checkpoint with `Simulation.from_checkpoint`. Provide the
+same force terms, constraints and virtual sites. If the session had a neighbor
+manager, supply one with the same cutoff, skin, check interval, backend and
+pair rules. The saved forces and neighbor cursor belong to that policy.
+Resume a prepared or staged checkpoint with `run_mlx(resume_checkpoint=...)`.
+These two entry points verify different restart records. A session or prepared
+NVT checkpoint without its boundary checksum requires a fresh start.
+
 For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
 The simulation owner keeps the live state and sends only requested samples.
@@ -136,6 +144,19 @@ requested formats. Standard output remains valid JSON with `--json`. Use
 The scalar summary uses online means and sample variances across all observed
 diagnostics. Each field counts finite measurements separately. An unmeasured
 pressure has count zero, while measured zero pressure is a valid observation.
+
+For periodic systems, check `pressure_measured` before using a pressure value.
+Atomic strain can stretch a constrained bond or move the parents of a virtual
+site apart. In NPT, group each constrained pair and each site's parents in
+the same molecule using `molecule_ids`. A grouped Monte Carlo session can
+use the diagonal finite-difference oracle for virtual sites. The analytic
+virial and C-rescale barostat do not support virtual sites.
+
+Periodic NVE and NVT integrations have no molecular pressure groups.
+For such systems with constraints or virtual sites, an explicit
+`pressure_diagnostics=True` raises before integration. Automatic diagnostics
+in `run_mlx` and `run_minimize_then_nvt` omit unsupported measurements and
+record `pressure_diagnostics_reason` in the output metadata.
 
 ```python
 from mlx_atomistic import RetentionPolicy
@@ -211,9 +232,13 @@ A production artifact must include:
 
 `mlx_atomistic.artifacts.load_prepared_mlx_artifact(..., require_production=True)`
 fails closed for reduced-unit demo artifacts, unsupported terms, missing arrays,
-unsupported or incomplete PME/barostat requests, virtual sites,
-Drude/polarizable terms, and other terms the MLX engine cannot yet represent
-faithfully. Fixed-cell orthorhombic PME is a bounded production surface:
+unsupported or incomplete PME/barostat requests, unsupported virtual-site
+models and Drude/polarizable terms. TIP4P and TIP4P-Ew require the site
+definitions and parent indices in the artifact. The integrator and trajectory
+use real atoms. The prepared system retains the original site order.
+OPC and TIP5P remain unsupported.
+
+Fixed-cell orthorhombic PME is a bounded production surface:
 accepted artifacts must provide complete configuration/readiness metadata and
 must fit the measured atom/mesh/cutoff/cell envelope. NPT remains a proof
 surface: `simulate_npt()` schedules molecule-aware Monte Carlo cell proposals
@@ -247,6 +272,10 @@ The GPCRmd 729 source workload remains fixed-cell NVT; an NPT transfer run is a
 separate validation protocol, not a source-protocol reproduction.
 
 ## How an NPT restart works
+
+Direct NPT and checkpoint continuation start from the supplied state.
+They reject nonzero minimization or equilibration steps. For a fresh NPT run
+that needs preparation, use `run_staged_protocol` or `mlx-atomistic run --staged`.
 
 In NPT molecular dynamics, particle count stays fixed. A thermostat controls
 temperature and a barostat samples changes in box volume at a target pressure.

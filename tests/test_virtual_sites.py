@@ -373,15 +373,54 @@ def test_rigid_water_startup_keeps_neighbor_layout_and_uses_constraint_dof(monke
     assert isinstance(bundle.constraints, SettleWaterConstraints)
     neighbors = NeighborListManager(bundle.system.cell, cutoff=3.0, skin=0.5)
     monkeypatch.setattr(runner, "_production_neighbor_manager", lambda *a, **k: neighbors)
+    captured = {}
+
+    def capture_output(target, result, **kwargs):
+        captured.update(kwargs["metadata"])
+
+    monkeypatch.setattr(runner, "_save_trajectory", capture_output)
     result = runner.run_mlx(
         prepared, steps=1, minimize_steps=1, equilibration_steps=0, temperature=300.0,
+        out="in-memory.npz",
         require_production=True, retain_diagnostics=True, sample_interval=1, restraint_k=0.0,
     )
     # Three real atoms, three distance constraints, and removal of center-of-mass motion.
     assert float(result.temperature[0]) == pytest.approx(300.0, abs=2e-4)
-    assert result.pressure_measured
+    assert not result.pressure_measured and not result.virial_measured
+    assert captured["pressure_diagnostics"] is False
+    assert captured["pressure_diagnostics_reason"] == (
+        "disabled_virtual_sites_without_molecular_pressure"
+    )
     assert neighbors.reference_positions.shape == (4, 3)
     assert result.final_state.positions.shape == (3, 3)
+
+
+def test_virtual_site_pressure_requires_all_parents_to_move_as_a_group():
+    from mlx_atomistic.md import MonteCarloBarostat
+    from mlx_atomistic.prep import simulation_from_prepared
+    from mlx_atomistic.simulation import Simulation
+
+    with pytest.raises(ValueError, match="all parents of each virtual site"):
+        simulation_from_prepared(_interleaved_tip4p(), pressure_diagnostics=True)
+
+    positions = mx.array([[1.0, 1.0, 1.0], [1.25, 1.0, 1.0]])
+    manager = VirtualSiteManager((TwoParticleAverage(0, 1, 0.25, 0.75),), n_real_atoms=2)
+    with pytest.raises(ValueError, match="all parents of each virtual site"):
+        Simulation(
+            positions, mx.zeros_like(positions), cell=Cell.cubic(8.0), virtual_sites=manager,
+            barostat=MonteCarloBarostat(), molecule_ids=[0, 1], pressure_diagnostics=True,
+        )
+
+    # A grouped finite strain translates the parent center and rebuilds the site.
+    observed = []
+    session = Simulation(
+        positions, mx.zeros_like(positions), cell=Cell.cubic(8.0), virtual_sites=manager,
+        force_terms=_VirtualXEnergy(), barostat=MonteCarloBarostat(), molecule_ids=[0, 0],
+        pressure_diagnostics=True,
+    )
+    session.run(0, reporters=(observed.append,))
+    initial = next(event for event in observed if event.event_type == "diagnostic")
+    assert float(initial.virial_tensor[0, 0]) == pytest.approx(-1.125, abs=1e-4)
 
 
 def test_analytic_virial_cannot_ignore_virtual_sites():
@@ -438,8 +477,8 @@ def test_staged_water_restores_prepared_order_and_streams_real_atoms(monkeypatch
     )
     assert len(dcd.getvalue()) == budget
     assert result.checkpoint.metadata["atom_count"] == 3
-    if ensemble == "npt":
-        assert not result.production_result.pressure_measured
+    assert not result.production_result.pressure_measured
+    assert not result.production_result.virial_measured
     final = result.final_prepared
     final.validate()
     assert final.symbols.tolist() == ["O", "M", "H", "H"]
