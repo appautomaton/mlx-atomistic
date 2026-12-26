@@ -1495,11 +1495,15 @@ def test_crescale_npt_and_uninitialized_checkpoint_roundtrip_zero_writes() -> No
     assert steered_restored.summary()["steering"] == steered_pre.summary()["steering"]
 
 
-def test_prep_workflows_zero_write_defaults_rng_continuity_and_budget_preflight() -> None:
+def test_prep_workflows_zero_write_defaults_rng_continuity_and_budget_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Prep runners, staged CLI, and simulation_from_prepared write zero files by default."""
 
     from dataclasses import replace
 
+    import mlx_atomistic.prep.runner as runner_mod
+    from mlx_atomistic.io import save_npz_trajectory as real_save_npz_trajectory
     from mlx_atomistic.prep.cli import StagedProtocolConfig, run_staged_protocol
     from mlx_atomistic.prep.io import synthetic_prepared_system
     from mlx_atomistic.prep.runner import run_mlx, run_steered_mlx, simulation_from_prepared
@@ -1579,6 +1583,100 @@ def test_prep_workflows_zero_write_defaults_rng_continuity_and_budget_preflight(
         )
         assert res_cont.final_state.step == 5
         assert res_cont.thermostat_metadata["rng_step_offset"] == 9
+
+        # 2b. out-only run (no checkpoint or capture dict) records exact RNG start/end provenance.
+        npz_sink = io.BytesIO()
+
+        def _capture_npz(_path, result, **kwargs):
+            real_save_npz_trajectory(npz_sink, result, **kwargs)
+
+        monkeypatch.setattr(runner_mod, "save_npz_trajectory", _capture_npz)
+        run_mlx(
+            base,
+            out="in_memory_only.npz",
+            steps=3,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=1.0,
+            friction=1.0,
+            seed=23,
+            minimize_steps=0,
+            equilibration_steps=4,
+        )
+        npz_sink.seek(0)
+        out_only_record = load_npz_trajectory(npz_sink)
+        assert out_only_record.sampled_positions.shape == (4, base.atom_count, 3)
+        assert out_only_record.metadata["thermostat_rng_step_offset_start"] == 4
+        assert out_only_record.metadata["thermostat_rng_step_offset_end"] == 7
+
+        # Resumed out-only NVT preserves exact (7, 9) provenance.
+        npz_sink = io.BytesIO()
+        run_mlx(
+            base,
+            out="in_memory_resumed.npz",
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=1.0,
+            friction=1.0,
+            seed=23,
+            minimize_steps=0,
+            equilibration_steps=0,
+            resume_checkpoint=ckpt_mem,
+        )
+        npz_sink.seek(0)
+        resumed_record = load_npz_trajectory(npz_sink)
+        assert resumed_record.metadata["thermostat_rng_step_offset_start"] == 7
+        assert resumed_record.metadata["thermostat_rng_step_offset_end"] == 9
+
+        # Resumed out-only NPT preserves exact (3, 5) provenance.
+        npt_cap: dict[str, object] = {}
+        npt_proto = {
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "isotropic",
+            "npt_barostat": True,
+        }
+        run_mlx(
+            periodic,
+            steps=3,
+            sample_interval=1,
+            diagnostic_interval=1,
+            barostat_interval=2,
+            dt=0.001,
+            temperature=1.0,
+            friction=0.1,
+            seed=23,
+            restraint_k=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+            protocol_overrides=npt_proto,
+            _capture_outputs=npt_cap,
+        )
+        npz_sink = io.BytesIO()
+        run_mlx(
+            periodic,
+            out="in_memory_npt_resumed.npz",
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            barostat_interval=2,
+            dt=0.001,
+            temperature=1.0,
+            friction=0.1,
+            seed=23,
+            restraint_k=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+            protocol_overrides=npt_proto,
+            resume_checkpoint=npt_cap["checkpoint"],
+        )
+        npz_sink.seek(0)
+        npt_resumed_record = load_npz_trajectory(npz_sink)
+        assert npt_resumed_record.metadata["thermostat_rng_step_offset_start"] == 3
+        assert npt_resumed_record.metadata["thermostat_rng_step_offset_end"] == 5
 
         # 3. max_trajectory_bytes preflight fails before writing anything.
         with pytest.raises(MemoryError, match="max_trajectory_bytes"):

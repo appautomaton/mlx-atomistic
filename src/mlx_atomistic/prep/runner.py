@@ -2482,9 +2482,7 @@ def run_mlx(
             "initial_time_ps": initial_time,
             "final_step": int(result.final_state.step),
             "final_time_ps": float(result.final_state.time),
-            "thermostat_rng_step_offset_start": (
-                initial_step if rng_step_offset is None else rng_step_offset
-            ),
+            "thermostat_rng_step_offset_start": resolved_rng_offset_end - int(steps),
             "thermostat_rng_step_offset_end": resolved_rng_offset_end,
             "fixed_cell": not use_npt,
             "simulated_ps_per_wall_second": (
