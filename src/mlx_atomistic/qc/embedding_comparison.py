@@ -260,6 +260,7 @@ def _solve_tda_window(
     spin_state: Literal["singlet", "triplet"],
     n_frozen: int,
     label: str,
+    tol: float = 1e-7,
 ) -> TDDFTResult:
     tda = run_ri_tda(
         rks,
@@ -271,7 +272,7 @@ def _solve_tda_window(
         n_roots=n_solve,
         spin_state=spin_state,
         n_frozen=n_frozen,
-        tol=1e-10,
+        tol=tol,
         backend="cpu",
         grid_backend="cpu",
     )
@@ -296,6 +297,7 @@ def _solve_two_field_pair(
     aux_basis: str | BasisSet | None,
     grid: MolecularGrid | None,
     grid_level: GridLevel | None,
+    tight_for_gradient: bool = False,
 ) -> _TwoFieldPairSolve:
     for name, val in (("reference_label", reference_label), ("target_label", target_label)):
         if not isinstance(val, str) or not val.strip():
@@ -344,15 +346,25 @@ def _solve_two_field_pair(
     )
     ref_ints = vacuum.with_point_charges(system, orb_basis, reference_shell.field)
     tgt_ints = vacuum.with_point_charges(system, orb_basis, target_shell.field)
-    rks_cfg = RKSConfig(
-        functional="pbe0",
-        grid_level=mol_grid.level,
-        energy_tol=1e-12,
-        density_tol=1e-10,
-        grad_tol=1e-10,
-        backend="cpu",
-        grid_backend="cpu",
+    rks_cfg = (
+        RKSConfig(
+            functional="pbe0",
+            grid_level=mol_grid.level,
+            energy_tol=1e-12,
+            density_tol=1e-10,
+            grad_tol=1e-10,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        if tight_for_gradient
+        else RKSConfig(
+            functional="pbe0",
+            grid_level=mol_grid.level,
+            backend="cpu",
+            grid_backend="cpu",
+        )
     )
+    tda_tol = 1e-10 if tight_for_gradient else 1e-7
 
     def _solve_side(embedded: RIIntegrals, label: str) -> tuple[RKSResult, TDDFTResult]:
         rks = run_rks(embedded, orb_basis, mol_grid, functional="pbe0", config=rks_cfg)
@@ -373,6 +385,7 @@ def _solve_two_field_pair(
             spin_state=spin_norm,
             n_frozen=n_frz,
             label=label,
+            tol=tda_tol,
         )
         return rks, tda
 
@@ -961,6 +974,7 @@ def compute_pbe0_tda_embedding_shift_gradient(
         aux_basis=aux_basis,
         grid=grid,
         grid_level=grid_level,
+        tight_for_gradient=True,
     )
     tgt_tda = pair.tgt_tda
     n_tgt_dim = tgt_tda.n_occ_active * tgt_tda.n_virt
@@ -986,6 +1000,7 @@ def compute_pbe0_tda_embedding_shift_gradient(
                 spin_state=pair.spin_state,
                 n_frozen=pair.n_frozen,
                 label=pair.tgt_label,
+                tol=1e-10,
             )
             continue
         break
