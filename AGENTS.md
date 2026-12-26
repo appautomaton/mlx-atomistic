@@ -64,6 +64,9 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   The [central website](https://github.com/appautomaton/appautomaton.github.io/tree/main/sites/mlx-atomistic)
   owns rendering, search, preview and publication. Do not install frontend
   dependencies, generate website files or run frontend builds in this checkout.
+  Leave routine updates to the central schedule. For an explicit request to
+  [refresh the live documentation](docs/release.md#refresh-the-documentation),
+  use the central workflow and report the selected source revision and outcome.
 
 For RAM handoffs across MD, periodic DFT and molecular QC, follow the
 [calculation state and output contract](docs/runtime-boundaries.md#calculation-state-and-outputs).

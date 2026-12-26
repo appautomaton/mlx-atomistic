@@ -220,8 +220,10 @@ Edit guides and benchmark reports in [`docs/`](docs/) and describe public
 Python interfaces in their [docstrings](src/mlx_atomistic/).
 [Documentation checks](docs/testing.md#documentation-sources) run directly on
 these sources. The [App Automaton website repository](https://github.com/appautomaton/appautomaton.github.io/tree/main/sites/mlx-atomistic)
-owns the frontend and publishes the site. A package release and a website
-update can use different revisions.
+owns the frontend and publishes the site on its own schedule. Maintainers
+can [request an earlier documentation refresh](docs/release.md#refresh-the-documentation)
+from this checkout. A package release and a website update can use different
+revisions.
 
 ## Runtime boundary
 
