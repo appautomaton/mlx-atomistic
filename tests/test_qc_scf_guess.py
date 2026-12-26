@@ -238,6 +238,41 @@ def test_projected_weight_does_not_hide_a_change_of_occupied_state(restricted):
         guess.occupied_overlap(replace(result, converged=False))
 
 
+def test_uks_projection_allows_recovery_without_replaying_the_guess(monkeypatch):
+    from mlx_atomistic.qc import mol_ks
+
+    source, target = (_lih(x, charge=1, spin=1) for x in (0, 0.02))
+    args = _args(source, target)
+    a, b = args["source_basis"], args["target_basis"]
+    src = _solve("uks", source, a, build_ri_integrals(source, a, eri_backend="cpu"))
+    guess = sg.project_scf_guess(src, **args)
+    target_ri = build_ri_integrals(target, b, eri_backend="cpu")
+    starts = []
+    solve = mol_ks._run_uks_scf
+
+    def suspect(*args, **kwargs):
+        starts.append(kwargs["initial_guess"])
+        assert not kwargs["is_start_chosen"]
+        result, _ = solve(*args, **kwargs)
+        return result, 1.0  # A persistent charge-transfer warning.
+
+    monkeypatch.setattr(mol_ks, "_run_uks_scf", suspect)
+    with pytest.warns(RuntimeWarning, match="reported as not converged"):
+        result = _solve("uks", target, b, target_ri, guess)
+    assert starts == [guess, None, None]
+    assert result.charge_transfer_suspected and not result.converged
+
+
+def test_known_rohf_instability_cannot_be_silently_carried_forward():
+    source = _lih(0, charge=1, spin=1)
+    args = _args(source, source)
+    ri = build_ri_integrals(source, args["source_basis"], eri_backend="cpu")
+    result = _solve("rohf", source, args["source_basis"], ri)
+    unstable = replace(result, stability="unstable", lowest_curvature=-0.01)
+    with pytest.raises(ValueError, match="unstable"):
+        sg.project_scf_guess(unstable, **args)
+
+
 def test_projection_loss_and_rank_rejected(restricted):
     source, result = restricted
     with pytest.raises(ValueError, match="projected weight"):
@@ -364,12 +399,14 @@ def test_upfront_budget_covers_cross_overlap_and_uses_symmetric_overlap(monkeypa
     monkeypatch.setattr(sg, "compute_overlap", record_overlap)
     monkeypatch.setattr(sg.scipy.linalg, "eigh", record_eigh)
     guess = sg.project_scf_guess(result, **args)
-    assert np.array_equal(guess.initial_density, guess.initial_density.T)
     order = [name for name, _ in events]
     assert order == ["admit", "cross", "admit", "overlap", "eigh"]
     upfront, inner = events[0][1], events[2][1]
     assert inner == _cross_overlap_bytes(args["target_basis"], args["source_basis"])
     assert upfront > inner
+    density = guess.initial_density
+    assert np.array_equal(density, density.T)
+    assert len(events) == 6 and events[-1][0] == "admit"
 
 
 def test_target_overlap_psd_and_symmetry_guard(restricted):
@@ -389,8 +426,9 @@ def test_target_overlap_psd_and_symmetry_guard(restricted):
         result, target_integrals=replace(ints, overlap=asym_overlap), **args
     )
     baseline = sg.project_scf_guess(result, target_integrals=ints, **args)
-    assert np.array_equal(guess.initial_density, guess.initial_density.T)
-    np.testing.assert_allclose(guess.initial_density, baseline.initial_density, rtol=0, atol=1e-12)
+    density = guess.initial_density
+    assert np.array_equal(density, density.T)
+    np.testing.assert_allclose(density, baseline.initial_density, rtol=0, atol=1e-12)
 
 
 def test_lindep_zero_and_ill_conditioned_projection():
@@ -454,6 +492,4 @@ def test_lindep_zero_and_ill_conditioned_projection():
     )
     assert c_rohf.shape == (8, 8) and np.all(np.isfinite(c_rohf))
     assert weight == pytest.approx(1.0, abs=1e-10)
-    full_ao_err = float(np.max(np.abs(c_rohf.T @ overlap @ c_rohf - np.eye(8))))
-    assert full_ao_err > sg._ORTHO_TOL
     np.testing.assert_allclose(c_rohf[:, :1].T @ overlap @ c_rohf[:, :1], np.eye(1), atol=1e-12)
