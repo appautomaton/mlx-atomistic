@@ -505,24 +505,32 @@ class BoundedFrameStore:
             count=0,
         )
 
-    def preflight_segment(self, planned_new_frames: int) -> None:
-        """Validate budget before allocating or executing a new run segment."""
+    def _strict_chunk_size(self) -> int:
+        return max(1, _DEFAULT_STRICT_CHUNK_TARGET_BYTES // self._per_frame_bytes)
 
+    def projected_bytes(self, planned_new_frames: int) -> int:
+        """Check frame capacity and return projected allocation including unused slots."""
         new_frames = _validate_nonnegative_int(planned_new_frames, "planned_new_frames")
         if self._policy.mode == "none" or new_frames == 0:
-            return
-        if self._policy.mode == "strict":
-            needed_frames = self._count + new_frames
-            needed_bytes = needed_frames * self._per_frame_bytes
-            assert self._policy.max_bytes is not None
-            if needed_bytes > self._policy.max_bytes:
-                msg = (
-                    f"strict frame retention needs {needed_bytes:,} bytes "
-                    f"({needed_frames} frames x {self._per_frame_bytes:,} bytes/frame), "
-                    f"exceeding max_bytes {self._policy.max_bytes:,}"
-                )
-                raise MemoryError(msg)
-        elif self._fixed_chunk is None:
+            return self.allocated_bytes
+        if self._policy.mode != "strict":
+            return self._capacity * self._per_frame_bytes
+
+        needed = self._count + new_frames
+        if needed > self._capacity:
+            raise MemoryError(
+                f"strict frame retention needs {needed * self._per_frame_bytes:,} bytes "
+                f"({needed} frames x {self._per_frame_bytes:,} bytes/frame), "
+                f"exceeding max_bytes {self._policy.max_bytes:,}"
+            )
+        size = self._strict_chunk_size()
+        slots = min(self._capacity, ((needed + size - 1) // size) * size)
+        return slots * self._per_frame_bytes
+
+    def preflight_segment(self, planned_new_frames: int) -> None:
+        """Validate the entire segment before committing its first integration step."""
+        allocated = self.projected_bytes(planned_new_frames)
+        if allocated and self._policy.mode in {"ring", "decimate"} and self._fixed_chunk is None:
             self._fixed_chunk = self._allocate_chunk(self._capacity)
             self._allocated_capacity = self._capacity
 
@@ -534,8 +542,7 @@ class BoundedFrameStore:
             assert self._policy.max_bytes is not None
             msg = f"strict frame retention exceeded max_bytes {self._policy.max_bytes:,}"
             raise MemoryError(msg)
-        default_chunk_frames = max(1, _DEFAULT_STRICT_CHUNK_TARGET_BYTES // self._per_frame_bytes)
-        cap = min(remaining, max(16, min(default_chunk_frames, remaining)))
+        cap = min(remaining, self._strict_chunk_size())
         chunk = self._allocate_chunk(cap)
         self._strict_chunks.append(chunk)
         self._allocated_capacity += cap
@@ -776,8 +783,6 @@ class BoundedFrameStore:
             self._fixed_chunk.count = 0
             self._write_index = 0
         else:
-            self._allocated_capacity = 0
-        if self._policy.mode == "strict":
             self._allocated_capacity = 0
         self._count = 0
         self._total_seen = 0

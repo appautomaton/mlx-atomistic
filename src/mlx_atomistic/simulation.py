@@ -24,11 +24,13 @@ from mlx_atomistic._session.carry import (
     _validate_checkpoint_constraints_and_virtual_sites,
     _validate_checkpoint_force_terms,
 )
+from mlx_atomistic._session.memory import SessionMemory
 from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
     BoundedFrameStore,
     ExportEstimate,
     RetentionPolicy,
+    _validate_positive_int,
     estimate_export_bytes,
     planned_sample_count,
 )
@@ -50,7 +52,7 @@ from mlx_atomistic.md import (
     Thermostat,
 )
 from mlx_atomistic.minimize import MinimizationResult, minimize_energy
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 from mlx_atomistic.units import MDUnitSystem
 from mlx_atomistic.virtual_sites import VirtualSiteManager
 
@@ -263,7 +265,9 @@ class Simulation:
         self._dt = float(dt)
         self._sample_interval = int(sample_interval)
         self._diagnostic_interval = int(resolved_diag)
-        self._evaluation_interval = int(evaluation_interval)
+        self._evaluation_interval = _validate_positive_int(
+            evaluation_interval, "evaluation_interval"
+        )
         self._block_size = int(block_size)
         self._pressure_diagnostics = bool(pressure_diagnostics)
         self._center_of_mass_motion_interval = center_of_mass_motion_interval
@@ -272,6 +276,7 @@ class Simulation:
             None if symbols is None else tuple(str(item) for item in symbols)
         )
         self._retention = RetentionPolicy.none() if retention is None else retention
+        self._memory = SessionMemory()
         self._frames = BoundedFrameStore(
             n_atoms=self._carry.n_atoms,
             policy=self._retention,
@@ -718,6 +723,14 @@ class Simulation:
 
         return self._dt
 
+    def memory_usage(self) -> dict[str, int]:
+        """Sample MLX active and cached bytes plus this session's allocated frame arrays.
+
+        MLX counters are process-wide. The sampled peak covers observed boundaries,
+        not transient kernel workspaces, Python object overhead or operating system swap.
+        """
+        return self._memory.sample(self._frames.allocated_bytes)
+
     def attach_sink(self, sink: RuntimeReporter) -> None:
         """Attach a streaming reporter callback invoked on subsequent segments.
 
@@ -816,6 +829,7 @@ class Simulation:
         sample_interval: int | None = None,
         diagnostic_interval: int | None = None,
         record_final_frame: bool = False,
+        max_working_set_bytes: int | None = None,
         reporters: Sequence[RuntimeReporter] = (),
     ) -> SegmentSummary:
         """Advance the live simulation by ``steps`` strictly in memory.
@@ -832,6 +846,11 @@ class Simulation:
             record_final_frame: Emit an off-stride final frame at segment end
                 when ``True``. Defaults to ``False`` so misaligned segments
                 preserve exact sample parity with an unbroken run.
+            max_working_set_bytes: Optional boundary limit for MLX active and cached
+                memory plus projected frame buffers. Checks run before stepping and
+                at most every ``evaluation_interval`` steps. If usage grows past the
+                limit, the last completed step stays available. Transient allocations
+                between observations can exceed this limit.
             reporters: Optional one-segment `RuntimeReporter` callbacks.
 
         Returns:
@@ -858,29 +877,48 @@ class Simulation:
             include_initial=include_initial,
             include_final=record_final_frame,
         )
+        limit = (
+            None
+            if max_working_set_bytes is None
+            else _validate_positive_int(max_working_set_bytes, "max_working_set_bytes")
+        )
+        projected = self._frames.projected_bytes(planned_frames)
+        cache_limit = self._memory.check(
+            step=self.step,
+            frame_bytes=self._frames.allocated_bytes,
+            projected_bytes=projected,
+            limit=limit,
+        )
         self._frames.preflight_segment(planned_frames)
-
-        active_reporters: tuple[RuntimeReporter, ...] = (
-            self._frames,
-            self._diagnostics,
-            *self._sinks,
-            *reporters,
-        )
-        self._carry.advance(
-            steps,
-            dt=self._dt,
-            sample_interval=stride,
-            diagnostic_interval=diag_stride,
-            evaluation_interval=self._evaluation_interval,
-            block_size=self._block_size,
-            pressure_diagnostics=self._pressure_diagnostics,
-            center_of_mass_motion_interval=self._center_of_mass_motion_interval,
-            wrap_positions=self._wrap_positions,
-            reporters=active_reporters,
-            record_final_frame=record_final_frame,
-            retain_sampled_frames=False,
-            retain_diagnostics=False,
-        )
+        active_reporters = (self._frames, self._diagnostics, *self._sinks, *reporters)
+        remaining = int(steps)
+        while True:
+            count = remaining if limit is None else min(remaining, self._evaluation_interval)
+            with _bounded_metal_md_cache(max_cache_bytes=cache_limit):
+                self._carry.advance(
+                    count,
+                    dt=self._dt,
+                    sample_interval=stride,
+                    diagnostic_interval=diag_stride,
+                    evaluation_interval=self._evaluation_interval,
+                    block_size=self._block_size,
+                    pressure_diagnostics=self._pressure_diagnostics,
+                    center_of_mass_motion_interval=self._center_of_mass_motion_interval,
+                    wrap_positions=self._wrap_positions,
+                    reporters=active_reporters,
+                    record_final_frame=record_final_frame and count == remaining,
+                    retain_sampled_frames=False,
+                    retain_diagnostics=False,
+                )
+            remaining -= count
+            cache_limit = self._memory.check(
+                step=self.step,
+                frame_bytes=self._frames.allocated_bytes,
+                projected_bytes=projected,
+                limit=limit,
+            )
+            if not remaining:
+                break
         return SegmentSummary(
             ensemble=self.ensemble,
             start_step=start_step,
