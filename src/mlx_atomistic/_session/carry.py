@@ -47,6 +47,7 @@ from mlx_atomistic.md import (
     _simulate_nvt,
     _validate_barostat_cell_support,
     _validate_dynamic_cell_cutoffs,
+    _validate_pressure_virial_support,
     missing_analytic_virial_support,
     validate_analytic_virial_support,
 )
@@ -74,6 +75,18 @@ def _pressure_mode(
     ):
         return VIRIAL_SUPPORT_ANALYTIC
     return VIRIAL_SUPPORT_FINITE_DIFFERENCE_ORACLE
+
+
+def _validate_pressure_terms(
+    terms: tuple[ForceTerm, ...], sites: VirtualSiteManager | None
+) -> None:
+    """Check the same virial route the next segment will use before changing live state."""
+    _validate_pressure_virial_support(terms, virial_mode=_pressure_mode(True, terms, sites))
+
+
+def _validate_steered_pressure(requested: bool) -> None:
+    if requested:
+        raise ValueError("steered NVT does not support pressure diagnostics")
 
 
 def _normalize_force_terms(
@@ -380,6 +393,8 @@ class NVTHotCarry:
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
 
+        if session_meta.get("pressure_diagnostics"):
+            _validate_pressure_terms(terms, virtual_sites)
         if "initialized" in session_meta:
             initialized = bool(session_meta["initialized"])
         else:
@@ -443,22 +458,28 @@ class NVTHotCarry:
             self.thermostat = replace(self.thermostat, temperature=value)
         self.invalidate_compiled_blocks()
 
-    def set_cell(self, cell: Cell | None) -> None:
+    def set_cell(self, cell: Cell | None, *, pressure_diagnostics: bool = False) -> None:
         """Update periodic cell and invalidate cell-bound forces, PME plans, and neighbors."""
 
         terms = self.force_terms
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=True)
+        if pressure_diagnostics:
+            _validate_pressure_terms(terms, self.virtual_sites)
         self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
         self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
-    def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
+    def set_force_terms(
+        self, force_terms: ForceTerm | Sequence[ForceTerm], *, pressure_diagnostics: bool = False
+    ) -> None:
         """Replace force terms (e.g. restraint changes) and invalidate cached forces/bindings."""
 
         terms = _normalize_force_terms(force_terms)
         if self.cell is not None:
             terms = _cell_bound_force_terms(terms, self.cell, rebuild_plans=False)
+        if pressure_diagnostics:
+            _validate_pressure_terms(terms, self.virtual_sites)
         self.force_terms = terms
         self.invalidate_forces()
 
@@ -1507,6 +1528,8 @@ class NPTHotCarry:
         _validate_barostat_cell_support(cell, active_barostat)
         terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
 
+        if session_meta.get("pressure_diagnostics"):
+            _validate_pressure_terms(terms, virtual_sites)
         _validate_dynamic_cell_cutoffs(terms, cell, neighbor_manager=neighbor_manager)
 
         state = checkpoint.state()
@@ -1678,7 +1701,7 @@ class NPTHotCarry:
         self.barostat = replace(self.barostat, temperature=value)
         self.invalidate_compiled_blocks()
 
-    def set_cell(self, cell: Cell | None) -> None:
+    def set_cell(self, cell: Cell | None, *, pressure_diagnostics: bool = False) -> None:
         """Update periodic cell and invalidate cell-bound forces, PME plans, and neighbors."""
 
         if cell is None:
@@ -1690,11 +1713,15 @@ class NPTHotCarry:
             self.force_terms, cell, neighbor_manager=self.neighbor_manager
         )
         terms = _cell_bound_force_terms(self.force_terms, cell, rebuild_plans=True)
+        if pressure_diagnostics:
+            _validate_pressure_terms(terms, self.virtual_sites)
         self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
         self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
-    def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
+    def set_force_terms(
+        self, force_terms: ForceTerm | Sequence[ForceTerm], *, pressure_diagnostics: bool = False
+    ) -> None:
         """Replace force terms and invalidate cached forces and pipeline bindings."""
 
         terms = _normalize_force_terms(force_terms)
@@ -1705,6 +1732,8 @@ class NPTHotCarry:
         if isinstance(self.barostat, CRescaleBarostat):
             validate_analytic_virial_support(terms)
         terms = _cell_bound_force_terms(terms, self.cell, rebuild_plans=False)
+        if pressure_diagnostics:
+            _validate_pressure_terms(terms, self.virtual_sites)
         _validate_dynamic_cell_cutoffs(
             terms,
             self.cell,
@@ -2350,9 +2379,10 @@ class SteeredHotCarry:
             raise ValueError(msg)
         self.thermostat = replace(self.thermostat, temperature=value)
 
-    def set_cell(self, cell: Cell | None) -> None:
+    def set_cell(self, cell: Cell | None, *, pressure_diagnostics: bool = False) -> None:
         """Update periodic cell and invalidate cell-bound forces and neighbor state."""
 
+        _validate_steered_pressure(pressure_diagnostics)
         terms = self.force_terms
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=True)
@@ -2360,9 +2390,12 @@ class SteeredHotCarry:
         self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
-    def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
+    def set_force_terms(
+        self, force_terms: ForceTerm | Sequence[ForceTerm], *, pressure_diagnostics: bool = False
+    ) -> None:
         """Replace base force terms and invalidate cached boundary forces."""
 
+        _validate_steered_pressure(pressure_diagnostics)
         terms = _normalize_force_terms(force_terms)
         if self.cell is not None:
             terms = _cell_bound_force_terms(terms, self.cell, rebuild_plans=False)
@@ -2413,7 +2446,8 @@ class SteeredHotCarry:
     ) -> SteeredNVTResult:
         """Advance steered NVT dynamics by ``steps`` while preserving protocol continuity."""
 
-        del block_size, pressure_diagnostics, center_of_mass_motion_interval
+        del block_size, center_of_mass_motion_interval
+        _validate_steered_pressure(pressure_diagnostics)
         if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
             msg = "steps must be a non-negative integer"
             raise ValueError(msg)

@@ -1899,6 +1899,146 @@ def test_hot_continuation_metal_parity(monkeypatch, mode, seed):
         assert gpu_work == pytest.approx(cpu_work, rel=1e-4, abs=1e-4)
 
 
+def test_steered_pressure_rejected_before_restoring_neighbor_state():
+    coords, velocities, _, cell = _lj_periodic_fixture(n_atoms=2)
+    term = LennardJonesPotential()
+    steering = dict(
+        ligand_indices=[0], direction=[1, 0, 0], target_start=1.0, target_velocity=0.1, bias_k=1.0
+    )
+    with _forbid_filesystem_writes():
+        with pytest.raises(ValueError, match="steered NVT.*pressure"):
+            Simulation.steered(coords, velocities, cell=cell, pressure_diagnostics=True, **steering)
+        source = Simulation(
+            coords, velocities, cell=cell, force_terms=term, pressure_diagnostics=True,
+            neighbor_manager=NeighborListManager(cell, cutoff=2.5),
+        )
+        saved = source.checkpoint()
+        other_cell = Cell.cubic(11.0)
+        manager = NeighborListManager(other_cell, cutoff=2.5)
+        for override in (None, True):
+            with pytest.raises(ValueError, match="steered NVT.*pressure"):
+                Simulation.from_checkpoint(
+                    saved, force_terms=term, neighbor_manager=manager,
+                    pressure_diagnostics=override, **steering,
+                )
+            assert manager.cell is other_cell
+
+
+@pytest.mark.parametrize("barostat", [None, MonteCarloBarostat(interval=10, seed=11)])
+def test_invalid_checkpoint_binding_preserves_callers_neighbor_manager(monkeypatch, barostat):
+    coords, velocities, _, cell = _lj_periodic_fixture(n_atoms=2)
+    term = LennardJonesPotential()
+    with _forbid_filesystem_writes():
+        session = Simulation(
+            coords, velocities, cell=cell, force_terms=term, pressure_diagnostics=True,
+            neighbor_manager=NeighborListManager(cell, cutoff=2.5), barostat=barostat,
+        )
+        saved = session.checkpoint()
+        other_cell = Cell.cubic(11.0)
+        manager = NeighborListManager(other_cell, cutoff=2.5)
+        unsupported = LennardJonesPotential(supports_virial=False)
+        monkeypatch.setattr(carry_mod, "_cell_bound_force_terms", lambda *a, **kw: (unsupported,))
+        with pytest.raises(ValueError, match="missing virial support.*lj"):
+            Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=manager)
+        assert manager.cell is other_cell
+
+
+@pytest.mark.parametrize("barostat", [None, MonteCarloBarostat(interval=10, seed=11)])
+def test_unsupported_virial_rejected_before_installing_force_terms(barostat, monkeypatch):
+    coords, velocities, _, cell = _lj_periodic_fixture(n_atoms=2)
+    unsupported = LennardJonesPotential(supports_virial=False)
+    with _forbid_filesystem_writes():
+        options = dict(cell=cell, barostat=barostat, pressure_diagnostics=True)
+        with pytest.raises(ValueError, match="missing virial support.*lj"):
+            Simulation(coords, velocities, force_terms=unsupported, **options)
+        session = Simulation(coords, velocities, **options)
+        session.run(1)
+        summary = session.summary()
+        before = session.checkpoint()
+        with pytest.raises(ValueError, match="missing virial support.*lj"):
+            session.set_force_terms(unsupported)
+        # A candidate binding must also support the selected route.
+        with monkeypatch.context() as patch:
+            patch.setattr(carry_mod, "_cell_bound_force_terms", lambda *a, **kw: (unsupported,))
+            with pytest.raises(ValueError, match="missing virial support.*lj"):
+                session.set_force_terms(LennardJonesPotential())
+            with pytest.raises(ValueError, match="missing virial support.*lj"):
+                session.set_cell(Cell.cubic(11.0))
+        assert not session.advance_incomplete
+        assert session.summary() == summary
+        assert session.checkpoint().metadata == before.metadata
+        assert session.run(1).end_step == 2
+
+
+def test_pressure_preflight_rechecks_mutable_terms_before_advance():
+    class MutableTerm:
+        name = "mutable"
+        supports_virial = True
+        energy_forces = staticmethod(LennardJonesPotential().energy_forces)
+
+    coords, velocities, _, _ = _lj_periodic_fixture(n_atoms=2)
+    with _forbid_filesystem_writes():
+        term = MutableTerm()
+        session = Simulation(coords, velocities, force_terms=term, pressure_diagnostics=True)
+        term.supports_virial = False
+        with pytest.raises(ValueError, match="missing virial support.*mutable"):
+            session.run(1)
+        assert not session.advance_incomplete
+        assert session.summary()["step"] == 0
+        session.set_force_terms(LennardJonesPotential())
+        assert session.run(1).end_step == 1
+
+
+def test_rejected_cell_change_preserves_fixed_frame_storage(monkeypatch):
+    coords, velocities, _, cell = _lj_periodic_fixture(n_atoms=2)
+
+    def reject_binding(*args, **kwargs):
+        raise ValueError("cannot bind candidate cell")
+
+    with _forbid_filesystem_writes():
+        session = Simulation(
+            coords, velocities, cell=cell, sample_interval=1,
+            retention=RetentionPolicy.strict(max_bytes=1024),
+        )
+        session.run(1)
+        before = session.summary()
+        with monkeypatch.context() as patch:
+            patch.setattr(carry_mod, "_cell_bound_force_terms", reject_binding)
+            with pytest.raises(ValueError, match="cannot bind"):
+                session.set_cell(Cell.cubic(11.0))
+        assert session.cell is session.frames.fixed_cell is cell
+        assert session.frames.cells().strides[0] == 0
+        assert session.summary() == before
+        assert session.run(1).end_step == 2
+
+
+@pytest.mark.parametrize("operation", ["minimize", "set_cell", "set_force_terms"])
+def test_state_changes_retire_latest_measurement_but_preserve_history(operation):
+    coords, velocities, _, cell = _lj_periodic_fixture(n_atoms=2)
+    with _forbid_filesystem_writes():
+        session = Simulation(coords, velocities, cell=cell, diagnostic_interval=2)
+        session.run(2)
+        previous = session.diagnostics.records()
+        assert previous[-1]["step"] == 2
+        if operation == "minimize":
+            session.minimize(max_steps=1)
+        elif operation == "set_cell":
+            session.set_cell(Cell.cubic(11.0))
+        else:
+            session.set_force_terms(LennardJonesPotential(epsilon=0.5))
+        diagnostics = session.summary()["diagnostics"]
+        assert diagnostics["latest_invalidated"] and diagnostics["latest"] is None
+        assert all(stat["latest"] is None for stat in diagnostics["stats"].values())
+        assert session.inspect().diagnostics.latest is None
+        assert session.diagnostics.records() == previous
+        assert session.checkpoint().diagnostic_cursor == diagnostics["last_step"] == 2
+        assert session.run(1).diagnostics["latest"] is None
+        renewed = session.run(1).diagnostics
+        assert not renewed["latest_invalidated"]
+        assert renewed["latest"]["step"] == 4
+        assert renewed["stats"]["total_energy"]["count"] == len(previous) + 1
+
+
 def test_reporter_failure_cannot_publish_or_resume_a_partial_npt_state():
     coords, velocities, masses, cell = _lj_periodic_fixture()
     term = LennardJonesPotential(cutoff=2.5)
@@ -1918,9 +2058,20 @@ def test_reporter_failure_cannot_publish_or_resume_a_partial_npt_state():
     with _forbid_filesystem_writes():
         with pytest.raises(ValueError):
             session.run(-1)
+        assert not session.advance_incomplete
         before = session.checkpoint()
         with pytest.raises(OSError, match="flush failed"):
             session.run(1, reporters=(FailedSink(),))
+        assert session.advance_incomplete and session.step == 0
+        with pytest.raises(AttributeError):
+            session.advance_incomplete = False
+        for field in ("state", "cell", "frames", "diagnostics"):
+            with pytest.raises(RuntimeError, match="incomplete"):
+                getattr(session, field)
+        with pytest.raises(RuntimeError, match="incomplete"):
+            session.summary()
+        with pytest.raises(RuntimeError, match="incomplete"):
+            session.inspect()
         with pytest.raises(RuntimeError, match="incomplete"):
             session.run(1)
         with pytest.raises(RuntimeError, match="incomplete"):

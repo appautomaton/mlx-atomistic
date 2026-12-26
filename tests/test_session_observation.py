@@ -53,6 +53,7 @@ def test_observation_distinguishes_zero_missing_and_nonfinite_values():
     summary = diagnostics.summary()
     json.dumps(summary, allow_nan=False)
     assert summary["stats"]["pressure"]["mean"] == 0.0
+    assert summary["stats"]["pressure"]["latest"] is None
     assert summary["stats"]["pressure"]["count"] == 1
     assert summary["stats"]["pressure"]["nonfinite_count"] == 1
     assert summary["stats"]["total_energy"]["sample_variance"] == 2.0

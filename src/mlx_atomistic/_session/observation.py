@@ -36,6 +36,7 @@ class _Moments:
     latest: float | None = None
 
     def update(self, raw: Any) -> float | None:
+        self.latest = None
         if raw is None:
             return None
         value = float(raw)
@@ -97,6 +98,13 @@ class BoundedDiagnosticSummary:
         self._block_start = 0
         self._total_records = 0
         self._latest: dict[str, Any] | None = None
+        self._latest_invalidated = False
+
+    def invalidate_latest(self) -> None:
+        """Retire measurements after a state change, preserving history and its cursor."""
+        self._latest_invalidated = self._latest is not None
+        for stat in self._stats.values():
+            stat.latest = None
 
     @property
     def max_records(self) -> int:
@@ -130,8 +138,10 @@ class BoundedDiagnosticSummary:
 
     @property
     def latest(self) -> dict[str, Any] | None:
-        """Copy of the most recent diagnostic record, even with history disabled."""
-        return None if self._latest is None else self._latest.copy()
+        """Copy of the most recent record, or ``None`` if absent or invalidated."""
+        if self._latest is None or self._latest_invalidated:
+            return None
+        return self._latest.copy()
 
     def records(self) -> list[dict[str, Any]]:
         """Return copies of recent diagnostic events in chronological order."""
@@ -159,6 +169,7 @@ class BoundedDiagnosticSummary:
             if self._partial is not None:
                 self._partial[name].update(value)
         self._latest = row
+        self._latest_invalidated = False
         self._records.append(row)
         if self._block_size and self._partial is not None:
             if self._total_records % self._block_size == 0:
@@ -187,6 +198,7 @@ class BoundedDiagnosticSummary:
             "last_step": self.last_step,
             "last_time": self.last_time,
             "latest": self.latest,
+            "latest_invalidated": self._latest_invalidated,
             "stats": {name: stat.summary() for name, stat in self._stats.items()},
             "block_size": self._block_size,
             "completed_blocks": complete,

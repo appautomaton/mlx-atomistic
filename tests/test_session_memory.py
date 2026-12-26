@@ -98,7 +98,8 @@ def test_budget_stops_only_at_committed_boundary_and_can_resume(monkeypatch):
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 20)
     with pytest.raises(MemoryError, match="step 3"):
         sim.run(7, max_working_set_bytes=80)
-    assert sim.step == 3
+    assert not sim.advance_incomplete
+    assert sim.step == sim.summary()["step"] == sim.checkpoint().step == 3
     sim.run(4)
     other.run(7)
     np.testing.assert_array_equal(
