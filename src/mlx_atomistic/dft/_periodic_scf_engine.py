@@ -28,7 +28,7 @@ from mlx_atomistic.dft._periodic_davidson_scheduler import (
     _DavidsonApplicationTicket,
     _DavidsonScheduler,
 )
-from mlx_atomistic.dft._periodic_density import _density_from_kpoints
+from mlx_atomistic.dft._periodic_density import _density_batch_bytes, _density_from_kpoints
 from mlx_atomistic.dft._periodic_density_symmetry import (
     _build_density_symmetry_plan,
     _DensitySymmetryPlan,
@@ -1528,6 +1528,25 @@ class _PeriodicSCFController:
         channel_count = 0.5 * (self.setup.system.electron_count + moment)
         return abs(channel_count - self.setup.band_count) <= 1.0e-10
 
+    def _separate_density_fits(self, states: Sequence[_CompactLaneState]) -> bool:
+        """Return whether the density step may run its own inverse FFT under the byte limit."""
+
+        policy = self.setup.compact_policy
+        widest = max(states, key=lambda state: state.layout.active_count)
+        try:
+            # The density step always reserves the full lane capacity.
+            batch = _CompactBatch.from_states(
+                (widest,),
+                policy=policy,
+                lane_capacity=policy.batch_cap,
+                vector_capacity=self.setup.band_count,
+            )
+        except ValueError:
+            return False
+        # Symmetry adds at least one bucket and one result grid of float32 values.
+        symmetry_bytes = 0 if self.setup.density_symmetry_plan is None else 8 * batch.grid_size
+        return _density_batch_bytes(batch) + symmetry_bytes <= policy.max_transient_bytes
+
     def _solve_owned_kpoints(
         self,
         iteration: int,
@@ -1593,12 +1612,14 @@ class _PeriodicSCFController:
             require_direct_validation
             and self._fills_every_band(channel_index)
             and (
-                channel_index is None
-                or scheduler.can_capture_densities(
+                scheduler.can_capture_densities(
                     tuple(operators_by_index.values()),
                     tuple(trials.values()),
                     self.setup.band_count,
                 )
+                # That estimate is an upper bound, so give up the capture only for a
+                # separate FFT that fits.
+                or not self._separate_density_fits(tuple(trials.values()))
             )
         )
         requests = tuple(
