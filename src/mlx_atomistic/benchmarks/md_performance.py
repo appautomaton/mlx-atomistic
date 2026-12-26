@@ -711,7 +711,7 @@ def run_atp_case(
     result = run_mlx(
         prepared_system,
         out=None,
-        save_npz=False,
+        retain_sampled_frames=True,
         steps=steps,
         sample_interval=sample_interval,
         dt=dt,

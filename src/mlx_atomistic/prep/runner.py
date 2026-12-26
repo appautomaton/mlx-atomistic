@@ -20,6 +20,7 @@ import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
+from mlx_atomistic._session.retention import estimate_export_bytes, planned_sample_count
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     PreparedMLXArtifact,
@@ -55,6 +56,10 @@ from mlx_atomistic.md import (
     MonteCarloBarostat,
     RuntimeReporter,
     SimulationConfig,
+    _NVTSegmentCarry,
+    _prng_key_from_words,
+    _prng_key_to_words,
+    _simulate_nvt,
     missing_analytic_virial_support,
     simulate_npt,
     simulate_nvt,
@@ -79,7 +84,6 @@ from mlx_atomistic.prep.io import (
     NPZ_ARRAY_NAMES,
     NPZ_NAME,
     OPTIONAL_NPZ_ARRAY_DEFAULTS,
-    VIEW_PDB_NAME,
     load_prepared_system,
     write_view_pdb,
 )
@@ -610,6 +614,7 @@ def _run_virtual_site_minimize_then_nvt(
     cell,
     constraints,
     unit_system,
+    neighbor_manager=None,
     pressure_diagnostics=True,
     reporters=None,
 ):
@@ -627,6 +632,7 @@ def _run_virtual_site_minimize_then_nvt(
         max_steps=protocol.minimize_steps,
         step_size=protocol.minimize_step_size,
         force_tolerance=protocol.force_tolerance,
+        neighbor_manager=neighbor_manager,
     )
     thermostat = LangevinThermostat(
         temperature=protocol.temperature,
@@ -660,14 +666,18 @@ def _run_virtual_site_minimize_then_nvt(
             masses=masses,
             cell=cell,
             force_terms=force_terms,
+            neighbor_manager=neighbor_manager,
             config=SimulationConfig(
                 dt=protocol.dt,
                 steps=protocol.equilibration_steps,
                 sample_interval=max(1, protocol.equilibration_steps),
                 diagnostic_interval=max(1, protocol.equilibration_steps),
                 compile_force_evaluator=protocol.compile_force_evaluator,
+                retain_sampled_frames=False,
+                retain_diagnostics=False,
                 pressure_diagnostics=pressure_diagnostics,
                 virtual_sites=virtual_sites,
+                center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
                 **simulation_units,
             ),
             thermostat=thermostat,
@@ -687,6 +697,7 @@ def _run_virtual_site_minimize_then_nvt(
         masses=masses,
         cell=cell,
         force_terms=force_terms,
+        neighbor_manager=neighbor_manager,
         config=SimulationConfig(
             dt=protocol.dt,
             steps=protocol.production_steps,
@@ -696,6 +707,7 @@ def _run_virtual_site_minimize_then_nvt(
             retain_sampled_frames=protocol.retain_sampled_frames,
             pressure_diagnostics=pressure_diagnostics,
             virtual_sites=virtual_sites,
+            center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
             **simulation_units,
         ),
         thermostat=production_thermostat,
@@ -1628,41 +1640,67 @@ def _protected_prepared_inputs(
     return protected
 
 
-def _resolve_topology_output_path(
+def _check_trajectory_output_budget(
     *,
-    prepared_dir: Path | None,
-    out: str | Path | None,
-    topology_out: str | Path | None,
-    auxiliary_outputs: list[tuple[str | Path | None, str]],
-    prefer_prepared_dir: bool = False,
-) -> Path:
-    """Resolve companion topology destination beside outputs, avoiding read-only inputs."""
+    n_atoms: int,
+    steps: int,
+    sample_interval: int,
+    start_step: int,
+    has_cell: bool,
+    dcd_requested: bool,
+    npz_requested: bool,
+    max_trajectory_bytes: int | None,
+) -> int:
+    """Validate planned trajectory export byte budget before creating files or stepping."""
 
-    base_dir = (
-        prepared_dir.parent
-        if (prepared_dir is not None and prepared_dir.is_file())
-        else prepared_dir
+    if max_trajectory_bytes is None:
+        return 0
+    if (
+        isinstance(max_trajectory_bytes, bool)
+        or not isinstance(max_trajectory_bytes, (int, np.integer))
+        or int(max_trajectory_bytes) < 0
+    ):
+        msg = "max_trajectory_bytes must be a non-negative integer"
+        raise ValueError(msg)
+    limit = int(max_trajectory_bytes)
+    n_frames = planned_sample_count(
+        start_step,
+        steps,
+        sample_interval,
+        include_initial=True,
+        include_final=True,
     )
-    if topology_out is not None:
-        return Path(topology_out)
-    if prefer_prepared_dir and base_dir is not None and os.access(base_dir, os.W_OK):
-        return base_dir / VIEW_PDB_NAME
-    if out is not None:
-        return Path(out).parent / VIEW_PDB_NAME
-    first_aux = next((Path(item) for item, _ in auxiliary_outputs if item is not None), None)
-    if first_aux is not None:
-        return first_aux.parent / VIEW_PDB_NAME
-    if base_dir is not None:
-        return base_dir / VIEW_PDB_NAME
-    msg = "cannot determine companion topology output path"
-    raise ValueError(msg)
+    total_bytes = 0
+    if dcd_requested:
+        total_bytes += estimate_export_bytes(
+            "dcd",
+            n_atoms=n_atoms,
+            n_frames=n_frames,
+            has_cell=has_cell,
+        ).estimated_bytes
+    if npz_requested:
+        total_bytes += estimate_export_bytes(
+            "npz",
+            n_atoms=n_atoms,
+            n_frames=n_frames,
+            has_cell=has_cell,
+            include_velocities=True,
+            n_diagnostics=n_frames,
+            variable_cell=has_cell,
+        ).estimated_bytes
+    if total_bytes > limit:
+        msg = (
+            f"planned trajectory export needs approximately {total_bytes:,} bytes "
+            f"({n_frames} frames x {n_atoms} atoms), exceeding max_trajectory_bytes {limit:,}"
+        )
+        raise MemoryError(msg)
+    return total_bytes
 
 
 def run_mlx(
     prepared: str | Path | PreparedSystem,
     *,
     out: str | Path | None = None,
-    save_npz: bool = True,
     steps: int = 2000,
     sample_interval: int = 10,
     dt: float = 0.001,
@@ -1692,7 +1730,7 @@ def run_mlx(
     runtime_electrostatics_model: str | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     checkpoint_out: str | Path | None = None,
-    resume_checkpoint: str | Path | None = None,
+    resume_checkpoint: str | Path | SimulationCheckpoint | None = None,
     dcd_out: str | Path | None = None,
     xtc_out: str | Path | None = None,
     topology_out: str | Path | None = None,
@@ -1700,10 +1738,12 @@ def run_mlx(
     dcd_flush_interval: int = 32,
     thermo_log_flush_interval: int = 32,
     retain_sampled_frames: bool | None = None,
+    retain_diagnostics: bool | None = None,
     max_barostat_proposal_history: int | None = None,
+    max_trajectory_bytes: int | None = None,
     _capture_outputs: dict[str, Any] | None = None,
 ):
-    """Run an MLX NVT or admitted NPT trajectory and optionally save it."""
+    """Run an MLX NVT or NPT simulation in memory; write only explicitly requested outputs."""
 
     del nonbonded_cutoff, coulomb_constant
     if receptor_mass_scale != 1.0:
@@ -1750,14 +1790,16 @@ def run_mlx(
     if thermo_log_flush_interval <= 0:
         msg = "thermo_log_flush_interval must be positive"
         raise ValueError(msg)
-    if not isinstance(save_npz, bool):
-        msg = f"save_npz must be a bool, got {type(save_npz).__name__}"
-        raise ValueError(msg)
-    if not save_npz and out is not None:
-        msg = "out cannot be provided when save_npz=False"
-        raise ValueError(msg)
+    effective_out = None if out is None else Path(out)
     effective_retain_sampled_frames = (
-        True if retain_sampled_frames is None else bool(retain_sampled_frames)
+        (effective_out is not None or xtc_out is not None)
+        if retain_sampled_frames is None
+        else bool(retain_sampled_frames)
+    )
+    effective_retain_diagnostics = (
+        (effective_out is not None or xtc_out is not None or effective_retain_sampled_frames)
+        if retain_diagnostics is None
+        else bool(retain_diagnostics)
     )
     if max_barostat_proposal_history is not None:
         if (
@@ -1768,38 +1810,23 @@ def run_mlx(
             msg = "max_barostat_proposal_history must be a non-negative integer or None"
             raise ValueError(msg)
         max_barostat_proposal_history = int(max_barostat_proposal_history)
+    if effective_out is not None and not effective_retain_sampled_frames:
+        msg = "out requires retain_sampled_frames=True"
+        raise ValueError(msg)
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
+        raise ValueError(msg)
+    if xtc_out is not None and topology_out is None:
+        msg = "xtc_out requires an explicit topology_out path"
         raise ValueError(msg)
     input_base = (
         (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
         if prepared_dir is not None
         else None
     )
-    effective_out: Path | None
-    if not save_npz:
-        effective_out = None
-    elif out is not None:
-        effective_out = Path(out)
-    elif input_base is not None and effective_retain_sampled_frames:
-        effective_out = input_base / TRAJECTORY_NAME
-    else:
-        effective_out = None
-    topology_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
-    needs_topology = topology_out is not None or any(
-        path is not None for path, _ in topology_outputs
-    )
-    prefer_prepared_dir = save_npz and effective_out is not None
-    planned_topology_path: Path | None = (
-        _resolve_topology_output_path(
-            prepared_dir=input_base,
-            out=effective_out,
-            topology_out=topology_out,
-            auxiliary_outputs=topology_outputs,
-            prefer_prepared_dir=prefer_prepared_dir,
-        )
-        if needs_topology
-        else None
+    planned_topology_path: Path | None = None if topology_out is None else Path(topology_out)
+    resume_checkpoint_path = (
+        None if isinstance(resume_checkpoint, SimulationCheckpoint) else resume_checkpoint
     )
     _validate_output_paths(
         {
@@ -1816,7 +1843,7 @@ def run_mlx(
             metadata=artifact.metadata,
         ),
         reserved_dirs=({"prepared_dir": input_base} if input_base is not None else None),
-        resume_checkpoint=resume_checkpoint,
+        resume_checkpoint=resume_checkpoint_path,
     )
     if resume_checkpoint is not None:
         if dcd_out is not None and Path(dcd_out).exists():
@@ -1911,14 +1938,19 @@ def run_mlx(
     initial_time = 0.0
     rng_step_offset = None
     force_identity = None
-    if checkpoint_out is not None or resume_checkpoint is not None:
+    if checkpoint_out is not None or resume_checkpoint is not None or _capture_outputs is not None:
         force_identity = _checkpoint_force_identity(
             artifact,
             restraint_k=restraint_k,
             constraint_max_iterations=constraint_max_iterations,
         )
+    resume_prng_key = None
     if resume_checkpoint is not None:
-        checkpoint = load_simulation_checkpoint(resume_checkpoint)
+        checkpoint = (
+            resume_checkpoint
+            if isinstance(resume_checkpoint, SimulationCheckpoint)
+            else load_simulation_checkpoint(resume_checkpoint)
+        )
         if _capture_outputs is not None:
             _capture_outputs["resumed_checkpoint"] = checkpoint
         _validate_resume_checkpoint(
@@ -1948,6 +1980,8 @@ def run_mlx(
         initial_step = checkpoint.step
         initial_time = checkpoint.time
         rng_step_offset = int(checkpoint.thermostat.get("rng_step_offset", checkpoint.step))
+        if checkpoint.prng_key is not None:
+            resume_prng_key = _prng_key_from_words(checkpoint.prng_key)
         if use_npt:
             run_cell = _checkpoint_cell(checkpoint.cell)
             force_terms = _rebind_pme_plans_for_cell(force_terms, run_cell)
@@ -2009,18 +2043,25 @@ def run_mlx(
             virtual_sites=system.virtual_sites,
         )
 
-    topology_path: Path | None = None
-    if planned_topology_path is not None:
-        topology_path = _trajectory_topology_path(
-            prepared_system,
-            prepared_dir=input_base,
-            out=effective_out,
-            topology_out=topology_out,
-            auxiliary_outputs=topology_outputs,
-            prefer_prepared_dir=prefer_prepared_dir,
-            skip_existing=resume_checkpoint is not None,
+    if dcd_out is not None or effective_out is not None:
+        _check_trajectory_output_budget(
+            n_atoms=artifact.atom_count,
+            steps=steps,
+            sample_interval=sample_interval,
+            start_step=initial_step,
+            has_cell=run_cell is not None,
+            dcd_requested=dcd_out is not None,
+            npz_requested=effective_out is not None,
+            max_trajectory_bytes=max_trajectory_bytes,
         )
 
+    topology_path: Path | None = None
+    if planned_topology_path is not None:
+        planned_topology_path.parent.mkdir(parents=True, exist_ok=True)
+        write_view_pdb(planned_topology_path, prepared_system)
+        topology_path = planned_topology_path
+
+    captured_nvt_carry: _NVTSegmentCarry | None = None
     run_started = time.perf_counter()
     with ExitStack() as reporter_stack:
         streaming_reporters: list[RuntimeReporter] = []
@@ -2065,6 +2106,7 @@ def run_mlx(
                     diagnostic_interval=diagnostic_interval,
                     compile_force_evaluator=compile_force_evaluator,
                     retain_sampled_frames=effective_retain_sampled_frames,
+                    retain_diagnostics=effective_retain_diagnostics,
                     max_barostat_proposal_history=max_barostat_proposal_history,
                     pressure_diagnostics=pressure_diagnostics,
                     pressure_virial_mode="analytic",
@@ -2140,12 +2182,14 @@ def run_mlx(
                     cell=run_cell,
                     constraints=constraints,
                     unit_system=unit_system,
+                    neighbor_manager=neighbor_manager,
                     pressure_diagnostics=pressure_diagnostics,
                     reporters=active_reporters,
                 )
             result = protocol_result.production
         else:
-            result = simulate_nvt(
+            captured_nvt_carry = _NVTSegmentCarry(prng_key=resume_prng_key)
+            result = _simulate_nvt(
                 run_positions,
                 velocities,
                 masses=masses,
@@ -2161,6 +2205,7 @@ def run_mlx(
                     diagnostic_interval=diagnostic_interval,
                     compile_force_evaluator=compile_force_evaluator,
                     retain_sampled_frames=effective_retain_sampled_frames,
+                    retain_diagnostics=effective_retain_diagnostics,
                     max_barostat_proposal_history=max_barostat_proposal_history,
                     pressure_diagnostics=pressure_diagnostics,
                     initial_step=initial_step,
@@ -2177,6 +2222,7 @@ def run_mlx(
                 constraints=constraints,
                 neighbor_manager=neighbor_manager,
                 reporters=active_reporters,
+                segment_carry=captured_nvt_carry,
             )
     elapsed_wall_seconds = time.perf_counter() - run_started
     if use_npt:
@@ -2211,7 +2257,20 @@ def run_mlx(
         if use_npt
         else 0
     )
-    if checkpoint_out is not None:
+    resolved_rng_offset_end = int(
+        getattr(result, "thermostat_metadata", {}).get(
+            "rng_step_offset",
+            int(result.final_state.step),
+        )
+    )
+    captured_prng_words = (
+        None
+        if use_npt
+        or captured_nvt_carry is None
+        or captured_nvt_carry.prng_key is None
+        else _prng_key_to_words(captured_nvt_carry.prng_key)
+    )
+    if checkpoint_out is not None or _capture_outputs is not None:
         result_cell_history_cursor = cell_history_cursor
         if use_npt:
             result_cell_history_cursor += max(npt_segment_sample_frames - 1, 0)
@@ -2220,7 +2279,7 @@ def run_mlx(
             "temperature": temperature,
             "friction": friction,
             "seed": seed,
-            "rng_step_offset": int(result.final_state.step),
+            "rng_step_offset": resolved_rng_offset_end,
         }
         checkpoint_barostat = result.barostat_metadata if use_npt else None
         checkpoint_molecule_ids = system.molecule_ids if use_npt else None
@@ -2244,7 +2303,19 @@ def run_mlx(
         checkpoint_force_terms = tuple(
             str(getattr(term, "name", type(term).__name__)) for term in force_terms
         )
-        checkpoint_diagnostic_cursor = int(np.asarray(result.diagnostic_steps)[-1])
+        diag_steps_np = np.asarray(result.diagnostic_steps)
+        checkpoint_diagnostic_cursor = (
+            int(diag_steps_np[-1]) if diag_steps_np.size > 0 else int(result.final_state.step)
+        )
+        resumed_label = (
+            None
+            if checkpoint is None
+            else (
+                "<in-memory>"
+                if isinstance(resume_checkpoint, SimulationCheckpoint)
+                else str(resume_checkpoint)
+            )
+        )
         checkpoint_metadata = {
             "kind": "mlx_atomistic.checkpoint",
             "source": "prep.run_mlx",
@@ -2271,7 +2342,7 @@ def run_mlx(
             "final_time_ps": float(result.final_state.time),
             "fixed_cell": not use_npt,
             "molecule_identity_sha256": (artifact.molecule_identity_sha256 if use_npt else None),
-            "resumed_from": None if checkpoint is None else str(resume_checkpoint),
+            "resumed_from": resumed_label,
             "run_metadata": dict(metadata_overrides or {}),
             "protocol_identity": protocol_identity,
             "platform_readiness": {
@@ -2292,23 +2363,25 @@ def run_mlx(
                 neighbor_policy=checkpoint_neighbor_policy,
                 neighbor_state=checkpoint_neighbor_state,
             )
-        save_simulation_checkpoint(
-            checkpoint_out,
-            result.final_state,
-            cell=checkpoint_cell,
-            thermostat=checkpoint_thermostat,
-            barostat=checkpoint_barostat,
-            molecule_ids=checkpoint_molecule_ids,
-            neighbor_policy=checkpoint_neighbor_policy,
-            neighbor_reference_positions=checkpoint_neighbor_ref,
-            neighbor_state=checkpoint_neighbor_state,
-            force_terms=checkpoint_force_terms,
-            diagnostic_cursor=checkpoint_diagnostic_cursor,
-            cell_history_cursor=result_cell_history_cursor,
-            metadata=checkpoint_metadata,
-            runtime_sync_report=result.runtime_sync_report,
-            runtime_nonbonded_report=result.nonbonded_report,
-        )
+        if checkpoint_out is not None:
+            save_simulation_checkpoint(
+                checkpoint_out,
+                result.final_state,
+                cell=checkpoint_cell,
+                thermostat=checkpoint_thermostat,
+                barostat=checkpoint_barostat,
+                molecule_ids=checkpoint_molecule_ids,
+                neighbor_policy=checkpoint_neighbor_policy,
+                neighbor_reference_positions=checkpoint_neighbor_ref,
+                neighbor_state=checkpoint_neighbor_state,
+                force_terms=checkpoint_force_terms,
+                diagnostic_cursor=checkpoint_diagnostic_cursor,
+                cell_history_cursor=result_cell_history_cursor,
+                metadata=checkpoint_metadata,
+                runtime_sync_report=result.runtime_sync_report,
+                runtime_nonbonded_report=result.nonbonded_report,
+                prng_key=captured_prng_words,
+            )
         if _capture_outputs is not None:
             raw_cell = _cell_payload(checkpoint_cell)
             _capture_outputs["checkpoint"] = SimulationCheckpoint(
@@ -2325,7 +2398,6 @@ def run_mlx(
                     [] if checkpoint_molecule_ids is None else checkpoint_molecule_ids,
                     dtype=np.int32,
                 ),
-                neighbor_policy=dict(checkpoint_neighbor_policy),
                 neighbor_reference_positions=np.asarray(
                     (
                         np.empty((0, 3), dtype=np.float32)
@@ -2334,11 +2406,13 @@ def run_mlx(
                     ),
                     dtype=np.float32,
                 ),
+                neighbor_policy=dict(checkpoint_neighbor_policy),
                 neighbor_state=dict(checkpoint_neighbor_state),
                 force_terms=checkpoint_force_terms,
                 diagnostic_cursor=checkpoint_diagnostic_cursor,
                 cell_history_cursor=result_cell_history_cursor,
                 metadata=dict(checkpoint_metadata),
+                prng_key=captured_prng_words,
             )
     if effective_out is not None:
         metadata: dict[str, Any] = {
@@ -2395,7 +2469,7 @@ def run_mlx(
             "thermostat_rng_step_offset_start": (
                 initial_step if rng_step_offset is None else rng_step_offset
             ),
-            "thermostat_rng_step_offset_end": int(result.final_state.step),
+            "thermostat_rng_step_offset_end": resolved_rng_offset_end,
             "fixed_cell": not use_npt,
             "simulated_ps_per_wall_second": (
                 (steps * dt) / elapsed_wall_seconds if elapsed_wall_seconds > 0.0 else None
@@ -2407,7 +2481,15 @@ def run_mlx(
             "warnings": prepared_system.metadata.warnings,
             "nonbonded_runtime": result.nonbonded_report,
             "pme_execution_plans": pme_execution_plans,
-            "resume_checkpoint": None if resume_checkpoint is None else str(resume_checkpoint),
+            "resume_checkpoint": (
+                None
+                if resume_checkpoint is None
+                else (
+                    "<in-memory>"
+                    if isinstance(resume_checkpoint, SimulationCheckpoint)
+                    else str(resume_checkpoint)
+                )
+            ),
             "checkpoint_out": None if checkpoint_out is None else str(checkpoint_out),
             "hydrogen_mass_repartitioning": hmr_state,
             "runtime_execution_contract": runtime_execution_contract,
@@ -2484,6 +2566,136 @@ def run_mlx(
     return result
 
 
+def simulation_from_prepared(
+    prepared: str | Path | PreparedSystem,
+    *,
+    ensemble: str = "nvt",
+    dt: float = 0.001,
+    sample_interval: int = 10,
+    diagnostic_interval: int | None = None,
+    temperature: float = 300.0,
+    friction: float = 1.0,
+    seed: int | None = 7,
+    pressure_atm: float = 1.0,
+    barostat_interval: int = 25,
+    barostat_mode: str = "isotropic",
+    barostat_axes: tuple[bool, bool, bool] = (True, True, True),
+    barostat_max_log_volume_scale: float = 0.02,
+    restraint_k: float = 0.0,
+    require_production: bool = False,
+    constraint_max_iterations: int = 4,
+    neighbor_skin: float | None = None,
+    neighbor_check_interval: int = 1,
+    eager_nonbonded_pair_limit: int | None = DEFAULT_EAGER_NONBONDED_PAIR_LIMIT,
+    rescale_initial_velocities: bool = True,
+    pressure_diagnostics: bool = False,
+    retention: Any | None = None,
+    sinks: tuple[RuntimeReporter, ...] = (),
+):
+    """Build a live in-memory `Simulation` (NVT or NPT) from a prepared system."""
+
+    from mlx_atomistic.simulation import Simulation
+
+    normalized_ensemble = ensemble.strip().lower()
+    if normalized_ensemble not in {"nvt", "npt"}:
+        msg = f"unsupported ensemble {ensemble!r}, expected 'nvt' or 'npt'"
+        raise ValueError(msg)
+    use_npt = normalized_ensemble == "npt"
+
+    if isinstance(prepared, (str, Path)):
+        artifact = load_prepared_mlx_artifact(
+            Path(prepared),
+            require_production=require_production,
+        )
+        prepared_system = _prepared_system_from_artifact(artifact)
+    else:
+        prepared_system = prepared
+        artifact = _artifact_from_prepared_system(
+            prepared_system,
+            require_production=require_production,
+        )
+    system, force_terms, constraints = build_mlx_system_from_artifact(
+        artifact,
+        restraint_k=restraint_k,
+        constraint_max_iterations=constraint_max_iterations,
+        eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
+    )
+    force_terms = _bind_initial_pme_plans(
+        force_terms,
+        system.cell,
+        require_production=require_production,
+    )
+    resolved_skin = _resolve_run_neighbor_skin(neighbor_skin, force_terms)
+    masses = np.asarray(system.masses, dtype=np.float32)
+    unit_system = artifact.unit_system
+    ke_scale = 1.0 if unit_system is None else unit_system.kinetic_energy_scale
+    kb = 1.0 if unit_system is None else unit_system.boltzmann_constant
+    velocities = _initialize_system_velocities(
+        system,
+        masses,
+        temperature=temperature,
+        seed=seed,
+        kinetic_energy_scale=ke_scale,
+        boltzmann_constant=kb,
+    )
+    velocities = _project_and_rescale_velocities(
+        velocities,
+        positions=np.asarray(system.positions, dtype=np.float32),
+        masses=masses,
+        constraints=constraints,
+        cell=system.cell,
+        temperature=temperature,
+        kinetic_energy_scale=ke_scale,
+        boltzmann_constant=kb,
+        rescale=rescale_initial_velocities,
+    )
+    neighbor_manager = _production_neighbor_manager(
+        system,
+        force_terms,
+        require_production=require_production,
+        fixed_cell=not use_npt,
+        neighbor_skin=resolved_skin,
+        neighbor_check_interval=neighbor_check_interval,
+    )
+    barostat = (
+        MonteCarloBarostat(
+            pressure=_pressure_atm_to_internal(pressure_atm, unit_system),
+            temperature=temperature,
+            interval=barostat_interval,
+            max_log_volume_scale=barostat_max_log_volume_scale,
+            seed=seed,
+            mode=barostat_mode,
+            axes=barostat_axes,
+        )
+        if use_npt
+        else None
+    )
+    cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
+    return Simulation(
+        system.positions,
+        velocities,
+        masses=masses,
+        cell=system.cell,
+        force_terms=force_terms,
+        thermostat=LangevinThermostat(temperature=temperature, friction=friction, seed=seed),
+        barostat=barostat,
+        molecule_ids=system.molecule_ids if use_npt else None,
+        constraints=constraints,
+        neighbor_manager=neighbor_manager,
+        dt=dt,
+        sample_interval=sample_interval,
+        diagnostic_interval=diagnostic_interval,
+        pressure_diagnostics=pressure_diagnostics,
+        center_of_mass_motion_interval=cmm_interval,
+        compile_force_evaluator=_compile_force_evaluator_safe(force_terms),
+        unit_system=unit_system,
+        virtual_sites=system.virtual_sites,
+        symbols=tuple(str(item) for item in prepared_system.symbols.tolist()),
+        retention=retention,
+        sinks=sinks,
+    )
+
+
 def _protocol_with_overrides(
     source_protocol: Mapping[str, Any],
     overrides: Mapping[str, Any] | None,
@@ -2513,40 +2725,6 @@ def _protocol_with_overrides(
         "validation_protocol_resolved": deepcopy(validation_decision.metadata),
         "protocol_diff": differences,
     }
-
-
-def _trajectory_topology_path(
-    prepared_system: PreparedSystem,
-    *,
-    prepared_dir: Path | None,
-    out: str | Path | None,
-    topology_out: str | Path | None,
-    auxiliary_outputs: list[tuple[str | Path | None, str]],
-    prefer_prepared_dir: bool = False,
-    skip_existing: bool = False,
-) -> Path:
-    path = _resolve_topology_output_path(
-        prepared_dir=prepared_dir,
-        out=out,
-        topology_out=topology_out,
-        auxiliary_outputs=auxiliary_outputs,
-        prefer_prepared_dir=prefer_prepared_dir,
-    )
-    if (
-        topology_out is None
-        and path.exists()
-        and (
-            skip_existing
-            or (
-                prepared_dir is not None
-                and path.parent.resolve(strict=False) == prepared_dir.resolve(strict=False)
-            )
-        )
-    ):
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_view_pdb(path, prepared_system)
-    return path
 
 
 def run_gpcrmd_mlx(
@@ -3168,8 +3346,11 @@ def run_steered_mlx(
     equilibration_steps: int = 100,
     constraint_max_iterations: int = 4,
     diagnostic_interval: int | None = None,
+    retain_sampled_frames: bool | None = None,
+    retain_diagnostics: bool | None = None,
+    max_trajectory_bytes: int | None = None,
 ):
-    """Run MLX steered NVT from a prepared ligand-receptor artifact."""
+    """Run MLX steered NVT in memory; write an NPZ trajectory only when ``out`` is given."""
 
     if isinstance(prepared, (str, Path)):
         prepared_dir = Path(prepared)
@@ -3179,6 +3360,28 @@ def run_steered_mlx(
         prepared_dir = None
         prepared_system = prepared
         artifact = _artifact_from_prepared_system(prepared_system, require_production=False)
+    effective_retain_sampled_frames = (
+        (out is not None) if retain_sampled_frames is None else bool(retain_sampled_frames)
+    )
+    effective_retain_diagnostics = (
+        (out is not None or effective_retain_sampled_frames)
+        if retain_diagnostics is None
+        else bool(retain_diagnostics)
+    )
+    if out is not None and not effective_retain_sampled_frames:
+        msg = "out requires retain_sampled_frames=True"
+        raise ValueError(msg)
+    if prepared_dir is not None and out is not None:
+        input_base = prepared_dir.parent if prepared_dir.is_file() else prepared_dir
+        _validate_output_paths(
+            {"out": out},
+            protected_inputs=_protected_prepared_inputs(
+                prepared_dir,
+                base_dir=input_base,
+                metadata=artifact.metadata,
+            ),
+            reserved_dirs={"prepared_dir": input_base},
+        )
     protocol_report = validate_md_protocol_request(
         prepared_system.metadata.protocol_metadata,
         raise_on_blockers=True,
@@ -3194,6 +3397,17 @@ def run_steered_mlx(
     if system.virtual_sites is not None:
         msg = "steered MLX does not support virtual sites"
         raise ValueError(msg)
+    if out is not None and max_trajectory_bytes is not None:
+        _check_trajectory_output_budget(
+            max_trajectory_bytes=max_trajectory_bytes,
+            n_atoms=int(np.asarray(system.positions).shape[0]),
+            start_step=0,
+            steps=steps,
+            sample_interval=sample_interval,
+            has_cell=system.cell is not None,
+            dcd_requested=False,
+            npz_requested=True,
+        )
     masses = np.asarray(system.masses, dtype=np.float32)
     unit_system = artifact.unit_system or MDUnitSystem.from_metadata(prepared_system.metadata.units)
     kinetic_energy_scale = unit_system.kinetic_energy_scale
@@ -3304,6 +3518,8 @@ def run_steered_mlx(
             boltzmann_constant=boltzmann_constant,
             diagnostic_interval=diagnostic_interval,
             compile_force_evaluator=False,
+            retain_sampled_frames=effective_retain_sampled_frames,
+            retain_diagnostics=effective_retain_diagnostics,
         ),
         thermostat=LangevinThermostat(
             temperature=temperature,
@@ -3314,8 +3530,6 @@ def run_steered_mlx(
         constraints=constraints,
     )
     elapsed_wall_seconds = time.perf_counter() - run_started
-    if out is None and prepared_dir is not None:
-        out = prepared_dir / STEERED_TRAJECTORY_NAME
     if out is not None:
         metadata: dict[str, Any] = {
             "kind": "mlx_steered_md",
@@ -3386,4 +3600,5 @@ __all__ = [
     "run_gpcrmd_mlx",
     "run_mlx",
     "run_steered_mlx",
+    "simulation_from_prepared",
 ]

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from mlx_atomistic.prep._parsing import format_pdb_field_hybrid36
-from mlx_atomistic.prep.io import VIEW_PDB_NAME, load_prepared_system, write_view_pdb
+from mlx_atomistic.prep.io import VIEW_PDB_NAME, load_prepared_system
 from mlx_atomistic.prep.schema import PreparedSystem
 
 TRAJECTORY_NAME = "trajectory.npz"
@@ -117,7 +117,11 @@ def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTraject
 
     prepared = load_prepared_system(base_dir)
     if not view_path.exists():
-        write_view_pdb(view_path, prepared)
+        msg = (
+            f"missing topology PDB {view_path}; load_prepared_trajectory_bundle is "
+            "read-only and will not write view.pdb implicitly"
+        )
+        raise FileNotFoundError(msg)
     record = load_prepared_npz_trajectory(trajectory_path)
     if record.sampled_positions.ndim != 3 or record.sampled_positions.shape[2] != 3:
         msg = "trajectory sampled_positions must have shape (n_frames, n_atoms, 3)"

@@ -68,6 +68,7 @@ class MinimizeThenNVTProtocol:
     diagnostic_interval: int = 1
     compile_force_evaluator: bool = True
     retain_sampled_frames: bool = True
+    retain_diagnostics: bool = True
     center_of_mass_motion_interval: int | None = None
     ensemble: str = "NVT"
     proof_mode: str = NVT_PROOF_MODE
@@ -385,6 +386,8 @@ def run_minimize_then_nvt(
                 sample_interval=max(1, protocol.equilibration_steps),
                 diagnostic_interval=max(1, protocol.equilibration_steps),
                 compile_force_evaluator=protocol.compile_force_evaluator,
+                retain_sampled_frames=False,
+                retain_diagnostics=False,
                 pressure_diagnostics=pressure_diagnostics,
                 center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
                 **simulation_units,
@@ -429,6 +432,7 @@ def run_minimize_then_nvt(
             diagnostic_interval=protocol.diagnostic_interval,
             compile_force_evaluator=protocol.compile_force_evaluator,
             retain_sampled_frames=protocol.retain_sampled_frames,
+            retain_diagnostics=protocol.retain_diagnostics,
             pressure_diagnostics=pressure_diagnostics,
             center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
             **simulation_units,

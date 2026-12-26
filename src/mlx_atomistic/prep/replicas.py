@@ -34,6 +34,7 @@ from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import _bounded_metal_md_cache
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
+    _artifact_from_prepared_system,
     _project_and_rescale_velocities,
     initialize_velocities,
 )
@@ -42,6 +43,7 @@ from mlx_atomistic.prep.solvated_example import (
     ELECTROSTATICS_MODEL,
     SOLVATED_LIGAND_RECEPTOR_WORKFLOW,
     ensure_solvated_ligand_receptor_prepared,
+    prepare_solvated_ligand_receptor_example,
     validate_complete_solvated_ligand_receptor_system,
 )
 from mlx_atomistic.units import MDUnitSystem
@@ -55,14 +57,16 @@ DEFAULT_CONSTRAINT_MAX_ITERATIONS = 40
 
 @dataclass(frozen=True)
 class ReplicaRunSummary:
-    """Paths and metrics from a batched-replica run."""
+    """In-memory results, metrics, and optional explicit output paths from a batched-replica run."""
 
-    prepared_dir: Path
-    selected_trajectory_path: Path
+    prepared_dir: Path | None
+    selected_trajectory_path: Path | None
     all_replicas_trajectory_path: Path | None
     metadata: dict[str, Any]
     generated_artifact: bool
     generated_trajectory: bool
+    selected_result: _SelectedReplicaResult | None = None
+    batched_result: _BatchedNVTResult | None = None
 
 
 @dataclass(frozen=True)
@@ -106,8 +110,11 @@ class _SelectedReplicaResult:
 
 
 def run_ligand_receptor_replicas(
-    out_dir: str | Path,
+    prepared: str | Path | PreparedSystem | None = None,
     *,
+    out: str | Path | None = None,
+    all_replicas_out: str | Path | None = None,
+    prepared_out: str | Path | None = None,
     replicas: int = 4,
     selected_replica: int = 0,
     steps: int = 5000,
@@ -124,9 +131,12 @@ def run_ligand_receptor_replicas(
     restraint_k: float = 10.0,
     constraint_max_iterations: int = DEFAULT_CONSTRAINT_MAX_ITERATIONS,
     diagnostic_interval: int | None = None,
-    save_all_replicas: bool = False,
 ) -> ReplicaRunSummary:
-    """Run independent copies of the bundled system in one MLX batched loop."""
+    """Run independent copies of the bundled system in one MLX batched loop.
+
+    Writes zero files or directories by default. Pass explicit ``out``,
+    ``all_replicas_out``, or ``prepared_out`` paths to persist artifacts.
+    """
 
     if replicas <= 0:
         msg = "replicas must be positive"
@@ -141,56 +151,81 @@ def run_ligand_receptor_replicas(
         msg = "sample_interval must be positive"
         raise ValueError(msg)
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    trajectory_path = out_path / TRAJECTORY_NAME
-    all_replicas_path = out_path / ALL_REPLICAS_TRAJECTORY_NAME
     if diagnostic_interval is None:
         diagnostic_interval = sample_interval
 
-    prepared_force = force if refresh_prepared is None else bool(refresh_prepared)
-    prepared_status = ensure_solvated_ligand_receptor_prepared(
-        out_path,
-        water_count=water_count,
-        force=prepared_force,
-    )
-    prepared = prepared_status["prepared"]
-    validate_complete_solvated_ligand_receptor_system(prepared)
+    trajectory_path = None if out is None else Path(out)
+    all_replicas_path = None if all_replicas_out is None else Path(all_replicas_out)
+    prepared_dir: Path | None = None
+    generated_artifact = False
 
-    stale = force or _selected_replica_trajectory_is_stale(
-        trajectory_path,
-        replicas=replicas,
-        selected_replica=selected_replica,
-        steps=steps,
-        dt=dt,
-        sample_interval=sample_interval,
-        water_count=water_count,
-        minimize_steps=minimize_steps,
-        equilibration_steps=equilibration_steps,
-        restraint_k=restraint_k,
-        constraint_max_iterations=constraint_max_iterations,
-        diagnostic_interval=diagnostic_interval,
-    )
-    if not stale and (not save_all_replicas or all_replicas_path.exists()):
-        metadata = _load_trajectory_metadata(trajectory_path)
-        return ReplicaRunSummary(
-            prepared_dir=out_path,
-            selected_trajectory_path=trajectory_path,
-            all_replicas_trajectory_path=all_replicas_path if all_replicas_path.exists() else None,
-            metadata=metadata,
-            generated_artifact=bool(prepared_status["generated_artifact"]),
-            generated_trajectory=False,
+    if isinstance(prepared, PreparedSystem):
+        prepared_system = prepared
+        validate_complete_solvated_ligand_receptor_system(prepared_system)
+        if prepared_out is not None:
+            from mlx_atomistic.prep.io import save_prepared_system
+
+            prepared_dir = Path(prepared_out)
+            save_prepared_system(prepared_system, prepared_dir)
+            generated_artifact = True
+    elif prepared is not None:
+        from mlx_atomistic.prep.io import load_prepared_system
+
+        prepared_dir = Path(prepared)
+        prepared_system = load_prepared_system(prepared_dir)
+        validate_complete_solvated_ligand_receptor_system(prepared_system)
+    elif prepared_out is not None:
+        prepared_force = force if refresh_prepared is None else bool(refresh_prepared)
+        prepared_dir = Path(prepared_out)
+        prepared_status = ensure_solvated_ligand_receptor_prepared(
+            prepared_dir,
+            water_count=water_count,
+            force=prepared_force,
         )
+        prepared_system = prepared_status["prepared"]
+        generated_artifact = bool(prepared_status["generated_artifact"])
+        validate_complete_solvated_ligand_receptor_system(prepared_system)
+    else:
+        prepared_system = prepare_solvated_ligand_receptor_example(water_count=water_count)
+        validate_complete_solvated_ligand_receptor_system(prepared_system)
+        generated_artifact = True
 
-    from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
+    if trajectory_path is not None and not force:
+        stale = _selected_replica_trajectory_is_stale(
+            trajectory_path,
+            replicas=replicas,
+            selected_replica=selected_replica,
+            steps=steps,
+            dt=dt,
+            sample_interval=sample_interval,
+            water_count=water_count,
+            minimize_steps=minimize_steps,
+            equilibration_steps=equilibration_steps,
+            restraint_k=restraint_k,
+            constraint_max_iterations=constraint_max_iterations,
+            diagnostic_interval=diagnostic_interval,
+        )
+        all_ready = all_replicas_path is None or all_replicas_path.exists()
+        if not stale and all_ready:
+            metadata = _load_trajectory_metadata(trajectory_path)
+            return ReplicaRunSummary(
+                prepared_dir=prepared_dir,
+                selected_trajectory_path=trajectory_path,
+                all_replicas_trajectory_path=all_replicas_path,
+                metadata=metadata,
+                generated_artifact=generated_artifact,
+                generated_trajectory=False,
+            )
 
-    artifact = load_prepared_mlx_artifact(out_path, require_production=False)
+    from mlx_atomistic.artifacts import build_mlx_system_from_artifact
+
+    artifact = _artifact_from_prepared_system(prepared_system, require_production=False)
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
         constraint_max_iterations=constraint_max_iterations,
     )
-    unit_system = artifact.unit_system or MDUnitSystem.from_metadata(prepared.metadata.units)
+    unit_system = artifact.unit_system or MDUnitSystem.from_metadata(prepared_system.metadata.units)
 
     positions = np.asarray(system.positions, dtype=np.float32)
     if minimize_steps > 0:
@@ -202,7 +237,7 @@ def run_ligand_receptor_replicas(
         )
         positions = np.asarray(minimized.positions, dtype=np.float32)
     velocities = _initial_replica_velocities(
-        prepared,
+        prepared_system,
         masses=np.asarray(system.masses, dtype=np.float32),
         positions=positions,
         replicas=replicas,
@@ -269,7 +304,7 @@ def run_ligand_receptor_replicas(
         np.max(np.asarray(selected_result.constraint_max_error, dtype=np.float32))
     )
     metadata = _replica_metadata(
-        prepared,
+        prepared_system,
         replicas=replicas,
         selected_replica=selected_replica,
         steps=steps,
@@ -287,33 +322,37 @@ def run_ligand_receptor_replicas(
         elapsed_wall_seconds=elapsed_wall_seconds,
         max_constraint_error_a=max_constraint_error_a,
     )
-    save_npz_trajectory(
-        trajectory_path,
-        selected_result,
-        symbols=tuple(str(item) for item in prepared.symbols.tolist()),
-        cell=system.cell,
-        metadata=metadata,
-    )
-    if save_all_replicas:
+    symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
+    if trajectory_path is not None:
+        save_npz_trajectory(
+            trajectory_path,
+            selected_result,
+            symbols=symbols,
+            cell=system.cell,
+            metadata=metadata,
+        )
+    if all_replicas_path is not None:
         _save_all_replicas_trajectory(
             all_replicas_path,
             result,
-            symbols=tuple(str(item) for item in prepared.symbols.tolist()),
+            symbols=symbols,
             cell=system.cell,
             metadata=metadata,
         )
     return ReplicaRunSummary(
-        prepared_dir=out_path,
+        prepared_dir=prepared_dir,
         selected_trajectory_path=trajectory_path,
-        all_replicas_trajectory_path=all_replicas_path if save_all_replicas else None,
+        all_replicas_trajectory_path=all_replicas_path,
         metadata=metadata,
-        generated_artifact=bool(prepared_status["generated_artifact"]),
-        generated_trajectory=True,
+        generated_artifact=generated_artifact,
+        generated_trajectory=trajectory_path is not None or all_replicas_path is not None,
+        selected_result=selected_result,
+        batched_result=result,
     )
 
 
 def profile_ligand_receptor_performance(
-    out_dir: str | Path,
+    out_dir: str | Path | None = None,
     *,
     durations_ps: list[float] | tuple[float, ...] = (5.0, 50.0, 200.0),
     replica_counts: list[int] | tuple[int, ...] = (1, 4, 8, 16),
@@ -328,22 +367,31 @@ def profile_ligand_receptor_performance(
     restraint_k: float = 10.0,
     constraint_max_iterations: int = DEFAULT_CONSTRAINT_MAX_ITERATIONS,
     diagnostic_interval: int | None = None,
-    save_all_replicas: bool = False,
     force: bool = False,
-    write_json: bool = True,
-    write_csv: bool = True,
+    json_out: str | Path | None = None,
+    csv_out: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Run repeatable single and multi-replica benchmark rows."""
+    """Run repeatable single and multi-replica benchmark rows.
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    Runs strictly in memory when ``out_dir``, ``json_out``, and ``csv_out`` are
+    omitted.
+    """
+
+    out_path = None if out_dir is None else Path(out_dir)
+    if out_path is not None:
+        out_path.mkdir(parents=True, exist_ok=True)
+    in_memory_prepared = (
+        prepare_solvated_ligand_receptor_example(water_count=water_count)
+        if out_path is None
+        else None
+    )
     rows: list[dict[str, Any]] = []
     for duration_ps in durations_ps:
         steps = int(round(float(duration_ps) / dt))
         for replicas in replica_counts:
-            row_dir = out_path / f"{duration_ps:g}ps-r{replicas}"
+            row_dir = None if out_path is None else out_path / f"{duration_ps:g}ps-r{replicas}"
             component_profile = profile_batched_components(
-                row_dir,
+                in_memory_prepared if row_dir is None else row_dir,
                 replicas=replicas,
                 water_count=water_count,
                 restraint_k=restraint_k,
@@ -351,7 +399,9 @@ def profile_ligand_receptor_performance(
                 force=force,
             )
             summary = run_ligand_receptor_replicas(
-                row_dir,
+                in_memory_prepared if row_dir is None else None,
+                out=None if row_dir is None else row_dir / TRAJECTORY_NAME,
+                prepared_out=row_dir,
                 replicas=replicas,
                 selected_replica=0,
                 steps=steps,
@@ -366,17 +416,17 @@ def profile_ligand_receptor_performance(
                 restraint_k=restraint_k,
                 constraint_max_iterations=constraint_max_iterations,
                 diagnostic_interval=diagnostic_interval,
-                save_all_replicas=save_all_replicas,
                 force=force,
                 refresh_prepared=False,
             )
             metadata = dict(summary.metadata)
             cached_constraint_error = metadata.get("max_constraint_error_A")
-            max_constraint_error = (
-                float(cached_constraint_error)
-                if cached_constraint_error is not None
-                else _max_constraint_error(summary.selected_trajectory_path)
-            )
+            if cached_constraint_error is not None:
+                max_constraint_error = float(cached_constraint_error)
+            elif summary.selected_trajectory_path is not None:
+                max_constraint_error = _max_constraint_error(summary.selected_trajectory_path)
+            else:
+                max_constraint_error = 0.0
             row = {
                 "duration_ps": float(duration_ps),
                 "steps": steps,
@@ -393,8 +443,12 @@ def profile_ligand_receptor_performance(
                 "diagnostic_points": int(metadata["diagnostic_points"]),
                 "constraint_max_iterations": int(metadata["constraint_max_iterations"]),
                 "max_constraint_error_A": max_constraint_error,
-                "artifact_size_bytes": _directory_size_bytes(row_dir),
-                "selected_trajectory": str(summary.selected_trajectory_path),
+                "artifact_size_bytes": 0 if row_dir is None else _directory_size_bytes(row_dir),
+                "selected_trajectory": (
+                    None
+                    if summary.selected_trajectory_path is None
+                    else str(summary.selected_trajectory_path)
+                ),
                 "all_replicas_trajectory": (
                     None
                     if summary.all_replicas_trajectory_path is None
@@ -403,15 +457,19 @@ def profile_ligand_receptor_performance(
                 **component_profile,
             }
             rows.append(row)
-    if write_json:
-        (out_path / PROFILE_JSON_NAME).write_text(json.dumps(rows, indent=2) + "\n")
-    if write_csv:
-        _write_profile_csv(out_path / PROFILE_CSV_NAME, rows)
+    if json_out is not None:
+        json_path = Path(json_out)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(rows, indent=2) + "\n")
+    if csv_out is not None:
+        csv_path = Path(csv_out)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_profile_csv(csv_path, rows)
     return rows
 
 
 def profile_batched_components(
-    prepared_dir: str | Path,
+    prepared: str | Path | PreparedSystem | None = None,
     *,
     replicas: int = 4,
     water_count: int = 48,
@@ -422,21 +480,27 @@ def profile_batched_components(
 ) -> dict[str, float | int]:
     """Measure force and constraint component costs on the prepared example."""
 
-    out_path = Path(prepared_dir)
-    status = ensure_solvated_ligand_receptor_prepared(
-        out_path,
-        water_count=water_count,
-        force=force,
-    )
-    prepared = status["prepared"]
-    from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
+    from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 
-    artifact = load_prepared_mlx_artifact(out_path, require_production=False)
+    if isinstance(prepared, PreparedSystem):
+        prepared_system = prepared
+    elif prepared is None:
+        prepared_system = prepare_solvated_ligand_receptor_example(water_count=water_count)
+    else:
+        out_path = Path(prepared)
+        status = ensure_solvated_ligand_receptor_prepared(
+            out_path,
+            water_count=water_count,
+            force=force,
+        )
+        prepared_system = status["prepared"]
+    artifact = _artifact_from_prepared_system(prepared_system, require_production=False)
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
         constraint_max_iterations=constraint_max_iterations,
     )
+    prepared = prepared_system
     positions = mx.stack([as_mx_array(system.positions)] * replicas)
     velocities = mx.zeros_like(positions)
     masses = as_mx_array(system.masses)

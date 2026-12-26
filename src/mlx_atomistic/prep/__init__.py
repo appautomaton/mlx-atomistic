@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     )
     from mlx_atomistic.prep.cli import (
         StagedProtocolConfig,
+        StagedProtocolResult,
         run_staged_protocol,
     )
     from mlx_atomistic.prep.gpcrmd import (
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
         run_gpcrmd_mlx,
         run_mlx,
         run_steered_mlx,
+        simulation_from_prepared,
     )
     from mlx_atomistic.prep.schema import ARTIFACT_VERSION, PreparedSystem, PreparedSystemMetadata
     from mlx_atomistic.prep.solvated_example import (
@@ -218,6 +220,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SolvatedExampleError": ("mlx_atomistic.prep.solvated_example", "SolvatedExampleError"),
     "StagedProtocolConfig": ("mlx_atomistic.prep.cli", "StagedProtocolConfig"),
+    "StagedProtocolResult": ("mlx_atomistic.prep.cli", "StagedProtocolResult"),
     "Structure": ("mlx_atomistic.prep.builder", "Structure"),
     "T4L_BENZENE_PARAMETER_SOURCE": (
         "mlx_atomistic.prep.t4l_benzene",
@@ -336,6 +339,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "run_steered_mlx": ("mlx_atomistic.prep.runner", "run_steered_mlx"),
     "save_prepared_system": ("mlx_atomistic.prep.io", "save_prepared_system"),
     "select_gpcrmd_target": ("mlx_atomistic.prep.gpcrmd", "select_gpcrmd_target"),
+    "simulation_from_prepared": ("mlx_atomistic.prep.runner", "simulation_from_prepared"),
     "solvate_and_ionize": ("mlx_atomistic.prep.builder", "solvate_and_ionize"),
     "strip_covalent_active_region": (
         "mlx_atomistic.prep.mlmm",
@@ -416,6 +420,7 @@ __all__ = [
     "SOLVATED_LIGAND_RECEPTOR_PARAMETER_SOURCE",
     "SolvatedExampleError",
     "StagedProtocolConfig",
+    "StagedProtocolResult",
     "Structure",
     "T4L_BENZENE_PARAMETER_SOURCE",
     "TopologyImportError",
@@ -468,6 +473,7 @@ __all__ = [
     "run_steered_mlx",
     "save_prepared_system",
     "select_gpcrmd_target",
+    "simulation_from_prepared",
     "solvate_and_ionize",
     "strip_covalent_active_region",
     "strip_solute_internal_terms",
