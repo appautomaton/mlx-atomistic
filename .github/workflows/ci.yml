@@ -59,13 +59,8 @@ jobs:
       - name: Lint
         run: uv run --locked --no-default-groups --extra prep --group test ruff check src tests scripts
 
-      # Git ignores the generated pages, so there is no committed copy to compare with.
-      # Generating them already fails on a broken link or a missing title.
-      - name: Generate the site docs
-        run: uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
-
-      - name: API docs drift check
-        run: uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py
+      - name: Check documentation sources
+        run: uv run --locked --isolated --only-group docs python -B scripts/check_docs.py
 
       # The release workflow runs the same archive checks. Running them here finds a
       # packaging error before a release is published.

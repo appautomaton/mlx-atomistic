@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import stat
-import sys
 import types
 from pathlib import Path
 
@@ -20,48 +18,6 @@ from mlx_atomistic.md import ReporterEvent
 from mlx_atomistic.prep.cli import main as cli_main
 from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
 from mlx_atomistic.prep.runner import _artifact_from_prepared_system, run_mlx
-
-
-def _load_sync_site_docs():
-    """Load scripts/sync_site_docs.py without requiring scripts/ on sys.path."""
-
-    script_path = Path(__file__).resolve().parent.parent / "scripts" / "sync_site_docs.py"
-    spec = importlib.util.spec_from_file_location("_sync_site_docs_under_test", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_gen_api_docs(monkeypatch: pytest.MonkeyPatch):
-    """Load scripts/gen_api_docs.py without requiring optional griffe in test env."""
-
-    if "griffe" not in sys.modules:
-        fake_griffe = types.SimpleNamespace(
-            DocstringSectionKind=types.SimpleNamespace(
-                text="text",
-                parameters="parameters",
-                returns="returns",
-                raises="raises",
-                examples="examples",
-                attributes="attributes",
-            ),
-            ParameterKind=types.SimpleNamespace(
-                positional_only="pos_only",
-                positional_or_keyword="pos_kw",
-                var_positional="var_pos",
-                keyword_only="kw_only",
-                var_keyword="var_kw",
-            ),
-            Parser=types.SimpleNamespace(google="google"),
-        )
-        monkeypatch.setitem(sys.modules, "griffe", fake_griffe)
-    script_path = Path(__file__).resolve().parent.parent / "scripts" / "gen_api_docs.py"
-    spec = importlib.util.spec_from_file_location("_gen_api_docs_under_test", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _sample_diag_event(step: int) -> ReporterEvent:
@@ -91,92 +47,6 @@ def _sample_diag_event(step: int) -> ReporterEvent:
         rebuild_count=1,
         constraint_max_error=0.0,
     )
-
-
-def test_sync_site_docs_idempotent_zero_mtime_and_orphan_pruning(tmp_path: Path) -> None:
-    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
-
-    sync_site_docs = _load_sync_site_docs()
-    unrelated = tmp_path / "custom" / "keep.md"
-    unrelated.parent.mkdir(parents=True)
-    unrelated.write_text("keep me\n", encoding="utf-8")
-    unrelated_mtime = unrelated.stat().st_mtime_ns
-
-    expected = {
-        tmp_path / "overview.md": "# Overview\n",
-        tmp_path / "mm" / "page.md": "# Page\n",
-        tmp_path / "benchmarks" / "index.md": "# Benchmarks\n",
-    }
-    updated1, pruned1 = sync_site_docs._write_pages(expected, out_dir=tmp_path)
-    assert updated1 == 3
-    assert pruned1 == 0
-
-    mtimes1 = {path: path.stat().st_mtime_ns for path in expected}
-    orphan = tmp_path / "mm" / "stale" / "orphan.md"
-    orphan.parent.mkdir(parents=True)
-    orphan.write_text("stale\n", encoding="utf-8")
-    notes = tmp_path / "mm" / "notes.txt"
-    notes.write_text("keep notes\n", encoding="utf-8")
-
-    updated2, pruned2 = sync_site_docs._write_pages(expected, out_dir=tmp_path)
-    assert updated2 == 0
-    assert pruned2 == 1
-    assert not orphan.exists()
-    assert not orphan.parent.exists()
-    assert notes.read_text(encoding="utf-8") == "keep notes\n"
-    assert unrelated.exists()
-    assert unrelated.stat().st_mtime_ns == unrelated_mtime
-    assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
-
-    outside = tmp_path / "outside_real.md"
-    outside.write_text("keep outside\n", encoding="utf-8")
-    sym = tmp_path / "mm" / "orphan.md"
-    sym.symlink_to(outside)
-    with pytest.raises(RuntimeError, match="symlink"):
-        sync_site_docs._write_pages(expected, out_dir=tmp_path)
-    assert outside.read_text(encoding="utf-8") == "keep outside\n"
-    sym.unlink()
-
-
-def test_gen_api_docs_idempotent_zero_mtime_and_orphan_pruning(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
-
-    gen_api_docs = _load_gen_api_docs(monkeypatch)
-    out_dir = tmp_path / "api"
-    expected = {
-        out_dir / "index.md": "# API\n",
-        out_dir / "core.md": "# Core\n",
-    }
-    updated1, pruned1 = gen_api_docs._sync_generated_tree(out_dir, expected)
-    assert updated1 == 2
-    assert pruned1 == 0
-
-    mtimes1 = {path: path.stat().st_mtime_ns for path in expected}
-    orphan = out_dir / "old" / "removed.md"
-    orphan.parent.mkdir(parents=True)
-    orphan.write_text("old\n", encoding="utf-8")
-    notes = out_dir / "notes.txt"
-    notes.write_text("keep notes\n", encoding="utf-8")
-
-    updated2, pruned2 = gen_api_docs._sync_generated_tree(out_dir, expected)
-    assert updated2 == 0
-    assert pruned2 == 1
-    assert not orphan.exists()
-    assert not orphan.parent.exists()
-    assert notes.read_text(encoding="utf-8") == "keep notes\n"
-    assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
-
-    outside = tmp_path / "outside_api.md"
-    outside.write_text("keep outside\n", encoding="utf-8")
-    sym = out_dir / "orphan.md"
-    sym.symlink_to(outside)
-    with pytest.raises(RuntimeError, match="symlink"):
-        gen_api_docs._sync_generated_tree(out_dir, expected)
-    assert outside.read_text(encoding="utf-8") == "keep outside\n"
-    sym.unlink()
 
 
 def test_md_performance_run_atp_case_pure_ram(

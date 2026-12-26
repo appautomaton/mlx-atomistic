@@ -870,8 +870,13 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert "Metal is a local" in testing_doc
     assert "hosted macOS sessions can collect tests" not in testing_doc
     assert "`reference`, `data`, `gpu`, `perf`" in agents_doc
-    assert "scripts/sync_site_docs.py" in agents_doc
-    assert "never maintain those copies by hand" in agents_doc
+    check = "uv run --locked --isolated --only-group docs python -B scripts/check_docs.py"
+    for job in (fast, build):
+        commands = _run_commands(job)
+        assert check in commands
+        assert not any(re.search(r"\b(npm|npx|pnpm|yarn|astro)\b", cmd) for cmd in commands)
+    assert check in testing_doc and check in release_doc
+    assert "docs/testing.md#documentation-sources" in agents_doc
 
 
 def test_pull_request_test_selector_workflow_and_consumer_boundaries():

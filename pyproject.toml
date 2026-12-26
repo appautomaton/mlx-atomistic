@@ -93,9 +93,7 @@ test = [
   "pytest-xdist>=3",
   "ruff>=0.8",
 ]
-# Docs tooling. Griffe statically parses the package source (no import, no MLX),
-# so the API-reference generator runs anywhere, including Linux Pages CI via
-# `uv run --locked --isolated --only-group docs`.
+# Static signature checks only. Griffe reads Python source without importing MLX.
 docs = [
   "griffe>=1.5",
 ]
@@ -144,20 +142,15 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-# Docstrings: D417 welds Args↔signature sync (every documented Args param must be
-# described). D101/D102/D103 weld *presence* so every public class/method/function
-# on the docs surface must have a docstring. The presence rules are scoped (see
-# per-file-ignores) to the package's documented API. prep/, benchmarks/, tests/,
-# and scripts/ are internal tooling and excluded, matching the docs generator's
-# SKIP set. gen_api_docs.py adds the complementary drift guard on removed params.
+# Require public docstrings and parameter descriptions in Google-style Args sections.
+# scripts/check_docs.py also rejects descriptions of removed parameters.
 select = ["E", "F", "I", "UP", "B", "SIM", "D101", "D102", "D103", "D417"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-# Presence rules apply only to the documented public API (what the docs site
-# renders). These trees are internal/tooling and not on the site.
+# Preparation and benchmark tooling are outside the documented API surface.
 "src/mlx_atomistic/prep/**" = ["D101", "D102", "D103"]
 "src/mlx_atomistic/benchmarks/**" = ["D101", "D102", "D103"]
 "tests/**" = ["D101", "D102", "D103"]

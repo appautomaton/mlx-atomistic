@@ -456,13 +456,36 @@ It excludes shared word buffers. It does not measure physical memory traffic.
 - **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, `ruff`, and `ase`. Installed
   as the default `uv` group with no external simulators. ASE is here only for the
   calculator bridge tests. It is not a runtime dependency.
-- **`docs`:** Griffe for static API documentation generation without importing
-  MLX.
+- **`docs`:** Griffe checks documentation against Python signatures without importing MLX.
 
 External reference engines (OpenMM, PySCF, and similar) stay outside
 `pyproject.toml` and `uv.lock`. Provision them once in a separate persistent
 environment outside the repository and point `.env` or
 `MLX_ATOMISTIC_REF_PYTHON` at its Python executable for `scripts/run_ref.py`.
+
+## Documentation sources
+
+Write guides in `docs/*.md` and benchmark reports in `docs/benchmarks/*.md`.
+Start each file with an H1 and use relative links to other guides and
+repository files. Keep internal plans out of these directories.
+
+Describe public classes, methods and functions in Google-style docstrings.
+See [`core.py`](../src/mlx_atomistic/core.py) for examples. Ruff checks for
+missing docstrings (D101, D102 and D103) and incomplete argument descriptions
+in `Args:` sections (D417). Preparation and benchmark tooling are outside the
+public API reference.
+
+CI and release checks validate guide titles, relative links and documented
+parameter names. They parse Python source without importing the package or
+writing website files. You can run the same checks in the primary checkout.
+
+```bash
+uv run ruff check src tests scripts
+uv run --locked --isolated --only-group docs python -B scripts/check_docs.py
+```
+
+The [App Automaton repository](https://github.com/appautomaton/appautomaton.github.io/tree/main/sites/mlx-atomistic)
+handles page layout, navigation, search and publishing.
 
 ## Conventions
 

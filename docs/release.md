@@ -1,17 +1,15 @@
 # Release Checklist
 
-This checklist keeps PyPI releases focused on the scientific Python package.
-The repository also holds docs, site source, notebooks, tests, and reference
-tooling, while PyPI artifacts ship only `mlx_atomistic` and its package
-metadata.
+PyPI releases contain `mlx_atomistic` and its package metadata. The
+[App Automaton repository](https://github.com/appautomaton/appautomaton.github.io/tree/main/sites/mlx-atomistic)
+publishes the website separately.
 
 ## Verification Gates
 
 Routine CI and release wheel verification target Python 3.13.12 on Linux
 `ubuntu-24.04` with the `mlx-cpu` extra (`mlx-cpu >= 0.33.0` requires
 `manylinux_2_39` / `glibc >= 2.39`, and hosted macOS VMs lack a Metal GPU). Run
-the full build, lint, docs-sync, test, and wheel checks from the repository
-root:
+these checks from the primary checkout.
 
 ```bash
 RELEASE_DIST=/tmp/mlx-atomistic-release-dist
@@ -19,8 +17,7 @@ rm -rf "$RELEASE_DIST"
 uv lock --check
 uv sync --locked --no-default-groups --extra prep --group test
 uv run --locked --no-default-groups --group test ruff check src tests scripts
-uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
-uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py
+uv run --locked --isolated --only-group docs python -B scripts/check_docs.py
 uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
 uv build --out-dir "$RELEASE_DIST"
@@ -50,8 +47,8 @@ license, console entry points, and the `py.typed` marker:
 unzip -l /tmp/mlx-atomistic-release-dist/mlx_atomistic-*.whl
 ```
 
-Confirm the source distribution excludes monorepo surfaces such as `.github/`,
-`site/`, `notebooks/`, `tests/`, `scripts/`, `docs/`, `AGENTS.md`, `CLAUDE.md`,
+Confirm the source distribution excludes development files such as `.github/`,
+`notebooks/`, `tests/`, `scripts/`, `docs/`, `AGENTS.md`, `CLAUDE.md`,
 and `uv.lock`. Hatchling may still include `.gitignore` in the sdist as build
 provenance:
 
@@ -76,6 +73,6 @@ PyPI Trusted Publishing is configured for:
 
 Publishing runs when a GitHub release whose tag matches `v<version>` in
 `pyproject.toml` is published. The workflow builds the distributions, runs
-`ruff`, the CPU test suite without `slow` tests, `gen_api_docs.py`, `twine check`,
+`ruff`, the CPU test suite without `slow` tests, `check_docs.py`, `twine check`,
 `check_dist_contents.py`, and `check_installed_wheel.py` before publishing to PyPI. It
 restores no cache from another workflow run.

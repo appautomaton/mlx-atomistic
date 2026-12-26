@@ -56,14 +56,14 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   `calibration_eligible=false`. Full-scale quantitative benchmark sweeps and
   crossover threshold calibrations run separately only after explicit user
   approval.
-- Edit canonical prose under `docs/` and public docstrings under
-  `src/mlx_atomistic/`, then regenerate `site/src/content/docs/` with
-  `scripts/sync_site_docs.py` and `scripts/gen_api_docs.py`. We never maintain those copies by hand.
-  Keep docs, docstrings, and code comments in plain, direct English without
-  mid-sentence em dashes or semicolons. Run `uv run ruff check src tests scripts`,
-  `uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py`, and
-  `uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py`
-  before pushing doc or API changes.
+- Edit guides in `docs/` and public Google-style docstrings in
+  `src/mlx_atomistic/`. Keep docs, docstrings, and comments in plain English
+  without mid-sentence em dashes or semicolons. Before pushing doc or API
+  changes, run `uv run ruff check src tests scripts` or the worktree equivalent.
+  CI checks the documentation sources without generating pages.
+  The [central website](https://github.com/appautomaton/appautomaton.github.io/tree/main/sites/mlx-atomistic)
+  owns rendering, search, preview and publication. Do not install frontend
+  dependencies, generate website files or run frontend builds in this checkout.
 
 For RAM handoffs across MD, periodic DFT and molecular QC, follow the
 [calculation state and output contract](docs/runtime-boundaries.md#calculation-state-and-outputs).
@@ -178,5 +178,5 @@ merge. Leave host-managed or detached checkouts with their owner.
   workflows and pseudopotential limits.
 - [`docs/benchmarks/README.md`](docs/benchmarks/README.md): benchmark suites and
   Apple Silicon decision ledgers.
-- [`site/README.md`](site/README.md): Google-style docstring and `ruff` checks,
-  site-doc generators, and central website publication.
+- [Documentation checks](docs/testing.md#documentation-sources) cover guide
+  links, Google-style docstrings and public signatures.
