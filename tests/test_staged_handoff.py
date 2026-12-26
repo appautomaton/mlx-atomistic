@@ -79,6 +79,58 @@ def test_equilibrated_export_never_becomes_the_production_input(monkeypatch, ens
     if ensemble == "npt":
         assert a.barostat["rng_state"] == b.barostat["rng_state"]
         np.testing.assert_array_equal(a.cell, b.cell)
-    else:
-        assert a.prng_key is not None
-        np.testing.assert_array_equal(a.prng_key, b.prng_key)
+    assert a.prng_key is not None
+    np.testing.assert_array_equal(a.prng_key, b.prng_key)
+
+
+def test_prepared_npt_checkpoint_resumes_both_random_streams_without_replay(monkeypatch):
+    import mlx_atomistic.md as md
+
+    prepared = _prepared("npt")
+
+    def run(steps, checkpoint=None):
+        outputs = {}
+        result = runner.run_mlx(
+            prepared,
+            steps=steps,
+            seed=31,
+            temperature=1.0,
+            dt=0.001,
+            friction=0.1,
+            barostat_interval=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            restraint_k=0.0,
+            protocol_overrides={
+                "ensemble": "NPT",
+                "proof_mode": "short_npt",
+                "barostat": "isotropic",
+                "npt_barostat": True,
+            },
+            resume_checkpoint=checkpoint,
+            _capture_outputs=outputs,
+        )
+        return result.final_state, outputs["checkpoint"]
+
+    whole, expected = run(7)
+    _, boundary = run(3)
+    assert boundary.prng_key is not None
+    assert boundary.prng_key.shape == (2,) and boundary.prng_key.dtype == np.uint32
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("restoring a live key must not replay earlier Langevin steps")
+
+    monkeypatch.setattr(md, "_advance_prng_key", no_replay)
+    resumed, actual = run(4, boundary)
+    assert resumed.step == whole.step == 7
+    for key in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(resumed, key)), np.asarray(getattr(whole, key))
+        )
+    np.testing.assert_array_equal(actual.cell, expected.cell)
+    np.testing.assert_array_equal(actual.prng_key, expected.prng_key)
+    assert actual.thermostat == expected.thermostat
+    assert actual.barostat["rng_state"] == expected.barostat["rng_state"]
+    assert actual.barostat["attempts"] == expected.barostat["attempts"] == 3

@@ -56,12 +56,13 @@ from mlx_atomistic.md import (
     MonteCarloBarostat,
     RuntimeReporter,
     SimulationConfig,
+    _NPTHotSegmentCarry,
     _NVTSegmentCarry,
     _prng_key_from_words,
     _prng_key_to_words,
+    _simulate_npt,
     _simulate_nvt,
     missing_analytic_virial_support,
-    simulate_npt,
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.mm import MMSystem
@@ -2065,6 +2066,7 @@ def run_mlx(
         write_view_pdb(planned_topology_path, prepared_system)
         topology_path = planned_topology_path
 
+    captured_npt_carry: _NPTHotSegmentCarry | None = None
     captured_nvt_carry: _NVTSegmentCarry | None = None
     run_started = time.perf_counter()
     with ExitStack() as reporter_stack:
@@ -2094,7 +2096,13 @@ def run_mlx(
             )
         active_reporters = _merge_reporters(reporters, streaming_reporters)
         if use_npt:
-            result = simulate_npt(
+            if (
+                resume_prng_key is not None
+                or checkpoint_out is not None
+                or _capture_outputs is not None
+            ):
+                captured_npt_carry = _NPTHotSegmentCarry(prng_key=resume_prng_key)
+            result = _simulate_npt(
                 run_positions,
                 velocities,
                 masses=masses,
@@ -2136,6 +2144,7 @@ def run_mlx(
                 ),
                 barostat_state=barostat_state,
                 _resume_forces=resume_forces,
+                segment_carry=captured_npt_carry,
                 constraints=constraints,
                 neighbor_manager=neighbor_manager,
                 molecule_ids=system.molecule_ids,
@@ -2264,19 +2273,19 @@ def run_mlx(
         if use_npt
         else 0
     )
-    if checkpoint_out is not None or _capture_outputs is not None:
-        resolved_rng_offset_end = int(
-            getattr(result, "thermostat_metadata", {}).get(
-                "rng_step_offset",
-                int(result.final_state.step),
-            )
+    final_state = getattr(result, "final_state", None)
+    resolved_rng_offset_end = int(
+        getattr(result, "thermostat_metadata", {}).get(
+            "rng_step_offset",
+            0 if final_state is None else int(final_state.step),
         )
+    )
+    if checkpoint_out is not None or _capture_outputs is not None:
+        carry = captured_npt_carry if use_npt else captured_nvt_carry
         captured_prng_words = (
             None
-            if use_npt
-            or captured_nvt_carry is None
-            or captured_nvt_carry.prng_key is None
-            else _prng_key_to_words(captured_nvt_carry.prng_key)
+            if carry is None or carry.prng_key is None
+            else _prng_key_to_words(carry.prng_key)
         )
         result_cell_history_cursor = cell_history_cursor
         if use_npt:
