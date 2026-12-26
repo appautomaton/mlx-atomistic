@@ -56,20 +56,36 @@ def _exclusive(name: str) -> Iterator[None]:
 
 # The first byte selects the committed bank. A killed writer can leave a
 # partially written *inactive* bank. A corrupt committed bank is never reset.
+# The final spare byte marks an uncommitted first write on an all-zero table
+# and is cleared once bank 1 is published.
 _SIZE = 32 << 10
 _BANK = (_SIZE - 1) // 2
+_BANK2 = 1 + _BANK
+_INIT_MARKER = _BANK2 + _BANK
+_INIT_PENDING = 0xA5
 _HEADER = struct.Struct("<4sII")
 _VERSION = b"MXA1"
 _ENTRY = struct.Struct("<IQQ")  # PID, kernel birth identity, absolute reservation
 _Rows = dict[int, tuple[int, int]]
 
 
+def _is_uncommitted_init(buf: mmap.mmap) -> bool:
+    if len(buf) != _SIZE:
+        return False
+    marker = buf[_INIT_MARKER]
+    if marker == 0:
+        return buf[1:] == bytes(_SIZE - 1)
+    if marker == _INIT_PENDING:
+        return buf[_BANK2:_INIT_MARKER] == bytes(_BANK)
+    return False
+
+
 def _load(buf: mmap.mmap) -> _Rows:
     active = buf[0]
     if active == 0:
-        if buf[1:] != bytes(_SIZE - 1):
-            raise RuntimeError("missing compute admission commit marker")
-        return {}
+        if _is_uncommitted_init(buf):
+            return {}
+        raise RuntimeError("missing compute admission commit marker")
     if active not in (1, 2):
         raise RuntimeError("invalid compute admission commit marker")
     start = 1 + (active - 1) * _BANK
@@ -95,11 +111,22 @@ def _commit(buf: mmap.mmap, rows: _Rows) -> None:
     if _HEADER.size + len(rows) * _ENTRY.size > _BANK:
         raise MemoryError("compute admission table is full")
     data = b"".join(_ENTRY.pack(pid, birth, grant) for pid, (birth, grant) in rows.items())
-    new = 2 if buf[0] == 1 else 1
+    active = buf[0]
+    if active == 0:
+        if not _is_uncommitted_init(buf):
+            raise RuntimeError("missing compute admission commit marker")
+        buf[_INIT_MARKER] = _INIT_PENDING
+        new = 1
+    elif active in (1, 2):
+        new = 2 if active == 1 else 1
+    else:
+        raise RuntimeError("invalid compute admission commit marker")
     start = 1 + (new - 1) * _BANK
     block = _HEADER.pack(_VERSION, len(rows), zlib.crc32(data)) + data
     buf[start : start + len(block)] = block
     buf[0] = new
+    if buf[_INIT_MARKER] == _INIT_PENDING:
+        buf[_INIT_MARKER] = 0
 
 
 def transact(name: str, decide: Callable[[_Rows], dict]) -> dict:

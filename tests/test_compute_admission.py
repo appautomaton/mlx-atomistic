@@ -112,6 +112,132 @@ def test_incomplete_writer_and_incompatible_protocol_do_not_reset_live_grants():
             store._load(view)
 
 
+class _SimulatedCrash(BaseException):
+    pass
+
+
+class _CrashTable(bytearray):
+    """Interruptible bytearray table supporting the buffer protocol."""
+
+    def __init__(self) -> None:
+        super().__init__(store._SIZE)
+        self.fail_on = None
+
+    def __setitem__(self, key, value) -> None:
+        if self.fail_on is not None:
+            action = self.fail_on(key, value)
+            if action == "abort":
+                raise _SimulatedCrash
+            if isinstance(action, int):
+                super().__setitem__(slice(key.start, key.start + action), value[:action])
+                raise _SimulatedCrash
+        super().__setitem__(key, value)
+
+
+@pytest.mark.parametrize(
+    "fail_on",
+    [
+        lambda key, value: "abort" if isinstance(key, slice) else None,
+        lambda key, value: 5 if isinstance(key, slice) else None,
+        lambda key, value: "abort" if key == 0 else None,
+    ],
+    ids=["before-bank1", "torn-bank1", "before-marker"],
+)
+def test_interrupted_first_commit_recovers_without_stranding(fail_on):
+    table = _CrashTable()
+    table.fail_on = fail_on
+    with pytest.raises(_SimulatedCrash):
+        store._commit(table, {42: (13, GIB)})
+    assert table[0] == 0
+    assert table[store._INIT_MARKER] == store._INIT_PENDING
+    assert store._load(table) == {}
+
+    table.fail_on = None
+    replacement = {99: (7, 2 * GIB)}
+    store._commit(table, replacement)
+    assert table[0] == 1
+    assert table[store._INIT_MARKER] == 0
+    assert store._load(table) == replacement
+
+
+def test_post_publish_and_later_interruptions_keep_committed_grants():
+    first = {42: (13, GIB)}
+    second = {42: (13, GIB), 99: (7, 2 * GIB)}
+    table = _CrashTable()
+    table.fail_on = (
+        lambda key, value: "abort" if key == store._INIT_MARKER and value == 0 else None
+    )
+    with pytest.raises(_SimulatedCrash):
+        store._commit(table, first)
+    assert table[0] == 1
+    assert table[store._INIT_MARKER] == store._INIT_PENDING
+    assert store._load(table) == first
+
+    table.fail_on = None
+    store._commit(table, second)
+    assert table[0] == 2
+    assert table[store._INIT_MARKER] == 0
+    assert store._load(table) == second
+
+    for fail_on in (
+        lambda key, value: "abort" if key == 0 else None,
+        lambda key, value: 6 if isinstance(key, slice) else None,
+    ):
+        table.fail_on = fail_on
+        with pytest.raises(_SimulatedCrash):
+            store._commit(table, first)
+        assert table[0] == 2
+        assert store._load(table) == second
+
+
+def test_ordinary_table_compatibility_and_marker_zero_rejections():
+    ordinary = _CrashTable()
+    payload = store._ENTRY.pack(42, 13, GIB)
+    block = store._HEADER.pack(store._VERSION, 1, zlib.crc32(payload)) + payload
+    ordinary[1 : 1 + len(block)] = block
+    ordinary[0] = 1
+    assert store._load(ordinary) == {42: (13, GIB)}
+    store._commit(ordinary, {42: (13, GIB), 99: (7, 2 * GIB)})
+    assert ordinary[0] == 2
+    assert ordinary[store._INIT_MARKER] == 0
+
+    def corrupt_committed() -> _CrashTable:
+        t = _CrashTable()
+        store._commit(t, {42: (13, GIB)})
+        t[0] = 0
+        return t
+
+    def legacy_nonempty() -> _CrashTable:
+        t = _CrashTable()
+        t[1:5] = store._VERSION
+        return t
+
+    def dirty_bank2() -> _CrashTable:
+        t = _CrashTable()
+        t[store._INIT_MARKER] = store._INIT_PENDING
+        t[store._BANK2] = 1
+        return t
+
+    def bad_sentinel() -> _CrashTable:
+        t = _CrashTable()
+        t[store._INIT_MARKER] = 1
+        return t
+
+    def bad_active() -> _CrashTable:
+        t = _CrashTable()
+        t[0] = 3
+        return t
+
+    for factory in (corrupt_committed, legacy_nonempty, dirty_bank2, bad_sentinel, bad_active):
+        table = factory()
+        snapshot = bytes(table)
+        with pytest.raises(RuntimeError, match="marker"):
+            store._load(table)
+        with pytest.raises(RuntimeError, match="marker"):
+            store._commit(table, {99: (7, 2 * GIB)})
+        assert bytes(table) == snapshot
+
+
 def test_cache_trim_retries_once_only_when_it_can_help(monkeypatch):
     rows = {}
     cache = [2 * GIB]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib.util
 import os
 import select
@@ -78,6 +80,72 @@ def test_darwin_pressure_and_conservative_available(monkeypatch, pressure, expec
     monkeypatch.setattr(host, "_sysctl_int", sysctl_int)
     monkeypatch.setattr(host, "_darwin_free_pages", lambda: 8)
     assert host._darwin_host_memory() == (1 << 30, 8 * os.sysconf("SC_PAGE_SIZE"), expected)
+
+
+def _patch_darwin_libproc(monkeypatch, *, rusage, pidinfo=None):
+    class _FakeLibProc:
+        def proc_pid_rusage(self, pid, flavor, usage_ptr):
+            return rusage(pid, flavor, usage_ptr._obj)
+
+        def proc_pidinfo(self, pid, flavor, arg, buf_ptr, size):
+            if pidinfo is None:
+                pytest.fail("unexpected proc_pidinfo call")
+            assert flavor == host._PROC_PIDT_SHORTBSDINFO and arg == 0
+            return pidinfo(pid, size)
+
+    monkeypatch.setattr(host, "_darwin_libproc", lambda: _FakeLibProc())
+
+
+@pytest.mark.parametrize(
+    ("rusage_err", "pidinfo_result", "pidinfo_err", "expected"),
+    [
+        (errno.ESRCH, None, 0, None),
+        (errno.EPERM, 0, errno.ESRCH, None),
+        (errno.EPERM, 64, 0, errno.EPERM),
+        (errno.EPERM, 0, errno.EPERM, errno.EPERM),
+        (errno.EACCES, None, 0, errno.EACCES),
+    ],
+    ids=["esrch", "eperm-dead", "eperm-live", "eperm-denied", "eacces"],
+)
+def test_darwin_rusage_errors_require_esrch_to_prove_death(
+    monkeypatch, rusage_err, pidinfo_result, pidinfo_err, expected
+) -> None:
+    def fail_rusage(_pid, _flavor, _usage):
+        ctypes.set_errno(rusage_err)
+        return -1
+
+    pidinfo = None
+    if pidinfo_result is not None:
+
+        def pidinfo(_pid, _size):
+            ctypes.set_errno(pidinfo_err)
+            return pidinfo_result
+
+    _patch_darwin_libproc(monkeypatch, rusage=fail_rusage, pidinfo=pidinfo)
+    if expected is None:
+        assert host._darwin_process_usage(555) is None
+    else:
+        with pytest.raises(PermissionError) as exc:
+            host._darwin_process_usage(555)
+        assert exc.value.errno == expected
+
+
+def test_darwin_cached_exit_uses_live_only_probe(monkeypatch) -> None:
+    def exited_rusage(_pid, _flavor, usage):
+        usage.start_abstime = 4200
+        usage.exit_abstime = 4300
+        return 0
+
+    def dead_probe(_pid, _size):
+        ctypes.set_errno(errno.ESRCH)
+        return 0
+
+    _patch_darwin_libproc(monkeypatch, rusage=exited_rusage, pidinfo=dead_probe)
+    assert host._darwin_process_usage(321) is None
+
+    _patch_darwin_libproc(monkeypatch, rusage=exited_rusage, pidinfo=lambda _p, size: size)
+    with pytest.raises(OSError, match="confirm exit"):
+        host._darwin_process_usage(321)
 
 
 def test_linux_host_uses_ancestor_cgroup_headroom(monkeypatch) -> None:
