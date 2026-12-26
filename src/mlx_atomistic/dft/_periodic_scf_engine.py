@@ -1574,8 +1574,32 @@ class _PeriodicSCFController:
             or self.progress.eigensolver_tolerance
             <= float(self.setup.config.davidson.tolerance)
         )
-        capture_orbital_density = require_direct_validation and self._fills_every_band(
-            channel_index
+        trials = {
+            point_index: _initial_trial(
+                bases[point_index],
+                self.setup.band_count,
+                previous_states.get(point_index),
+            )
+            for point_index in self.setup.owned_indices
+        }
+        scheduler = _DavidsonScheduler(
+            policy=self.setup.compact_policy,
+            submission_callback=self._submission_callback(
+                iteration,
+                lane_to_index,
+            ),
+        )
+        capture_orbital_density = (
+            require_direct_validation
+            and self._fills_every_band(channel_index)
+            and (
+                channel_index is None
+                or scheduler.can_capture_densities(
+                    tuple(operators_by_index.values()),
+                    tuple(trials.values()),
+                    self.setup.band_count,
+                )
+            )
         )
         requests = tuple(
             _DavidsonLaneRequest(
@@ -1583,11 +1607,7 @@ class _PeriodicSCFController:
                 operator=operators_by_index[point_index],
                 n_bands=self.setup.band_count,
                 config=iteration_davidson,
-                trial=_initial_trial(
-                    bases[point_index],
-                    self.setup.band_count,
-                    previous_states.get(point_index),
-                ),
+                trial=trials[point_index],
                 observer=self.setup.observer,
                 # Repeated complex64 rotations can leave a warm start within
                 # the rank guard but outside the final residual tolerance.
@@ -1603,13 +1623,6 @@ class _PeriodicSCFController:
                 capture_orbital_density=capture_orbital_density,
             )
             for point_index in self.setup.owned_indices
-        )
-        scheduler = _DavidsonScheduler(
-            policy=self.setup.compact_policy,
-            submission_callback=self._submission_callback(
-                iteration,
-                lane_to_index,
-            ),
         )
         with observed_phase(
             self.setup.observer,
