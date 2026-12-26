@@ -1117,6 +1117,28 @@ def test_periodic_float64_neb_preserves_sub_float32_precision_and_cell_limit(mon
         rtol=0.0,
         atol=1e-15,
     )
+    # Two-side triclinic Voronoi bisector discriminator on [[8, 0, 0], [2, 8, 0], [-2, 4, 8]].
+    tri_cell = cells[2][0]
+    zeros64 = mx.array([[0.0, 0.0, 0.0]], dtype=mx.float64)
+    eps_voronoi = 1e-8
+    mid_plus = interpolate_neb_path(
+        zeros64, mx.array([[4.0 + eps_voronoi, 0.75, 0.0]], dtype=mx.float64), 3, cell=tri_cell
+    )[1]
+    mid_minus = interpolate_neb_path(
+        zeros64, mx.array([[4.0 - eps_voronoi, 0.75, 0.0]], dtype=mx.float64), 3, cell=tri_cell
+    )[1]
+    np.testing.assert_allclose(
+        np.asarray(mid_plus, dtype=np.float64),
+        [[-2.0 + 0.5 * eps_voronoi, 0.375, 0.0]],
+        rtol=0.0,
+        atol=1e-15,
+    )
+    np.testing.assert_allclose(
+        np.asarray(mid_minus, dtype=np.float64),
+        [[2.0 - 0.5 * eps_voronoi, 0.375, 0.0]],
+        rtol=0.0,
+        atol=1e-15,
+    )
     wave_f32 = PeriodicLatticeWave(np.linalg.inv(ortho_h))
     res_f32 = run_neb(
         np.asarray(s_force @ ortho_h, dtype=np.float32),

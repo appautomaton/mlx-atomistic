@@ -11,7 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
 from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
@@ -306,10 +306,23 @@ def _kabsch_align(mobile: np.ndarray, reference: np.ndarray) -> np.ndarray:
     return mob_centered @ rotation + ref_mean
 
 
-def _minimum_image_np(displacement: np.ndarray, cell: Cell | None) -> np.ndarray:
+def _minimum_image_np(
+    displacement: np.ndarray,
+    cell: Cell | None,
+    *,
+    fp64: bool = False,
+) -> np.ndarray:
     if cell is None:
         return displacement
+    if not fp64:
+        mic_mx = np.asarray(cell.minimum_image(as_mx_array(displacement)), dtype=np.float64)
+        matrix = np.asarray(cell.matrix, dtype=np.float64)
+        image_shifts = np.round((displacement - mic_mx) @ np.linalg.inv(matrix))
+        return displacement - image_shifts @ matrix
+
     disp = np.asarray(displacement, dtype=np.float64)
+    if disp.size == 0:
+        return disp
     matrix = np.asarray(cell.matrix, dtype=np.float64)
     if cell.is_orthorhombic:
         lengths = (
@@ -319,11 +332,20 @@ def _minimum_image_np(displacement: np.ndarray, cell: Cell | None) -> np.ndarray
         )
         return disp - np.round(disp / lengths) @ matrix
     inv_matrix = np.linalg.inv(matrix)
-    base_shifts = np.round(disp @ inv_matrix)
-    reduced = disp - base_shifts @ matrix
-    mic_mx = np.asarray(cell.minimum_image(as_mx_array(reduced)), dtype=np.float64)
-    extra_shifts = np.round((reduced - mic_mx) @ inv_matrix)
-    return disp - (base_shifts + extra_shifts) @ matrix
+    base_offset = np.round(disp @ inv_matrix)
+    reduced = disp - base_offset @ matrix
+    offsets = np.asarray(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=np.float64)
+    shifts = offsets @ matrix
+    best_sq = np.sum(reduced * reduced, axis=-1)
+    chosen_offset = np.zeros_like(reduced)
+    for offset_vec, shift_vec in zip(offsets[1:], shifts[1:], strict=True):
+        cand = reduced + shift_vec
+        cand_sq = np.sum(cand * cand, axis=-1)
+        better = cand_sq < best_sq
+        if np.any(better):
+            best_sq = np.where(better, cand_sq, best_sq)
+            chosen_offset = np.where(better[..., None], offset_vec, chosen_offset)
+    return disp + (chosen_offset - base_offset) @ matrix
 
 
 def _make_host_wrapper_f64(cell: Cell) -> Callable[[np.ndarray], np.ndarray]:
@@ -345,10 +367,13 @@ def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
     raw = np.asarray(initial_images, dtype=np.float64)
     if cell is None:
         return raw.copy()
+    fp64 = initial_images.dtype == mx.float64
     unwrapped = np.empty_like(raw)
     unwrapped[0] = raw[0]
     for idx in range(1, raw.shape[0]):
-        unwrapped[idx] = unwrapped[idx - 1] + _minimum_image_np(raw[idx] - raw[idx - 1], cell)
+        unwrapped[idx] = unwrapped[idx - 1] + _minimum_image_np(
+            raw[idx] - raw[idx - 1], cell, fp64=fp64
+        )
     return unwrapped
 
 
@@ -537,18 +562,25 @@ class _GlobalFireState:
 
 
 def _pair_displacements_and_distances(
-    positions: np.ndarray, cell: Cell | None
+    positions: np.ndarray,
+    cell: Cell | None,
+    *,
+    fp64: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     diff = positions[:, None, :] - positions[None, :, :]
     if cell is not None:
-        diff = _minimum_image_np(diff, cell)
+        diff = _minimum_image_np(diff, cell, fp64=fp64)
     return diff, np.linalg.norm(diff, axis=-1)
 
 
 def _idpp_energy_forces(
-    positions: np.ndarray, target_distances: np.ndarray, cell: Cell | None
+    positions: np.ndarray,
+    target_distances: np.ndarray,
+    cell: Cell | None,
+    *,
+    fp64: bool = False,
 ) -> tuple[float, np.ndarray]:
-    diff, dist = _pair_displacements_and_distances(positions, cell)
+    diff, dist = _pair_displacements_and_distances(positions, cell, fp64=fp64)
     off_diag = ~np.eye(positions.shape[0], dtype=bool)
     r_safe = np.where(off_diag, np.maximum(dist, _IDPP_DIST_FLOOR), 1.0)
     delta = np.where(off_diag, dist - target_distances, 0.0)
@@ -557,22 +589,27 @@ def _idpp_energy_forces(
     return energy, np.sum(coeff[:, :, None] * diff, axis=1)
 
 
-def _break_exact_idpp_overlaps(images: np.ndarray, cell: Cell | None) -> None:
+def _break_exact_idpp_overlaps(
+    images: np.ndarray,
+    cell: Cell | None,
+    *,
+    fp64: bool = False,
+) -> None:
     """Apply a tiny deterministic perpendicular nudge if atoms coincide closely."""
 
     n_images, n_atoms, _ = images.shape
     for img in range(1, n_images - 1):
-        _, dist = _pair_displacements_and_distances(images[img], cell)
+        _, dist = _pair_displacements_and_distances(images[img], cell, fp64=fp64)
         for i in range(n_atoms):
             for j in range(i + 1, n_atoms):
                 if dist[i, j] >= _IDPP_OVERLAP_EPS:
                     continue
                 step_j = _minimum_image_np(
-                    images[img + 1, j] - images[img, j], cell
-                ) + _minimum_image_np(images[img, j] - images[img - 1, j], cell)
+                    images[img + 1, j] - images[img, j], cell, fp64=fp64
+                ) + _minimum_image_np(images[img, j] - images[img - 1, j], cell, fp64=fp64)
                 step_i = _minimum_image_np(
-                    images[img + 1, i] - images[img, i], cell
-                ) + _minimum_image_np(images[img, i] - images[img - 1, i], cell)
+                    images[img + 1, i] - images[img, i], cell, fp64=fp64
+                ) + _minimum_image_np(images[img, i] - images[img - 1, i], cell, fp64=fp64)
                 tangent = step_j - step_i
                 t_norm = float(np.linalg.norm(tangent))
                 if t_norm > _TANGENT_NORM_EPS:
@@ -591,19 +628,25 @@ def _break_exact_idpp_overlaps(images: np.ndarray, cell: Cell | None) -> None:
                 images[img, i] = images[img, i] - half_nudge
 
 
-def _optimize_idpp_band(images: np.ndarray, *, cell: Cell | None, max_steps: int) -> np.ndarray:
+def _optimize_idpp_band(
+    images: np.ndarray,
+    *,
+    cell: Cell | None,
+    max_steps: int,
+    fp64: bool = False,
+) -> np.ndarray:
     n_images, n_atoms, _ = images.shape
     if n_atoms < 2 or max_steps == 0:
         return images
-    _, d_start = _pair_displacements_and_distances(images[0], cell)
-    _, d_end = _pair_displacements_and_distances(images[-1], cell)
+    _, d_start = _pair_displacements_and_distances(images[0], cell, fp64=fp64)
+    _, d_end = _pair_displacements_and_distances(images[-1], cell, fp64=fp64)
     targets = [
         (1.0 - idx / (n_images - 1)) * d_start + (idx / (n_images - 1)) * d_end
         for idx in range(1, n_images - 1)
     ]
 
     band = images.copy()
-    _break_exact_idpp_overlaps(band, cell)
+    _break_exact_idpp_overlaps(band, cell, fp64=fp64)
     fire = _GlobalFireState(band[1:-1].shape, dt_init=0.05, dt_max=0.2)
     energies = np.zeros(n_images, dtype=np.float64)
     true_forces = np.empty((n_images - 2, n_atoms, 3), dtype=np.float64)
@@ -611,7 +654,7 @@ def _optimize_idpp_band(images: np.ndarray, *, cell: Cell | None, max_steps: int
     for step in range(max_steps + 1):
         for idx in range(n_images - 2):
             energies[idx + 1], true_forces[idx] = _idpp_energy_forces(
-                band[idx + 1], targets[idx], cell
+                band[idx + 1], targets[idx], cell, fp64=fp64
             )
         neb_forces, _, _, _, _ = _compute_neb_forces(
             band,
@@ -687,12 +730,13 @@ def interpolate_neb_path(
         raise ValueError("reactant and product must have the same shape")
 
     dtype = reactant_mx.dtype
+    fp64 = dtype == mx.float64
     reactant_np = np.asarray(reactant_mx, dtype=np.float64)
     product_np = np.asarray(product_mx, dtype=np.float64)
     fractions = np.linspace(0.0, 1.0, n_images_int, dtype=np.float64)[:, None, None]
 
     if cell is not None:
-        displacement = _minimum_image_np(product_np - reactant_np, cell)
+        displacement = _minimum_image_np(product_np - reactant_np, cell, fp64=fp64)
         band = reactant_np[None, :, :] + fractions * displacement[None, :, :]
     else:
         target_product = (
@@ -703,7 +747,7 @@ def interpolate_neb_path(
         band = (1.0 - fractions) * reactant_np[None, :, :] + fractions * target_product[None, :, :]
 
     if method == "idpp":
-        band = _optimize_idpp_band(band, cell=cell, max_steps=idpp_steps)
+        band = _optimize_idpp_band(band, cell=cell, max_steps=idpp_steps, fp64=fp64)
     return as_mx_array(band, dtype=dtype)
 
 
