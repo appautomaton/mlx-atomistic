@@ -40,6 +40,10 @@ if TYPE_CHECKING:
         nuclear_mm_repulsion_energy,
         nuclear_mm_repulsion_gradients,
     )
+    from mlx_atomistic.qc.embedding_comparison import (
+        EmbeddingComparisonResult,
+        compare_pbe0_tda_embeddings,
+    )
     from mlx_atomistic.qc.embedding_selection import (
         EmbeddingShell,
         select_embedding_shell,
@@ -387,6 +391,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "DecorrelatedEnsemble": ("mlx_atomistic.qc.ensemble_spectroscopy", "DecorrelatedEnsemble"),
     "EV_TO_MEV": ("mlx_atomistic.qc.model_eval", "EV_TO_MEV"),
     "EmbeddingBackend": ("mlx_atomistic.qc.embedding", "EmbeddingBackend"),
+    "EmbeddingComparisonResult": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "EmbeddingComparisonResult",
+    ),
     "EmbeddingShell": ("mlx_atomistic.qc.embedding_selection", "EmbeddingShell"),
     "EnsembleFrameExcitation": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
@@ -592,6 +600,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "compare_dark_state_mechanisms": (
         "mlx_atomistic.qc.prediction_protocol",
         "compare_dark_state_mechanisms",
+    ),
+    "compare_pbe0_tda_embeddings": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_pbe0_tda_embeddings",
     ),
     "compare_triplet_references": (
         "mlx_atomistic.qc.rohf_excited",
@@ -874,6 +886,7 @@ __all__ = [
     "DecorrelatedEnsemble",
     "EV_TO_MEV",
     "EmbeddingBackend",
+    "EmbeddingComparisonResult",
     "EmbeddingShell",
     "EnsembleFrameExcitation",
     "EnsembleStokesShiftResult",
@@ -1029,6 +1042,7 @@ __all__ = [
     "check_model_applicability",
     "cluster_weighted_conformers",
     "compare_dark_state_mechanisms",
+    "compare_pbe0_tda_embeddings",
     "compare_triplet_references",
     "compute_aux_schwarz_bounds",
     "compute_cis_soc",

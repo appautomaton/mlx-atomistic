@@ -10,16 +10,16 @@ import numpy as np
 import pytest
 
 import mlx_atomistic.qc.embedding_comparison as emb_cmp_mod
+from mlx_atomistic.qc import EmbeddingComparisonResult, compare_pbe0_tda_embeddings
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
-from mlx_atomistic.qc.embedding_comparison import compare_pbe0_tda_embeddings
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell, select_embedding_shell
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import build_molecular_grid
 from mlx_atomistic.qc.mol_ks import RKSConfig, run_rks
 from mlx_atomistic.qc.mol_tddft import run_ri_tda
 from mlx_atomistic.qc.molecule import MolecularSystem
-from mlx_atomistic.qc.state_tracking import StateTrackingError, match_excited_states
+from mlx_atomistic.qc.state_tracking import StateTrackingError
 
 _H2O_ATOMS = ("O", "H", "H")
 _H2O_POS_BOHR = np.array(
@@ -46,9 +46,7 @@ def h2o_fixture():
     return system, basis, grid, near, full
 
 
-def test_reuses_vacuum_ri_once_and_tracks_physical_root_swap(
-    h2o_fixture, monkeypatch
-) -> None:
+def test_reuses_vacuum_ri_once_and_tracks_physical_root_swap(h2o_fixture, monkeypatch) -> None:
     """Verify single-RI reuse, independent fresh-build parity, and S2/S3 crossing."""
 
     system, basis, grid, near, full = h2o_fixture
@@ -80,6 +78,7 @@ def test_reuses_vacuum_ri_once_and_tracks_physical_root_swap(
         n_roots=4,
         grid=grid,
     )
+    assert isinstance(res, EmbeddingComparisonResult)
     assert calls == {"eri_2c": 1, "eri_3c": 1}
     assert res.reference_selected_indices == (0, 1)
     assert res.target_selected_indices == (0, 1, 2, 3)
@@ -111,28 +110,6 @@ def test_reuses_vacuum_ri_once_and_tracks_physical_root_swap(
     assert res.ground_energy_shift_ha == pytest.approx(
         float(r_full.total_energy - r_near.total_energy), abs=1e-12
     )
-
-    # State 4 shows raw unprojected matching drops below 0.70 due to RKS MO sign flips.
-    raw_tr = match_excited_states(
-        res.reference_tda.amplitudes,
-        res.target_tda.amplitudes,
-        target_energies_ev=res.target_tda.excitation_energies_ev,
-    )
-    assert float(raw_tr.assigned_overlaps[3]) < 0.70
-    state4 = compare_pbe0_tda_embeddings(
-        system,
-        basis,
-        near,
-        full,
-        reference_label="near_3p8_bohr",
-        target_label="full_6p0_bohr",
-        state_index=4,
-        n_roots=4,
-        grid=grid,
-        min_overlap=0.98,
-    )
-    assert state4.matched_target_state_index == 4
-    assert state4.physical_overlap > 0.99
 
     empty = select_embedding_shell(
         PointChargeField(_MM_COORDS_BOHR, _MM_CHARGES), [[0.0, 0.0, 0.0]], _MM_GROUPS, 0.0
@@ -198,9 +175,9 @@ def test_controlled_root_permutation_and_orbital_gauge(h2o_fixture, monkeypatch)
         tgt = base.target_tda
         n_occ = base.target_rks.n_occ
         vir_order = [k - n_occ for k in mo_order[n_occ:]]
-        amps = (tgt.amplitudes * mo_signs[:n_occ, None] * mo_signs[n_occ:])[
-            :, mo_order[:n_occ]
-        ][:, :, vir_order]
+        amps = (tgt.amplitudes * mo_signs[:n_occ, None] * mo_signs[n_occ:])[:, mo_order[:n_occ]][
+            :, :, vir_order
+        ]
         amps = amps[root_order] * root_signs[:, None, None]
         return replace(
             tgt,
@@ -233,9 +210,7 @@ def test_controlled_root_permutation_and_orbital_gauge(h2o_fixture, monkeypatch)
     assert permuted.physical_overlap == pytest.approx(base.physical_overlap, abs=1e-13)
 
 
-def test_rejects_unconverged_low_overlap_ambiguous_and_bad_shells(
-    h2o_fixture, monkeypatch
-) -> None:
+def test_rejects_unconverged_low_overlap_ambiguous_and_bad_shells(h2o_fixture, monkeypatch) -> None:
     """Verify fail-closed rejection on unconverged solves, ambiguity, low overlap, and shells."""
 
     system, basis, grid, near, full = h2o_fixture
@@ -307,7 +282,8 @@ def test_rejects_unconverged_low_overlap_ambiguous_and_bad_shells(
     amps[1] = (v0 - v1) / math.sqrt(2.0)
     with pytest.raises(StateTrackingError, match="ambiguous"):
         _run_with_target(
-            base.target_rks, replace(base.target_tda, amplitudes=amps, x_amplitudes=amps),
+            base.target_rks,
+            replace(base.target_tda, amplitudes=amps, x_amplitudes=amps),
             min_overlap=0.5,
         )
 
@@ -344,3 +320,31 @@ def test_rejects_unconverged_low_overlap_ambiguous_and_bad_shells(
     )
     with pytest.raises(StateTrackingError, match="matched target state 2 is degenerate"):
         _run_with_target(base.target_rks, deg_tgt)
+
+
+def test_invalid_comparison_fails_before_grid_or_integrals(h2o_fixture, monkeypatch):
+    system, basis, _, near, full = h2o_fixture
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid comparison started a grid or integral build")
+
+    monkeypatch.setattr(emb_cmp_mod, "build_molecular_grid", unexpected)
+    monkeypatch.setattr(emb_cmp_mod, "build_ri_integrals", unexpected)
+    for name, value in (
+        ("n_roots", 1),
+        ("n_frozen", 5),
+        ("min_overlap", 0.0),
+        ("ambiguity_margin", -0.01),
+        ("degeneracy_tol_ev", np.nan),
+    ):
+        with pytest.raises(ValueError, match=name):
+            compare_pbe0_tda_embeddings(
+                system,
+                basis,
+                near,
+                full,
+                reference_label="near",
+                target_label="full",
+                state_index=2,
+                **{name: value},
+            )

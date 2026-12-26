@@ -16,11 +16,19 @@ from mlx_atomistic.qc.embedding_selection import EmbeddingShell
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
 from mlx_atomistic.qc.mol_grids import GridLevel, MolecularGrid, build_molecular_grid
 from mlx_atomistic.qc.mol_ks import RKSConfig, RKSResult, run_rks
-from mlx_atomistic.qc.mol_tddft import TDDFTResult, run_ri_tda
+from mlx_atomistic.qc.mol_tddft import (
+    TDDFTResult,
+    _require_nonneg_int,
+    _require_pos_int,
+    _require_spin_state,
+    run_ri_tda,
+)
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import (
     StateTrackingError,
     StateTrackingResult,
+    _require_nonneg_float,
+    _require_unit_interval_float,
     match_excited_states,
     project_cis_amplitudes_across_geometries,
     resolve_tracked_root,
@@ -203,19 +211,22 @@ def compare_pbe0_tda_embeddings(
     if reference_shell.field.include_nuc_mm != target_shell.field.include_nuc_mm:
         raise ValueError("reference_shell and target_shell must use the same include_nuc_mm")
 
-    if isinstance(state_index, bool) or not isinstance(state_index, (int, np.integer)):
-        raise ValueError(f"state_index must be a positive integer, got {state_index!r}")
-    state_idx = int(state_index)
-    if state_idx < 1:
-        raise ValueError(f"state_index must be at least 1, got {state_idx}")
-    if (
-        isinstance(min_overlap, (bool, complex, np.complexfloating))
-        or not isinstance(min_overlap, (int, float, np.number))
-        or not (0.0 < float(min_overlap) <= 1.0)
-    ):
-        raise ValueError(f"min_overlap must lie in (0.0, 1.0], got {min_overlap!r}")
-    min_ovlp = float(min_overlap)
-
+    state_idx = _require_pos_int(state_index, "state_index")
+    if n_roots is not None:
+        n_roots = _require_pos_int(n_roots, "n_roots")
+        if n_roots < state_idx:
+            raise ValueError(f"n_roots ({n_roots}) must be at least state_index ({state_idx})")
+    spin_state = _require_spin_state(spin_state)
+    n_frozen = _require_nonneg_int(n_frozen, "n_frozen")
+    if system.spin != 0 or system.n_electrons % 2:
+        raise ValueError("PBE0 RI-TDA comparison requires a closed-shell system")
+    if n_frozen >= system.n_electrons // 2:
+        raise ValueError("n_frozen must leave at least one active occupied orbital")
+    min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
+    if min_ovlp == 0.0:
+        raise ValueError("min_overlap must be positive")
+    ambiguity_margin = _require_nonneg_float(ambiguity_margin, "ambiguity_margin")
+    degeneracy_tol_ev = _require_nonneg_float(degeneracy_tol_ev, "degeneracy_tol_ev")
     if grid is not None and grid_level is not None:
         raise ValueError("pass either grid or grid_level, not both")
     orb_basis = load_basis(system, basis) if isinstance(basis, str) else basis
@@ -223,8 +234,7 @@ def compare_pbe0_tda_embeddings(
         if not isinstance(grid, MolecularGrid):
             raise ValueError(f"grid must be a MolecularGrid, got {type(grid).__name__}")
         if grid.n_grid > 0 and (
-            int(np.min(grid.atom_indices)) < 0
-            or int(np.max(grid.atom_indices)) >= system.n_atoms
+            int(np.min(grid.atom_indices)) < 0 or int(np.max(grid.atom_indices)) >= system.n_atoms
         ):
             raise ValueError("grid.atom_indices out of range for system")
         mol_grid = grid
@@ -246,17 +256,10 @@ def compare_pbe0_tda_embeddings(
         rks = run_rks(embedded, orb_basis, mol_grid, functional="pbe0", config=rks_cfg)
         if not rks.converged:
             raise ValueError(f"RI-RKS failed to converge for selection {label!r}")
-        n_dim = max(0, (int(rks.n_occ) - int(n_frozen)) * (int(rks.n_mo) - int(rks.n_occ)))
-        if n_roots is None:
-            if state_idx > n_dim:
-                raise ValueError(f"state_index ({state_idx}) exceeds TDA dimension ({n_dim})")
-            n_solve = min(n_dim, max(state_idx + 2, 4))
-        else:
-            if isinstance(n_roots, bool) or not isinstance(n_roots, (int, np.integer)):
-                raise ValueError(f"n_roots must be a positive integer, got {n_roots!r}")
-            n_solve = int(n_roots)
-            if n_solve < state_idx:
-                raise ValueError(f"n_roots ({n_solve}) must be at least state_index ({state_idx})")
+        n_dim = (rks.n_occ - n_frozen) * (rks.n_mo - rks.n_occ)
+        if state_idx > n_dim:
+            raise ValueError(f"state_index ({state_idx}) exceeds TDA dimension ({n_dim})")
+        n_solve = min(n_dim, max(state_idx + 2, 4)) if n_roots is None else n_roots
         tda = run_ri_tda(
             rks,
             embedded,
@@ -362,8 +365,7 @@ def compare_pbe0_tda_embeddings(
         excitation_energy_shift_ev=tgt_e_ev - ref_e_ev,
         ground_energy_shift_ha=float(tgt_rks.total_energy - ref_rks.total_energy),
         excited_total_energy_shift_ha=float(
-            tgt_tda.excited_total_energies[matched_idx]
-            - ref_tda.excited_total_energies[ref_idx]
+            tgt_tda.excited_total_energies[matched_idx] - ref_tda.excited_total_energies[ref_idx]
         ),
         state_tracking=tracking,
         reference_rks=ref_rks,
