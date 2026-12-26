@@ -273,9 +273,9 @@ def test_temperature_remd_reuses_chunk_energies_and_skips_redundant_swap_evals()
     )
 
     assert result.accepted_swaps == 1
-    # 2 initial energies + 2 replicas * (step 0 + step 1 in simulate_nvt) = 6 calls total.
-    # Previously: +2 discarded chunk energy recomputes + 2 cross evals + 2 swap force evals = 12.
-    assert term.calls == 6
+    # 2 initial energy+force evaluations + 2 replicas * 1 step in _simulate_nvt = 4 calls total.
+    # Step 0 reuses initial_forces and same-term swaps reuse chunk energies and forces.
+    assert term.calls == 4
     # Swapped states retain exact forces matching their swapped positions.
     for state in result.replica_states:
         _, expected_forces = HarmonicWell(k=1.0).energy_forces(state.positions)
@@ -342,3 +342,259 @@ def test_hamiltonian_exchange_uses_each_well_at_the_position_of_the_other_replic
     assert attempt.log_acceptance == pytest.approx(expected, abs=1.0e-6)
     assert attempt.probability == pytest.approx(np.exp(expected), abs=1.0e-6)
     assert attempt.accepted == (attempt.random_value < np.exp(expected))
+
+
+def test_simulate_replica_exchange_rejects_virtual_sites():
+    with pytest.raises(ValueError, match="virtual_sites"):
+        simulate_replica_exchange(
+            [_state(1.0), _state(0.0)],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(
+                dt=0.001,
+                steps=1,
+                virtual_sites=object(),  # type: ignore[arg-type]
+            ),
+        )
+
+
+def test_simulate_replica_exchange_carries_prng_without_linear_advance_and_is_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.md as md_mod
+
+    def _forbid_advance(*_args, **_kwargs):
+        raise AssertionError("_advance_prng_key must not run across REMD swap rounds")
+
+    monkeypatch.setattr(md_mod, "_advance_prng_key", _forbid_advance)
+
+    states = [_state(0.5), _state(0.5), _state(0.5)]
+    config = SimulationConfig(
+        dt=0.01,
+        steps=12,
+        sample_interval=1,
+        diagnostic_interval=1,
+        evaluation_interval=4,
+    )
+    first = simulate_replica_exchange(
+        states,
+        HarmonicWell(k=1.0),
+        temperatures=[1.0, 1.0, 1.0],
+        config=config,
+        swap_interval=2,
+        thermostat_friction=2.0,
+        seed=42,
+    )
+    second = simulate_replica_exchange(
+        states,
+        HarmonicWell(k=1.0),
+        temperatures=[1.0, 1.0, 1.0],
+        config=config,
+        swap_interval=2,
+        thermostat_friction=2.0,
+        seed=42,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(first.energy_history),
+        np.asarray(second.energy_history),
+        atol=1e-7,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(first.state_index_history),
+        np.asarray(second.state_index_history),
+    )
+    for left, right in zip(first.replica_states, second.replica_states, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(left.positions),
+            np.asarray(right.positions),
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            np.asarray(left.velocities),
+            np.asarray(right.velocities),
+            atol=1e-7,
+        )
+
+    # Identical starting states at equal temperature must diverge under split replica keys.
+    pos_0 = np.asarray(first.replica_states[0].positions)
+    pos_1 = np.asarray(first.replica_states[1].positions)
+    pos_2 = np.asarray(first.replica_states[2].positions)
+    assert not np.allclose(pos_0, pos_1)
+    assert not np.allclose(pos_1, pos_2)
+
+    # seed=None uses independent random keys and also avoids _advance_prng_key.
+    unseeded = simulate_replica_exchange(
+        [_state(0.5), _state(0.5)],
+        HarmonicWell(k=1.0),
+        temperatures=[1.0, 1.5],
+        config=SimulationConfig(dt=0.01, steps=4),
+        swap_interval=2,
+        thermostat_friction=1.0,
+        seed=None,
+    )
+    assert np.isfinite(np.asarray(unseeded.energy_history)).all()
+
+
+def test_simulate_replica_exchange_multi_round_flags_force_reuse_and_hamiltonian_swaps(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.replica_exchange as remd_mod
+
+    observed_chunks: list[dict[str, object]] = []
+    orig_sim_nvt = remd_mod._simulate_nvt
+
+    def _spy_sim_nvt(*args, **kwargs):
+        chunk_cfg = kwargs["config"]
+        observed_chunks.append(
+            {
+                "retain_sampled_frames": chunk_cfg.retain_sampled_frames,
+                "retain_diagnostics": chunk_cfg.retain_diagnostics,
+                "record_initial_frame": kwargs["record_initial_frame"],
+                "record_final_frame_always": kwargs["record_final_frame_always"],
+                "resumed_boundary": kwargs["resumed_boundary"],
+                "has_initial_forces": kwargs["initial_forces"] is not None,
+                "carry_id": id(kwargs["segment_carry"]),
+            }
+        )
+        return orig_sim_nvt(*args, **kwargs)
+
+    monkeypatch.setattr(remd_mod, "_simulate_nvt", _spy_sim_nvt)
+
+    class CountingWell:
+        name = "counting"
+        supports_virial = True
+
+        def __init__(self, k: float) -> None:
+            self.k = k
+            self.calls = 0
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls += 1
+            pos = mx.array(positions)
+            return 0.5 * self.k * mx.sum(pos * pos), -self.k * pos
+
+    shared_term = CountingWell(k=1.0)
+    t_remd = simulate_replica_exchange(
+        [_state(2.0), _state(0.0)],
+        shared_term,
+        temperatures=[1.0, 2.0],
+        config=SimulationConfig(dt=0.001, steps=3, compile_force_evaluator=False),
+        swap_interval=1,
+        thermostat_friction=0.5,
+        seed=7,
+    )
+    assert len(observed_chunks) == 6
+    assert all(
+        chunk["retain_sampled_frames"] is False
+        and chunk["retain_diagnostics"] is False
+        and chunk["record_initial_frame"] is False
+        and chunk["record_final_frame_always"] is True
+        and chunk["resumed_boundary"] is True
+        and chunk["has_initial_forces"] is True
+        for chunk in observed_chunks
+    )
+    # Two persistent _NVTSegmentCarry objects are reused across all 3 swap rounds.
+    assert len({chunk["carry_id"] for chunk in observed_chunks}) == 2
+    # 2 initial calls + 3 rounds * 2 replicas * 1 step = 8 calls total.
+    assert shared_term.calls == 8
+    assert t_remd.accepted_swaps >= 1
+
+    # Multi-round Hamiltonian REMD keeps forces and energies synced with each slot after swaps.
+    well_a = HarmonicWell(k=1.0)
+    well_b = HarmonicWell(k=4.0)
+    h_remd = simulate_replica_exchange(
+        [_state(0.0), _state(2.0)],
+        [(well_a,), (well_b,)],
+        temperatures=[1.0, 1.0],
+        config=SimulationConfig(dt=0.001, steps=3, compile_force_evaluator=False),
+        swap_interval=1,
+        thermostat_friction=0.5,
+        seed=7,
+    )
+    assert h_remd.accepted_swaps >= 1
+    assert h_remd.swap_attempts[0].accepted is True
+    for slot_index, (state, well) in enumerate(
+        zip(h_remd.replica_states, (well_a, well_b), strict=True)
+    ):
+        expected_energy, expected_forces = well.energy_forces(state.positions)
+        np.testing.assert_allclose(
+            np.asarray(state.forces),
+            np.asarray(expected_forces),
+            atol=1e-6,
+        )
+        assert float(np.asarray(h_remd.energy_history[-1, slot_index])) == pytest.approx(
+            float(np.asarray(expected_energy)),
+            abs=1e-6,
+        )
+
+
+def test_simulate_replica_exchange_zero_steps_evaluates_initial_forces():
+    result = simulate_replica_exchange(
+        [_state(1.5), _state(-0.5)],
+        HarmonicWell(k=2.0),
+        temperatures=[1.0, 2.0],
+        config=SimulationConfig(dt=0.001, steps=0),
+        swap_interval=1,
+        seed=3,
+    )
+    assert result.swap_attempts == ()
+    assert result.accepted_swaps == 0
+    assert np.asarray(result.energy_history).shape == (1, 2)
+    assert np.asarray(result.state_index_history).shape == (1, 2)
+    for state in result.replica_states:
+        _, expected_forces = HarmonicWell(k=2.0).energy_forces(state.positions)
+        np.testing.assert_allclose(
+            np.asarray(state.forces),
+            np.asarray(expected_forces),
+            atol=1e-6,
+        )
+
+
+def test_simulate_replica_exchange_validates_initial_step_and_time():
+    mismatched_step = replace(_state(1.0), step=2)
+    with pytest.raises(ValueError, match=r"state\.step"):
+        simulate_replica_exchange(
+            [mismatched_step, _state(0.0)],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1, initial_step=0, initial_time=0.0),
+        )
+
+    mismatched_time = replace(_state(0.0), time=0.5)
+    with pytest.raises(ValueError, match=r"state\.time"):
+        simulate_replica_exchange(
+            [_state(1.0), mismatched_time],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1, initial_step=0, initial_time=0.0),
+        )
+
+    nan_time = replace(_state(0.0), time=float("nan"))
+    with pytest.raises(ValueError, match=r"state\.time"):
+        simulate_replica_exchange(
+            [_state(1.0), nan_time],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1, initial_step=0, initial_time=0.0),
+        )
+
+    # Matching non-zero initial_step and initial_time run cleanly and align swap step numbers.
+    aligned = [
+        replace(_state(2.0), step=5, time=0.005),
+        replace(_state(1.0), step=5, time=0.005),
+        replace(_state(0.0), step=5, time=0.005),
+    ]
+    res = simulate_replica_exchange(
+        aligned,
+        HarmonicWell(),
+        temperatures=[1.0, 2.0, 3.0],
+        config=SimulationConfig(dt=0.001, steps=2, initial_step=5, initial_time=0.005),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=7,
+    )
+    assert [attempt.step for attempt in res.swap_attempts] == [6, 7]
+    assert all(state.step == 7 for state in res.replica_states)
+    assert all(state.time == pytest.approx(0.007, abs=1e-12) for state in res.replica_states)
