@@ -904,32 +904,24 @@ def _mlx_resume_snapshot(result) -> dict[str, Any]:
         if getattr(result, name, None) is None:
             msg = f"DHFR NPT resume validation requires non-null {name} samples"
             raise DHFRNPTValidationError(msg)
-    sampled = {
-        name: np.asarray(getattr(result, name)).copy()
-        for name in sampled_fields
-    }
-    diag_shape = sampled["temperature"].shape
+    # Reject invalid diagnostics before copying any trajectory arrays.
+    diag_shape = result.diagnostic_steps.shape
     if (
-        sampled["pressure"].ndim != 1
-        or sampled["pressure"].size == 0
-        or sampled["pressure"].shape != diag_shape
+        len(diag_shape) != 1
+        or not diag_shape[0]
+        or result.temperature.shape != diag_shape
+        or result.pressure.shape != diag_shape
     ):
-        msg = (
+        raise DHFRNPTValidationError(
             "DHFR NPT resume validation requires measured pressure samples "
             "matching diagnostic steps"
         )
-        raise DHFRNPTValidationError(msg)
     for name in ("virial_tensor", "pressure_tensor"):
-        if (
-            sampled[name].ndim != 3
-            or sampled[name].size == 0
-            or sampled[name].shape[0] != diag_shape[0]
-        ):
-            msg = (
+        if getattr(result, name).shape != (*diag_shape, 3, 3):
+            raise DHFRNPTValidationError(
                 f"DHFR NPT resume validation requires measured {name} samples "
                 "matching diagnostic steps"
             )
-            raise DHFRNPTValidationError(msg)
     return {
         "pressure_measured": True,
         "virial_measured": True,
@@ -938,7 +930,10 @@ def _mlx_resume_snapshot(result) -> dict[str, Any]:
             for name in ("positions", "velocities", "forces")
         },
         "final_cell": np.asarray(result.final_cell.matrix).copy(),
-        "sampled": sampled,
+        "sampled": {
+            name: np.asarray(getattr(result, name)).copy()
+            for name in sampled_fields
+        },
         "potential_energy_by_term": {
             name: np.asarray(values).copy()
             for name, values in result.potential_energy_by_term.items()
@@ -1104,6 +1099,7 @@ def _mlx_npt_summary(result, *, atom_count: int) -> dict[str, Any]:
         pressures_bar.ndim != 1
         or pressures_bar.size == 0
         or pressures_bar.shape != temperatures.shape
+        or pressures_bar.shape != result.diagnostic_steps.shape
     ):
         msg = (
             "DHFR NPT validation requires measured MLX pressure samples "

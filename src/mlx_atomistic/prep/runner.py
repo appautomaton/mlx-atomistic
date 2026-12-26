@@ -3257,7 +3257,7 @@ def _trajectory_diagnostic_summary(record: TrajectoryRecord) -> dict[str, Any]:
     pressure_finite: bool | None
     if pressure is None:
         pressure_finite = None
-    elif pressure.ndim != 1 or pressure.shape != total_energy.shape:
+    elif pressure.ndim != 1 or not pressure.size or pressure.shape != total_energy.shape:
         pressure_finite = False
     else:
         pressure_finite = bool(np.all(np.isfinite(pressure)))

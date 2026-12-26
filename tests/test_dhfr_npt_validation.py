@@ -291,7 +291,7 @@ def test_target_resume_evidence_requires_exact_continuation():
     ):
         scalar = np.asarray(values, dtype=np.float32)
         vector = scalar[:, None]
-        matrix = scalar[:, None, None]
+        matrix = np.broadcast_to(scalar[:, None, None], (len(scalar), 3, 3))
         final_vector = np.asarray([final], dtype=np.float32)
         return SimpleNamespace(
             pressure_measured=pressure_measured,
@@ -367,6 +367,11 @@ def test_target_resume_evidence_requires_exact_continuation():
         with pytest.raises(DHFRNPTValidationError, match=match):
             runner._mlx_resume_snapshot(result([0.0, 1.0], final=1.0, **kwargs))
 
+    malformed = result([0.0, 1.0], final=1.0)
+    malformed.pressure_tensor = np.zeros((2, 1, 1), dtype=np.float32)
+    with pytest.raises(DHFRNPTValidationError, match="pressure_tensor"):
+        runner._mlx_resume_snapshot(malformed)
+
     with pytest.raises(DHFRNPTValidationError, match="resumed snapshot"):
         runner._mlx_resume_parity_evidence(
             continuous=continuous,
@@ -410,6 +415,7 @@ def _npt_summary_fixture(**overrides):
         "pressure_measured": True,
         "virial_measured": True,
         "volume": np.asarray([1000.0, 1005.0], dtype=np.float32),
+        "diagnostic_steps": np.arange(3),
         "temperature": np.asarray([300.0, 301.0, 299.0], dtype=np.float32),
         "pressure": np.zeros((3,), dtype=np.float32),
         "total_energy": np.asarray([-10.0, -9.5, -10.5], dtype=np.float32),
@@ -438,6 +444,7 @@ def _npt_summary_fixture(**overrides):
         ({"pressure": None}, None, "non-null measured MLX pressure"),
         ({"pressure": np.zeros((0,), dtype=np.float32)}, None, "matching diagnostic steps"),
         ({"pressure": np.zeros((2,), dtype=np.float32)}, None, "matching diagnostic steps"),
+        ({"diagnostic_steps": np.arange(2)}, None, "matching diagnostic steps"),
     ],
 )
 def test_mlx_npt_summary_rejects_unmeasured_or_invalid_pressure(
