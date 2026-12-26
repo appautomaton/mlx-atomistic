@@ -78,9 +78,14 @@ or `sim.inspect()`, and report the step, time and relevant measurements. If
 the user wants to decide what comes next, stop advancing and keep the session
 available. Resume with `sim.run(additional_steps)` on that object.
 
-- A shared Python environment shares dependencies only. A fresh CLI command,
-  another worker or a restarted kernel cannot recover live state. Check the
-  session and step before continuing. Report lost state instead of silently
+- When the launching client must exit, use the opt-in
+  [local MD worker](docs/production-md.md#continue-from-another-python-client).
+  Use `mlx_atomistic.prep.service.start` once and report its session ID.
+  Reconnect with `service.attach(session_id)` and check status, revision and
+  step before advancing. After a lost reply, reuse the original request ID
+  and boundary. Release only when finished with that session.
+- A shared Python environment shares dependencies only. The process owning
+  the simulation must remain alive. Report lost state instead of silently
   restarting from the original inputs.
 - Keep handoffs in memory. Do not use a trajectory, temporary file or RAM
   disk to pass state. Use `sim.checkpoint()` for an in-memory restart point.

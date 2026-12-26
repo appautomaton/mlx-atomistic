@@ -15,7 +15,7 @@ import mmap
 import os
 import struct
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing import get_context
 from multiprocessing.shared_memory import SharedMemory
 from time import monotonic, sleep
@@ -185,32 +185,28 @@ def listen(address: str, generation: str) -> Iterator[Callable]:
             ready()
             while True:
                 wake.acquire()
-                try:
-                    with _open(name) as view:
-                        try:
-                            request = _get(view, _REQUEST)
-                            command = request.get("command")
-                            if request.get("session_id") != generation or not isinstance(
-                                command, dict
-                            ):
-                                continue
-                            reply = _semaphore(request.get("reply"))
-                        except (ValueError, OSError, RecursionError, WorkerBusyError):
-                            # A client may disconnect or be midway through publication
-                            # when a stale wakeup from an earlier request arrives.
+                with ExitStack() as request_resources:
+                    try:
+                        view = request_resources.enter_context(_open(name))
+                        request = _get(view, _REQUEST)
+                        command = request.get("command")
+                        if request.get("session_id") != generation or not isinstance(command, dict):
                             continue
-                        view[0] = 0
-                        response, done = dispatch(command)
-                        try:
-                            _put(view, _REPLY, response)
-                        except (TypeError, ValueError):
-                            _put(view, _REPLY, {"error": "invalid receipt. Refresh status."})
-                        with suppress(OSError):
-                            reply.release()
-                        if done:
-                            return
-                except (FileNotFoundError, WorkerBusyError):
-                    continue
+                        reply = _semaphore(request.get("reply"))
+                    except (ValueError, OSError, RecursionError, WorkerBusyError):
+                        # A client can disconnect or still be publishing when
+                        # an earlier request leaves a wakeup behind.
+                        continue
+                    view[0] = 0
+                    response, done = dispatch(command)
+                    try:
+                        _put(view, _REPLY, response)
+                    except (TypeError, ValueError):
+                        _put(view, _REPLY, {"error": "invalid receipt. Refresh status."})
+                    with suppress(OSError):
+                        reply.release()
+                    if done:
+                        return
 
         yield serve
 

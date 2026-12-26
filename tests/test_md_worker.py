@@ -5,9 +5,11 @@ import json
 import secrets
 import subprocess
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mlx_atomistic.prep import _worker_ipc as ipc
@@ -154,8 +156,8 @@ def test_independent_clients_resume_same_owner_after_launcher_exits(address, dev
 
 
 def test_one_owner_and_protected_generation(address):
-    prepared = synthetic_prepared_system()
-    client = service.start(prepared, temperature=1.0)
+    prepared = replace(synthetic_prepared_system(), cell_lengths=np.full(3, 24.0, dtype=np.float32))
+    client = service.start(prepared, temperature=1.0, ensemble="npt", barostat_interval=3)
     with pytest.raises(service.WorkerBusyError):
         service.start(prepared)
     with pytest.raises(service.SessionLostError):
@@ -165,7 +167,11 @@ def test_one_owner_and_protected_generation(address):
         client.run(2, max_working_set_bytes=1)
     assert exc.value.receipt["step"] == 0
     assert client.run(2)["step"] == 2
-    client.release()
+    recovered = service.attach(client.session_id)
+    status = recovered.run(2)
+    assert status["step"] == 4 and status["barostat_attempts"] == 1
+    assert "barostat_metadata" not in status
+    recovered.release()
     with pytest.raises(service.SessionLostError):
         service.current_session_id()
 
