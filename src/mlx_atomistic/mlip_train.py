@@ -852,12 +852,29 @@ def _batch_slice(
     return pos, z, cells
 
 
+def _descriptor_workspace_values(config: BehlerParrinelloConfig, atoms: int) -> int:
+    pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
+    angular_terms = (
+        len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
+    )
+    if angular_terms:
+        centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
+        pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
+    return pair_values + 4 * atoms * config.descriptor_dim
+
+
 def _fit_descriptor_stats(
     config: BehlerParrinelloConfig, dataset: MLIPDataset, *, batch_size: int = 64
 ) -> tuple[np.ndarray, np.ndarray]:
     batch_size_int = _require_int(batch_size, "batch_size", minimum=1)
     _validate_species_in_config(dataset.atomic_numbers, config)
-    z_mat, dim = dataset.atomic_numbers_matrix(), config.descriptor_dim
+    dim = config.descriptor_dim
+    peak_batch = min(dataset.n_frames, batch_size_int)
+    descriptor_bytes = 4 * peak_batch * _descriptor_workspace_values(config, dataset.n_atoms)
+    # Host FP64 batch copy, centered-square staging, and retained mean/m2 accumulators.
+    stats_staging_bytes = 24 * peak_batch * dataset.n_atoms * dim + 40 * dim
+    _admission.admit(additional_bytes=descriptor_bytes + stats_staging_bytes)
+    z_mat = dataset.atomic_numbers_matrix()
     count, mean, m2 = 0, np.zeros(dim, dtype=np.float64), np.zeros(dim, dtype=np.float64)
     with _bounded_metal_cache():
         for start in range(0, dataset.n_frames, batch_size_int):
@@ -959,16 +976,9 @@ class BehlerParrinelloMLP(nn.Module):
     ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
         config = self._config
         batch, atoms = vec.shape[:2]
-        pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
-        angular_terms = (
-            len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
-        )
-        if angular_terms:
-            centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
-            pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
-        atom_values = atoms * (4 * self._descriptor_dim + 3 * sum(config.hidden_dims))
+        values = _descriptor_workspace_values(config, atoms) + 3 * atoms * sum(config.hidden_dims)
         itemsize = 8 if vec.dtype == mx.float64 else 4
-        self._inference_admission.check(itemsize * batch * (pair_values + atom_values))
+        self._inference_admission.check(itemsize * batch * values)
         descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, config)
         norm_desc = (descriptors - self.descriptor_mean) / self.descriptor_std
         batch_size, n_atoms, _ = descriptors.shape
@@ -1322,29 +1332,23 @@ def _residual_sums(
     )
 
 
-def evaluate_mlip(
-    model: BehlerParrinelloMLP, dataset: MLIPDataset, *, batch_size: int = 64
+def _evaluate_mlip_batches(
+    model: BehlerParrinelloMLP, dataset: MLIPDataset, batch_size_int: int
 ) -> MLIPEvaluationMetrics:
-    """Evaluate energy and per-component force MAE and RMSE in float64."""
-    if not isinstance(model, BehlerParrinelloMLP):
-        raise TypeError("model must be a BehlerParrinelloMLP")
-    batch_size_int = _require_int(batch_size, "batch_size", minimum=1)
-    _validate_species_in_config(dataset.atomic_numbers, model.config)
     z_mat = dataset.atomic_numbers_matrix()
     e_target_int_f64 = dataset.energies - model._frame_ref_energies_f64(z_mat)
 
     ae = se = af = sf = 0.0
     n_f = 0
-    with _bounded_metal_cache():
-        for start in range(0, dataset.n_frames, batch_size_int):
-            stop = min(dataset.n_frames, start + batch_size_int)
-            pos, z, cells = _batch_slice(dataset, z_mat, slice(start, stop))
-            pe, pf = _batch_energy_forces_bp(model, pos, z, cells)
-            mx.eval(pe, pf)
-            dae, dse, daf, dsf, dnf = _residual_sums(
-                pe, e_target_int_f64[start:stop], pf, dataset.forces[start:stop]
-            )
-            ae, se, af, sf, n_f = ae + dae, se + dse, af + daf, sf + dsf, n_f + dnf
+    for start in range(0, dataset.n_frames, batch_size_int):
+        stop = min(dataset.n_frames, start + batch_size_int)
+        pos, z, cells = _batch_slice(dataset, z_mat, slice(start, stop))
+        pe, pf = _batch_energy_forces_bp(model, pos, z, cells)
+        mx.eval(pe, pf)
+        dae, dse, daf, dsf, dnf = _residual_sums(
+            pe, e_target_int_f64[start:stop], pf, dataset.forces[start:stop]
+        )
+        ae, se, af, sf, n_f = ae + dae, se + dse, af + daf, sf + dsf, n_f + dnf
 
     return MLIPEvaluationMetrics(
         ae / dataset.n_frames,
@@ -1353,6 +1357,18 @@ def evaluate_mlip(
         math.sqrt(sf / n_f),
         dataset.n_frames,
     )
+
+
+def evaluate_mlip(
+    model: BehlerParrinelloMLP, dataset: MLIPDataset, *, batch_size: int = 64
+) -> MLIPEvaluationMetrics:
+    """Evaluate energy and per-component force MAE and RMSE in float64."""
+    if not isinstance(model, BehlerParrinelloMLP):
+        raise TypeError("model must be a BehlerParrinelloMLP")
+    batch_size_int = _require_int(batch_size, "batch_size", minimum=1)
+    _validate_species_in_config(dataset.atomic_numbers, model.config)
+    with _bounded_metal_cache(), _admission.workspace_scope():
+        return _evaluate_mlip_batches(model, dataset, batch_size_int)
 
 
 def train_mlip(
@@ -1454,7 +1470,7 @@ def train_mlip(
     best_epoch, best_metric, step = 0, float("inf"), 0
     best_state: dict[str, np.ndarray] | None = None
 
-    with _bounded_metal_cache():
+    with _bounded_metal_cache(), _admission.workspace_scope():
         for epoch in range(cfg.epochs):
             order = rng.permutation(n_train)
             loss_sum = ae = se = af = sf = 0.0
@@ -1494,7 +1510,7 @@ def train_mlip(
 
             monitor = tr_loss
             if val_data is not None:
-                vm = evaluate_mlip(model, val_data, batch_size=cfg.batch_size)
+                vm = _evaluate_mlip_batches(model, val_data, cfg.batch_size)
                 vl = cfg.energy_weight * (vm.energy_rmse**2) + cfg.force_weight * (vm.force_rmse**2)
                 for key, val in (
                     ("vl", vl),
