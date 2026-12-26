@@ -42,6 +42,7 @@ from mlx_atomistic.qc.mol_ks import (
 from mlx_atomistic.qc.mol_xc import (
     FunctionalSpec,
     GridBackend,
+    _chunk_contract_ao_metal_fp32,
     _require_xc_support,
     _XCRequest,
     eval_xc_rks,
@@ -852,35 +853,6 @@ def _chunk_density_and_grad_metal_fp32(
     return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
 
 
-def _chunk_contract_ao_metal_fp32(
-    chi_gpu: mx.array,
-    dchi_gpu: mx.array | None,
-    weights: np.ndarray,
-    v_rho: np.ndarray,
-    grad_coeff: np.ndarray | None,
-    *,
-    is_gga: bool,
-) -> np.ndarray:
-    a_gpu = mx.array(
-        np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32),
-        dtype=mx.float32,
-    )
-    w_gpu = a_gpu[:, None] * chi_gpu
-    if is_gga:
-        assert dchi_gpu is not None and grad_coeff is not None
-        b_gpu = mx.array(np.ascontiguousarray(grad_coeff, dtype=np.float32), dtype=mx.float32)
-        w_gpu = (
-            w_gpu
-            + b_gpu[:, 0:1] * dchi_gpu[0]
-            + b_gpu[:, 1:2] * dchi_gpu[1]
-            + b_gpu[:, 2:3] * dchi_gpu[2]
-        )
-    chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
-    m_gpu = _gpu_gemm_fp32_nn(chi_t_gpu, w_gpu)
-    mx.eval(m_gpu)
-    return np.asarray(m_gpu, dtype=np.float64)
-
-
 @dataclass(frozen=True)
 class _RKSChunkKernel:
     """Precomputed closed-shell adiabatic XC second derivatives on one grid chunk."""
@@ -1683,6 +1655,7 @@ class _UKSGridKernel:
                     dot_vra, dot_vrb, ca, cb = self._pointwise_response(
                         kern, w_blk, dra, drb, dga, dgb
                     )
+                    chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
                     va_acc += _chunk_contract_ao_metal_fp32(
                         chi_gpu,
                         dchi_gpu,
@@ -1690,6 +1663,7 @@ class _UKSGridKernel:
                         dot_vra,
                         ca,
                         is_gga=self.is_gga,
+                        chi_t_gpu=chi_t_gpu,
                     )
                     vb_acc += _chunk_contract_ao_metal_fp32(
                         chi_gpu,
@@ -1698,7 +1672,9 @@ class _UKSGridKernel:
                         dot_vrb,
                         cb,
                         is_gga=self.is_gga,
+                        chi_t_gpu=chi_t_gpu,
                     )
+                    del chi_t_gpu
                 del xa_gpu, xb_gpu
         else:
             for chunk_idx, (w_blk, ao_raw) in enumerate(self.ao_cache.iter_batches()):
@@ -2225,8 +2201,41 @@ def _transform_b_mo_block(
     return out
 
 
+def _upload_ri_factor(factor: np.ndarray) -> mx.array:
+    """Copy a host factor or slab with the same rounding as the FP32 contraction."""
+
+    return mx.array(np.ascontiguousarray(factor, dtype=np.float32), dtype=mx.float32)
+
+
+def _prepare_metal_ri_factors(
+    *factors: np.ndarray | None,
+) -> tuple[mx.array | np.ndarray | None, ...]:
+    """Replace private MO factors after diagonal setup, within one shared chunk budget.
+
+    The matvec closures own these arrays for one solve. Leave oversized factors on
+    the host so each contraction still applies its own slab and scratch limits.
+    """
+
+    remaining = _RI_CHUNK_CAP_BYTES
+    prepared: list[mx.array | np.ndarray | None] = []
+    with _metal_cache_guard(), mx.stream(mx.gpu):
+        for factor in factors:
+            if factor is None or not factor.size or factor.size * 4 > remaining:
+                prepared.append(factor)
+                continue
+            prepared.append(_upload_ri_factor(factor))
+            remaining -= factor.size * 4
+    return tuple(prepared)
+
+
+def _metal_ri_slab(factor: np.ndarray | mx.array, start: int, end: int) -> mx.array:
+    if isinstance(factor, np.ndarray):
+        return _upload_ri_factor(factor[start:end])
+    return factor if start == 0 and end == factor.shape[0] else factor[start:end]
+
+
 def _ri_coulomb_action(
-    b_ov: np.ndarray,
+    b_ov: np.ndarray | mx.array,
     x_mat: np.ndarray,
     *,
     backend: TDDFTBackend,
@@ -2239,8 +2248,6 @@ def _ri_coulomb_action(
         return np.zeros((n_occ, n_virt), dtype=np.float64)
 
     x_flat = np.ascontiguousarray(x_mat.ravel(), dtype=np.float64)
-    b_flat = b_ov.reshape(n_aux, n_dim)
-
     if backend == "mlx_fp32":
         p_blk = max(1, min(n_aux, _RI_CHUNK_CAP_BYTES // max(1, 4 * n_dim)))
         out = np.zeros(n_dim, dtype=np.float64)
@@ -2251,10 +2258,7 @@ def _ri_coulomb_action(
             )
             for p0 in range(0, n_aux, p_blk):
                 p1 = min(n_aux, p0 + p_blk)
-                b_s = mx.array(
-                    np.ascontiguousarray(b_flat[p0:p1], dtype=np.float32),
-                    dtype=mx.float32,
-                )
+                b_s = mx.reshape(_metal_ri_slab(b_ov, p0, p1), (p1 - p0, n_dim))
                 v_q = _gpu_gemm_fp32_nn(b_s, x_col)
                 v_q_t = mx.contiguous(mx.transpose(v_q))
                 coul = _gpu_gemm_fp32_nn(v_q_t, b_s)
@@ -2264,6 +2268,7 @@ def _ri_coulomb_action(
             del x_col
         return out.reshape(n_occ, n_virt)
 
+    b_flat = b_ov.reshape(n_aux, n_dim)
     p_blk = max(1, min(n_aux, _RI_CHUNK_CAP_BYTES // max(1, 8 * n_dim)))
     out = np.zeros(n_dim, dtype=np.float64)
     for p0 in range(0, n_aux, p_blk):
@@ -2275,8 +2280,8 @@ def _ri_coulomb_action(
 
 
 def _ri_exchange_k1_action(
-    b_oo: np.ndarray,
-    b_vv: np.ndarray,
+    b_oo: np.ndarray | mx.array,
+    b_vv: np.ndarray | mx.array,
     x_mat: np.ndarray,
     *,
     backend: TDDFTBackend,
@@ -2297,14 +2302,8 @@ def _ri_exchange_k1_action(
             for p0 in range(0, n_aux, p_blk):
                 p1 = min(n_aux, p0 + p_blk)
                 bp = p1 - p0
-                boo_s = mx.array(
-                    np.ascontiguousarray(b_oo[p0:p1], dtype=np.float32),
-                    dtype=mx.float32,
-                )
-                bvv_s = mx.array(
-                    np.ascontiguousarray(b_vv[p0:p1], dtype=np.float32),
-                    dtype=mx.float32,
-                )
+                boo_s = _metal_ri_slab(b_oo, p0, p1)
+                bvv_s = _metal_ri_slab(b_vv, p0, p1)
                 t_2d = _gpu_gemm_fp32_nn(mx.reshape(boo_s, (bp * n_occ, n_occ)), x_gpu)
                 t_i_pb = mx.reshape(
                     mx.contiguous(mx.transpose(mx.reshape(t_2d, (bp, n_occ, n_virt)), (1, 0, 2))),
@@ -2333,7 +2332,7 @@ def _ri_exchange_k1_action(
 
 
 def _ri_exchange_k2_action(
-    b_ov: np.ndarray,
+    b_ov: np.ndarray | mx.array,
     x_mat: np.ndarray,
     *,
     backend: TDDFTBackend,
@@ -2353,10 +2352,7 @@ def _ri_exchange_k2_action(
             for p0 in range(0, n_aux, p_blk):
                 p1 = min(n_aux, p0 + p_blk)
                 bp = p1 - p0
-                bov_2d = mx.array(
-                    np.ascontiguousarray(b_ov[p0:p1].reshape(bp * n_occ, n_virt), dtype=np.float32),
-                    dtype=mx.float32,
-                )
+                bov_2d = mx.reshape(_metal_ri_slab(b_ov, p0, p1), (bp * n_occ, n_virt))
                 w_pij = mx.reshape(_gpu_gemm_fp32_nt(bov_2d, x_gpu), (bp, n_occ, n_occ))
                 w_i_pj = mx.reshape(
                     mx.contiguous(mx.transpose(w_pij, (1, 0, 2))),
@@ -3658,6 +3654,10 @@ def run_ri_tda(
         _, k1_lr_d = _ri_diag_j_and_k1(b_lr_oo, None, b_lr_vv)
         diag -= beta_lr * k1_lr_d
     diag_flat = np.ascontiguousarray(diag.ravel(), dtype=np.float64)
+    if resolved_backend == "mlx_fp32":
+        b_ov, b_oo, b_vv, b_lr_oo, b_lr_vv = _prepare_metal_ri_factors(
+            b_ov, b_oo, b_vv, b_lr_oo, b_lr_vv
+        )
 
     xc_kernel = (
         _RKSGridKernel(
@@ -3992,6 +3992,8 @@ def run_ri_tddft(
         if is_singlet and b_ov is not None:
             diag_p += 4.0 * np.einsum("pia,pia->ia", b_ov, b_ov)
         omega_diag = np.ascontiguousarray(d_flat * diag_p.ravel(), dtype=np.float64)
+        if resolved_backend == "mlx_fp32" and b_ov is not None:
+            (b_ov,) = _prepare_metal_ri_factors(b_ov)
 
         def omega_matvec(vec: np.ndarray) -> np.ndarray:
             return d_half * matvec_plus(d_half * vec)
@@ -4030,6 +4032,10 @@ def run_ri_tddft(
             j_lr, k1_lr_d = _ri_diag_j_and_k1(b_lr_oo, b_lr_ov, b_lr_vv)
             diag_p -= beta_lr * (k1_lr_d + j_lr)
             diag_m -= beta_lr * (k1_lr_d - j_lr)
+        if resolved_backend == "mlx_fp32":
+            b_ov, b_oo, b_vv, b_lr_ov, b_lr_oo, b_lr_vv = _prepare_metal_ri_factors(
+                b_ov, b_oo, b_vv, b_lr_ov, b_lr_oo, b_lr_vv
+            )
 
         def matvec_minus(vec: np.ndarray) -> np.ndarray:
             x_mat = vec.reshape(n_occ_act, n_virt)
@@ -4361,6 +4367,14 @@ def run_ri_utda(
             db -= beta_lr * k1_lr_db
         diag_parts.append(db.ravel())
     diag_flat = np.ascontiguousarray(np.concatenate(diag_parts), dtype=np.float64)
+    if resolved_backend == "mlx_fp32":
+        (
+            bov_a, bov_b, boo_a, bvv_a, boo_b, bvv_b,
+            b_lr_oo_a, b_lr_vv_a, b_lr_oo_b, b_lr_vv_b,
+        ) = _prepare_metal_ri_factors(
+            bov_a, bov_b, boo_a, bvv_a, boo_b, bvv_b,
+            b_lr_oo_a, b_lr_vv_a, b_lr_oo_b, b_lr_vv_b,
+        )
 
     xc_kernel = (
         _UKSGridKernel(
@@ -4405,22 +4419,12 @@ def run_ri_utda(
                     p1 = min(n_aux, p0 + p_blk)
                     bp = p1 - p0
                     ba_s = (
-                        mx.array(
-                            np.ascontiguousarray(
-                                bov_a[p0:p1].reshape(bp, na1), dtype=np.float32
-                            ),
-                            dtype=mx.float32,
-                        )
+                        mx.reshape(_metal_ri_slab(bov_a, p0, p1), (bp, na1))
                         if (na1 > 0 and bov_a is not None)
                         else None
                     )
                     bb_s = (
-                        mx.array(
-                            np.ascontiguousarray(
-                                bov_b[p0:p1].reshape(bp, nb1), dtype=np.float32
-                            ),
-                            dtype=mx.float32,
-                        )
+                        mx.reshape(_metal_ri_slab(bov_b, p0, p1), (bp, nb1))
                         if (nb1 > 0 and bov_b is not None)
                         else None
                     )
@@ -4810,6 +4814,10 @@ def run_ri_sftda(
         _, k1_lr_d = _ri_diag_j_and_k1(b_lr_oo_a, None, b_lr_vv_b)
         diag -= beta_lr * k1_lr_d
     diag_flat = np.ascontiguousarray(diag.ravel(), dtype=np.float64)
+    if resolved_backend == "mlx_fp32":
+        boo_a, bvv_b, b_lr_oo_a, b_lr_vv_b = _prepare_metal_ri_factors(
+            boo_a, bvv_b, b_lr_oo_a, b_lr_vv_b
+        )
 
     xc_kernel = (
         _SFGridKernel(
