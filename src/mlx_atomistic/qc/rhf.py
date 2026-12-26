@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Literal
 
 import mlx.core as mx
@@ -34,12 +34,13 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _require_optional_eri_precision,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
-from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
+from mlx_atomistic.qc.integrals import RIIntegrals, _scf_eri_precision, build_ri_integrals
 from mlx_atomistic.qc.molecule import MolecularSystem
 
 RHFBackend = Literal["auto", "cpu", "ozaki", "mlx_fp32"]
@@ -217,6 +218,8 @@ class RHFResult:
             one-electron overlap, kinetic, and nuclear attraction matrices.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
             propagated from the SCF `RIIntegrals` container.
+        eri_precision: Effective three-center SCF integral precision, independent
+            of the Fock backend. ``None`` means the precision is unknown.
     """
 
     converged: bool
@@ -241,6 +244,25 @@ class RHFResult:
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
+
+    def __post_init__(self) -> None:
+        _require_optional_eri_precision(self.eri_precision)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare arrays by value and retain all SCF provenance in equality."""
+        if not isinstance(other, RHFResult):
+            return NotImplemented
+        for field in fields(self):
+            left, right = getattr(self, field.name), getattr(other, field.name)
+            if left is right:
+                continue
+            if isinstance(left, np.ndarray):
+                if not np.array_equal(left, right):
+                    return False
+            elif left != right:
+                return False
+        return True
 
 
 def _build_exchange_half(
@@ -1127,6 +1149,7 @@ def run_rhf(
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=eri_s_tol,
+        eri_precision=_scf_eri_precision(integrals),
     )
 
 

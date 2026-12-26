@@ -35,6 +35,7 @@ from mlx_atomistic.qc._gto_kernels import (
 )
 from mlx_atomistic.qc._mp2_metal import _max_abs_without_copy, contract_ri_b_metal
 from mlx_atomistic.qc._validation import (
+    _require_optional_eri_precision,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     compute_basis_fingerprint,
@@ -604,6 +605,14 @@ def _add_point_charges(
     return nuclear, energy
 
 
+def _scf_eri_precision(integrals: RIIntegrals) -> Literal["fp64", "fp32"] | None:
+    """Report only the precision of the SCF factor, including mixed MP2 builds."""
+    precision = getattr(integrals, "eri_precision", None)
+    if precision == "fp32" and integrals.b_tensor_mp2 is not None:
+        return integrals.eri_precision_scf
+    return precision
+
+
 @dataclass(frozen=True)
 class RIIntegrals:
     """One-electron and three-center RI integrals in float64 atomic units.
@@ -626,9 +635,8 @@ class RIIntegrals:
             ``(n_aux_mp2, n_ao, n_ao)``.
         point_charges: Optional `PointChargeField` already embedded in
             ``nuclear`` and ``nuclear_repulsion_energy``.
-        eri_precision: Precision used when evaluating the three-center ERIs
-            that formed ``b_tensor`` (``"fp64"`` or ``"fp32"``). Defaults to
-            ``"fp64"``.
+        eri_precision: ``"fp32"`` if any three-center ERIs were evaluated in
+            float32, including a separate MP2 build. Defaults to ``"fp64"``.
         geometry_fingerprint: Optional SHA-256 fingerprint binding nuclear
             species and coordinates in Bohr.
         basis_fingerprint: Optional SHA-256 fingerprint binding the orbital
@@ -649,6 +657,9 @@ class RIIntegrals:
         eri_schwarz_tol_mp2: Optional applied Cauchy-Schwarz screening
             threshold for separate MP2 three-center ERIs when ``b_tensor_mp2``
             is populated.
+        eri_precision_scf: Precision specific to the SCF three-center ERIs
+            when MP2 uses a separate factor. An older split build marked
+            ``"fp32"`` can have unknown SCF precision.
     """
 
     overlap: np.ndarray
@@ -669,6 +680,7 @@ class RIIntegrals:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     eri_schwarz_tol_mp2: float | None = None
+    eri_precision_scf: Literal["fp64", "fp32"] | None = field(default=None, kw_only=True)
     # Only a vacuum build establishes this identity. Replacing point_charges
     # on an embedded dataclass cannot remove the potential from its matrix.
     _vacuum_core_fingerprint: str | None = field(
@@ -684,9 +696,16 @@ class RIIntegrals:
                 f"got {type(self.point_charges).__name__}"
             )
             raise ValueError(msg)
-        if self.eri_precision not in ("fp64", "fp32"):
+        if not isinstance(self.eri_precision, str) or self.eri_precision not in ("fp64", "fp32"):
             msg = f"eri_precision must be 'fp64' or 'fp32', got {self.eri_precision!r}"
             raise ValueError(msg)
+        _require_optional_eri_precision(self.eri_precision_scf)
+        if (
+            self.eri_precision_scf is not None
+            and self.eri_precision_scf != self.eri_precision
+            and (self.b_tensor_mp2 is None or self.eri_precision == "fp64")
+        ):
+            raise ValueError("eri_precision_scf conflicts with eri_precision")
         overlap, kinetic, nuclear, e_nuc, n_elec = _validate_one_electron_and_scalars(
             self.overlap,
             self.kinetic,
@@ -902,7 +921,7 @@ class RIIntegrals:
                 f"got {type(point_charges).__name__}"
             )
             raise ValueError(msg)
-        if eri_precision not in ("fp64", "fp32"):
+        if not isinstance(eri_precision, str) or eri_precision not in ("fp64", "fp32"):
             msg = f"eri_precision must be 'fp64' or 'fp32', got {eri_precision!r}"
             raise ValueError(msg)
         eri_s_tol = _validate_optional_schwarz_tol(eri_schwarz_tol, "eri_schwarz_tol")
@@ -957,6 +976,8 @@ class RIIntegrals:
         object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
         object.__setattr__(instance, "point_charges", point_charges)
         object.__setattr__(instance, "eri_precision", eri_precision)
+        if b_tensor_mp2 is not None:
+            object.__setattr__(instance, "eri_precision_scf", eri_precision)
         object.__setattr__(instance, "geometry_fingerprint", None)
         object.__setattr__(instance, "basis_fingerprint", None)
         object.__setattr__(instance, "aux_basis_fingerprint", None)
@@ -1411,6 +1432,8 @@ def build_ri_integrals(
     object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
     object.__setattr__(instance, "point_charges", point_charges)
     object.__setattr__(instance, "eri_precision", actual_eri_precision)
+    if separate_mp2:
+        object.__setattr__(instance, "eri_precision_scf", "fp32" if scf_info.used_fp32 else "fp64")
     object.__setattr__(instance, "geometry_fingerprint", geom_fp)
     object.__setattr__(instance, "basis_fingerprint", basis_fp)
     object.__setattr__(instance, "aux_basis_fingerprint", aux_fp)

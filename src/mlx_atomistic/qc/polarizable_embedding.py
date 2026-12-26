@@ -39,6 +39,7 @@ from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
     _as_real_f64_contiguous,
+    _scf_eri_precision,
     _validate_basis_matches_system,
     build_ri_integrals,
 )
@@ -2121,6 +2122,7 @@ def run_polarizable_ri_rhf(
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
+        eri_precision=_scf_eri_precision(integrals),
     )
 
     mu_ro = np.ascontiguousarray(mu_ind, dtype=np.float64)

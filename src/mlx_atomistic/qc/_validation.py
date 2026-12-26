@@ -80,6 +80,12 @@ def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray, name: str) -> None
     hasher.update(payload)
 
 
+def _require_optional_eri_precision(value: object) -> None:
+    if value is not None and (not isinstance(value, str) or value not in ("fp64", "fp32")):
+        msg = f"eri_precision must be 'fp64', 'fp32', or None, got {value!r}"
+        raise ValueError(msg)
+
+
 def _validate_optional_fingerprint(value: object, name: str) -> str | None:
     if value is None:
         return None

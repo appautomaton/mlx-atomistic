@@ -140,8 +140,10 @@ def _canonicalize_unit_vector(vec: np.ndarray) -> np.ndarray:
 class OrbitalStabilityResult:
     """Result container for real RHF, ROHF or UHF orbital stability analysis.
 
-    All array fields are defensively copied, C-contiguous, and read-only
-    float64 arrays.
+    The verdict only applies to the specified real orbital rotations. A
+    converged search without negative curvature does not establish a global
+    ground state. All array fields are defensively copied, C-contiguous,
+    and read-only float64 arrays.
 
     Attributes:
         reference_kind: Electronic reference type, ``"rhf"``, ``"rohf"`` or
@@ -149,15 +151,17 @@ class OrbitalStabilityResult:
         stability_channel: Hessian channel evaluated, one of
             ``"rhf_internal_singlet"``, ``"rhf_to_uhf_triplet"``,
             ``"rohf_internal"``, or ``"uhf_internal"``.
-        lowest_eigenvalues: Read-only 1D float64 array of the lowest stability
-            Hessian eigenvalues in Hartree, sorted ascending. Empty when the
+        lowest_eigenvalues: Read-only 1D float64 array of stability Hessian
+            Ritz estimates in Hartree, sorted ascending. Empty when the
             occupied-virtual rotation space has zero dimension.
-        min_eigenvalue: Lowest stability Hessian eigenvalue in Hartree, or
+        min_eigenvalue: Lowest returned Ritz estimate in Hartree, or
             ``math.inf`` when the rotation space is empty.
-        is_stable: ``True`` when ``min_eigenvalue >= -stability_tol``.
-        unstable_rotation_vector: Read-only 1D float64 unit eigenvector for the
-            most negative stability mode when ``is_stable`` is ``False``, or
-            ``None`` when stable.
+        is_stable: ``True`` if the channel search converged without finding
+            instability, ``False`` for a demonstrated negative direction and
+            ``None`` when inconclusive. Use ``is False`` to test for instability.
+        unstable_rotation_vector: Read-only unit vector with negative curvature
+            when ``is_stable`` is ``False``, otherwise ``None``. The vector need
+            not be an eigenvector when the search did not converge.
         converged: Whether the eigensolver converged for all requested roots.
         iterations: Number of eigensolver iterations performed.
         max_residual: Maximum Euclidean eigenpair residual norm across all
@@ -168,11 +172,18 @@ class OrbitalStabilityResult:
     stability_channel: StabilityChannel
     lowest_eigenvalues: np.ndarray
     min_eigenvalue: float
-    is_stable: bool
+    is_stable: bool | None
     unstable_rotation_vector: np.ndarray | None
     converged: bool
     iterations: int
     max_residual: float
+
+    @property
+    def status(self) -> Literal["stable", "unstable", "inconclusive"]:
+        """Return the verdict for this channel alone."""
+        if self.is_stable is None:
+            return "inconclusive"
+        return "stable" if self.is_stable else "unstable"
 
     def __post_init__(self) -> None:
         if not isinstance(self.reference_kind, str) or self.reference_kind not in (
@@ -194,13 +205,21 @@ class OrbitalStabilityResult:
                 f"got {self.stability_channel!r}"
             )
             raise ValueError(msg)
+        if not self.stability_channel.startswith(self.reference_kind + "_"):
+            raise ValueError("stability_channel does not match reference_kind")
         evals = _freeze_1d_array(self.lowest_eigenvalues, "lowest_eigenvalues")
-        is_stable = _require_bool(self.is_stable, "is_stable")
+        is_stable = None if self.is_stable is None else _require_bool(self.is_stable, "is_stable")
         converged = _require_bool(self.converged, "converged")
+        if is_stable is True and not converged:
+            raise ValueError("a stable result requires a converged channel search")
+        if is_stable is None and converged:
+            raise ValueError("a converged channel search cannot be inconclusive")
         iterations = _require_nonneg_int(self.iterations, "iterations")
         max_residual = _require_nonneg_float(self.max_residual, "max_residual")
 
         if evals.size == 0:
+            if is_stable is not True:
+                raise ValueError("an empty rotation space has no unstable direction")
             if isinstance(self.min_eigenvalue, bool) or not isinstance(
                 self.min_eigenvalue, (int, float, np.number)
             ):
@@ -215,10 +234,12 @@ class OrbitalStabilityResult:
                 raise ValueError(msg)
         else:
             min_eval = _require_finite_real_scalar(self.min_eigenvalue, "min_eigenvalue")
+            if min_eval != evals[0] or np.any(evals[1:] < evals[:-1]):
+                raise ValueError("lowest_eigenvalues must be sorted and start at min_eigenvalue")
 
-        if is_stable:
+        if is_stable is not False:
             if self.unstable_rotation_vector is not None:
-                msg = "unstable_rotation_vector must be None when is_stable is True"
+                msg = "unstable_rotation_vector requires a demonstrated instability"
                 raise ValueError(msg)
             rot_vec: np.ndarray | None = None
         else:
@@ -226,8 +247,8 @@ class OrbitalStabilityResult:
                 msg = "unstable_rotation_vector must be provided when is_stable is False"
                 raise ValueError(msg)
             rot_vec = _freeze_1d_array(self.unstable_rotation_vector, "unstable_rotation_vector")
-            if rot_vec.size == 0:
-                msg = "unstable_rotation_vector must be nonempty when is_stable is False"
+            if min_eval >= 0.0 or not np.isclose(np.linalg.norm(rot_vec), 1.0):
+                msg = "instability requires negative curvature and a unit rotation vector"
                 raise ValueError(msg)
 
         object.__setattr__(self, "lowest_eigenvalues", evals)
@@ -512,16 +533,33 @@ def _solve_stability_channel(
         max_iter=max_iter,
     )
     max_residual = 0.0
+    negative_direction = None
+    lowest_curvature = -stability_tol
     for idx in range(k_roots):
         vec_k = evecs[:, idx]
-        res_k = matvec(vec_k) - float(evals[idx]) * vec_k
+        action = matvec(vec_k)
+        res_k = action - float(evals[idx]) * vec_k
         norm_k = float(np.linalg.norm(res_k))
-        if norm_k > max_residual:
-            max_residual = norm_k
+        if not np.isfinite(norm_k):
+            raise ValueError("non-finite orbital stability residual")
+        max_residual = max(max_residual, norm_k)
+        # A negative Rayleigh quotient witnesses an allowed descent direction
+        # even when Davidson exhausted its budget before resolving the root.
+        curvature = float(vec_k @ action) / float(vec_k @ vec_k)
+        if curvature < lowest_curvature:
+            lowest_curvature = curvature
+            negative_direction = vec_k
 
     min_eval = float(evals[0])
-    is_stable = bool(min_eval >= -stability_tol)
-    rot_vec = None if is_stable else _canonicalize_unit_vector(evecs[:, 0])
+    converged = converged and max_residual <= tol
+    # A sign disagreement at the threshold calls for a tighter solve.
+    if negative_direction is None and min_eval < -stability_tol:
+        converged = False
+    rot_vec = None
+    is_stable = True if converged else None
+    if negative_direction is not None:
+        is_stable = False
+        rot_vec = _canonicalize_unit_vector(negative_direction)
     return OrbitalStabilityResult(
         reference_kind=reference_kind,
         stability_channel=stability_channel,
@@ -647,8 +685,8 @@ def analyze_rhf_stability(
             ``3``.
         tol: Residual norm convergence tolerance for the Davidson eigensolver.
             Defaults to ``1e-7``.
-        stability_tol: Nonnegative threshold below zero marking an eigenvalue
-            unstable (``is_stable = min_eigenvalue >= -stability_tol``).
+        stability_tol: Negative curvature below ``-stability_tol`` establishes
+            an instability even if the eigensolver has not converged.
             Defaults to ``1e-5``.
         max_iter: Maximum number of Davidson iterations per channel. Defaults
             to ``200``.
@@ -931,8 +969,8 @@ def analyze_uhf_stability(
             ``3``.
         tol: Residual norm convergence tolerance for the Davidson eigensolver.
             Defaults to ``1e-7``.
-        stability_tol: Nonnegative threshold below zero marking an eigenvalue
-            unstable (``is_stable = min_eigenvalue >= -stability_tol``).
+        stability_tol: Negative curvature below ``-stability_tol`` establishes
+            an instability even if the eigensolver has not converged.
             Defaults to ``1e-5``.
         max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
 
