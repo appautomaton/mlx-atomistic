@@ -170,7 +170,10 @@ def solvate_and_ionize(
 
     Returns:
         New solvated and ionized periodic ``Structure`` with ``box_lengths``,
-        ``box_matrix``, and updated ``bonds``.
+        ``box_matrix``, and updated ``bonds``. The solvation metadata records
+        the requested salt concentration and actual ion counts separately.
+        Placement clearances include all original atoms, even retained waters
+        and ions. Distances refer to the centered structure before relaxation.
     """
 
     if water_model.strip().lower() != "tip3p":
@@ -305,9 +308,10 @@ def solvate_and_ionize(
     # Greedily replace distant waters with ions respecting solute and ion-ion clearances.
     rng = np.random.default_rng(seed)
     chosen_water_indices: list[int] = []
+    placements = []
     if n_ions_total > 0:
         oxy_wrapped = _wrap_periodic(waters[:, 0, :], lengths)
-        solute_dists, _ = solute_tree.query(oxy_wrapped)
+        solute_dists, nearest_input = solute_tree.query(oxy_wrapped)
 
         placed_positions: list[np.ndarray] = []
         used_water: set[int] = set()
@@ -341,6 +345,16 @@ def solvate_and_ionize(
                     continue
                 used_water.add(cand)
                 chosen_water_indices.append(cand)
+                placements.append(
+                    {
+                        "water_candidate_index": cand,
+                        "initial_position_angstrom": pos.tolist(),
+                        "nearest_input_atom_index": int(nearest_input[cand]),
+                        "nearest_input_atom_angstrom": float(solute_dists[cand]),
+                        "input_atom_cutoff_angstrom": float(sol_cut),
+                        "ion_cutoff_angstrom": float(ion_cut),
+                    }
+                )
                 placed_positions.append(pos)
 
     replaced_set = set(chosen_water_indices)
@@ -434,6 +448,8 @@ def solvate_and_ionize(
                 )
             )
             rid += 1
+        for placement, ion in zip(placements, ion_residues, strict=True):
+            placement.update(ion=ion.name, chain_id=ion.chain_id, residue_id=ion.resid)
         work.chains.append(Chain(chain_id=ion_cid, residues=ion_residues))
 
     work.box_lengths = lengths.copy()
@@ -441,10 +457,16 @@ def solvate_and_ionize(
     work.bonds = sorted(set(new_bonds))
     work.renumber_serials()
     work.metadata["solvation"] = {
+        "seed": int(seed) if isinstance(seed, (int, np.integer)) else None,
+        "ion_placements": placements,
+        "solute_translation_angstrom": center_shift.tolist(),
         "water_model": water_model,
         "added_waters": int(kept_waters.shape[0]),
         "added_positive_ions": n_pos_total,
         "added_negative_ions": n_neg_total,
+        "added_salt_units": n_salt_units,
+        "neutralizing_positive_ions": n_pos_neutral,
+        "neutralizing_negative_ions": n_neg_neutral,
         "positive_ion": pos_name,
         "negative_ion": neg_name,
         "ionic_strength_m": float(ionic_strength_m),
