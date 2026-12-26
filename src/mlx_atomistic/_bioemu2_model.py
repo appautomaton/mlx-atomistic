@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._bioemu2_weights import _OPM_HIDDEN_DIM
 from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
+from mlx_atomistic.core import _stricter_limit
 
 if TYPE_CHECKING:
     from mlx_atomistic._bioemu2_features import BioEmu2Features
@@ -65,6 +68,9 @@ _SCATTER_MEAN_EPS = 1e-6
 _CONTACT_CUTOFF_MIN = 4.0
 _CONTACT_CUTOFF_MAX = 20.0
 _PAIRMIXER_EVAL_INTERVAL = 8
+_TRUNK_ADMISSION = _admission.Workspace()
+_STATIC_ADMISSION = _admission.Workspace()
+_DENOISE_ADMISSION = _admission.Workspace()
 
 
 @dataclass(frozen=True)
@@ -1024,6 +1030,43 @@ def _dual_stream_coupling(
     return q + dq, a + ds
 
 
+def _atom_context_values(config: BioEmu2Config, atoms: int) -> int:
+    # Windowed atom-pair features and their linear projections.
+    queries = config.atoms_per_window_queries
+    windows = (atoms + queries - 1) // queries
+    return 4 * windows * queries * config.atoms_per_window_keys * config.atom_z
+
+
+def _denoise_values(config: BioEmu2Config, tokens: int, atoms: int) -> int:
+    # One denoising step's FP32 score, attention and stream workspace.
+    token_attention = tokens**2 * (4 * config.token_attention_heads + config.token_z)
+    atom_attention = atoms * config.atoms_per_window_keys * (4 * config.atom_attention_heads)
+    streams = 16 * (tokens * (config.a_s + config.token_s) + atoms * config.atom_s)
+    return token_attention + atom_attention + streams
+
+
+def _admit_sampling(
+    config: BioEmu2Config,
+    batch: int,
+    tokens: int,
+    atoms: int,
+    samples: int,
+    chunk: int,
+    steps: int,
+    records: int,
+    *,
+    chunk_noise: bool,
+) -> None:
+    workspace = batch * chunk * _denoise_values(config, tokens, atoms)
+    # Outputs, recorded coordinates and scores, and host stack/concatenation copies.
+    retained = 2 * batch * samples * atoms * 3 * (1 + 2 * records)
+    # An ensemble generates or copies full-chunk noise arrays up front.
+    noise = batch * chunk * steps * (3 * atoms + 7) if chunk_noise else 0
+    # One ensemble keeps its outputs while reusing the sampler workspace
+    # across chunks. A new call can coexist with an earlier returned result.
+    _admission.ensure_workspace(4 * (workspace + retained + noise + 8 * steps))
+
+
 def compute_trunk_embeddings(
     features: BioEmu2Features,
     weights: Mapping[str, mx.array],
@@ -1082,6 +1125,15 @@ def compute_trunk_embeddings(
             f"msa shape {tuple(msa.shape)} is incompatible with num_tokens={num_tokens} "
             f"and num_msa_tokens={config.num_msa_tokens}."
         )
+    batch, atoms = template_coords.shape[:2]
+    # Pair representation, MSA activations, the largest dense outer product,
+    # and independently windowed atom attention.
+    pair_channels = 16 * config.token_z + config.num_bins_distogram
+    if config.msa_blocks:
+        pair_channels += 2 * _OPM_HIDDEN_DIM**2
+    msa_values = msa.shape[1] * num_tokens * (8 * config.msa_s + config.num_msa_tokens)
+    trunk_values = num_tokens**2 * pair_channels + msa_values + _atom_context_values(config, atoms)
+    _TRUNK_ADMISSION.check(4 * batch * trunk_values)
     is_padded_atom = ~atom_pad_mask
     pair_mask = token_pad_mask[:, :, None] & token_pad_mask[:, None, :]
 
@@ -1285,6 +1337,10 @@ def compute_static_context(
             f"features token length ({int(token_pad_mask.shape[1])})."
         )
 
+    batch, atoms = template_coords.shape[:2]
+    tokens = token_pad_mask.shape[1]
+    static_values = 8 * tokens**2 * config.token_z + _atom_context_values(config, atoms)
+    _STATIC_ADMISSION.check(4 * batch * static_values)
     z_cond = _pairwise_conditioner(
         trunk.z_trunk, trunk.relative_position_encoding, weights, config
     )
@@ -1403,6 +1459,10 @@ def denoise_step(
             f"sigmas must have shape {expected_sigmas_shape}, got {tuple(sigmas.shape)}."
         )
 
+    if _static_features is None:
+        _DENOISE_ADMISSION.check(
+            4 * batch_base * int(multiplicity) * _denoise_values(config, num_tokens, num_atoms)
+        )
     coords_f = coords.astype(mx.float32)
     sigmas_f = sigmas.astype(mx.float32)
     c_in = _c_in(sigmas_f, config.sigma_data)[:, None, None]
@@ -1956,6 +2016,12 @@ def run_edm_sampler(
         frozenset(validated_record_steps) if validated_record_steps is not None else frozenset()
     )
 
+    batch, atoms = features.atom_mask.shape
+    tokens = features.token_pad_mask.shape[1]
+    _admit_sampling(
+        config, batch, tokens, atoms, num_samples, num_samples, num_steps, len(record_step_set),
+        chunk_noise=injected_noise is not None,
+    )
     static_features = _prepare_denoise_static_features(features, num_samples)
     batch_base = static_features.batch_base
     num_atoms = static_features.num_atoms
@@ -2245,6 +2311,7 @@ def _slice_or_draw_chunk_noise(
     return chunk_noise
 
 
+@_admission.workspace_scope()
 def sample_bioemu2_ensemble(
     features: BioEmu2Features,
     weights: Mapping[str, mx.array],
@@ -2273,7 +2340,7 @@ def sample_bioemu2_ensemble(
 
     Evaluates ``compute_trunk_embeddings`` and ``compute_static_context`` once
     (unless precomputed tensors are supplied), caps the MLX allocator cache
-    across the chunk loop with ``mx.set_cache_limit`` restored in ``finally``,
+    across the chunk loop without relaxing a tighter caller limit,
     and calls ``release_mlx_memory()`` after every chunk.
 
     Args:
@@ -2406,14 +2473,6 @@ def sample_bioemu2_ensemble(
             ),
         )
 
-    child_seeds = np.random.SeedSequence(seed).spawn(total_samples)
-    chunk_bounds: list[tuple[int, int]] = []
-    start = 0
-    while start < total_samples:
-        end = min(start + batch_size, total_samples)
-        chunk_bounds.append((start, end))
-        start = end
-
     # Validate injected noise shapes upfront before allocating trunk or chunk state.
     if injected_noise is not None:
         expected_shapes = {
@@ -2435,6 +2494,15 @@ def sample_bioemu2_ensemble(
                         f"injected_noise[{key!r}] expected shape {expected}, got {arr_shape}."
                     )
 
+    _admit_sampling(
+        config, batch_base, num_tokens, num_atoms, total_samples, min(batch_size, total_samples),
+        num_steps, len(validated_record_steps or ()), chunk_noise=True,
+    )
+    child_seeds = np.random.SeedSequence(seed).spawn(total_samples)
+    chunk_bounds = [
+        (start, min(start + batch_size, total_samples))
+        for start in range(0, total_samples, batch_size)
+    ]
     chunk_coords_list: list[np.ndarray] = []
     chunk_traj_coords: list[np.ndarray] = []
     chunk_traj_denoised: list[np.ndarray] = []
@@ -2445,8 +2513,7 @@ def sample_bioemu2_ensemble(
     all_step_active: list[int] = []
     overall_peak = 0
 
-    old_cache_limit = mx.set_cache_limit(cache_limit_bytes)
-    try:
+    with _stricter_limit(mx.set_cache_limit, cache_limit_bytes):
         if trunk is None:
             trunk_used = compute_trunk_embeddings(
                 features_for_run, weights, config, num_steps_recycle=num_recycles
@@ -2517,8 +2584,6 @@ def sample_bioemu2_ensemble(
             all_step_active.extend(diag.step_active_memory_bytes)
             del diag
             chunk_post_caches.append(int(release_mlx_memory()))
-    finally:
-        mx.set_cache_limit(old_cache_limit)
 
     if len(chunk_coords_list) == 1:
         concat_coords = chunk_coords_list[0]

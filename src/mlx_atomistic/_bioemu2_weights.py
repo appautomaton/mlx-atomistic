@@ -28,6 +28,8 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+
 BIOEMU2_CHECKPOINT_REPO = "microsoft/bioemu2"
 BIOEMU2_CHECKPOINT_REVISION = "dd4b0c1b69984b68edcb6200a544213be4d75242"
 BIOEMU2_CHECKPOINT_FILENAME = "checkpoint.ckpt"
@@ -1016,6 +1018,8 @@ def _load_checkpoint_impl(
             n_avg_off = _local_data_offset(fd, n_avg_info, n_avg_bytes, byte_size)
             (n_averaged,) = struct.unpack("<q", _pread_exact(fd, 8, n_avg_off))
 
+            # Reserve all retained MLX weights and the reusable host staging buffer.
+            _admission.admit(additional_bytes=sum(item[3] for item in plan) + max_tensor_bytes)
             buf = bytearray(max_tensor_bytes)
             weights: dict[str, mx.array] = {}
             for key, spec, info, nbytes in plan:

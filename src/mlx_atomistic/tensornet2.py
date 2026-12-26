@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._metal_precision import linear_fp32
 from mlx_atomistic.core import as_mx_array
 
@@ -19,6 +20,7 @@ DEFAULT_SUPPORTED_ELEMENTS: tuple[int, ...] = (1, 5, 6, 7, 8, 9, 14, 15, 16, 17,
 _COULOMB_HALF_HARTREE_BOHR_EV_A = 0.5 * 27.211386024367243 * 0.5291772105638411
 _INV_E = 0.36787944117144233
 _UNSET = object()
+_TENSORNET_ADMISSION = _admission.Workspace()
 
 # ZBL constants of the released RESP code. See _zbl_per_atom for the units.
 _ANGSTROM_TO_BOHR = 1.8897261258369282
@@ -1552,6 +1554,25 @@ def _prepare_inputs(
     return z_mx, pos_b, q_mx, mask_mx, z_np_b, mask_np_b, batched
 
 
+def _admit_inference(
+    config: TensorNet2Config, shape: tuple[int, ...], *, forces: bool = False
+) -> None:
+    """Estimate dense FP32 pair geometry and embedding and message workspaces."""
+    batch, atoms = shape[:2]
+    hidden = config.embedding_dimension
+    width = max(config.mp_dim, default=hidden)
+    edges = batch * atoms * atoms
+    # Symmetric tensor products carry nine components per channel. In a force
+    # evaluation, saved activations and their adjoints can span all layers.
+    geometry = 16 + config.num_rbf + 2 * config.q_dim
+    embedding = 24 * hidden
+    message = 18 * width
+    live_features = (
+        2 * (embedding + config.num_layers * message) if forces else max(embedding, message)
+    )
+    _TENSORNET_ADMISSION.check(4 * edges * (geometry + live_features))
+
+
 def tensornet2_energy(
     weights: TensorNet2Weights,
     config: TensorNet2Config,
@@ -1595,6 +1616,7 @@ def tensornet2_energy(
     z_mx, pos_b, q_mx, mask_mx, z_np_b, mask_np_b, batched = _prepare_inputs(
         config, atomic_numbers, positions, total_charge, atom_mask
     )
+    _admit_inference(config, pos_b.shape)
     e_int_b, charges_b = _forward_interaction_and_charges(
         weights, config, z_mx, pos_b, q_mx, mask_mx, eff_cutoff, eff_scale
     )
@@ -1688,6 +1710,8 @@ def tensornet2_energy_forces(
                 f"charge_cotangent must have one value for each atom, got {tuple(phi.shape)}"
             )
         phi = mx.stop_gradient(mx.where(mask_mx, phi if batched else phi[None], 0.0))
+
+    _admit_inference(config, pos_b.shape, forces=True)
 
     def _energy_sum_and_aux(pos: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array]]:
         e_mol, charges = _forward_interaction_and_charges(
@@ -1835,6 +1859,8 @@ class AceFFForceTerm:
         _ = pairs
         pos = self._validate_positions(positions, cell)
 
+        _admit_inference(self.config, (1, self._n_atoms), forces=True)
+
         def _energy_scalar(coords: mx.array) -> mx.array:
             e_mol, _ = _forward_interaction_and_charges(
                 self.weights,
@@ -1867,6 +1893,7 @@ class AceFFForceTerm:
         """
 
         pos = self._validate_positions(positions, cell)
+        _admit_inference(self.config, (1, self._n_atoms))
         e_mol, _ = _forward_interaction_and_charges(
             self.weights,
             self.config,
@@ -1895,6 +1922,7 @@ class AceFFForceTerm:
         """
 
         pos = self._validate_positions(positions, cell)
+        _admit_inference(self.config, (1, self._n_atoms))
         _, charges = _forward_interaction_and_charges(
             self.weights,
             self.config,

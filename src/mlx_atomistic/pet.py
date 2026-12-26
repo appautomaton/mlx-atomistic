@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic.core import Cell
 from mlx_atomistic.mlip_graph import (
@@ -342,6 +343,10 @@ class PETModel:
         self.solver = solver
         self.dtype = dtype
         self._energy_scale = weights.energy_scale
+        self._inference_admission = _admission.Workspace()
+        self._parameter_itemsize = 8 if dtype == mx.float64 else 4
+        parameters = sum(value.size for value in weights.arrays.values())
+        _admission.admit(additional_bytes=self._parameter_itemsize * parameters)
         self._arrays = {
             name: mx.array(value, dtype=dtype) for name, value in weights.arrays.items()
         }
@@ -417,11 +422,31 @@ class PETModel:
         energies, counts, _ = self._forward(species, graph, vectors, capacity)
         return energies, counts
 
+    def _admit_inference(self, atoms: int, candidates: int, capacity: int) -> None:
+        config = self.config
+        width = int(min(candidates, capacity)) + 1  # Attention includes the center.
+        # Cutoff and ranking scratch, multihead score and softmax, token
+        # projections and feed-forward activations. Allow saved activations
+        # across layers because atom_energies also supports differentiation.
+        cutoff = 32 * candidates
+        attention = 4 * config.num_heads * width**2
+        features = (8 * config.d_pet + 4 * config.d_feedforward) * width
+        depth = config.num_gnn_layers * config.num_attention_layers
+        self._inference_admission.check(
+            self._parameter_itemsize * atoms * (cutoff + depth * (attention + features))
+        )
+
     def _forward(
         self, species: mx.array, graph: CandidateGraph, vectors: mx.array, capacity: int | None
     ) -> tuple[mx.array, mx.array, int]:
         """Choose a width on first use or execute at a known width without a host read."""
         config, arrays = self.config, self._arrays
+        if capacity is None:
+            self._inference_admission.check(
+                self._parameter_itemsize * 32 * graph.neighbors.size
+            )
+        elif capacity > 0:
+            self._admit_inference(*graph.neighbors.shape, capacity)
         distance = _length(vectors) + _DISTANCE_OFFSET
         radius = self.atom_cutoffs(distance, graph.mask)
         pair_radius = 0.5 * (radius[:, None] + radius[graph.neighbors])
@@ -429,6 +454,7 @@ class PETModel:
         if capacity is None:
             counts = mx.sum(mx.stop_gradient(keep & graph.mask), axis=1)
             capacity = _kept_width(graph, counts, int(mx.max(counts).item()))
+            self._admit_inference(*graph.neighbors.shape, capacity)
         edges = pack_edges(graph, keep, capacity)
 
         taper = _taper(edges.gather(distance), edges.gather(pair_radius), config.cutoff_width)

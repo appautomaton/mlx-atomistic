@@ -671,18 +671,22 @@ def test_pbc_triclinic_antisymmetry_chunked_angular_chan_variance_and_cache_rest
     np.testing.assert_allclose(s1, s_all, atol=1e-6)
 
     # Metal cache limit restored in finally even when body raises an exception.
-    calls: list[int] = []
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mlip_train_mod, "_bounded_metal_limit_bytes", lambda **kw: 1_000_000_000)
 
     def fake_set_cache_limit(val: int) -> int:
-        calls.append(val)
-        return 777_000_000
+        nonlocal limit
+        previous, limit = limit, val
+        return previous
 
     monkeypatch.setattr(mx, "set_cache_limit", fake_set_cache_limit)
-    with pytest.raises(RuntimeError, match="boom"), mlip_train_mod._bounded_metal_cache():
-        raise RuntimeError("boom")
-    assert len(calls) == 2 and calls[-1] == 777_000_000
+    for caller in (0, 777_000_000, 2_000_000_000):
+        limit = caller
+        with pytest.raises(RuntimeError, match="boom"), mlip_train_mod._bounded_metal_cache():
+            assert limit == min(caller, 1_000_000_000)
+            raise RuntimeError("boom")
+        assert limit == caller
 
 
 def test_contract_validation_unsupported_species_and_corrupt_safetensors(tmp_path):

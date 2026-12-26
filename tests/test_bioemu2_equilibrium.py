@@ -416,6 +416,7 @@ def test_sample_bioemu2_ensemble_single_trunk_cache_restore_and_chunk_parity(
     orig_release = bioemu2_model.release_mlx_memory
 
     def counted_trunk(*args: Any, **kwargs: Any) -> Any:
+        assert active_limit == min(prior_limit, target_limit)
         counters["trunk"] += 1
         return orig_trunk(*args, **kwargs)
 
@@ -431,14 +432,12 @@ def test_sample_bioemu2_ensemble_single_trunk_cache_restore_and_chunk_parity(
     monkeypatch.setattr(bioemu2_model, "compute_static_context", counted_static)
     monkeypatch.setattr(bioemu2_model, "release_mlx_memory", counted_release)
 
-    cache_calls: list[int] = []
-    orig_set_limit = mx.set_cache_limit
-    prior_limit = orig_set_limit(64 * 1024 * 1024)
-    orig_set_limit(prior_limit)
+    active_limit = prior_limit = 64 * 1024 * 1024
 
     def tracked_set_cache_limit(limit: int) -> int:
-        cache_calls.append(limit)
-        return orig_set_limit(limit)
+        nonlocal active_limit
+        old, active_limit = active_limit, limit
+        return old
 
     monkeypatch.setattr(mx, "set_cache_limit", tracked_set_cache_limit)
 
@@ -462,12 +461,13 @@ def test_sample_bioemu2_ensemble_single_trunk_cache_restore_and_chunk_parity(
     assert len(res.chunk_peak_mlx_memory_bytes) == 3
     assert len(res.chunk_post_release_cache_bytes) == 3
     assert len(res.step_active_memory_bytes) == 9
-    assert cache_calls == [target_limit, prior_limit]
+    assert active_limit == prior_limit
 
-    # Verify cache limit is restored even when sampling raises inside the loop.
-    cache_calls.clear()
+    # A caller with caching disabled keeps it disabled, even on failure.
+    active_limit = prior_limit = 0
 
     def failing_sampler(*args: Any, **kwargs: Any) -> Any:
+        assert active_limit == 0
         raise RuntimeError("injected sampler failure")
 
     monkeypatch.setattr(bioemu2_model, "run_edm_sampler", failing_sampler)
@@ -483,7 +483,7 @@ def test_sample_bioemu2_ensemble_single_trunk_cache_restore_and_chunk_parity(
             num_recycles=0,
             cache_limit_bytes=target_limit,
         )
-    assert cache_calls == [target_limit, prior_limit]
+    assert active_limit == prior_limit
 
 
 def test_sample_bioemu2_ensemble_chunked_vs_unchunked_identical_on_shared_noise() -> None:

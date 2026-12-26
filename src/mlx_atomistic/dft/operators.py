@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic.dft._memory import _dense_hamiltonian_bytes
 from mlx_atomistic.dft.fft import fft3, ifft3
 from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
 from mlx_atomistic.dft.nonlocal_pseudopotential import NonlocalPseudopotentialOperator
@@ -359,6 +361,10 @@ class DenseHamiltonianReference:
             The Hermitized dense Hamiltonian, shape ``(grid.size, grid.size)``.
         """
 
+        _admission.admit(additional_bytes=_dense_hamiltonian_bytes(self.operator.grid.size))
+        return self._matrix()
+
+    def _matrix(self) -> np.ndarray:
         size = self.operator.grid.size
         columns = []
         for index in range(size):
@@ -400,7 +406,11 @@ class DenseHamiltonianReference:
         if n_orbitals > self.operator.grid.size:
             msg = "n_orbitals cannot exceed the real-space grid size"
             raise ValueError(msg)
-        matrix = self.matrix()
+        _admission.admit(additional_bytes=_dense_hamiltonian_bytes(self.operator.grid.size))
+        return self._diagonalize(n_orbitals)
+
+    def _diagonalize(self, n_orbitals: int) -> DiagonalizationResult:
+        matrix = self._matrix()
         values, vectors = np.linalg.eigh(matrix)
         orbitals = vectors[:, :n_orbitals].T.reshape((n_orbitals, *self.operator.grid.shape))
         orbitals = _orthonormalize_numpy(orbitals, self.operator.grid)
@@ -535,8 +545,28 @@ class DavidsonDiagonalizer:
                 above).
         """
 
+        grid_size = operator.grid.size
+        if n_orbitals <= 0:
+            raise ValueError("n_orbitals must be positive")
+        if n_orbitals > grid_size:
+            raise ValueError("n_orbitals cannot exceed the real-space grid size")
+        workspace_bytes = (
+            _dense_hamiltonian_bytes(grid_size)
+            if grid_size <= self.config.dense_fallback_size
+            else grid_size * 6 * 8 * int(n_orbitals)
+        )
+        _admission.admit(additional_bytes=workspace_bytes)
+        return self._solve(operator, n_orbitals=n_orbitals, initial_orbitals=initial_orbitals)
+
+    def _solve(
+        self,
+        operator: KohnShamOperator,
+        *,
+        n_orbitals: int,
+        initial_orbitals: mx.array | None,
+    ) -> DiagonalizationResult:
         if operator.grid.size <= self.config.dense_fallback_size:
-            result = DenseHamiltonianReference(operator).diagonalize(n_orbitals)
+            result = DenseHamiltonianReference(operator)._diagonalize(n_orbitals)
             return DiagonalizationResult(
                 eigenvalues=result.eigenvalues,
                 orbitals=result.orbitals,
