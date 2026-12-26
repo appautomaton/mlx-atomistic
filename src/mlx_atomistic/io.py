@@ -329,6 +329,26 @@ def write_xyz(
     Path(path).write_text("\n".join(lines) + "\n")
 
 
+def _diagnostic_arrays(result) -> dict[str, np.ndarray]:
+    """Build each array once, allocating missing axes only when needed."""
+    total = np.asarray(result.total_energy)
+    steps = getattr(result, "diagnostic_steps", None)
+    times = getattr(result, "diagnostic_time", None)
+    error = getattr(result, "constraint_max_error", None)
+    return {
+        "total_energy": total,
+        "diagnostic_steps": (
+            np.arange(len(total), dtype=np.int32) if steps is None else np.asarray(steps)
+        ),
+        "diagnostic_time": (
+            np.arange(len(total), dtype=np.float32) if times is None else np.asarray(times)
+        ),
+        "constraint_max_error": (
+            _broadcast_np_zeros(len(total)) if error is None else np.asarray(error)
+        ),
+    }
+
+
 def save_npz_trajectory(
     path: str | Path | BinaryIO,
     result,
@@ -352,29 +372,12 @@ def save_npz_trajectory(
         "sampled_velocities": np.asarray(result.sampled_velocities),
         "sampled_steps": np.asarray(result.sampled_steps),
         "sampled_time": np.asarray(result.sampled_time),
-        "diagnostic_steps": np.asarray(
-            getattr(
-                result,
-                "diagnostic_steps",
-                np.arange(len(np.asarray(result.total_energy)), dtype=np.int32),
-            )
-        ),
-        "diagnostic_time": np.asarray(
-            getattr(
-                result,
-                "diagnostic_time",
-                np.arange(len(np.asarray(result.total_energy)), dtype=np.float32),
-            )
-        ),
+        **_diagnostic_arrays(result),
         "potential_energy": np.asarray(result.potential_energy),
         "kinetic_energy": np.asarray(result.kinetic_energy),
-        "total_energy": np.asarray(result.total_energy),
         "temperature": np.asarray(result.temperature),
         "pair_count": np.asarray(result.pair_count),
         "rebuild_count": np.asarray(result.rebuild_count),
-        "constraint_max_error": np.asarray(
-            getattr(result, "constraint_max_error", np.zeros_like(np.asarray(result.total_energy)))
-        ),
         "symbols": np.asarray([] if symbols is None else list(symbols), dtype=str),
         "cell": _cell_payload(cell),
         "metadata_json": _encode_npz_json(metadata),
@@ -437,8 +440,8 @@ def trajectory_record_from_result(
             would return for the same run.
     """
 
-    total_energy_np = np.asarray(result.total_energy)
-    diag_count = int(total_energy_np.shape[0])
+    diagnostics = _diagnostic_arrays(result)
+    diag_count = len(diagnostics["total_energy"])
     virial_flag = getattr(result, "virial_measured", None)
     pressure_flag = getattr(result, "pressure_measured", None)
     raw_virial = None if virial_flag is False else getattr(result, "virial_tensor", None)
@@ -451,23 +454,9 @@ def trajectory_record_from_result(
         sampled_velocities=np.asarray(result.sampled_velocities),
         sampled_steps=np.asarray(result.sampled_steps),
         sampled_time=np.asarray(result.sampled_time),
-        diagnostic_steps=np.asarray(
-            getattr(
-                result,
-                "diagnostic_steps",
-                np.arange(diag_count, dtype=np.int32),
-            )
-        ),
-        diagnostic_time=np.asarray(
-            getattr(
-                result,
-                "diagnostic_time",
-                np.arange(diag_count, dtype=np.float32),
-            )
-        ),
+        **diagnostics,
         potential_energy=np.asarray(result.potential_energy),
         kinetic_energy=np.asarray(result.kinetic_energy),
-        total_energy=total_energy_np,
         potential_energy_by_term={
             name: np.asarray(values)
             for name, values in getattr(result, "potential_energy_by_term", {}).items()
@@ -475,9 +464,6 @@ def trajectory_record_from_result(
         temperature=np.asarray(result.temperature),
         pair_count=np.asarray(result.pair_count),
         rebuild_count=np.asarray(result.rebuild_count),
-        constraint_max_error=np.asarray(
-            getattr(result, "constraint_max_error", _broadcast_np_zeros(diag_count))
-        ),
         symbols=tuple() if symbols is None else tuple(str(item) for item in symbols),
         cell=None if cell is None else _cell_payload(cell),
         metadata=dict(metadata or {}),
@@ -520,7 +506,9 @@ def load_npz_trajectory(path: str | Path | BinaryIO) -> TrajectoryRecord:
         sampled_positions = np.asarray(data["sampled_positions"])
         symbols = tuple(str(item) for item in data["symbols"].tolist())
         metadata = _decode_npz_json(data["metadata_json"])
-        diagnostic_steps, diagnostic_time = _load_diagnostic_axis(data, metadata)
+        total_energy = np.asarray(data["total_energy"])
+        count = len(total_energy)
+        diagnostic_steps, diagnostic_time = _load_diagnostic_axis(data, metadata, count)
         return TrajectoryRecord(
             sampled_positions=sampled_positions,
             sampled_velocities=np.asarray(data["sampled_velocities"]),
@@ -530,7 +518,7 @@ def load_npz_trajectory(path: str | Path | BinaryIO) -> TrajectoryRecord:
             diagnostic_time=diagnostic_time,
             potential_energy=np.asarray(data["potential_energy"]),
             kinetic_energy=np.asarray(data["kinetic_energy"]),
-            total_energy=np.asarray(data["total_energy"]),
+            total_energy=total_energy,
             potential_energy_by_term=terms,
             temperature=np.asarray(data["temperature"]),
             pair_count=np.asarray(data["pair_count"]),
@@ -539,9 +527,9 @@ def load_npz_trajectory(path: str | Path | BinaryIO) -> TrajectoryRecord:
             symbols=symbols,
             cell=None if cell_data.size == 0 else cell_data,
             metadata=metadata,
-            virial_tensor=_load_diagnostic_tensor(data, "virial_tensor"),
-            pressure_tensor=_load_diagnostic_tensor(data, "pressure_tensor"),
-            pressure=_load_diagnostic_scalar(data, "pressure"),
+            virial_tensor=_load_diagnostic(data, "virial_tensor", count, 3, 3),
+            pressure_tensor=_load_diagnostic(data, "pressure_tensor", count, 3, 3),
+            pressure=_load_diagnostic(data, "pressure", count),
             cell_history=_load_cell_history(
                 data,
                 cell_data=cell_data,
@@ -817,11 +805,13 @@ def _atomic_binary_writer(path: Path) -> Iterator[BinaryIO]:
             tmp_path.unlink(missing_ok=True)
 
 
-def _load_diagnostic_axis(data, metadata: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def _load_diagnostic_axis(
+    data, metadata: dict[str, Any], count: int
+) -> tuple[np.ndarray, np.ndarray]:
     if "diagnostic_steps" in data.files:
         diagnostic_steps = np.asarray(data["diagnostic_steps"])
     else:
-        diagnostic_steps = np.arange(len(np.asarray(data["total_energy"])), dtype=np.int32)
+        diagnostic_steps = np.arange(count, dtype=np.int32)
     if "diagnostic_time" in data.files:
         diagnostic_time = np.asarray(data["diagnostic_time"])
     else:
@@ -830,28 +820,10 @@ def _load_diagnostic_axis(data, metadata: dict[str, Any]) -> tuple[np.ndarray, n
     return diagnostic_steps, diagnostic_time
 
 
-def _zero_diagnostic_tensor(result) -> np.ndarray:
-    count = len(np.asarray(result.total_energy))
-    return _broadcast_np_zeros(count, 3, 3)
-
-
-def _zero_diagnostic_scalar(result) -> np.ndarray:
-    count = len(np.asarray(result.total_energy))
-    return _broadcast_np_zeros(count)
-
-
-def _load_diagnostic_tensor(data, name: str) -> np.ndarray:
+def _load_diagnostic(data, name: str, count: int, *shape: int) -> np.ndarray:
     if name in data.files:
         return np.asarray(data[name])
-    count = len(np.asarray(data["total_energy"]))
-    return _broadcast_np_zeros(count, 3, 3)
-
-
-def _load_diagnostic_scalar(data, name: str) -> np.ndarray:
-    if name in data.files:
-        return np.asarray(data[name])
-    count = len(np.asarray(data["total_energy"]))
-    return _broadcast_np_zeros(count)
+    return _broadcast_np_zeros(count, *shape)
 
 
 def restart_state_from_trajectory(

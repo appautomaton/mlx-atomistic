@@ -292,3 +292,32 @@ def test_checkpoint_accepts_exact_size_and_rejects_one_byte_less():
     stream.seek(0)
     loaded = load_simulation_checkpoint(stream)
     np.testing.assert_array_equal(loaded.prng_key, sim.checkpoint().prng_key)
+
+
+def test_sparse_record_decompresses_each_array_once(monkeypatch):
+    from collections import Counter
+
+    from mlx_atomistic.io import save_npz_trajectory
+    from mlx_atomistic.lj import LennardJonesPotential
+    from mlx_atomistic.md import SimulationConfig, simulate_nve
+
+    result = simulate_nve(
+        np.array([[0, 0, 0], [1.25, 0, 0]], dtype=np.float32),
+        np.zeros((2, 3), dtype=np.float32),
+        force_terms=LennardJonesPotential(cutoff=None),
+        config=SimulationConfig(steps=3, sample_interval=1, pressure_diagnostics=False),
+    )
+    stream = io.BytesIO()
+    save_npz_trajectory(stream, result)
+    stream.seek(0)
+    reads = Counter()
+    original = np.lib.npyio.NpzFile.__getitem__
+
+    def get(self, key):
+        reads[key] += 1
+        return original(self, key)
+
+    monkeypatch.setattr(np.lib.npyio.NpzFile, "__getitem__", get)
+    record = load_npz_trajectory(stream)
+    assert not record.pressure_measured and not record.virial_measured
+    assert reads["total_energy"] == 1 and max(reads.values()) == 1
