@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import numpy as np
 
@@ -26,6 +26,7 @@ class _TopologyMetadata(Protocol):
 class _TopologyArrays(Protocol):
     """Structural input so viewer code never imports the preparation layer."""
 
+    positions: np.ndarray
     symbols: np.ndarray
     atom_names: np.ndarray
     atom_types: np.ndarray
@@ -46,6 +47,48 @@ class _TopologyArrays(Protocol):
     def metadata(self) -> _TopologyMetadata: ...
 
     def validate(self) -> None: ...
+
+
+class _FrameTopology(NamedTuple):
+    """Real-atom topology in the order used by trajectory frames."""
+
+    positions: np.ndarray
+    symbols: np.ndarray
+    atom_names: np.ndarray
+    atom_types: np.ndarray
+    masses: np.ndarray
+    charges: np.ndarray
+    chain_ids: np.ndarray
+    residue_names: np.ndarray
+    residue_ids: np.ndarray
+    ligand_mask: np.ndarray
+    bonds: np.ndarray
+
+    @property
+    def atom_count(self) -> int:
+        return len(self.symbols)
+
+
+def _frame_topology(prepared: _TopologyArrays) -> _TopologyArrays | _FrameTopology:
+    """Drop massless sites and remap bonds without altering the prepared input."""
+    prepared.validate()
+    parents = getattr(prepared, "virtual_site_parent_atoms", None)
+    if parents is None or not len(parents):
+        return prepared
+    from mlx_atomistic.artifacts import _virtual_site_layout
+
+    layout = _virtual_site_layout(vars(prepared))
+    real_count = prepared.atom_count - len(parents)
+    real = layout["permutation"][:real_count]
+    bonds = layout["inverse"][prepared.bonds]
+    return _FrameTopology(
+        **{
+            field: getattr(prepared, field)[real]
+            for field in _FrameTopology._fields
+            if field != "bonds"
+        },
+        bonds=bonds[np.all(bonds < real_count, axis=1)],
+    )
 
 
 class _SampledFrames(Protocol):
@@ -94,10 +137,11 @@ def load_mdanalysis_universe(
     return mda.Universe(str(topology_path), str(trajectory_path), **kwargs)
 
 
-def _topology_starts(prepared: _TopologyArrays) -> tuple[np.ndarray, np.ndarray]:
+def _topology_starts(
+    prepared: _TopologyArrays | _FrameTopology,
+) -> tuple[np.ndarray, np.ndarray]:
     """Mark contiguous chains and residues without sorting or merging reused IDs."""
 
-    prepared.validate()
     chain = np.r_[True, prepared.chain_ids[1:] != prepared.chain_ids[:-1]]
     residue = chain.copy()
     residue[1:] |= prepared.residue_ids[1:] != prepared.residue_ids[:-1]
@@ -106,6 +150,7 @@ def _topology_starts(prepared: _TopologyArrays) -> tuple[np.ndarray, np.ndarray]
 
 
 def _mdanalysis_topology(mda, prepared: _TopologyArrays):
+    prepared = _frame_topology(prepared)
     chain, residue = _topology_starts(prepared)
     universe = mda.Universe.empty(
         prepared.atom_count,
@@ -137,6 +182,7 @@ def mdtraj_topology_from_prepared(prepared: _TopologyArrays):
     """Build an MDTraj topology in prepared atom order, including the explicit bonds."""
 
     md = _import_mdtraj()
+    prepared = _frame_topology(prepared)
     chain_start, residue_start = _topology_starts(prepared)
     topology = md.Topology()
     for i, symbol in enumerate(prepared.symbols):
@@ -314,8 +360,12 @@ def _record_arrays(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     units = {}
     if not isinstance(topology, (str, PathLike)):
-        if record.symbols and tuple(topology.symbols) != record.symbols:
-            raise ValueError("prepared system symbols do not match trajectory symbols")
+        if record.symbols:
+            symbols = topology.symbols
+            if len(symbols) != len(record.symbols):
+                symbols = _frame_topology(topology).symbols
+            if tuple(symbols) != record.symbols:
+                raise ValueError("prepared system symbols do not match trajectory symbols")
         units = topology.metadata.units
     cell = record.cell
     if record.cell_history is not None and record.cell_history.size:
@@ -363,11 +413,11 @@ class _StreamingXTCReporter:
 
     _needs_energy_by_term = False
 
-    def __init__(self, path: str | Path, prepared: _TopologyArrays):
+    def __init__(self, path: str | Path, prepared: _TopologyArrays, *, n_atoms: int):
         self._writer = _import_mdtraj().formats.XTCTrajectoryFile
         self._path = Path(path)
         self._scale = np.float32(_angstrom_scale(prepared.metadata.units) / 10.0)
-        self._xyz = np.empty((1, prepared.atom_count, 3), dtype=np.float32)
+        self._xyz = np.empty((1, n_atoms, 3), dtype=np.float32)
         self._box = np.zeros((1, 3, 3), dtype=np.float32)
         self._time = np.empty(1, dtype=np.float32)
         self._step = np.empty(1, dtype=np.int32)

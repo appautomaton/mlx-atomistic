@@ -14,7 +14,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.artifacts import artifact_readiness_report
+from mlx_atomistic.artifacts import _virtual_site_layout, artifact_readiness_report
 from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
     ScalarLogReporter,
@@ -63,6 +63,7 @@ from mlx_atomistic.prep.runner import (
     run_mlx,
 )
 from mlx_atomistic.prep.schema import PreparedSystem, center_of_mass_motion_interval
+from mlx_atomistic.virtual_sites import VirtualSiteManager
 
 _CONSTRAINT_MAX_ITERATIONS = 20
 _BIOMOLECULE_SUFFIXES = frozenset({".pdb", ".ent", ".cif", ".mmcif"})
@@ -333,12 +334,50 @@ def run_staged_protocol(
         ),
         reserved_dirs=staged_reserved_dirs or None,
     )
+    # Integration and trajectory rows are real atoms in their original relative
+    # order. Prepared arrays also contain massless sites, possibly interleaved.
+    n_real = prepared_system.atom_count - len(prepared_system.virtual_site_parent_atoms)
+    inverse = (
+        _virtual_site_layout(vars(prepared_system))["inverse"]
+        if n_real != prepared_system.atom_count
+        else None
+    )
+
+    def stage_state(
+        prepared: PreparedSystem,
+        positions: mx.array,
+        sites: VirtualSiteManager | None,
+        *,
+        velocities: mx.array | None = None,
+        new_cell: Cell | None = None,
+        reset_reference: bool = False,
+    ) -> PreparedSystem:
+        if inverse is not None:
+            if sites is None or sites.n_real_atoms != n_real:
+                raise ValueError("prepared and simulated virtual sites disagree")
+            cell = new_cell if new_cell is not None else _cell_from_prepared(prepared)
+            positions = np.asarray(sites.extend_positions(positions, cell=cell))[inverse]
+            if velocities is not None:
+                # Prepared TIP4P sites are linear combinations of parent atoms.
+                # Velocities use the same weights without wrapping.
+                velocities = np.asarray(sites.extend_positions(velocities))[inverse]
+        pos = np.asarray(positions, dtype=np.float32)
+        updates = {"positions": pos}
+        if velocities is not None:
+            updates["velocities"] = np.asarray(velocities, dtype=np.float32)
+        if reset_reference:
+            updates["reference_positions"] = pos.copy()
+        if new_cell is not None:
+            updates["cell_lengths"] = np.asarray(new_cell.lengths, dtype=np.float32)
+            updates["cell_matrix"] = np.asarray(new_cell.matrix, dtype=np.float32)
+        return replace(prepared, **updates)
+
     npz_budget = None
     dcd_stride = None
     if npz_out is not None or dcd_out is not None:
         npz_budget, dcd_stride = _preflight_trajectory_outputs(
             max_trajectory_bytes=max_trajectory_bytes,
-            n_atoms=prepared_system.atom_count,
+            n_atoms=n_real,
             start_step=0,
             steps=config.production_steps,
             sample_interval=config.sample_interval,
@@ -385,6 +424,7 @@ def run_staged_protocol(
                 bundle.system.positions,
                 bundle.force_terms,
                 cell=bundle.system.cell,
+                virtual_sites=bundle.system.virtual_sites,
                 max_steps=config.minimize_steps,
                 neighbor_manager=nbr,
             )
@@ -395,12 +435,12 @@ def run_staged_protocol(
                     bundle.system.masses,
                     bundle.system.cell,
                 )
-            pos_np = np.asarray(min_pos, dtype=np.float32)
-            current_prepared = replace(
+            current_prepared = stage_state(
                 current_prepared,
-                positions=pos_np,
-                reference_positions=pos_np.copy(),
-                velocities=np.zeros_like(pos_np) if min_res.steps else current_prepared.velocities,
+                min_pos,
+                bundle.system.virtual_sites,
+                velocities=mx.zeros_like(min_pos) if min_res.steps else None,
+                reset_reference=True,
             )
             stages_summary.append(
                 {
@@ -469,12 +509,8 @@ def run_staged_protocol(
                 )
                 pos = heat_res.final_state.positions
                 vel = heat_res.final_state.velocities
-            pos_np = np.asarray(pos, dtype=np.float32)
-            current_velocities = np.asarray(vel, dtype=np.float32)
-            current_prepared = replace(
-                current_prepared,
-                positions=pos_np,
-                velocities=current_velocities,
+            current_prepared = stage_state(
+                current_prepared, pos, bundle.system.virtual_sites, velocities=vel
             )
             stages_summary.append(
                 {
@@ -551,19 +587,6 @@ def run_staged_protocol(
                         molecule_ids=bundle.system.molecule_ids,
                         reporters=stage_reporters,
                     )
-                    eq_pos = np.asarray(eq_res.final_state.positions, dtype=np.float32)
-                    current_velocities = np.asarray(
-                        eq_res.final_state.velocities, dtype=np.float32
-                    )
-                    final_matrix = np.asarray(eq_res.final_cell.matrix, dtype=np.float32)
-                    final_lengths = np.asarray(eq_res.final_cell.lengths, dtype=np.float32)
-                    current_prepared = replace(
-                        current_prepared,
-                        positions=eq_pos,
-                        velocities=current_velocities,
-                        cell_lengths=final_lengths,
-                        cell_matrix=final_matrix,
-                    )
                 else:
                     eq_res = simulate_nvt(
                         bundle.system.positions,
@@ -581,15 +604,13 @@ def run_staged_protocol(
                         constraints=bundle.constraints,
                         reporters=stage_reporters,
                     )
-                    eq_pos = np.asarray(eq_res.final_state.positions, dtype=np.float32)
-                    current_velocities = np.asarray(
-                        eq_res.final_state.velocities, dtype=np.float32
-                    )
-                    current_prepared = replace(
-                        current_prepared,
-                        positions=eq_pos,
-                        velocities=current_velocities,
-                    )
+                current_prepared = stage_state(
+                    current_prepared,
+                    eq_res.final_state.positions,
+                    bundle.system.virtual_sites,
+                    velocities=eq_res.final_state.velocities,
+                    new_cell=eq_res.final_cell if use_npt_stage else None,
+                )
             stages_summary.append(
                 {
                     "stage": "equilibrate",
@@ -616,7 +637,7 @@ def run_staged_protocol(
                         dt=config.dt,
                         cell=prod_cell,
                         flush_interval=dcd_flush_interval,
-                        n_atoms=current_prepared.atom_count,
+                        n_atoms=n_real,
                         nsavc=dcd_stride,
                     )
                 )
@@ -663,15 +684,13 @@ def run_staged_protocol(
                 "dcd_frames": prod_frames,
             }
         )
-        final_cell = getattr(prod_res, "final_cell", None)
-        final_prepared_kwargs: dict[str, Any] = {
-            "positions": np.asarray(prod_res.final_state.positions, dtype=np.float32),
-            "velocities": np.asarray(prod_res.final_state.velocities, dtype=np.float32),
-        }
-        if final_cell is not None:
-            final_prepared_kwargs["cell_lengths"] = np.asarray(final_cell.lengths, dtype=np.float32)
-            final_prepared_kwargs["cell_matrix"] = np.asarray(final_cell.matrix, dtype=np.float32)
-        final_prepared = replace(current_prepared, **final_prepared_kwargs)
+        final_prepared = stage_state(
+            current_prepared,
+            prod_res.final_state.positions,
+            captured_outputs.get("virtual_sites"),
+            velocities=prod_res.final_state.velocities,
+            new_cell=getattr(prod_res, "final_cell", None),
+        )
     finally:
         if thermo_reporter is not None:
             thermo_reporter.close()

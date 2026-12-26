@@ -212,6 +212,8 @@ def configurational_virial_tensor(
 
     mode = normalize_virial_support(virial_mode)
     if mode == VIRIAL_SUPPORT_ANALYTIC:
+        if cell is not None and virtual_sites is not None and virtual_sites.n_virtual_sites:
+            raise ValueError("periodic analytic virial does not support virtual sites")
         return analytic_configurational_virial_tensor(
             positions,
             forces,

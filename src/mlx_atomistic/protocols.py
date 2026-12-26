@@ -24,6 +24,7 @@ from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.runtime import ReadinessReport
 from mlx_atomistic.units import MDUnitSystem
+from mlx_atomistic.virtual_sites import VirtualSiteManager
 
 NVT_PROOF_MODE = "short_nvt"
 NPT_PROOF_MODE = "short_npt"
@@ -331,6 +332,7 @@ def run_minimize_then_nvt(
     constraints: DistanceConstraints | None = None,
     unit_system: MDUnitSystem | None = None,
     neighbor_manager: NeighborListManager | None = None,
+    virtual_sites: VirtualSiteManager | None = None,
     pressure_diagnostics: bool = True,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     segment_carry: _NVTSegmentCarry | None = None,
@@ -350,6 +352,7 @@ def run_minimize_then_nvt(
         step_size=protocol.minimize_step_size,
         force_tolerance=protocol.force_tolerance,
         neighbor_manager=neighbor_manager,
+        virtual_sites=virtual_sites,
     )
 
     thermostat = LangevinThermostat(
@@ -392,6 +395,7 @@ def run_minimize_then_nvt(
                 retain_sampled_frames=False,
                 retain_diagnostics=False,
                 pressure_diagnostics=pressure_diagnostics,
+                virtual_sites=virtual_sites,
                 center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
                 **simulation_units,
             ),
@@ -438,6 +442,7 @@ def run_minimize_then_nvt(
             retain_sampled_frames=protocol.retain_sampled_frames,
             retain_diagnostics=protocol.retain_diagnostics,
             pressure_diagnostics=pressure_diagnostics,
+            virtual_sites=virtual_sites,
             center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
             **simulation_units,
         ),

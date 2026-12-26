@@ -127,10 +127,11 @@ def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTraject
     if record.sampled_positions.ndim != 3 or record.sampled_positions.shape[2] != 3:
         msg = "trajectory sampled_positions must have shape (n_frames, n_atoms, 3)"
         raise ValueError(msg)
-    if record.sampled_positions.shape[1] != prepared.atom_count:
+    n_real = prepared.atom_count - len(prepared.virtual_site_parent_atoms)
+    if record.sampled_positions.shape[1] != n_real:
         msg = (
             "prepared_system atom count does not match trajectory atom count: "
-            f"{prepared.atom_count} != {record.sampled_positions.shape[1]}"
+            f"{n_real} != {record.sampled_positions.shape[1]}"
         )
         raise ValueError(msg)
     return PreparedTrajectoryBundle(
@@ -173,7 +174,9 @@ def trajectory_to_multimodel_pdb(
 ) -> str:
     """Serialize prepared trajectory frames as a browser-side multi-model PDB."""
 
-    prepared.validate()
+    from mlx_atomistic.trajectory_adapters import _frame_topology
+
+    prepared = _frame_topology(prepared)
     positions = np.asarray(trajectory.sampled_positions, dtype=np.float32)
     if positions.ndim != 3 or positions.shape[1:] != (prepared.atom_count, 3):
         msg = "trajectory sampled_positions must have shape (n_frames, n_atoms, 3)"
