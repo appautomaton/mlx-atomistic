@@ -709,63 +709,6 @@ def test_npz_hard_max_bytes_no_fake_pressure_and_chunked_dcd_export(
         assert parsed.n_frames == 3
 
 
-@pytest.mark.gpu
-def test_nvt_hot_continuation_metal_gpu_parity() -> None:
-    """Short Metal GPU check: 7 + 6 matches 13 bit-for-bit on Metal and agrees with CPU."""
-
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
-    positions, velocities, masses, cell = _lj_periodic_fixture()
-    terms = (LennardJonesPotential(cutoff=4.0),)
-    policy = RetentionPolicy.strict(max_bytes=1024 * 1024)
-
-    def _run_on_device(device) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        with mx.stream(device):
-            sim_full = Simulation(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=53),
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
-            )
-            sim_full.run(13)
-
-            sim_split = Simulation(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=53),
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
-            )
-            sim_split.run(7)
-            sim_split.run(6)
-            return (
-                sim_full.frames.positions(),
-                sim_split.frames.positions(),
-                np.asarray(sim_split.state.positions),
-            )
-
-    with _forbid_filesystem_writes():
-        cpu_full, cpu_split, cpu_final = _run_on_device(mx.cpu)
-        gpu_full, gpu_split, gpu_final = _run_on_device(mx.gpu)
-
-    np.testing.assert_array_equal(gpu_split, gpu_full)
-    np.testing.assert_array_equal(cpu_split, cpu_full)
-    np.testing.assert_allclose(gpu_final, cpu_final, rtol=1e-4, atol=1e-4)
-
-
 def test_npt_hot_continuation_misaligned_7_plus_6_matches_13_zero_writes() -> None:
     """NPT 7 + 6 matches unbroken 13 across accepted and rejected Monte Carlo barostat moves."""
 
@@ -1863,125 +1806,94 @@ def test_replicas_default_pure_in_memory_zero_writes(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.gpu
-def test_npt_and_steered_hot_continuation_metal_gpu_parity() -> None:
-    """Short Metal GPU check: NPT and steered MD 7 + 6 match 13 on Metal and agree with CPU."""
-
+@pytest.mark.parametrize(("mode", "seed"), [("nvt", 53), ("npt", 61), ("steered", 67)])
+def test_hot_continuation_metal_parity(monkeypatch, mode, seed):
+    """Exercise each integrator on both devices and check split and continuous results."""
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
     positions, velocities, masses, cell = _lj_periodic_fixture()
-    terms = (LennardJonesPotential(cutoff=4.0),)
-    policy = RetentionPolicy.strict(max_bytes=1024 * 1024)
-    barostat = MonteCarloBarostat(
-        pressure=0.05,
-        temperature=0.5,
-        interval=3,
-        max_log_volume_scale=0.04,
-        seed=1,
-    )
-    steer_kwargs = {
-        "ligand_indices": [0, 1],
-        "direction": [1.0, 0.0, 0.0],
-        "target_start": 1.55,
-        "target_velocity": 6.0,
-        "bias_k": 25.0,
-    }
 
-    def _run_npt(device):
-        with mx.stream(device):
-            sim_full = Simulation(
+    def create_session():
+        kwargs = dict(
+            masses=masses,
+            cell=cell,
+            force_terms=(LennardJonesPotential(cutoff=4.0),),
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=seed),
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
+            dt=0.002,
+            sample_interval=5,
+            diagnostic_interval=5,
+            retention=RetentionPolicy.strict(max_bytes=1024 * 1024),
+        )
+        if mode == "steered":
+            return Simulation.steered(
                 positions,
                 velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=61),
-                barostat=barostat,
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
+                ligand_indices=[0, 1],
+                direction=[1.0, 0.0, 0.0],
+                target_start=1.55,
+                target_velocity=6.0,
+                bias_k=25.0,
+                **kwargs,
             )
-            sim_full.run(13)
+        if mode == "npt":
+            kwargs["barostat"] = MonteCarloBarostat(
+                pressure=0.05, temperature=0.5, interval=3, max_log_volume_scale=0.04, seed=1
+            )
+        return Simulation(positions, velocities, **kwargs)
 
-            sim_split = Simulation(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=61),
-                barostat=barostat,
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
-            )
-            sim_split.run(7)
-            sim_split.run(6)
-            return (
-                sim_full.frames.positions(),
-                sim_split.frames.positions(),
-                np.asarray(sim_split.state.positions),
-                np.asarray(sim_split.cell.matrix),
-            )
+    def exercise(device):
+        # conftest pins array conversion to CPU. The stream alone cannot override that.
+        noise_calls = metal_calls = 0
+        normal = mx.random.normal
+        drift = md_mod._fused_langevin_baoab_drift
 
-    def _run_steered(device):
-        with mx.stream(device):
-            sim_full = Simulation.steered(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=67),
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
-                **steer_kwargs,
-            )
-            sim_full.run(13)
+        def observed_noise(*args, **kwargs):
+            nonlocal noise_calls
+            assert mx.default_device() == device
+            noise_calls += 1
+            return normal(*args, **kwargs)
 
-            sim_split = Simulation.steered(
-                positions,
-                velocities,
-                masses=masses,
-                cell=cell,
-                force_terms=terms,
-                thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=67),
-                neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=1.0),
-                dt=0.002,
-                sample_interval=5,
-                diagnostic_interval=5,
-                retention=policy,
-                **steer_kwargs,
+        def observed_drift(*args, **kwargs):
+            nonlocal metal_calls
+            assert mx.default_device() == mx.gpu
+            metal_calls += 1
+            return drift(*args, **kwargs)
+
+        with monkeypatch.context() as patch, mx.stream(device):
+            patch.setenv("MLX_ATOMISTIC_DEVICE", "gpu" if device == mx.gpu else "cpu")
+            patch.setattr(mx.random, "normal", observed_noise)
+            patch.setattr(md_mod, "_fused_langevin_baoab_drift", observed_drift)
+            full = create_session()
+            split = create_session()
+            assert mx.default_device() == device
+            full.run(13)
+            split.run(7)
+            split.run(6)
+            mx.synchronize(device)
+            assert mx.default_device() == device
+            assert noise_calls == 26
+            assert metal_calls == (26 if device == mx.gpu and mode != "steered" else 0)
+            assert split.state.positions.dtype == mx.float32
+            np.testing.assert_array_equal(split.frames.steps(), [0, 5, 10])
+            np.testing.assert_array_equal(split.frames.positions(), full.frames.positions())
+            for field in ("positions", "velocities", "forces"):
+                np.testing.assert_array_equal(
+                    np.asarray(getattr(split.state, field)), np.asarray(getattr(full.state, field))
+                )
+            work = None
+            if mode == "steered":
+                work = split.summary()["steering"]["accumulated_work"]
+                assert work == full.summary()["steering"]["accumulated_work"]
+            np.testing.assert_array_equal(
+                np.asarray(split.cell.matrix), np.asarray(full.cell.matrix)
             )
-            sim_split.run(7)
-            sim_split.run(6)
-            return (
-                sim_full.frames.positions(),
-                sim_split.frames.positions(),
-                np.asarray(sim_split.state.positions),
-                sim_split.summary()["steering"]["accumulated_work"],
-                sim_full.summary()["steering"]["accumulated_work"],
-            )
+            return np.asarray(split.state.positions), np.asarray(split.cell.matrix), work
 
     with _forbid_filesystem_writes():
-        cpu_npt_full, cpu_npt_split, cpu_npt_pos, cpu_npt_cell = _run_npt(mx.cpu)
-        gpu_npt_full, gpu_npt_split, gpu_npt_pos, gpu_npt_cell = _run_npt(mx.gpu)
-        cpu_st_full, cpu_st_split, cpu_st_pos, cpu_work, _ = _run_steered(mx.cpu)
-        gpu_st_full, gpu_st_split, gpu_st_pos, gpu_work_split, gpu_work_full = _run_steered(mx.gpu)
-
-    np.testing.assert_array_equal(cpu_npt_split, cpu_npt_full)
-    np.testing.assert_array_equal(gpu_npt_split, gpu_npt_full)
-    np.testing.assert_allclose(gpu_npt_pos, cpu_npt_pos, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(gpu_npt_cell, cpu_npt_cell, rtol=1e-4, atol=1e-4)
-
-    np.testing.assert_array_equal(cpu_st_split, cpu_st_full)
-    np.testing.assert_array_equal(gpu_st_split, gpu_st_full)
-    assert gpu_work_split == gpu_work_full
-    np.testing.assert_allclose(gpu_st_pos, cpu_st_pos, rtol=1e-4, atol=1e-4)
-    assert gpu_work_split == pytest.approx(cpu_work, rel=1e-4, abs=1e-4)
+        cpu_pos, cpu_cell, cpu_work = exercise(mx.cpu)
+        gpu_pos, gpu_cell, gpu_work = exercise(mx.gpu)
+    np.testing.assert_allclose(gpu_pos, cpu_pos, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gpu_cell, cpu_cell, rtol=1e-4, atol=1e-4)
+    if mode == "steered":
+        assert gpu_work == pytest.approx(cpu_work, rel=1e-4, abs=1e-4)
