@@ -45,18 +45,58 @@ def validate_supplied_scf(
     c_mo = result.mo_coefficients
     c_occ = c_mo[:, : result.n_occ]
     density = np.ascontiguousarray(2.0 * (c_occ @ c_occ.T), dtype=np.float64)
-    density_err = float(np.max(np.abs(density - result.density_matrix)))
+    validate_supplied_density(density, result.density_matrix, name)
+    validate_supplied_fock(
+        c_mo,
+        result.orbital_energies,
+        build_fock(density),
+        result.fock_matrix,
+        name,
+        is_fp32=is_fp32,
+    )
+
+
+def validate_supplied_density(density: np.ndarray, stored: np.ndarray, name: str) -> None:
+    """Check a closed-shell or single-spin density against the occupied orbitals."""
+
+    if np.shape(stored) != density.shape:
+        raise ValueError(f"{name}.density_matrix must have shape {density.shape}")
+    density_err = float(np.max(np.abs(density - stored)))
     if not density_err <= _SUPPLIED_DENSITY_TOL:
         msg = (
             f"{name}.density_matrix does not match its occupied orbitals "
             f"(max error {density_err:.3e}). Pass the result as returned by the SCF solver"
         )
         raise ValueError(msg)
-    fock = build_fock(density)
+
+
+def validate_supplied_fock(
+    c_mo: np.ndarray,
+    energies: np.ndarray,
+    fock: np.ndarray,
+    stored_fock: np.ndarray,
+    name: str,
+    *,
+    is_fp32: bool,
+    semicanonical_blocks: tuple[int, int] | None = None,
+) -> None:
+    """Check a complete MO space and its stored AO Fock matrix against the rebuilt Fock."""
+
     fock_mo = c_mo.T @ fock @ c_mo
+    diagonal = np.diag_indices_from(fock_mo)
+    if semicanonical_blocks is None:
+        fock_mo[diagonal] -= energies
+    else:
+        # UMP2 diagonalizes each supplied block before use. Rotations inside a block
+        # may reorder its eigenvalues, but must preserve its spectrum and stationarity.
+        n_frozen, n_occ = semicanonical_blocks
+        errors = fock_mo.diagonal().copy()
+        for block in (slice(n_frozen), slice(n_frozen, n_occ), slice(n_occ, None)):
+            errors[block] = np.sort(errors[block]) - np.sort(energies[block])
+        fock_mo[diagonal] = errors
     residual = max(
-        float(np.max(np.abs(fock_mo - np.diag(result.orbital_energies)))),
-        float(np.max(np.abs(fock - result.fock_matrix))),
+        float(np.max(np.abs(fock_mo))),
+        float(np.max(np.abs(fock - stored_fock))),
     )
     tol = _SUPPLIED_FOCK_TOL[is_fp32]
     if not residual <= tol:
@@ -78,7 +118,7 @@ def validate_supplied_occupied_orbitals(
     *,
     is_fp32: bool,
 ) -> None:
-    """Require the occupied orbitals of a supplied KS result to fit the current inputs.
+    """Require the occupied orbitals of a supplied SCF result to fit the current inputs.
 
     This covers what a ground-state gradient is computed from. ``total_energy`` and
     ``s_squared``, which the gradient result only copies, are not checked.
@@ -90,7 +130,7 @@ def validate_supplied_occupied_orbitals(
 
     Args:
         c_mo: MO coefficients of shape ``(n_ao, n_mo)``. This and the other tuples have one
-            entry for RKS, or an alpha and a beta entry for UKS.
+            entry for a restricted result, or alpha and beta entries for an unrestricted result.
         mo_energies: Orbital energies of shape ``(n_mo,)``.
         n_occ: Occupied counts.
         focks: Float64 Fock matrices, rebuilt from the occupied orbitals on the current
@@ -109,10 +149,10 @@ def validate_supplied_occupied_orbitals(
         c_occ = c_mo[spin][:, : n_occ[spin]]
         fock_occ = c_mo[spin].T @ focks[spin] @ c_occ
         fock_occ[np.diag_indices(n_occ[spin])] -= mo_energies[spin][: n_occ[spin]]
-        residual = max(residual, float(np.max(np.abs(fock_occ), initial=0.0)))
+        residual = np.maximum(residual, np.max(np.abs(fock_occ), initial=0.0))
         if stored_focks is not None:
             stored_err = (focks[spin] - stored_focks[spin]) @ c_occ
-            residual = max(residual, float(np.max(np.abs(stored_err), initial=0.0)))
+            residual = np.maximum(residual, np.max(np.abs(stored_err), initial=0.0))
     tol = _SUPPLIED_FOCK_TOL[is_fp32]
     if not residual <= tol:
         msg = (
