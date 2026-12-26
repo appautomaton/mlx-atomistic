@@ -13,8 +13,10 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import bounded_qc_allocator, ensure_metal_fp32_available
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import plan_exchange
@@ -53,7 +55,9 @@ from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
+    _as_real_array,
     _as_real_f64_contiguous,
+    _contiguous_ri_factor,
     _validate_basis_matches_system,
     build_ri_integrals,
 )
@@ -374,6 +378,7 @@ def compute_eri_3c_lr(
 
     n_ao = basis.n_ao
     n_aux = aux_basis.n_ao
+    _admission.ensure_workspace(8 * n_aux * n_ao**2)
     out = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
     if w_val == 0.0:
         return out
@@ -545,6 +550,7 @@ def compute_eri_3c_lr(
     return out
 
 
+@_admission.workspace_scope()
 def build_ri_b_lr_tensor(
     basis: BasisSet,
     aux_basis: BasisSet,
@@ -595,6 +601,7 @@ def build_ri_b_lr_tensor(
         empty.setflags(write=False)
         return empty
 
+    _admission.ensure_workspace(_memory.ri_build_bytes(n_ao, aux_basis.n_ao))
     j2c_lr = compute_eri_2c_lr(aux_basis, w_val)
     evals, evecs = scipy.linalg.eigh(j2c_lr, check_finite=False)
     if not np.all(np.isfinite(evals)):
@@ -646,7 +653,7 @@ def build_lr_exchange_matrix(b_tensor_lr: np.ndarray, density: np.ndarray) -> np
         ValueError: If shapes or values are invalid.
     """
 
-    b_arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+    b_arr = _as_real_array(b_tensor_lr, "b_tensor_lr")
     d_arr = _as_real_f64_contiguous(density, "density")
     if b_arr.ndim != 3 or b_arr.shape[1] != b_arr.shape[2] or b_arr.shape[1] < 1:
         msg = f"b_tensor_lr must have shape (n_aux, n_ao, n_ao), got {b_arr.shape}"
@@ -657,6 +664,7 @@ def build_lr_exchange_matrix(b_tensor_lr: np.ndarray, density: np.ndarray) -> np
         raise ValueError(msg)
     if n_aux_lr == 0 or not np.any(d_arr):
         return np.zeros((n_ao, n_ao), dtype=np.float64)
+    b_arr = _contiguous_ri_factor(b_arr)
     d_sym = 0.5 * (d_arr + d_arr.T)
     p_blk = max(1, min(n_aux_lr, _KS_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
     k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
@@ -684,6 +692,7 @@ def _build_lr_exchange_from_mo(b_tensor_lr: np.ndarray, c_occ: np.ndarray) -> np
         l_pui = (b_tensor_lr[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
         l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
         k_mat += l_2d @ l_2d.T
+        del l_pui, l_2d
     return np.ascontiguousarray(0.5 * (k_mat + k_mat.T), dtype=np.float64)
 
 
@@ -693,13 +702,15 @@ class _MetalFP32KSJKBuilder:
     def __init__(self, b_tensor: np.ndarray) -> None:
         self._b_tensor = b_tensor
         self._n_aux, self._n_ao, _ = b_tensor.shape
-        bytes_per_p = max(1, 20 * self._n_ao * self._n_ao)
-        self._p_blk = max(1, min(self._n_aux, _KS_GPU_FP32_SLAB_CAP_BYTES // bytes_per_p))
+        self._p_blk, resident = _memory.admit_fp32_fock(
+            self._n_aux, self._n_ao,
+            slab_cap=_KS_GPU_FP32_SLAB_CAP_BYTES,
+            resident_cap=_KS_GPU_FP32_RESIDENT_CAP_BYTES,
+        )
         self._b_gpu_full: mx.array | None = None
         self._b_full_bytes = 0
         self._b_full_reported = False
-        b_fp32_bytes = 4 * self._n_aux * self._n_ao * self._n_ao
-        if b_fp32_bytes <= _KS_GPU_FP32_RESIDENT_CAP_BYTES:
+        if resident:
             with np.errstate(over="ignore", invalid="ignore"):
                 arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
             with mx.stream(mx.gpu):
@@ -1604,10 +1615,11 @@ def _validate_b_tensor_lr(
             f"omega={spec.range_sep_omega_bohr_inv}) requires b_tensor_lr"
         )
         raise ValueError(msg)
-    arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+    arr = _as_real_array(b_tensor_lr, "b_tensor_lr")
     if arr.ndim != 3 or arr.shape[1:] != (n_ao, n_ao):
         msg = f"b_tensor_lr must have shape (n_aux_lr, {n_ao}, {n_ao}), got {arr.shape}"
         raise ValueError(msg)
+    arr = _contiguous_ri_factor(arr)
     _check_finite_array(arr, "b_tensor_lr")
     return arr
 
@@ -1873,6 +1885,14 @@ def run_rks(
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+    exchange_cols = n_occ if initial_density is None else n_ao
+    _memory.admit_scf(
+        integrals,
+        channels=1,
+        history=min(cfg.diis_space, cfg.max_iterations),
+        exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
+        lr_bytes=0 if b_lr is None else b_lr.nbytes,
+    )
 
     overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
@@ -2519,6 +2539,14 @@ def _run_uks_scf(
 
     spec = resolve_functional(cfg.functional if functional is None else functional)
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+    exchange_cols = n_alpha if initial_density is None else n_ao
+    _memory.admit_scf(
+        integrals,
+        channels=2,
+        history=min(cfg.diis_space, cfg.max_iterations),
+        exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
+        lr_bytes=0 if b_lr is None else b_lr.nbytes,
+    )
 
     overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)

@@ -10,6 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki.tiles import GROUP, _padded
 from mlx_atomistic.qc._backend import bounded_qc_allocator
 from mlx_atomistic.qc._mp2_metal import (
@@ -314,6 +315,93 @@ def _slab_size_for_oovv(
     return max(1, min(n_aux, _CIS_SLAB_CAP_BYTES // bytes_per_p))
 
 
+def _metal_mo_transform_workspace_bytes(
+    n_aux: int, n_ao: int, width: int, *, chunk_cap_bytes: int = _TRANSFORM_CHUNK_CAP_BYTES
+) -> int:
+    """Bound the FP32 input, half transform and output for one auxiliary chunk."""
+    chunk_row = 4 * (n_ao**2 + n_ao * width + width**2)
+    chunk = min(n_aux * chunk_row, max(chunk_cap_bytes, chunk_row))
+    return 2 * chunk + 8 * n_ao * width
+
+
+def _admit_metal_cis(
+    active: tuple[tuple[int, int, int], ...],
+    n_aux: int,
+    *,
+    resident_oovv: bool,
+    resident_ov: bool,
+    coulomb_block: int,
+) -> int:
+    """Charge resident copies and the larger of sequential exchange or Coulomb work."""
+    ov_width = sum(no * nv for no, nv, _ in active)
+    oovv_width = sum(no**2 + nv**2 for no, nv, _ in active)
+    resident = n_aux * (resident_oovv * oovv_width + resident_ov * ov_width)
+    exchange = max(
+        (
+            p_blk * (2 * no * nv + (0 if resident_oovv else no**2 + nv**2))
+            for no, nv, p_blk in active
+        ),
+        default=0,
+    )
+    # Both spins' Coulomb tiles are uploaded together when they are not resident.
+    coulomb = 0 if resident_ov else coulomb_block * ov_width
+    workspace = 4 * max(exchange, coulomb) + 24 * ov_width
+    _admission.admit(additional_bytes=4 * resident + workspace)
+    return workspace
+
+
+def _folded_accumulator_bytes(
+    elements: int, n_occ: int, pair_width: int, mixed_width: int | None = None
+) -> int:
+    """Forecast a folded ov accumulator and copies required by its tile layout."""
+    if 4 * elements > _V_RESIDENT_CAP_BYTES:
+        return 8 * elements
+    # Concatenating multiple device tiles makes a full second copy. A mixed
+    # tile with a different width first accumulates into a float64 host array.
+    concat = 4 * elements if pair_width < n_occ else 0
+    mixed = 8 * elements if mixed_width is not None and mixed_width != pair_width else 0
+    return 4 * elements + max(concat, mixed)
+
+
+def _admit_metal_adc2(
+    spins: tuple[tuple[int, int, int, bool], ...],
+    n_aux: int,
+    *,
+    resident_oovv: bool,
+    slab_elements: int,
+    pair_elements: int,
+    accumulator_bytes: int,
+    cis_workspace_bytes: int,
+) -> None:
+    """Charge new device factors, host self-energies and one live doubles tile."""
+    active = tuple(spin for spin in spins if spin[0] and spin[1])
+    ov_bytes = 4 * n_aux * sum(no * nv for no, nv, _, _ in active)
+    new_exchange = sum(
+        n_aux * (no**2 + nv**2) for no, nv, _, shared in active if resident_oovv and not shared
+    )
+    energies = sum(no + nv + nv**2 for no, nv, _, _ in active)
+    if len(active) == 2:
+        energies += active[0][1] * active[1][1]
+    resident = ov_bytes + 4 * (new_exchange + energies)
+    self_energies = 24 * sum(no**2 + nv**2 for no, nv, _, _ in spins)
+    # The reordered ov host staging and its device copy coexist on upload.
+    # Exchange tiles form dressed factors and can copy a transposed RI slab.
+    exchange = max(
+        (
+            4 * p_blk * (3 * no * nv + (1 if shared or resident_oovv else 2) * (no**2 + nv**2))
+            for no, nv, p_blk, shared in active
+        ),
+        default=0,
+    )
+    # Matmul images, antisymmetrized values, reciprocals, and permutations
+    # coexist within a tile. The solver processes occupied tiles serially.
+    folded = 2 * ov_bytes + accumulator_bytes + max(exchange, 40 * pair_elements)
+    # The CIS action and doubles contractions run sequentially while both
+    # operators' resident buffers remain live.
+    workspace = max(40 * slab_elements + ov_bytes, folded, cis_workspace_bytes)
+    _admission.admit(additional_bytes=resident + self_energies + workspace)
+
+
 def _cis_exchange_gpu(
     x_gpu: mx.array,
     b_oo_host: np.ndarray,
@@ -606,6 +694,11 @@ class ClosedShellCISMetalOperator:
             resident=self._resident_oovv,
         )
         self._p_blk_ov = max(1, min(self.n_aux, _CIS_SLAB_CAP_BYTES // max(1, 4 * self.n_dim)))
+        self._workspace_bytes = _admit_metal_cis(
+            ((self.no, self.nv, self._p_blk_exch),), self.n_aux,
+            resident_oovv=self._resident_oovv, resident_ov=self._resident_ov,
+            coulomb_block=self._p_blk_ov if self.is_singlet else 0,
+        )
 
         self._b_oo_gpu: mx.array | None = None
         self._b_vv_gpu: mx.array | None = None
@@ -795,6 +888,17 @@ class OpenShellUCISMetalOperator:
             resident=self._resident_oovv,
         )
         self._p_blk_ov = max(1, min(self.n_aux, _CIS_SLAB_CAP_BYTES // max(1, 4 * self.n_dim)))
+        active = tuple(
+            spin for spin in (
+                (self.noa, self.nva, self._p_blk_exch_a),
+                (self.nob, self.nvb, self._p_blk_exch_b),
+            ) if spin[0] and spin[1]
+        )
+        self._workspace_bytes = _admit_metal_cis(
+            active, self.n_aux,
+            resident_oovv=self._resident_oovv, resident_ov=self._resident_ov,
+            coulomb_block=self._p_blk_ov,
+        )
 
         self._boo_a_gpu: mx.array | None = None
         self._bvv_a_gpu: mx.array | None = None
@@ -1035,6 +1139,7 @@ class ClosedShellADC2MetalOps:
         is_singlet: bool,
         b_oo_gpu: mx.array | None = None,
         b_vv_gpu: mx.array | None = None,
+        cis_workspace_bytes: int = 0,
     ) -> None:
         """Initialize closed-shell Metal ADC(2) and CIS(D) contraction ops.
 
@@ -1049,6 +1154,7 @@ class ClosedShellADC2MetalOps:
             is_singlet: ``True`` for singlet states and ``False`` for triplet states.
             b_oo_gpu: Optional pre-uploaded FP32 ``b_oo`` GPU buffer to reuse.
             b_vv_gpu: Optional pre-uploaded FP32 ``b_vv`` GPU buffer to reuse.
+            cis_workspace_bytes: Temporary workspace of a coexisting CIS operator.
         """
 
         self.c_act = c_act
@@ -1076,21 +1182,30 @@ class ClosedShellADC2MetalOps:
         )
 
         self.e_mp2_corr = 0.0
-        self.sigma_oo = np.zeros((self.no, self.no), dtype=np.float64)
-        self.sigma_vv = np.zeros((self.nv, self.nv), dtype=np.float64)
         self._precomputed = False
 
         oovv_bytes = 4 * self.n_aux * (self.no * self.no + self.nv * self.nv)
-        self._resident_oovv = (
-            (b_oo_gpu is not None and b_vv_gpu is not None)
-            or (oovv_bytes <= _CIS_RESIDENT_CAP_BYTES)
-        )
+        shared = b_oo_gpu is not None and b_vv_gpu is not None
+        self._resident_oovv = shared or oovv_bytes <= _CIS_RESIDENT_CAP_BYTES
         self._p_blk_oovv = _slab_size_for_oovv(
             self.n_aux,
             self.no,
             self.nv,
             resident=self._resident_oovv,
         )
+        _admit_metal_adc2(
+            ((self.no, self.nv, self._p_blk_oovv, shared),),
+            self.n_aux,
+            resident_oovv=self._resident_oovv,
+            slab_elements=self.bi_slab * self.no * self.nv**2,
+            pair_elements=(self.bi_pair * self.nv)**2,
+            accumulator_bytes=_folded_accumulator_bytes(
+                self.n_dim * self.n_aux, self.no, self.bi_pair
+            ),
+            cis_workspace_bytes=cis_workspace_bytes,
+        )
+        self.sigma_oo = np.zeros((self.no, self.no), dtype=np.float64)
+        self.sigma_vv = np.zeros((self.nv, self.nv), dtype=np.float64)
 
         b_ov_iap = np.ascontiguousarray(self.b_ov.transpose(1, 2, 0), dtype=np.float32)
         with bounded_qc_allocator(), mx.stream(mx.gpu):
@@ -1642,6 +1757,7 @@ class OpenShellUADC2MetalOps:
         bvv_a_gpu: mx.array | None = None,
         boo_b_gpu: mx.array | None = None,
         bvv_b_gpu: mx.array | None = None,
+        cis_workspace_bytes: int = 0,
     ) -> None:
         """Initialize open-shell Metal UADC(2) contraction ops without dense 4D storage.
 
@@ -1664,6 +1780,7 @@ class OpenShellUADC2MetalOps:
             bvv_a_gpu: Optional pre-uploaded FP32 ``bvv_a`` GPU buffer to reuse.
             boo_b_gpu: Optional pre-uploaded FP32 ``boo_b`` GPU buffer to reuse.
             bvv_b_gpu: Optional pre-uploaded FP32 ``bvv_b`` GPU buffer to reuse.
+            cis_workspace_bytes: Temporary workspace of a coexisting UCIS operator.
         """
 
         self.c_oa = c_oa
@@ -1750,10 +1867,6 @@ class OpenShellUADC2MetalOps:
         )
 
         self.e_ump2_corr = 0.0
-        self.soo_a = np.zeros((self.noa, self.noa), dtype=np.float64)
-        self.svv_a = np.zeros((self.nva, self.nva), dtype=np.float64)
-        self.soo_b = np.zeros((self.nob, self.nob), dtype=np.float64)
-        self.svv_b = np.zeros((self.nvb, self.nvb), dtype=np.float64)
         self._precomputed = False
 
         oovv_bytes = 4 * self.n_aux * (
@@ -1777,6 +1890,41 @@ class OpenShellUADC2MetalOps:
             self.nvb,
             resident=self._resident_oovv,
         )
+        mixed = bool(self.na1 and self.nb1)
+        ab_bi = min(self.bi_pair_a, self.bi_pair_ab)
+        ab_bj = min(self.bi_pair_b, self.bj_pair_ab)
+        _admit_metal_adc2(
+            (
+                (self.noa, self.nva, self._p_blk_oovv_a, shared_a),
+                (self.nob, self.nvb, self._p_blk_oovv_b, shared_b),
+            ),
+            self.n_aux,
+            resident_oovv=self._resident_oovv,
+            slab_elements=max(
+                self.bi_slab_a * self.noa * self.nva**2,
+                self.bi_slab_b * self.nob * self.nvb**2,
+                self.bi_slab_ab * self.nob * self.nva * self.nvb if mixed else 0,
+                self.bj_slab_ab * self.noa * self.nva * self.nvb if mixed else 0,
+            ),
+            pair_elements=max(
+                (self.bi_pair_a * self.nva)**2 if self.na1 else 0,
+                (self.bi_pair_b * self.nvb)**2 if self.nb1 else 0,
+                ab_bi * ab_bj * self.nva * self.nvb if mixed else 0,
+            ),
+            accumulator_bytes=(
+                _folded_accumulator_bytes(
+                    self.na1 * self.n_aux, self.noa, self.bi_pair_a, ab_bi if mixed else None
+                )
+                + _folded_accumulator_bytes(
+                    self.nb1 * self.n_aux, self.nob, self.bi_pair_b, ab_bj if mixed else None
+                )
+            ),
+            cis_workspace_bytes=cis_workspace_bytes,
+        )
+        self.soo_a = np.zeros((self.noa, self.noa), dtype=np.float64)
+        self.svv_a = np.zeros((self.nva, self.nva), dtype=np.float64)
+        self.soo_b = np.zeros((self.nob, self.nob), dtype=np.float64)
+        self.svv_b = np.zeros((self.nvb, self.nvb), dtype=np.float64)
 
         self._bov_a_iap_gpu: mx.array | None = None
         self._bov_a_2d_gpu: mx.array | None = None

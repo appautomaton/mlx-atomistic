@@ -14,6 +14,7 @@ import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
     ensure_ozaki_available,
@@ -600,6 +601,7 @@ def _build_spin_exchange_cpu(b_tensor: np.ndarray, c_occ: np.ndarray) -> np.ndar
         l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
         l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
         k_mat += l_2d @ l_2d.T
+        del l_pui, l_2d
     return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64)
 
 
@@ -1046,6 +1048,10 @@ def run_rohf(
     is_closed_shell = n_open == 0
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    _memory.admit_scf(
+        integrals, channels=2, history=min(cfg.diis_space, cfg.max_iterations),
+        exchange_columns=n_alpha,
+    )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)

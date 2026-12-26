@@ -13,6 +13,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._boys import boys_f
 from mlx_atomistic.qc._gto_kernels import (
@@ -1557,6 +1558,7 @@ def compute_eri_3c_metal_with_info(
     aux_subs = _expand_basis(aux)
     n_ao = orb_basis.n_ao
     n_aux = aux.n_ao
+    _admission.ensure_workspace(8 * n_aux * n_ao**2)
     out = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
 
     # Shift all nuclear centers to a shared centroid in float64 before FP32 upload

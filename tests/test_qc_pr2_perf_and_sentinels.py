@@ -869,6 +869,7 @@ def test_benchmark_qc_dispatch_structural_only_zero_alloc_and_no_solvers(
         return _boom
 
     monkeypatch.setattr(bench, "_make_case", _forbidden("_make_case"))
+    monkeypatch.setattr(bench._admission, "admit", _forbidden("admit"))
     monkeypatch.setattr(bench, "run_rhf", _forbidden("run_rhf"))
     monkeypatch.setattr(bench, "run_uhf", _forbidden("run_uhf"))
     monkeypatch.setattr(bench, "_run_rimp2_impl", _forbidden("_run_rimp2_impl"))

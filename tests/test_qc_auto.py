@@ -159,6 +159,9 @@ def test_cpu_stream_and_unavailable_hardware(monkeypatch):
     monkeypatch.setattr(mx, "get_active_memory", lambda: 300)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 700)
     assert _dispatch._auto_host(MAX_WORKSPACE) is None
+    monkeypatch.setattr(_dispatch, "_effective_qc_allocator_limits", lambda: (4000, 100))
+    monkeypatch.setattr(mx, "get_memory_limit", lambda: 1500)
+    assert _dispatch._auto_host(MAX_WORKSPACE) == (_HOST, 500)
 
 
 def test_exchange_checks_both_spins_and_tolerances(monkeypatch, small_crossover):

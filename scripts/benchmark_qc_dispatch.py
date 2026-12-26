@@ -21,6 +21,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, blas_provider
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.qc import (
@@ -942,6 +943,9 @@ def _measure(
     source_sha256: str,
     memory_cap_bytes: int | None = None,
 ) -> dict[str, Any]:
+    # Structural planning never reaches this numerical worker.
+    case_bytes, _ = _estimated_case_bytes_and_ops(method, case)
+    _admission.admit(additional_bytes=case_bytes)
     run, plan_fn = _make_case(method, case)
     planner = plan_fn()
     ozaki_ok = _probe_ozaki_available() if include_ozaki is None else include_ozaki

@@ -13,6 +13,7 @@ import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
     ensure_ozaki_available,
@@ -729,6 +730,7 @@ def _build_spin_exchange_from_mo(b_tensor: np.ndarray, c_occ: np.ndarray) -> np.
         l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
         l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
         k_mat += l_2d @ l_2d.T
+        del l_pui, l_2d
     return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64)
 
 
@@ -960,13 +962,15 @@ class _MetalFP32UHFFockBuilder:
         self._b_tensor = b_tensor
         self._overlap = overlap
         self._n_aux, self._n_ao, _ = b_tensor.shape
-        bytes_per_p = max(1, 20 * self._n_ao * self._n_ao)
-        self._p_blk = max(1, min(self._n_aux, _UHF_GPU_FP32_SLAB_CAP_BYTES // bytes_per_p))
+        self._p_blk, resident = _memory.admit_fp32_fock(
+            self._n_aux, self._n_ao,
+            slab_cap=_UHF_GPU_FP32_SLAB_CAP_BYTES,
+            resident_cap=_UHF_GPU_FP32_RESIDENT_CAP_BYTES,
+        )
         self._b_gpu_full: mx.array | None = None
         self._b_full_bytes = 0
         self._b_full_reported = False
-        b_fp32_bytes = 4 * self._n_aux * self._n_ao * self._n_ao
-        if b_fp32_bytes <= _UHF_GPU_FP32_RESIDENT_CAP_BYTES:
+        if resident:
             with np.errstate(over="ignore", invalid="ignore"):
                 arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
             self._b_gpu_full = mx.array(arr, dtype=mx.float32)
@@ -1759,6 +1763,10 @@ def run_uhf(
     n_beta = (n_elec - resolved_spin) // 2
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    _memory.admit_scf(
+        integrals, channels=2, history=min(cfg.diis_space, cfg.max_iterations),
+        exchange_columns=n_alpha if initial_density is None else n_ao,
+    )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)

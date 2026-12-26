@@ -379,15 +379,21 @@ def test_g10_cli_dry_run_cpu_and_invalid_requests(monkeypatch, capsys):
         capsys.readouterr()
 
 
-def test_g10_cli_smoke_and_micro_measure(capsys):
+def test_g10_cli_smoke_and_micro_measure(capsys, monkeypatch):
+    grants = []
+    monkeypatch.setattr(
+        bench._admission, "admit", lambda *, additional_bytes: grants.append(additional_bytes)
+    )
     assert bench.main(["--dry-run", "--case", "split-k"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["dry_run"] is True
     assert plan["evidence"] == "project-derived"
     assert [c["name"] for c in plan["cases"]] == ["split-k"]
     assert plan["measurements"] == []
+    assert not grants
 
     micro = bench._measure(bench.Case("micro", "square", 8, 8, 8), "cpu", MAX_WORKSPACE)
+    assert len(grants) == 1 and 3 * 8**3 <= grants[0] < 1 << 20
     assert micro["route"] == "blas"
     assert micro["mlx_peak_bytes"] is None
     assert micro["mlx_active_plus_cache_bytes"] is None

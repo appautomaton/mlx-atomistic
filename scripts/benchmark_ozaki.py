@@ -18,8 +18,10 @@ from time import perf_counter
 
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import gemm
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, blas_provider
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, PREFIXES, SLAB_K, blas_provider
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 
 DEADLINE = 240
 REPEATS = 5
@@ -153,6 +155,18 @@ def _evidence_label(backend: str, records: list[dict]) -> str:
 
 def _measure(case: Case, backend: str, workspace: int) -> dict:
     """Time synchronous end-to-end products with identical seeded inputs per route."""
+    # A route has its own PID. Include operand generation and comparison
+    # before the timer starts, and bound Metal scratch by the actual shape.
+    m, n, k = case.m, case.n, case.k
+    complex_input = case.distribution == "complex16"
+    gram = case.family == "gram"
+    payload = (16 if complex_input else 8) * (m * k + (0 if gram else n * k) + m * n)
+    scratch = 0
+    if backend == "gpu":
+        inputs = input_usage(m, n, k, complex_input, shared=gram)
+        tile = tile_usage(m, n, k, (max(PREFIXES),) * (4 if complex_input else 1))
+        scratch = min(workspace, inputs.peak_bytes + tile.peak_bytes)
+    _admission.admit(additional_bytes=max(3 * payload, payload + scratch))
     mx = None
     metal_active = False
     prev_cache_limit = None

@@ -10,14 +10,17 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, blas_provider
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
     ensure_metal_fp32_available,
     ensure_ozaki_available,
     max_width_for_ozaki,
+    ozaki_effective_budget,
     qc_gemm,
     round_rows_for_ozaki,
 )
@@ -41,8 +44,7 @@ from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
-    _as_real_f64_contiguous,
-    _check_chunked_finite_and_symmetric,
+    _correlation_factor,
     build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
@@ -249,7 +251,11 @@ def _preround_b_iap_inplace(
     row_chunk: int = 2048,
 ) -> None:
     flat = b_iap.reshape(-1, b_iap.shape[2])
-    n_rows = flat.shape[0]
+    n_rows, n_aux = flat.shape
+    rc = min(n_rows, row_chunk)
+    preround_bytes = (8 if flat.dtype == np.dtype(np.float64) else 16) * rc * n_aux + 32 * rc
+    if preround_bytes > _MP2_OZAKI_TILE_CAP_BYTES:
+        _admission.admit(additional_bytes=int(preround_bytes))
     for r0 in range(0, n_rows, row_chunk):
         r1 = min(n_rows, r0 + row_chunk)
         flat[r0:r1] = round_rows_for_ozaki(flat[r0:r1], max_width=max_width)
@@ -292,15 +298,7 @@ def _resolve_b_tensor(
             )
             raise ValueError(msg)
     if b_tensor is not None:
-        resolved = _as_real_f64_contiguous(b_tensor, "b_tensor")
-        if resolved.ndim != 3 or resolved.shape[0] < 1 or resolved.shape[1:] != (n_ao, n_ao):
-            msg = (
-                f"b_tensor must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, "
-                f"got {resolved.shape}"
-            )
-            raise ValueError(msg)
-        max_asym = _check_chunked_finite_and_symmetric(resolved, "b_tensor")
-        return resolved, max_asym > 0.0
+        return _correlation_factor(b_tensor, n_ao)
     if integrals is None:
         msg = "either integrals or b_tensor must be provided"
         raise ValueError(msg)
@@ -430,6 +428,14 @@ def _run_rimp2_impl(
         msg = "RI-MP2 requires strictly positive virtual-occupied energy denominators"
         raise ValueError(msg)
 
+    _memory.admit_mp2(
+        ((n_occ_active, n_virt),),
+        n_aux,
+        cfg.block_size,
+        max_tile_bytes=max(
+            _MP2_CPU_TILE_CAP_BYTES, _MP2_FP32_TILE_CAP_BYTES, _MP2_OZAKI_TILE_CAP_BYTES
+        ),
+    )
     c_occ = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
 
@@ -571,6 +577,14 @@ def _run_rimp2_impl(
                 min_dim=cfg.ozaki_min_dim,
                 min_ops=cfg.ozaki_min_ops,
             ):
+                assert host is not None
+                max_m = min(n_occ_active, block_size) * n_virt
+                eff = ozaki_effective_budget(cfg.ozaki_workspace_bytes, host.recommended_bytes)
+                inp = input_usage(max_m, max_m, n_aux, False, shared=False).peak_bytes
+                tile = tile_usage(max_m, max_m, n_aux, (cfg.ozaki_target_prefix,)).peak_bytes
+                _admission.admit(
+                    additional_bytes=int(32 * n_virt**2 + 8 * max_m**2 + min(eff, inp + tile))
+                )
                 t_r = time.perf_counter()
                 max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
                 _preround_b_iap_inplace(b_iap, max_width=max_width)

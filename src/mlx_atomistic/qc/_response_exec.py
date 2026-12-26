@@ -10,6 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _supports_mpp_fp32
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
@@ -206,6 +207,7 @@ class RICPUResponseExecutor:
                 raise ValueError(msg)
             scf_slab_size = 0
             lr_slab_size = 0
+            planned = out_bytes
         else:
             fixed_ao_bytes = (_FIXED_AO_SPIN_PAIR if spin_pair else _FIXED_AO) * ao_mat_bytes
             all_ao_sym = (scf_ao_sym or n_aux == 0) and (lr_ao_sym or n_aux_lr == 0)
@@ -226,7 +228,9 @@ class RICPUResponseExecutor:
             p_max = (budget - fixed_ao_bytes) // per_p_bytes
             scf_slab_size = min(n_aux, p_max) if n_aux > 0 else 0
             lr_slab_size = min(n_aux_lr, p_max) if n_aux_lr > 0 else 0
+            planned = fixed_ao_bytes + per_p_bytes * max(scf_slab_size, lr_slab_size)
 
+        _admission.admit(additional_bytes=planned)
         self._n_ao = n_ao
         self._n_aux = n_aux
         self._n_aux_lr = n_aux_lr
@@ -895,6 +899,13 @@ class RIMetalFP32ResponseExecutor:
         self._gemm_nn: Callable[[mx.array, mx.array], mx.array] = _gpu_gemm_fp32_nn
         self._gemm_nt: Callable[[mx.array, mx.array], mx.array] = _gpu_gemm_fp32_nt
 
+        # Resident uploads briefly hold a host staging copy. They precede
+        # slab work and the long-range upload follows the full-range upload.
+        lr_res_bytes = lr_fp32 if lr_is_resident else 0
+        staging = max(2 * scf_res_bytes, scf_res_bytes + 2 * lr_res_bytes)
+        if staging:
+            planned_active = max(planned_active, staging + ao_f64 + rounding_bytes)
+        _admission.admit(additional_bytes=planned_active)
         cache_cap = min(_DEFAULT_METAL_CACHE_CAP_BYTES, max(0, budget - planned_active))
         self._cache_scope = bounded_qc_cache(cache_cap)
         self._cache_scope.__enter__()

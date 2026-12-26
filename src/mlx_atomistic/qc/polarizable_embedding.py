@@ -12,7 +12,9 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import GemmInfo
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import plan_exchange
@@ -540,6 +542,8 @@ def compute_electric_field_integrals(
     n_sites = int(coords.shape[0])
     n_ao = basis.n_ao
     _check_field_integral_budget(n_sites, n_ao, max_field_integral_bytes)
+    if n_sites:
+        _admission.admit(additional_bytes=24 * n_sites * n_ao**2 + _FIELD_INT_SCRATCH_CAP_BYTES)
     coords = np.ascontiguousarray(coords, dtype=np.float64)
     if not np.all(np.isfinite(coords)):
         msg = "site_positions_bohr must contain only finite values"
@@ -1839,6 +1843,10 @@ def run_polarizable_ri_rhf(
     n_occ = integrals.n_electrons // 2
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    _memory.admit_scf(
+        integrals, channels=1, history=min(cfg.diis_space, cfg.max_iterations),
+        exchange_columns=n_occ if initial_density is None else n_ao,
+    )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)

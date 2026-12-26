@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 import scipy.special
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp
 from mlx_atomistic.qc.basis import BasisSet, BasisShell
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
@@ -1321,6 +1322,9 @@ def prepare_grid_ao_cache(
     n_comp = 4 if deriv_order == 1 else 1
     total_ao_bytes = n_comp * grid.n_grid * basis.n_ao * 8
 
+    # Streaming retains a single evaluated chunk, even when the cache is disabled.
+    chunk_bytes = n_comp * min(grid.n_grid, eff_chunk) * basis.n_ao * 8
+    _admission.admit(additional_bytes=total_ao_bytes if total_ao_bytes <= budget else chunk_bytes)
     if total_ao_bytes <= budget:
         chunks: list[tuple[np.ndarray, np.ndarray]] = []
         coords = grid.coords_bohr

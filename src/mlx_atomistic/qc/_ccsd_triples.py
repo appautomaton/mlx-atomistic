@@ -11,6 +11,46 @@ _TRIPLES_OVVV_CAP_BYTES = 64 << 20
 _SEMICANON_OFFDIAG_TOL = 1e-12
 
 
+def _rotation_block_size(n_aux: int, n_o: int, n_v: int) -> int:
+    bytes_per_p = max(1, 8 * (n_o**2 + n_o * n_v + n_v**2))
+    return max(1, min(n_aux, _TRIPLES_OVVV_CAP_BYTES // bytes_per_p))
+
+
+def _ovvv_cache_plan(n_o: int, n_v: int) -> tuple[int, bool, int]:
+    slice_bytes = max(1, 8 * n_v**3)
+    return (
+        slice_bytes,
+        n_o * slice_bytes <= _TRIPLES_OVVV_CAP_BYTES,
+        max(3, _TRIPLES_OVVV_CAP_BYTES // slice_bytes),
+    )
+
+
+def _triples_workspace_bytes(
+    n_aux: int, n_o: int, n_v: int, *, has_ovov: bool, rotate: bool
+) -> int:
+    """Estimate new arrays above the caller's live MO factors and amplitudes."""
+    doubles = (n_o * n_v) ** 2
+    ooov = n_o**3 * n_v
+    fock = 6 * (n_o**2 + n_v**2) + 4 * n_o * n_v + n_o + n_v
+    rotated = rotation = 0
+    if rotate:
+        factor_values = n_o**2 + n_o * n_v + n_v**2
+        rotated = doubles + n_aux * factor_values
+        rotation = max(
+            4 * doubles,
+            rotated + 3 * _rotation_block_size(n_aux, n_o, n_v) * factor_values,
+        )
+
+    slice_bytes, cache_all, cache_limit = _ovvv_cache_plan(n_o, n_v)
+    # In LRU mode, the next slice is allocated before the oldest is evicted.
+    cache_peak = n_o if cache_all else min(n_o, cache_limit + 1)
+    ovov = 0 if has_ovov and not rotate else doubles
+    build_ooov = 8 * (rotated + 2 * ooov)
+    loop = 8 * (rotated + ooov + doubles + ovov + n_aux * n_v)
+    loop += (cache_peak + 8) * slice_bytes  # Energy cube, summands and denominator work.
+    return 8 * fock + max(8 * rotation, build_ooov, loop)
+
+
 def _rotate_t2_mo(
     t2: np.ndarray,
     u_o: np.ndarray,
@@ -40,8 +80,7 @@ def _rotate_b_three_center(
     b_vv_rot = np.empty((n_aux, n_v, n_v), dtype=np.float64)
 
     # Chunk along auxiliary index to keep scratch bounded.
-    bytes_per_p = max(1, 8 * (n_o * n_o + n_o * n_v + n_v * n_v))
-    p_blk = max(1, min(n_aux, _TRIPLES_OVVV_CAP_BYTES // bytes_per_p))
+    p_blk = _rotation_block_size(n_aux, n_o, n_v)
     u_o_t = np.ascontiguousarray(u_o.T)
     u_v_t = np.ascontiguousarray(u_v.T)
 
@@ -49,9 +88,11 @@ def _rotate_b_three_center(
         p1 = min(n_aux, p0 + p_blk)
         oo_blk = np.matmul(u_o_t, np.matmul(b_oo[p0:p1], u_o))
         b_oo_rot[p0:p1] = 0.5 * oo_blk + 0.5 * oo_blk.transpose(0, 2, 1)
+        del oo_blk
         b_ov_rot[p0:p1] = np.matmul(u_o_t, np.matmul(b_ov[p0:p1], u_v))
         vv_blk = np.matmul(u_v_t, np.matmul(b_vv[p0:p1], u_v))
         b_vv_rot[p0:p1] = 0.5 * vv_blk + 0.5 * vv_blk.transpose(0, 2, 1)
+        del vv_blk
 
     return b_oo_rot, b_ov_rot, b_vv_rot
 
@@ -91,6 +132,8 @@ def _semicanonicalize_for_triples(
 
     eps_o, u_o = scipy.linalg.eigh(f_oo_sym, check_finite=False)
     eps_v, u_v = scipy.linalg.eigh(f_vv_sym, check_finite=False)
+    if min(t1.shape) <= 1:
+        return t1, t2, b_oo, b_ov, b_vv, eps_o, eps_v, f_ov, ovov
     t1_rot = np.ascontiguousarray(u_o.T @ t1 @ u_v, dtype=np.float64)
     t2_rot = _rotate_t2_mo(t2, u_o, u_v)
     f_ov_rot = np.ascontiguousarray(u_o.T @ f_ov @ u_v, dtype=np.float64)
@@ -175,7 +218,7 @@ def compute_triples_from_mo(
     # ooov[j, l, i, a] = (jl|ia) -> store as ooov_ji[j, i, a, l] for fast GEMM.
     ooov_raw = (b_oo_2d.T @ b_ov_2d).reshape(n_o, n_o, n_o, n_v)
     ooov_ji = np.ascontiguousarray(ooov_raw.transpose(0, 2, 3, 1))
-    del ooov_raw
+    del ooov_raw, b_oo_2d, b_oo_s
 
     ovov_arr = (
         (b_ov_2d.T @ b_ov_2d).reshape(n_o, n_v, n_o, n_v) if ovov_s is None else ovov_s
@@ -189,13 +232,12 @@ def compute_triples_from_mo(
 
     # Precompute G_i[a, b, d] = (ia|bd) if total fits within 64 MiB, else use a
     # bounded LRU cache (minimum 3 slices so (i, j, k) never thrash inside a triple).
-    slice_bytes = max(1, 8 * n_v * n_v * n_v)
     b_vv_2d = np.ascontiguousarray(b_vv_s.reshape(n_aux, n_v * n_v))
     ovvv_full: np.ndarray | None = None
     ovvv_cache: OrderedDict[int, np.ndarray] = OrderedDict()
-    max_cached_slices = max(3, _TRIPLES_OVVV_CAP_BYTES // slice_bytes)
+    _, cache_all, max_cached_slices = _ovvv_cache_plan(n_o, n_v)
 
-    if n_o * slice_bytes <= _TRIPLES_OVVV_CAP_BYTES:
+    if cache_all:
         ovvv_full = (b_ov_2d.T @ b_vv_2d).reshape(n_o, n_v * n_v, n_v)
 
     def get_ovvv_2d(occ_idx: int) -> np.ndarray:
@@ -241,6 +283,7 @@ def compute_triples_from_mo(
                         + p_kii.transpose(1, 2, 0)
                         + p_kii.transpose(2, 1, 0)
                     )
+                    del p_iik, p_iki, p_kii
                     mult = 1.0
                 elif j == k:
                     p_ijj = build_w_part(i, j, j)
@@ -254,6 +297,7 @@ def compute_triples_from_mo(
                         + p_jji.transpose(2, 0, 1)
                         + p_jji.transpose(2, 1, 0)
                     )
+                    del p_ijj, p_jij, p_jji
                     mult = 1.0
                 else:
                     w_abc = (
@@ -280,6 +324,7 @@ def compute_triples_from_mo(
                     )
 
                 x_abc = w_abc + v_abc
+                del v_abc
                 z_abc = (
                     4.0 * x_abc
                     + x_abc.transpose(1, 2, 0)
@@ -288,7 +333,9 @@ def compute_triples_from_mo(
                     - 2.0 * x_abc.transpose(2, 1, 0)
                     - 2.0 * x_abc.transpose(0, 2, 1)
                 )
+                del x_abc
                 denom = (eps_o[i] + eps_o[j] + eps_o[k]) - e_vvv
                 e_triples += mult * float(np.sum((w_abc * z_abc) / denom))
+                del w_abc, z_abc, denom
 
     return float(e_triples)

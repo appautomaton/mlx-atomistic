@@ -14,6 +14,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.sparse.linalg
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._eri_metal import apply_eri_3c_schwarz_mask
@@ -98,10 +99,13 @@ from mlx_atomistic.qc.grad import (
     _freeze_grad_array,
     _make_local_ri_integrals,
     _MetricFactor,
+    _relaxed_density_bytes,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
     _resolve_grad_eri_options,
     _resolve_scf_schwarz_state,
+    _scf_density_bytes,
+    _transition_density_bytes,
     _validate_optional_eri_backend,
     _validate_optional_eri_precision,
     _validate_optional_nonneg_real,
@@ -1753,6 +1757,31 @@ def _solve_cpks_zvector(
     return best_x, False, max_iter, best_res
 
 
+def _tda_density_bytes(
+    n_ao: int,
+    factor: _MetricFactor,
+    n_occ: int,
+    n_occ_act: int,
+    n_virt: int,
+    *,
+    coulomb: bool,
+    exchange: bool,
+) -> int:
+    """Count the separable ``gamma_3c`` that stays live beside the transition one."""
+
+    dense = 8 * factor.n_aux * n_ao**2
+    # The separable Coulomb term adds two dense products to gamma_3c at once.
+    size = (3 if coulomb else 2) * dense + 40 * factor.n_aux**2
+    size = max(size, _scf_density_bytes(n_ao, factor))
+    if exchange:
+        size = max(
+            size,
+            _relaxed_density_bytes(n_ao, factor, n_occ),
+            2 * dense + _transition_density_bytes(n_ao, factor, n_occ_act, n_virt),
+        )
+    return int(size)
+
+
 def _build_tda_separable_2e_densities(
     b_tensor: np.ndarray,
     factor: _MetricFactor,
@@ -2880,6 +2909,13 @@ def _run_ri_tda_gradient_once(
         w_rks = w_rks + dropped_ao.rhf_delta_w(fock_ao, d_rks)
         w_rks = 0.5 * w_rks + 0.5 * w_rks.T
 
+    n_ao = orb_basis.n_ao
+    has_exchange = spec.hf_exchange_alpha != 0.0
+    has_lr_density = need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0
+    density_bytes = _scf_density_bytes(n_ao, factor_scf, *((n_occ,) if has_exchange else ()))
+    if has_lr_density:
+        density_bytes = max(density_bytes, _scf_density_bytes(n_ao, factor_lr, n_occ))
+    _admission.admit(additional_bytes=density_bytes)
     gamma_3c_rks, gamma_2c_rks = _build_rks_2e_densities(
         b_scf,
         factor_scf,
@@ -2903,7 +2939,7 @@ def _run_ri_tda_gradient_once(
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_rks, n_atoms=system.n_atoms)
     del gamma_3c_rks, gamma_2c_rks
 
-    if need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0:
+    if has_lr_density:
         gamma_3c_lr_rks, gamma_2c_lr_rks = _build_rks_lr_exchange_densities(
             b_lr,
             factor_lr,
@@ -3196,6 +3232,17 @@ def _run_ri_tda_gradient_once(
     w_tda_ao = 0.5 * w_tda_ao + 0.5 * w_tda_ao.T
 
     # 3. Excited-state 1e, 2e (full-range and range-separated), XC, and QM/MM gradients.
+    orbitals = (n_occ, n_occ_act, n_virt)
+    density_bytes = _tda_density_bytes(
+        n_ao, factor_scf, *orbitals, coulomb=True, exchange=has_exchange
+    )
+    if has_lr_density:
+        # The full-range tensors are released before the long-range build.
+        density_bytes = max(
+            density_bytes,
+            _tda_density_bytes(n_ao, factor_lr, *orbitals, coulomb=False, exchange=True),
+        )
+    _admission.admit(additional_bytes=density_bytes)
     gamma_3c_tda, gamma_2c_tda = _build_tda_separable_2e_densities(
         b_scf,
         factor_scf,
@@ -3235,7 +3282,7 @@ def _run_ri_tda_gradient_once(
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_tda, n_atoms=system.n_atoms)
     del gamma_3c_tda, gamma_2c_tda
 
-    if need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0:
+    if has_lr_density:
         gamma_3c_lr_sep, gamma_2c_lr_sep = _build_tda_separable_2e_densities(
             b_lr,
             factor_lr,

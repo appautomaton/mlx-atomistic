@@ -7,12 +7,18 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.linalg
 
-from mlx_atomistic.qc._ccsd_triples import compute_triples_from_mo
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import _memory
+from mlx_atomistic.qc._ccsd_triples import (
+    _SEMICANON_OFFDIAG_TOL,
+    _triples_workspace_bytes,
+    compute_triples_from_mo,
+)
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
-    _check_chunked_finite_and_symmetric,
     _check_matrix_finite_and_symmetric,
+    _correlation_factor,
 )
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
@@ -26,7 +32,6 @@ __all__ = [
 
 _CCSD_HALF_TRANSFORM_CAP_BYTES = 64 << 20
 _CCSD_VVVV_SCRATCH_CAP_BYTES = 64 << 20
-_CANON_OFFDIAG_TOL = 1e-12
 _DIIS_MAX_COEFF_NORM = 1e4
 _DIIS_RCOND_TOL = 1e-12
 _DIIS_COLLINEAR_TOL = 1e-12
@@ -503,14 +508,7 @@ def _validate_rhf_and_resolve_b(
             raise ValueError(msg)
 
     if b_tensor is not None:
-        resolved_b = _as_real_f64_contiguous(b_tensor, "b_tensor")
-        if resolved_b.ndim != 3 or resolved_b.shape[0] < 1 or resolved_b.shape[1:] != (n_ao, n_ao):
-            msg = (
-                f"b_tensor must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, "
-                f"got {resolved_b.shape}"
-            )
-            raise ValueError(msg)
-        max_asym = _check_chunked_finite_and_symmetric(resolved_b, "b_tensor")
+        resolved_b, symmetrize = _correlation_factor(b_tensor, n_ao)
         return (
             mo_coeff,
             fock_sym,
@@ -520,7 +518,7 @@ def _validate_rhf_and_resolve_b(
             n_mo,
             n_occ,
             resolved_b,
-            max_asym > 0.0,
+            symmetrize,
         )
 
     if integrals is None:
@@ -539,6 +537,66 @@ def _validate_rhf_and_resolve_b(
         selected,
         False,
     )
+
+
+def _half_transform_block_size(n_aux: int, n_ao: int, n_act: int) -> int:
+    bytes_per_p = max(1, 8 * (n_ao * n_act + n_act**2))
+    return max(1, min(n_aux, _CCSD_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+
+
+def _mo_transform_workspace_bytes(
+    n_aux: int, n_ao: int, n_o: int, n_v: int, *, symmetrize: bool
+) -> int:
+    """Scratch for one AO-to-MO block, apart from the three retained outputs."""
+    n_act = n_o + n_v
+    width = _half_transform_block_size(n_aux, n_ao, n_act)
+    half = n_ao * n_act
+    block = max(2 * half, half + n_act**2, n_act**2 + 3 * max(n_o**2, n_v**2))
+    if symmetrize:
+        block = max(block, 3 * n_ao**2)
+    return 8 * (half + width * block)
+
+
+def _vvvv_block_size(n_o: int, n_v: int) -> int:
+    bytes_per_b = max(1, 24 * n_v**2 + 16 * n_o**2)
+    return max(1, _CCSD_VVVV_SCRATCH_CAP_BYTES // bytes_per_b)
+
+
+def _vvvv_workspace_values(n_aux: int, n_o: int, n_v: int) -> int:
+    """Count ladder result, packed amplitude pairs, transpose and one actual tile."""
+    pos_o, neg_o = n_o * (n_o + 1) // 2, n_o * (n_o - 1) // 2
+    pos_v, neg_v = n_v * (n_v + 1) // 2, n_v * (n_v - 1) // 2
+    plus, minus = pos_o * pos_v, neg_o * neg_v
+    doubles = (n_o * n_v) ** 2
+    # Packing holds one symmetrized amplitude array, a row gather and triangular copies.
+    packing = doubles + max(pos_o * n_v**2 + 2 * plus, plus + neg_o * n_v**2 + 2 * minus)
+    width = min(n_v, _vvvv_block_size(n_o, n_v))
+    tile = width * (n_v**2 + 3 * pos_v + n_o**2 + 2 * pos_o)
+    contraction = plus + minus + n_aux * n_v**2 + tile
+    return doubles + 4 * (n_o**2 + n_v**2) + max(packing, contraction)
+
+
+def _ccsd_workspace_bytes(
+    n_aux: int, n_ao: int, n_o: int, n_v: int, history: int, *, symmetrize: bool
+) -> int:
+    """Project the initial transform or the larger of amplitude update and residual work."""
+    singles = n_o * n_v
+    doubles = singles**2
+    # Denominators, two ovov layouts, current and candidate amplitudes.
+    outer = 5 * (doubles + singles)
+    # DIIS keeps amplitude/error pairs and normalizes the error subspace in scratch.
+    update = outer + (8 + 3 * history) * (doubles + singles) + 8 * (history + 1) ** 2
+    # Dressed factors, their contraction scratch and the ring/exchange permutations.
+    fock = 10 * (n_o**2 + n_v**2 + singles) + n_aux
+    dressed = n_aux * (3 * n_o**2 + 6 * singles + 2 * n_v**2)
+    rings = 8 * doubles + 2 * n_o**4 + dressed
+    # Dead ring, exchange and hole-hole buffers are dropped before the ladder call.
+    ladder = 2 * doubles + n_aux * n_v**2 + _vvvv_workspace_values(n_aux, n_o, n_v)
+    residual = outer + 2 * history * (doubles + singles) + fock + max(rings, ladder)
+    transform = 8 * (doubles + singles) + _mo_transform_workspace_bytes(
+        n_aux, n_ao, n_o, n_v, symmetrize=symmetrize
+    )
+    return max(transform, 8 * max(update, residual))
 
 
 def _transform_b_to_mo_blocks(
@@ -560,8 +618,7 @@ def _transform_b_to_mo_blocks(
     b_ov = np.empty((n_aux, n_o, n_v), dtype=np.float64, order="C")
     b_vv = np.empty((n_aux, n_v, n_v), dtype=np.float64, order="C")
 
-    bytes_per_p = max(1, 8 * (n_ao * n_act + n_act * n_act))
-    p_blk = max(1, min(n_aux, _CCSD_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    p_blk = _half_transform_block_size(n_aux, n_ao, n_act)
 
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
@@ -570,13 +627,17 @@ def _transform_b_to_mo_blocks(
         if symmetrize_chunks:
             b_blk = 0.5 * b_blk + 0.5 * b_blk.transpose(0, 2, 1)
         half = (b_blk.reshape(bp * n_ao, n_ao) @ c_act).reshape(bp, n_ao, n_act)
+        del b_blk
         half_t = np.ascontiguousarray(half.transpose(0, 2, 1)).reshape(bp * n_act, n_ao)
+        del half
         b_act = (half_t @ c_act).reshape(bp, n_act, n_act)
+        del half_t
         oo_blk = b_act[:, :n_o, :n_o]
         vv_blk = b_act[:, n_o:, n_o:]
         b_oo[p0:p1] = 0.5 * oo_blk + 0.5 * oo_blk.transpose(0, 2, 1)
         b_ov[p0:p1] = b_act[:, :n_o, n_o:]
         b_vv[p0:p1] = 0.5 * vv_blk + 0.5 * vv_blk.transpose(0, 2, 1)
+        del b_act, oo_blk, vv_blk
 
     return b_oo, b_ov, b_vv
 
@@ -592,7 +653,7 @@ def _build_fock_preconditioner(
     off_oo = float(np.max(np.abs(f_oo_sym - np.diag(np.diag(f_oo_sym)))))
     off_vv = float(np.max(np.abs(f_vv_sym - np.diag(np.diag(f_vv_sym)))))
 
-    if off_oo <= _CANON_OFFDIAG_TOL and off_vv <= _CANON_OFFDIAG_TOL:
+    if off_oo <= _SEMICANON_OFFDIAG_TOL and off_vv <= _SEMICANON_OFFDIAG_TOL:
         eps_o = np.ascontiguousarray(np.diag(f_oo_sym), dtype=np.float64)
         eps_v = np.ascontiguousarray(np.diag(f_vv_sym), dtype=np.float64)
         u_o: np.ndarray | None = None
@@ -656,6 +717,7 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
 
     t_sym = 0.5 * (t2 + t2.transpose(1, 0, 2, 3))
     t_plus = t_sym[occ_p_i, occ_p_j][:, vir_p_c, vir_p_d].copy()
+    del t_sym
     off_diag_v = vir_p_c != vir_p_d
     t_plus[:, off_diag_v] *= 2.0
     t_plus = np.ascontiguousarray(t_plus, dtype=np.float64)
@@ -667,6 +729,7 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
             2.0 * t_asym[occ_m_i, occ_m_j][:, vir_m_c, vir_m_d],
             dtype=np.float64,
         )
+        del t_asym
     else:
         t_minus = np.empty((0, 0), dtype=np.float64)
 
@@ -674,8 +737,7 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
     # produces contiguous views for BLAS DGEMM. Budget 24*n_v^2 + 16*n_o^2 bytes
     # per b column to cover v_blk, packed symmetrization temporaries, and r_ab.
     bb_v_c_p = np.ascontiguousarray(bb_vv.transpose(1, 2, 0), dtype=np.float64)
-    bytes_per_b = max(1, 24 * n_v * n_v + 16 * n_o * n_o)
-    b_blk = max(1, _CCSD_VVVV_SCRATCH_CAP_BYTES // bytes_per_b)
+    b_blk = _vvvv_block_size(n_o, n_v)
 
     for a in range(n_v):
         bb_a = bb_v_c_p[a]
@@ -695,6 +757,7 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
             r_ab = np.empty((n_o, n_o, nb), dtype=np.float64)
             r_ab[occ_p_i, occ_p_j, :] = r_plus
             r_ab[occ_p_j, occ_p_i, :] = r_plus
+            del v_plus, r_plus
 
             if has_minus:
                 # V_{cd} = v_blk[:, d, c], so 0.5*(V_{cd}-V_{dc}) uses (d, c) - (c, d).
@@ -705,11 +768,13 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
                 r_minus = t_minus @ v_minus.T
                 r_ab[occ_m_i, occ_m_j, :] += r_minus
                 r_ab[occ_m_j, occ_m_i, :] -= r_minus
+                del v_minus, r_minus
 
             out[:, :, a, b0:b1] = r_ab
             if b1 > a + 1:
                 start = 1 if b0 == a else 0
                 out[:, :, b0 + start : b1, a] = r_ab[:, :, start:].transpose(1, 0, 2)
+            del v_blk, r_ab
 
     return out
 
@@ -792,11 +857,13 @@ def _compute_t1_dressed_residuals(
         + 2.0 * np.tensordot(x_p, bb_vo, axes=([0], [0]))
         - np.einsum("pak,pki->ai", m_vak, bb_oo, optimize=True)
     )
+    del x_p, m_oik, m_vak, f_oo_0, f_vv_0, f_vo_0
 
     # 3. Shared three-index contraction Y[P, i, c] = sum_{k,d} B_ov[P, k, d] u2[i, k, c, d].
     b_ov_2d = np.ascontiguousarray(b_ov.reshape(n_aux, n_o * n_v))
     u2_kd_ic = np.ascontiguousarray(u2.transpose(1, 3, 0, 2)).reshape(n_o * n_v, n_o * n_v)
     y_pic = (b_ov_2d @ u2_kd_ic).reshape(n_aux, n_o, n_v)
+    del u2_kd_ic
 
     # 4. Singles residual R1[i, a].
     r1 = (
@@ -809,6 +876,7 @@ def _compute_t1_dressed_residuals(
     # 5. Effective 1-body intermediates for R2 (reusing Y[P, i, c]).
     f_vv_eff = fb_vv - np.einsum("pkc,pka->ac", b_ov, y_pic, optimize=True)
     f_oo_eff = fb_oo + np.einsum("pkc,pic->ki", b_ov, y_pic, optimize=True)
+    del fb_oo, fb_vv, fb_ov, fb_vo
 
     # 6. Hole-hole ladder W_oooo[k, i, l, j].
     bb_oo_2d = np.ascontiguousarray(bb_oo.reshape(n_aux, n_o * n_o))
@@ -816,17 +884,20 @@ def _compute_t1_dressed_residuals(
     ovov_kl_cd = np.ascontiguousarray(ovov.transpose(0, 2, 1, 3)).reshape(n_o * n_o, n_v * n_v)
     t2_ij_cd = np.ascontiguousarray(t2.reshape(n_o * n_o, n_v * n_v))
     w_oooo += (ovov_kl_cd @ t2_ij_cd.T).reshape(n_o, n_o, n_o, n_o).transpose(0, 2, 1, 3)
+    del ovov_kl_cd
 
     # 7. Particle-hole ring (J) and exchange (K) intermediates via BLAS DGEMM.
     # J[k, c, b, j] = sum_P B_ov[P, k, c] (Bb_vo[P, b, j] + 0.5 * Y[P, j, b])
     #                 - 0.5 * sum_{n,f} (kf|nc) t2[n, j, f, b]
     rhs_j = np.ascontiguousarray(bb_vo + 0.5 * y_pic.transpose(0, 2, 1)).reshape(n_aux, n_v * n_o)
     j_kcbj = (b_ov_2d.T @ rhs_j).reshape(n_o, n_v, n_v, n_o)
+    del rhs_j, y_pic
 
     # (kf|nc) = ovov[k, f, n, c] -> reshape ((k, c), (n, f))
     ovov_kc_nf = np.ascontiguousarray(ovov.transpose(0, 3, 2, 1)).reshape(n_o * n_v, n_o * n_v)
     t2_nf_bj = np.ascontiguousarray(t2.transpose(0, 2, 3, 1)).reshape(n_o * n_v, n_v * n_o)
     j_kcbj -= 0.5 * (ovov_kc_nf @ t2_nf_bj).reshape(n_o, n_v, n_v, n_o)
+    del t2_nf_bj
 
     # K[k, c, b, j] = sum_P Bb_oo[P, k, j] Bb_vv[P, b, c]
     #                 - 0.5 * sum_{n,f} (kf|nc) t2[n, j, b, f]
@@ -834,6 +905,7 @@ def _compute_t1_dressed_residuals(
     k_kcbj = (bb_oo_2d.T @ bb_vv_2d).reshape(n_o, n_o, n_v, n_v).transpose(0, 3, 2, 1).copy()
     t2_nf_bj_ex = np.ascontiguousarray(t2.transpose(0, 3, 2, 1)).reshape(n_o * n_v, n_v * n_o)
     k_kcbj -= 0.5 * (ovov_kc_nf @ t2_nf_bj_ex).reshape(n_o, n_v, n_v, n_o)
+    del t2_nf_bj_ex, ovov_kc_nf, bb_oo_2d, bb_oo, bb_vv_2d
 
     # 8. Combine pair-symmetrized R2 terms via BLAS DGEMM.
     # R2_pair[i, j, a, b] = sum_c F_vv_eff[a, c] t2[i, j, c, b]
@@ -843,26 +915,37 @@ def _compute_t1_dressed_residuals(
     #                       - sum_{k,c} K[k, c, b, i] t2[k, j, a, c]
     r2_pair = np.einsum("ac,ijcb->ijab", f_vv_eff, t2, optimize=True)
     r2_pair -= np.einsum("ki,kjab->ijab", f_oo_eff, t2, optimize=True)
+    del f_vv_eff, f_oo_eff
 
     u2_ia_kc = np.ascontiguousarray(u2.transpose(0, 2, 1, 3)).reshape(n_o * n_v, n_o * n_v)
-    t2_ia_kc = np.ascontiguousarray(t2.transpose(0, 2, 1, 3)).reshape(n_o * n_v, n_o * n_v)
+    del u2
     j_kc_jb = np.ascontiguousarray(j_kcbj.transpose(0, 1, 3, 2)).reshape(n_o * n_v, n_o * n_v)
-    k_kc_jb = np.ascontiguousarray(k_kcbj.transpose(0, 1, 3, 2)).reshape(n_o * n_v, n_o * n_v)
-
+    del j_kcbj
     r2_pair += (u2_ia_kc @ j_kc_jb).reshape(n_o, n_v, n_o, n_v).transpose(0, 2, 1, 3)
+    del u2_ia_kc, j_kc_jb
+
+    t2_ia_kc = np.ascontiguousarray(t2.transpose(0, 2, 1, 3)).reshape(n_o * n_v, n_o * n_v)
+    k_kc_jb = np.ascontiguousarray(k_kcbj.transpose(0, 1, 3, 2)).reshape(n_o * n_v, n_o * n_v)
+    del k_kcbj
     r2_pair -= (t2_ia_kc @ k_kc_jb).reshape(n_o, n_v, n_o, n_v).transpose(0, 2, 1, 3)
+    del t2_ia_kc
 
     t2_ja_kc = np.ascontiguousarray(t2.transpose(1, 2, 0, 3)).reshape(n_o * n_v, n_o * n_v)
     r2_pair -= (t2_ja_kc @ k_kc_jb).reshape(n_o, n_v, n_o, n_v).transpose(2, 0, 1, 3)
+    del t2_ja_kc, k_kc_jb
 
     # 9. Symmetric R2 terms: (ai|bj)_bar + W_oooo @ t2 + VVVV ladder + P(ij,ab) R2_pair.
     bb_vo_2d = np.ascontiguousarray(bb_vo.reshape(n_aux, n_v * n_o))
     r2 = (bb_vo_2d.T @ bb_vo_2d).reshape(n_v, n_o, n_v, n_o).transpose(1, 3, 0, 2).copy()
+    del bb_vo_2d, bb_vo
     w_ij_kl = np.ascontiguousarray(w_oooo.transpose(1, 3, 0, 2)).reshape(n_o * n_o, n_o * n_o)
+    del w_oooo
     r2 += (w_ij_kl @ t2_ij_cd).reshape(n_o, n_o, n_v, n_v)
+    del w_ij_kl, t2_ij_cd
     r2 += _contract_vvvv_ladder(bb_vv, t2)
     r2 += r2_pair
     r2 += r2_pair.transpose(1, 0, 3, 2)
+    del bb_vv, r2_pair
     r2 = 0.5 * r2 + 0.5 * r2.transpose(1, 0, 3, 2)
     return r1, r2
 
@@ -975,8 +1058,19 @@ def run_riccsd(
     f_vv = np.ascontiguousarray(c_vir.T @ fock_ao @ c_vir, dtype=np.float64)
     f_vv = 0.5 * f_vv + 0.5 * f_vv.T
     f_ov = np.ascontiguousarray(c_occ.T @ fock_ao @ c_vir, dtype=np.float64)
+    del mo_coeff, fock_ao
 
     eps_o, eps_v, u_o, u_v = _build_fock_preconditioner(f_oo, f_vv)
+    n_aux, n_ao, _ = resolved_b.shape
+    history = min(cfg.diis_space, max(0, cfg.max_iterations - max(1, cfg.diis_start) + 1))
+    _memory.admit_mo_blocks(
+        ((n_occ_active, n_virt),),
+        exchange_aux=n_aux,
+        transition_aux=n_aux,
+        extra_bytes=_ccsd_workspace_bytes(
+            n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
+        ),
+    )
     denom_1 = eps_o[:, None] - eps_v[None, :]
     denom_2 = (
         eps_o[:, None, None, None]
@@ -991,15 +1085,17 @@ def run_riccsd(
         c_vir,
         symmetrize_chunks=symmetrize_chunks,
     )
-    n_aux = b_ov.shape[0]
+    del resolved_b, c_occ, c_vir
     b_ov_2d = np.ascontiguousarray(b_ov.reshape(n_aux, n_occ_active * n_virt))
     ovov = (b_ov_2d.T @ b_ov_2d).reshape(n_occ_active, n_virt, n_occ_active, n_virt)
+    del b_ov_2d
     ovov_spin = np.ascontiguousarray(2.0 * ovov - ovov.transpose(0, 3, 2, 1), dtype=np.float64)
 
     # Iteration-0 MP2 guess: t1 = 0, t2 solves (F_vv t2 + t2 F_vv - F_oo t2 - t2 F_oo) = -(ia|jb).
     t1 = np.zeros((n_occ_active, n_virt), dtype=np.float64)
     r2_init = np.ascontiguousarray(ovov.transpose(0, 2, 1, 3), dtype=np.float64)
     _, t2 = _apply_fock_preconditioner(t1, r2_init, denom_1, denom_2, u_o, u_v)
+    del r2_init
     mp2_energy = _ccsd_energy(f_ov, ovov_spin, t1, t2)
     e_curr = mp2_energy
 
@@ -1029,8 +1125,10 @@ def run_riccsd(
     for it in range(1, cfg.max_iterations + 1):
         iterations = it
         dt1, dt2 = _apply_fock_preconditioner(r1, r2, denom_1, denom_2, u_o, u_v)
+        del r1, r2
         t1_new = t1 + dt1
         t2_new = 0.5 * (t2 + dt2) + 0.5 * (t2 + dt2).transpose(1, 0, 3, 2)
+        del dt1, dt2
         if not (np.all(np.isfinite(t1_new)) and np.all(np.isfinite(t2_new))):
             msg = f"RI-CCSD amplitudes diverged to non-finite values at iteration {it}"
             raise ValueError(msg)
@@ -1041,17 +1139,21 @@ def run_riccsd(
         else:
             t1_cand = t1_new
             t2_cand = t2_new
+        del t1_new, t2_new
 
         if diis is not None and it >= cfg.diis_start:
             vec_in = np.concatenate([t1_cand.ravel(), t2_cand.ravel()])
             err_in = np.concatenate([(t1_cand - t1).ravel(), (t2_cand - t2).ravel()])
             vec_out = diis.update(vec_in, err_in, copy=False)
-            t1_next = vec_out[:n1].reshape(n_occ_active, n_virt)
+            # Keep the singles without retaining the entire flattened DIIS vector.
+            t1_next = vec_out[:n1].reshape(n_occ_active, n_virt).copy()
             t2_raw = vec_out[n1:].reshape(n_occ_active, n_occ_active, n_virt, n_virt)
             t2_next = 0.5 * t2_raw + 0.5 * t2_raw.transpose(1, 0, 3, 2)
+            del vec_in, err_in, vec_out, t2_raw
         else:
             t1_next = t1_cand
             t2_next = 0.5 * t2_cand + 0.5 * t2_cand.transpose(1, 0, 3, 2)
+        del t1_cand, t2_cand
 
         e_next = _ccsd_energy(f_ov, ovov_spin, t1_next, t2_next)
         if not np.isfinite(e_next):
@@ -1080,6 +1182,7 @@ def run_riccsd(
         e_curr = e_next
         r1 = r1_next
         r2 = r2_next
+        del t1_next, t2_next, r1_next, r2_next
         max_residual = res_next
 
         if de <= cfg.energy_tol and max_residual <= cfg.amplitude_tol:
@@ -1090,6 +1193,15 @@ def run_riccsd(
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
     if cfg.include_triples and converged:
+        rotate = u_o is not None
+        del denom_1, denom_2, ovov_spin, r1, r2, diis, u_o, u_v
+        if n_occ_active > 1 and n_virt > 1:
+            # The current amplitudes, MO factors and ovov already contribute to RSS.
+            _admission.admit(
+                additional_bytes=_triples_workspace_bytes(
+                    n_aux, n_occ_active, n_virt, has_ovov=True, rotate=rotate
+                )
+            )
         triples_energy = compute_triples_from_mo(
             t1,
             t2,
@@ -1204,6 +1316,28 @@ def compute_riccsd_triples(
         )
         raise ValueError(msg)
 
+    n_aux, n_ao, _ = resolved_b.shape
+    doubles_bytes = ccsd_result.t2.nbytes
+    if n_occ_active > 1 and n_virt > 1:
+        # The standalone calculation also creates a symmetrized doubles copy
+        # and transforms new MO factors. These stay live through the (T) kernel.
+        transform = _mo_transform_workspace_bytes(
+            n_aux, n_ao, n_occ_active, n_virt, symmetrize=symmetrize_chunks
+        )
+        triples = _triples_workspace_bytes(
+            n_aux, n_occ_active, n_virt, has_ovov=False, rotate=True
+        )
+        fock = 8 * (2 * n_ao * (n_occ_active + n_virt) + (n_occ_active + n_virt)**2)
+        _memory.admit_mo_blocks(
+            ((n_occ_active, n_virt),),
+            exchange_aux=n_aux,
+            transition_aux=n_aux,
+            extra_bytes=max(3 * doubles_bytes, doubles_bytes + fock + max(transform, triples)),
+        )
+    elif doubles_bytes:
+        # Even for a Pauli-forbidden correction the supplied doubles are validated.
+        _admission.admit(additional_bytes=3 * doubles_bytes)
+
     t1 = np.ascontiguousarray(ccsd_result.t1, dtype=np.float64)
     t2 = np.ascontiguousarray(ccsd_result.t2, dtype=np.float64)
     if t2.size > 0:
@@ -1227,6 +1361,7 @@ def compute_riccsd_triples(
     f_vv = np.ascontiguousarray(c_vir.T @ fock_ao @ c_vir, dtype=np.float64)
     f_vv = 0.5 * f_vv + 0.5 * f_vv.T
     f_ov = np.ascontiguousarray(c_occ.T @ fock_ao @ c_vir, dtype=np.float64)
+    del mo_coeff, fock_ao
 
     # Validate active orbital energy gaps even for Pauli-forbidden (n_o == 1 or n_v == 1)
     # cases so compute_riccsd_triples stays consistent with run_riccsd.
@@ -1240,4 +1375,5 @@ def compute_riccsd_triples(
         c_vir,
         symmetrize_chunks=symmetrize_chunks,
     )
+    del resolved_b, c_occ, c_vir
     return compute_triples_from_mo(t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov)

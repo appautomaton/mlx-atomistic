@@ -10,7 +10,10 @@ from typing import Literal
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._rohf_newton import (
+    _HOST_BUFFER_CAP_BYTES,
     build_rohf_hessian_product,
     orbital_energy_differences,
     rotation_matrix,
@@ -351,6 +354,20 @@ def _build_spin_mo_blocks(
     return b_oo, b_ov, b_vv
 
 
+def _admit_stability_mo_blocks(
+    b_tensor: np.ndarray, channels: tuple[tuple[int, int], ...]
+) -> None:
+    n_aux, n_ao, _ = b_tensor.shape
+    active = tuple((occ, virt) for occ, virt in channels if occ and virt)
+    half_row_bytes = 8 * n_ao * max(max(channel) for channel in active)
+    # At most one transform chunk, including its output before the copy into
+    # the persistent block. The Hessian action streams comparable RI slabs.
+    scratch = 2 * min(n_aux * half_row_bytes, max(half_row_bytes, _STABILITY_CHUNK_BYTES))
+    _memory.admit_mo_blocks(
+        active, exchange_aux=n_aux, transition_aux=n_aux, extra_bytes=scratch
+    )
+
+
 def _exchange_contractions_chunked(
     b_oo: np.ndarray,
     b_ov: np.ndarray,
@@ -587,6 +604,7 @@ def build_rhf_stability_hvp(
         return empty_matvec, empty
 
     eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
+    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),))
     b_oo, b_ov, b_vv = _build_spin_mo_blocks(
         integrals.b_tensor,
         np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
@@ -695,6 +713,7 @@ def analyze_rhf_stability(
     eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
     eps_occ = eps[:n_occ]
     eps_virt = eps[n_occ:]
+    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),))
     b_oo, b_ov, b_vv = _build_spin_mo_blocks(
         integrals.b_tensor,
         np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
@@ -794,6 +813,7 @@ def build_uhf_stability_hvp(
 
     n_aux = integrals.n_aux
     b_tensor = integrals.b_tensor
+    _admit_stability_mo_blocks(b_tensor, ((n_occ_a, n_virt_a), (n_occ_b, n_virt_b)))
 
     has_a = dim_a > 0
     has_b = dim_b > 0
@@ -1005,6 +1025,13 @@ def analyze_rohf_stability(
 
     c_mo = rohf_result.mo_coefficients
     n_closed, n_alpha = rohf_result.n_closed, rohf_result.n_alpha
+    n_ao, n_mo = c_mo.shape
+    # ROHF forms Fock/rotation matrices and two half transforms per auxiliary
+    # slab in the Hessian action. The AO factors are already resident.
+    half_row_bytes = 16 * n_ao * n_alpha
+    exchange = min(integrals.n_aux * half_row_bytes, max(half_row_bytes, _HOST_BUFFER_CAP_BYTES))
+    scratch = 8 * (12 * n_mo**2 + 8 * n_ao**2 + 2 * n_ao * n_alpha)
+    _admission.admit(additional_bytes=scratch + exchange)
     orbitals = np.arange(rohf_result.n_mo)
     occ = (orbitals < n_alpha).astype(np.float64) + (orbitals < n_closed)
     f_eff_mo = c_mo.T @ rohf_result.effective_fock @ c_mo
