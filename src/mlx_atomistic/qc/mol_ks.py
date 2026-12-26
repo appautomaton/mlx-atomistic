@@ -7,7 +7,10 @@ import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.scf_guess import SCFGuess
 
 import mlx.core as mx
 import numpy as np
@@ -49,6 +52,7 @@ from mlx_atomistic.qc._ump2_metal import (
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
+    _validate_scf_guess,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -1819,6 +1823,7 @@ def run_rks(
     b_tensor_lr: np.ndarray | None = None,
     config: RKSConfig | None = None,
     initial_density: np.ndarray | None = None,
+    initial_guess: SCFGuess | None = None,
 ) -> RKSResult:
     """Run closed-shell density-fitted molecular RKS SCF on prebuilt integrals.
 
@@ -1840,6 +1845,8 @@ def run_rks(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
         config: Optional `RKSConfig`. Uses defaults when omitted.
+        initial_guess: Orbitals from `project_scf_guess` for these integrals.
+            Mutually exclusive with `initial_density`.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix. Uses the core Hamiltonian guess when omitted. A ``RuntimeWarning``
             is raised if the SCF leaves a stationary state reached from it.
@@ -1956,12 +1963,22 @@ def run_rks(
     ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
 
     c_occ: np.ndarray | None
+    if initial_guess is not None:
+        _validate_scf_guess(
+            initial_guess, integrals, spin=0, lindep_ao=cfg.lindep_ao,
+            channels=1, other_start=initial_density,
+        )
+        initial_density = initial_guess._densities()[0]
     if initial_density is None:
         _, _, c_occ, p_spin, p_orth, _ = _diagonalize_spin_fock(h_core, ortho, n_occ)
         density = 2.0 * p_spin
     else:
-        density = _validate_initial_density(initial_density, n_ao)
-        c_occ = None
+        if initial_guess is None:
+            density = _validate_initial_density(initial_density, n_ao)
+            c_occ = None
+        else:
+            density = initial_density
+            c_occ = initial_guess.occupied_coefficients[0]
         s_x = overlap @ ortho
         p_orth = 0.5 * (s_x.T @ density @ s_x)
 
@@ -2326,6 +2343,7 @@ def run_uks(
     b_tensor_lr: np.ndarray | None = None,
     config: UKSConfig | None = None,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+    initial_guess: SCFGuess | None = None,
 ) -> UKSResult:
     """Run open-shell density-fitted molecular UKS SCF on prebuilt integrals.
 
@@ -2373,6 +2391,9 @@ def run_uks(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
         config: Optional `UKSConfig`. Uses defaults when omitted.
+        initial_guess: Orbitals from `project_scf_guess` for these integrals.
+            Mutually exclusive with `initial_density`. A projected guess
+            keeps automatic charge-transfer recovery enabled.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
             The SCF is never repeated then. If the softened test finds that an
@@ -2393,7 +2414,8 @@ def run_uks(
     """
 
     def solve(
-        stage_config: UKSConfig | None, start: tuple[np.ndarray, np.ndarray] | None
+        stage_config: UKSConfig | None, start: tuple[np.ndarray, np.ndarray] | None,
+        guess: SCFGuess | None = None,
     ) -> tuple[UKSResult, float | None]:
         return _run_uks_scf(
             integrals,
@@ -2405,9 +2427,10 @@ def run_uks(
             config=stage_config,
             initial_density=start,
             is_start_chosen=initial_density is not None,
+            initial_guess=guess,
         )
 
-    result, moved = solve(config, initial_density)
+    result, moved = solve(config, initial_density, initial_guess)
     if moved is None:
         return result
     is_suspect = moved > _SOFT_CHECK_MOVED_ELECTRONS
@@ -2492,6 +2515,7 @@ def _run_uks_scf(
     config: UKSConfig | None,
     initial_density: tuple[np.ndarray, np.ndarray] | None,
     is_start_chosen: bool,
+    initial_guess: SCFGuess | None = None,
 ) -> tuple[UKSResult, float | None]:
     """Run one UKS SCF. Also return its softened-check electron count, or None if not checked.
 
@@ -2514,7 +2538,7 @@ def _run_uks_scf(
     if basis.n_ao != integrals.n_ao:
         msg = f"basis.n_ao ({basis.n_ao}) does not match integrals.n_ao ({integrals.n_ao})"
         raise ValueError(msg)
-    if initial_density is not None and cfg.mix_homo_lumo:
+    if (initial_density is not None or initial_guess is not None) and cfg.mix_homo_lumo:
         msg = "mix_homo_lumo=True cannot be combined with explicit initial_density"
         raise ValueError(msg)
 
@@ -2661,6 +2685,12 @@ def _run_uks_scf(
 
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
+    if initial_guess is not None:
+        _validate_scf_guess(
+            initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
+            channels=2, other_start=initial_density,
+        )
+        initial_density = initial_guess._densities()
     if initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
@@ -2671,9 +2701,12 @@ def _run_uks_scf(
             mix_homo_lumo=cfg.mix_homo_lumo,
         )
     else:
-        p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
-        c_occ_a = None
-        c_occ_b = None
+        if initial_guess is None:
+            p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+            c_occ_a = c_occ_b = None
+        else:
+            p_a, p_b = initial_density
+            c_occ_a, c_occ_b = initial_guess.occupied_coefficients
         s_x = overlap @ ortho
         p_orth_a = s_x.T @ p_a @ s_x
         p_orth_a = 0.5 * (p_orth_a + p_orth_a.T)

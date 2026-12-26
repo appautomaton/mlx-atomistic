@@ -6,7 +6,10 @@ import os
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.scf_guess import SCFGuess
 
 import mlx.core as mx
 import numpy as np
@@ -35,6 +38,7 @@ from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
+    _validate_scf_guess,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -973,6 +977,7 @@ def run_rohf(
     spin: int | None = None,
     config: ROHFConfig | None = None,
     initial_mo_coefficients: np.ndarray | None = None,
+    initial_guess: SCFGuess | None = None,
 ) -> ROHFResult:
     """Run density-fitted Restricted Open-Shell Hartree-Fock on CPU or Metal GPU.
 
@@ -1006,6 +1011,8 @@ def run_rohf(
         spin: Spin excess ``n_alpha - n_beta >= 0``. Defaults to
             ``integrals.n_electrons % 2`` when omitted.
         config: Optional `ROHFConfig`. Uses automatic dispatch when omitted.
+        initial_guess: Orbitals from `project_scf_guess` for these integrals.
+            Mutually exclusive with `initial_mo_coefficients`.
         initial_mo_coefficients: Optional ``(n_ao, n_mo)`` S-orthonormal
             initial spatial orbital matrix. Uses the core Hamiltonian guess
             when omitted. A state that is stationary in float64 is returned as
@@ -1094,6 +1101,12 @@ def run_rohf(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
+    if initial_guess is not None:
+        _validate_scf_guess(
+            initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
+            channels=0, other_start=initial_mo_coefficients,
+        )
+        initial_mo_coefficients = initial_guess.initial_mo_coefficients
     if initial_mo_coefficients is None:
         _, mo_coeff, u_orth, c_alpha, c_beta, d_alpha, d_beta = _diagonalize_effective_fock(
             h_core,

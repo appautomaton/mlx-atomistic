@@ -44,19 +44,18 @@ def _args(source, target):
 
 
 def _solve(kind, mol, basis, ints, guess=None):
-    density = None if guess is None else guess.initial_density
     if kind == "rhf":
-        return run_rhf(ints, config=RHFConfig(backend="cpu"), initial_density=density)
+        return run_rhf(ints, config=RHFConfig(backend="cpu"), initial_guess=guess)
     if kind == "uhf":
         return run_uhf(
-            ints, config=UHFConfig(backend="cpu"), spin=mol.spin, initial_density=density
+            ints, config=UHFConfig(backend="cpu"), spin=mol.spin, initial_guess=guess
         )
     if kind == "rohf":
         return run_rohf(
             ints,
             config=ROHFConfig(backend="cpu"),
             spin=mol.spin,
-            initial_mo_coefficients=None if guess is None else guess.initial_mo_coefficients,
+            initial_guess=guess,
         )
     grid = build_molecular_grid(mol, level="coarse")
     if kind == "rks":
@@ -65,7 +64,7 @@ def _solve(kind, mol, basis, ints, guess=None):
             basis,
             grid,
             config=RKSConfig(backend="cpu", grid_level="coarse"),
-            initial_density=density,
+            initial_guess=guess,
         )
     return run_uks(
         ints,
@@ -73,7 +72,7 @@ def _solve(kind, mol, basis, ints, guess=None):
         grid,
         config=UKSConfig(backend="cpu", grid_level="coarse"),
         spin=mol.spin,
-        initial_density=density,
+        initial_guess=guess,
     )
 
 
@@ -246,6 +245,63 @@ def test_projection_loss_and_rank_rejected(restricted):
     far = replace(source, positions_bohr=source.positions_bohr + 1000)
     with pytest.raises(ValueError, match="rank"):
         sg.project_scf_guess(result, **_args(source, far), min_projected_weight=0)
+
+
+def test_projected_guess_keeps_exchange_low_rank_and_binds_the_target(monkeypatch, restricted):
+    from mlx_atomistic.qc import rhf
+
+    source, result = restricted
+    target = _lih(0.08)
+    args = _args(source, target)
+    ri = build_ri_integrals(target, args["target_basis"], eri_backend="cpu")
+    guess = sg.project_scf_guess(result, target_integrals=ri, **args)
+    cpu = RHFConfig(backend="cpu")
+    original = rhf._build_exchange_half
+    widths = []
+
+    def record(b_tensor, c_occ, **kwargs):
+        widths.append(c_occ.shape[1])
+        return original(b_tensor, c_occ, **kwargs)
+
+    monkeypatch.setattr(rhf, "_build_exchange_half", record)
+    monkeypatch.setattr(
+        rhf, "_build_exchange_half_from_density", lambda *_: pytest.fail("dense exchange")
+    )
+    solved = run_rhf(ri, config=cpu, initial_guess=guess)
+    assert solved.converged and widths == [result.n_occ] * solved.iterations
+    assert guess.occupied_coefficients[0].shape == (ri.n_ao, result.n_occ)
+    assert not guess.occupied_coefficients[0].flags.writeable
+    widths.clear()
+    with pytest.raises(ValueError, match="only initial"):
+        run_rhf(ri, config=cpu, initial_guess=guess, initial_density=result.density_matrix)
+    with pytest.raises(ValueError, match="geometry"):
+        run_rhf(build_ri_integrals(source, "sto-3g"), config=cpu, initial_guess=guess)
+    with pytest.raises(ValueError, match="cutoff"):
+        run_rhf(ri, config=replace(cpu, lindep_ao=1e-6), initial_guess=guess)
+    with pytest.raises(ValueError, match="layout"):
+        run_uhf(ri, config=UHFConfig(backend="cpu"), initial_guess=guess, spin=0)
+    assert not widths
+
+
+@pytest.mark.gpu
+def test_projected_rhf_uses_metal_exchange(restricted):
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+    source, result = restricted
+    target = _lih(0.08)
+    args = _args(source, target)
+    ri = build_ri_integrals(target, args["target_basis"], eri_backend="cpu")
+    guess = sg.project_scf_guess(result, target_integrals=ri, **args)
+    cpu = run_rhf(ri, config=RHFConfig(backend="cpu"))
+    config = RHFConfig(backend="mlx_fp32", energy_tol=1e-6, density_tol=1e-5, grad_tol=1e-5)
+    gpu = run_rhf(ri, config=config, initial_guess=guess)
+    assert cpu.converged and gpu.converged
+    assert gpu.backend_used == "mlx_fp32" and gpu.eri_precision == "fp64"
+    assert any(info.route == "gpu_fp32" for info in gpu.gemm_info)
+    assert abs(gpu.total_energy - cpu.total_energy) < 1e-5
+    np.testing.assert_allclose(gpu.density_matrix, cpu.density_matrix, atol=1e-4, rtol=0)
 
 
 def test_zero_beta_channel():

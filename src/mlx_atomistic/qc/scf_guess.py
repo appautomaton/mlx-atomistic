@@ -35,8 +35,8 @@ class SCFGuess:
     """Read-only inputs for a fresh molecular solve at one target geometry.
 
     Attributes:
-        initial_density: Restricted density for RHF or RKS, an alpha and beta
-            pair for UHF or UKS, or None for ROHF.
+        occupied_coefficients: One restricted frame or two spin frames.
+            Empty for ROHF, which uses the full spatial orbital frame.
         initial_mo_coefficients: Full closed, open and virtual spatial orbital
             frame for ROHF, otherwise None.
         min_projected_weight: Smallest fraction of squared norm retained among
@@ -45,15 +45,38 @@ class SCFGuess:
         charge: Net molecular charge in units of the elementary charge.
         spin: Alpha minus beta electron count to use in the target solve.
         n_electrons: Number of electrons in the target molecule.
+        lindep_ao: Overlap eigenvalue cutoff used for this projection.
     """
 
-    initial_density: _Density | None
+    occupied_coefficients: tuple[np.ndarray, ...]
     initial_mo_coefficients: np.ndarray | None
     min_projected_weight: float
     geometry_basis_fingerprint: str
     charge: int
     spin: int
     n_electrons: int
+    lindep_ao: float
+
+    @property
+    def initial_density(self) -> _Density | None:
+        """Build a read-only density on demand. Prefer passing the guess to the solver."""
+        if not self.occupied_coefficients:
+            return None
+        n = self.occupied_coefficients[0].shape[0]
+        _admission.admit(additional_bytes=8 * (len(self.occupied_coefficients) + 2) * n**2)
+        matrices = self._densities()
+        return matrices[0] if len(matrices) == 1 else (matrices[0], matrices[1])
+
+    def _densities(self) -> tuple[np.ndarray, ...]:
+        matrices = []
+        for c in self.occupied_coefficients:
+            p = c @ c.T
+            p = p + p.T
+            if len(self.occupied_coefficients) == 2:
+                p *= 0.5
+            p.setflags(write=False)
+            matrices.append(p)
+        return tuple(matrices)
 
     def occupied_overlap(self, result: _Result) -> float:
         """Measure how much of the guess survived a fresh SCF calculation.
@@ -84,17 +107,22 @@ class SCFGuess:
         s = result.overlap_matrix
         _admission.admit(additional_bytes=8 * 8 * s.shape[0] ** 2)
         occupied = _source_channels(result, s.shape[0])
-        orbitals, density = self.initial_mo_coefficients, self.initial_density
+        orbitals = self.initial_mo_coefficients
         if isinstance(result, ROHFResult) and orbitals is not None:
             # Check the closed span as well as the full alpha span.
             weights = [
                 scipy.linalg.svdvals(orbitals[:, :k].T @ s @ occupied[0][:, :k])[-1] ** 2
                 for k in (beta, alpha) if k
             ]
-        elif isinstance(result, (RHFResult, RKSResult)) and isinstance(density, np.ndarray):
-            weights = [_retained_weight(occupied[0], s, density, 2)]
-        elif isinstance(result, (UHFResult, UKSResult)) and isinstance(density, tuple):
-            weights = [_retained_weight(c, s, p, 1) for c, p in zip(occupied, density, strict=True)]
+        elif (
+            not isinstance(result, ROHFResult)
+            and len(occupied) == len(self.occupied_coefficients)
+        ):
+            weights = [
+                scipy.linalg.svdvals(old.T @ s @ new)[-1] ** 2
+                for old, new in zip(self.occupied_coefficients, occupied, strict=True)
+                if new.shape[1]
+            ]
         else:
             raise ValueError("orbital layout does not match the guess")
         weight = min(weights, default=1.0)
@@ -107,15 +135,6 @@ def _occupations(result: _Result) -> tuple[int, int]:
     if isinstance(result, (RHFResult, RKSResult)):
         return result.n_occ, result.n_occ
     return result.n_alpha, result.n_beta
-
-
-def _retained_weight(c: np.ndarray, s: np.ndarray, p: np.ndarray, occupation: int) -> float:
-    if c.shape[1] == 0:
-        return 1.0
-    # In the new occupied frame the eigenvalues of the guess projector
-    # are the squared cosines of the principal angles between the spaces.
-    sc = s @ c
-    return float(scipy.linalg.eigvalsh(sc.T @ p @ sc, subset_by_index=[0, 0])[0]) / occupation
 
 
 def _check_inputs(
@@ -131,6 +150,10 @@ def _check_inputs(
         raise ValueError("result must be a molecular HF or Kohn-Sham result")
     if not isinstance(result.converged, (bool, np.bool_)) or not result.converged:
         raise ValueError("SCF projection requires a converged source result")
+    if isinstance(result, ROHFResult) and result.stability == "unstable":
+        raise ValueError("cannot transfer a known unstable ROHF state")
+    if isinstance(result, UKSResult) and result.charge_transfer_suspected:
+        raise ValueError("cannot transfer a UKS state with suspected charge transfer")
     if not result.geometry_basis_fingerprint and not (
         result.geometry_fingerprint and result.basis_fingerprint
     ):
@@ -255,8 +278,9 @@ def project_scf_guess(
     """Project a converged molecular state onto a nearby geometry on the CPU.
 
     The two geometries must use the same atom order and Cartesian frame.
-    Pass the returned density to `run_rhf`, `run_rks`, `run_uhf` or `run_uks`,
-    or the returned orbitals to `run_rohf`. Set spin explicitly for open shells.
+    Pass the result as `initial_guess` to `run_rhf`, `run_rks`, `run_uhf`,
+    `run_uks` or `run_rohf`. Set spin explicitly for open shells. A UKS
+    projection keeps the automatic charge-transfer check and recovery.
     A new calculation must still establish convergence and electronic identity.
     No source energy, Fock matrix, stability verdict or iteration history transfers.
 
@@ -317,7 +341,7 @@ def project_scf_guess(
     del vectors
     cross = compute_cross_ao_overlap(target_basis, source_basis)
     weight = 1.0
-    densities: list[np.ndarray] = []
+    frames: list[np.ndarray] = []
     orbitals = None
     shared = isinstance(result, ROHFResult)
     for occupied in channels:
@@ -325,26 +349,18 @@ def project_scf_guess(
             occupied, x, cross, overlap, threshold, shared_orbitals=shared
         )
         weight = min(weight, retained)
+        c.setflags(write=False)
         if shared:
-            c.setflags(write=False)
             orbitals = c
         else:
-            p = c @ c.T
-            if len(channels) == 1:
-                p *= 2
-            p.setflags(write=False)
-            densities.append(p)
-            del c
-
-    density = None
-    if densities:
-        density = densities[0] if len(densities) == 1 else (densities[0], densities[1])
+            frames.append(c)
     return SCFGuess(
-        initial_density=density,
+        occupied_coefficients=tuple(frames),
         initial_mo_coefficients=orbitals,
         min_projected_weight=weight,
         geometry_basis_fingerprint=target_id,
         charge=target_system.charge,
         spin=target_system.spin,
         n_electrons=target_system.n_electrons,
+        lindep_ao=lindep,
     )

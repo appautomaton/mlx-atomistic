@@ -87,15 +87,19 @@ guess = qc.project_scf_guess(
     previous, source_system=source, source_basis=a,
     target_system=target, target_basis=b, target_integrals=integrals,
 )
-current = qc.run_rhf(integrals, initial_density=guess.initial_density)
+current = qc.run_rhf(integrals, initial_guess=guess)
 report = qc.summarize_scf(current)
 if report.converged:
     retained = guess.occupied_overlap(current)
 ```
 
-Use `initial_density` for RKS as well. For UHF and UKS it contains an
-alpha and beta pair. For ROHF pass `initial_mo_coefficients` instead.
-Set the open-shell spin explicitly. The projection rejects rank loss
+Pass `initial_guess=guess` to `run_rhf`, `run_uhf`, `run_rohf`, `run_rks`
+or `run_uks`. This checks target identity and keeps the occupied orbitals
+for the first exchange build. Match the overlap cutoff and set the
+open-shell spin explicitly. A projected UKS guess keeps automatic
+charge-transfer restarts enabled. A raw `initial_density` selects a
+state explicitly and suppresses those restarts.
+The projection rejects known unstable ROHF sources, rank loss
 and requires at least 90% retained squared norm by default for every
 occupied direction. Check the state after the new solve, particularly
 near a crossing. `min_projected_weight` measures the transfer into the
