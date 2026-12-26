@@ -482,15 +482,16 @@ def test_filled_spin_channels_reuse_the_validated_orbital_density(
         )
 
 
-def test_spin_density_reuse_never_needs_a_larger_byte_limit(monkeypatch):
+@pytest.mark.parametrize(
+    ("spin", "channels"),
+    [(None, 1), (PeriodicCollinearSpinConfig(), 2)],
+    ids=["unpolarized", "both-filled"],
+)
+def test_density_reuse_never_needs_a_larger_byte_limit(monkeypatch, spin, channels):
     """A limit that just fits the separate FFT must still run, without the optional reuse."""
 
-    options = {
-        "n_bands": 2,
-        "spin": PeriodicCollinearSpinConfig(),
-        # With one lane per batch, the density step leaves no spare room for the capture.
-        "kpoint_batch_size": 1,
-    }
+    # With one lane per batch, the density step leaves no spare room for the capture.
+    options = {"n_bands": 2, "spin": spin, "kpoint_batch_size": 1}
     with monkeypatch.context() as patch:
         _use_separate_density_fft(patch)
         separate, observation = _solve_four_hydrogens(**options)
@@ -500,9 +501,33 @@ def test_spin_density_reuse_never_needs_a_larger_byte_limit(monkeypatch):
     tight, observation = _solve_four_hydrogens(max_batch_transient_bytes=needed, **options)
     assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts
     assert tight.total_energy == separate.total_energy
+    assert tight.electron_count == separate.electron_count
+    assert tight.electron_count == pytest.approx(4.0, abs=1.0e-5)
 
     # One captured lane holds one float32 value per grid point.
     roomy = needed + 4 * 12**3
-    _, observation = _solve_four_hydrogens(max_batch_transient_bytes=roomy, **options)
-    assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts - 3 * 2 * 2
+    reused, observation = _solve_four_hydrogens(max_batch_transient_bytes=roomy, **options)
+    assert observation["work_counters"]["fft_vector_equivalents"] == (
+        separate_ffts - 3 * channels * 2
+    )
     assert observation["memory"]["peak_temporary_bytes"] <= roomy
+    assert reused.total_energy == pytest.approx(separate.total_energy, abs=2.0e-6)
+
+
+def test_density_reuse_stays_if_only_the_separate_fft_exceeds_the_byte_limit(monkeypatch):
+    """The capture estimate is an upper bound and must not force a density step that fails."""
+
+    from mlx_atomistic.dft._periodic_davidson_scheduler import _DavidsonScheduler
+
+    # Eight lanes make the separate density step the largest one.
+    options = {"n_bands": 2, "kpoint_batch_size": 8}
+    with monkeypatch.context() as patch:
+        _use_separate_density_fft(patch)
+        _, observation = _solve_four_hydrogens(**options)
+    too_small = observation["memory"]["peak_temporary_bytes"] - 1
+    separate_ffts = observation["work_counters"]["fft_vector_equivalents"]
+
+    monkeypatch.setattr(_DavidsonScheduler, "can_capture_densities", lambda *args: False)
+    result, observation = _solve_four_hydrogens(max_batch_transient_bytes=too_small, **options)
+    assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts - 3 * 2
+    assert result.electron_count == pytest.approx(4.0, abs=1.0e-5)
