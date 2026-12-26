@@ -54,6 +54,40 @@ For interactive and multi-segment workflows, `mlx_atomistic.Simulation` (and
 barostat RNGs, forces, neighbor lists, and compiled Langevin blocks hot across
 segments without writing any files or directories by default.
 
+### Inspect a segment and continue
+
+Run these two blocks in the same Python interpreter or notebook kernel. The
+two-atom fixture uses reduced units. For a production run, supply the actual
+`PreparedSystem`, set `require_production=True` and use the intended protocol.
+
+```python
+from mlx_atomistic.prep import simulation_from_prepared, synthetic_prepared_system
+
+sim = simulation_from_prepared(
+    synthetic_prepared_system(), ensemble="nvt", temperature=1.0, seed=17,
+    sample_interval=5, diagnostic_interval=1,
+)
+first = sim.run(7)
+print(first.end_step, sim.summary()["diagnostics"]["latest"])
+```
+
+At this point the integrator is idle. Inspect the current positions through
+`sim.inspect().state.positions`. To advance six more steps after inspection,
+reuse the same object.
+
+```python
+assert sim.step == first.end_step == 7
+second = sim.run(6)
+assert second.start_step == 7 and second.end_step == 13
+assert second.retained_frames == 0
+```
+
+The interpreter owns the live state. A new process cannot recover it from a
+shared Python environment. `sim.checkpoint()` creates an in-memory restart
+point. Only an explicitly exported checkpoint can survive process exit.
+
+### Choose what to retain before running
+
 - `RetentionPolicy.none()` (the default) retains only the current state and a
   bounded scalar diagnostic summary.
 - `RetentionPolicy.strict(max_bytes=...)` fails before advancing a segment if
@@ -68,6 +102,15 @@ segments without writing any files or directories by default.
   `CRescaleBarostat(...)`), and steered MD (`Simulation.steered(...)`) with
   explicit invalidation on `set_temperature`, `set_cell`, `set_force_terms`,
   and `minimize`.
+
+For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
+or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the
+session. Import `RetentionPolicy` from `mlx_atomistic`. Inspect
+`sim.summary()["frames"]` for the retained step range and dropped frame count.
+Frames that were never retained or have been overwritten cannot be exported.
+The retention budget covers frame storage. An export limit applies to the
+encoded output. A capped NPZ export measures compressed bytes before opening
+the destination, which takes an additional compression pass.
 
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.

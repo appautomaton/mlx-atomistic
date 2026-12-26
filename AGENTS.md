@@ -64,6 +64,28 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   `uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py`
   before pushing doc or API changes.
 
+## MD handoff between decisions
+
+For an interactive MD run, use one persistent Python process and keep the
+same `Simulation` alive. Start from `mlx_atomistic.prep.simulation_from_prepared`
+with the requested protocol. Run the requested segment, inspect `sim.summary()`
+or `sim.inspect()`, and report the step, time and relevant measurements. If
+the user wants to decide what comes next, stop advancing and keep the session
+available. Resume with `sim.run(additional_steps)` on that object.
+
+- A shared Python environment shares dependencies only. A fresh CLI command,
+  another worker or a restarted kernel cannot recover live state. Check the
+  session and step before continuing. Report lost state instead of silently
+  restarting from the original inputs.
+- Keep handoffs in memory. Do not use a trajectory, temporary file or RAM
+  disk to pass state. Use `sim.checkpoint()` for an in-memory restart point.
+- Default to no frame history. If history is needed, select a bounded
+  retention policy before advancing. Only export requested artifacts. Report
+  the estimated size and retained range first, and enforce any byte limit.
+  See the [working example](docs/production-md.md#interactive-in-memory-simulation-runtime).
+- Use memory streams for local codec tests. Run necessary real-file tests in
+  CI when local disk writes are disallowed. Verify Metal dispatch locally.
+
 ## Reporting progress
 
 Prioritize active goals, recent changes and blockers that affect current
