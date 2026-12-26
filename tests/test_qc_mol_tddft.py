@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from contextlib import nullcontext
 from dataclasses import replace
 
 import mlx.core as mx
@@ -12,6 +13,7 @@ import pytest
 import scipy.linalg
 
 import mlx_atomistic.qc.mol_tddft as mol_tddft
+import mlx_atomistic.qc.mol_xc as mol_xc
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.excited import run_ri_cis, run_ri_ucis
 from mlx_atomistic.qc.integrals import build_ri_integrals
@@ -1218,6 +1220,122 @@ def test_validation_guards_and_backend_resolution(
         assert resolve_tddft_backend("mlx_fp32") == "mlx_fp32"
 
 
+@pytest.fixture
+def fp32_on_cpu(monkeypatch):
+    """Exercise FP32 preparation and slicing with CPU MLX, without probing Metal."""
+
+    assert mx.default_device() == mx.Device(mx.cpu, 0)
+    monkeypatch.setattr(mx, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(mx, "set_cache_limit", lambda _: 0)
+    monkeypatch.setattr(mol_tddft, "resolve_tddft_backend", lambda backend: backend)
+    for module in (mol_tddft, mol_xc):
+        monkeypatch.setattr(module, "resolve_grid_backend", lambda backend: backend)
+        monkeypatch.setattr(module, "_gpu_gemm_fp32_nn", mx.matmul)
+    monkeypatch.setattr(mol_tddft, "_gpu_gemm_fp32_nt", lambda a, b: mx.matmul(a, b.T))
+    sizes = []
+    upload = mol_tddft._upload_ri_factor
+
+    def count_upload(factor):
+        sizes.append(factor.size * 4)
+        return upload(factor)
+
+    monkeypatch.setattr(mol_tddft, "_upload_ri_factor", count_upload)
+    return sizes
+
+
+@pytest.mark.parametrize(
+    ("solve", "functional", "n_factors"),
+    [
+        (run_ri_tda, "cam-b3lyp", 5),
+        (run_ri_tddft, "cam-b3lyp", 6),
+        (run_ri_tddft, "pbe", 1),
+        (run_ri_utda, "b3lyp", 6),
+        (run_ri_sftda, "b3lyp", 2),
+    ],
+)
+def test_ri_factors_converted_once_per_solve(
+    h2o_sto3g_bundle, fp32_on_cpu, solve, functional, n_factors
+):
+    mol, basis, _, ints, b_lr, grid, cache = h2o_sto3g_bundle
+    if solve in (run_ri_utda, run_ri_sftda):
+        state = run_uks(
+            ints, basis, grid, spin=0, functional=functional, config=UKSConfig(backend="cpu")
+        )
+        lr = None
+    else:
+        lr = b_lr if functional == "cam-b3lyp" else None
+        state = run_rks(
+            ints, basis, grid, functional=functional, b_tensor_lr=lr,
+            config=RKSConfig(backend="cpu"),
+        )
+    assert state.converged
+    opts = dict(system=mol, basis=basis, grid=grid, n_roots=2, ao_cache=cache, b_lr_tensor=lr)
+    reference = solve(state, ints, backend="cpu", **opts)
+    assert fp32_on_cpu == []
+    result = solve(state, ints, backend="mlx_fp32", **opts)
+    assert len(fp32_on_cpu) == n_factors
+    assert sum(fp32_on_cpu) <= mol_tddft._RI_CHUNK_CAP_BYTES
+    assert reference.converged and result.converged
+    np.testing.assert_allclose(
+        result.excitation_energies, reference.excitation_energies, rtol=0, atol=1e-4
+    )
+
+
+def test_ri_factors_share_one_cap_and_keep_slab_fallback(monkeypatch, fp32_on_cpu):
+    rng = np.random.default_rng(12)
+    oo = rng.normal(size=(4, 2, 2))
+    vv = rng.normal(size=(4, 3, 3))
+    ov = rng.normal(size=(4, 2, 3))
+    x = rng.normal(size=(2, 3))
+    cap = ov.size * 4
+    monkeypatch.setattr(mol_tddft, "_RI_CHUNK_CAP_BYTES", cap)
+    stored, host, absent = mol_tddft._prepare_metal_ri_factors(ov, oo, None)
+    assert stored.dtype == mx.float32 and host is oo and absent is None
+    assert fp32_on_cpu == [cap]
+    for action in (mol_tddft._ri_coulomb_action, mol_tddft._ri_exchange_k2_action):
+        reference = action(ov, x, backend="mlx_fp32")
+        fp32_on_cpu.clear()
+        np.testing.assert_array_equal(action(stored, x, backend="mlx_fp32"), reference)
+        assert not fp32_on_cpu
+
+    large, small = mol_tddft._prepare_metal_ri_factors(vv, oo)
+    assert large is vv and small.dtype == mx.float32
+    reference = mol_tddft._ri_exchange_k1_action(oo, vv, x, backend="mlx_fp32")
+    fp32_on_cpu.clear()
+    actual = mol_tddft._ri_exchange_k1_action(small, large, x, backend="mlx_fp32")
+    np.testing.assert_array_equal(actual, reference)
+    assert sum(fp32_on_cpu) == vv.size * 4
+    assert max(fp32_on_cpu) <= cap
+
+
+def test_uks_reuses_one_ao_transpose_per_grid_batch(
+    h2o_sto3g_bundle, fp32_on_cpu, monkeypatch
+):
+    _, basis, _, _, _, grid, cache = h2o_sto3g_bundle
+    n_batches = sum(1 for _ in cache.iter_batches())
+    density = np.eye(basis.n_ao)
+    calls = 0
+    transpose = mx.transpose
+
+    def count_transpose(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return transpose(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "transpose", count_transpose)
+    for build, args in (
+        (build_vxc_matrix_uks, (density, density)),
+        (build_fxc_contraction_uks, (density, density, density, -density)),
+    ):
+        calls = 0
+        opts = dict(functional="pbe", ao_cache=cache)
+        expected = build(basis, grid, *args, grid_backend="cpu", **opts)
+        actual = build(basis, grid, *args, grid_backend="mlx_fp32", **opts)
+        assert calls == n_batches
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.gpu
 def test_metal_fp32_tddft_route_parity_and_cache_restore(
     monkeypatch: pytest.MonkeyPatch,
@@ -1274,6 +1392,13 @@ def test_metal_fp32_tddft_route_parity_and_cache_restore(
     sentinel_cache = 512 << 20
     orig_cache = mx.set_cache_limit(sentinel_cache)
     try:
+        spin_args = (basis, grid, uks.density_matrix_alpha, uks.density_matrix_beta, "b3lyp")
+        spin_cpu = build_vxc_matrix_uks(*spin_args, ao_cache=cache, grid_backend="cpu")
+        spin_gpu = build_vxc_matrix_uks(*spin_args, ao_cache=cache, grid_backend="mlx_fp32")
+        for result, expected in zip(spin_gpu, spin_cpu, strict=True):
+            np.testing.assert_allclose(result, expected, atol=1e-5, rtol=1e-5)
+        assert mx.set_cache_limit(sentinel_cache) == sentinel_cache
+
         tda_cpu = run_ri_tda(
             rks,
             ints,

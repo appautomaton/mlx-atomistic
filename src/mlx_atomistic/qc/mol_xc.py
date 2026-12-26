@@ -1375,7 +1375,7 @@ def _chunk_density_and_grad_metal_fp32(
         return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
 
 
-def _chunk_vxc_metal_fp32(
+def _chunk_contract_ao_metal_fp32(
     chi_gpu: mx.array,
     dchi_gpu: mx.array | None,
     weights: np.ndarray,
@@ -1383,29 +1383,29 @@ def _chunk_vxc_metal_fp32(
     grad_coeff: np.ndarray | None,
     *,
     is_gga: bool,
+    chi_t_gpu: mx.array | None = None,
 ) -> np.ndarray:
-    with mx.stream(mx.gpu):
-        a_gpu = mx.array(
-            np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32),
-            dtype=mx.float32,
+    """Contract on the caller's current stream, reusing a transpose across spin channels."""
+
+    a_gpu = mx.array(
+        np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32),
+        dtype=mx.float32,
+    )
+    w_gpu = a_gpu[:, None] * chi_gpu
+    if is_gga:
+        assert dchi_gpu is not None and grad_coeff is not None
+        b_gpu = mx.array(np.ascontiguousarray(grad_coeff, dtype=np.float32), dtype=mx.float32)
+        w_gpu = (
+            w_gpu
+            + b_gpu[:, 0:1] * dchi_gpu[0]
+            + b_gpu[:, 1:2] * dchi_gpu[1]
+            + b_gpu[:, 2:3] * dchi_gpu[2]
         )
-        w_gpu = a_gpu[:, None] * chi_gpu
-        if is_gga:
-            assert dchi_gpu is not None and grad_coeff is not None
-            b_gpu = mx.array(
-                np.ascontiguousarray(grad_coeff, dtype=np.float32),
-                dtype=mx.float32,
-            )
-            w_gpu = (
-                w_gpu
-                + b_gpu[:, 0:1] * dchi_gpu[0]
-                + b_gpu[:, 1:2] * dchi_gpu[1]
-                + b_gpu[:, 2:3] * dchi_gpu[2]
-            )
+    if chi_t_gpu is None:
         chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
-        m_gpu = _gpu_gemm_fp32_nn(chi_t_gpu, w_gpu)
-        mx.eval(m_gpu)
-        return np.asarray(m_gpu, dtype=np.float64)
+    m_gpu = _gpu_gemm_fp32_nn(chi_t_gpu, w_gpu)
+    mx.eval(m_gpu)
+    return np.asarray(m_gpu, dtype=np.float64)
 
 
 def build_vxc_matrix(
@@ -1504,7 +1504,7 @@ def build_vxc_matrix(
                         if (spec.is_gga and grad is not None)
                         else None
                     )
-                    v_acc += _chunk_vxc_metal_fp32(
+                    v_acc += _chunk_contract_ao_metal_fp32(
                         chi_gpu,
                         dchi_gpu,
                         w_blk,
@@ -1681,22 +1681,26 @@ def build_vxc_matrix_uks(
                     else:
                         coeff_a = None
                         coeff_b = None
-                    va_acc += _chunk_vxc_metal_fp32(
+                    chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
+                    va_acc += _chunk_contract_ao_metal_fp32(
                         chi_gpu,
                         dchi_gpu,
                         w_blk,
                         xc.v_rho_a,
                         coeff_a,
                         is_gga=spec.is_gga,
+                        chi_t_gpu=chi_t_gpu,
                     )
-                    vb_acc += _chunk_vxc_metal_fp32(
+                    vb_acc += _chunk_contract_ao_metal_fp32(
                         chi_gpu,
                         dchi_gpu,
                         w_blk,
                         xc.v_rho_b,
                         coeff_b,
                         is_gga=spec.is_gga,
+                        chi_t_gpu=chi_t_gpu,
                     )
+                    del chi_t_gpu
                 del pa_gpu, pb_gpu
         finally:
             mx.set_cache_limit(prev_cache)
