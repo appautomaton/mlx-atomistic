@@ -66,6 +66,9 @@ def test_steps_beyond_half_a_cell_are_ambiguous_and_reported():
     wrapped = tracer_mean_squared_displacement(frames, cell=Cell(CUBIC))
     np.testing.assert_allclose(wrapped.mean_squared, [0.0, 16.0])
     assert wrapped.largest_step == pytest.approx(4.0)
+    # Almost a whole cell looks like a small step, so a small value proves nothing.
+    almost = tracer_mean_squared_displacement([frames[0], frames[0] + 9.9], cell=Cell(CUBIC))
+    assert almost.largest_step == pytest.approx(0.1 * np.sqrt(3.0))
     np.testing.assert_allclose(
         tracer_mean_squared_displacement(frames, cell=None).mean_squared, [0.0, 36.0]
     )
@@ -121,6 +124,11 @@ def test_invalid_inputs_are_rejected():
     for particles in ([0.0], [True, False]):
         with pytest.raises(TypeError, match="integer"):
             run([frame], particles=particles)
+    for values in (frame.astype(complex), frame.astype(str)):
+        with pytest.raises(TypeError, match="real"):
+            run([values])
+    with pytest.raises(ValueError, match="frame 1 moved too far"):
+        run([frame, frame + 1e39], cell=Cell(CUBIC))
     with pytest.raises(TypeError, match="cell"):
         run([frame], cell=[10.0, 10.0, 10.0])
     # Only selected particles must be finite.

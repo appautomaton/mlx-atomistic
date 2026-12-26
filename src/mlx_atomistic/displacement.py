@@ -22,7 +22,7 @@ class TracerDisplacement:
         largest_step: Largest distance one particle moved between two adjacent
             frames, in the length unit of the input. In a periodic cell this is
             the minimum-image distance. See
-            `tracer_mean_squared_displacement` for its use as a sampling check.
+            `tracer_mean_squared_displacement` for what it can and cannot show.
     """
 
     mean_squared: np.ndarray
@@ -38,14 +38,16 @@ def tracer_mean_squared_displacement(
     """Average the squared displacement of particles from the first frame.
 
     The first frame is the only time origin. Frames are consumed one at a time,
-    so a generator works. Memory holds the first-frame, previous-frame and
-    accumulated coordinates of the selected particles plus one number per frame.
+    so a generator works. Memory holds the previous coordinates and the summed
+    displacement of the selected particles plus one number per frame.
 
     A periodic step is taken as the shortest one. A particle that really moves
     half a cell or more between two frames is therefore counted as a shorter
-    move, and wrapped coordinates alone cannot reveal it. Save frames often
-    enough that ``largest_step`` stays well below half the smallest entry of
-    ``cell.perpendicular_heights``.
+    move, and wrapped coordinates cannot reveal it. A ``largest_step`` near half
+    the smallest entry of ``cell.perpendicular_heights`` warns that frames are
+    too sparse. A small value does not prove that they are dense enough, because
+    a move of almost a whole cell also looks small. Choose the interval from the
+    fastest expected motion.
 
     Collective drift is included, because no center of mass is removed. One
     origin gives strongly correlated values. The result is a displacement
@@ -65,10 +67,10 @@ def tracer_mean_squared_displacement(
         Mean squared displacement per frame and the largest single step.
 
     Raises:
-        TypeError: If ``cell`` is neither a `Cell` nor ``None``, or if
-            ``particles`` does not hold integers.
+        TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
+            ``particles`` does not hold integers, or if a frame is not real.
         ValueError: If there is no frame, a shape or particle index is invalid,
-            or a selected coordinate is not finite.
+            a selected coordinate is not finite, or a periodic step overflows.
     """
 
     if cell is not None and not isinstance(cell, Cell):
@@ -103,6 +105,8 @@ def tracer_mean_squared_displacement(
                 # Subtract whole lattice vectors in float64, so rounding does not accumulate.
                 nearest = np.asarray(cell.minimum_image(as_mx_array(step)), dtype=np.float64)
                 step -= np.round((step - nearest) @ inverse) @ matrix
+            if not np.isfinite(step).all():
+                raise ValueError(f"frame {number} moved too far to unwrap in float32")
             displacement += step
             largest_step = max(largest_step, float(np.max(np.linalg.norm(step, axis=1))))
         previous = current
@@ -135,7 +139,10 @@ def _selected_coordinates(frame: mx.array | np.ndarray, selected: np.ndarray | N
             if isinstance(frame, mx.array)
             else np.asarray(frame)[selected]
         )
-    return np.array(frame, dtype=np.float64)
+    values = np.array(frame)
+    if values.dtype.kind not in "iuf":
+        raise TypeError("frames must contain real numbers")
+    return values.astype(np.float64, copy=False)
 
 
 __all__ = ["TracerDisplacement", "tracer_mean_squared_displacement"]
