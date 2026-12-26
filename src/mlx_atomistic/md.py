@@ -6,6 +6,7 @@ import os
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
+from io import BytesIO, StringIO
 from math import exp, log1p, sqrt
 from time import perf_counter
 from types import NotImplementedType
@@ -15,6 +16,7 @@ import mlx.core as mx
 import numpy as np
 
 import mlx_atomistic.metal_kernels as _metal_kernels
+from mlx_atomistic import _admission
 from mlx_atomistic._md_langevin import (
     _LangevinBlockExecutor,
     _LangevinBlockState,
@@ -78,7 +80,7 @@ from mlx_atomistic.force_runtime import (
     _ExclusiveRouteProfiler,
     _PreparedForcePipeline,
 )
-from mlx_atomistic.lj import LennardJonesPotential
+from mlx_atomistic.lj import LennardJonesPotential, _lj_workspace_bytes
 from mlx_atomistic.metal_kernels import _fused_langevin_baoab_drift
 from mlx_atomistic.neighbors import (
     NeighborBlocks,
@@ -2641,6 +2643,106 @@ def _segment_sampled_frame_count(
     return count
 
 
+def _reporter_workspace_bytes(
+    reporters: tuple[RuntimeReporter, ...],
+    *,
+    coordinate_bytes: int,
+    sample_count: int,
+    diagnostic_count: int,
+    attempt_count: int,
+) -> int:
+    if not reporters:
+        return 0
+    # The I/O module imports the MD event classes.
+    from mlx_atomistic.io import RuntimeTraceReporter, ScalarLogReporter, StreamingDCDReporter
+
+    # Callbacks share the current state. Allow a frame of staging plus the
+    # accumulated output of known collecting sinks.
+    estimate = coordinate_bytes + 4096
+    for reporter in reporters:
+        if isinstance(reporter, RuntimeTraceReporter):
+            samples = sample_count if reporter.include_samples else 0
+            diagnostics = diagnostic_count if reporter.include_diagnostics else 0
+            estimate += 1024 * (samples + diagnostics) + 3072 * attempt_count
+        elif isinstance(reporter, StreamingDCDReporter) and isinstance(reporter._stream, BytesIO):
+            estimate += 2 * (1024 + sample_count * (coordinate_bytes + 64))
+        elif isinstance(reporter, ScalarLogReporter) and isinstance(reporter._stream, StringIO):
+            estimate += 2048 * diagnostic_count
+    return estimate
+
+
+def _admit_direct_md(
+    positions: Any,
+    config: SimulationConfig,
+    terms: tuple[ForceTerm, ...],
+    reporters: tuple[RuntimeReporter, ...],
+    *,
+    neighbor_manager: NeighborListManager | None,
+    barostat: Barostat | None = None,
+    barostat_state: dict[str, Any] | None = None,
+) -> None:
+    """Project integrator state, selected output and known reporter-owned buffers."""
+    atoms = len(positions)
+    start = int(config.initial_step)
+    end = start + int(config.steps)
+
+    def count(interval: int) -> int:
+        return _segment_sampled_frame_count(
+            start, end, sample_interval=interval, is_first_segment=True, is_final_segment=True
+        )
+
+    # Integration converts both coordinate arrays to FP32 before stepping.
+    coordinates = 12 * atoms
+    sample_count = count(config.sample_interval)
+    diagnostic_count = count(config.diagnostic_interval)
+    pending_steps = min(config.steps, config.evaluation_interval)
+    # Current and next state plus pending drift and kick arrays up to evaluation.
+    state_bytes = (8 + 4 * pending_steps) * coordinates + 16 * atoms
+    effective_atoms = atoms
+    if config.virtual_sites is not None:
+        effective_atoms += config.virtual_sites.n_virtual_sites
+        state_bytes += 24 * effective_atoms
+    force_bytes = _lj_workspace_bytes(
+        effective_atoms, terms, neighbor_manager=neighbor_manager,
+    )
+
+    # Retained sample arrays coexist with their stacked or concatenated output.
+    frame_bytes = 2 * (2 * coordinates + 8) + 256
+    diagnostic_bytes = 128 * (10 + len(terms))
+    if config.pressure_diagnostics:
+        diagnostic_bytes += 512
+
+    attempts = 0
+    proposal_bytes = 0
+    if barostat is not None:
+        frame_bytes += 2 * 9 * 4
+        state_bytes += 6 * coordinates + 4096  # Trial cell, coordinates and forces.
+        attempts = end // barostat.interval - start // barostat.interval
+        history = (
+            barostat_state.get("proposal_history") if isinstance(barostat_state, dict) else None
+        )
+        restored_count = len(history) if isinstance(history, list) else 0
+        _, cap = _resolve_barostat_proposal_history_policy(config)
+        retained_proposals = restored_count + attempts
+        if cap is not None:
+            retained_proposals = min(retained_proposals, cap)
+        # Restore copies incoming record dicts before truncating to the new cap.
+        proposal_bytes = (restored_count + retained_proposals) * (2048 + 160 * len(terms))
+
+    retained = sample_count * frame_bytes if config.retain_sampled_frames else 0
+    retained += diagnostic_count * diagnostic_bytes if config.retain_diagnostics else 0
+    reporter_bytes = _reporter_workspace_bytes(
+        reporters,
+        coordinate_bytes=coordinates,
+        sample_count=sample_count,
+        diagnostic_count=diagnostic_count,
+        attempt_count=attempts,
+    )
+    total = int(state_bytes + force_bytes + retained + proposal_bytes + reporter_bytes)
+    _admission.admit(additional_bytes=total)
+    _admission.cover_workspace(force_bytes)
+
+
 def _zero_constraint_error(positions: mx.array) -> mx.array:
     return mx.array(0.0, dtype=positions.dtype)
 
@@ -3032,6 +3134,7 @@ def simulate(
 
 
 @_bounded_metal_md_cache()
+@_admission.workspace_scope()
 def simulate_nve(
     positions,
     velocities,
@@ -3079,6 +3182,9 @@ def simulate_nve(
     if force_terms is None:
         force_terms = LennardJonesPotential()
     raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
+    _admit_direct_md(
+        positions, config, raw_terms, reporters_tuple, neighbor_manager=neighbor_manager
+    )
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
@@ -3694,6 +3800,7 @@ def simulate_nve(
     )
 
 
+@_admission.workspace_scope()
 def simulate_nvt(
     positions,
     velocities,
@@ -3743,6 +3850,7 @@ def simulate_nvt(
         thermostat=thermostat,
         constraints=constraints,
         reporters=reporters_tuple,
+        _admit_public=True,
     )
     _flush_reporters(reporters_tuple)
     return result
@@ -3773,6 +3881,7 @@ def _simulate_nvt(
     record_final_frame_always: bool = True,
     boundary_energy_term_names: tuple[str, ...] | None = None,
     segment_carry: _NVTSegmentCarry | None = None,
+    _admit_public: bool = False,
 ) -> NVTResult:
     """Run the NVT core with optional NPT boundary-diagnostic reuse."""
 
@@ -3798,6 +3907,10 @@ def _simulate_nvt(
     if force_terms is None:
         force_terms = LennardJonesPotential()
     raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
+    if _admit_public:
+        _admit_direct_md(
+            positions, config, raw_terms, reporters_tuple, neighbor_manager=neighbor_manager
+        )
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
@@ -5371,6 +5484,7 @@ def _simulate_nvt(
     )
 
 
+@_admission.workspace_scope()
 def simulate_npt(
     positions,
     velocities,
@@ -5443,6 +5557,7 @@ def simulate_npt(
         constraints=constraints,
         molecule_ids=molecule_ids,
         reporters=reporters,
+        _admit_public=True,
     )
 
 
@@ -5468,6 +5583,7 @@ def _simulate_npt(
     record_final_frame_always: bool = True,
     resumed_boundary: bool = False,
     segment_carry: _NPTHotSegmentCarry | None = None,
+    _admit_public: bool = False,
 ) -> NPTResult:
     """Run the NPT core with optional hot segment carry across misaligned splits."""
 
@@ -5504,6 +5620,12 @@ def _simulate_npt(
             virial_mode=config.pressure_virial_mode,
         )
     _validate_barostat_cell_support(cell, barostat)
+    reporters_tuple = _normalize_reporters(reporters)
+    if _admit_public:
+        _admit_direct_md(
+            positions, config, terms, reporters_tuple,
+            neighbor_manager=neighbor_manager, barostat=barostat, barostat_state=barostat_state,
+        )
     initial_positions = as_mx_array(positions)
     initial_positions_shape = initial_positions.shape
     if segment_carry is not None and segment_carry.barostat_topology is not None:
@@ -5530,7 +5652,6 @@ def _simulate_npt(
         )
     molecule_labels = barostat_topology.molecule_labels
     molecule_count = barostat_topology.molecule_count
-    reporters_tuple = _normalize_reporters(reporters)
     end_step = config.initial_step + config.steps
     current_step = config.initial_step
     current_time = config.initial_time

@@ -678,12 +678,21 @@ def test_phase3_physics_benchmark_json_and_csv_smoke(tmp_path, capsys):
     assert "tip4p_ew" in csv_text
 
 
-def test_md_acceleration_baseline_schema_reports_neighbor_split():
+def test_md_acceleration_baseline_schema_reports_neighbor_split(monkeypatch):
+    grants = []
+    original = md_acceleration._admission.admit
+
+    def record(*args, **kwargs):
+        grants.append(kwargs.get("additional_bytes"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(md_acceleration._admission, "admit", record)
     payload = md_acceleration.build_payload(
         sizes=(16,),
         backends=("mlx_pairs",),
         evaluations=1,
     )
+    assert grants[0] == md_acceleration.estimate_dense_nonbonded_bytes(16)
 
     row = payload["cases"][0]
     _assert_normalized_payload(payload, timing_metric="ms_per_eval")

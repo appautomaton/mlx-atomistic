@@ -49,6 +49,13 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   requested trajectory once with bounded buffering. Schedule durable publication
   independently of sampling. Preserve scientific state and provenance, and fail
   explicitly before exceeding a declared memory budget.
+- Use the [shared compute budget](docs/runtime-boundaries.md#shared-compute-budget)
+  for local work, including tests and benchmarks. Inspect it with
+  `uv run --no-project scripts/worktree.py memory`. Estimate simultaneous live
+  allocations before starting a numerical stage. Reuse the grant inside the
+  loop. Never start a private scheduler, purge another job's state or bypass
+  a refusal by switching worktrees. Older code needs the primary launcher
+  and an explicit `run --memory-mib N` forecast for each launched process.
 - Daily development checks on shared multi-agent hosts use seconds-only,
   load-invariant structural assertions (call counts, byte transfers, route
   selection, memory bounds, and numerical parity sentinels) plus brief
@@ -115,6 +122,10 @@ claims. See [the cold-start check](docs/dft-gth-transferability.md#cold-start-me
 
 An editing worker finishes its assignment by reporting the changes it made, the
 tests it ran, and any retained results or blockers.
+
+When assigned a merge, verify that the required checks succeeded for the
+current PR head, then pin the merge to that SHA. A completed check can have
+failed. Verify the resulting commit and its CI on the target branch.
 
 Read-only inspection needs no new worktree or environment. When several agents
 or sessions edit files in parallel, the coordinator assigns one isolated

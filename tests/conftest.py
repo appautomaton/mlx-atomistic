@@ -6,12 +6,20 @@ os.environ.setdefault("MLX_ATOMISTIC_SKIP_FSYNC", "1")
 import mlx.core as mx
 import pytest
 
+from mlx_atomistic import _admission
+
 _CPU_DEVICE = mx.Device(mx.cpu, 0)
 mx.set_default_device(_CPU_DEVICE)
 mx.set_default_stream(mx.new_stream(_CPU_DEVICE))
 
 
-def pytest_configure():
+def pytest_configure(config):
+    if not config.option.collectonly:
+        # Each xdist worker has its own physical allocations, including on CPU.
+        try:
+            _admission.admit()
+        except (MemoryError, RuntimeError, OSError) as exc:
+            raise pytest.UsageError(f"Cannot admit test process: {exc}") from exc
     mx.set_default_device(_CPU_DEVICE)
     mx.set_default_stream(mx.new_stream(_CPU_DEVICE))
 

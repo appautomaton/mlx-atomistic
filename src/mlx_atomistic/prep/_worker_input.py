@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
 
@@ -106,7 +107,12 @@ def write_prepared(stream: BinaryIO, prepared: PreparedSystem | str | Path) -> N
                 _write_all(stream, memoryview(array.flat[start : start + step]).cast("B"))
 
 
-def read_prepared(stream: BinaryIO, *, max_bytes: int | None = None) -> PreparedSystem | Path:
+def read_prepared(
+    stream: BinaryIO,
+    *,
+    max_bytes: int | None = None,
+    before_arrays: Callable[[int], None] | None = None,
+) -> PreparedSystem | Path:
     """Receive one input, optionally limiting the total bytes of transferred arrays."""
     if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
         raise ValueError("max_bytes must be a non-negative integer")
@@ -126,6 +132,8 @@ def read_prepared(stream: BinaryIO, *, max_bytes: int | None = None) -> Prepared
         metadata = PreparedSystemMetadata.from_json_dict(header["metadata"])
     except (KeyError, TypeError) as exc:
         raise ValueError("invalid prepared input metadata") from exc
+    if before_arrays is not None:
+        before_arrays(total)
     arrays = {
         name: np.frombuffer(_read_exact(stream, size), dtype=dtype).reshape(shape)
         for name, (dtype, shape, size) in layout.items()

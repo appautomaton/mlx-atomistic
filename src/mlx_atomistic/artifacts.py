@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._array_io import _read_npy_header
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import (
@@ -55,6 +58,8 @@ from mlx_atomistic.virtual_sites import (
 )
 
 if TYPE_CHECKING:
+    from zipfile import ZipFile
+
     from mlx_atomistic.units import MDUnitSystem
 
 PREPARED_JSON_NAME = "prepared_system.json"
@@ -991,14 +996,46 @@ def _required_string_pairs(
     return values
 
 
+# A worker may tighten the input ceiling without changing the public loader.
+_prepared_array_limit: ContextVar[int | None] = ContextVar("prepared_array_limit", default=None)
+
+
+def _archive_array_bytes(archive: ZipFile) -> int:
+    """Count decoded payloads, including optional arrays, on the loader's own file."""
+    total = 0
+    names = set(archive.namelist())
+    if len(names) != len(archive.infolist()):
+        raise ValueError("duplicate prepared array name")
+    for entry in archive.infolist():
+        name = entry.filename
+        # NumPy resolves keys both with and without the .npy suffix.
+        if not name.endswith(".npy") or name.removesuffix(".npy") in names:
+            raise ValueError(f"invalid or ambiguous prepared array name: {name}")
+        with archive.open(entry) as member:
+            header = _read_npy_header(member, member=name, file_size=entry.file_size)
+        if not header.dtype.itemsize:
+            raise ValueError(f"zero-width prepared array dtype: {name}")
+        total += header.payload_bytes
+    return total
+
+
 def _load_arrays(npz_path: Path) -> dict[str, np.ndarray]:
-    with np.load(npz_path, allow_pickle=False) as data:
-        missing = [name for name in REQUIRED_ARRAYS if name not in data]
+    # NPZ stays lazy. Read-only mapping prevents an unexpected standalone NPY
+    # from being eagerly copied into memory before the format check.
+    data = np.load(npz_path, allow_pickle=False, mmap_mode="r")
+    if not isinstance(data, np.lib.npyio.NpzFile):
+        raise ValueError("prepared arrays must be an NPZ archive")
+    with data:
+        missing = [name for name in REQUIRED_ARRAYS if name not in data.files]
         if missing:
             msg = f"prepared artifact is missing arrays: {', '.join(missing)}"
             raise ValueError(msg)
-        arrays = {name: np.asarray(data[name]) for name in data.files}
-    return arrays
+        size = _archive_array_bytes(data.zip)
+        limit = _prepared_array_limit.get()
+        if limit is not None and size > limit:
+            raise MemoryError(f"prepared arrays require {size} bytes, exceeding max_bytes={limit}")
+        _admission.admit(size, additional_bytes=size)
+        return {name: np.asarray(data[name]) for name in data.files}
 
 
 def _optional_indices(arrays: dict[str, np.ndarray], name: str, width: int) -> np.ndarray:

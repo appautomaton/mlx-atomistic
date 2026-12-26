@@ -16,6 +16,7 @@ from typing import Any, BinaryIO
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._session.retention import planned_sample_count
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import DistanceConstraints
@@ -38,6 +39,7 @@ from mlx_atomistic.md import (
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import _bounded_metal_md_cache
+from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
 from mlx_atomistic.prep._inspect import _read_npy_header
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
@@ -123,6 +125,7 @@ class _SelectedReplicaResult:
     target_temperature: float
 
 
+@_admission.workspace_scope()
 def run_ligand_receptor_replicas(
     prepared: str | Path | PreparedSystem | None = None,
     *,
@@ -154,6 +157,8 @@ def run_ligand_receptor_replicas(
     ``all_replicas_out``, or ``prepared_out`` paths to persist artifacts.
     When no trajectory output path is requested, frame and diagnostic histories
     default to bounded non-retaining mode unless explicitly enabled.
+    Admission estimates numerical buffers for the bundled force field. It
+    excludes Python objects, compilation and custom force workspaces.
     """
 
     replicas = _require_strict_int(replicas, name="replicas", minimum=1)
@@ -317,6 +322,38 @@ def run_ligand_receptor_replicas(
                 generated_artifact=generated_artifact,
                 generated_trajectory=False,
             )
+
+    # A cache hit above needs no integration workspace. The batched input and
+    # current state stay live while the next positions, velocities and forces
+    # are evaluated. Equilibration keeps its final state but no frame history.
+    atoms = prepared_system.atom_count
+    xyz_bytes = 3 * 4 * atoms
+    input_vectors = 3 if equilibration_steps else 2
+    state_vectors = 6 if steps or equilibration_steps else 3
+    state_bytes = (input_vectors + state_vectors) * replicas * xyz_bytes + 4 * atoms
+    dense_bytes = replicas * estimate_dense_nonbonded_bytes(atoms, components="combined")
+
+    # Only coordinate and velocity histories are sliced before retention.
+    # Diagnostics have seven scalar series per replica, plus selected energies.
+    frame_replicas = replicas if effective_retain_all_replicas else 1
+    frame_bytes = expected_frames * 2 * frame_replicas * xyz_bytes
+    components = 0
+    if effective_retain_diagnostics:
+        # LJ and Coulomb, the active bonded terms and the optional restraint.
+        bonded = (
+            prepared_system.bonds,
+            prepared_system.angles,
+            prepared_system.dihedrals,
+            prepared_system.impropers,
+        )
+        components = 2 + int(restraint_k > 0) + sum(len(indices) > 0 for indices in bonded)
+    diagnostic_bytes = 4 * expected_diagnostic_points * (7 * replicas + components)
+    axis_bytes = 2 * 4 * (expected_frames + expected_diagnostic_points)
+    # Stacking overlaps retained arrays, after the dense force workspace is gone.
+    history_bytes = frame_bytes + diagnostic_bytes
+    peak_bytes = state_bytes + history_bytes + max(dense_bytes, history_bytes + axis_bytes)
+    _admission.admit(additional_bytes=peak_bytes)
+    _admission.cover_workspace(dense_bytes)
 
     from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 

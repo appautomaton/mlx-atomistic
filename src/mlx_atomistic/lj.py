@@ -7,18 +7,54 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.metal_kernels import fused_lj_forces
-from mlx_atomistic.neighbors import NeighborBlocks
+from mlx_atomistic.neighbors import NeighborBlocks, NeighborListManager
 from mlx_atomistic.nonbonded import (
     DEFAULT_DENSE_MEMORY_BUDGET_BYTES,
     NonbondedBackend,
     NonbondedExecutionConfig,
+    _pair_workspace_bytes,
     choose_nonbonded_backend,
     dense_lj_energy_forces,
     estimate_dense_nonbonded_bytes,
 )
 from mlx_atomistic.topology import Topology, _isin_sorted_codes
+
+
+def _lj_workspace_bytes(
+    atoms: int,
+    terms: tuple[object, ...],
+    *,
+    neighbor_manager: NeighborListManager | None,
+) -> int:
+    """Estimate dense or tiled work for built-in Lennard-Jones forces."""
+    estimate = estimate_dense_nonbonded_bytes(atoms, components="lj")
+    total = 0
+    for term in terms:
+        if type(term) is not LennardJonesPotential:
+            continue
+        if term.topology is not None and term.topology.nonbonded_pair_policy == "lazy":
+            continue
+        backend = choose_nonbonded_backend(
+            requested=term.backend,
+            n_atoms=atoms,
+            pairs_provided=neighbor_manager is not None,
+            estimated_dense_bytes=estimate,
+            memory_budget_bytes=term.memory_budget_bytes,
+        )
+        # With no pairs or topology, explicit mlx_pairs falls back to dense LJ.
+        if backend in ("mlx_dense", "mlx_tiled") or (
+            backend == "mlx_pairs" and neighbor_manager is None and term.topology is None
+        ):
+            total += _pair_workspace_bytes(
+                atoms,
+                components="lj",
+                tile_size=term.tile_size if backend == "mlx_tiled" else atoms,
+                topology=term.topology,
+            )
+    return total
 
 
 @dataclass(frozen=True)
@@ -139,6 +175,7 @@ class LennardJonesPotential:
         if pairs is not None:
             return self._pair_energy_forces(positions, pairs, cell)
 
+        _admission.ensure_workspace(estimated_bytes)
         displacement = positions[:, None, :] - positions[None, :, :]
         if cell is not None:
             displacement = cell.minimum_image(displacement)

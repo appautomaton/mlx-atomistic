@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 from scipy.optimize import minimize as scipy_minimize
 
+from mlx_atomistic import _admission
 from mlx_atomistic._lbfgs_math import _search_direction, _valid_lbfgs_pair
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import (
@@ -19,7 +20,8 @@ from mlx_atomistic.force_evaluation import (
     _redistribute_virtual_site_forces,
     _virtual_site_evaluation_positions,
 )
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.lj import _lj_workspace_bytes
+from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 from mlx_atomistic.virtual_sites import VirtualSiteManager
 
 _EnergyForces = Callable[[mx.array], tuple[mx.array, mx.array]]
@@ -460,6 +462,53 @@ def _line_search_strong_wolfe(
     return best_valid
 
 
+def _admit_minimization(
+    atoms: int,
+    max_steps: int,
+    *,
+    method: str,
+    periodic: bool,
+    record: bool,
+    history_size: int,
+    virtual_sites: VirtualSiteManager | None,
+    force_workspace: int,
+) -> None:
+    coordinates = atoms * 3 * 4
+    records = max_steps + 1  # Includes the input even when no step is accepted.
+    # The optimizer holds current, trial, force and direction vectors, including
+    # FP64 host vectors for the native line-search and SciPy engines.
+    state = 24 * coordinates + force_workspace
+    if virtual_sites is not None:
+        state += 24 * (atoms + virtual_sites.n_virtual_sites)
+    lbfgs = method in {"l-bfgs", "l-bfgs-two-loop"}
+    scipy = (
+        method in {"l-bfgs", "conjugate-gradient"} and not periodic and not record
+    )
+    if scipy:
+        # SciPy records all objective calls. The pending force maxima can
+        # hold their input force buffers until the result is stacked.
+        calls_per_step = 20 if lbfgs else 64
+        records = 1 + calls_per_step * max_steps + int(max_steps > 0)
+        state += records * coordinates
+        if lbfgs and max_steps:
+            state += 40 * coordinates  # SciPy's default ten FP64 curvature pairs.
+    elif lbfgs:
+        state += 4 * coordinates * min(max_steps, history_size)
+
+    # Scalar energy and force histories are recorded for every method.
+    retention = 256 * records
+    if record:
+        # The position/force histories and accepted directions coexist with
+        # the three stacked arrays. Curvature pairs are retained as FP64.
+        retention += (2 * records + max_steps) * (2 * coordinates + 128)
+        if lbfgs:
+            retention += max_steps * (4 * coordinates + 256)
+    _admission.admit(additional_bytes=state + retention)
+    _admission.cover_workspace(force_workspace)
+
+
+@_bounded_metal_md_cache()
+@_admission.workspace_scope()
 def minimize_energy(
     positions,
     force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...],
@@ -548,7 +597,36 @@ def minimize_energy(
     lbfgs_history = int(history_size)
     method_name = _normalize_method(method)
     terms = _as_force_terms(force_terms)
-    initial_positions = _validated_positions(positions)
+    shape = getattr(positions, "shape", None)
+    initial_positions = None
+    if shape is not None and len(shape) == 2 and shape[1] == 3 and shape[0] > 0:
+        atoms = int(shape[0])
+    elif (
+        isinstance(positions, (list, tuple))
+        and positions
+        and isinstance(positions[0], (list, tuple, np.ndarray))
+        and len(positions[0]) == 3
+    ):
+        atoms = len(positions)
+    else:
+        initial_positions = _validated_positions(positions)
+        atoms = initial_positions.shape[0]
+    _admit_minimization(
+        atoms,
+        resolved_max_steps,
+        method=method_name,
+        periodic=cell is not None,
+        record=record,
+        history_size=lbfgs_history,
+        virtual_sites=virtual_sites,
+        force_workspace=_lj_workspace_bytes(
+            atoms + (0 if virtual_sites is None else virtual_sites.n_virtual_sites),
+            terms,
+            neighbor_manager=neighbor_manager,
+        ),
+    )
+    if initial_positions is None:
+        initial_positions = _validated_positions(positions)
 
     def energy_forces(real: mx.array) -> tuple[mx.array, mx.array]:
         # Use the same reconstructed coordinates for the pair list and force terms.

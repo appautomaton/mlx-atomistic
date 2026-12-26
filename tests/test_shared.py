@@ -334,8 +334,13 @@ def test_rounded_budget_rejected_before_mapping(monkeypatch):
     n_atoms = page // 12 + 1
     required = SharedTrajectoryRing.required_bytes(n_atoms, slots=2, velocities=True)
     assert required == page * (1 + 2 * (1 + 2 * 2))
+    grants = []
+    monkeypatch.setattr(
+        shared._admission, "admit", lambda *, additional_bytes: grants.append(additional_bytes)
+    )
     with SharedTrajectoryRing(n_atoms, slots=2, velocities=True, max_bytes=required) as ring:
         assert ring.allocated_bytes == required
+        assert grants == [required]
 
         def forbidden(*args, **kwargs):
             pytest.fail("mapping attempted before budget validation")
@@ -343,6 +348,7 @@ def test_rounded_budget_rejected_before_mapping(monkeypatch):
         monkeypatch.setattr(shared, "SharedMemory", forbidden)
         with pytest.raises(MemoryError):
             SharedTrajectoryRing(n_atoms, slots=2, velocities=True, max_bytes=required - 1)
+        assert grants == [required]
         with ring.reader_fds() as fds:
             inherited = tuple(map(os.dup, fds))
             with pytest.raises(MemoryError):

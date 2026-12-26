@@ -27,13 +27,11 @@ class SessionMemory:
             "sampled_peak_bytes": self.sampled_peak_bytes,
         }
 
+    @staticmethod
     def check(
-        self, *, step: int, frame_bytes: int, projected_bytes: int, limit: int | None
-    ) -> int | None:
-        """Check a committed boundary and return the remaining allowance for MLX cache."""
-        usage = self.sample(frame_bytes)
-        if limit is None:
-            return None
+        usage: dict[str, int], *, step: int, projected_bytes: int, limit: int
+    ) -> None:
+        """Apply the caller ceiling to the same sample used for process admission."""
         active = usage["mlx_active_bytes"]
         cache = usage["mlx_cache_bytes"]
         needed = active + cache + projected_bytes
@@ -43,4 +41,3 @@ class SessionMemory:
                 f"max_working_set_bytes={limit:,} "
                 f"(MLX active {active:,}, cache {cache:,}, planned frames {projected_bytes:,})"
             )
-        return limit - active - projected_bytes

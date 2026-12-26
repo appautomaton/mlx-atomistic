@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import re
+import runpy
 import secrets
 import subprocess
 import sys
@@ -122,7 +123,39 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def run_in_worktree(command: list[str], *, repo: Path | None = None) -> None:
+def _admission(primary: Path) -> dict[str, Any]:
+    # Use a single controller even when the target predates the protocol.
+    # Bootstrapping must not import the target branch, MLX or the installed package.
+    package = primary / "src/mlx_atomistic"
+    if not (package / "_admission.py").is_file():
+        package = Path(__file__).resolve().parents[1] / "src/mlx_atomistic"
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(package))
+    try:
+        return runpy.run_path(str(package / "_admission.py"))
+    finally:
+        sys.path.pop(0)
+        sys.dont_write_bytecode = previous
+
+
+def _control_only(command: list[str], *, managed: bool) -> bool:
+    if command[0] in {"ruff", "mypy", "pyright"}:
+        return True
+    # A user must still be able to inspect or release an idle MD owner under pressure.
+    args = command[1:]
+    while args and args[0] in ("-B", "-P", "-u"):
+        args = args[1:]
+    return (
+        command[0].startswith("python")
+        and args[:2] == ["-m", "mlx_atomistic.prep.service"]
+        and (args[2:3] in (["status"], ["release"]) or managed and args[2:3] == ["run"])
+    )
+
+
+def run_in_worktree(
+    command: list[str], *, repo: Path | None = None, memory_mib: int | None = None
+) -> None:
     """Run a primary environment tool with this checkout's code and working directory."""
     if not command or not command[0] or Path(command[0]).name != command[0]:
         raise WorktreeError("Expected a tool name from the primary .venv/bin, e.g. python or ruff.")
@@ -142,6 +175,17 @@ def run_in_worktree(command: list[str], *, repo: Path | None = None) -> None:
     src = current / "src"
     if not (src / "mlx_atomistic" / "__init__.py").is_file():
         raise WorktreeError(f"Missing local package under {src}. Refusing to import primary code.")
+
+    if memory_mib is not None and memory_mib <= 0:
+        raise WorktreeError("--memory-mib must be a positive integer")
+    managed = (src / "mlx_atomistic/_admission.py").is_file()
+    if memory_mib is not None or not _control_only(command, managed=managed):
+        if not managed and memory_mib is None:
+            raise WorktreeError("Older checkout. Supply run --memory-mib for this process's peak.")
+        try:
+            _admission(primary)["admit"]((memory_mib or 0) << 20)
+        except (MemoryError, RuntimeError, OSError) as exc:
+            raise WorktreeError(f"Cannot admit {command[0]}: {exc}") from exc
 
     env = {key: value for key, value in os.environ.items() if key not in STRIP_ENV}
     env.update(
@@ -534,7 +578,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_run = sub.add_parser("run", help="Use the primary .venv and the current checkout's src/.")
+    p_run.add_argument("--memory-mib", type=int, help="Reserve the launched process's peak in MiB.")
     p_run.add_argument("command", nargs=argparse.REMAINDER, metavar="TOOL ...")
+    sub.add_parser("memory", help="Show the current user's shared compute budget in bytes.")
     sub.add_parser("list", help="List primary checkout, managed worktrees, and other worktrees.")
     p_rm = sub.add_parser("remove", help="Remove a clean managed worktree (keeps Git branch).")
     p_rm.add_argument("name", help="Managed worktree name to remove.")
@@ -553,7 +599,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Base:    {res['base_source']}")
             print(f"Branch:  {res['branch']} (from {res['base_commit'][:7]})")
         elif args.cmd == "run":
-            run_in_worktree(args.command, repo=args.repo)
+            run_in_worktree(args.command, repo=args.repo, memory_mib=args.memory_mib)
+        elif args.cmd == "memory":
+            primary, _, _ = resolve_roots(args.repo)
+            try:
+                report = _admission(primary)["status"]()
+            except (MemoryError, RuntimeError, OSError) as exc:
+                raise WorktreeError(f"Cannot inspect the compute budget: {exc}") from exc
+            print(json.dumps(report, sort_keys=True))
         elif args.cmd == "list":
             info = list_worktrees(repo=args.repo)
             p = info["primary"]

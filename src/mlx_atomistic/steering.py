@@ -11,6 +11,7 @@ from typing import ClassVar
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._md_thermodynamics import (
     _temperature_degrees_of_freedom,
     instantaneous_temperature,
@@ -32,6 +33,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     SimulationState,
+    _admit_direct_md,
     _advance_prng_key,
     _array_or_empty,
     _constrained_position_step,
@@ -46,7 +48,7 @@ from mlx_atomistic.md import (
     _validate_neighbor_manager_cell,
     _zero_constraint_error,
 )
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 
 
 def _contains_bool(value: object) -> bool:
@@ -447,6 +449,8 @@ class _SteeredSegmentCarry:
     last_diagnostic_step: int | None = None
 
 
+@_bounded_metal_md_cache()
+@_admission.workspace_scope()
 def simulate_steered_nvt(
     positions,
     velocities,
@@ -483,6 +487,7 @@ def simulate_steered_nvt(
         config=config,
         thermostat=thermostat,
         constraints=constraints,
+        _admit_public=True,
     )
 
 
@@ -512,6 +517,7 @@ def _simulate_steered_nvt(
     retain_sampled_frames: bool | None = None,
     retain_diagnostics: bool | None = None,
     segment_carry: _SteeredSegmentCarry | None = None,
+    _admit_public: bool = False,
 ) -> SteeredNVTResult:
     """Run steered Langevin NVT with optional hot continuation and streaming reporters."""
 
@@ -531,6 +537,10 @@ def _simulate_steered_nvt(
     base_terms = _as_force_terms(force_terms)
     named_base_terms = _named_force_terms(base_terms)
     reporters_tuple = _normalize_reporters(reporters)
+    if _admit_public:
+        _admit_direct_md(
+            positions, config, base_terms, reporters_tuple, neighbor_manager=neighbor_manager
+        )
     keep_samples = (
         bool(config.retain_sampled_frames)
         if retain_sampled_frames is None

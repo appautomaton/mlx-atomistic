@@ -165,6 +165,7 @@ project tools with the worktree runner.
 ```bash
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
 uv run --no-project scripts/worktree.py run ruff check --no-cache src tests scripts
+uv run --no-project scripts/worktree.py memory
 ```
 
 The runner selects tools in the primary `.venv/bin`, puts the current checkout's
@@ -174,9 +175,18 @@ primary checkout. Coordinate dependency updates there before running more jobs.
 Managed worktrees contain a small, ignored `.venv` guard file. It makes plain
 `uv run` and `uv sync` stop before creating an environment or changing the
 primary checkout's editable install. Keep the guard in place. Install or update
-packages once in the primary checkout. For older branches without the runner,
-invoke the primary checkout's `scripts/worktree.py` by absolute path from the
-linked checkout.
+packages once in the primary checkout.
+
+Compute jobs share a [per-user memory budget](docs/runtime-boundaries.md#shared-compute-budget)
+across checkouts. The `memory` command reports bytes, including the headroom
+for new work in `growth_bytes`. For a checkout predating admission, invoke
+the **primary** runner from the linked checkout and declare the expected
+peak of the launched process. Here the forecast is 512 MiB.
+
+```bash
+primary="$(git rev-parse --path-format=absolute --git-common-dir)/.."
+uv run --no-project "$primary/scripts/worktree.py" run --memory-mib 512 python -m pytest tests/test_core.py
+```
 
 The script links shared `.env`, `vendors/`, `results/models`, and
 `results/reference-inputs` when present. Treat these as read-only. Each worktree

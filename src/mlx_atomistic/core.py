@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -80,6 +81,20 @@ def _bounded_metal_limit_bytes(
         return cap_bytes
     scaled = int(fraction * working_set)
     return min(cap_bytes, max(floor_bytes, scaled))
+
+
+@contextmanager
+def _stricter_limit(set_limit: Callable[[int], int], requested: int) -> Iterator[None]:
+    """Apply the smaller of the current and requested limit, then restore the current one."""
+
+    # MLX reports the current cache limit only when it is replaced.
+    previous = set_limit(requested)
+    try:
+        if previous < requested:
+            set_limit(previous)
+        yield
+    finally:
+        set_limit(previous)
 
 
 def use_cpu_device() -> None:

@@ -8,6 +8,7 @@ import sys
 from collections import OrderedDict
 from typing import Any
 
+from mlx_atomistic._admission import admit
 from mlx_atomistic.prep._worker_ipc import WorkerBusyError, listen
 from mlx_atomistic.prep._worker_origin import SourceGuard, verify_origin
 
@@ -95,13 +96,16 @@ class _Owner:
 
         # Record failures too. A memory check may stop after a committed block,
         # whereas an exception inside the integrator invalidates the boundary.
-        self.revision += 1
         try:
             self.sim.run(steps, max_working_set_bytes=limit)
         except Exception as exc:
+            # A refusal before the first advance leaves the current revision usable.
+            if self.sim.advance_incomplete or self.sim.step != command["step"]:
+                self.revision += 1
             response = self.status()
             response["error"] = f"{type(exc).__name__}: {str(exc)[:1024]}"
         else:
+            self.revision += 1
             response = self.status()
         response["request_id"] = key
         self.history[key] = command, response
@@ -112,6 +116,22 @@ class _Owner:
 
 def _signal(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, allow_nan=False, separators=(",", ":")), flush=True)
+
+
+def _prepare(stream, options: dict, limit: int | None):
+    """Reserve decoded input in the process that will own the simulation."""
+    from mlx_atomistic.artifacts import _prepared_array_limit
+    from mlx_atomistic.prep._worker_input import read_prepared
+    from mlx_atomistic.prep.runner import simulation_from_prepared
+
+    prepared = read_prepared(
+        stream, max_bytes=limit, before_arrays=lambda size: admit(size, additional_bytes=size)
+    )
+    token = _prepared_array_limit.set(limit)
+    try:
+        return simulation_from_prepared(prepared, **options)
+    finally:
+        _prepared_array_limit.reset(token)
 
 
 def main() -> None:
@@ -125,21 +145,20 @@ def main() -> None:
             raise RuntimeError("worker and client source identities differ")
         device = config["device"]
         limit = _limit(config["limit"])
+        # The detached worker outlives its launcher and must hold its own grant.
+        admit()
         import mlx.core as mx
-
-        from mlx_atomistic.prep._worker_input import read_prepared
-        from mlx_atomistic.prep.runner import simulation_from_prepared
 
         if device == "gpu" and not mx.metal.is_available():
             raise ValueError("requested Metal device unavailable")
         mx.set_default_device(mx.gpu if device == "gpu" else mx.cpu)
         _signal({"ready": True})
-        prepared = read_prepared(sys.stdin.buffer, max_bytes=limit)
-        sim = simulation_from_prepared(prepared, **config["options"])
-        del prepared
+        sim = _prepare(sys.stdin.buffer, config["options"], limit)
         owner = _Owner(sim, guard, device, limit)
-        if limit is not None and sim.memory_usage()["total_bytes"] > limit:
+        resident = sim.memory_usage()["total_bytes"]
+        if limit is not None and resident > limit:
             raise MemoryError("initial MD working set exceeds its budget")
+        admit(resident)
         guard.check()
 
         def ready():
