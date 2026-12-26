@@ -132,7 +132,7 @@ def test_pbe_potential_matches_the_analytic_derivative_on_a_skew_cell(amplitude,
 
     # A float32 sum of 120 terms can be wrong by 120 * 2**-24 = 7e-6 on some platforms.
     assert float(result.total_energy) == pytest.approx(energy, rel=1e-5)
-    np.testing.assert_allclose(potential, expected, rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(potential, expected, rtol=0.0, atol=2e-6)
     # The energy does not depend on a density that stays below the floor.
     assert below.any() == (floor > 1e-6)
     np.testing.assert_array_equal(potential[below], 0.0)
