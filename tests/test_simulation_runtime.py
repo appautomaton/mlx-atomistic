@@ -1897,3 +1897,59 @@ def test_hot_continuation_metal_parity(monkeypatch, mode, seed):
     np.testing.assert_allclose(gpu_cell, cpu_cell, rtol=1e-4, atol=1e-4)
     if mode == "steered":
         assert gpu_work == pytest.approx(cpu_work, rel=1e-4, abs=1e-4)
+
+
+def test_reporter_failure_cannot_publish_or_resume_a_partial_npt_state():
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=2.5)
+    session = Simulation(
+        coords, velocities, masses=masses, cell=cell, force_terms=term,
+        barostat=MonteCarloBarostat(temperature=1.0, pressure=1.0, interval=1, seed=23),
+        molecule_ids=np.arange(len(coords)),
+    )
+
+    class FailedSink:
+        def __call__(self, event):
+            pass
+
+        def flush(self):
+            raise OSError("flush failed")
+
+    with _forbid_filesystem_writes():
+        with pytest.raises(ValueError):
+            session.run(-1)
+        before = session.checkpoint()
+        with pytest.raises(OSError, match="flush failed"):
+            session.run(1, reporters=(FailedSink(),))
+        with pytest.raises(RuntimeError, match="incomplete"):
+            session.run(1)
+        with pytest.raises(RuntimeError, match="incomplete"):
+            session.checkpoint()
+        with pytest.raises(RuntimeError, match="incomplete"):
+            session.export(io.BytesIO(), fmt="checkpoint")
+        recovered = Simulation.from_checkpoint(before, force_terms=term)
+        assert recovered.run(1).end_step == 1
+
+
+def test_session_checkpoint_cannot_reuse_forces_after_boundary_mutation():
+    from dataclasses import replace
+
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=2.5)
+    session = Simulation(coords, velocities, masses=masses, cell=cell, force_terms=term)
+    session.run(1)
+    saved = session.checkpoint()
+    for name in ("positions", "cell", "velocities", "forces"):
+        changed = replace(saved, **{name: getattr(saved, name) + 0.01})
+        with pytest.raises(ValueError, match="boundary checksum"):
+            Simulation.from_checkpoint(changed, force_terms=term)
+    saved.metadata["annotation"] = "optional user note"
+    Simulation.from_checkpoint(saved, force_terms=term)
+
+
+def test_virtual_site_identity_checks_weights_at_equal_counts():
+    from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
+
+    first = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), 3)
+    other = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2, om_distance=0.2),), 3)
+    assert carry_mod.virtual_sites_identity(first) != carry_mod.virtual_sites_identity(other)

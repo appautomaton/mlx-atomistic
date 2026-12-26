@@ -1345,3 +1345,52 @@ def test_metal_order5_npt_replays_diagnostics_and_forces_across_checkpoint(tmp_p
         assert full.barostat_metadata["proposal_history"] == (
             last.barostat_metadata["proposal_history"]
         )
+
+
+def test_prepared_nvt_resume_preserves_verified_force_and_neighbor_cursor(monkeypatch):
+    import mlx_atomistic.md as md
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared = _production_pme_checkpoint_fixture()
+
+    def advance(steps, boundary=None):
+        outputs = {}
+        result = run_mlx(
+            prepared,
+            steps=steps,
+            temperature=1.0,
+            friction=0.1,
+            seed=29,
+            restraint_k=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+            require_production=True,
+            eager_nonbonded_pair_limit=0,
+            neighbor_check_interval=7,
+            resume_checkpoint=boundary,
+            _capture_outputs=outputs,
+        )
+        return result.final_state, outputs["checkpoint"]
+
+    expected, full = advance(3)
+    _, split = advance(2)
+    original = md._make_energy_forces_by_term_evaluator
+
+    def diagnostic_probe(*args, **kwargs):
+        evaluate = original(*args, **kwargs)
+
+        def evaluate_probe(positions):
+            energy, forces, terms, virial = evaluate(positions)
+            return energy, forces + 10.0, terms, virial
+
+        return evaluate_probe
+
+    monkeypatch.setattr(md, "_make_energy_forces_by_term_evaluator", diagnostic_probe)
+    actual, resumed = advance(1, split)
+    assert resumed.neighbor_state == full.neighbor_state
+    np.testing.assert_array_equal(resumed.prng_key, full.prng_key)
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+    for field in ("positions", "forces", "neighbor_reference_positions"):
+        with pytest.raises(ValueError, match="boundary checksum"):
+            advance(1, replace(split, **{field: getattr(split, field) + 0.01}))

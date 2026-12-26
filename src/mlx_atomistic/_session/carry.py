@@ -15,6 +15,7 @@ from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
+from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.io import SimulationCheckpoint, _cell_payload
 from mlx_atomistic.lj import LennardJonesPotential
 from mlx_atomistic.md import (
@@ -104,6 +105,20 @@ def _digest_value(digest: Any, value: Any) -> None:
     digest.update(canonical_json_bytes(["obj", type(value).__qualname__]))
 
 
+def _session_boundary_identity(checkpoint: SimulationCheckpoint) -> str:
+    """Bind restart arrays, control state and physical identities to one boundary."""
+    digest = hashlib.sha256(b"mlx-atomistic.session-boundary.v1")
+    for fld in fields(checkpoint):
+        # User annotations outside the session are independent of integration.
+        value = (
+            checkpoint.metadata.get("session")
+            if fld.name == "metadata"
+            else getattr(checkpoint, fld.name)
+        )
+        _digest_value(digest, value)
+    return digest.hexdigest()
+
+
 def force_terms_identity(force_terms: Sequence[ForceTerm]) -> list[dict[str, str]]:
     """Compute a structural and parameter fingerprint for a sequence of force terms."""
 
@@ -114,6 +129,10 @@ def force_terms_identity(force_terms: Sequence[ForceTerm]) -> list[dict[str, str
         if is_dataclass(term) and not isinstance(term, type):
             for fld in fields(term):
                 if fld.name.startswith("_"):
+                    continue
+                # The cell-bound plan is rebuilt and validated separately. The
+                # charges, cutoff and complete PME configuration remain physical inputs.
+                if isinstance(term, NonbondedPotential) and fld.name == "pme_plan":
                     continue
                 digest.update(canonical_json_bytes(fld.name))
                 _digest_value(digest, getattr(term, fld.name))
@@ -165,12 +184,15 @@ def unit_system_identity(unit_system: MDUnitSystem | None) -> dict[str, float] |
     }
 
 
-def virtual_sites_identity(virtual_sites: VirtualSiteManager | None) -> dict[str, int] | None:
-    """Serialize virtual-site atom counts for checkpoint verification."""
+def virtual_sites_identity(virtual_sites: VirtualSiteManager | None) -> dict[str, Any] | None:
+    """Bind the ordered site definitions, including parents and weights."""
 
     if virtual_sites is None:
         return None
+    digest = hashlib.sha256()
+    _digest_value(digest, virtual_sites.virtual_sites)
     return {
+        "sha256": digest.hexdigest(),
         "n_total_atoms": int(virtual_sites.n_total_atoms),
         "n_virtual_sites": int(virtual_sites.n_virtual_sites),
     }
@@ -408,14 +430,11 @@ class NVTHotCarry:
     def set_cell(self, cell: Cell | None) -> None:
         """Update periodic cell and invalidate cell-bound forces, PME plans, and neighbors."""
 
-        self.cell = cell
+        terms = self.force_terms
         if cell is not None:
-            self.force_terms = _cell_bound_force_terms(
-                self.force_terms,
-                cell,
-                rebuild_plans=True,
-            )
+            terms = _cell_bound_force_terms(terms, cell, rebuild_plans=True)
         self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
+        self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
     def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
@@ -758,11 +777,13 @@ def _validate_checkpoint_force_terms(
             f"force_terms {expected_names!r}"
         )
         raise ValueError(msg)
-    if isinstance(session_meta, dict):
-        saved_terms_id = session_meta.get("force_terms_identity")
-        if saved_terms_id is not None and force_terms_identity(terms) != saved_terms_id:
-            msg = "checkpoint force-term parameters do not match the provided force_terms"
-            raise ValueError(msg)
+    if not isinstance(session_meta, dict) or "force_terms_identity" not in session_meta:
+        raise ValueError(
+            "missing Simulation force identity. Resume prepared checkpoints with run_mlx"
+        )
+    if force_terms_identity(terms) != session_meta["force_terms_identity"]:
+        msg = "checkpoint force-term parameters do not match the provided force_terms"
+        raise ValueError(msg)
     return terms
 
 
@@ -1639,18 +1660,13 @@ class NPTHotCarry:
             msg = "NPT simulation requires a periodic cell"
             raise ValueError(msg)
         _validate_barostat_cell_support(cell, self.barostat)
-        self.cell = cell
-        self.force_terms = _cell_bound_force_terms(
-            self.force_terms,
-            cell,
-            rebuild_plans=True,
-        )
-        self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
+        # Validation must precede mutation of the live manager or its reference list.
         _validate_dynamic_cell_cutoffs(
-            self.force_terms,
-            cell,
-            neighbor_manager=self.neighbor_manager,
+            self.force_terms, cell, neighbor_manager=self.neighbor_manager
         )
+        terms = _cell_bound_force_terms(self.force_terms, cell, rebuild_plans=True)
+        self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
+        self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
     def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
@@ -2315,14 +2331,11 @@ class SteeredHotCarry:
     def set_cell(self, cell: Cell | None) -> None:
         """Update periodic cell and invalidate cell-bound forces and neighbor state."""
 
-        self.cell = cell
+        terms = self.force_terms
         if cell is not None:
-            self.force_terms = _cell_bound_force_terms(
-                self.force_terms,
-                cell,
-                rebuild_plans=True,
-            )
+            terms = _cell_bound_force_terms(terms, cell, rebuild_plans=True)
         self.neighbor_manager = _rebuild_neighbor_manager_for_cell(self.neighbor_manager, cell)
+        self.cell, self.force_terms = cell, terms
         self.invalidate_forces()
 
     def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
