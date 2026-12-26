@@ -2,11 +2,48 @@
 
 from __future__ import annotations
 
+import struct
 from hashlib import sha256
 
 import numpy as np
 
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
+from mlx_atomistic.dft.pseudopotentials import PseudopotentialData, RadialGrid
+
+_UPF_METADATA_FIELDS = (
+    "version",
+    "pseudo_type",
+    "relativistic",
+    "functional",
+    "is_ultrasoft",
+    "is_paw",
+    "has_so",
+    "core_correction",
+)
+
+
+def _update_bytes(digest, payload: bytes) -> None:
+    digest.update(struct.pack("<Q", len(payload)))
+    digest.update(payload)
+
+
+def _update_f64_array(digest, values: object) -> None:
+    array = np.ascontiguousarray(values, dtype="<f8")
+    digest.update(struct.pack("<Q", array.ndim))
+    for extent in array.shape:
+        digest.update(struct.pack("<Q", extent))
+    digest.update(array.tobytes())
+
+
+def _radial_quadrature_digest(grid: RadialGrid) -> bytes:
+    sub = sha256(b"mlx-atomistic.upf-radial-quadrature.v1\0")
+    _update_f64_array(sub, grid.radii)
+    weights = grid.integration_weights
+    if weights is None:
+        sub.update(b"\x00")
+    else:
+        sub.update(b"\x01")
+        _update_f64_array(sub, weights)
+    return sub.digest()
 
 
 def _pseudopotential_fingerprint(pseudopotential: PseudopotentialData) -> str:
@@ -14,58 +51,53 @@ def _pseudopotential_fingerprint(pseudopotential: PseudopotentialData) -> str:
 
     digest = sha256()
     if str(pseudopotential.format) == "upf":
-        digest.update(b"mlx-atomistic.upf-nonlocal.v1\0")
-        digest.update(pseudopotential.element.encode("utf-8"))
-        digest.update(str(pseudopotential.format).encode("utf-8"))
-        digest.update(
-            np.asarray([pseudopotential.valence_charge], dtype=np.float64).tobytes()
-        )
+        # v2 length-frames variable fields and hashes each projector's radial
+        # quadrature (radii and integration weights) so unverifiable v1 digests
+        # cannot silently match a different projector grid.
+        digest.update(b"mlx-atomistic.upf-nonlocal.v2\0")
+        _update_bytes(digest, pseudopotential.element.encode("utf-8"))
+        _update_bytes(digest, str(pseudopotential.format).encode("utf-8"))
+        digest.update(struct.pack("<d", float(pseudopotential.valence_charge)))
         local = pseudopotential.local_grid
         if local is None:
             raise ValueError("UPF pseudopotential identity requires a local radial grid")
-        digest.update(np.asarray(local.radii, dtype=np.float64).tobytes())
-        digest.update(np.asarray(local.values, dtype=np.float64).tobytes())
-        weights = local.integration_weights
-        if weights is None:
+        if local.integration_weights is None:
             raise ValueError("UPF pseudopotential identity requires radial weights")
-        digest.update(np.asarray(weights, dtype=np.float64).tobytes())
-        for projector in pseudopotential.nonlocal_projectors:
-            digest.update(
-                np.asarray([projector.angular_momentum], dtype=np.int64).tobytes()
-            )
-            digest.update(np.asarray(projector.values, dtype=np.float64).tobytes())
+        local_quad = _radial_quadrature_digest(local)
+        quadrature_digests = {id(local): local_quad}
+        digest.update(local_quad)
+        _update_f64_array(digest, local.values)
+        projectors = pseudopotential.nonlocal_projectors
+        digest.update(struct.pack("<Q", len(projectors)))
+        for projector in projectors:
+            digest.update(struct.pack("<q", int(projector.angular_momentum)))
+            _update_f64_array(digest, projector.values)
+            projector_grid = projector.radial_grid
+            if projector_grid is None:
+                digest.update(b"\x00")
+            else:
+                digest.update(b"\x01")
+                grid_key = id(projector_grid)
+                grid_digest = quadrature_digests.get(grid_key)
+                if grid_digest is None:
+                    grid_digest = _radial_quadrature_digest(projector_grid)
+                    quadrature_digests[grid_key] = grid_digest
+                digest.update(grid_digest)
             has_cutoff = projector.cutoff_radius is not None
-            digest.update(np.asarray([has_cutoff], dtype=np.uint8).tobytes())
+            digest.update(b"\x01" if has_cutoff else b"\x00")
             digest.update(
-                np.asarray(
-                    [
-                        0.0 if not has_cutoff else projector.cutoff_radius,
-                        projector.coupling,
-                    ],
-                    dtype=np.float64,
-                ).tobytes()
+                struct.pack(
+                    "<dd",
+                    0.0 if not has_cutoff else float(projector.cutoff_radius),
+                    float(projector.coupling),
+                )
             )
-            digest.update(np.asarray(projector.coefficients, dtype=np.float64).tobytes())
-        digest.update(
-            np.asarray(
-                pseudopotential.nonlocal_coupling_matrix,
-                dtype=np.float64,
-            ).tobytes()
-        )
+            _update_f64_array(digest, projector.coefficients)
+        _update_f64_array(digest, pseudopotential.nonlocal_coupling_matrix)
         metadata = pseudopotential.metadata or {}
-        for name in (
-            "version",
-            "pseudo_type",
-            "relativistic",
-            "functional",
-            "is_ultrasoft",
-            "is_paw",
-            "has_so",
-            "core_correction",
-        ):
-            digest.update(name.encode("ascii"))
-            digest.update(repr(metadata.get(name)).encode("utf-8"))
-            digest.update(b"\0")
+        for name in _UPF_METADATA_FIELDS:
+            _update_bytes(digest, name.encode("ascii"))
+            _update_bytes(digest, repr(metadata.get(name)).encode("utf-8"))
         return digest.hexdigest()
 
     digest.update(b"mlx-atomistic.gth-nonlocal.v1\0")

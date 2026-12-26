@@ -40,6 +40,10 @@ from mlx_atomistic.dft import (
     upf_local_reciprocal_coefficients,
 )
 from mlx_atomistic.dft._compact import _CompactBatch
+from mlx_atomistic.dft._periodic_artifact_contracts import (
+    _single_pseudopotential_payload,
+)
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 
 
 def _upf_text(*, dij: str = "2.0 0.4 0.4 4.0", weights: str = "0.01 0.09 0.9") -> str:
@@ -881,6 +885,109 @@ def test_periodic_upf_checkpoint_contract_is_content_bound():
     assert len(species["content_sha256"]) == 64
     assert species["dij_dimension"] == 4
     assert contracts[0] != contracts[1]
+
+
+def test_upf_identity_and_spline_cache_distinguish_projector_radii_and_weights():
+    def build_he(
+        *,
+        projector_radii: tuple[float, ...] = (0.0, 0.5, 1.0),
+        projector_weights: tuple[float, ...] | None = (0.1, 0.4, 0.1),
+        include_projector_grid: bool = True,
+        share_local_grid: bool = False,
+        extra_metadata: dict[str, str] | None = None,
+    ) -> PseudopotentialData:
+        local_weights = (0.1, 0.4, 0.1)
+        local_grid = RadialGrid(
+            (0.0, 0.5, 1.0),
+            (-2.0, -1.5, -1.0),
+            integration_weights=local_weights,
+        )
+        values = (0.0, 0.3, 0.1)
+        if not include_projector_grid:
+            projector_grid = None
+        elif share_local_grid:
+            projector_grid = local_grid
+        else:
+            projector_grid = RadialGrid(
+                projector_radii,
+                values,
+                integration_weights=projector_weights,
+            )
+        metadata = {
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": False,
+            **(extra_metadata or {}),
+        }
+        return PseudopotentialData(
+            element="He",
+            format=PseudopotentialFormat.UPF,
+            valence_charge=2.0,
+            local_grid=local_grid,
+            nonlocal_projectors=(NonlocalProjectorData(0, values, projector_grid, 1.0),),
+            nonlocal_coupling_matrix=((0.5,),),
+            metadata=metadata,
+        )
+
+    base = build_he()
+    unchanged_copy = build_he(extra_metadata={"generated": "later"})
+    shared_grid_copy = build_he(share_local_grid=True)
+    changed_radius = build_he(projector_radii=(0.0, 0.6, 1.0))
+    changed_weight = build_he(projector_weights=(0.1, 0.35, 0.1))
+    no_weights = build_he(projector_weights=None)
+    no_grid = build_he(include_projector_grid=False)
+
+    # Unchanged copies keep identical native fingerprints and contract payloads,
+    # including when a projector reuses local_grid directly vs a matching copy.
+    assert _pseudopotential_fingerprint(base) == _pseudopotential_fingerprint(unchanged_copy)
+    assert _pseudopotential_fingerprint(base) == _pseudopotential_fingerprint(shared_grid_copy)
+    assert _single_pseudopotential_payload(base) == _single_pseudopotential_payload(unchanged_copy)
+    assert _single_pseudopotential_payload(base) == _single_pseudopotential_payload(
+        shared_grid_copy
+    )
+
+    # Changing projector radii, integration weights, or grid presence changes identity.
+    distinct = (base, changed_radius, changed_weight, no_weights, no_grid)
+    assert len({_pseudopotential_fingerprint(item) for item in distinct}) == len(distinct)
+    assert _single_pseudopotential_payload(base) != _single_pseudopotential_payload(changed_radius)
+    assert _single_pseudopotential_payload(base) != _single_pseudopotential_payload(changed_weight)
+    assert _single_pseudopotential_payload(changed_radius) != _single_pseudopotential_payload(
+        changed_weight
+    )
+
+    # Cold and warm spline evaluations must agree in both cache-population orders.
+    q = np.array([0.25], dtype=np.float64)
+
+    def eval_projector(pseudo: PseudopotentialData) -> float:
+        table = periodic_upf._get_upf_radial_spline_table(
+            pseudo,
+            0.25,
+            need_nonlocal=True,
+        )
+        return float(table.evaluate_projectors_np(q, volume=1.0)[0][0])
+
+    def eval_cold(pseudo: PseudopotentialData) -> float:
+        periodic_upf._clear_upf_spline_cache()
+        return eval_projector(pseudo)
+
+    cold_base = eval_cold(base)
+    cold_radius = eval_cold(changed_radius)
+    cold_weight = eval_cold(changed_weight)
+    np.testing.assert_allclose(cold_base, 1.044146631, atol=1.0e-7, rtol=0.0)
+    np.testing.assert_allclose(cold_radius, 1.243305703, atol=1.0e-7, rtol=0.0)
+    np.testing.assert_allclose(cold_weight, 0.918809919, atol=1.0e-7, rtol=0.0)
+
+    for variant, expected in ((changed_radius, cold_radius), (changed_weight, cold_weight)):
+        periodic_upf._clear_upf_spline_cache()
+        assert np.isclose(eval_projector(base), cold_base, atol=1.0e-12, rtol=0.0)
+        assert np.isclose(eval_projector(variant), expected, atol=1.0e-12, rtol=0.0)
+
+        periodic_upf._clear_upf_spline_cache()
+        assert np.isclose(eval_projector(variant), expected, atol=1.0e-12, rtol=0.0)
+        assert np.isclose(eval_projector(base), cold_base, atol=1.0e-12, rtol=0.0)
 
 
 def test_upf_local_coefficients_reuse_cached_spline_without_precision_loss(

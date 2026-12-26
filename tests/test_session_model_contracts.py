@@ -129,11 +129,16 @@ HELIUM = PseudopotentialData(
 )
 
 
-def upf(*, projector_radii=(0.0, 0.5, 1.0), generated="today"):
-    weights = (0.1, 0.4, 0.1)
-    grid = RadialGrid((0.0, 0.5, 1.0), (-2.0, -1.5, -1.0), integration_weights=weights)
+def upf(
+    *,
+    projector_radii=(0.0, 0.5, 1.0),
+    projector_weights=(0.1, 0.4, 0.1),
+    generated="today",
+):
+    local_weights = (0.1, 0.4, 0.1)
+    grid = RadialGrid((0.0, 0.5, 1.0), (-2.0, -1.5, -1.0), integration_weights=local_weights)
     values = (0.0, 0.3, 0.1)
-    projector_grid = RadialGrid(projector_radii, values, integration_weights=weights)
+    projector_grid = RadialGrid(projector_radii, values, integration_weights=projector_weights)
     return PseudopotentialData(
         element="He",
         format=PseudopotentialFormat.UPF,
@@ -212,6 +217,10 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
         lambda: periodic_dft(upf()),
         lambda: periodic_dft(upf(projector_radii=(0.0, 0.6, 1.0))),
     ),
+    "DFT UPF projector weights": (
+        lambda: periodic_dft(upf()),
+        lambda: periodic_dft(upf(projector_weights=(0.1, 0.35, 0.1))),
+    ),
     "DFT pseudopotential per atom": (
         lambda: periodic_dft({"He": HELIUM, "X": upf()}),
         lambda: periodic_dft([HELIUM, HELIUM, upf()]),
@@ -289,9 +298,15 @@ def test_equal_dft_settings_resume_without_the_solver_history():
     used._density_history.append(mx.zeros((8, 8, 8)))
     used._last_scf = used._cached_output = object()
     saved = simulation(used).checkpoint()
-    # Another spelling of the same defaults, and a pseudopotential from another file.
+    # Another spelling of the same defaults, and a pseudopotential from another file
+    # whose projector reuses local_grid (same radii and weights, different unused values).
+    alt = upf(generated="yesterday")
+    equivalent = replace(
+        alt,
+        nonlocal_projectors=(replace(alt.nonlocal_projectors[0], radial_grid=alt.local_grid),),
+    )
     fresh = periodic_dft(
-        {"He": upf(generated="yesterday")},
+        {"He": equivalent},
         kpoint_mesh=(1, 1, 1),
         scf_config=PeriodicSCFConfig(),
         xc_functional=ProductionPBEExchangeCorrelation(),
