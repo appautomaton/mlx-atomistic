@@ -17,7 +17,11 @@ from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
-from mlx_atomistic.qc.excited import compute_dipole_integrals, davidson_eigensolver
+from mlx_atomistic.qc.excited import (
+    _certify_orthogonal_complement,
+    compute_dipole_integrals,
+    davidson_eigensolver,
+)
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
@@ -263,6 +267,10 @@ class TDDFTResult:
         method: Linear-response approximation used, ``"tda"`` or ``"rpa"``.
         functional: Canonical lowercase XC functional name.
         converged: Whether the eigensolver converged for all requested roots.
+            An iterative solve also searches for skipped lower roots and must find
+            none below the highest returned root by more than its tolerance, which is
+            about 1e-4 Hartree with an ``"mlx_fp32"`` backend. The search is strong
+            evidence, not a proof.
         iterations: Number of eigensolver iterations performed.
         ground_energy: Ground-state RI-RKS total energy in Hartree.
         excited_total_energies: Excited-state total energies
@@ -3085,6 +3093,81 @@ def _casida_eigh_projected(
     return omegas, c_u, c_v
 
 
+def _search_skipped_casida_roots(
+    matvec_plus: Callable[[np.ndarray], np.ndarray],
+    matvec_minus: Callable[[np.ndarray], np.ndarray],
+    diag_plus: np.ndarray,
+    diag_minus: np.ndarray,
+    omegas: np.ndarray,
+    u_vecs: np.ndarray,
+    v_vecs: np.ndarray,
+    *,
+    tol: float,
+    antisymmetry_tol: float | None,
+    max_steps: int,
+    search_round: int,
+) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, int]:
+    """Look for a Casida root below the highest converged root.
+
+    Small residuals show that each root is a root, not that it is among the lowest.
+    A root that no basis vector couples to leaves no trace in the residuals.
+
+    Let ``theta`` be the highest converged root. When ``A + B`` and ``A - B`` are
+    positive definite, the symmetric matrix
+    ``[[A - theta, B], [B, A + theta]]`` acting on ``(X, Y)`` has one negative
+    eigenvalue for each root below ``theta``. Without the converged roots
+    ``(X_i, Y_i)`` and ``(Y_i, X_i)``, a negative eigenvalue marks a skipped root or
+    an instability. Those roots are removed by keeping vectors orthogonal to
+    ``(X_i, -Y_i)`` and ``(Y_i, -X_i)``.
+
+    The missed-root check of `davidson_eigensolver` does the search. It starts from
+    one random vector, so ``"certified"`` means that it converged without finding a
+    lower root. It is strong evidence, not a proof.
+
+    Returns:
+        Tuple ``(status, new_vecs, steps)``. The columns of ``new_vecs`` are the
+        ``X`` and ``Y`` parts to add to the subspace when ``status`` is ``"found"``.
+        Each step applies both operators once.
+    """
+
+    n_dim, n_conv = u_vecs.shape
+    theta = float(omegas[-1])
+    x_conv = 0.5 * (u_vecs + v_vecs)
+    y_conv = 0.5 * (u_vecs - v_vecs)
+    removed, _ = np.linalg.qr(np.block([[x_conv, y_conv], [-y_conv, -x_conv]]))
+
+    def shifted_matvec(vec: np.ndarray) -> np.ndarray:
+        x_vec, y_vec = vec[:n_dim], vec[n_dim:]
+        s_plus = matvec_plus(x_vec + y_vec)
+        s_minus = matvec_minus(x_vec - y_vec)
+        out = np.concatenate(
+            [
+                0.5 * (s_plus + s_minus) - theta * x_vec,
+                0.5 * (s_plus - s_minus) + theta * y_vec,
+            ]
+        )
+        return out - removed @ (removed.T @ out)
+
+    diag_a = 0.5 * (diag_plus + diag_minus)
+    diag_shifted = np.concatenate([diag_a - theta, diag_a + theta])
+    # The shared check only passes vectors orthogonal to ``removed``. With zeros for the
+    # removed roots, it looks for eigenvalues below zero.
+    status, found, _, steps = _certify_orthogonal_complement(
+        shifted_matvec,
+        diag_shifted,
+        removed,
+        np.zeros_like(removed),
+        np.zeros(2 * n_conv, dtype=np.float64),
+        np.argsort(diag_shifted, kind="mergesort"),
+        tol_val=tol,
+        anti_tol_val=antisymmetry_tol,
+        max_add=4,
+        max_steps=max_steps,
+        probe_round=search_round,
+    )
+    return status, np.hstack([found[:n_dim], found[n_dim:]]), steps
+
+
 def _solve_casida_rpa(
     matvec_plus: Callable[[np.ndarray], np.ndarray],
     matvec_minus: Callable[[np.ndarray], np.ndarray],
@@ -3097,7 +3180,12 @@ def _solve_casida_rpa(
     max_iter: int,
     fp32_operator: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
-    """Solve full Casida RPA via direct diagonalization or paired-subspace Davidson."""
+    """Solve full Casida RPA via direct diagonalization or paired-subspace Davidson.
+
+    The iterative branch reports convergence only when the residuals are small and
+    `_search_skipped_casida_roots` finds no lower root. All searches together may use
+    at most ``max_iter`` steps.
+    """
 
     n_dim = int(diag_plus.shape[0])
     eff_tol = max(tol, _FP32_DAVIDSON_TOL_FLOOR) if fp32_operator else tol
@@ -3149,6 +3237,8 @@ def _solve_casida_rpa(
 
     shift_floor = 1e-4
     fallback_cursor = init_dim
+    search_round = 0
+    search_steps = 0
     converged = False
     iters = 0
     best_omegas = np.empty(n_roots, dtype=np.float64)
@@ -3206,13 +3296,33 @@ def _solve_casida_rpa(
                 np.linalg.norm(res_minus, axis=0),
             )
             sub_converged = float(np.max(res_norms)) <= eff_tol
+        corr_list: list[np.ndarray] = []
         if sub_converged:
-            converged = True
-            break
+            if v_sub.shape[1] == n_dim:
+                converged = True  # A basis of the whole space cannot skip a root.
+                break
+            search_round += 1
+            status, skipped, steps = _search_skipped_casida_roots(
+                matvec_plus,
+                matvec_minus,
+                diag_plus,
+                diag_minus,
+                best_omegas,
+                best_u,
+                best_v,
+                tol=eff_tol,
+                antisymmetry_tol=_FP32_ANTISYMMETRY_TOL if fp32_operator else None,
+                max_steps=max_iter - search_steps,
+                search_round=search_round,
+            )
+            search_steps += steps
+            if status != "found":
+                converged = status == "certified"
+                break
+            corr_list.extend(skipped.T)
         if it == max_iter:
             break
 
-        corr_list: list[np.ndarray] = []
         for k in np.argsort(-res_norms, kind="mergesort"):
             if res_norms[k] <= eff_tol:
                 continue
@@ -3801,7 +3911,10 @@ def run_ri_tddft(
         n_frozen: Number of lowest occupied spatial orbitals to freeze.
             Defaults to ``0``.
         tol: Residual convergence tolerance. Defaults to ``1e-7``.
-        max_iter: Maximum Davidson iterations. Defaults to ``200``.
+        max_iter: Maximum Davidson iterations. This is also the step limit of the
+            search for skipped lower roots, which usually needs about 40 steps. Raise
+            it if many states lie just above the highest requested root. Too few steps
+            leave ``converged`` false. Defaults to ``200``.
         backend: RI contraction backend, ``"cpu"`` (default float64) or
             ``"mlx_fp32"``.
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
