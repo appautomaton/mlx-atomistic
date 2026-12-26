@@ -48,6 +48,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _require_optional_eri_precision,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -58,6 +59,7 @@ from mlx_atomistic.qc.integrals import (
     _as_real_array,
     _as_real_f64_contiguous,
     _contiguous_ri_factor,
+    _scf_eri_precision,
     _validate_basis_matches_system,
     build_ri_integrals,
 )
@@ -1216,12 +1218,6 @@ class UKSConfig:
         object.__setattr__(self, "ozaki_min_ops", min_ops)
 
 
-def _require_optional_eri_precision(value: object) -> None:
-    if value not in (None, "fp64", "fp32"):
-        msg = f"eri_precision must be 'fp64', 'fp32', or None, got {value!r}"
-        raise ValueError(msg)
-
-
 @dataclass(frozen=True)
 class RKSResult:
     """Result container for a closed-shell molecular RI-RKS SCF calculation.
@@ -1659,7 +1655,7 @@ def _extract_provenance(integrals: RIIntegrals) -> _SCFProvenance:
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
-        eri_precision=getattr(integrals, "eri_precision", None),
+        eri_precision=_scf_eri_precision(integrals),
     )
 
 

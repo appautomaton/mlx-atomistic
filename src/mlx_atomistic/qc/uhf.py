@@ -32,6 +32,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _require_optional_eri_precision,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     compute_core_hamiltonian_fingerprint,
@@ -43,6 +44,7 @@ from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
     _check_matrix_finite_and_symmetric,
+    _scf_eri_precision,
     build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import MolecularSystem
@@ -285,6 +287,8 @@ class UHFResult:
             one-electron overlap, kinetic, and nuclear attraction matrices.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
             propagated from the SCF `RIIntegrals` container.
+        eri_precision: Effective three-center SCF integral precision, independent
+            of the Fock backend. ``None`` means the precision is unknown.
     """
 
     converged: bool
@@ -318,8 +322,10 @@ class UHFResult:
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
 
     def __post_init__(self) -> None:
+        _require_optional_eri_precision(self.eri_precision)
         converged = _require_bool(self.converged, "converged")
         iterations = _require_nonneg_int(self.iterations, "iterations")
         total_energy = _require_finite_real_scalar(self.total_energy, "total_energy")
@@ -514,6 +520,7 @@ class UHFResult:
             and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and self.eri_precision == other.eri_precision
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -2164,6 +2171,7 @@ def run_uhf(
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=eri_s_tol,
+        eri_precision=_scf_eri_precision(integrals),
     )
 
 

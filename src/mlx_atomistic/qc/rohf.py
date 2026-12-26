@@ -32,6 +32,7 @@ from mlx_atomistic.qc._rohf_newton import (
     screen_curvature,
 )
 from mlx_atomistic.qc._validation import (
+    _require_optional_eri_precision,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     compute_core_hamiltonian_fingerprint,
@@ -43,6 +44,7 @@ from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
     _check_matrix_finite_and_symmetric,
+    _scf_eri_precision,
     build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import MolecularSystem
@@ -334,8 +336,8 @@ class ROHFResult:
         electronic_embedding_fingerprint: Optional SHA-256 fingerprint
             capturing the electronic point-charge field independent of
             ``include_nuc_mm``.
-        eri_precision: Precision tag for the SCF three-center ERIs
-            (``"fp64"`` or ``"fp32"``).
+        eri_precision: Effective three-center SCF integral precision, independent
+            of the Fock backend. ``None`` means the precision is unknown.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
             propagated from the SCF `RIIntegrals` container.
         stability: Result of the curvature search. ``"unstable"`` proves a
@@ -381,7 +383,7 @@ class ROHFResult:
     geometry_basis_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
     electronic_embedding_fingerprint: str | None = None
-    eri_precision: Literal["fp64", "fp32"] = "fp64"
+    eri_precision: Literal["fp64", "fp32"] | None = None
     eri_schwarz_tol: float | None = None
     stability: ROHFStability = "not_checked"
     lowest_curvature: float | None = None
@@ -446,9 +448,7 @@ class ROHFResult:
         ):
             msg = "gemm_info must be a tuple of GemmInfo instances"
             raise ValueError(msg)
-        if not isinstance(self.eri_precision, str) or self.eri_precision not in ("fp64", "fp32"):
-            msg = f"eri_precision must be 'fp64' or 'fp32', got {self.eri_precision!r}"
-            raise ValueError(msg)
+        _require_optional_eri_precision(self.eri_precision)
 
         _require_stability(self.stability, "stability")
         lowest_curvature = self.lowest_curvature
@@ -1396,7 +1396,6 @@ def run_rohf(
             integrals.kinetic,
             integrals.nuclear,
         )
-    eri_precision: Literal["fp64", "fp32"] = getattr(integrals, "eri_precision", "fp64")
     eri_s_tol = getattr(integrals, "eri_schwarz_tol", None)
 
     return ROHFResult(
@@ -1429,7 +1428,7 @@ def run_rohf(
         geometry_basis_fingerprint=geom_basis_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         electronic_embedding_fingerprint=emb_fp,
-        eri_precision=eri_precision,
+        eri_precision=_scf_eri_precision(integrals),
         eri_schwarz_tol=eri_s_tol,
         stability="not_checked" if screen is None else screen.status,
         lowest_curvature=(
