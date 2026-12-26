@@ -14,6 +14,7 @@ import sys
 import weakref
 from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -388,6 +389,99 @@ def test_layout_generation_and_size_are_bound_to_the_publisher():
             ring.finish()
             assert reader.read() is None
     _assert_unlinked(ring)
+
+
+def _record_shm_calls(monkeypatch):
+    """Record the descriptors opened and the names unlinked, and keep the real effects."""
+    # Imported here because the module does not exist on Windows.
+    import _posixshmem
+
+    opened, unlinked = [], []
+    real_open, real_unlink = _posixshmem.shm_open, _posixshmem.shm_unlink
+
+    def shm_open(*args, **kwargs):
+        opened.append(real_open(*args, **kwargs))
+        return opened[-1]
+
+    def shm_unlink(name):
+        unlinked.append(name)
+        real_unlink(name)
+
+    monkeypatch.setattr(_posixshmem, "shm_open", shm_open)
+    monkeypatch.setattr(_posixshmem, "shm_unlink", shm_unlink)
+    return opened, unlinked
+
+
+@pytest.mark.parametrize("failing", ["fstat", "mmap"])
+def test_failed_attach_leaves_the_publisher_usable_and_unlinked_once(monkeypatch, failing):
+    # CPython 3.13 SharedMemory unlinks the name when an attach fails, even with track=False.
+    real_fstat = os.fstat
+
+    def fail_fstat(fd):
+        if stat.S_ISFIFO(real_fstat(fd).st_mode):
+            return real_fstat(fd)
+        raise OSError("injected fstat failure")
+
+    def fail_mmap(*args, **kwargs):
+        raise OSError("injected mmap failure")
+
+    with _ring() as ring:
+        opened, unlinked = _record_shm_calls(monkeypatch)
+        with ring.reader_fds() as fds:
+            inherited = tuple(map(os.dup, fds))
+            with monkeypatch.context() as patch:
+                if failing == "fstat":
+                    patch.setattr(os, "fstat", fail_fstat)
+                else:
+                    patch.setattr(mmap, "mmap", fail_mmap)
+                with pytest.raises(OSError, match=f"injected {failing} failure"):
+                    SharedTrajectoryReader(ring.descriptor, fds=inherited, max_bytes=_BUDGET)
+            assert unlinked == [] and len(opened) == 1
+            _assert_closed((*inherited, *opened))
+            reader = SharedTrajectoryReader(
+                ring.descriptor, fds=tuple(map(os.dup, fds)), max_bytes=_BUDGET
+            )
+        with reader:
+            ring.wait_for_readers()
+            ring(_sample())
+            with reader.read() as frame:
+                assert frame.positions[1, 0] == 2
+            ring.finish()
+            assert reader.read() is None
+    ring.close()
+    assert unlinked == ["/" + json.loads(ring.descriptor)["name"]]
+    _assert_unlinked(ring)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"st_size": 2**40}, ValueError),
+        ({"st_size": 0}, ValueError),
+        ({"st_uid": os.geteuid() + 1}, PermissionError),
+        ({"st_mode": 0o640}, PermissionError),
+    ],
+)
+def test_unexpected_segment_is_rejected_before_mapping(monkeypatch, change, error):
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if stat.S_ISFIFO(info.st_mode):
+            return info
+        fields = {name: getattr(info, name) for name in ("st_size", "st_uid", "st_mode")}
+        return SimpleNamespace(**{**fields, **change})
+
+    with _ring() as ring, ring.reader_fds() as fds:
+        opened, unlinked = _record_shm_calls(monkeypatch)
+        inherited = tuple(map(os.dup, fds))
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", fstat)
+            patch.setattr(mmap, "mmap", lambda *_, **__: pytest.fail("segment was mapped"))
+            with pytest.raises(error):
+                SharedTrajectoryReader(ring.descriptor, fds=inherited, max_bytes=_BUDGET)
+        assert unlinked == [] and len(opened) == 1
+        _assert_closed((*inherited, *opened))
 
 
 def test_bad_fields_abort_and_dlpack_copies_are_rejected(monkeypatch):
