@@ -1345,6 +1345,7 @@ def _restore_checkpoint_neighbor_state(
         msg = "resume checkpoint neighbor displacement is invalid"
         raise ValueError(msg)
     neighbor_manager.rebuild(reference)
+    neighbor_manager._restore_checkpoint_schedule(state, last_max_displacement)
     neighbor_manager.rebuild_count = rebuild_count
     neighbor_manager.updates_since_check = updates_since_check
     neighbor_manager.last_max_displacement = last_max_displacement
@@ -2258,13 +2259,7 @@ def run_mlx(
             None if neighbor_manager is None else neighbor_manager.reference_positions
         )
         checkpoint_neighbor_state = (
-            {}
-            if neighbor_manager is None
-            else {
-                "rebuild_count": neighbor_manager.rebuild_count,
-                "last_max_displacement": neighbor_manager.last_max_displacement,
-                "updates_since_check": neighbor_manager.updates_since_check,
-            }
+            {} if neighbor_manager is None else neighbor_manager._checkpoint_state()
         )
         checkpoint_force_terms = tuple(
             str(getattr(term, "name", type(term).__name__)) for term in force_terms

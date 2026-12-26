@@ -1012,6 +1012,7 @@ def _restore_neighbor_manager_from_checkpoint(
             raise ValueError("invalid checkpoint neighbor reference positions")
         # Build privately so a failure cannot damage the caller's manager.
         candidate = neighbor_manager.build_cell_candidate(reference, cell)
+        candidate._restore_checkpoint_schedule(state, displacement)
         neighbor_manager.commit_cell_candidate(candidate)
     else:
         if session["boundary_valid"] or cursor or reference.shape != (0, 3):
@@ -1078,11 +1079,7 @@ def _build_neighbor_checkpoint_payload(
                 neighbor_manager.reference_positions,
                 dtype=np.float32,
             ).copy()
-        neighbor_state = {
-            "rebuild_count": int(neighbor_manager.rebuild_count),
-            "last_max_displacement": float(neighbor_manager.last_max_displacement),
-            "updates_since_check": int(neighbor_manager.updates_since_check),
-        }
+        neighbor_state = neighbor_manager._checkpoint_state()
     return neighbor_policy, neighbor_state, neighbor_ref
 
 
