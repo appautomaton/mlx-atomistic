@@ -41,9 +41,12 @@ if TYPE_CHECKING:
         nuclear_mm_repulsion_gradients,
     )
     from mlx_atomistic.qc.embedding_comparison import (
+        EmbeddingBasisComparisonResult,
+        EmbeddingBasisFieldMatch,
         EmbeddingComparisonResult,
         EmbeddingShiftGradientResult,
         EmbeddingSubspaceComparisonResult,
+        compare_pbe0_tda_embedding_bases,
         compare_pbe0_tda_embedding_subspace,
         compare_pbe0_tda_embeddings,
         compute_pbe0_tda_embedding_shift_gradient,
@@ -395,6 +398,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "DecorrelatedEnsemble": ("mlx_atomistic.qc.ensemble_spectroscopy", "DecorrelatedEnsemble"),
     "EV_TO_MEV": ("mlx_atomistic.qc.model_eval", "EV_TO_MEV"),
     "EmbeddingBackend": ("mlx_atomistic.qc.embedding", "EmbeddingBackend"),
+    "EmbeddingBasisComparisonResult": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "EmbeddingBasisComparisonResult",
+    ),
+    "EmbeddingBasisFieldMatch": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "EmbeddingBasisFieldMatch",
+    ),
     "EmbeddingComparisonResult": (
         "mlx_atomistic.qc.embedding_comparison",
         "EmbeddingComparisonResult",
@@ -612,6 +623,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "compare_dark_state_mechanisms": (
         "mlx_atomistic.qc.prediction_protocol",
         "compare_dark_state_mechanisms",
+    ),
+    "compare_pbe0_tda_embedding_bases": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_pbe0_tda_embedding_bases",
     ),
     "compare_pbe0_tda_embedding_subspace": (
         "mlx_atomistic.qc.embedding_comparison",
@@ -906,6 +921,8 @@ __all__ = [
     "DecorrelatedEnsemble",
     "EV_TO_MEV",
     "EmbeddingBackend",
+    "EmbeddingBasisComparisonResult",
+    "EmbeddingBasisFieldMatch",
     "EmbeddingComparisonResult",
     "EmbeddingShell",
     "EmbeddingShiftGradientResult",
@@ -1064,6 +1081,7 @@ __all__ = [
     "check_model_applicability",
     "cluster_weighted_conformers",
     "compare_dark_state_mechanisms",
+    "compare_pbe0_tda_embedding_bases",
     "compare_pbe0_tda_embedding_subspace",
     "compare_pbe0_tda_embeddings",
     "compare_triplet_references",
