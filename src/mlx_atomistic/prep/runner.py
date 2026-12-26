@@ -104,7 +104,7 @@ from mlx_atomistic.protocols import (
 from mlx_atomistic.runtime import get_platform_boundary_report
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
 from mlx_atomistic.topology import DEFAULT_EAGER_NONBONDED_PAIR_LIMIT
-from mlx_atomistic.trajectory_adapters import write_mdtraj_trajectory
+from mlx_atomistic.trajectory_adapters import _StreamingXTCReporter
 from mlx_atomistic.units import (
     ATM_TO_KJ_PER_MOL_ANGSTROM3,
     ATM_TO_KJ_PER_MOL_NM3,
@@ -1842,12 +1842,10 @@ def run_mlx(
         raise ValueError(msg)
     effective_out = None if out is None else Path(out)
     effective_retain_sampled_frames = (
-        (effective_out is not None or xtc_out is not None)
-        if retain_sampled_frames is None
-        else bool(retain_sampled_frames)
+        effective_out is not None if retain_sampled_frames is None else bool(retain_sampled_frames)
     )
     effective_retain_diagnostics = (
-        (effective_out is not None or xtc_out is not None or effective_retain_sampled_frames)
+        effective_retain_sampled_frames
         if retain_diagnostics is None
         else bool(retain_diagnostics)
     )
@@ -1863,14 +1861,8 @@ def run_mlx(
     if effective_out is not None and not effective_retain_sampled_frames:
         msg = "out requires retain_sampled_frames=True"
         raise ValueError(msg)
-    if not effective_retain_sampled_frames and xtc_out is not None:
-        msg = "xtc_out requires retain_sampled_frames=True"
-        raise ValueError(msg)
     if xtc_out is not None and max_trajectory_bytes is not None:
         raise ValueError("max_trajectory_bytes supports DCD and NPZ only, not xtc_out")
-    if xtc_out is not None and topology_out is None:
-        msg = "xtc_out requires an explicit topology_out path"
-        raise ValueError(msg)
     input_base = (
         (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
         if prepared_dir is not None
@@ -2109,17 +2101,20 @@ def run_mlx(
             max_trajectory_bytes=max_trajectory_bytes,
         )
 
-    topology_path: Path | None = None
+    xtc_reporter = (
+        None if xtc_out is None else _StreamingXTCReporter(xtc_out, prepared_system)
+    )
     if planned_topology_path is not None:
         planned_topology_path.parent.mkdir(parents=True, exist_ok=True)
         write_view_pdb(planned_topology_path, prepared_system)
-        topology_path = planned_topology_path
 
     captured_npt_carry: _NPTHotSegmentCarry | None = None
     captured_nvt_carry: _NVTSegmentCarry | None = None
     run_started = time.perf_counter()
     with ExitStack() as reporter_stack:
         streaming_reporters: list[RuntimeReporter] = []
+        if xtc_reporter is not None:
+            streaming_reporters.append(reporter_stack.enter_context(xtc_reporter))
         if dcd_out is not None:
             streaming_reporters.append(
                 reporter_stack.enter_context(
@@ -2594,40 +2589,13 @@ def run_mlx(
             cell=trajectory_cell,
             metadata=metadata,
         )
-        captured_trajectory = (
-            trajectory_record_from_result(
+        if _capture_outputs is not None:
+            _capture_outputs["trajectory"] = trajectory_record_from_result(
                 result,
                 symbols=trajectory_symbols,
                 cell=trajectory_cell,
                 metadata=metadata,
             )
-            if _capture_outputs is not None
-            else None
-        )
-        if _capture_outputs is not None:
-            _capture_outputs["trajectory"] = captured_trajectory
-    else:
-        metadata = {}
-        trajectory_cell = result.final_cell if use_npt else system.cell
-        captured_trajectory = None
-    if xtc_out is not None:
-        if captured_trajectory is not None:
-            record = captured_trajectory
-        else:
-            symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
-            record = trajectory_record_from_result(
-                result,
-                symbols=symbols,
-                cell=trajectory_cell,
-                metadata=metadata,
-            )
-        assert topology_path is not None
-        write_mdtraj_trajectory(
-            topology_path,
-            record,
-            xtc_out,
-            file_format="xtc",
-        )
     return result
 
 

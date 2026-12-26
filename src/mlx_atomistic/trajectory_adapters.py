@@ -11,11 +11,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from mlx_atomistic.io import TrajectoryRecord
 from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.units import MDUnitSystem
 
 if TYPE_CHECKING:
+    from mlx_atomistic.io import TrajectoryRecord
+    from mlx_atomistic.md import ReporterEvent
     from mlx_atomistic.prep.notebook import PreparedTrajectoryRecord
 
 
@@ -316,6 +317,42 @@ def trajectory_record_to_mdtraj(
         time_ps=record.sampled_time,
         cell_angstrom=cell,
     )
+
+
+class _StreamingXTCReporter:
+    """Write one frame at a time without staging topology files or trajectory arrays."""
+
+    _needs_energy_by_term = False
+
+    def __init__(self, path: str | Path, prepared: PreparedSystem):
+        self._writer = _import_mdtraj().formats.XTCTrajectoryFile
+        self._path = Path(path)
+        self._scale = np.float32(_angstrom_scale(prepared.metadata.units) / 10.0)
+        self._xyz = np.empty((1, prepared.atom_count, 3), dtype=np.float32)
+        self._box = np.zeros((1, 3, 3), dtype=np.float32)
+        self._time = np.empty(1, dtype=np.float32)
+        self._step = np.empty(1, dtype=np.int32)
+
+    def __enter__(self):
+        if not self._path.parent.is_dir():
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = self._writer(str(self._path), mode="w")
+        return self
+
+    def __exit__(self, *exc):
+        self._file.close()
+
+    def __call__(self, event: ReporterEvent) -> None:
+        if event.event_type != "sample":
+            return
+        np.multiply(np.asarray(event.state.positions), self._scale, out=self._xyz[0])
+        if event.cell is None:
+            self._box.fill(0)
+        else:
+            np.multiply(np.asarray(event.cell.matrix), self._scale, out=self._box[0])
+        self._time[0] = event.time
+        self._step[0] = event.step
+        self._file.write(self._xyz, time=self._time, step=self._step, box=self._box)
 
 
 def write_mdtraj_trajectory(

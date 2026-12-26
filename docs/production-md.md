@@ -163,6 +163,28 @@ On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
 from the last committed step. The sampled peak excludes temporary allocations
 between checks, other host allocations and OS swap.
 
+### View retained frames without a topology file
+
+With the optional `viz` libraries available, pass a `PreparedSystem` directly
+to `mdanalysis_universe_from_arrays` or `mdtraj_trajectory_from_arrays`.
+Both take positions in angstroms, times in picoseconds and optional
+`cell_angstrom` box vectors. The viewers own editable coordinate copies.
+For a large session, pass one bounded slice from `sim.frames.iter_chunk_views()`
+at a time. MDAnalysis requires evenly spaced times. MDTraj accepts irregular
+sample times. Both reject rotated boxes that cannot be represented without
+also rotating the coordinates.
+
+For a native record, `trajectory_record_to_mdtraj(prepared, record)` and
+`trajectory_record_to_mdanalysis(prepared, record)` read its units and cell
+history. The notebook bundle loader also uses the prepared topology and
+returns `view_path=None` when there is no PDB.
+
+An explicit `run_mlx(prepared, xtc_out=path)` uses MDTraj to stream XTC in
+nanometers, one sample at a time. XTC alone requires neither retained frames
+nor a separate topology file. Supply `topology_out` only if you need a PDB.
+The trajectory byte cap covers DCD and NPZ. An XTC request with that cap is
+rejected before opening an output.
+
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.
 

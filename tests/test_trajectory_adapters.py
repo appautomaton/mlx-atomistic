@@ -332,3 +332,52 @@ def test_prepared_notebook_reads_sampled_cells_from_memory():
     loaded = load_prepared_npz_trajectory(stream)
     np.testing.assert_array_equal(loaded.cell_history, record.cell_history)
     np.testing.assert_array_equal(loaded.sampled_time, record.sampled_time)
+
+
+def test_xtc_samples_reuse_one_buffer_without_retaining_frames(monkeypatch):
+    from types import SimpleNamespace
+
+    from mlx_atomistic import trajectory_adapters
+    from mlx_atomistic.prep import run_mlx, runner
+
+    prepared = synthetic_prepared_system()
+    seen = []
+    buffers = set()
+    closed = []
+
+    class Writer:
+        def __init__(self, path, *, mode):
+            assert (path, mode) == ("only.xtc", "w")
+
+        def write(self, xyz, *, time, step, box):
+            assert xyz.shape == (1, prepared.atom_count, 3) and xyz.dtype == np.float32
+            assert step.dtype == np.int32 and time.dtype == np.float32
+            assert box.shape == (1, 3, 3) and not np.any(box)
+            buffers.add(tuple(id(x) for x in (xyz, time, step, box)))
+            seen.append((int(step[0]), float(time[0]), xyz[0].copy()))
+
+        def close(self):
+            closed.append(True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("XTC should not build a PDB or capture a trajectory")
+
+    backend = SimpleNamespace(formats=SimpleNamespace(XTCTrajectoryFile=Writer))
+    monkeypatch.setattr(trajectory_adapters, "_import_mdtraj", lambda: backend)
+    monkeypatch.setattr(runner, "write_view_pdb", unexpected)
+    monkeypatch.setattr(runner, "trajectory_record_from_result", unexpected)
+    result = run_mlx(
+        prepared,
+        steps=5,
+        sample_interval=2,
+        temperature=1.0,
+        xtc_out="only.xtc",
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert result.sampled_positions.shape[0] == 0
+    assert len(buffers) == 1 and closed == [True]
+    assert [row[0] for row in seen] == [0, 2, 4, 5]
+    assert [row[1] for row in seen] == pytest.approx([0, 0.002, 0.004, 0.005])
+    np.testing.assert_allclose(seen[0][2], prepared.positions / 10.0)
+    np.testing.assert_allclose(seen[-1][2], np.asarray(result.final_state.positions) / 10.0)

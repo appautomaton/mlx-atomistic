@@ -381,6 +381,8 @@ if TYPE_CHECKING:
         OptionalTrajectoryDependencyError,
         load_mdanalysis_universe,
         mdanalysis_universe_from_arrays,
+        mdtraj_topology_from_prepared,
+        mdtraj_trajectory_from_arrays,
         trajectory_record_to_mdanalysis,
         trajectory_record_to_mdtraj,
         write_mdtraj_trajectory,
@@ -714,6 +716,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "mdanalysis_universe_from_arrays": (
         "mlx_atomistic.trajectory_adapters",
         "mdanalysis_universe_from_arrays",
+    ),
+    "mdtraj_topology_from_prepared": (
+        "mlx_atomistic.trajectory_adapters",
+        "mdtraj_topology_from_prepared",
+    ),
+    "mdtraj_trajectory_from_arrays": (
+        "mlx_atomistic.trajectory_adapters",
+        "mdtraj_trajectory_from_arrays",
     ),
     "metropolis_acceptance_probability": (
         "mlx_atomistic.replica_exchange",
@@ -1111,6 +1121,8 @@ __all__ = [
     "local_pseudopotential_forces",
     "magnetization_density",
     "mdanalysis_universe_from_arrays",
+    "mdtraj_topology_from_prepared",
+    "mdtraj_trajectory_from_arrays",
     "metropolis_acceptance_probability",
     "minimize_energy",
     "nonlocal_pseudopotential_energy",
