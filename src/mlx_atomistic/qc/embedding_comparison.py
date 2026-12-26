@@ -11,6 +11,8 @@ from typing import Literal
 
 import numpy as np
 
+from mlx_atomistic.qc._ks_identity import recorded_ks_model
+from mlx_atomistic.qc._validation import compute_basis_fingerprint
 from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell
@@ -25,21 +27,27 @@ from mlx_atomistic.qc.mol_tddft import (
     _require_spin_state,
     run_ri_tda,
 )
+from mlx_atomistic.qc.mol_xc import resolve_functional
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import (
     StateTrackingError,
     StateTrackingResult,
     _require_nonneg_float,
+    _require_real_float,
     _require_unit_interval_float,
+    compute_cross_ao_overlap,
     match_excited_states,
     project_cis_amplitudes_across_geometries,
     resolve_tracked_root,
 )
 
 __all__ = [
+    "EmbeddingBasisComparisonResult",
+    "EmbeddingBasisFieldMatch",
     "EmbeddingComparisonResult",
     "EmbeddingShiftGradientResult",
     "EmbeddingSubspaceComparisonResult",
+    "compare_pbe0_tda_embedding_bases",
     "compare_pbe0_tda_embedding_subspace",
     "compare_pbe0_tda_embeddings",
     "compute_pbe0_tda_embedding_shift_gradient",
@@ -1069,4 +1077,559 @@ def compute_pbe0_tda_embedding_shift_gradient(
         excitation_shift_gradient_ev_bohr=shift_ev_bohr,
         reference_gradient=ref_grad,
         target_gradient=tgt_grad,
+    )
+
+
+@dataclass(frozen=True)
+class EmbeddingBasisFieldMatch:
+    """Cross-basis physical state or subspace match in one embedding field.
+
+    Singular values and outside leakage norms are overlap amplitudes in
+    ``[0.0, 1.0]``. Retentions and ``captured_weight`` are mean squared
+    Frobenius weights in ``[0.0, 1.0]`` invariant under signs, root
+    permutations, and real orthogonal rotations within each matched subspace.
+
+    Attributes:
+        reference_basis_state_indices: Sorted one-based state indices in the reference basis.
+        target_basis_state_indices: Sorted one-based state indices in the target basis.
+        physical_singular_values: Descending singular values of ``overlap_block``.
+        min_singular_value: Smallest physical singular value in ``[0.0, 1.0]``.
+        reference_in_target_retention: Mean squared projection weight of the reference
+            selection in the target active particle-hole space.
+        target_in_reference_retention: Mean squared projection weight of the target
+            selection in the reference active particle-hole space.
+        captured_weight: Mean squared singular value ``sum(sigma^2) / k`` inside the match.
+        outside_reference_max_overlap: Max overlap norm with unselected reference-basis roots.
+        outside_target_max_overlap: Max overlap norm with unselected target-basis roots.
+        overlap_block: Read-only ``(k, k)`` float64 transition-density overlap block.
+        reference_basis_centroid_ev: Mean excitation energy of the reference selection in eV.
+        target_basis_centroid_ev: Mean excitation energy of the target selection in eV.
+        centroid_difference_ev: Signed ``target_basis - reference_basis`` difference in eV.
+    """
+
+    reference_basis_state_indices: tuple[int, ...]
+    target_basis_state_indices: tuple[int, ...]
+    physical_singular_values: tuple[float, ...]
+    min_singular_value: float
+    reference_in_target_retention: float
+    target_in_reference_retention: float
+    captured_weight: float
+    outside_reference_max_overlap: float
+    outside_target_max_overlap: float
+    overlap_block: np.ndarray
+    reference_basis_centroid_ev: float
+    target_basis_centroid_ev: float
+    centroid_difference_ev: float
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `EmbeddingBasisFieldMatch` instances by exact value."""
+
+        if not isinstance(other, EmbeddingBasisFieldMatch):
+            return NotImplemented
+        return all(
+            np.array_equal(getattr(self, f), getattr(other, f))
+            if f == "overlap_block"
+            else getattr(self, f) == getattr(other, f)
+            for f in self.__dataclass_fields__
+        )
+
+
+@dataclass(frozen=True)
+class EmbeddingBasisComparisonResult:
+    """Solver-free comparison of two-field PBE0 RI-TDA shifts across two bases.
+
+    Basis differences follow ``target_basis - reference_basis`` on top of each
+    side's ``target_field - reference_field`` shift without assuming a meV
+    acceptance threshold.
+
+    Attributes:
+        reference_basis_name: Name of ``reference_basis``.
+        target_basis_name: Name of ``target_basis``.
+        reference_selected_indices: Shared zero-based MM row indices in the reference field.
+        target_selected_indices: Shared zero-based MM row indices in the target field.
+        reference_net_charge: Shared net MM charge of the reference selection in ``e``.
+        target_net_charge: Shared net MM charge of the target selection in ``e``.
+        subspace_rank: Number of states ``k >= 1`` in the compared state or subspace.
+        reference_field_match: Verified `EmbeddingBasisFieldMatch` in the reference field.
+        target_field_match: Verified `EmbeddingBasisFieldMatch` in the target field.
+        reference_basis_shift_ev: Signed two-field shift in ``reference_result`` in eV.
+        target_basis_shift_ev: Signed two-field shift in ``target_result`` in eV.
+        shift_difference_ev: Signed ``target_basis_shift_ev - reference_basis_shift_ev`` in eV.
+    """
+
+    reference_basis_name: str
+    target_basis_name: str
+    reference_selected_indices: tuple[int, ...]
+    target_selected_indices: tuple[int, ...]
+    reference_net_charge: float
+    target_net_charge: float
+    subspace_rank: int
+    reference_field_match: EmbeddingBasisFieldMatch
+    target_field_match: EmbeddingBasisFieldMatch
+    reference_basis_shift_ev: float
+    target_basis_shift_ev: float
+    shift_difference_ev: float
+
+
+def _parse_int_tuple(values: object, name: str, *, min_value: int = 0) -> tuple[int, ...]:
+    if (
+        isinstance(values, (str, bytes))
+        or not isinstance(values, (Sequence, np.ndarray))
+        or (isinstance(values, np.ndarray) and values.ndim != 1)
+    ):
+        raise ValueError(f"{name} must be a 1D sequence of integers")
+    items = list(values)
+    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in items):
+        raise ValueError(f"{name} must contain integers")
+    parsed = tuple(int(v) for v in items)
+    if any(v < min_value for v in parsed) or any(a >= b for a, b in itertools.pairwise(parsed)):
+        raise ValueError(f"{name} must be strictly increasing integers >= {min_value}")
+    return parsed
+
+
+def _normalize_comparison_side(
+    result: object,
+    name: str,
+) -> tuple[tuple[int, ...], tuple[int, ...], float]:
+    if not isinstance(result, (EmbeddingComparisonResult, EmbeddingSubspaceComparisonResult)):
+        raise ValueError(
+            f"{name} must be an EmbeddingComparisonResult or EmbeddingSubspaceComparisonResult, "
+            f"got {type(result).__name__}"
+        )
+    if not isinstance(result.reference_rks, RKSResult) or not isinstance(
+        result.target_rks, RKSResult
+    ):
+        raise ValueError(f"{name} must contain RKSResult instances")
+    if not isinstance(result.reference_tda, TDDFTResult) or not isinstance(
+        result.target_tda, TDDFTResult
+    ):
+        raise ValueError(f"{name} must contain TDDFTResult instances")
+
+    if isinstance(result, EmbeddingComparisonResult):
+        ref_1b = (_require_pos_int(result.reference_state_index, f"{name}.reference_state_index"),)
+        tgt_1b = (
+            _require_pos_int(
+                result.matched_target_state_index, f"{name}.matched_target_state_index"
+            ),
+        )
+        shift_ev = _require_real_float(
+            result.excitation_energy_shift_ev, f"{name}.excitation_energy_shift_ev"
+        )
+    else:
+        ref_1b = _parse_int_tuple(
+            result.reference_state_indices, f"{name}.reference_state_indices", min_value=1
+        )
+        tgt_1b = _parse_int_tuple(
+            result.matched_target_state_indices,
+            f"{name}.matched_target_state_indices",
+            min_value=1,
+        )
+        if not ref_1b or len(ref_1b) != len(tgt_1b):
+            raise ValueError(f"{name} state index clusters must be nonempty and equal in rank")
+        shift_ev = _require_real_float(
+            result.centroid_energy_shift_ev, f"{name}.centroid_energy_shift_ev"
+        )
+
+    r_e, t_e = result.reference_tda.excitation_energies_ev, result.target_tda.excitation_energies_ev
+    if ref_1b[-1] > int(r_e.shape[0]) or tgt_1b[-1] > int(t_e.shape[0]):
+        raise ValueError(f"{name} state indices exceed solved TDA root count")
+    expected = float(
+        np.mean([float(t_e[j - 1]) for j in tgt_1b]) - np.mean([float(r_e[i - 1]) for i in ref_1b])
+    )
+    if abs(shift_ev - expected) > 1e-9 * max(1.0, abs(expected)):
+        raise ValueError(f"{name} recorded excitation shift disagrees with TDA energies")
+    return ref_1b, tgt_1b, shift_ev
+
+
+def _verify_cross_basis_field(
+    field_name: str,
+    rks_ref: RKSResult,
+    tda_ref: TDDFTResult,
+    states_ref_1based: tuple[int, ...],
+    rks_tgt: RKSResult,
+    tda_tgt: TDDFTResult,
+    states_tgt_1based: tuple[int, ...],
+    ao_overlap: np.ndarray,
+    min_ovlp: float,
+    min_ret: float | None,
+    margin: float,
+    deg_tol: float,
+) -> EmbeddingBasisFieldMatch:
+    ref_cluster = tuple(i - 1 for i in states_ref_1based)
+    tgt_cluster = tuple(j - 1 for j in states_tgt_1based)
+
+    for side_tag, side_tda, side_cluster in (
+        ("reference-basis", tda_ref, ref_cluster),
+        ("target-basis", tda_tgt, tgt_cluster),
+    ):
+        n_roots = int(side_tda.excitation_energies.shape[0])
+        max_ha = max(float(side_tda.excitation_energies[idx]) for idx in side_cluster)
+        if n_roots < side_tda.n_occ_active * side_tda.n_virt and (
+            float(np.max(side_tda.excitation_energies)) - max_ha <= _HARD_DEGENERACY_TOL_HA
+        ):
+            raise StateTrackingError(
+                f"{side_tag} state selection reaches the top of a truncated root window "
+                f"in {field_name} field. Solve more roots before comparing across bases"
+            )
+
+    k = len(ref_cluster)
+    sel_ref = tda_ref.amplitudes[list(ref_cluster)]
+    sel_tgt = tda_tgt.amplitudes[list(tgt_cluster)]
+    eye_k = np.eye(k, dtype=np.float64)
+    if not np.allclose(
+        sel_ref.reshape(k, -1) @ sel_ref.reshape(k, -1).T, eye_k, rtol=0.0, atol=1e-5
+    ) or not np.allclose(
+        sel_tgt.reshape(k, -1) @ sel_tgt.reshape(k, -1).T, eye_k, rtol=0.0, atol=1e-5
+    ):
+        raise ValueError(f"selected {field_name} TDA amplitudes must be orthonormal unit vectors")
+
+    n_frz = tda_ref.n_frozen
+    c_occ_ref = rks_ref.mo_coefficients[:, n_frz : rks_ref.n_occ]
+    c_vir_ref = rks_ref.mo_coefficients[:, rks_ref.n_occ : rks_ref.n_mo]
+    c_occ_tgt = rks_tgt.mo_coefficients[:, n_frz : rks_tgt.n_occ]
+    c_vir_tgt = rks_tgt.mo_coefficients[:, rks_tgt.n_occ : rks_tgt.n_mo]
+
+    p12_sub = project_cis_amplitudes_across_geometries(
+        sel_ref,
+        c_occ_ref=c_occ_ref,
+        c_vir_ref=c_vir_ref,
+        c_occ_target=c_occ_tgt,
+        c_vir_target=c_vir_tgt,
+        ao_overlap_ref_target=ao_overlap,
+    ).reshape(k, -1)
+    p21_sub = project_cis_amplitudes_across_geometries(
+        sel_tgt,
+        c_occ_ref=c_occ_tgt,
+        c_vir_ref=c_vir_tgt,
+        c_occ_target=c_occ_ref,
+        c_vir_target=c_vir_ref,
+        ao_overlap_ref_target=ao_overlap.T,
+    ).reshape(k, -1)
+
+    ref_in_tgt_ret = min(1.0, max(0.0, float(np.sum(p12_sub * p12_sub) / k)))
+    tgt_in_ref_ret = min(1.0, max(0.0, float(np.sum(p21_sub * p21_sub) / k)))
+    n_roots_ref = int(tda_ref.amplitudes.shape[0])
+    n_roots_tgt = int(tda_tgt.amplitudes.shape[0])
+    m_ref_to_all_tgt = p12_sub @ tda_tgt.amplitudes.reshape(n_roots_tgt, -1).T
+    m_all_ref_to_tgt = tda_ref.amplitudes.reshape(n_roots_ref, -1) @ p21_sub.T
+
+    block = np.array(m_ref_to_all_tgt[:, list(tgt_cluster)], dtype=np.float64, copy=True, order="C")
+    block.setflags(write=False)
+    raw_svals = np.linalg.svd(block, compute_uv=False)
+    svals = tuple(min(1.0, max(0.0, float(v))) for v in raw_svals)
+    min_sval = float(svals[-1])
+    captured = min(
+        ref_in_tgt_ret, tgt_in_ref_ret, max(0.0, float(np.sum(raw_svals * raw_svals) / k))
+    )
+    ref_set, tgt_set = set(ref_cluster), set(tgt_cluster)
+    out_ref_norms = [
+        (i, min(1.0, float(np.linalg.norm(m_all_ref_to_tgt[i]))))
+        for i in range(n_roots_ref)
+        if i not in ref_set
+    ]
+    out_tgt_norms = [
+        (j, min(1.0, float(np.linalg.norm(m_ref_to_all_tgt[:, j]))))
+        for j in range(n_roots_tgt)
+        if j not in tgt_set
+    ]
+    out_ref_max = max((v for _, v in out_ref_norms), default=0.0)
+    out_tgt_max = max((v for _, v in out_tgt_norms), default=0.0)
+
+    for side_tag, side_tda, side_cluster, states_1b, out_norms in (
+        ("reference-basis", tda_ref, ref_cluster, states_ref_1based, out_ref_norms),
+        ("target-basis", tda_tgt, tgt_cluster, states_tgt_1based, out_tgt_norms),
+    ):
+        for idx_in in side_cluster:
+            for idx_out, leak_norm in out_norms:
+                gap_ha = abs(
+                    float(side_tda.excitation_energies[idx_in])
+                    - float(side_tda.excitation_energies[idx_out])
+                )
+                gap_ev = abs(
+                    float(side_tda.excitation_energies_ev[idx_in])
+                    - float(side_tda.excitation_energies_ev[idx_out])
+                )
+                if gap_ha <= _HARD_DEGENERACY_TOL_HA or (
+                    gap_ev <= deg_tol and leak_norm >= _CLUSTER_MIXING_WEIGHT_TOL
+                ):
+                    raise StateTrackingError(
+                        f"{side_tag} selection {states_1b} splits a degenerate or mixed "
+                        f"cluster with state {idx_out + 1} in {field_name} field"
+                    )
+
+    if min_sval < min_ovlp:
+        raise StateTrackingError(
+            f"cross-basis physical singular value {min_sval:.6f} is below "
+            f"min_overlap {min_ovlp:.6f} in {field_name} field"
+        )
+    if min_ret is not None and min(ref_in_tgt_ret, tgt_in_ref_ret) < min_ret:
+        raise StateTrackingError(
+            f"cross-basis squared active-space retention ({ref_in_tgt_ret:.6f}, "
+            f"{tgt_in_ref_ret:.6f}) is below min_retention {min_ret:.6f} in {field_name} field"
+        )
+    outside_max = max(out_ref_max, out_tgt_max)
+    if min_sval - outside_max <= margin:
+        raise StateTrackingError(
+            f"cross-basis subspace mixes outside the matched selection in {field_name} field "
+            f"(min singular value {min_sval:.6f}, outside overlap {outside_max:.6f})"
+        )
+
+    ref_cent_ev = float(np.mean([float(tda_ref.excitation_energies_ev[i]) for i in ref_cluster]))
+    tgt_cent_ev = float(np.mean([float(tda_tgt.excitation_energies_ev[j]) for j in tgt_cluster]))
+    return EmbeddingBasisFieldMatch(
+        reference_basis_state_indices=states_ref_1based,
+        target_basis_state_indices=states_tgt_1based,
+        physical_singular_values=svals,
+        min_singular_value=min_sval,
+        reference_in_target_retention=ref_in_tgt_ret,
+        target_in_reference_retention=tgt_in_ref_ret,
+        captured_weight=captured,
+        outside_reference_max_overlap=out_ref_max,
+        outside_target_max_overlap=out_tgt_max,
+        overlap_block=block,
+        reference_basis_centroid_ev=ref_cent_ev,
+        target_basis_centroid_ev=tgt_cent_ev,
+        centroid_difference_ev=tgt_cent_ev - ref_cent_ev,
+    )
+
+
+def compare_pbe0_tda_embedding_bases(
+    reference_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    reference_basis: BasisSet,
+    target_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    target_basis: BasisSet,
+    *,
+    min_overlap: float = 0.7,
+    min_retention: float | None = None,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+) -> EmbeddingBasisComparisonResult:
+    """Compare already-solved two-field PBE0 RI-TDA shifts across two basis sets.
+
+    Verifies shared geometry, charge selections, embedding, spin, frozen/active
+    partitioning, functional, and quadrature grid. Builds the rectangular
+    cross-AO overlap once via `compute_cross_ao_overlap` and projects only the
+    selected state or subspace rows in each direction without running SCF, TDA,
+    gradient, or three-center integral calculations.
+
+    Overlap singular values (gated by ``min_overlap``) remain separate from
+    squared retentions (optionally gated by ``min_retention``), and no meV
+    acceptance limit is assumed on ``shift_difference_ev``.
+
+    Args:
+        reference_result: Solved `EmbeddingComparisonResult` or
+            `EmbeddingSubspaceComparisonResult` in ``reference_basis``.
+        reference_basis: Orbital `BasisSet` bound to ``reference_result``.
+        target_result: Solved `EmbeddingComparisonResult` or
+            `EmbeddingSubspaceComparisonResult` of matching rank in ``target_basis``.
+        target_basis: Orbital `BasisSet` bound to ``target_result``.
+        min_overlap: Minimum physical singular value in ``(0.0, 1.0]``. Defaults to ``0.7``.
+        min_retention: Optional minimum squared retention in ``(0.0, 1.0]``.
+        ambiguity_margin: Nonnegative margin between minimum singular value and
+            outside leakage. Defaults to ``0.05``.
+        degeneracy_tol_ev: Nonnegative energy window in eV for split-cluster checks.
+            Defaults to ``1e-3``.
+
+    Returns:
+        `EmbeddingBasisComparisonResult` with per-field physical singular values,
+        bidirectional squared retentions, leakage bounds, and signed
+        ``target_basis - reference_basis`` shift difference in eV.
+
+    Raises:
+        ValueError: If basis roles, conventions, ranks, or provenance records disagree.
+        StateTrackingError: If either field's selection hits a truncated window top,
+            splits a degenerate or mixed cluster, falls below ``min_overlap`` or
+            ``min_retention``, or leaks ambiguously outside the matched cluster.
+    """
+
+    min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
+    if min_ovlp == 0.0:
+        raise ValueError("min_overlap must be positive")
+    min_ret = (
+        None
+        if min_retention is None
+        else _require_unit_interval_float(min_retention, "min_retention")
+    )
+    if min_ret == 0.0:
+        raise ValueError("min_retention must be positive")
+    margin = _require_nonneg_float(ambiguity_margin, "ambiguity_margin")
+    deg_tol = _require_nonneg_float(degeneracy_tol_ev, "degeneracy_tol_ev")
+
+    for b_name, basis in (("reference_basis", reference_basis), ("target_basis", target_basis)):
+        if not isinstance(basis, BasisSet) or basis.role != "orbital":
+            raise ValueError(f"{b_name} must be an orbital BasisSet")
+    if reference_basis.spherical != target_basis.spherical:
+        raise ValueError("reference_basis and target_basis must share spherical convention")
+    ref_centers = {sh.atom_index: sh.center_bohr for sh in reference_basis.shells}
+    tgt_centers = {sh.atom_index: sh.center_bohr for sh in target_basis.shells}
+    if ref_centers.keys() != tgt_centers.keys() or any(
+        not np.allclose(ref_centers[i], tgt_centers[i], rtol=0.0, atol=1e-12) for i in ref_centers
+    ):
+        raise ValueError("reference_basis and target_basis shell centers do not match")
+
+    ref_1b_a, tgt_1b_a, shift_ev_a = _normalize_comparison_side(
+        reference_result, "reference_result"
+    )
+    ref_1b_b, tgt_1b_b, shift_ev_b = _normalize_comparison_side(target_result, "target_result")
+    if len(ref_1b_a) != len(ref_1b_b):
+        raise ValueError(
+            f"subspace rank mismatch between reference_result ({len(ref_1b_a)}) "
+            f"and target_result ({len(ref_1b_b)})"
+        )
+
+    ref_sel = _parse_int_tuple(
+        reference_result.reference_selected_indices, "reference_result.reference_selected_indices"
+    )
+    tgt_sel = _parse_int_tuple(
+        reference_result.target_selected_indices, "reference_result.target_selected_indices"
+    )
+    if ref_sel != _parse_int_tuple(
+        target_result.reference_selected_indices, "target_result.reference_selected_indices"
+    ) or tgt_sel != _parse_int_tuple(
+        target_result.target_selected_indices, "target_result.target_selected_indices"
+    ):
+        raise ValueError("reference_result and target_result selected MM indices do not match")
+
+    ref_q = _require_real_float(
+        reference_result.reference_net_charge, "reference_result.reference_net_charge"
+    )
+    tgt_q = _require_real_float(
+        reference_result.target_net_charge, "reference_result.target_net_charge"
+    )
+    ref_q_b = _require_real_float(
+        target_result.reference_net_charge, "target_result.reference_net_charge"
+    )
+    tgt_q_b = _require_real_float(
+        target_result.target_net_charge, "target_result.target_net_charge"
+    )
+    if abs(ref_q - ref_q_b) > 1e-12 * max(1.0, abs(ref_q)) or abs(
+        tgt_q - tgt_q_b
+    ) > 1e-12 * max(1.0, abs(tgt_q)):
+        raise ValueError("reference_result and target_result net MM charges do not match")
+
+    solves = []
+    for side_name, res, basis in (
+        ("reference_result", reference_result, reference_basis),
+        ("target_result", target_result, target_basis),
+    ):
+        expected_basis_fp = compute_basis_fingerprint(basis)
+        if (
+            res.reference_rks.aux_basis_fingerprint is None
+            or res.target_rks.aux_basis_fingerprint is None
+            or res.reference_rks.aux_basis_fingerprint != res.target_rks.aux_basis_fingerprint
+        ):
+            raise ValueError(f"{side_name} fields must share a recorded SCF auxiliary basis")
+        for field_name, rks, tda in (
+            ("reference", res.reference_rks, res.reference_tda),
+            ("target", res.target_rks, res.target_tda),
+        ):
+            tag = f"{side_name}.{field_name}"
+            if not rks.converged or not tda.converged:
+                raise ValueError(f"{tag} solve is not converged")
+            if rks.functional != "pbe0" or tda.functional != "pbe0" or tda.method != "tda":
+                raise ValueError(f"{tag} must be a converged PBE0 TDA solve")
+            if float(tda.ground_energy) != float(rks.total_energy):
+                raise ValueError(f"{tag} TDDFTResult.ground_energy disagrees with RKSResult")
+            if rks.basis_fingerprint != expected_basis_fp:
+                raise ValueError(f"{tag} basis_fingerprint does not match supplied BasisSet")
+            if rks.geometry_fingerprint is None or rks.electronic_embedding_fingerprint is None:
+                raise ValueError(f"{tag} RKSResult is missing geometry or embedding provenance")
+            n_roots = int(tda.excitation_energies.shape[0])
+            if (
+                rks.mo_coefficients.shape != (basis.n_ao, rks.n_mo)
+                or not (0 <= tda.n_frozen < rks.n_occ)
+                or tda.n_occ_active != rks.n_occ - tda.n_frozen
+                or tda.n_virt != rks.n_mo - rks.n_occ
+                or tda.n_virt <= 0
+                or n_roots < 1
+                or tda.excitation_energies_ev.shape != (n_roots,)
+                or tda.amplitudes.shape != (n_roots, tda.n_occ_active, tda.n_virt)
+            ):
+                raise ValueError(f"{tag} orbital or amplitude dimensions are inconsistent")
+            ks_model = recorded_ks_model(rks, tag)
+            if ks_model is None or ks_model.grid_fingerprint is None:
+                raise ValueError(f"{tag} RKSResult is missing ks_model grid provenance")
+            if tda.scf_model is None or tda.response_model is None:
+                raise ValueError(f"{tag} TDDFTResult is missing KSModel provenance")
+            for m_item in (tda.scf_model, tda.response_model):
+                if m_item.grid_fingerprint != ks_model.grid_fingerprint or m_item.differences_from(
+                    ks_model
+                ):
+                    raise ValueError(f"{tag} TDDFTResult model disagrees with RKSResult.ks_model")
+            solves.append((rks, tda, ks_model))
+
+    if len({r.geometry_fingerprint for r, _, _ in solves}) != 1:
+        raise ValueError("all four solves must share the exact same geometry_fingerprint")
+    if len({(r.n_occ, t.n_frozen, t.n_occ_active, t.spin_state) for r, t, _ in solves}) != 1:
+        raise ValueError(
+            "all four solves must share identical n_occ, n_frozen, n_occ_active, and spin_state"
+        )
+    anchor_rks, _, anchor_model = solves[0]
+    if anchor_model.functional != resolve_functional("pbe0"):
+        raise ValueError("recorded ks_model functional parameters do not match canonical 'pbe0'")
+    for rks, _, model in solves[1:]:
+        if (
+            rks.grid_points != anchor_rks.grid_points
+            or model.grid_fingerprint != anchor_model.grid_fingerprint
+            or model.differences_from(anchor_model, ignore_grid=False)
+        ):
+            raise ValueError("all four solves must share identical functional and quadrature grid")
+
+    for field_name, r_a, r_b in (
+        ("reference", reference_result.reference_rks, target_result.reference_rks),
+        ("target", reference_result.target_rks, target_result.target_rks),
+    ):
+        if r_a.electronic_embedding_fingerprint != r_b.electronic_embedding_fingerprint:
+            raise ValueError(
+                f"{field_name} field electronic_embedding_fingerprint differs across basis runs"
+            )
+        if abs(float(r_a.nuclear_repulsion_energy) - float(r_b.nuclear_repulsion_energy)) > (
+            1e-11 * max(1.0, abs(float(r_a.nuclear_repulsion_energy)))
+        ):
+            raise ValueError(
+                f"{field_name} field nuclear_repulsion_energy differs across basis runs"
+            )
+
+    ao_overlap = compute_cross_ao_overlap(reference_basis, target_basis)
+    ref_match = _verify_cross_basis_field(
+        "reference",
+        reference_result.reference_rks,
+        reference_result.reference_tda,
+        ref_1b_a,
+        target_result.reference_rks,
+        target_result.reference_tda,
+        ref_1b_b,
+        ao_overlap,
+        min_ovlp,
+        min_ret,
+        margin,
+        deg_tol,
+    )
+    tgt_match = _verify_cross_basis_field(
+        "target",
+        reference_result.target_rks,
+        reference_result.target_tda,
+        tgt_1b_a,
+        target_result.target_rks,
+        target_result.target_tda,
+        tgt_1b_b,
+        ao_overlap,
+        min_ovlp,
+        min_ret,
+        margin,
+        deg_tol,
+    )
+    return EmbeddingBasisComparisonResult(
+        reference_basis_name=reference_basis.name,
+        target_basis_name=target_basis.name,
+        reference_selected_indices=ref_sel,
+        target_selected_indices=tgt_sel,
+        reference_net_charge=ref_q,
+        target_net_charge=tgt_q,
+        subspace_rank=len(ref_1b_a),
+        reference_field_match=ref_match,
+        target_field_match=tgt_match,
+        reference_basis_shift_ev=shift_ev_a,
+        target_basis_shift_ev=shift_ev_b,
+        shift_difference_ev=shift_ev_b - shift_ev_a,
     )
