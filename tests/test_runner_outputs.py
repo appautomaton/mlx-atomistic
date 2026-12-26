@@ -18,11 +18,13 @@ def test_run_mlx_writes_dcd_and_xtc_outputs(tmp_path: Path):
     npz_path = tmp_path / "trajectory.npz"
     dcd_path = tmp_path / "trajectory.dcd"
     xtc_path = tmp_path / "trajectory.xtc"
+    topology = tmp_path / "view.pdb"
     run_mlx(
         tmp_path,
         out=npz_path,
         dcd_out=dcd_path,
         xtc_out=xtc_path,
+        topology_out=topology,
         steps=2,
         sample_interval=1,
         dt=0.0005,
@@ -35,7 +37,7 @@ def test_run_mlx_writes_dcd_and_xtc_outputs(tmp_path: Path):
     assert npz_path.exists()
     assert dcd_path.exists()
     assert xtc_path.exists()
-    topology = tmp_path / "view.pdb"
+    assert topology.exists()
     dcd = md.load(str(dcd_path), top=str(topology))
     xtc = md.load(str(xtc_path), top=str(topology))
     assert dcd.n_atoms == prepared.atom_count
@@ -80,12 +82,26 @@ def test_run_mlx_optional_writer_dependency_error(
     assert dcd.n_atoms == prepared.atom_count
     assert dcd.n_frames == 3
 
+    # XTC requires an explicit topology_out path.
+    with pytest.raises(ValueError, match="explicit topology_out"):
+        run_mlx(
+            tmp_path,
+            out=tmp_path / "trajectory_xtc_missing_top.npz",
+            xtc_out=tmp_path / "trajectory_missing_top.xtc",
+            steps=1,
+            sample_interval=1,
+            temperature=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+
     # XTC still relies on the optional mdtraj adapter.
     with pytest.raises(OptionalTrajectoryDependencyError, match="uv sync --extra viz"):
         run_mlx(
             tmp_path,
             out=tmp_path / "trajectory_xtc.npz",
             xtc_out=tmp_path / "trajectory.xtc",
+            topology_out=tmp_path / "view_xtc.pdb",
             steps=1,
             sample_interval=1,
             temperature=0.0,

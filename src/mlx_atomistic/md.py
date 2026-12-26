@@ -2022,7 +2022,7 @@ def _eval_step_state(
 
 def _eval_runtime_state(
     state: SimulationState,
-    potential_energy: mx.array,
+    potential_energy: mx.array | None,
     constraint_error: mx.array,
     *,
     evaluate_sampled_state: bool = True,
@@ -2031,10 +2031,11 @@ def _eval_runtime_state(
     extra_values: tuple[mx.array, ...] = (),
 ) -> float:
     state_values = (state.positions, state.velocities) if evaluate_sampled_state else ()
+    energy_values = () if potential_energy is None else (potential_energy,)
     values = (
         *state_values,
         state.forces,
-        potential_energy,
+        *energy_values,
         constraint_error,
         *extra_values,
     )
@@ -2113,12 +2114,16 @@ class _SpeculativeForceSubmission:
 
 @dataclass
 class _NVTSegmentCarry:
-    """Carry live PRNG state, prepared pipeline, and boundary scalars across NPT segments."""
+    """Carry live PRNG state, prepared pipeline, compiled block executor, and boundary scalars."""
 
     prng_key: mx.array | None = None
+    rng_step_offset: int | None = None
     boundary_potential_energy: mx.array | None = None
     boundary_constraint_error: mx.array | None = None
     prepared_force_pipeline: _PreparedForcePipeline | None = None
+    langevin_block_executor: _LangevinBlockExecutor | None = None
+    langevin_block_signature: tuple[Any, ...] | None = None
+    last_diagnostic_step: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2129,6 +2134,39 @@ class _PreparedBarostatTopology:
     molecule_count: int
     reduction: _MoleculeReduction | None
     constraint_projection_required: bool
+
+
+@dataclass
+class _NPTHotSegmentCarry:
+    """Carry live NPT PRNGs, barostat state, prepared pipeline, and boundary caches."""
+
+    prng_key: mx.array | None = None
+    rng_step_offset: int | None = None
+    barostat_rng: np.random.Generator | None = None
+    next_barostat_step: int | None = None
+    attempts: int = 0
+    accepted_count: int = 0
+    proposal_volume_step: float | None = None
+    proposal_volume_steps: dict[str, float] | None = None
+    axis_attempts: dict[str, int] | None = None
+    axis_accepted: dict[str, int] | None = None
+    adaptation_attempts: dict[str, int] | None = None
+    adaptation_accepted: dict[str, int] | None = None
+    proposal_history: deque[dict[str, Any]] | None = None
+    proposal_history_mode: str = "bounded"
+    proposal_history_max_entries: int | None = None
+    prepared_force_pipeline: _PreparedForcePipeline | None = None
+    langevin_block_executor: _LangevinBlockExecutor | None = None
+    langevin_block_signature: tuple[Any, ...] | None = None
+    boundary_forces: mx.array | None = None
+    boundary_constraint_error: mx.array | None = None
+    boundary_term_names: tuple[str, ...] | None = None
+    barostat_topology: _PreparedBarostatTopology | None = None
+    cell_history_cursor: int = 0
+    last_diagnostic_step: int | None = None
+    emitted_sample_count: int = 0
+    initial_volume: float | None = None
+    barostat_state_initialized: bool = False
 
 
 def _prepare_barostat_topology(
@@ -2515,6 +2553,31 @@ def _advance_prng_key(key: mx.array, steps: int) -> mx.array:
     for _ in range(int(steps)):
         key = mx.random.split(key, 2)[0]
     return key
+
+
+def _prng_key_to_words(key: mx.array | None) -> np.ndarray | None:
+    if key is None:
+        return None
+    words = np.asarray(key, dtype=np.uint32).reshape(-1)
+    if words.shape != (2,):
+        msg = f"expected MLX PRNG key with 2 uint32 words, got shape {words.shape}"
+        raise ValueError(msg)
+    return words.copy()
+
+
+def _prng_key_from_words(words: object) -> mx.array:
+    arr = np.asarray(words, dtype=np.uint32).reshape(-1)
+    if arr.shape != (2,):
+        msg = f"expected PRNG key with 2 uint32 words, got shape {arr.shape}"
+        raise ValueError(msg)
+    return mx.array(arr, dtype=mx.uint32)
+
+
+def _record_diagnostic_value(target: list[Any], value: Any, *, retain: bool) -> None:
+    if retain:
+        target.append(value)
+    else:
+        target[:] = [value]
 
 
 def _nose_hoover_thermal_mass(
@@ -3628,18 +3691,14 @@ def _simulate_nvt(
     neighbor_started = None if route_profiler is None else route_profiler.start()
     if neighbor_manager is None:
         neighbor_list = None
-    elif reuse_boundary or (
-        resumed_boundary
-        and initial_forces is not None
-        and neighbor_manager.neighbor_list is not None
-    ):
+    elif (
+        reuse_boundary
+        or (resumed_boundary and initial_forces is not None)
+    ) and neighbor_manager.neighbor_list is not None:
         # A restored list already includes this step's displacement check.
         # Recording the boundary again must not advance the check interval.
         _validate_neighbor_manager_cell(neighbor_manager, cell)
         neighbor_list = neighbor_manager.neighbor_list
-        if neighbor_list is None:
-            msg = "NPT boundary reuse requires an initialized neighbor list"
-            raise RuntimeError(msg)
     else:
         neighbor_list = neighbor_manager.update(eval_positions)
     if neighbor_started is not None:
@@ -3746,9 +3805,18 @@ def _simulate_nvt(
             forces = as_mx_array(initial_forces)
         elif initial_diagnostics is not None:
             forces = initial_diagnostics.forces
+        elif force_binding is not None:
+            forces = force_binding.forces(positions, evaluation_positions=eval_positions)
+        elif forces_evaluator is not None:
+            forces = forces_evaluator(positions)
         else:
-            msg = "NPT segment continuation requires initial_forces or initial_diagnostics"
-            raise RuntimeError(msg)
+            forces = _forces_from_terms(
+                positions,
+                force_terms=unnamed_terms,
+                cell=cell,
+                pairs=pairs,
+                virtual_sites=virtual_sites,
+            )
         energy_by_term = {}
         diagnostic_virial = None
     elif initial_diagnostics is None:
@@ -3899,26 +3967,31 @@ def _simulate_nvt(
             sampled_velocities.append(state.velocities)
             sampled_steps.append(config.initial_step)
             sampled_times.append(config.initial_time)
-        diagnostic_steps.append(config.initial_step)
-        diagnostic_times.append(config.initial_time)
-        potential_energies.append(potential_energy)
+        retain_diag = bool(config.retain_diagnostics)
+        _record_diagnostic_value(diagnostic_steps, config.initial_step, retain=retain_diag)
+        _record_diagnostic_value(diagnostic_times, config.initial_time, retain=retain_diag)
+        _record_diagnostic_value(potential_energies, potential_energy, retain=retain_diag)
         for name, energy in energy_by_term.items():
-            potential_energy_by_term[name].append(energy)
-        kinetic_energies.append(
+            _record_diagnostic_value(potential_energy_by_term[name], energy, retain=retain_diag)
+        _record_diagnostic_value(
+            kinetic_energies,
             kinetic_energy(
                 state.velocities,
                 masses,
                 kinetic_energy_scale=config.kinetic_energy_scale,
-            )
+            ),
+            retain=retain_diag,
         )
-        temperatures.append(
+        _record_diagnostic_value(
+            temperatures,
             instantaneous_temperature(
                 state.velocities,
                 masses,
                 dof=temperature_dof,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
-            )
+            ),
+            retain=retain_diag,
         )
         if initial_diagnostics is None:
             virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
@@ -3936,12 +4009,12 @@ def _simulate_nvt(
             virial = initial_diagnostics.virial_tensor
             pressure_tensor_value = initial_diagnostics.pressure_tensor
             pressure_value = initial_diagnostics.pressure
-        virials.append(virial)
-        pressure_tensors.append(pressure_tensor_value)
-        pressures.append(pressure_value)
-        pair_counts.append(pair_count)
-        rebuild_counts.append(rebuild_count)
-        constraint_errors.append(constraint_error)
+        _record_diagnostic_value(virials, virial, retain=retain_diag)
+        _record_diagnostic_value(pressure_tensors, pressure_tensor_value, retain=retain_diag)
+        _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+        _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
+        _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
+        _record_diagnostic_value(constraint_errors, constraint_error, retain=retain_diag)
         _append_pending_diagnostics(
             pending_diagnostic_eval,
             potential_energy=potential_energy,
@@ -4009,6 +4082,8 @@ def _simulate_nvt(
         prepared_force_pipeline=prepared_force_pipeline,
         neighbor_list=neighbor_list,
     )
+    block_executor: _LangevinBlockExecutor | None = None
+    block_signature: tuple[Any, ...] | None = None
     if _batched:
         if (
             cell is None
@@ -4020,24 +4095,48 @@ def _simulate_nvt(
         ):
             msg = "compiled Langevin blocks require initialized periodic runtime state"
             raise RuntimeError(msg)
-        block_force_evaluator = partial(
-            _forces_from_terms,
-            force_terms=unnamed_terms,
-            cell=cell,
-            virtual_sites=None,
+        cell_signature = (
+            bool(cell.is_orthorhombic),
+            np.asarray(cell.matrix, dtype=np.float32).tobytes(),
         )
-        block_executor = _LangevinBlockExecutor(
-            cell=cell,
-            wrap_positions=config.wrap_positions,
-            dt=config.dt,
-            force_to_acceleration_scale=config.force_to_acceleration_scale,
-            masses=masses,
-            velocity_decay=velocity_decay,
-            noise_scale=noise_scale,
-            neighbor_manager=neighbor_manager,
-            force_evaluator=block_force_evaluator,
-            prepared_force_pipeline=prepared_force_pipeline,
+        block_signature = (
+            cell_signature,
+            bool(config.wrap_positions),
+            float(config.dt),
+            float(config.force_to_acceleration_scale),
+            float(velocity_decay),
+            float(noise_scale),
+            id(neighbor_manager),
+            id(prepared_force_pipeline),
+            tuple(id(term) for term in unnamed_terms),
+            tuple(masses.shape),
+            str(masses.dtype),
         )
+        if (
+            segment_carry is not None
+            and segment_carry.langevin_block_executor is not None
+            and segment_carry.langevin_block_signature == block_signature
+        ):
+            block_executor = segment_carry.langevin_block_executor
+        else:
+            block_force_evaluator = partial(
+                _forces_from_terms,
+                force_terms=unnamed_terms,
+                cell=cell,
+                virtual_sites=None,
+            )
+            block_executor = _LangevinBlockExecutor(
+                cell=cell,
+                wrap_positions=config.wrap_positions,
+                dt=config.dt,
+                force_to_acceleration_scale=config.force_to_acceleration_scale,
+                masses=masses,
+                velocity_decay=velocity_decay,
+                noise_scale=noise_scale,
+                neighbor_manager=neighbor_manager,
+                force_evaluator=block_force_evaluator,
+                prepared_force_pipeline=prepared_force_pipeline,
+            )
 
         def _run_langevin_batched(
             state,
@@ -4183,26 +4282,39 @@ def _simulate_nvt(
                         runtime_sync=runtime_sync,
                     )
                 if diagnostic_step:
-                    diagnostic_steps.append(current_step)
-                    diagnostic_times.append(state.time)
-                    potential_energies.append(potential_energy)
+                    retain_diag = bool(config.retain_diagnostics)
+                    _record_diagnostic_value(diagnostic_steps, current_step, retain=retain_diag)
+                    _record_diagnostic_value(diagnostic_times, state.time, retain=retain_diag)
+                    _record_diagnostic_value(
+                        potential_energies,
+                        potential_energy,
+                        retain=retain_diag,
+                    )
                     for name, energy in energy_by_term.items():
-                        potential_energy_by_term.setdefault(name, []).append(energy)
-                    kinetic_energies.append(
+                        _record_diagnostic_value(
+                            potential_energy_by_term.setdefault(name, []),
+                            energy,
+                            retain=retain_diag,
+                        )
+                    _record_diagnostic_value(
+                        kinetic_energies,
                         kinetic_energy(
                             state.velocities,
                             masses,
                             kinetic_energy_scale=config.kinetic_energy_scale,
-                        )
+                        ),
+                        retain=retain_diag,
                     )
-                    temperatures.append(
+                    _record_diagnostic_value(
+                        temperatures,
                         instantaneous_temperature(
                             state.velocities,
                             masses,
                             dof=temperature_dof,
                             kinetic_energy_scale=config.kinetic_energy_scale,
                             boltzmann_constant=config.boltzmann_constant,
-                        )
+                        ),
+                        retain=retain_diag,
                     )
                     if deferred_final:
                         virial = mx.zeros((3, 3), dtype=pos.dtype)
@@ -4222,12 +4334,20 @@ def _simulate_nvt(
                                 molecule_reduction=kinetic_molecule_reduction,
                             )
                         )
-                    virials.append(virial)
-                    pressure_tensors.append(pressure_tensor_value)
-                    pressures.append(pressure_value)
-                    pair_counts.append(pair_count)
-                    rebuild_counts.append(rebuild_count)
-                    constraint_errors.append(constraint_error)
+                    _record_diagnostic_value(virials, virial, retain=retain_diag)
+                    _record_diagnostic_value(
+                        pressure_tensors,
+                        pressure_tensor_value,
+                        retain=retain_diag,
+                    )
+                    _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+                    _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
+                    _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
+                    _record_diagnostic_value(
+                        constraint_errors,
+                        constraint_error,
+                        retain=retain_diag,
+                    )
                     if not (
                         (
                             current_step % config.evaluation_interval == 0
@@ -4775,27 +4895,36 @@ def _simulate_nvt(
                 runtime_sync=runtime_sync,
             )
         if diagnostic_step:
-            diagnostic_steps.append(current_step)
-            diagnostic_times.append(state.time)
-            potential_energies.append(potential_energy)
+            retain_diag = bool(config.retain_diagnostics)
+            _record_diagnostic_value(diagnostic_steps, current_step, retain=retain_diag)
+            _record_diagnostic_value(diagnostic_times, state.time, retain=retain_diag)
+            _record_diagnostic_value(potential_energies, potential_energy, retain=retain_diag)
             if energy_by_term is not None:
                 for name, energy in energy_by_term.items():
-                    potential_energy_by_term.setdefault(name, []).append(energy)
-            kinetic_energies.append(
+                    _record_diagnostic_value(
+                        potential_energy_by_term.setdefault(name, []),
+                        energy,
+                        retain=retain_diag,
+                    )
+            _record_diagnostic_value(
+                kinetic_energies,
                 kinetic_energy(
                     state.velocities,
                     masses,
                     kinetic_energy_scale=config.kinetic_energy_scale,
-                )
+                ),
+                retain=retain_diag,
             )
-            temperatures.append(
+            _record_diagnostic_value(
+                temperatures,
                 instantaneous_temperature(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
-                )
+                ),
+                retain=retain_diag,
             )
             if deferred_final:
                 virial = mx.zeros((3, 3), dtype=next_positions.dtype)
@@ -4813,12 +4942,12 @@ def _simulate_nvt(
                     molecule_ids=kinetic_molecule_ids,
                     molecule_reduction=kinetic_molecule_reduction,
                 )
-            virials.append(virial)
-            pressure_tensors.append(pressure_tensor_value)
-            pressures.append(pressure_value)
-            pair_counts.append(pair_count)
-            rebuild_counts.append(rebuild_count)
-            constraint_errors.append(constraint_error)
+            _record_diagnostic_value(virials, virial, retain=retain_diag)
+            _record_diagnostic_value(pressure_tensors, pressure_tensor_value, retain=retain_diag)
+            _record_diagnostic_value(pressures, pressure_value, retain=retain_diag)
+            _record_diagnostic_value(pair_counts, pair_count, retain=retain_diag)
+            _record_diagnostic_value(rebuild_counts, rebuild_count, retain=retain_diag)
+            _record_diagnostic_value(constraint_errors, constraint_error, retain=retain_diag)
             if not (
                 (current_step % config.evaluation_interval == 0 or local_step == config.steps)
                 and energy_by_term is not None
@@ -4859,11 +4988,13 @@ def _simulate_nvt(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
-            thermostat_eval_values = (
-                (nh_chain_position, nh_chain_velocity)
-                if isinstance(thermostat, NoseHooverThermostat)
-                else ()
-            )
+            if isinstance(thermostat, NoseHooverThermostat):
+                thermostat_eval_values = (nh_chain_position, nh_chain_velocity)
+            elif key is not None and (segment_carry is not None or local_step < config.steps):
+                # Bound the lazy key chain only while another step or segment can use it.
+                thermostat_eval_values = (key,)
+            else:
+                thermostat_eval_values = ()
             extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
@@ -4894,9 +5025,20 @@ def _simulate_nvt(
             pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
+        # Nonempty runs already evaluate the key at the final step or compiled block.
+        if config.steps == 0 and key is not None:
+            mx.eval(key)
         segment_carry.prng_key = key
+        segment_carry.rng_step_offset = (
+            None if rng_step_offset is None else int(rng_step_offset) + int(config.steps)
+        )
         segment_carry.boundary_constraint_error = constraint_error
         segment_carry.prepared_force_pipeline = prepared_force_pipeline
+        if block_executor is not None:
+            segment_carry.langevin_block_executor = block_executor
+            segment_carry.langevin_block_signature = block_signature
+        if diagnostic_steps:
+            segment_carry.last_diagnostic_step = int(diagnostic_steps[-1])
     potential_energy_series = _stack_or_empty(
         potential_energies,
         tail_shape=(),
@@ -4961,8 +5103,6 @@ def _simulate_nvt(
     )
 
 
-@_bounded_metal_md_cache()
-@_metal_kernels._npt_force_scatter()
 def simulate_npt(
     positions,
     velocities,
@@ -5020,6 +5160,49 @@ def simulate_npt(
             ``molecule_ids``.
     """
 
+    return _simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=force_terms,
+        neighbor_manager=neighbor_manager,
+        config=config,
+        thermostat=thermostat,
+        barostat=barostat,
+        barostat_state=barostat_state,
+        _resume_forces=_resume_forces,
+        constraints=constraints,
+        molecule_ids=molecule_ids,
+        reporters=reporters,
+    )
+
+
+@_bounded_metal_md_cache()
+@_metal_kernels._npt_force_scatter()
+def _simulate_npt(
+    positions,
+    velocities,
+    *,
+    masses=None,
+    cell: Cell | None = None,
+    force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...] | None = None,
+    neighbor_manager: NeighborListManager | None = None,
+    config: SimulationConfig | None = None,
+    thermostat: Thermostat | None = None,
+    barostat: Barostat | None = None,
+    barostat_state: dict[str, Any] | None = None,
+    _resume_forces: np.ndarray | None = None,
+    constraints: DistanceConstraints | None = None,
+    molecule_ids: object | None = None,
+    reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
+    record_initial_frame: bool = True,
+    record_final_frame_always: bool = True,
+    resumed_boundary: bool = False,
+    segment_carry: _NPTHotSegmentCarry | None = None,
+) -> NPTResult:
+    """Run the NPT core with optional hot segment carry across misaligned splits."""
+
     if cell is None:
         msg = "NPT simulation requires a periodic cell"
         raise ValueError(msg)
@@ -5055,12 +5238,15 @@ def simulate_npt(
     _validate_barostat_cell_support(cell, barostat)
     initial_positions = as_mx_array(positions)
     initial_positions_shape = initial_positions.shape
-    barostat_topology = _prepare_barostat_topology(
-        molecule_ids,
-        particle_count=initial_positions_shape[0],
-        dtype=initial_positions.dtype,
-        constraints=constraints,
-    )
+    if segment_carry is not None and segment_carry.barostat_topology is not None:
+        barostat_topology = segment_carry.barostat_topology
+    else:
+        barostat_topology = _prepare_barostat_topology(
+            molecule_ids,
+            particle_count=initial_positions_shape[0],
+            dtype=initial_positions.dtype,
+            constraints=constraints,
+        )
     if isinstance(barostat, CRescaleBarostat) and barostat_topology.constraint_projection_required:
         msg = (
             "CRescaleBarostat requires molecule_ids covering all constrained bonds "
@@ -5072,7 +5258,6 @@ def simulate_npt(
     molecule_labels = barostat_topology.molecule_labels
     molecule_count = barostat_topology.molecule_count
     reporters_tuple = _normalize_reporters(reporters)
-    barostat_rng = np.random.default_rng(barostat.seed)
     end_step = config.initial_step + config.steps
     current_step = config.initial_step
     current_time = config.initial_time
@@ -5091,62 +5276,151 @@ def simulate_npt(
         current_cell,
         neighbor_manager=neighbor_manager,
     )
-    base_rng_offset = (
-        config.initial_step
-        if not isinstance(thermostat, LangevinThermostat) or thermostat.rng_step_offset is None
-        else thermostat.rng_step_offset
-    )
-    live_prng_key = (
-        _advance_prng_key(_local_prng_key(thermostat.seed), base_rng_offset)
-        if isinstance(thermostat, LangevinThermostat)
-        else None
-    )
+    if isinstance(thermostat, LangevinThermostat):
+        if segment_carry is not None and segment_carry.rng_step_offset is not None:
+            base_rng_offset = int(segment_carry.rng_step_offset)
+        elif thermostat.rng_step_offset is not None:
+            base_rng_offset = int(thermostat.rng_step_offset)
+        else:
+            base_rng_offset = int(config.initial_step)
+        if segment_carry is not None and segment_carry.prng_key is not None:
+            live_prng_key: mx.array | None = segment_carry.prng_key
+        else:
+            live_prng_key = _advance_prng_key(
+                _local_prng_key(thermostat.seed),
+                base_rng_offset,
+            )
+    else:
+        base_rng_offset = int(config.initial_step)
+        live_prng_key = None
     active_thermostat: Thermostat = thermostat
-    next_barostat_step = ((current_step // barostat.interval) + 1) * barostat.interval
-    accumulator = _NPTSegmentAccumulator(cell_dtype=cell.matrix.dtype)
+    accumulator = _NPTSegmentAccumulator(
+        cell_dtype=cell.matrix.dtype,
+        retain_diagnostics=config.retain_diagnostics,
+    )
     last_forwarded_step_by_type: dict[str, int] = {}
-    emitted_sample_count = 0
-    (
-        attempts,
-        accepted_count,
-        proposal_volume_step,
-        proposal_volume_steps,
-        axis_attempts,
-        axis_accepted,
-        adaptation_attempts,
-        adaptation_accepted,
-        restored_proposal_history,
-    ) = _restore_barostat_state(
-        barostat,
-        barostat_rng,
-        barostat_state,
-        current_volume=_cell_volume_float64(cell),
-        molecule_count=molecule_count,
-        center_of_mass_motion_interval=config.center_of_mass_motion_interval,
+    prior_emitted_sample_count = (
+        0 if segment_carry is None else int(segment_carry.emitted_sample_count)
     )
+    call_emitted_sample_count = 0
     history_mode, history_cap = _resolve_barostat_proposal_history_policy(config)
-    proposal_history: deque[dict[str, Any]] = deque(
-        restored_proposal_history,
-        maxlen=history_cap,
-    )
-    del restored_proposal_history
-    if barostat_state is not None and barostat_state.get(
-        "final_pme_plan_fingerprints", []
-    ) != list(_pme_plan_fingerprints(current_terms)):
-        msg = "barostat checkpoint PME plan does not match the restored cell and force terms"
-        raise ValueError(msg)
+    if segment_carry is not None and segment_carry.barostat_state_initialized:
+        assert segment_carry.barostat_rng is not None
+        barostat_rng = segment_carry.barostat_rng
+        next_barostat_step = (
+            ((current_step // barostat.interval) + 1) * barostat.interval
+            if segment_carry.next_barostat_step is None
+            else int(segment_carry.next_barostat_step)
+        )
+        attempts = int(segment_carry.attempts)
+        accepted_count = int(segment_carry.accepted_count)
+        proposal_volume_step = (
+            0.0
+            if segment_carry.proposal_volume_step is None
+            else float(segment_carry.proposal_volume_step)
+        )
+        proposal_volume_steps = (
+            {axis: proposal_volume_step for axis in "xyz"}
+            if segment_carry.proposal_volume_steps is None
+            else dict(segment_carry.proposal_volume_steps)
+        )
+        axis_attempts = (
+            {axis: 0 for axis in "xyz"}
+            if segment_carry.axis_attempts is None
+            else dict(segment_carry.axis_attempts)
+        )
+        axis_accepted = (
+            {axis: 0 for axis in "xyz"}
+            if segment_carry.axis_accepted is None
+            else dict(segment_carry.axis_accepted)
+        )
+        adaptation_attempts = (
+            {axis: 0 for axis in "xyz"}
+            if segment_carry.adaptation_attempts is None
+            else dict(segment_carry.adaptation_attempts)
+        )
+        adaptation_accepted = (
+            {axis: 0 for axis in "xyz"}
+            if segment_carry.adaptation_accepted is None
+            else dict(segment_carry.adaptation_accepted)
+        )
+        if segment_carry.proposal_history is None:
+            proposal_history: deque[dict[str, Any]] = deque(maxlen=history_cap)
+        elif segment_carry.proposal_history.maxlen == history_cap:
+            proposal_history = segment_carry.proposal_history
+        else:
+            proposal_history = deque(segment_carry.proposal_history, maxlen=history_cap)
+        initial_volume = (
+            _cell_volume_float64(cell)
+            if segment_carry.initial_volume is None
+            else float(segment_carry.initial_volume)
+        )
+    else:
+        barostat_rng = (
+            segment_carry.barostat_rng
+            if segment_carry is not None and segment_carry.barostat_rng is not None
+            else np.random.default_rng(barostat.seed)
+        )
+        next_barostat_step = ((current_step // barostat.interval) + 1) * barostat.interval
+        (
+            attempts,
+            accepted_count,
+            proposal_volume_step,
+            proposal_volume_steps,
+            axis_attempts,
+            axis_accepted,
+            adaptation_attempts,
+            adaptation_accepted,
+            restored_proposal_history,
+        ) = _restore_barostat_state(
+            barostat,
+            barostat_rng,
+            barostat_state,
+            current_volume=_cell_volume_float64(cell),
+            molecule_count=molecule_count,
+            center_of_mass_motion_interval=config.center_of_mass_motion_interval,
+        )
+        proposal_history = deque(
+            restored_proposal_history,
+            maxlen=history_cap,
+        )
+        del restored_proposal_history
+        if barostat_state is not None and barostat_state.get(
+            "final_pme_plan_fingerprints", []
+        ) != list(_pme_plan_fingerprints(current_terms)):
+            msg = "barostat checkpoint PME plan does not match the restored cell and force terms"
+            raise ValueError(msg)
+        initial_volume = _cell_volume_float64(cell)
+
     boundary_forces: mx.array | None = None
     if _resume_forces is not None:
-        if barostat_state is None:
+        if barostat_state is None and segment_carry is None:
             raise ValueError("NPT checkpoint forces require restored barostat state")
         if _resume_forces.shape != initial_positions_shape or not np.all(
             np.isfinite(_resume_forces)
         ):
             raise ValueError("NPT checkpoint forces must be finite and match positions")
         boundary_forces = as_mx_array(_resume_forces)
-    boundary_constraint_error: mx.array | None = None
-    boundary_term_names: tuple[str, ...] | None = None
-    live_prepared_pipeline: _PreparedForcePipeline | None = None
+    elif segment_carry is not None and segment_carry.boundary_forces is not None:
+        boundary_forces = segment_carry.boundary_forces
+    boundary_constraint_error: mx.array | None = (
+        None if segment_carry is None else segment_carry.boundary_constraint_error
+    )
+    boundary_term_names: tuple[str, ...] | None = (
+        None if segment_carry is None else segment_carry.boundary_term_names
+    )
+    live_prepared_pipeline: _PreparedForcePipeline | None = (
+        None if segment_carry is None else segment_carry.prepared_force_pipeline
+    )
+    live_langevin_block_executor: _LangevinBlockExecutor | None = (
+        None if segment_carry is None else segment_carry.langevin_block_executor
+    )
+    live_langevin_block_signature: tuple[Any, ...] | None = (
+        None if segment_carry is None else segment_carry.langevin_block_signature
+    )
+    last_diag_step: int | None = (
+        None if segment_carry is None else segment_carry.last_diagnostic_step
+    )
 
     while accumulator.segment_count == 0 or current_step < end_step:
         is_first_segment = accumulator.segment_count == 0
@@ -5155,6 +5429,11 @@ def simulate_npt(
         is_final_segment = segment_end == end_step
         should_attempt = (
             segment_steps > 0 and segment_end == next_barostat_step and segment_end <= end_step
+        )
+        sub_record_initial_frame = record_initial_frame and is_first_segment
+        sub_record_final_frame_always = record_final_frame_always and is_final_segment
+        sub_resumed_boundary = is_first_segment and (
+            resumed_boundary or barostat_state is not None
         )
         segment_config = replace(
             config,
@@ -5169,9 +5448,33 @@ def simulate_npt(
                 rng_step_offset=base_rng_offset + (current_step - config.initial_step),
             )
         buffered_events: list[ReporterEvent] | None = [] if reporters_tuple else None
-        segment_carry = _NVTSegmentCarry(
+
+        def _route_npt_event(
+            event: ReporterEvent,
+            *,
+            _defer: bool = should_attempt,
+            _end_step: int = segment_end,
+            _pending: list[ReporterEvent] | None = buffered_events,
+        ) -> None:
+            nonlocal call_emitted_sample_count
+            if _defer and event.step == _end_step:
+                assert _pending is not None
+                _pending.append(event)
+                return
+            if event.step <= last_forwarded_step_by_type.get(event.event_type, -1):
+                return
+            last_forwarded_step_by_type[event.event_type] = event.step
+            if event.event_type == "sample":
+                call_emitted_sample_count += 1
+            forwarded = replace(event, ensemble="npt")
+            for reporter in reporters_tuple:
+                reporter(forwarded)
+
+        nvt_segment_carry = _NVTSegmentCarry(
             prng_key=live_prng_key,
             prepared_force_pipeline=live_prepared_pipeline,
+            langevin_block_executor=live_langevin_block_executor,
+            langevin_block_signature=live_langevin_block_signature,
         )
         segment = _simulate_nvt(
             current_positions,
@@ -5183,24 +5486,28 @@ def simulate_npt(
             config=segment_config,
             thermostat=active_thermostat,
             constraints=constraints,
-            reporters=(None if buffered_events is None else buffered_events.append),
+            reporters=(None if buffered_events is None else _route_npt_event),
             initial_forces=boundary_forces,
             initial_constraint_error=boundary_constraint_error,
-            resumed_boundary=is_first_segment and barostat_state is not None,
+            resumed_boundary=sub_resumed_boundary,
             defer_final_diagnostics=should_attempt,
             capture_boundary_energy=(
                 should_attempt and isinstance(barostat, MonteCarloBarostat)
             ),
             molecule_ids=molecule_labels,
             barostat_topology=barostat_topology,
-            record_initial_frame=is_first_segment,
-            record_final_frame_always=is_final_segment,
+            record_initial_frame=sub_record_initial_frame,
+            record_final_frame_always=sub_record_final_frame_always,
             boundary_energy_term_names=boundary_term_names,
-            segment_carry=segment_carry,
+            segment_carry=nvt_segment_carry,
         )
-        live_prng_key = segment_carry.prng_key
-        live_prepared_pipeline = segment_carry.prepared_force_pipeline
-        if boundary_term_names is None:
+        live_prng_key = nvt_segment_carry.prng_key
+        live_prepared_pipeline = nvt_segment_carry.prepared_force_pipeline
+        live_langevin_block_executor = nvt_segment_carry.langevin_block_executor
+        live_langevin_block_signature = nvt_segment_carry.langevin_block_signature
+        if nvt_segment_carry.last_diagnostic_step is not None:
+            last_diag_step = int(nvt_segment_carry.last_diagnostic_step)
+        if boundary_term_names is None and segment.potential_energy_by_term:
             boundary_term_names = tuple(segment.potential_energy_by_term.keys())
         segment_source_cell = current_cell
         proposal: BarostatProposal | None = None
@@ -5245,7 +5552,7 @@ def simulate_npt(
                     segment.final_state,
                     current_terms,
                     current_cell,
-                    current_energy=segment_carry.boundary_potential_energy,
+                    current_energy=nvt_segment_carry.boundary_potential_energy,
                     barostat=barostat,
                     rng=barostat_rng,
                     volume_step=proposal_volume_step,
@@ -5264,7 +5571,8 @@ def simulate_npt(
                 )
             else:
                 buffered_has_boundary_sample = (
-                    final_state.step % segment_config.sample_interval == 0 or is_final_segment
+                    final_state.step % segment_config.sample_interval == 0
+                    or sub_record_final_frame_always
                 )
             boundary_has_sample = buffered_has_boundary_sample or (
                 segment.sampled_steps.shape[0] > 0
@@ -5337,7 +5645,7 @@ def simulate_npt(
             )
         else:
             final_state = segment.final_state
-            boundary_constraint_error = segment_carry.boundary_constraint_error
+            boundary_constraint_error = nvt_segment_carry.boundary_constraint_error
         sampled_frame_count = int(segment.sampled_positions.shape[0])
         segment_cells: mx.array | None = None
         if sampled_frame_count > 0:
@@ -5355,7 +5663,7 @@ def simulate_npt(
         boundary_forces = final_state.forces
 
         if buffered_events is not None:
-            emitted_sample_count += _forward_npt_segment_events(
+            call_emitted_sample_count += _forward_npt_segment_events(
                 buffered_events,
                 reporters_tuple,
                 segment=segment,
@@ -5363,12 +5671,12 @@ def simulate_npt(
                 last_forwarded_step_by_type=last_forwarded_step_by_type,
             )
         else:
-            emitted_sample_count += _segment_sampled_frame_count(
+            call_emitted_sample_count += _segment_sampled_frame_count(
                 current_step,
                 segment_end,
                 sample_interval=segment_config.sample_interval,
-                is_first_segment=is_first_segment,
-                is_final_segment=is_final_segment,
+                is_first_segment=sub_record_initial_frame,
+                is_final_segment=sub_record_final_frame_always,
             )
         if should_attempt and proposal_record is not None:
             _notify_barostat_reporters(
@@ -5421,6 +5729,7 @@ def simulate_npt(
             - cell_matrix[:, 1, 1] * cell_matrix[:, 2, 0]
         )
     )
+    total_emitted_sample_count = prior_emitted_sample_count + call_emitted_sample_count
     proposal_history_list = list(proposal_history)
     dropped_count = attempts - len(proposal_history_list)
     emitted_history_mode = history_mode
@@ -5440,16 +5749,57 @@ def simulate_npt(
         # Resuming a zero-cap checkpoint with zero new attempts leaves no retained
         # records, so keep cap zero to satisfy bounded checkpoint validation.
         emitted_history_cap = 0
+
+    if segment_carry is not None:
+        if live_prng_key is not None:
+            mx.eval(live_prng_key)
+        prior_cell_cursor = int(segment_carry.cell_history_cursor)
+        if record_initial_frame:
+            new_cell_cursor = prior_cell_cursor + max(call_emitted_sample_count - 1, 0)
+        else:
+            new_cell_cursor = prior_cell_cursor + call_emitted_sample_count
+        segment_carry.prng_key = live_prng_key
+        segment_carry.rng_step_offset = (
+            None
+            if not isinstance(thermostat, LangevinThermostat)
+            else int(base_rng_offset) + int(config.steps)
+        )
+        segment_carry.barostat_rng = barostat_rng
+        segment_carry.next_barostat_step = int(next_barostat_step)
+        segment_carry.attempts = int(attempts)
+        segment_carry.accepted_count = int(accepted_count)
+        segment_carry.proposal_volume_step = float(proposal_volume_step)
+        segment_carry.proposal_volume_steps = dict(proposal_volume_steps)
+        segment_carry.axis_attempts = dict(axis_attempts)
+        segment_carry.axis_accepted = dict(axis_accepted)
+        segment_carry.adaptation_attempts = dict(adaptation_attempts)
+        segment_carry.adaptation_accepted = dict(adaptation_accepted)
+        segment_carry.proposal_history = proposal_history
+        segment_carry.proposal_history_mode = emitted_history_mode
+        segment_carry.proposal_history_max_entries = emitted_history_cap
+        segment_carry.prepared_force_pipeline = live_prepared_pipeline
+        segment_carry.langevin_block_executor = live_langevin_block_executor
+        segment_carry.langevin_block_signature = live_langevin_block_signature
+        segment_carry.boundary_forces = boundary_forces
+        segment_carry.boundary_constraint_error = boundary_constraint_error
+        segment_carry.boundary_term_names = boundary_term_names
+        segment_carry.barostat_topology = barostat_topology
+        segment_carry.cell_history_cursor = int(new_cell_cursor)
+        segment_carry.last_diagnostic_step = last_diag_step
+        segment_carry.emitted_sample_count = int(total_emitted_sample_count)
+        segment_carry.initial_volume = float(initial_volume)
+        segment_carry.barostat_state_initialized = True
+
     barostat_metadata = _barostat_metadata(barostat)
     barostat_metadata.update(
         {
             "attempts": attempts,
             "accepted": accepted_count,
             "target_pressure": barostat.pressure,
-            "initial_volume": _cell_volume_float64(cell),
+            "initial_volume": initial_volume,
             "final_volume": _cell_volume_float64(current_cell),
             "molecule_count": molecule_count,
-            "sampled_frame_count": emitted_sample_count,
+            "sampled_frame_count": total_emitted_sample_count,
             "proposal_volume_step": proposal_volume_step,
             "proposal_volume_steps": proposal_volume_steps,
             "axis_attempts": axis_attempts,
@@ -5554,9 +5904,15 @@ class _NPTSegmentAccumulator:
         "constraint_max_error",
     )
 
-    def __init__(self, *, cell_dtype: mx.Dtype | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        cell_dtype: mx.Dtype | None = None,
+        retain_diagnostics: bool = True,
+    ) -> None:
         self.segment_count: int = 0
         self._cell_dtype: mx.Dtype | None = cell_dtype
+        self._retain_diagnostics = bool(retain_diagnostics)
         self._term_names: tuple[str, ...] = ()
         self._sampled_positions_chunks: list[mx.array] = []
         self._sampled_velocities_chunks: list[mx.array] = []
@@ -5637,22 +5993,69 @@ class _NPTSegmentAccumulator:
                 self._cell_history_chunks.append(segment_cells)
 
         if int(segment.diagnostic_steps.shape[0]) > 0:
-            self._diagnostic_steps_chunks.append(segment.diagnostic_steps)
-            self._diagnostic_time_chunks.append(segment.diagnostic_time)
-            self._potential_energy_chunks.append(segment.potential_energy)
-            self._kinetic_energy_chunks.append(segment.kinetic_energy)
+            retain_diag = self._retain_diagnostics
+            _record_diagnostic_value(
+                self._diagnostic_steps_chunks,
+                segment.diagnostic_steps,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._diagnostic_time_chunks,
+                segment.diagnostic_time,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._potential_energy_chunks,
+                segment.potential_energy,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._kinetic_energy_chunks,
+                segment.kinetic_energy,
+                retain=retain_diag,
+            )
             for name in self._term_names:
                 if name in segment.potential_energy_by_term:
-                    self._potential_energy_by_term_chunks[name].append(
-                        segment.potential_energy_by_term[name]
+                    _record_diagnostic_value(
+                        self._potential_energy_by_term_chunks[name],
+                        segment.potential_energy_by_term[name],
+                        retain=retain_diag,
                     )
-            self._temperature_chunks.append(segment.temperature)
-            self._virial_tensor_chunks.append(segment.virial_tensor)
-            self._pressure_tensor_chunks.append(segment.pressure_tensor)
-            self._pressure_chunks.append(segment.pressure)
-            self._pair_count_chunks.append(segment.pair_count)
-            self._rebuild_count_chunks.append(segment.rebuild_count)
-            self._constraint_max_error_chunks.append(segment.constraint_max_error)
+            _record_diagnostic_value(
+                self._temperature_chunks,
+                segment.temperature,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._virial_tensor_chunks,
+                segment.virial_tensor,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._pressure_tensor_chunks,
+                segment.pressure_tensor,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._pressure_chunks,
+                segment.pressure,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._pair_count_chunks,
+                segment.pair_count,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._rebuild_count_chunks,
+                segment.rebuild_count,
+                retain=retain_diag,
+            )
+            _record_diagnostic_value(
+                self._constraint_max_error_chunks,
+                segment.constraint_max_error,
+                retain=retain_diag,
+            )
 
     def _concat_or_empty(self, chunks: list[mx.array], field_name: str) -> mx.array:
         if len(chunks) == 1:

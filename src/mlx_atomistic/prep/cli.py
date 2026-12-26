@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,10 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.artifacts import artifact_readiness_report
+from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
+    ScalarLogReporter,
+    SimulationCheckpoint,
     StreamingDCDReporter,
     load_npz_trajectory,
     load_simulation_checkpoint,
@@ -25,12 +28,10 @@ from mlx_atomistic.io import (
 from mlx_atomistic.md import (
     LangevinThermostat,
     MonteCarloBarostat,
-    ReporterEvent,
     simulate_npt,
     simulate_nvt,
 )
 from mlx_atomistic.minimize import minimize_energy
-from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.builder import (
     DEFAULT_FORCEFIELD_FILES,
     XMLForceField,
@@ -51,8 +52,11 @@ from mlx_atomistic.prep.io import (
     write_view_pdb,
 )
 from mlx_atomistic.prep.runner import (
+    _preflight_trajectory_outputs,
     _pressure_atm_to_internal,
+    _production_neighbor_manager,
     _protected_prepared_inputs,
+    _resolve_run_neighbor_skin,
     _validate_output_paths,
     build_mlx_simulation_bundle,
     run_mlx,
@@ -111,78 +115,24 @@ class StagedProtocolConfig:
     require_production: bool = True
 
 
-class _CSVThermoReporter:
-    """Lightweight CSV scalar reporter for CLI staged runs."""
+@dataclass(frozen=True)
+class StagedProtocolResult:
+    """In-memory result returned by `run_staged_protocol`.
 
-    FIELDS = (
-        "stage",
-        "step",
-        "time",
-        "ensemble",
-        "potential_energy",
-        "kinetic_energy",
-        "total_energy",
-        "temperature",
-        "pressure",
-        "volume",
-        "constraint_max_error",
-    )
+    Args:
+        summary: JSON-serializable summary of completed stages and explicit
+            output paths.
+        production_result: Final production simulation result object.
+        final_prepared: Updated `PreparedSystem` snapshot with final production
+            positions, velocities, and periodic cell.
+        checkpoint: Optional in-memory `SimulationCheckpoint` captured at the
+            end of production.
+    """
 
-    def __init__(self, path: Path, *, flush_interval: int = 1) -> None:
-        if flush_interval < 1:
-            msg = "flush_interval must be a positive integer"
-            raise ValueError(msg)
-        self._path = path
-        self._stage = "production"
-        self._flush_interval = int(flush_interval)
-        self._record_count = 0
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self._path.open("w", encoding="utf-8", newline="")
-        self._writer = csv.DictWriter(self._handle, fieldnames=list(self.FIELDS))
-        self._writer.writeheader()
-        self._handle.flush()
-
-    def set_stage(self, stage: str) -> None:
-        self._stage = stage
-
-    def __call__(self, event: ReporterEvent) -> None:
-        if event.event_type != "diagnostic":
-            return
-
-        def _val(item: Any) -> float | None:
-            if item is None:
-                return None
-            arr = np.asarray(item)
-            return float(arr.item()) if arr.shape == () else None
-
-        volume = None if event.cell is None else _val(event.cell.volume)
-        self._writer.writerow(
-            {
-                "stage": self._stage,
-                "step": int(event.step),
-                "time": float(event.time),
-                "ensemble": str(event.ensemble),
-                "potential_energy": _val(event.potential_energy),
-                "kinetic_energy": _val(event.kinetic_energy),
-                "total_energy": _val(event.total_energy),
-                "temperature": _val(event.temperature),
-                "pressure": _val(event.pressure),
-                "volume": volume,
-                "constraint_max_error": _val(event.constraint_max_error),
-            }
-        )
-        self._record_count += 1
-        if self._record_count % self._flush_interval == 0:
-            self._handle.flush()
-
-    def flush(self) -> None:
-        self._handle.flush()
-
-    def close(self) -> None:
-        try:
-            self._handle.flush()
-        finally:
-            self._handle.close()
+    summary: dict[str, Any]
+    production_result: Any
+    final_prepared: PreparedSystem
+    checkpoint: SimulationCheckpoint | None = None
 
 
 def _parse_variant_spec(spec: str) -> tuple[tuple[str, int] | tuple[str, int, str], str]:
@@ -216,107 +166,81 @@ def _select_device(device: str | None) -> None:
         raise ValueError(msg)
 
 
-def _build_stage_neighbor_manager(
+def _cell_from_prepared(prepared: PreparedSystem) -> Cell | None:
+    if prepared.cell_matrix.size == 9:
+        return Cell(prepared.cell_matrix)
+    if prepared.cell_lengths.size == 3:
+        return Cell.orthorhombic(prepared.cell_lengths.tolist())
+    return None
+
+
+def _stage_neighbor_manager(
     bundle: Any,
     *,
+    require_production: bool,
     fixed_cell: bool = True,
-) -> NeighborListManager | None:
-    if bundle.system.cell is None:
-        return None
-    cutoffs = [
-        float(term.cutoff)
-        for term in bundle.force_terms
-        if getattr(term, "cutoff", None) is not None
-    ]
-    if not cutoffs:
-        return None
-    cutoff = cutoffs[0]
-    single_cutoff = all(np.isclose(value, cutoff, rtol=1e-6, atol=1e-7) for value in cutoffs[1:])
-    if not single_cutoff:
-        cutoff = max(cutoffs)
-    skin = 3.5 if cutoff >= 10.0 else 2.0
-    if not bundle.system.cell.is_orthorhombic:
-        return NeighborListManager(
-            bundle.system.cell,
-            cutoff=cutoff,
-            skin=skin,
-            backend="periodic_cell_list",
-        )
-    pme_terms = [
-        t for t in bundle.force_terms if getattr(t, "electrostatics", None) == "pme"
-    ]
-    pme_term = pme_terms[0] if len(pme_terms) == 1 else None
-    is_gpu = "gpu" in str(mx.default_device()).lower()
-    min_box = float(np.min(np.asarray(bundle.system.cell.lengths, dtype=np.float32)))
-    box_margin = 1.0 if fixed_cell else 1.10
-    n_atoms = int(bundle.system.positions.shape[0])
-    if (
-        is_gpu
-        and single_cutoff
-        and pme_term is not None
-        and getattr(pme_term, "pme_plan", None) is not None
-        and n_atoms >= 2_000
-        and 6.0 <= cutoff <= 15.0
-        and 2.0 * (cutoff + skin) * box_margin < min_box - 1.0e-4
-        and getattr(pme_term, "_aligned_lj_exclusion_pairs", None) is not None
-        and getattr(pme_term, "_aligned_lj_one_four_pairs", None) is not None
-        and int(getattr(getattr(pme_term, "topology", None), "n_atoms", 0)) == n_atoms
-        and int(getattr(pme_term, "nbfix_pairs", np.empty((0, 2))).shape[0]) == 0
-    ):
-        return NeighborListManager(
-            bundle.system.cell,
-            cutoff=cutoff,
-            skin=skin,
-            backend="mlx_interaction32",
-            displacement_check_backend="mlx_scalar",
-            interaction32_exclusion_pairs=pme_term._aligned_lj_exclusion_pairs,
-            interaction32_one_four_pairs=pme_term._aligned_lj_one_four_pairs,
-        )
-    return NeighborListManager(
-        bundle.system.cell,
-        cutoff=cutoff,
-        skin=skin,
-        backend="mlx_cell_pairs",
+):
+    return _production_neighbor_manager(
+        bundle.system,
+        bundle.force_terms,
+        require_production=require_production,
+        fixed_cell=fixed_cell,
+        neighbor_skin=_resolve_run_neighbor_skin(None, bundle.force_terms),
     )
 
 
 def run_staged_protocol(
-    prepared_dir: str | Path,
+    prepared: str | Path | PreparedSystem,
     *,
     config: StagedProtocolConfig,
-    out_dir: str | Path,
+    npz_out: str | Path | None = None,
     dcd_out: str | Path | None = None,
     thermo_log_out: str | Path | None = None,
     checkpoint_out: str | Path | None = None,
-    save_npz: bool = True,
-    save_equilibrated_prepared: bool = True,
+    topology_out: str | Path | None = None,
+    equilibrated_out: str | Path | None = None,
+    summary_out: str | Path | None = None,
+    retain_sampled_frames: bool | None = None,
+    retain_diagnostics: bool | None = None,
+    max_trajectory_bytes: int | None = None,
     dcd_flush_interval: int = 32,
     log_flush_interval: int = 32,
-) -> dict[str, Any]:
+) -> StagedProtocolResult:
     """Execute a staged minimize, heat, equilibrate, and production MD workflow.
 
+    Runs completely in memory with zero filesystem writes unless explicit output
+    paths are supplied.
+
     Args:
-        prepared_dir: Directory containing ``prepared_system.json`` and
-            ``prepared_system.npz``.
+        prepared: Prepared system directory, JSON file, or in-memory
+            `PreparedSystem`.
         config: Staged protocol parameters.
-        out_dir: Output directory for stage summaries, trajectory, and ``view.pdb``.
+        npz_out: Optional path for writing the production ``.npz`` trajectory.
         dcd_out: Optional path for streamed production DCD coordinates.
-            Defaults to ``<out_dir>/production.dcd``.
-        thermo_log_out: Optional path for CSV scalar thermodynamic log.
-            Defaults to ``<out_dir>/thermo.csv``.
-        checkpoint_out: Optional path for saving the final production checkpoint.
-        save_npz: Write ``<out_dir>/production.npz`` when ``True``. Defaults to
-            ``True``.
-        save_equilibrated_prepared: Persist the intermediate
-            ``<out_dir>/equilibrated_prepared`` directory between equilibration
-            and production when ``True``. Defaults to ``True``.
+        thermo_log_out: Optional path for streamed CSV/JSONL scalar
+            thermodynamic logs across stages.
+        checkpoint_out: Optional path for saving the final production
+            checkpoint.
+        topology_out: Optional path for writing a ``view.pdb`` topology
+            snapshot.
+        equilibrated_out: Optional directory for a copy of the equilibrated
+            `PreparedSystem`. Production always uses the live in-memory object.
+        summary_out: Optional path for writing the JSON stage summary.
+        retain_sampled_frames: Retain production frames in memory. Defaults to
+            ``True`` when ``npz_out`` is given and ``False`` otherwise.
+        retain_diagnostics: Retain full production diagnostic histories in
+            memory. Defaults to ``True`` when ``npz_out`` or retained frames are
+            requested, and ``False`` otherwise.
+        max_trajectory_bytes: Optional upper byte budget checked before running
+            when ``npz_out`` or ``dcd_out`` is requested.
         dcd_flush_interval: Frame cadence for updating DCD headers and flushing
             streamed coordinates. Defaults to ``32``.
-        log_flush_interval: Record cadence for flushing the CSV thermodynamic
-            log. Defaults to ``32``.
+        log_flush_interval: Record cadence for flushing the scalar
+            thermodynamic log. Defaults to ``32``.
 
     Returns:
-        Summary dictionary describing every completed stage and output artifact.
+        `StagedProtocolResult` containing the stage summary, production result,
+        updated `PreparedSystem`, and live in-memory checkpoint.
     """
 
     ensemble = config.ensemble.strip().lower()
@@ -336,34 +260,49 @@ def run_staged_protocol(
         msg = "log_flush_interval must be positive"
         raise ValueError(msg)
 
-    prepared_path = Path(prepared_dir)
-    prepared = load_prepared_system(prepared_path)
-    if ensemble == "npt" and prepared.cell_lengths.size != 3:
+    effective_retain_frames = (
+        (npz_out is not None) if retain_sampled_frames is None else bool(retain_sampled_frames)
+    )
+    effective_retain_diagnostics = (
+        (npz_out is not None or effective_retain_frames)
+        if retain_diagnostics is None
+        else bool(retain_diagnostics)
+    )
+    if npz_out is not None and not effective_retain_frames:
+        msg = "npz_out requires retain_sampled_frames=True"
+        raise ValueError(msg)
+
+    if isinstance(prepared, (str, Path)):
+        prepared_path: Path | None = Path(prepared)
+        prepared_system = load_prepared_system(prepared_path)
+    else:
+        prepared_path = None
+        prepared_system = prepared
+
+    has_cell = prepared_system.cell_lengths.size == 3 or prepared_system.cell_matrix.size == 9
+    if ensemble == "npt" and not has_cell:
         msg = "NPT ensemble requires a periodic system with a 3D unit cell"
         raise ValueError(msg)
 
-    target_dir = Path(out_dir)
-    input_base = prepared_path.parent if prepared_path.is_file() else prepared_path
-    view_pdb = target_dir / "view.pdb"
-    dcd_path = target_dir / "production.dcd" if dcd_out is None else Path(dcd_out)
-    log_path = target_dir / "thermo.csv" if thermo_log_out is None else Path(thermo_log_out)
-    prod_npz_path = (target_dir / "production.npz") if save_npz else None
-    summary_path = target_dir / "staged_run_summary.json"
+    input_base = (
+        (prepared_path.parent if prepared_path.is_file() else prepared_path)
+        if prepared_path is not None
+        else None
+    )
+    eq_dir = None if equilibrated_out is None else Path(equilibrated_out)
     staged_outputs: dict[str, str | Path | None] = {
-        "view_pdb": view_pdb,
-        "dcd_out": dcd_path,
-        "thermo_log_out": log_path,
-        "out": prod_npz_path,
+        "topology_out": topology_out,
+        "dcd_out": dcd_out,
+        "thermo_log_out": thermo_log_out,
+        "npz_out": npz_out,
         "checkpoint_out": checkpoint_out,
-        "staged_run_summary": summary_path,
+        "summary_out": summary_out,
     }
-    staged_reserved_dirs: dict[str, str | Path | None] = {
-        "prepared_dir": input_base,
-        "out_dir": target_dir,
-    }
-    if save_equilibrated_prepared:
-        eq_dir = target_dir / "equilibrated_prepared"
-        staged_reserved_dirs["equilibrated_prepared_dir"] = eq_dir
+    staged_reserved_dirs: dict[str, str | Path | None] = {}
+    if input_base is not None:
+        staged_reserved_dirs["prepared_dir"] = input_base
+    if eq_dir is not None:
+        staged_reserved_dirs["equilibrated_out"] = eq_dir
         staged_outputs["equilibrated_prepared_json"] = eq_dir / JSON_NAME
         staged_outputs["equilibrated_prepared_npz"] = eq_dir / NPZ_NAME
     _validate_output_paths(
@@ -371,17 +310,42 @@ def run_staged_protocol(
         protected_inputs=_protected_prepared_inputs(
             prepared_path,
             base_dir=input_base,
-            metadata=prepared.metadata.to_json_dict(),
+            metadata=prepared_system.metadata.to_json_dict(),
         ),
-        reserved_dirs=staged_reserved_dirs,
+        reserved_dirs=staged_reserved_dirs or None,
     )
+    npz_budget = None
+    if max_trajectory_bytes is not None and (npz_out is not None or dcd_out is not None):
+        npz_budget = _preflight_trajectory_outputs(
+            max_trajectory_bytes=max_trajectory_bytes,
+            n_atoms=prepared_system.atom_count,
+            start_step=0,
+            steps=config.production_steps,
+            sample_interval=config.sample_interval,
+            has_cell=has_cell,
+            dcd_requested=dcd_out is not None,
+            npz_requested=npz_out is not None,
+        )
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-    write_view_pdb(view_pdb, prepared)
-    thermo_reporter = _CSVThermoReporter(log_path, flush_interval=log_flush_interval)
+    if topology_out is not None:
+        topology_path = Path(topology_out)
+        topology_path.parent.mkdir(parents=True, exist_ok=True)
+        write_view_pdb(topology_path, prepared_system)
+
+    thermo_reporter: ScalarLogReporter | None = (
+        ScalarLogReporter(
+            thermo_log_out,
+            flush_interval=log_flush_interval,
+            include_stage=True,
+        )
+        if thermo_log_out is not None
+        else None
+    )
+    stage_reporters = None if thermo_reporter is None else (thermo_reporter,)
 
     stages_summary: list[dict[str, Any]] = []
-    current_prepared = prepared
+    current_prepared = prepared_system
+    captured_outputs: dict[str, Any] = {}
     try:
         # Stage 1: energy minimization.
         if config.minimize_steps > 0:
@@ -390,7 +354,11 @@ def run_staged_protocol(
                 require_production=config.require_production,
                 restraint_k=config.restraint_k,
             )
-            nbr = _build_stage_neighbor_manager(bundle)
+            nbr = _stage_neighbor_manager(
+                bundle,
+                require_production=config.require_production,
+                fixed_cell=True,
+            )
             min_res = minimize_energy(
                 bundle.system.positions,
                 bundle.force_terms,
@@ -435,11 +403,16 @@ def run_staged_protocol(
                 require_production=config.require_production,
                 restraint_k=config.restraint_k,
             )
-            nbr = _build_stage_neighbor_manager(bundle)
+            nbr = _stage_neighbor_manager(
+                bundle,
+                require_production=config.require_production,
+                fixed_cell=True,
+            )
             pos = bundle.system.positions
             vel = mx.zeros_like(pos)
             for idx, ramp_temp in enumerate(temps):
-                thermo_reporter.set_stage(f"heat_{idx + 1}")
+                if thermo_reporter is not None:
+                    thermo_reporter.set_stage(f"heat_{idx + 1}")
                 ramp_steps = (
                     config.heat_steps - steps_per_ramp * (n_ramps - 1)
                     if idx == n_ramps - 1
@@ -452,6 +425,7 @@ def run_staged_protocol(
                     diagnostic_interval=max(1, min(config.diagnostic_interval, ramp_steps)),
                     pressure_diagnostics=False,
                     retain_sampled_frames=False,
+                    retain_diagnostics=False,
                 )
                 heat_res = simulate_nvt(
                     pos,
@@ -467,7 +441,7 @@ def run_staged_protocol(
                         seed=config.seed + idx + 1,
                     ),
                     constraints=bundle.constraints,
-                    reporters=(thermo_reporter,),
+                    reporters=stage_reporters,
                 )
                 pos = heat_res.final_state.positions
                 vel = heat_res.final_state.velocities
@@ -505,8 +479,13 @@ def run_staged_protocol(
                     restraint_k=stage_k,
                 )
                 use_npt_stage = ensemble == "npt" and bundle.system.cell is not None
-                nbr = _build_stage_neighbor_manager(bundle, fixed_cell=not use_npt_stage)
-                thermo_reporter.set_stage(f"equil_{idx + 1}")
+                nbr = _stage_neighbor_manager(
+                    bundle,
+                    require_production=config.require_production,
+                    fixed_cell=not use_npt_stage,
+                )
+                if thermo_reporter is not None:
+                    thermo_reporter.set_stage(f"equil_{idx + 1}")
                 vel_in = (
                     mx.array(current_velocities, dtype=mx.float32)
                     if current_velocities is not None
@@ -519,6 +498,7 @@ def run_staged_protocol(
                     diagnostic_interval=max(1, min(config.diagnostic_interval, eq_steps)),
                     pressure_diagnostics=False,
                     retain_sampled_frames=False,
+                    retain_diagnostics=False,
                 )
                 if use_npt_stage:
                     pressure_internal = _pressure_atm_to_internal(
@@ -547,17 +527,20 @@ def run_staged_protocol(
                         ),
                         constraints=bundle.constraints,
                         molecule_ids=bundle.system.molecule_ids,
-                        reporters=(thermo_reporter,),
+                        reporters=stage_reporters,
                     )
                     eq_pos = np.asarray(eq_res.final_state.positions, dtype=np.float32)
-                    current_velocities = np.asarray(eq_res.final_state.velocities, dtype=np.float32)
+                    current_velocities = np.asarray(
+                        eq_res.final_state.velocities, dtype=np.float32
+                    )
+                    final_matrix = np.asarray(eq_res.final_cell.matrix, dtype=np.float32)
                     final_lengths = np.asarray(eq_res.final_cell.lengths, dtype=np.float32)
                     current_prepared = replace(
                         current_prepared,
                         positions=eq_pos,
                         velocities=current_velocities,
                         cell_lengths=final_lengths,
-                        cell_matrix=np.diag(final_lengths).astype(np.float32),
+                        cell_matrix=final_matrix,
                     )
                 else:
                     eq_res = simulate_nvt(
@@ -574,10 +557,12 @@ def run_staged_protocol(
                             seed=config.seed + 100 + idx,
                         ),
                         constraints=bundle.constraints,
-                        reporters=(thermo_reporter,),
+                        reporters=stage_reporters,
                     )
                     eq_pos = np.asarray(eq_res.final_state.positions, dtype=np.float32)
-                    current_velocities = np.asarray(eq_res.final_state.velocities, dtype=np.float32)
+                    current_velocities = np.asarray(
+                        eq_res.final_state.velocities, dtype=np.float32
+                    )
                     current_prepared = replace(
                         current_prepared,
                         positions=eq_pos,
@@ -592,15 +577,10 @@ def run_staged_protocol(
                 }
             )
 
-        # Stage 4: unrestrained production with streaming DCD.
-        prod_dir: Path | None = None
-        prod_input: Path | PreparedSystem
-        if save_equilibrated_prepared:
-            prod_dir = target_dir / "equilibrated_prepared"
-            save_prepared_system(current_prepared, prod_dir)
-            prod_input = prod_dir
-        else:
-            prod_input = current_prepared
+        # Stage 4: unrestrained production with optional streaming sinks.
+        if eq_dir is not None:
+            save_prepared_system(current_prepared, eq_dir)
+        prod_cell = _cell_from_prepared(current_prepared)
         protocol_overrides = (
             {
                 "ensemble": "NPT",
@@ -608,28 +588,34 @@ def run_staged_protocol(
                 "barostat": config.barostat_mode,
                 "npt_barostat": True,
             }
-            if ensemble == "npt" and current_prepared.cell_lengths.size == 3
+            if ensemble == "npt" and prod_cell is not None
             else None
         )
-        thermo_reporter.set_stage("production")
-        prod_cell = None
-        if current_prepared.cell_lengths.size == 3:
-            from mlx_atomistic.core import Cell
-
-            prod_cell = Cell.orthorhombic(current_prepared.cell_lengths.tolist())
-        with StreamingDCDReporter(
-            dcd_path,
-            dt=config.dt,
-            cell=prod_cell,
-            flush_interval=dcd_flush_interval,
-            n_atoms=current_prepared.atom_count,
-            nsavc=config.sample_interval,
-        ) as dcd_reporter:
+        if thermo_reporter is not None:
+            thermo_reporter.set_stage("production")
+        with ExitStack() as stack:
+            prod_reporters: list[Any] = []
+            dcd_reporter: StreamingDCDReporter | None = None
+            if dcd_out is not None:
+                dcd_reporter = stack.enter_context(
+                    StreamingDCDReporter(
+                        dcd_out,
+                        dt=config.dt,
+                        cell=prod_cell,
+                        flush_interval=dcd_flush_interval,
+                        n_atoms=current_prepared.atom_count,
+                        nsavc=config.sample_interval,
+                    )
+                )
+                prod_reporters.append(dcd_reporter)
+            if thermo_reporter is not None:
+                prod_reporters.append(thermo_reporter)
             prod_res = run_mlx(
-                prod_input,
-                out=prod_npz_path,
-                save_npz=save_npz,
-                retain_sampled_frames=save_npz,
+                current_prepared,
+                out=npz_out,
+                max_trajectory_bytes=npz_budget,
+                retain_sampled_frames=effective_retain_frames,
+                retain_diagnostics=effective_retain_diagnostics,
                 steps=config.production_steps,
                 sample_interval=config.sample_interval,
                 diagnostic_interval=config.diagnostic_interval,
@@ -645,10 +631,11 @@ def run_staged_protocol(
                 minimize_steps=0,
                 equilibration_steps=0,
                 protocol_overrides=protocol_overrides,
-                reporters=(dcd_reporter, thermo_reporter),
+                reporters=tuple(prod_reporters) if prod_reporters else None,
                 checkpoint_out=checkpoint_out,
+                _capture_outputs=captured_outputs,
             )
-            prod_frames = dcd_reporter.frame_count
+            prod_frames = 0 if dcd_reporter is None else int(dcd_reporter.frame_count)
         final_step = int(prod_res.final_state.step)
         stages_summary.append(
             {
@@ -656,28 +643,46 @@ def run_staged_protocol(
                 "steps": int(config.production_steps),
                 "ensemble": ensemble,
                 "final_step": final_step,
-                "dcd_frames": int(prod_frames),
+                "dcd_frames": prod_frames,
             }
         )
+        final_cell = getattr(prod_res, "final_cell", None)
+        final_prepared_kwargs: dict[str, Any] = {
+            "positions": np.asarray(prod_res.final_state.positions, dtype=np.float32),
+            "velocities": np.asarray(prod_res.final_state.velocities, dtype=np.float32),
+        }
+        if final_cell is not None:
+            final_prepared_kwargs["cell_lengths"] = np.asarray(final_cell.lengths, dtype=np.float32)
+            final_prepared_kwargs["cell_matrix"] = np.asarray(final_cell.matrix, dtype=np.float32)
+        final_prepared = replace(current_prepared, **final_prepared_kwargs)
     finally:
-        thermo_reporter.close()
+        if thermo_reporter is not None:
+            thermo_reporter.close()
 
     summary = {
-        "prepared_dir": str(prepared_path),
-        "out_dir": str(target_dir),
-        "view_pdb": str(view_pdb),
-        "dcd_out": str(dcd_path),
-        "thermo_log_out": str(log_path),
-        "trajectory_npz": None if prod_npz_path is None else str(prod_npz_path),
-        "equilibrated_prepared_dir": None if prod_dir is None else str(prod_dir),
-        "checkpoint_out": None if checkpoint_out is None else str(checkpoint_out),
+        "prepared": None if prepared_path is None else str(prepared_path),
+        "topology_out": None if topology_out is None else str(Path(topology_out)),
+        "dcd_out": None if dcd_out is None else str(Path(dcd_out)),
+        "thermo_log_out": None if thermo_log_out is None else str(Path(thermo_log_out)),
+        "npz_out": None if npz_out is None else str(Path(npz_out)),
+        "equilibrated_out": None if eq_dir is None else str(eq_dir),
+        "checkpoint_out": None if checkpoint_out is None else str(Path(checkpoint_out)),
+        "summary_out": None if summary_out is None else str(Path(summary_out)),
         "stages": stages_summary,
     }
-    summary_path.write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    if summary_out is not None:
+        summary_path = Path(summary_out)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(
+            json.dumps(summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return StagedProtocolResult(
+        summary=summary,
+        production_result=prod_res,
+        final_prepared=final_prepared,
+        checkpoint=captured_outputs.get("checkpoint"),
     )
-    return summary
 
 
 def _cmd_prep(args: argparse.Namespace) -> dict[str, Any]:
@@ -894,22 +899,27 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 seed=args.seed,
                 require_production=not args.allow_nonproduction,
             )
-        out_dir = Path(args.out) if args.out is not None else prepared_dir / "staged_run"
-        return run_staged_protocol(
+        staged_result = run_staged_protocol(
             prepared_dir,
             config=cfg,
-            out_dir=out_dir,
+            npz_out=args.out,
             dcd_out=args.dcd_out,
             thermo_log_out=args.thermo_log_out,
             checkpoint_out=args.checkpoint_out,
-            save_npz=not args.no_npz,
-            save_equilibrated_prepared=not args.no_equilibrated_prepared,
+            topology_out=args.topology_out,
+            equilibrated_out=args.equilibrated_out,
+            summary_out=args.summary_out,
+            max_trajectory_bytes=args.max_trajectory_bytes,
             dcd_flush_interval=args.dcd_flush_interval,
             log_flush_interval=args.log_flush_interval,
         )
+        return staged_result.summary
 
-    if args.no_equilibrated_prepared:
-        msg = "--no-equilibrated-prepared is only supported with --staged or --protocol-json"
+    if args.equilibrated_out is not None:
+        msg = "--equilibrated-out is only supported with --staged or --protocol-json"
+        raise ValueError(msg)
+    if args.summary_out is not None:
+        msg = "--summary-out is only supported with --staged or --protocol-json"
         raise ValueError(msg)
 
     ensemble = args.ensemble.strip().lower()
@@ -923,32 +933,16 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         if ensemble == "npt"
         else None
     )
-    if args.no_npz:
-        if args.out is not None:
-            msg = "--out cannot be combined with --no-npz in direct run mode"
-            raise ValueError(msg)
-        if args.dcd_out is None and args.thermo_log_out is None and args.checkpoint_out is None:
-            msg = (
-                "--no-npz requires at least one output sink "
-                "(--dcd-out, --thermo-log-out, or --checkpoint-out)"
-            )
-            raise ValueError(msg)
-        out_npz: Path | None = None
-        save_npz = False
-        retain_frames = False
-    else:
-        out_npz = Path(args.out) if args.out is not None else prepared_dir / "trajectory.npz"
-        save_npz = True
-        retain_frames = True
+    out_npz = None if args.out is None else Path(args.out)
     res = run_mlx(
         prepared_dir,
         out=out_npz,
-        save_npz=save_npz,
-        retain_sampled_frames=retain_frames,
         dcd_out=args.dcd_out,
+        topology_out=args.topology_out,
         thermo_log_out=args.thermo_log_out,
         dcd_flush_interval=args.dcd_flush_interval,
         thermo_log_flush_interval=args.log_flush_interval,
+        max_trajectory_bytes=args.max_trajectory_bytes,
         steps=args.steps,
         sample_interval=args.sample_interval,
         diagnostic_interval=args.diagnostic_interval,
@@ -977,6 +971,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         "final_time_ps": float(final_state.time),
         "out": None if out_npz is None else str(out_npz),
         "dcd_out": None if args.dcd_out is None else str(args.dcd_out),
+        "topology_out": None if args.topology_out is None else str(args.topology_out),
         "thermo_log_out": None if args.thermo_log_out is None else str(args.thermo_log_out),
         "checkpoint_out": None if args.checkpoint_out is None else str(args.checkpoint_out),
     }
@@ -1242,7 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run direct or staged MD on a prepared artifact directory.",
     )
     run_p.add_argument("prepared", help="Prepared system directory.")
-    run_p.add_argument("-o", "--out", default=None, help="Output .npz path or staged output dir.")
+    run_p.add_argument("-o", "--out", default=None, help="Optional output .npz trajectory path.")
     run_p.add_argument("--ensemble", choices=("nvt", "npt"), default="nvt")
     run_p.add_argument("--steps", type=int, default=1000, help="Production step count.")
     run_p.add_argument("--dt", type=float, default=0.002, help="Timestep in picoseconds.")
@@ -1277,16 +1272,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--seed", type=int, default=7)
     run_p.add_argument("--dcd-out", default=None, help="Streamed DCD trajectory output path.")
+    run_p.add_argument("--topology-out", default=None, help="Optional view.pdb topology path.")
     run_p.add_argument("--thermo-log-out", default=None, help="CSV scalar log output path.")
     run_p.add_argument(
-        "--no-npz",
-        action="store_true",
-        help="Skip writing a .npz trajectory archive.",
+        "--equilibrated-out",
+        default=None,
+        help="Optional directory to persist equilibrated prepared system (--staged only).",
     )
     run_p.add_argument(
-        "--no-equilibrated-prepared",
-        action="store_true",
-        help="Skip writing the intermediate equilibrated_prepared directory in staged runs.",
+        "--summary-out",
+        default=None,
+        help="Optional JSON summary output path (--staged only).",
+    )
+    run_p.add_argument(
+        "--max-trajectory-bytes",
+        type=int,
+        default=None,
+        help="Optional hard byte budget checked before exporting trajectories.",
     )
     run_p.add_argument(
         "--dcd-flush-interval",
@@ -1354,6 +1356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "StagedProtocolConfig",
+    "StagedProtocolResult",
     "build_parser",
     "main",
     "run_staged_protocol",

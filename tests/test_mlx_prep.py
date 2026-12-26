@@ -187,20 +187,25 @@ def test_prepared_artifact_round_trip(tmp_path: Path):
     assert not list(pdb_dir.glob(".*.tmp-*"))
 
 
-def test_notebook_bundle_loader_lazily_writes_view_pdb(
+def test_notebook_bundle_loader_fails_closed_without_hidden_view_pdb(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from types import SimpleNamespace
 
     from mlx_atomistic.prep import notebook
-    from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
+    from mlx_atomistic.prep.io import (
+        save_prepared_system,
+        synthetic_prepared_system,
+        write_view_pdb,
+    )
     from mlx_atomistic.prep.runner import run_mlx
 
     prepared = synthetic_prepared_system()
     save_prepared_system(prepared, tmp_path)
     assert not (tmp_path / "view.pdb").exists()
 
+    # Default run_mlx writes nothing (neither trajectory.npz nor view.pdb).
     run_mlx(
         tmp_path,
         steps=1,
@@ -209,7 +214,29 @@ def test_notebook_bundle_loader_lazily_writes_view_pdb(
         minimize_steps=0,
         equilibration_steps=0,
     )
+    assert not (tmp_path / "trajectory.npz").exists()
     assert not (tmp_path / "view.pdb").exists()
+
+    # Explicit out= writes only trajectory.npz, still without hidden view.pdb.
+    traj_path = tmp_path / "trajectory.npz"
+    run_mlx(
+        tmp_path,
+        out=traj_path,
+        steps=1,
+        sample_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert traj_path.exists()
+    assert not (tmp_path / "view.pdb").exists()
+
+    # load_prepared_trajectory_bundle fails closed when view.pdb is missing instead of writing it.
+    with pytest.raises(FileNotFoundError, match="view.pdb"):
+        notebook.load_prepared_trajectory_bundle(tmp_path)
+    assert not (tmp_path / "view.pdb").exists()
+
+    write_view_pdb(tmp_path / "view.pdb", prepared)
 
     def fake_universe(view_path, positions, *, dt=1.0):
         assert Path(view_path).exists()
@@ -218,7 +245,6 @@ def test_notebook_bundle_loader_lazily_writes_view_pdb(
 
     monkeypatch.setattr(notebook, "make_mdanalysis_universe", fake_universe)
     bundle = notebook.load_prepared_trajectory_bundle(tmp_path)
-    assert (tmp_path / "view.pdb").exists()
     assert bundle.prepared.atom_count == prepared.atom_count
     assert bundle.trajectory.sampled_positions.shape[1] == prepared.atom_count
 
@@ -458,8 +484,11 @@ def test_solvated_ligand_receptor_replicas_write_selected_and_all_outputs(tmp_pa
     from mlx_atomistic.io import load_npz_trajectory
     from mlx_atomistic.prep.replicas import run_ligand_receptor_replicas
 
+    out_dir = tmp_path / "replicas"
     summary = run_ligand_receptor_replicas(
-        tmp_path / "replicas",
+        out=out_dir / "trajectory.npz",
+        all_replicas_out=out_dir / "all_replicas.npz",
+        prepared_out=out_dir,
         replicas=2,
         selected_replica=0,
         steps=4,
@@ -468,9 +497,9 @@ def test_solvated_ligand_receptor_replicas_write_selected_and_all_outputs(tmp_pa
         water_count=4,
         minimize_steps=0,
         equilibration_steps=0,
-        save_all_replicas=True,
         force=True,
     )
+    assert summary.selected_trajectory_path is not None
     record = load_npz_trajectory(summary.selected_trajectory_path)
 
     assert summary.all_replicas_trajectory_path is not None
@@ -489,8 +518,9 @@ def test_solvated_ligand_receptor_replicas_write_selected_and_all_outputs(tmp_pa
 def test_ligand_receptor_performance_profile_emits_aggregate_rows(tmp_path: Path):
     from mlx_atomistic.prep.replicas import profile_ligand_receptor_performance
 
+    json_out = tmp_path / "profile/performance_profile.json"
+    csv_out = tmp_path / "profile/performance_profile.csv"
     rows = profile_ligand_receptor_performance(
-        tmp_path / "profile",
         durations_ps=[0.002],
         replica_counts=[1, 2],
         dt=0.001,
@@ -499,13 +529,13 @@ def test_ligand_receptor_performance_profile_emits_aggregate_rows(tmp_path: Path
         minimize_steps=0,
         equilibration_steps=0,
         force=True,
-        write_json=True,
-        write_csv=True,
+        json_out=json_out,
+        csv_out=csv_out,
     )
 
     assert len(rows) == 2
-    assert (tmp_path / "profile/performance_profile.json").exists()
-    assert (tmp_path / "profile/performance_profile.csv").exists()
+    assert json_out.exists()
+    assert csv_out.exists()
     assert rows[0]["replicas"] == 1
     assert rows[1]["replicas"] == 2
     assert rows[1]["gpu_visible_atoms"] == rows[1]["atoms_per_replica"] * 2
@@ -520,8 +550,10 @@ def test_ligand_receptor_replicas_rerun_when_constraint_iterations_change(tmp_pa
     from mlx_atomistic.prep.replicas import run_ligand_receptor_replicas
 
     out_dir = tmp_path / "replicas"
+    traj_out = out_dir / "trajectory.npz"
     run_ligand_receptor_replicas(
-        out_dir,
+        out=traj_out,
+        prepared_out=out_dir,
         replicas=2,
         steps=2,
         sample_interval=1,
@@ -532,7 +564,8 @@ def test_ligand_receptor_replicas_rerun_when_constraint_iterations_change(tmp_pa
         force=True,
     )
     summary = run_ligand_receptor_replicas(
-        out_dir,
+        out=traj_out,
+        prepared_out=out_dir,
         replicas=2,
         steps=2,
         sample_interval=1,
@@ -542,6 +575,7 @@ def test_ligand_receptor_replicas_rerun_when_constraint_iterations_change(tmp_pa
         constraint_max_iterations=12,
         force=False,
     )
+    assert summary.selected_trajectory_path is not None
     record = load_npz_trajectory(summary.selected_trajectory_path)
 
     assert summary.generated_trajectory is True
@@ -559,9 +593,10 @@ def test_notebook_bundle_loader_uses_full_prepared_artifact(tmp_path: Path):
     from mlx_atomistic.prep.runner import run_mlx
 
     prepared = synthetic_prepared_system()
-    save_prepared_system(prepared, tmp_path)
+    save_prepared_system(prepared, tmp_path, write_pdb=True)
     run_mlx(
         tmp_path,
+        out=tmp_path / "trajectory.npz",
         steps=2,
         sample_interval=1,
         temperature=0.0,
@@ -706,6 +741,7 @@ def test_4dw1_production_builder_runs_short_mlx_nvt(tmp_path: Path):
         require_production=True,
         minimize_steps=2,
         equilibration_steps=0,
+        retain_sampled_frames=True,
     )
 
     assert np.asarray(result.sampled_positions).shape == (3, prepared.atom_count, 3)
@@ -992,6 +1028,7 @@ LIG
         sample_interval=1,
         temperature=0.0,
         require_production=True,
+        retain_sampled_frames=True,
     )
 
     assert artifact.atom_count == 2

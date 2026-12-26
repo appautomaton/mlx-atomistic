@@ -1046,6 +1046,62 @@ def _execute_mlx_stream(
     return manifest
 
 
+def _run_mlx_stream_chunk(
+    *,
+    prepared,
+    workload,
+    steps,
+    sample_interval,
+    diagnostic_interval,
+    checkpoint_out,
+    resume_checkpoint,
+    reporter,
+):
+    """Keep sparse frames for this chunk. The reporter already consumes each diagnostic."""
+    import mlx.core as mx
+
+    result = runner.run_mlx(
+        prepared,
+        retain_sampled_frames=True,
+        retain_diagnostics=False,
+        checkpoint_out=checkpoint_out,
+        resume_checkpoint=resume_checkpoint,
+        protocol_overrides={
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "anisotropic",
+            "npt_barostat": True,
+        },
+        steps=steps,
+        sample_interval=sample_interval,
+        diagnostic_interval=diagnostic_interval,
+        dt=float(workload["dt_ps"]),
+        temperature=float(workload["temperature_K"]),
+        friction=float(workload["friction_per_ps"]),
+        seed=int(workload["seeds"][0]),
+        pressure_atm=float(workload["pressure_atm"]),
+        barostat_interval=int(workload["barostat"]["interval"]),
+        barostat_mode="anisotropic",
+        barostat_axes=tuple(workload["barostat"]["axes"]),
+        barostat_max_log_volume_scale=float(
+            workload["barostat"]["max_log_volume_scale"]
+        ),
+        restraint_k=0.0,
+        require_production=True,
+        minimize_steps=0,
+        equilibration_steps=0,
+        constraint_max_iterations=int(workload["constraint_max_iterations"]),
+        eager_nonbonded_pair_limit=0,
+        reporters=(reporter,),
+    )
+    mx.eval(
+        result.final_state.positions,
+        result.final_state.velocities,
+        result.final_state.forces,
+    )
+    return result
+
+
 def _run_mlx_stream(prepared, plan, directory, *, resume):
     import mlx.core as mx
 
@@ -1055,63 +1111,12 @@ def _run_mlx_stream(prepared, plan, directory, *, resume):
     mx.set_default_stream(mx.new_stream(mx.gpu))
     w = plan["protocol"]
 
-    def run_chunk(
-        *,
-        prepared,
-        workload,
-        steps,
-        sample_interval,
-        diagnostic_interval,
-        checkpoint_out,
-        resume_checkpoint,
-        reporter,
-    ):
-        result = runner.run_mlx(
-            prepared,
-            out=None,
-            checkpoint_out=checkpoint_out,
-            resume_checkpoint=resume_checkpoint,
-            protocol_overrides={
-                "ensemble": "NPT",
-                "proof_mode": "short_npt",
-                "barostat": "anisotropic",
-                "npt_barostat": True,
-            },
-            steps=steps,
-            sample_interval=sample_interval,
-            diagnostic_interval=diagnostic_interval,
-            dt=float(workload["dt_ps"]),
-            temperature=float(workload["temperature_K"]),
-            friction=float(workload["friction_per_ps"]),
-            seed=int(workload["seeds"][0]),
-            pressure_atm=float(workload["pressure_atm"]),
-            barostat_interval=int(workload["barostat"]["interval"]),
-            barostat_mode="anisotropic",
-            barostat_axes=tuple(workload["barostat"]["axes"]),
-            barostat_max_log_volume_scale=float(
-                workload["barostat"]["max_log_volume_scale"]
-            ),
-            restraint_k=0.0,
-            require_production=True,
-            minimize_steps=0,
-            equilibration_steps=0,
-            constraint_max_iterations=int(workload["constraint_max_iterations"]),
-            eager_nonbonded_pair_limit=0,
-            reporters=(reporter,),
-        )
-        mx.eval(
-            result.final_state.positions,
-            result.final_state.velocities,
-            result.final_state.forces,
-        )
-        return result
-
     manifest = _execute_mlx_stream(
         prepared,
         plan,
         directory,
         resume=resume,
-        run_chunk=run_chunk,
+        run_chunk=_run_mlx_stream_chunk,
         clear_cache=mx.clear_cache,
     )
     return {

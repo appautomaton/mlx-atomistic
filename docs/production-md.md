@@ -41,6 +41,76 @@ are used only when installed.
   `PreparedSystem` pipeline. The `mlx-atomistic` command-line tool exposes
   `mlx-atomistic prep`, `mlx-atomistic run` (including `--staged`
   minimize, heat, equilibrate, and production), and `mlx-atomistic inspect`.
+  Both `mlx-atomistic run` and the Python runners (`Simulation`, `run_mlx`,
+  `run_staged_protocol`, `run_steered_mlx`, and `run_ligand_receptor_replicas`)
+  run purely in memory by default and write files only for explicitly provided
+  output paths (`--out`, `--dcd-out`, `--thermo-log-out`, `--checkpoint-out`,
+  `--topology-out`, `--equilibrated-out`, or `--summary-out`).
+
+## Interactive In-Memory `Simulation` Runtime
+
+For interactive and multi-segment workflows, `mlx_atomistic.Simulation` (and
+`mlx_atomistic.prep.simulation_from_prepared`) keeps live MLX PRNG keys,
+barostat RNGs, forces, neighbor lists, and compiled Langevin blocks hot across
+segments without writing any files or directories by default.
+
+### Inspect a segment and continue
+
+Run these two blocks in the same Python interpreter or notebook kernel. The
+two-atom fixture uses reduced units. For a production run, supply the actual
+`PreparedSystem`, set `require_production=True` and use the intended protocol.
+
+```python
+from mlx_atomistic.prep import simulation_from_prepared, synthetic_prepared_system
+
+sim = simulation_from_prepared(
+    synthetic_prepared_system(), ensemble="nvt", temperature=1.0, seed=17,
+    sample_interval=5, diagnostic_interval=1,
+)
+first = sim.run(7)
+print(first.end_step, sim.summary()["diagnostics"]["latest"])
+```
+
+At this point the integrator is idle. Inspect the current positions through
+`sim.inspect().state.positions`. To advance six more steps after inspection,
+reuse the same object.
+
+```python
+assert sim.step == first.end_step == 7
+second = sim.run(6)
+assert second.start_step == 7 and second.end_step == 13
+assert second.retained_frames == 0
+```
+
+The interpreter owns the live state. A new process cannot recover it from a
+shared Python environment. `sim.checkpoint()` creates an in-memory restart
+point. Only an explicitly exported checkpoint can survive process exit.
+
+### Choose what to retain before running
+
+- `RetentionPolicy.none()` (the default) retains only the current state and a
+  bounded scalar diagnostic summary.
+- `RetentionPolicy.strict(max_bytes=...)` fails before advancing a segment if
+  retained host NumPy frames would exceed the declared byte budget.
+- `RetentionPolicy.ring(max_bytes=...)` retains the latest chronological frames
+  within the byte budget.
+- `sim.estimate_export_bytes(fmt)` reports estimated payload bytes before
+  exporting, and `sim.export(target, fmt=..., max_bytes=...)` writes DCD,
+  compressed streaming NPZ, cold checkpoints, or JSON summaries only to an
+  explicit path or in-memory stream.
+- `Simulation` supports NVT, NPT (`barostat=MonteCarloBarostat(...)` or
+  `CRescaleBarostat(...)`), and steered MD (`Simulation.steered(...)`) with
+  explicit invalidation on `set_temperature`, `set_cell`, `set_force_terms`,
+  and `minimize`.
+
+For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
+or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the
+session. Import `RetentionPolicy` from `mlx_atomistic`. Inspect
+`sim.summary()["frames"]` for the retained step range and dropped frame count.
+Frames that were never retained or have been overwritten cannot be exported.
+The retention budget covers frame storage. An export limit applies to the
+encoded output. A capped NPZ export measures compressed bytes before opening
+the destination, which takes an additional compression pass.
 
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.
@@ -467,6 +537,7 @@ prepared = prepare_p2x4_atp(
 save_prepared_system(prepared, prepared_dir)
 run_mlx(
     prepared_dir,
+    out=prepared_dir / "trajectory.npz",
     require_production=True,
     steps=5000,
     sample_interval=25,
@@ -514,7 +585,13 @@ from mlx_atomistic.prep.t4l_benzene import prepare_t4l_benzene
 
 prepared_dir = Path("notebooks/ligand-receptor-motion/data/prepared/t4l-benzene-smd")
 save_prepared_system(prepare_t4l_benzene(), prepared_dir)
-run_steered_mlx(prepared_dir, steps=25000, dt=0.001, sample_interval=50)
+run_steered_mlx(
+    prepared_dir,
+    out=prepared_dir / "steered_trajectory.npz",
+    steps=25000,
+    dt=0.001,
+    sample_interval=50,
+)
 ```
 
 The T4L artifact is labeled `mlx_internal_t4l_benzene_forced_smd_demo_v2`. It

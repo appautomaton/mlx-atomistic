@@ -563,6 +563,7 @@ def test_npt_resume_uses_saved_force_and_preserves_neighbor_cursor(tmp_path, mon
 
     prepared, options = _npt_checkpoint_case()
     options["neighbor_check_interval"] = 7
+    options["retain_diagnostics"] = True
     split = tmp_path / "split.npz"
     reference = tmp_path / "continuous.npz"
     restarted = tmp_path / "restarted.npz"
@@ -1312,9 +1313,21 @@ def test_metal_order5_npt_replays_diagnostics_and_forces_across_checkpoint(tmp_p
             pme_assignment_order=np.asarray([5], dtype=np.int32),
         )
         checkpoint = tmp_path / "npt-metal.npz"
-        full = run_mlx(prepared, steps=8, **common)
-        first = run_mlx(prepared, steps=4, checkpoint_out=checkpoint, **common)
-        last = run_mlx(prepared, steps=4, resume_checkpoint=checkpoint, **common)
+        full = run_mlx(prepared, steps=8, retain_sampled_frames=True, **common)
+        first = run_mlx(
+            prepared,
+            steps=4,
+            checkpoint_out=checkpoint,
+            retain_sampled_frames=True,
+            **common,
+        )
+        last = run_mlx(
+            prepared,
+            steps=4,
+            resume_checkpoint=checkpoint,
+            retain_sampled_frames=True,
+            **common,
+        )
         for name in ("positions", "velocities", "forces"):
             np.testing.assert_array_equal(
                 getattr(full.final_state, name), getattr(last.final_state, name)

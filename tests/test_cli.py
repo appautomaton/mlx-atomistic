@@ -97,7 +97,15 @@ def test_cli_prep_inspect_and_staged_run_end_to_end(tmp_path: Path, capsys):
             "run",
             str(prep_dir),
             "--out",
-            str(staged_dir),
+            str(staged_dir / "production.npz"),
+            "--dcd-out",
+            str(staged_dir / "production.dcd"),
+            "--thermo-log-out",
+            str(staged_dir / "thermo.csv"),
+            "--topology-out",
+            str(staged_dir / "view.pdb"),
+            "--summary-out",
+            str(staged_dir / "staged_run_summary.json"),
             "--device",
             "cpu",
             "--staged",
@@ -131,6 +139,9 @@ def test_cli_prep_inspect_and_staged_run_end_to_end(tmp_path: Path, capsys):
     assert dcd.n_frames == 3
     assert dcd.n_atoms == prep_info["atom_count"]
     assert Path(run_info["thermo_log_out"]).exists()
+    assert Path(run_info["npz_out"]).exists()
+    assert Path(run_info["topology_out"]).exists()
+    assert Path(run_info["summary_out"]).exists()
 
     # 5. Inspect DCD and checkpoint outputs
     rc = main(["--json", "inspect", str(dcd_path)])
@@ -254,14 +265,14 @@ def test_cli_staged_defaults_and_fail_closed_guards(
     import mlx.core as mx
     import numpy as np
 
-    import mlx_atomistic.prep.cli as cli_mod
+    import mlx_atomistic.prep.runner as runner_mod
     from mlx_atomistic.core import Cell
     from mlx_atomistic.prep.cli import (
         StagedProtocolConfig,
-        _build_stage_neighbor_manager,
         build_parser,
         run_staged_protocol,
     )
+    from mlx_atomistic.prep.runner import _production_neighbor_manager
 
     parser = build_parser()
     ns = parser.parse_args(["run", "prep_dir", "--staged"])
@@ -278,7 +289,6 @@ def test_cli_staged_defaults_and_fail_closed_guards(
         run_staged_protocol(
             vac_dir,
             config=StagedProtocolConfig(ensemble="npt", minimize_steps=0, heat_steps=0),
-            out_dir=tmp_path / "vac_npt_out",
         )
 
     with pytest.raises(ValueError, match="--resume-checkpoint is not supported with --staged"):
@@ -305,30 +315,44 @@ def test_cli_staged_defaults_and_fail_closed_guards(
 
     # Triclinic cell falls back to periodic_cell_list (not orthorhombic mlx_cell_pairs).
     triclinic = Cell.triclinic([[30.0, 0.0, 0.0], [4.0, 30.0, 0.0], [0.0, 0.0, 30.0]])
-    tri_bundle = SimpleNamespace(
-        system=SimpleNamespace(cell=triclinic, positions=mx.zeros((10, 3), dtype=mx.float32)),
-        force_terms=(SimpleNamespace(cutoff=9.0, electrostatics="cutoff"),),
+    tri_system = SimpleNamespace(cell=triclinic, positions=mx.zeros((10, 3), dtype=mx.float32))
+    tri_terms = (
+        SimpleNamespace(
+            cutoff=9.0,
+            electrostatics="pme",
+            pme_config=SimpleNamespace(real_cutoff=9.0, assignment_order=4),
+            topology=SimpleNamespace(n_atoms=10, nonbonded_pair_policy="lazy"),
+        ),
     )
-    nbr = _build_stage_neighbor_manager(tri_bundle)
+    nbr = _production_neighbor_manager(
+        tri_system,
+        tri_terms,
+        require_production=True,
+        fixed_cell=True,
+    )
     assert nbr is not None
     assert nbr.backend == "periodic_cell_list"
 
     # Unbound pme_plan (None) does not admit mlx_interaction32 even on GPU.
-    monkeypatch.setattr(cli_mod.mx, "default_device", lambda: "Device(gpu, 0)")
+    monkeypatch.setattr(runner_mod.mx, "default_device", lambda: "Device(gpu, 0)")
     ortho = Cell.cubic(60.0)
     unbound_pme_term = SimpleNamespace(
         cutoff=9.0,
         electrostatics="pme",
+        pme_config=SimpleNamespace(real_cutoff=9.0, assignment_order=4),
         pme_plan=None,
         _aligned_lj_exclusion_pairs=np.empty((0, 2), dtype=np.int32),
         _aligned_lj_one_four_pairs=np.empty((0, 2), dtype=np.int32),
-        topology=SimpleNamespace(n_atoms=3000),
+        topology=SimpleNamespace(n_atoms=3000, nonbonded_pair_policy="lazy"),
         nbfix_pairs=np.empty((0, 2), dtype=np.int32),
     )
-    ortho_bundle = SimpleNamespace(
-        system=SimpleNamespace(cell=ortho, positions=mx.zeros((3000, 3), dtype=mx.float32)),
-        force_terms=(unbound_pme_term,),
+    ortho_system = SimpleNamespace(cell=ortho, positions=mx.zeros((3000, 3), dtype=mx.float32))
+    nbr_ortho = _production_neighbor_manager(
+        ortho_system,
+        (unbound_pme_term,),
+        require_production=True,
+        fixed_cell=True,
     )
-    nbr_ortho = _build_stage_neighbor_manager(ortho_bundle)
     assert nbr_ortho is not None
-    assert nbr_ortho.backend == "mlx_cell_pairs"
+    assert nbr_ortho.backend in {"mlx_cell_tiles", "mlx_cell_pairs"}
+    assert nbr_ortho.backend != "mlx_interaction32"

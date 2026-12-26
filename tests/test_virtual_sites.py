@@ -561,7 +561,7 @@ class TestTip4pLikeConfiguration:
             captured["config"] = kwargs["config"]
             return object()
 
-        monkeypatch.setattr(runner, "simulate_nvt", fake_simulate_nvt)
+        monkeypatch.setattr(runner, "_simulate_nvt", fake_simulate_nvt)
 
         runner.run_mlx(
             _tip4p_prepared_system(),

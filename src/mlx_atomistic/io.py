@@ -7,6 +7,8 @@ import json
 import os
 import struct
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -120,6 +122,8 @@ class SimulationCheckpoint:
         default_factory=lambda: np.empty((0, 3), dtype=np.float32)
     )
     neighbor_state: dict[str, Any] = field(default_factory=dict)
+    prng_key: np.ndarray | None = None
+    steering: dict[str, Any] = field(default_factory=dict)
 
     def state(self) -> SimulationState:
         """Rebuild the in-memory simulation state from this checkpoint.
@@ -314,17 +318,17 @@ def write_xyz(
 
 
 def save_npz_trajectory(
-    path: str | Path,
+    path: str | Path | BinaryIO,
     result,
     *,
     symbols: list[str] | tuple[str, ...] | None = None,
     cell: Cell | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
-    """Save a native trajectory record to a compressed ``.npz`` file.
+    """Save a native trajectory record to a compressed ``.npz`` file or stream.
 
     Args:
-        path: Destination ``.npz`` path.
+        path: Destination ``.npz`` path or writable binary stream.
         result: A finished simulation result (e.g. `NVEResult`) to serialize.
         symbols: Optional element symbols stored with the trajectory. Defaults to ``None``.
         cell: Optional periodic cell stored with the frames. Defaults to ``None``.
@@ -354,15 +358,6 @@ def save_npz_trajectory(
         "kinetic_energy": np.asarray(result.kinetic_energy),
         "total_energy": np.asarray(result.total_energy),
         "temperature": np.asarray(result.temperature),
-        "virial_tensor": np.asarray(
-            getattr(result, "virial_tensor", _zero_diagnostic_tensor(result))
-        ),
-        "pressure_tensor": np.asarray(
-            getattr(result, "pressure_tensor", _zero_diagnostic_tensor(result))
-        ),
-        "pressure": np.asarray(
-            getattr(result, "pressure", _zero_diagnostic_scalar(result))
-        ),
         "pair_count": np.asarray(result.pair_count),
         "rebuild_count": np.asarray(result.rebuild_count),
         "constraint_max_error": np.asarray(
@@ -370,13 +365,18 @@ def save_npz_trajectory(
         ),
         "symbols": np.asarray([] if symbols is None else list(symbols), dtype=str),
         "cell": _cell_payload(cell),
-        "cell_history": _cell_history_payload(result, cell),
         "metadata_json": _encode_npz_json(metadata),
         "energy_term_names": np.asarray(
             list(getattr(result, "potential_energy_by_term", {}).keys()),
             dtype=str,
         ),
     }
+    if getattr(result, "cell_history", None) is not None:
+        payload["cell_history"] = _cell_history_payload(result, cell)
+    for name in ("virial_tensor", "pressure_tensor", "pressure"):
+        value = getattr(result, name, None)
+        if value is not None:
+            payload[name] = np.asarray(value)
     for name, values in getattr(result, "potential_energy_by_term", {}).items():
         payload[f"energy_term::{name}"] = np.asarray(values)
     for name in [
@@ -391,7 +391,10 @@ def save_npz_trajectory(
     ]:
         if hasattr(result, name):
             payload[name] = np.asarray(getattr(result, name))
-    _atomic_savez_compressed(Path(path), payload)
+    if hasattr(path, "write"):
+        np.savez_compressed(path, **payload)
+    else:
+        _atomic_savez_compressed(Path(path), payload)
 
 
 def trajectory_record_from_result(
@@ -506,7 +509,7 @@ def load_npz_trajectory(path: str | Path) -> TrajectoryRecord:
 
 
 def save_simulation_checkpoint(
-    path: str | Path,
+    path: str | Path | BinaryIO,
     state: SimulationState,
     *,
     cell: Cell | None = None,
@@ -522,11 +525,13 @@ def save_simulation_checkpoint(
     metadata: dict[str, Any] | None = None,
     runtime_sync_report: dict[str, int | float] | None = None,
     runtime_nonbonded_report: dict[str, int | float | str | None] | None = None,
+    prng_key: object | None = None,
+    steering: dict[str, Any] | None = None,
 ) -> None:
     """Write a restart checkpoint for a runner-level continuation.
 
     Args:
-        path: Destination checkpoint path (parent directories are created).
+        path: Destination checkpoint path or writable binary stream.
         state: The `SimulationState` to serialize.
         cell: Optional periodic cell. Defaults to ``None``.
         thermostat: Optional thermostat state (RNG offset or Nose-Hoover state).
@@ -549,16 +554,30 @@ def save_simulation_checkpoint(
         runtime_sync_report: Optional runtime-sync counters to persist. Defaults to ``None``.
         runtime_nonbonded_report: Optional nonbonded-runtime report to persist.
             Defaults to ``None``.
+        prng_key: Optional two-word uint32 MLX PRNG key for O(1) thermostat
+            stream recovery. Defaults to ``None``.
+        steering: Optional steered-MD continuation state (cumulative work,
+            previous target, protocol time). Defaults to ``None``.
     """
 
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    is_stream = hasattr(path, "write")
+    if not is_stream:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
     thermostat_payload = dict(thermostat or {})
     if thermostat_payload.get("family") == "nose_hoover":
         thermostat_payload.setdefault("deterministic_state", True)
     elif "rng_step_offset" not in thermostat_payload:
         thermostat_payload["rng_step_offset"] = int(state.step)
     materialization_start = perf_counter()
+    prng_key_arr = (
+        np.empty((0,), dtype=np.uint32)
+        if prng_key is None
+        else np.asarray(prng_key, dtype=np.uint32).reshape(-1)
+    )
+    if prng_key_arr.size not in {0, 2}:
+        msg = f"prng_key must have 2 uint32 words, got shape {prng_key_arr.shape}"
+        raise ValueError(msg)
     checkpoint_arrays = {
         "positions": np.asarray(state.positions),
         "velocities": np.asarray(state.velocities),
@@ -576,6 +595,7 @@ def save_simulation_checkpoint(
             ),
             dtype=np.float32,
         ),
+        "prng_key": prng_key_arr,
     }
     materialization_elapsed = perf_counter() - materialization_start
     _record_checkpoint_runtime_attribution(
@@ -590,6 +610,7 @@ def save_simulation_checkpoint(
         "cell": _cell_payload(cell),
         "thermostat_json": _encode_npz_json(thermostat_payload),
         "barostat_json": _encode_npz_json(barostat),
+        "steering_json": _encode_npz_json(steering),
         "neighbor_policy_json": _encode_npz_json(neighbor_policy),
         "neighbor_state_json": _encode_npz_json(neighbor_state),
         "force_terms": np.asarray([] if force_terms is None else list(force_terms), dtype=str),
@@ -603,7 +624,10 @@ def save_simulation_checkpoint(
         ),
         "metadata_json": _encode_npz_json(metadata),
     }
-    _atomic_savez_compressed(path, payload)
+    if is_stream:
+        np.savez_compressed(path, **payload)
+    else:
+        _atomic_savez_compressed(Path(path), payload)
 
 
 def _record_checkpoint_runtime_attribution(
@@ -651,11 +675,11 @@ def _increment_runtime_wall_seconds(
     report[key] = float(report.get(key) or 0.0) + elapsed
 
 
-def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
+def load_simulation_checkpoint(path: str | Path | BinaryIO) -> SimulationCheckpoint:
     """Load a restart checkpoint written by `save_simulation_checkpoint`.
 
     Args:
-        path: Path to a checkpoint file.
+        path: Path to a checkpoint file or a readable binary stream.
 
     Returns:
         The reconstructed `SimulationCheckpoint`.
@@ -663,6 +687,14 @@ def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
 
     with np.load(path, allow_pickle=False) as data:
         cell = np.asarray(data["cell"], dtype=np.float32)
+        raw_prng_key = (
+            np.asarray(data["prng_key"], dtype=np.uint32).reshape(-1)
+            if "prng_key" in data.files
+            else np.empty((0,), dtype=np.uint32)
+        )
+        if raw_prng_key.size not in {0, 2}:
+            msg = f"stored checkpoint prng_key must have 2 uint32 words, got {raw_prng_key.shape}"
+            raise ValueError(msg)
         return SimulationCheckpoint(
             positions=np.asarray(data["positions"]),
             velocities=np.asarray(data["velocities"]),
@@ -704,10 +736,23 @@ def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
                 if "neighbor_state_json" not in data.files
                 else _decode_npz_json(data["neighbor_state_json"])
             ),
+            prng_key=None if raw_prng_key.size == 0 else raw_prng_key.copy(),
+            steering=(
+                {}
+                if "steering_json" not in data.files
+                else _decode_npz_json(data["steering_json"])
+            ),
         )
 
 
 def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
+    with _atomic_binary_writer(path) as handle:
+        np.savez_compressed(handle, **payload)
+
+
+@contextmanager
+def _atomic_binary_writer(path: Path) -> Iterator[BinaryIO]:
+    """Publish one complete binary stream by renaming its sibling temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -718,7 +763,7 @@ def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            np.savez_compressed(handle, **payload)
+            yield handle
             handle.flush()
             _fsync_descriptor(handle.fileno())
         tmp_path.replace(path)
@@ -914,7 +959,7 @@ class StreamingDCDReporter:
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | BinaryIO,
         *,
         dt: float = 0.001,
         cell: Cell | None = None,
@@ -928,8 +973,8 @@ class StreamingDCDReporter:
         """Initialize a streaming DCD trajectory reporter.
 
         Args:
-            path: Destination ``.dcd`` file path. Parent directories are created
-                automatically when the file is opened.
+            path: Destination ``.dcd`` file path or seekable writable binary
+                stream. Parent directories are created automatically for paths.
             dt: Timestep stored in the DCD header ``DELTA`` field.
                 Defaults to ``0.001``.
             cell: Optional default periodic cell used when a frame event does
@@ -965,7 +1010,9 @@ class StreamingDCDReporter:
         if nsavc is not None and nsavc <= 0:
             msg = "nsavc must be positive when provided"
             raise ValueError(msg)
-        self._path = Path(path)
+        self._stream: BinaryIO | None = path if hasattr(path, "write") else None
+        self._owns_handle = self._stream is None
+        self._path: Path | None = None if self._stream is not None else Path(path)
         self._dt = float(dt)
         self._default_cell = cell
         self._title = str(title)
@@ -982,8 +1029,8 @@ class StreamingDCDReporter:
         self._closed = False
 
     @property
-    def path(self) -> Path:
-        """Destination path for the DCD file."""
+    def path(self) -> Path | None:
+        """Destination path for the DCD file, or ``None`` for an in-memory stream."""
 
         return self._path
 
@@ -1027,8 +1074,12 @@ class StreamingDCDReporter:
         has_unit_cell: bool,
         istart: int,
     ) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self._path.open("w+b")
+        if self._stream is not None:
+            handle = self._stream
+        else:
+            assert self._path is not None
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self._path.open("w+b")
         nsavc = 1 if self._nsavc is None else self._nsavc
         header = struct.pack(
             "<i4s9if10ii",
@@ -1239,18 +1290,19 @@ class StreamingDCDReporter:
                     else:
                         handle.flush()
                 finally:
-                    handle.close()
+                    if self._owns_handle:
+                        handle.close()
         finally:
             self._handle = None
             self._header_dirty = False
             self._closed = True
 
 
-def read_dcd_frames(path: str | Path) -> DCDTrajectory:
-    """Read coordinates and optional unit cells from a 32-bit binary DCD file.
+def read_dcd_frames(path: str | Path | BinaryIO) -> DCDTrajectory:
+    """Read coordinates and optional unit cells from a 32-bit binary DCD file or stream.
 
     Args:
-        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file.
+        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file or readable binary stream.
 
     Returns:
         A `DCDTrajectory` containing ``(n_frames, n_atoms, 3)`` float32
@@ -1262,90 +1314,94 @@ def read_dcd_frames(path: str | Path) -> DCDTrajectory:
             are malformed or truncated.
     """
 
+    if hasattr(path, "read"):
+        return _read_dcd_frames_handle(path)
     with Path(path).open("rb") as handle:
-        header_payload = _read_fortran_record(handle)
-        if header_payload is None or len(header_payload) != _DCD_HEADER_BYTES:
-            msg = "invalid or truncated DCD main header record"
-            raise ValueError(msg)
-        magic = header_payload[:4]
-        if magic != _DCD_MAGIC:
-            msg = f"unsupported DCD magic {magic!r}, expected b'CORD'"
-            raise ValueError(msg)
-        icntrl_head = struct.unpack("<9i", header_payload[4:40])
-        (dt_value,) = struct.unpack("<f", header_payload[40:44])
-        icntrl_tail = struct.unpack("<10i", header_payload[44:84])
-        nset, istart, nsavc, nstep = icntrl_head[0], icntrl_head[1], icntrl_head[2], icntrl_head[3]
-        namnf = icntrl_head[8]
-        if namnf != 0:
-            msg = f"DCD fixed atoms (NAMNF={namnf}) are not supported"
-            raise ValueError(msg)
-        has_unit_cell = icntrl_tail[0] != 0
+        return _read_dcd_frames_handle(handle)
 
-        title_payload = _read_fortran_record(handle)
-        if title_payload is None or len(title_payload) < 4:
-            msg = "invalid or truncated DCD title block"
-            raise ValueError(msg)
-        (ntitle,) = struct.unpack("<i", title_payload[:4])
-        expected_title_bytes = 4 + _DCD_TITLE_LINE_BYTES * ntitle
-        if ntitle < 0 or len(title_payload) != expected_title_bytes:
-            msg = "DCD title block length does not match declared line count"
-            raise ValueError(msg)
-        titles = tuple(
-            title_payload[
-                4 + idx * _DCD_TITLE_LINE_BYTES : 4 + (idx + 1) * _DCD_TITLE_LINE_BYTES
-            ]
-            .decode("ascii", errors="replace")
-            .rstrip()
-            for idx in range(ntitle)
-        )
 
-        natom_payload = _read_fortran_record(handle)
-        if natom_payload is None or len(natom_payload) != 4:
-            msg = "invalid or truncated DCD atom-count block"
-            raise ValueError(msg)
-        (n_atoms,) = struct.unpack("<i", natom_payload)
-        if n_atoms <= 0:
-            msg = "DCD atom count must be positive"
-            raise ValueError(msg)
+def _read_dcd_frames_handle(handle: BinaryIO) -> DCDTrajectory:
+    header_payload = _read_fortran_record(handle)
+    if header_payload is None or len(header_payload) != _DCD_HEADER_BYTES:
+        msg = "invalid or truncated DCD main header record"
+        raise ValueError(msg)
+    magic = header_payload[:4]
+    if magic != _DCD_MAGIC:
+        msg = f"unsupported DCD magic {magic!r}, expected b'CORD'"
+        raise ValueError(msg)
+    icntrl_head = struct.unpack("<9i", header_payload[4:40])
+    (dt_value,) = struct.unpack("<f", header_payload[40:44])
+    icntrl_tail = struct.unpack("<10i", header_payload[44:84])
+    nset, istart, nsavc, nstep = icntrl_head[0], icntrl_head[1], icntrl_head[2], icntrl_head[3]
+    namnf = icntrl_head[8]
+    if namnf != 0:
+        msg = f"DCD fixed atoms (NAMNF={namnf}) are not supported"
+        raise ValueError(msg)
+    has_unit_cell = icntrl_tail[0] != 0
 
-        frames: list[np.ndarray] = []
-        cell_lengths_list: list[tuple[float, float, float]] = []
-        cell_angles_list: list[tuple[float, float, float]] = []
-        expected_coord_bytes = n_atoms * 4
+    title_payload = _read_fortran_record(handle)
+    if title_payload is None or len(title_payload) < 4:
+        msg = "invalid or truncated DCD title block"
+        raise ValueError(msg)
+    (ntitle,) = struct.unpack("<i", title_payload[:4])
+    expected_title_bytes = 4 + _DCD_TITLE_LINE_BYTES * ntitle
+    if ntitle < 0 or len(title_payload) != expected_title_bytes:
+        msg = "DCD title block length does not match declared line count"
+        raise ValueError(msg)
+    titles = tuple(
+        title_payload[4 + idx * _DCD_TITLE_LINE_BYTES : 4 + (idx + 1) * _DCD_TITLE_LINE_BYTES]
+        .decode("ascii", errors="replace")
+        .rstrip()
+        for idx in range(ntitle)
+    )
 
-        while True:
-            if has_unit_cell:
-                cell_payload = _read_fortran_record(handle)
-                if cell_payload is None:
-                    break
-                if len(cell_payload) != _DCD_UNIT_CELL_BYTES:
-                    msg = "invalid DCD unit-cell record size"
-                    raise ValueError(msg)
-                lengths, angles = _decode_dcd_unit_cell(struct.unpack("<6d", cell_payload))
-                cell_lengths_list.append(lengths)
-                cell_angles_list.append(angles)
-                x_payload = _read_fortran_record(handle)
-            else:
-                x_payload = _read_fortran_record(handle)
-                if x_payload is None:
-                    break
-            y_payload = _read_fortran_record(handle)
-            z_payload = _read_fortran_record(handle)
-            if (
-                x_payload is None
-                or y_payload is None
-                or z_payload is None
-                or len(x_payload) != expected_coord_bytes
-                or len(y_payload) != expected_coord_bytes
-                or len(z_payload) != expected_coord_bytes
-            ):
-                msg = "truncated or mismatched DCD coordinate frame"
+    natom_payload = _read_fortran_record(handle)
+    if natom_payload is None or len(natom_payload) != 4:
+        msg = "invalid or truncated DCD atom-count block"
+        raise ValueError(msg)
+    (n_atoms,) = struct.unpack("<i", natom_payload)
+    if n_atoms <= 0:
+        msg = "DCD atom count must be positive"
+        raise ValueError(msg)
+
+    frames: list[np.ndarray] = []
+    cell_lengths_list: list[tuple[float, float, float]] = []
+    cell_angles_list: list[tuple[float, float, float]] = []
+    expected_coord_bytes = n_atoms * 4
+
+    while True:
+        if has_unit_cell:
+            cell_payload = _read_fortran_record(handle)
+            if cell_payload is None:
+                break
+            if len(cell_payload) != _DCD_UNIT_CELL_BYTES:
+                msg = "invalid DCD unit-cell record size"
                 raise ValueError(msg)
-            frame = np.empty((n_atoms, 3), dtype=np.float32)
-            frame[:, 0] = np.frombuffer(x_payload, dtype="<f4")
-            frame[:, 1] = np.frombuffer(y_payload, dtype="<f4")
-            frame[:, 2] = np.frombuffer(z_payload, dtype="<f4")
-            frames.append(frame)
+            lengths, angles = _decode_dcd_unit_cell(struct.unpack("<6d", cell_payload))
+            cell_lengths_list.append(lengths)
+            cell_angles_list.append(angles)
+            x_payload = _read_fortran_record(handle)
+        else:
+            x_payload = _read_fortran_record(handle)
+            if x_payload is None:
+                break
+        y_payload = _read_fortran_record(handle)
+        z_payload = _read_fortran_record(handle)
+        if (
+            x_payload is None
+            or y_payload is None
+            or z_payload is None
+            or len(x_payload) != expected_coord_bytes
+            or len(y_payload) != expected_coord_bytes
+            or len(z_payload) != expected_coord_bytes
+        ):
+            msg = "truncated or mismatched DCD coordinate frame"
+            raise ValueError(msg)
+        frame = np.empty((n_atoms, 3), dtype=np.float32)
+        frame[:, 0] = np.frombuffer(x_payload, dtype="<f4")
+        frame[:, 1] = np.frombuffer(y_payload, dtype="<f4")
+        frame[:, 2] = np.frombuffer(z_payload, dtype="<f4")
+        frames.append(frame)
 
     if nset > 0 and len(frames) != nset:
         msg = f"DCD header declares {nset} frames, but file contains {len(frames)}"
@@ -1402,23 +1458,30 @@ class ScalarLogReporter:
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | TextIO,
         *,
         file_format: str | None = None,
         flush_interval: int = 32,
         append: bool = False,
+        include_stage: bool = False,
+        stage: str | None = None,
     ) -> None:
         """Initialize an incremental scalar diagnostic reporter.
 
         Args:
-            path: Destination ``.csv`` or ``.jsonl`` log file path.
+            path: Destination ``.csv`` or ``.jsonl`` log file path or writable
+                text stream.
             file_format: Explicit output format, either ``"csv"`` or
                 ``"jsonl"``. Defaults to ``None``, which infers the format from
-                the path suffix.
+                the path suffix (required for text streams).
             flush_interval: Flush buffered rows every ``flush_interval``
                 written records. Defaults to ``32``.
             append: When ``True``, append to an existing log file instead of
                 truncating it. Defaults to ``False``.
+            include_stage: Include a leading ``stage`` field in emitted rows.
+                Defaults to ``False`` (automatically enabled when ``stage`` is set).
+            stage: Optional initial stage label for staged workflows.
+                Defaults to ``None``.
 
         Raises:
             ValueError: If ``file_format`` is unsupported or ``flush_interval``
@@ -1428,12 +1491,16 @@ class ScalarLogReporter:
         if flush_interval < 1:
             msg = "flush_interval must be a positive integer"
             raise ValueError(msg)
-        self._path = Path(path)
-        resolved_format = (
-            file_format.strip().lower()
-            if file_format is not None
-            else self._path.suffix.lower().lstrip(".")
-        )
+        self._stream: TextIO | None = path if hasattr(path, "write") else None
+        self._owns_handle = self._stream is None
+        self._path: Path | None = None if self._stream is not None else Path(path)
+        if file_format is not None:
+            resolved_format = file_format.strip().lower()
+        elif self._path is not None:
+            resolved_format = self._path.suffix.lower().lstrip(".")
+        else:
+            msg = "file_format ('csv' or 'jsonl') is required for in-memory text streams"
+            raise ValueError(msg)
         if resolved_format == "ndjson":
             resolved_format = "jsonl"
         if resolved_format not in {"csv", "jsonl"}:
@@ -1442,14 +1509,26 @@ class ScalarLogReporter:
         self._format = resolved_format
         self._flush_interval = int(flush_interval)
         self._append = bool(append)
+        self._include_stage = bool(include_stage or stage is not None)
+        self._stage = stage
         self._record_count = 0
         self._handle: TextIO | None = None
         self._csv_writer: csv.DictWriter[str] | None = None
         self._closed = False
 
+    def set_stage(self, stage: str) -> None:
+        """Update the stage label recorded on subsequent diagnostic rows.
+
+        Args:
+            stage: Stage identifier such as ``"heat_1"`` or ``"production"``.
+        """
+
+        self._include_stage = True
+        self._stage = str(stage)
+
     @property
-    def path(self) -> Path:
-        """Destination path for the scalar log file."""
+    def path(self) -> Path | None:
+        """Destination path for the scalar log file, or ``None`` for a stream."""
 
         return self._path
 
@@ -1495,17 +1574,24 @@ class ScalarLogReporter:
     def _ensure_open(self) -> None:
         if self._handle is not None:
             return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         write_header = True
-        if self._append and self._path.exists() and self._path.stat().st_size > 0:
-            write_header = False
-        mode = "a" if self._append else "w"
-        newline = "" if self._format == "csv" else None
-        self._handle = self._path.open(mode, encoding="utf-8", newline=newline)
+        if self._stream is not None:
+            self._handle = self._stream
+        else:
+            assert self._path is not None
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            if self._append and self._path.exists() and self._path.stat().st_size > 0:
+                write_header = False
+            mode = "a" if self._append else "w"
+            newline = "" if self._format == "csv" else None
+            self._handle = self._path.open(mode, encoding="utf-8", newline=newline)
         if self._format == "csv":
+            fields = (
+                ("stage", *self.CSV_FIELDS) if self._include_stage else self.CSV_FIELDS
+            )
             self._csv_writer = csv.DictWriter(
                 self._handle,
-                fieldnames=list(self.CSV_FIELDS),
+                fieldnames=list(fields),
             )
             if write_header:
                 self._csv_writer.writeheader()
@@ -1543,6 +1629,8 @@ class ScalarLogReporter:
             "rebuild_count": _scalar_or_none(event.rebuild_count),
             "constraint_max_error": _scalar_or_none(event.constraint_max_error),
         }
+        if self._include_stage:
+            record = {"stage": self._stage or "", **record}
         assert self._handle is not None
         if self._format == "csv":
             assert self._csv_writer is not None
@@ -1575,7 +1663,8 @@ class ScalarLogReporter:
                 try:
                     handle.flush()
                 finally:
-                    handle.close()
+                    if self._owns_handle:
+                        handle.close()
         finally:
             self._handle = None
             self._csv_writer = None
