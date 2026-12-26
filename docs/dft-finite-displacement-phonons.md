@@ -1,10 +1,9 @@
 # Finite-Displacement Phonons
 
-This document is the scientific and engineering contract for Phase 8 of the
-[DFT roadmap](./dft-roadmap.md). The first production boundary is a finite-
-displacement, Gamma-point harmonic core for a caller-supplied periodic cell or
-supercell. General q-point interpolation, non-analytic LO-TO splitting, Raman
-and infrared intensities, and electron-phonon coupling remain out of scope.
+Compute harmonic phonons at the Gamma point by finite displacements
+in a periodic cell or supercell. The calculation excludes general q-point
+interpolation, non-analytic LO-TO splitting, Raman and infrared intensities,
+and electron-phonon coupling.
 
 ## Force-Constant Convention
 
@@ -32,8 +31,8 @@ It then chooses one displacement per exact degree-of-freedom orbit and records
 the operation used to reconstruct every omitted column.
 
 The runtime does not guess a space group. With no supplied operations, the
-identity operation produces all `3N` Cartesian displacements. Rotations that
-mix a Cartesian axis into a non-axis direction fail closed in this phase.
+identity operation produces all `3N` Cartesian displacements. The solver rejects
+rotations that map a Cartesian axis to a non-axis direction.
 
 Electronic k-point reduction is a separate symmetry decision. A displacement
 lowers the Hamiltonian symmetry, so an equilibrium point-group-reduced mesh is
@@ -128,6 +127,6 @@ force constants. The two displacement sets took `11.850` and `11.868 s`, with
 `23,820,912` peak temporary bytes. Partial-sample reload produces bitwise-
 identical force constants and frequencies in the deterministic restart gate.
 
-This closes the bounded Gamma-point Phase 8 gate. It does not establish phonon
+This result covers the Gamma point only. It does not establish phonon
 dispersion, supercell range convergence, polar non-analytic corrections, or
 finite-temperature lattice dynamics.

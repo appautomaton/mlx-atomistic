@@ -1,20 +1,19 @@
-# Explicit-water ML/MM plan
+# Explicit-water ML/MM validation
 
-This plan covers the first hybrid run in the project. AceFF-2.0 supplies the
+In this fixed-cell calculation, AceFF-2.0 supplies the
 internal energy of one alanine dipeptide molecule. Classical molecular
 mechanics (MM) supplies the water and every solute-water interaction. Both run
 in one MLX calculation in a fixed periodic box.
 
-**Status:** gates 1 to 7 pass. Gate 8 ran in full on 2026-12-22 and its verdict is
+**Gates 1 to 7 pass.** Gate 8 ran in full on 2026-12-22 and its verdict is
 `passed = false`. Three of its four checks pass, including both drift limits. The
 fourth compares the energy fluctuation at two time steps. It gave 1.05 against a
 range of 3.0 to 4.5, because noise that does not depend on the time step hides the
 effect it looks for. No gate 8 setting or limit was changed after a result.
 
-The verdict stands. The project owner reviewed it on 2026-12-22 and opened the next
-step, [AceFF-2-RESP-1](#aceff-2-resp-1), by an explicit waiver of the fluctuation
-check. That step gives the solute charges that follow its geometry. It is done, and its
-own gates R0 to R7 pass.
+[AceFF-2-RESP-1](#aceff-2-resp-1) uses geometry-dependent solute charges.
+Its independent checks R0 to R7 pass. The integration-order check from
+gate 8 was waived for that comparison and remains unresolved.
 
 | Gates | Question | Backend | Verdict |
 | --- | --- | --- | --- |
@@ -166,7 +165,7 @@ tests:
 Check the rule once when building the stripped system and again in the adapter
 at every force evaluation. A violation raises an error that names the pair, its
 distance and the cutoff. This check reads one number back to the host per
-step. Keep it on for every run in this plan and measure its cost before
+step. Keep it on for each validation run and measure its cost before
 proposing anything cheaper.
 
 ## Adapter contract
@@ -537,7 +536,7 @@ weights, the starting frame and every file that was new or changed since `3c6b67
 | Fluctuation at 0.5 fs divided by 0.25 fs | 1.049 | 3.0 to 4.5 | **Fail** |
 | **Gate 8** | | | **`passed = false`** |
 
-The plan counts the first two rows as one check. The solute also stayed below
+The protocol counts the first two rows as one check. The solute also stayed below
 9.38 Å during equilibration. The hybrid limit is the floor of
 0.05, because twice the classical slope and twice its standard error are both
 smaller. The next table lists all four runs. Slopes are in kJ/mol/ps with the
@@ -633,7 +632,7 @@ Neither item changes a gate result. Each needs its own review.
 1. **SHAKE for X-H groups.** The SHAKE solver still subtracts absolute FP32
    positions, so it heats in the same way. In a 28.7 Å box, 749 free XH₃ groups
    gained 57 kJ/mol/ps at 0.25 fs and 0.2 at 2 fs. In a 62.2 Å box they gained 17 at
-   0.5 fs. This plan never uses SHAKE because the solute has no constraints. The fix
+   0.5 fs. This comparison omits SHAKE because the solute has no constraints. The fix
    is the same impulse solve, together with passing the drift to the solver before
    it is rounded. The second part matters most in large boxes.
 2. **Benchmarks made with `mlx_cell_tiles`.** Rerun the records made after `4625326`,
@@ -846,26 +845,8 @@ static arm and reaches 107 kJ/mol/Å (1.1 eV/Å) on one coordinate.
   penalty and applies Thole damping to it. No arm includes it. It would be a separate arm
   with its own gates.
 
-## Order of work
-
-Each step waits for review of the one before it.
-
-1. Copy the two input files into `tests/fixtures/amber/` with their source and
-   license recorded. `vendors/` is not tracked, so tests cannot depend on it.
-2. Write the stripping transform and its tests. Pass gates 1 to 4. No model
-   weights are needed.
-3. Write the adapter and its tests. Pass gates 5 to 7. Routine tests use
-   synthetic weights and the real checkpoint runs behind `--run-data`.
-4. Write the validation script. Pass gate 8 and save its report under
-   `results/`.
-5. Update the roadmap and validation ledger with the measured results.
-
-Steps 1 to 3 and step 5 are done. Step 4 ran gate 8 in full and saved its report,
-but the gate did not pass. The owner's waiver opened AceFF-2-RESP-1, which has its own
-gates.
-
 ## Out of scope
 
 Constant pressure, virials, link atoms, charged solutes, `Na` and `K`,
 polarization, free energies, sampling claims and performance claims are outside
-this plan. `AceFF-2-OMOL` is not needed for a neutral solute in pure water.
+this validation. `AceFF-2-OMOL` is not needed for a neutral solute in pure water.

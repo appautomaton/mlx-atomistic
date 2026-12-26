@@ -5,11 +5,10 @@ runtime built on MLX and Metal. It targets Python 3.13 through `uv` and executes
 both molecular dynamics and density-functional-theory kernels locally on Apple
 Silicon GPUs.
 
-Use the [engineering roadmap](./roadmap.md) to choose the next calculation
-and its acceptance criteria. The [delivery history](./delivery-history.md)
-records implemented capabilities and their evidence. The
-[mVenus protocol](./mvenus-validation.md) explains how to test molecular
-predictions against optical measurements.
+Choose a workflow in the [documentation map](#documentation-map).
+The [API reference](https://appautomaton.com/mlx-atomistic/api/) gives signatures
+and examples from the source. See [validation and performance](./validation-and-performance.md)
+for measured accuracy, device settings and limits on specific systems.
 
 ## Runtime Boundary
 
@@ -89,7 +88,7 @@ uv run jupyter lab
 - [DFT foundations](./dft-foundations.md)
 - [DFT SCF core](./dft-scf-core.md)
 - [DFT production core](./dft-production-core.md)
-- [DFT roadmap](./dft-roadmap.md)
+- [DFT material validation](./benchmarks/dft-material-validation.md)
 - [Validation and performance](./validation-and-performance.md)
 - [Benchmarks](./benchmarks/README.md)
 - [Release checklist](./release.md)

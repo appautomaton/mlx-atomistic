@@ -157,17 +157,20 @@ merge. Leave host-managed or detached checkouts with their owner.
   dependency groups, and opt-in reference, data, and GPU commands.
 - [`docs/production-md.md`](docs/production-md.md): prepared macromolecular MD
   workflows and OpenMM runner commands.
-- [`docs/roadmap.md`](docs/roadmap.md) lists open work and acceptance criteria.
-  Move completed milestones to [the delivery history](docs/delivery-history.md)
-  with a PR or evidence link. Keep unresolved scientific checks on the roadmap.
+- Keep open decisions and acceptance criteria in the primary checkout's
+  local `.agents/roadmap/README.md` when available. Use its science and runtime
+  pages from linked worktrees. Keep plans and assignments out of public docs.
+  Git records delivery. Document supported usage, evidence and limits in
+  `docs/`, and public interfaces in source docstrings.
 - [`docs/mvenus-validation.md`](docs/mvenus-validation.md) defines the optical
   and molecular comparisons for mVenus and its variants.
 - [`scripts/demo_bioemu2_chignolin.py`](scripts/demo_bioemu2_chignolin.py) and
   [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](src/mlx_atomistic/BIOEMU2_NOTICES.txt):
   Torch-free BioEmu-2 Chignolin demo runner, Gate A smoke checks, and bundled
   upstream notices.
-- [`docs/dft-roadmap.md`](docs/dft-roadmap.md): periodic DFT roadmap and
-  pseudopotential gates (links to the GTH transferability record).
+- [Periodic DFT](docs/dft-production-core.md) and
+  [GTH transferability](docs/dft-gth-transferability.md) describe the validated
+  workflows and pseudopotential limits.
 - [`docs/benchmarks/README.md`](docs/benchmarks/README.md): benchmark suites and
   Apple Silicon decision ledgers.
 - [`site/README.md`](site/README.md): Google-style docstring and `ruff` checks,

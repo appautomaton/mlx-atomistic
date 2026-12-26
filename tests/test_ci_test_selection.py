@@ -227,7 +227,7 @@ def test_allowlisted_edits_and_new_periodic_dft_test_select_candidate_set(repo_t
             [("100644", "100644", "M", "src/mlx_atomistic/unknown_feature.py")],
             "path_outside_allowlist",
         ),
-        ([("100644", "100644", "M", "docs/dft-roadmap.md")], "path_outside_allowlist"),
+        ([("100644", "100644", "M", "docs/dft-production-core.md")], "path_outside_allowlist"),
         ([("000000", "100644", "A", "unknown/path.txt")], "path_outside_allowlist"),
     ],
 )
@@ -433,7 +433,7 @@ def test_periodic_dft_consumer_drift_guard_catches_new_consumers_and_ignores_doc
         (
             [
                 ("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),
-                ("100644", "100644", "M", "docs/roadmap.md"),
+                ("100644", "100644", "M", "docs/overview.md"),
             ],
             "path_outside_allowlist",
         ),

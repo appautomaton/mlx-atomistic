@@ -1,19 +1,12 @@
 # DFT Periodic Collinear Spin
 
-This document is the scientific and engineering contract for Phase 5 of the
-[DFT roadmap](./dft-roadmap.md). It extends the existing periodic PBE/GTH
-runtime with collinear spin without creating a second SCF controller.
+Periodic PBE/GTH calculations use separate spin-up and spin-down densities
+in a shared self-consistent field (SCF) solver. The calculation can constrain
+the total magnetic moment or use a common Fermi level.
 
-## Objective
-
-Support common collinear-magnetic solids with explicit spin-up and spin-down
-densities, potentials, occupations, and diagnostics. Preserve the current
-unpolarized trajectory byte-for-byte at the public contract boundary wherever
-floating execution order is unchanged.
-
-Collinear spin forces are implemented in `periodic_forces.py`, while
-non-collinear magnetism, spin-orbit coupling, constrained local moments,
-DFT+U, and magnetic stress remain separate phases.
+The solver provides collinear forces. Non-collinear magnetism, spin-orbit
+coupling, constrained local moments, DFT+U and magnetic stress are outside
+the scope of this calculation.
 
 ## Public Contract
 
@@ -98,9 +91,8 @@ atomic checkpoint/resume are implemented. Checkpoints persist total, spin-up,
 spin-down, compact orbital, charge-mixer, and magnetization-mixer state under
 the existing validated artifact envelope.
 
-The Phase 5 material exit gate is closed by the fingerprinted bcc Iron
-PBE/GTH-q16 workload. Its one-atom primitive cell uses exact index-2 unfolding
-of conventional-cell k-points, Fermi-Dirac width `0.01 Ha`, a 150 Ha selected
+The bcc iron PBE/GTH-q16 workload passes the magnetic validation checks.
+Its one-atom primitive cell uses exact index-2 unfolding of conventional-cell k-points, Fermi-Dirac width `0.01 Ha`, a 150 Ha selected
 cutoff, and an unconstrained initial moment of `2.2` electrons.
 
 The selected 4x4x4 calculation converged to `2.41795` Bohr magnetons per atom;
@@ -135,17 +127,6 @@ fingerprint change and is not labeled current-verified.
 - complete wall time and peak memory are measured once after the protocol is
   locked.
 
-## Delivery Order
-
-1. Implement spin-PBE and spin-resolved occupation oracles.
-2. Add immutable spin configuration and result contracts.
-3. Lift periodic effective-potential, eigensolve, density, and mixing stages to
-   a shared two-channel controller.
-4. Add checkpoint identity and exact resume.
-5. Close non-magnetic equivalence and bounded magnetic numerical gates.
-6. Lock and run one source-bound magnetic material validation.
-7. Synchronize capability documentation and merge only after CI passes.
-
 ## Evidence Boundary
 
 Deterministic functional and engine tests establish numerical semantics, not
@@ -157,6 +138,6 @@ density-reconstruction oracle gives reduced and full free energies of
 below the locked `5e-5` gate. Their moments are `2.34075` and `2.33818` Bohr
 magnetons per atom, a `0.002563` difference below the `0.02` gate. This closes
 the point-group SCF method blocker. The older cutoff, k-point, and ordering
-artifacts predate the v2 orbit contract, so Phase 7 still requires refreshed
+artifacts predate the v2 orbit contract. The transferability matrix requires
 exact identities before treating the complete q16 row as current
 transferability evidence. The q8 failure remains explicit.

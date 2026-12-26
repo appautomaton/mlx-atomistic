@@ -386,7 +386,7 @@ locked in advance check this hybrid. **Gates 1 to 7 pass and gate 8 does not.**
 
 All rows are `project-derived` on an Apple M5 Max with MLX 0.31.2 and OpenMM
 8.5.1, from code that was not yet committed on top of `3c6b672`. The
-[explicit-water plan](./mlmm-explicit-water.md) holds the complete tables, limits
+[explicit-water validation report](./mlmm-explicit-water.md) holds the complete tables, limits
 and commands.
 
 | Gate | Backend | Main result | Limit | Verdict |
@@ -425,7 +425,7 @@ AceFF-2-RESP-1 gives the same solute charges that follow its geometry. Its gates
 R7 cover the checkpoint, model, charges, forces, Ewald coupling, Metal backend, short
 dynamics and the comparison of the charge arms. **All eight pass.**
 `current-verified` at `07b4c64` with MLX 0.33.0 on an Apple M5 Max. The
-[explicit-water plan](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) holds every
+[explicit-water validation report](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) holds every
 limit, the commands and the evidence labels.
 
 - **Model.** It reproduces the published Wiggle150 errors, 2.67 and 3.41 kcal/mol.
@@ -446,7 +446,7 @@ sampling, charged solutes or constant pressure.
 
 The gates exposed five errors in the existing runtime. Each one is fixed and has a
 regression test that needs no model weights. The evidence is `project-derived` with
-the same uncommitted code. The [explicit-water plan](./mlmm-explicit-water.md)
+the same uncommitted code. The [explicit-water validation report](./mlmm-explicit-water.md)
 gives the causes and measurements.
 
 | Error | Effect before the fix | Test |

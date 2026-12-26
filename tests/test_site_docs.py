@@ -9,13 +9,20 @@ from scripts.sync_site_docs import DOCS, _published_sources, _site_link
 
 
 class PublishedLinkTests(TestCase):
+    def test_published_guides_exclude_internal_plans(self):
+        for source, target in _published_sources().items():
+            with self.subTest(source=source):
+                self.assertTrue(source.is_relative_to(DOCS))
+                self.assertNotIn("roadmap", target.stem)
+                self.assertNotEqual(target.stem, "delivery-history")
+
     def test_sibling_cross_section_and_index_urls(self):
         published = _published_sources()
         cases = [
             (
                 "dft-production-core.md",
-                "dft-roadmap.md#next",
-                "/mlx-atomistic/dft/dft-roadmap/#next",
+                "dft-core-observables.md#density-of-states",
+                "/mlx-atomistic/dft/dft-core-observables/#density-of-states",
             ),
             (
                 "dft-geometry-optimization.md",
@@ -23,22 +30,22 @@ class PublishedLinkTests(TestCase):
                 "/mlx-atomistic/dft/dft-periodic-relaxation/",
             ),
             (
-                "dft-roadmap.md",
-                "dft-core-observables.md",
-                "/mlx-atomistic/dft/dft-core-observables/",
+                "dft-production-core.md",
+                "dft-metallic-validation.md",
+                "/mlx-atomistic/dft/dft-metallic-validation/",
             ),
             (
-                "dft-roadmap.md",
+                "dft-production-core.md",
                 "dft-finite-displacement-phonons.md",
                 "/mlx-atomistic/dft/dft-finite-displacement-phonons/",
             ),
             (
-                "dft-roadmap.md",
+                "dft-production-core.md",
                 "dft-gth-transferability.md",
                 "/mlx-atomistic/dft/dft-gth-transferability/",
             ),
             (
-                "dft-roadmap.md",
+                "dft-production-core.md",
                 "dft-periodic-spin.md",
                 "/mlx-atomistic/dft/dft-periodic-spin/",
             ),
@@ -63,13 +70,13 @@ class PublishedLinkTests(TestCase):
             dist = Path(directory)
             page = dist / "dft" / "core" / "index.html"
             page.parent.mkdir(parents=True)
-            target = dist / "dft" / "roadmap" / "index.html"
+            target = dist / "dft" / "forces" / "index.html"
             target.parent.mkdir(parents=True)
-            target.write_text("<h1>Roadmap</h1>")
+            target.write_text("<h1>Forces</h1>")
             page.write_text(
-                '<a href="./roadmap.md">broken file link</a>'
-                '<a href="./roadmap/">wrong nesting</a>'
-                '<a href="/mlx-atomistic/dft/roadmap/#next">valid published link</a>'
+                '<a href="./forces.md">broken file link</a>'
+                '<a href="./forces/">wrong nesting</a>'
+                '<a href="/mlx-atomistic/dft/forces/#next">valid published link</a>'
                 '<a href="https://github.com/org/repo/blob/main/README.md">source</a>'
                 '<a href="/">organization home</a>'
             )

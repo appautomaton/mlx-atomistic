@@ -1,19 +1,11 @@
 # DFT General Periodic Cell Geometry
 
-This document records the completed scientific and engineering contract for
-Phase 3 of the [DFT roadmap](./dft-roadmap.md). It replaces the periodic
-runtime's orthorhombic-only geometry assumptions with one full-rank cell model
-while preserving the accepted orthorhombic numerical path.
+Periodic calculations use a full-rank cell matrix for both orthorhombic
+and nonorthogonal cells. The same cell defines the grid, reciprocal lattice,
+distances and checkpoint identity.
 
-## Objective
-
-Allow the periodic PBE/GTH runtime to operate on any finite, right-handed
-`3 x 3` cell matrix admitted by the project-level `Cell`. This phase changes
-fixed-cell geometry only. It does not add stress or variable-cell relaxation.
-
-The implementation must extend the existing `Cell`, `RealSpaceGrid`,
-`ReciprocalGrid`, and `PeriodicDFTSystem` contracts. It must not introduce a
-second DFT-specific cell type.
+Pass a finite, right-handed `3 x 3` matrix to `Cell`. The periodic system
+and both real-space and reciprocal-space grids use this geometry.
 
 ## Matrix Convention
 
@@ -79,14 +71,14 @@ fingerprints, SCF energies, and forces within the existing locked tolerances.
 The general formulas must not silently replace an orthorhombic fast path where
 that would perturb an accepted float32 trajectory.
 
-Unsupported work remains fail-closed. Phase 3 does not admit singular or
-left-handed cells, variable FFT topology during one calculation, stress,
-variable-cell optimization, crystallographic symmetry reduction, or slab and
-isolated electrostatics.
+The cell must be nonsingular and right-handed. This fixed-cell validation
+keeps the FFT topology constant and uses fully periodic electrostatics.
+See [stress and variable-cell relaxation](./dft-stress-variable-cell.md)
+for calculations that change the cell.
 
 ## Acceptance Criteria
 
-The implementation is complete only when all of the following pass:
+The fixed-cell checks cover these cases.
 
 - direct/reciprocal duality and fractional/Cartesian round trips for cubic,
   hexagonal, and low-symmetry cells;
@@ -102,17 +94,13 @@ The implementation is complete only when all of the following pass:
 - one source-bound hexagonal crystal and one bounded low-symmetry numerical
   case close their declared energy and force gates.
 
-Only targeted unit and compatibility tests ran during implementation. The
-material-level calculation ran after the runtime source and protocol were
-frozen; remote CPU CI carries the full regression suite.
-
 ## Accepted Result
 
 The current-verified material case is ideal 2H-Silicon in the lonsdaleite
 `A_hP4_194_f-001` prototype. The `P63/mmc` four-atom cell uses `z = 1/16`, the
 accepted Silicon lattice as its source scale, PBE-PW92, `Si GTH-PBE-q4`, a
 `25 Ha` cutoff, a `40 x 40 x 64` FFT grid, and a `6 x 6 x 4`
-Monkhorst-Pack mesh. The fixed cell remained immutable while the Phase 2
+Monkhorst-Pack mesh. The fixed cell remained immutable while the fixed-cell
 optimizer relaxed the symmetry-allowed internal coordinate.
 
 The calculation converged in three accepted ionic steps, four SCF evaluations,
@@ -136,19 +124,7 @@ GTH lattice-translation invariance, and complete matrix identity in SCF state
 metadata. The result establishes ordinary fixed full-rank cell execution; it
 does not establish stress or variable-cell relaxation.
 
-## Delivery
-
-Delivered in this phase:
-
-1. General real and reciprocal grid geometry and reduced k-point mapping.
-2. Full-matrix `PeriodicDFTSystem` construction and immutable updates.
-3. Full-rank periodic Ewald energy and analytic forces.
-4. Matrix identity through SCF, forces, checkpoints, and reports.
-5. Targeted orthorhombic compatibility and nonorthogonal correctness tests.
-6. Source-bound 2H-Silicon evidence. Repository CI remains the merge gate.
-
 ## Out Of Scope
 
-Stress, cell derivatives, cell optimization, coupled ion/cell relaxation,
-phonons, spin, and new exchange-correlation or pseudopotential families remain
-separate roadmap phases.
+These results cover fixed-cell geometry and forces. For other observables,
+see the [validation by workflow](./dft-production-core.md#validation-by-workflow).

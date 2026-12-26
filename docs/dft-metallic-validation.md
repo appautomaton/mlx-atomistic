@@ -1,21 +1,12 @@
 # DFT Metallic Validation
 
-This document is the completed scientific specification and evidence summary
-for Phase 1 of the [DFT roadmap](./dft-roadmap.md). It closes one
-material-level metallic validation without expanding the runtime beyond the
-existing unpolarized PBE/GTH and Fermi-Dirac capability.
+The fcc aluminum reference tests unpolarized periodic PBE with GTH
+pseudopotentials and Fermi-Dirac occupations. Its error bounds apply to
+the material and numerical settings below.
 
-## Objective
-
-Promote fcc Aluminum from an execution smoke test to a source-bound metallic
-equation-of-state validation. The accepted workload must exercise a global
-chemical potential, fractional occupations, electronic entropy, and the
-Helmholtz free energy `F = E - TS` over a converged weighted k-point mesh.
-
-The work must also make the dense metallic mesh practical. It may add general
-k-point construction and explicit symmetry-reduction utilities, but it must
-not add a reference engine, automatic space-group detection, a C++ extension,
-or a new dependency.
+The equation of state uses a global chemical potential, fractional
+occupations, electronic entropy and the Helmholtz free energy `F = E - TS`
+over a converged weighted k-point mesh.
 
 ## Source Contract
 
@@ -63,7 +54,7 @@ protocol evidence, not a substitute for the source result files above.
 ## Local Protocol
 
 The source primitive cell is represented locally as the equivalent four-atom
-conventional cubic cell because the DFT grid was orthorhombic in Phase 1, before Phase 3 generalized `RealSpaceGrid` to full-rank cells. The
+conventional cubic cell used in the original orthorhombic calculation. The
 seven volumes are the source lattice scaled by volume factors
 `0.94, 0.96, 0.98, 1.00, 1.02, 1.04, 1.06` around
 `4.040422065345 A`.
@@ -162,24 +153,8 @@ These measurements are current-verified for this workload and power state,
 not a cross-device performance claim. Raw reports remain under gitignored
 `results/`.
 
-## Delivery Plan
-
-1. Commit the compact, hash-guarded Aluminum reference bundle and portable
-   workload preparation contract.
-2. Add and test Gamma-centered meshes and explicit reciprocal-symmetry
-   reduction without changing existing `MonkhorstPackGrid` behavior.
-3. Add a bounded Aluminum point runner and fail-early admission ladder for band
-   capacity, cutoff, k-point density, and the seven-volume EOS.
-4. Run the ladder on Metal, retain only generated evidence under `results/`,
-   and promote the smallest profile that passes every locked gate.
-5. Commit the accepted scientific summary, runtime measurement, known
-   boundary, and roadmap status; keep raw calculations gitignored.
-
-All five delivery steps are complete.
-
 ## Out Of Scope
 
-This phase does not add spin polarization, general cells, stress, ionic
-relaxation, projected observables, new exchange-correlation functionals,
-automatic crystal-symmetry discovery, or broad Aluminum chemistry. Those
-claims remain governed by later roadmap phases.
+The reference covers the equation of state of bulk fcc aluminum under
+the stated conditions. It does not establish accuracy for other aluminum
+structures, spin polarization, stress or ionic relaxation.

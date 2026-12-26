@@ -1,19 +1,12 @@
 # DFT Stress And Variable-Cell Relaxation
 
-This document is the scientific and engineering contract for Phase 4 of the
-[DFT roadmap](./dft-roadmap.md). It adds periodic stress and restartable cell
-optimization on the full-rank cell foundation delivered by Phase 3.
+Periodic calculations support analytic stress and restartable cell
+optimization with a [full-rank cell matrix](./dft-general-cell-geometry.md).
 
-## Objective
-
-Provide a reliable periodic stress tensor and use it to optimize cell geometry
-at fixed external pressure. The implementation must support cell-only and
-coupled ion/cell workflows without weakening SCF convergence, force, identity,
-or artifact-integrity requirements.
-
-The legacy `finite_difference_stress` teaching surface is not the controller
-for this phase. Its orthorhombic diagonal scope and historical pressure sign
-remain a separate proof-level boundary.
+At fixed external pressure, optimize the cell alone or relax both the
+cell and the ions. The periodic controller uses the stress convention below.
+The legacy `finite_difference_stress` example covers only diagonal strains
+in an orthorhombic cell.
 
 ## Stress Convention
 
@@ -205,7 +198,7 @@ variable-cell checkpoints remain distinct artifact types.
 
 ## Acceptance Criteria
 
-The phase closes only when all of the following pass:
+These checks cover the stress tensor, optimizer and restart behavior.
 
 - quadratic analytic energy models recover exact diagonal and shear stress;
 - isotropic, diagonal, and symmetric modes agree on shared components;
@@ -224,27 +217,8 @@ The phase closes only when all of the following pass:
 - complete wall time and peak physical memory are recorded once after source
   and thresholds are frozen.
 
-Only affected unit modules run during implementation. The source-bound
-material calculation runs once at the final gate; remote CPU CI carries the
-complete regression suite.
-
-## Delivery Order
-
-1. Implement the controlled periodic stress oracle and topology gate.
-2. Add immutable full-matrix cell updates with fractional-position scaling.
-3. Add cell-only enthalpy minimization and accepted-state continuation.
-4. Compose bounded ionic and cell steps for coupled relaxation.
-5. Add atomic outer checkpoint/resume.
-6. Close targeted numerical gates and the source-bound Silicon validation.
-7. Update capability docs and merge only after repository CI passes.
-
-The analytic closure follows the same contract in four bounded slices: build
-one differentiable frozen energy graph, validate every term, make the cell
-controller consume the admitted derivative, then rerun the source-bound
-material and higher-cutoff Pulay gates once.
-
 ## Out Of Scope
 
 External anisotropic pressure, symmetry-constrained lattice families,
 transition-state cell paths, molecular or slab boundary conditions, phonons,
-and periodic spin remain separate work.
+and periodic spin fall outside this validation.

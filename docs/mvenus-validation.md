@@ -1,10 +1,14 @@
 # mVenus validation protocol
 
-The target is a prediction of delayed-fluorescence decay at a withheld
-light intensity for mVenus and its variants. Separate the [tests of the
-implementation](./delivery-history.md#mvenus-capabilities-and-evidence)
-from validation against measurements. See the [active work](./roadmap.md)
-for the order of the next checks.
+This protocol separates numerical agreement on a fixed structure from a
+prediction of delayed fluorescence at a withheld light intensity.
+
+The [integration test](../tests/test_mvenus_photophysics_pipeline.py)
+checks the workflow on synthetic inputs. It uses formaldehyde for the
+electronic calculation and tests chromophore extraction separately.
+The same simulator supplies both calibration and withheld data. A passing
+test establishes internal consistency only. A prediction for mVenus or a
+variant requires independent measurements.
 
 ## Define the input
 
@@ -232,18 +236,12 @@ Compare a range-separated hybrid (`CAM-B3LYP`) and a global hybrid
 Tamm-Dancoff approximation against correlated reference calculations on the
 same `mVenus` geometries (`project-derived`, unexecuted). Check state
 character and oscillator strengths. Check the `RI-TDA` gradients against finite
-differences on tracked `mVenus` states. Keep the [periodic DFT roadmap](./dft-roadmap.md)
-independent.
+differences on tracked `mVenus` states.
 
-`project-derived` Evaluate machine learning candidates by the observable
-they can supply using [`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py).
-Test [OMNI-P3x](https://zenodo.org/records/24344108)
-on anionic singlet cases with a matched embedding baseline. Compare
-[UMA](https://facebookresearch.github.io/fairchem/uma) on ground-state
-energies and forces. Treat [LOGOS](https://arxiv.org/abs/2606.16905)
-sequence scores as proposals. Require separate evidence for triplet
-transitions and couplings. Keep external reference engines off the runtime
-path and retain a quantum fallback for unvalidated states.
+[`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py) evaluates a model
+for a specific observable. A ground-state force comparison cannot validate
+triplet transitions or couplings. Keep a quantum fallback for unvalidated
+states and use external reference engines only for comparison.
 
 Use separate ground, emitting and triplet ensembles via
 [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py).

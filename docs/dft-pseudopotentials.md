@@ -59,9 +59,9 @@ finite difference. The variable-cell controller uses this stress API.
 No UPF material relaxation is certified.
 
 The real-file Si ONCVPSP test runs one Γ-only SCF iteration at 4 Ha.
-It checks execution and projector use. The [next material check](./roadmap.md#periodic-dft)
-requires converged relative energies, forces and stress against a
-same-file reference.
+It checks execution and projector use. Validating material accuracy requires
+converged relative energies, forces and stresses from a reference calculation
+using the same pseudopotential file.
 
 ## GTH
 
@@ -82,10 +82,10 @@ harmonics including the five d-channel projectors in Quantum ESPRESSO
 ordering. The f channel admits only its first radial projector. Analytic harmonic identities, Hermiticity, and cell
 translation invariance are deterministic gates. This implementation support
 does not by itself certify d-block material transferability. The bcc Iron
-PBE/GTH-q16 cutoff and k-point study now passes the Phase 5 material gate,
-while the matching q8 study retains a failed magnetic-moment gate. Phase 7
-now computes a multi-material coverage and science matrix rather than
-generalizing from q16. The current Fe q16 full-versus-reduced SCF oracle passes
+PBE/GTH-q16 cutoff and k-point study passes its magnetic-moment check.
+The matching q8 study fails it. The [transferability matrix](./dft-gth-transferability.md)
+reports results separately for each material and observable.
+The current Fe q16 full-versus-reduced SCF oracle passes
 after exact rotated-density reconstruction. Coverage is complete, but the
 production GTH envelope remains unverified because locked MgO residuals and
 older evidence-identity blockers are retained.

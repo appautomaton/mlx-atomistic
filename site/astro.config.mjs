@@ -79,7 +79,7 @@ export default defineConfig({
     // The second is the generated API reference under /api/. Those pages carry
     // noindex, and asking a crawler to fetch a page in order to be told not to
     // index it is the whole cost with none of the benefit. They stay reachable
-    // through the sidebar and the /api/ index, which is hand-written and stays
+    // through the sidebar and the generated /api/ index, which stays
     // listed here.
     sitemap({
       filter: (page) =>

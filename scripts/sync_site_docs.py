@@ -38,15 +38,12 @@ NARRATIVE_TARGETS = {
     "dft-numerics.md": "dft/dft-numerics.md",
     "dft-production-core.md": "dft/dft-production-core.md",
     "dft-pseudopotentials.md": "dft/dft-pseudopotentials.md",
-    "dft-roadmap.md": "dft/dft-roadmap.md",
     "dft-scf-core.md": "dft/dft-scf-core.md",
     "dft-stress-variable-cell.md": "dft/dft-stress-variable-cell.md",
-    "delivery-history.md": "project/delivery-history.md",
     "mvenus-validation.md": "project/mvenus-validation.md",
     "mlmm-explicit-water.md": "project/mlmm-explicit-water.md",
     "pet-mad.md": "project/pet-mad.md",
     "release.md": "project/release.md",
-    "roadmap.md": "project/roadmap.md",
     "validation-and-performance.md": "project/validation-and-performance.md",
 }
 
