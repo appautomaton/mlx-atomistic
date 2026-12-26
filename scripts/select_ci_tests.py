@@ -143,6 +143,7 @@ PERIODIC_DFT_BASELINE_CROSSING_TESTS: frozenset[str] = frozenset(
         "tests/test_minimize.py",
         "tests/test_real_mm_core.py",
         "tests/test_runtime_boundaries.py",
+        "tests/test_session_model_contracts.py",
         "tests/test_site_docs.py",
         "tests/test_wave_e_gpu_residency.py",
         "tests/test_wave_f_handoff_residency.py",
@@ -152,6 +153,7 @@ PERIODIC_DFT_BASELINE_CROSSING_TESTS: frozenset[str] = frozenset(
 REVIEWED_PERIODIC_DFT_CONSUMERS: frozenset[str] = frozenset(
     {
         "src/mlx_atomistic/__init__.py",
+        "src/mlx_atomistic/_session/model_contracts.py",
         "src/mlx_atomistic/ase.py",
         "src/mlx_atomistic/bomd.py",
         "src/mlx_atomistic/examples.py",
@@ -965,9 +967,6 @@ def plan_local_diff(
         )
 
     base_modes, _ = base_tree_info
-    pre_selector_history = (
-        SELECTOR_CONTRACT_TEST not in base_modes and SELECTOR_CONTRACT_TEST not in modes
-    )
     diff_raw = _git_bytes(
         repo_root,
         ["diff", "--no-renames", "--raw", "-z", base_sha, target_sha],
@@ -983,7 +982,8 @@ def plan_local_diff(
         merge_sha=target_sha,
         tree_sha=tree_sha,
         precheck_error="git_diff_failed" if diff_raw is None else None,
-        historical_base_modes=base_modes if pre_selector_history else None,
+        # A registered test or consumer that is newer than the replayed commit does not apply.
+        historical_base_modes=base_modes,
     )
 
 

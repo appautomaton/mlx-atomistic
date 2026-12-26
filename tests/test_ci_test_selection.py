@@ -168,6 +168,7 @@ def test_allowlisted_edits_and_new_periodic_dft_test_select_candidate_set(repo_t
             "tests/test_minimize.py",
             "tests/test_real_mm_core.py",
             "tests/test_runtime_boundaries.py",
+            "tests/test_session_model_contracts.py",
             "tests/test_site_docs.py",
             "tests/test_wave_e_gpu_residency.py",
             "tests/test_wave_f_handoff_residency.py",

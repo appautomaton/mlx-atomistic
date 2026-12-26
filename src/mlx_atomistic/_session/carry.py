@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
-from mlx_atomistic._session.model_contracts import model_inputs
+from mlx_atomistic._session.model_contracts import model_inputs, require_verifiable_models
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -806,6 +806,7 @@ def _validate_checkpoint_force_terms(
         raise ValueError(
             "missing Simulation force identity. Resume prepared checkpoints with run_mlx"
         )
+    require_verifiable_models(terms)
     if force_terms_identity(terms) != session_meta["force_terms_identity"]:
         msg = "checkpoint force-term parameters do not match the provided force_terms"
         raise ValueError(msg)

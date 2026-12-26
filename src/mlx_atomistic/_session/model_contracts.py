@@ -7,7 +7,7 @@ Classes are matched by qualified name, so no model module is imported here.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from math import isclose
 from typing import Any
 
@@ -36,6 +36,50 @@ def _behler_parrinello(model: Any) -> dict[str, Any]:
     # caches or follow from the config.
     parameters = {key: item for key, item in model.items() if not key.startswith("_")}
     return {"config": model._config, "parameters": parameters}
+
+
+def _pseudopotential(pseudo: Any) -> dict[str, Any]:
+    from mlx_atomistic.dft._periodic_artifact_contracts import _single_pseudopotential_payload
+
+    # The solver integrates each projector on its own grid, which the payload leaves out.
+    grids = [projector.radial_grid for projector in pseudo.nonlocal_projectors]
+    return {**_single_pseudopotential_payload(pseudo), "projector_grids": grids}
+
+
+def _periodic_dft(term: Any) -> dict[str, Any]:
+    # Building the term has loaded the DFT package already.
+    from mlx_atomistic.bomd import _resolve_per_ion_pseudopotentials
+    from mlx_atomistic.dft._periodic_artifact_contracts import _config_payload
+    from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+    from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
+
+    symbols, pseudos = term._symbols, term._pseudopotentials
+    if symbols is not None:
+        pseudos = _resolve_per_ion_pseudopotentials(pseudos, n_atoms=len(symbols), symbols=symbols)
+    if isinstance(pseudos, PseudopotentialData):
+        pseudos = _pseudopotential(pseudos)
+    elif isinstance(pseudos, Mapping):
+        pseudos = {key: _pseudopotential(pseudo) for key, pseudo in pseudos.items()}
+    else:
+        pseudos = [_pseudopotential(pseudo) for pseudo in pseudos]
+    mesh, functional = term._kpoint_mesh, term._xc_functional
+    return {
+        "pseudopotentials": pseudos,
+        "symbols": symbols,
+        "grid_shape": term._grid_shape,
+        "cutoff_hartree": term._cutoff_hartree,
+        "kpoints": [(k.vector, k.weight, k.coordinate_system) for k in mesh.points],
+        "kpoint_symmetry": mesh.to_dict().get("point_group_symmetry"),
+        "scf": _config_payload(term._scf_config),
+        "functional": ProductionPBEExchangeCorrelation() if functional is None else functional,
+        "bands": None if term._n_bands is None else int(term._n_bands),
+        "electrons": None if term._electron_count is None else float(term._electron_count),
+        "default_cell": None if term._default_cell is None else term._default_cell.matrix,
+        "length_unit_in_angstrom": term._unit_system.coordinate_scale_to_angstrom,
+        "extrapolation_order": term._extrapolation_order,
+        "reuse_coefficients": term._reuse_coefficients,
+        "max_extrapolation_displacement_angstrom": term._max_displacement_angstrom,
+    }
 
 
 def _public_fields(_: Any) -> dict[str, Any]:
@@ -78,6 +122,7 @@ _INPUTS: dict[str, _Reader] = {
         "unwrap_parents": term._parents,
         "unwrap_children": term._children,
     },
+    "mlx_atomistic.bomd.PeriodicDFTForceTerm": _periodic_dft,
     "mlx_atomistic.qc.grad.QCForceTerm": _public_fields,
     "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _public_fields,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _without_last_result,
@@ -114,8 +159,48 @@ def model_inputs(value: object) -> dict[str, Any] | None:
     return inputs
 
 
+def _is_builtin_functional(functional: object) -> bool:
+    # A combined functional holds others, and each of them must be built in.
+    return type(functional).__module__ in {
+        "mlx_atomistic.dft.gga",
+        "mlx_atomistic.dft.xc",
+    } and all(
+        isinstance(item, (str, int, float)) or _is_builtin_functional(item)
+        for item in vars(functional).values()
+    )
+
+
+def require_verifiable_models(terms: Sequence[object]) -> None:
+    """Reject a DFT term whose functional a checkpoint cannot identify.
+
+    Args:
+        terms: Force terms for a resumed simulation.
+
+    Raises:
+        ValueError: If a periodic DFT term has a custom exchange-correlation functional.
+    """
+
+    for term in terms:
+        if not any(
+            _class_name(cls) == "mlx_atomistic.bomd.PeriodicDFTForceTerm"
+            for cls in type(term).__mro__
+        ):
+            continue
+        functional = term._xc_functional
+        if functional is not None and not _is_builtin_functional(functional):
+            raise ValueError(
+                f"force term {term.name!r} has a custom xc_functional, "
+                "which a checkpoint cannot verify. Start a new run"
+            )
+
+
 def _own_units(term: Any) -> tuple[str, str]:
     return term.unit, term.energy_unit
+
+
+def _periodic_dft_units(term: Any) -> tuple[str, str]:
+    angstrom = term._unit_system.coordinate_scale_to_angstrom == 1.0
+    return "angstrom" if angstrom else "nanometer", "kJ/mol"
 
 
 def _aceff_units(term: Any) -> tuple[str, str]:
@@ -136,6 +221,7 @@ def _aceff_units(term: Any) -> tuple[str, str]:
 _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
     "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
     "mlx_atomistic.tensornet2.AceFFForceTerm": _aceff_units,
+    "mlx_atomistic.bomd.PeriodicDFTForceTerm": _periodic_dft_units,
     "mlx_atomistic.qc.grad.QCForceTerm": _own_units,
     "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _own_units,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _own_units,
@@ -161,13 +247,14 @@ def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | Non
     if unit_system is None:
         return
     lengths, energies = SUPPORTED_REAL_UNITS["coordinates"], SUPPORTED_REAL_UNITS["energy"]
+    coordinates = "nanometer" if unit_system.coordinates == "nm" else unit_system.coordinates
     remedy = "Set the term to these units or pass an adapter that converts them"
     for term in terms:
         declared = _UNITS.get(_class_name(type(term)))
         if declared is None:
             continue
         length, energy = declared(term)
-        if unit_system.coordinates in lengths and unit_system.coordinates != length:
+        if coordinates in lengths and coordinates != length:
             raise ValueError(
                 f"force term {term.name!r} reads positions in {length}, "
                 f"but unit_system has {unit_system.coordinates}. {remedy}"

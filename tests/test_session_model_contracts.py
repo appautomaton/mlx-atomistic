@@ -16,6 +16,16 @@ import pytest
 import mlx_atomistic.simulation as simulation_module
 from mlx_atomistic._session import carry, model_contracts
 from mlx_atomistic._session.carry import force_terms_identity
+from mlx_atomistic.bomd import PeriodicDFTForceTerm
+from mlx_atomistic.dft import (
+    GTHProjectorChannel,
+    PeriodicSCFConfig,
+    PseudopotentialData,
+    PseudopotentialFormat,
+)
+from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+from mlx_atomistic.dft.pseudopotentials import NonlocalProjectorData, RadialGrid
+from mlx_atomistic.dft.xc import LDACorrelationPZ81, LDAExchangeCorrelation
 from mlx_atomistic.forcefields import HarmonicBondPotential
 from mlx_atomistic.mlip import MLIPForceTerm
 from mlx_atomistic.mlip_train import BehlerParrinelloConfig, BehlerParrinelloMLP
@@ -109,7 +119,53 @@ def mlip(*, active=(0, 1), **config):
     return MLIPForceTerm(model, WATER, 4.0, active_indices=active, periodic=False)
 
 
+HELIUM = PseudopotentialData(
+    element="He",
+    format=PseudopotentialFormat.GTH,
+    valence_charge=2.0,
+    gth_rloc=0.55,
+    gth_coefficients=(-1.0,),
+    gth_channels=(GTHProjectorChannel(0, 0.55, ((0.5,),)),),
+)
+
+
+def upf(*, projector_radii=(0.0, 0.5, 1.0), generated="today"):
+    weights = (0.1, 0.4, 0.1)
+    grid = RadialGrid((0.0, 0.5, 1.0), (-2.0, -1.5, -1.0), integration_weights=weights)
+    values = (0.0, 0.3, 0.1)
+    projector_grid = RadialGrid(projector_radii, values, integration_weights=weights)
+    return PseudopotentialData(
+        element="He",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=2.0,
+        local_grid=grid,
+        nonlocal_projectors=(NonlocalProjectorData(0, values, projector_grid, 1.0),),
+        nonlocal_coupling_matrix=((0.5,),),
+        metadata={
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": False,
+            "generated": generated,
+        },
+    )
+
+
+def periodic_dft(pseudopotentials=HELIUM, **options):
+    settings = {
+        "grid_shape": (8, 8, 8),
+        "cutoff_hartree": 4.0,
+        "symbols": ("He", "He", "He"),
+        "cell": [3.0, 3.0, 3.0],
+        **options,
+    }
+    return PeriodicDFTForceTerm(pseudopotentials=pseudopotentials, **settings)
+
+
 CLUSTER = [8, 6, 6, 1]
+NANOMETER = MDUnitSystem(coordinates="nanometer")
 # Each pair differs in one input that the identity did not cover before.
 CHANGED: dict[str, tuple[Callable, Callable]] = {
     "PET parameters": (pet, lambda: pet(seed=1)),
@@ -148,6 +204,38 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
     ),
     "MLIP active atoms": (mlip, lambda: mlip(active=(0, 2))),
     "MLIP settings": (mlip, lambda: mlip(cutoff_envelope="hard")),
+    "DFT GTH content": (
+        periodic_dft,
+        lambda: periodic_dft(replace(HELIUM, gth_coefficients=(-1.1,))),
+    ),
+    "DFT UPF projector grid": (
+        lambda: periodic_dft(upf()),
+        lambda: periodic_dft(upf(projector_radii=(0.0, 0.6, 1.0))),
+    ),
+    "DFT pseudopotential per atom": (
+        lambda: periodic_dft({"He": HELIUM, "X": upf()}),
+        lambda: periodic_dft([HELIUM, HELIUM, upf()]),
+    ),
+    "DFT symbols": (periodic_dft, lambda: periodic_dft(symbols=("He", "He", "X"))),
+    "DFT grid": (periodic_dft, lambda: periodic_dft(grid_shape=(8, 8, 10))),
+    "DFT cutoff": (periodic_dft, lambda: periodic_dft(cutoff_hartree=5.0)),
+    "DFT k-points": (periodic_dft, lambda: periodic_dft(kpoint_mesh=(2, 1, 1))),
+    "DFT SCF tolerance": (
+        periodic_dft,
+        lambda: periodic_dft(scf_config=PeriodicSCFConfig(density_tolerance=1e-6)),
+    ),
+    "DFT functional": (periodic_dft, lambda: periodic_dft(xc_functional=LDAExchangeCorrelation())),
+    "DFT functional parameter": (
+        lambda: periodic_dft(xc_functional=LDAExchangeCorrelation()),
+        lambda: periodic_dft(
+            xc_functional=LDAExchangeCorrelation(correlation=LDACorrelationPZ81(a=0.03))
+        ),
+    ),
+    "DFT bands": (periodic_dft, lambda: periodic_dft(n_bands=5)),
+    "DFT electrons": (periodic_dft, lambda: periodic_dft(electron_count=4.0)),
+    "DFT default cell": (periodic_dft, lambda: periodic_dft(cell=[3.0, 3.0, 3.2])),
+    "DFT length unit": (periodic_dft, lambda: periodic_dft(unit_system=NANOMETER)),
+    "DFT starting density": (periodic_dft, lambda: periodic_dft(extrapolation_order=0)),
 }
 
 
@@ -196,6 +284,39 @@ def test_mlip_identity_ignores_the_species_cache_of_the_model(monkeypatch):
     assert force_terms_identity([used]) == force_terms_identity([fresh])
 
 
+def test_equal_dft_settings_resume_without_the_solver_history():
+    used = periodic_dft(upf())
+    used._density_history.append(mx.zeros((8, 8, 8)))
+    used._last_scf = used._cached_output = object()
+    saved = simulation(used).checkpoint()
+    # Another spelling of the same defaults, and a pseudopotential from another file.
+    fresh = periodic_dft(
+        {"He": upf(generated="yesterday")},
+        kpoint_mesh=(1, 1, 1),
+        scf_config=PeriodicSCFConfig(),
+        xc_functional=ProductionPBEExchangeCorrelation(),
+        unit_system=MDUnitSystem(),
+    )
+    assert Simulation.from_checkpoint(saved, force_terms=fresh).step == 0
+
+
+class CustomExchange:
+    name = "dirac-exchange"
+
+    def evaluate(self, density, grid=None, *, density_floor=1e-12):
+        raise AssertionError("no SCF runs in these tests")
+
+
+@pytest.mark.parametrize(
+    "functional", [CustomExchange(), LDAExchangeCorrelation(exchange=CustomExchange())]
+)
+def test_dft_with_a_custom_functional_cannot_resume(functional):
+    term = periodic_dft(xc_functional=functional)
+    saved = simulation(term).checkpoint()
+    with pytest.raises(ValueError, match="custom xc_functional"):
+        Simulation.from_checkpoint(saved, force_terms=term)
+
+
 @pytest.mark.parametrize("term_type", [CISForceTerm, TDAForceTerm])
 def test_excited_state_identity_ignores_the_last_result(term_type, monkeypatch):
     fresh, used = (term_type(["H", "H"], "sto-3g") for _ in range(2))
@@ -227,7 +348,6 @@ def test_identities_of_other_terms_are_unchanged(monkeypatch):
         assert force_terms_identity([term]) == previous_identity(term, monkeypatch)
 
 
-NANOMETER = MDUnitSystem(coordinates="nanometer")
 MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
     "PET in nm": (pet, NANOMETER, "positions in angstrom"),
     "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
@@ -253,6 +373,12 @@ MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
         "energies in hartree",
     ),
     "D3 in nm": (lambda: D3ForceTerm(["O", "H", "H"]), NANOMETER, "positions in angstrom"),
+    "DFT in nm": (periodic_dft, NANOMETER, "positions in angstrom"),
+    "DFT set to nm": (
+        lambda: periodic_dft(unit_system=NANOMETER),
+        MDUnitSystem(),
+        "positions in nanometer",
+    ),
 }
 
 
@@ -316,6 +442,8 @@ class BohrTerm:
         (lambda: capped(pet(CLUSTER), units=NANOMETER), NANOMETER),
         (lambda: ScaledPET(synthetic_weights(), WATER), NANOMETER),
         (mlip, NANOMETER),
+        (periodic_dft, MDUnitSystem()),
+        (lambda: periodic_dft(unit_system=NANOMETER), MDUnitSystem(coordinates="nm")),
         (BohrTerm, MDUnitSystem()),
         (aceff, MDUnitSystem(energy="electronvolt")),
         (pet, MDUnitSystem(coordinates="reduced", energy="reduced")),
