@@ -267,6 +267,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
     observer = RuntimeObserver(
         synchronize=mx.synchronize,
         detail_events=arguments.shape_profile,
+        max_events=None if arguments.shape_profile else 0,
     )
     config = scf_gate_config(
         case,

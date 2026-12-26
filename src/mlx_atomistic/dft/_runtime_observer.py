@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -76,17 +77,21 @@ class RuntimeObserver:
         synchronize: Optional MLX synchronization callable around measured phases.
         clock: Monotonic clock callable. Defaults to ``perf_counter``.
         detail_events: Whether callers should emit lane- and batch-level detail.
-            Defaults to ``True``; full production runs can disable it in favor of
+            Defaults to ``True``. Full production runs can disable it in favor of
             collective progress summaries.
+        max_events: Keep the newest events up to this count. Zero retains no
+            events. Callbacks and aggregate counters still cover the whole run.
+            The default ``None`` preserves the complete trace for evidence.
     """
 
     callback: EventCallback | None = None
     synchronize: Synchronize | None = None
     clock: Clock = perf_counter
     detail_events: bool = True
+    max_events: int | None = None
     _started: float = field(init=False, repr=False)
     _sequence: int = field(default=0, init=False, repr=False)
-    _events: list[dict[str, object]] = field(default_factory=list, init=False, repr=False)
+    _events: deque[dict[str, object]] = field(init=False, repr=False)
     _work: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _memory: dict[str, int | None] = field(default_factory=dict, init=False, repr=False)
     _phases: dict[str, float] = field(default_factory=dict, init=False, repr=False)
@@ -101,6 +106,11 @@ class RuntimeObserver:
         if type(self.detail_events) is not bool:
             msg = "detail_events must be a bool"
             raise ValueError(msg)
+        if self.max_events is not None and (
+            type(self.max_events) is not int or self.max_events < 0
+        ):
+            raise ValueError("max_events must be a nonnegative integer or None")
+        self._events = deque(maxlen=self.max_events)
         self._started = self.clock()
         self._work = dict.fromkeys(WORK_COUNTER_NAMES, 0)
         self._memory = dict.fromkeys(MEMORY_FIELD_NAMES)
@@ -242,7 +252,7 @@ class RuntimeObserver:
                 self._phase_stack[-1][2] = float(self._phase_stack[-1][2]) + elapsed
 
     def snapshot(self) -> dict[str, object]:
-        """Return reconciled events, work, memory, and exclusive phase timings."""
+        """Return events and whole-run metrics, identifying any omitted event history."""
 
         if self._phase_stack:
             msg = "cannot snapshot while a runtime phase is active"
@@ -252,7 +262,7 @@ class RuntimeObserver:
         total = max(elapsed, accounted)
         phases = dict(self._phases)
         phases["unaccounted"] = max(total - accounted, 0.0)
-        return {
+        snapshot: dict[str, object] = {
             "schema_version": OBSERVATION_SCHEMA,
             "total_elapsed_seconds": total,
             "phase_seconds": phases,
@@ -268,6 +278,9 @@ class RuntimeObserver:
             ],
             "events": [dict(event) for event in self._events],
         }
+        if self._events.maxlen is not None:
+            snapshot["omitted_events"] = self._sequence - len(self._events)
+        return snapshot
 
 
 def observed_phase(
