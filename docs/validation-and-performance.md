@@ -166,7 +166,8 @@ files cover:
   run on the CPU with random weights. `tests/test_pet_gates.py` holds the CPU gates of
   XS, `tests/test_pet_metal_gates.py` its Metal gates, and
   `tests/test_pet_size_gates.py` all gates of S and M. See the
-  [commands](./pet-mad.md#run-the-gates).
+  [commands](./pet-mad.md#run-the-gates) for v1.6. The [version 2 checks](./pet-mad.md#validation-of-version-2)
+  use `tests/test_pet_mad2.py` with small, separate controls.
 
 ### Model validation criteria
 

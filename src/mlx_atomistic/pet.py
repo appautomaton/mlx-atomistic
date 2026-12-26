@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -66,6 +66,12 @@ _FIXED_SETTINGS: dict[str, Any] = {
 }
 # Settings of features that are switched off. They have no effect.
 _INACTIVE_SETTINGS = frozenset({"max_charge", "max_spin_multiplicity"})
+_V2_SETTINGS = {
+    "smooth_attention_cutoff": True,
+    "head_type": "per_target",
+    "num_head_layers": 2,
+    "readout_type": None,
+}
 _LONG_RANGE_SETTINGS = frozenset(
     {"enable", "use_ewald", "smearing", "kspace_resolution", "interpolation_nodes"}
 )
@@ -75,8 +81,7 @@ _LONG_RANGE_SETTINGS = frozenset(
 class PETConfig:
     """Sizes and cutoffs of one PET model.
 
-    No field has a default, so a missing setting is always an error. Lengths are in
-    Angstrom.
+    Lengths are in Angstrom. The two optional fields describe the v2 cutoff.
 
     Attributes:
         cutoff: Largest neighbor distance.
@@ -94,6 +99,8 @@ class PETConfig:
         attention_temperature: Extra divisor of the attention scores.
         atomic_types: Supported atomic numbers in increasing order. The position of an
             element is its row in the embedding tables.
+        smooth_attention_cutoff: Use the smooth central attention and full self weights.
+        neighbor_range: Inclusive training range for the neighbor target, if variable.
     """
 
     cutoff: float
@@ -109,6 +116,8 @@ class PETConfig:
     num_attention_layers: int
     attention_temperature: float
     atomic_types: tuple[int, ...]
+    smooth_attention_cutoff: bool = False
+    neighbor_range: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         """Check types, ranges, and the relations between sizes."""
@@ -123,6 +132,17 @@ class PETConfig:
                 continue
             if not valid:
                 raise ValueError(f"{field.name} must be a positive {field.type}, got {value!r}")
+        if not isinstance(self.smooth_attention_cutoff, bool):
+            raise ValueError("smooth_attention_cutoff must be a bool")
+        if self.neighbor_range is not None:
+            bounds = self.neighbor_range
+            if (
+                not isinstance(bounds, tuple)
+                or len(bounds) != 2
+                or any(type(n) is not int for n in bounds)
+                or not 1 <= bounds[0] <= self.num_neighbors_adaptive <= bounds[1]
+            ):
+                raise ValueError("neighbor_range must contain the positive neighbor target")
         if max(self.cutoff_width, self.cutoff_width_adaptive) >= self.cutoff:
             raise ValueError("cutoff widths must be smaller than the cutoff")
         if self.d_pet % self.num_heads:
@@ -172,10 +192,22 @@ class PETConfig:
 
         if not isinstance(settings, Mapping):
             raise ValueError("settings must be a mapping")
-        names = {field.name for field in fields(cls)} - {"atomic_types"}
-        known = names | _FIXED_SETTINGS.keys() | _INACTIVE_SETTINGS | {"long_range"}
+        names = {field.name for field in fields(cls)} - {
+            "atomic_types",
+            "smooth_attention_cutoff",
+            "neighbor_range",
+        }
+        fixed = _FIXED_SETTINGS
+        known = names | fixed.keys() | _INACTIVE_SETTINGS | {"long_range"}
+        bounds = None
+        if "variable_num_neighbors_adaptive" in settings:
+            bounds = settings["variable_num_neighbors_adaptive"]
+            if not isinstance(bounds, list):
+                raise ValueError("variable_num_neighbors_adaptive must be a list")
+            fixed = {**fixed, **_V2_SETTINGS}
+            known |= _V2_SETTINGS.keys() | {"variable_num_neighbors_adaptive"}
         _require_names("settings", settings, known)
-        for name, expected in _FIXED_SETTINGS.items():
+        for name, expected in fixed.items():
             value = settings[name]
             if type(value) is not type(expected) or value != expected:
                 raise ValueError(f"setting {name} must be {expected!r}, got {value!r}")
@@ -185,7 +217,12 @@ class PETConfig:
         _require_names("long_range settings", long_range, _LONG_RANGE_SETTINGS)
         if long_range["enable"] is not False:
             raise ValueError("long-range electrostatics are not supported")
-        return cls(**{name: settings[name] for name in names}, atomic_types=tuple(atomic_types))
+        return cls(
+            **{name: settings[name] for name in names},
+            atomic_types=tuple(atomic_types),
+            smooth_attention_cutoff=settings.get("smooth_attention_cutoff", False),
+            neighbor_range=None if bounds is None else tuple(bounds),
+        )
 
 
 def _require_names(label: str, values: Mapping[str, Any], known: frozenset[str] | set[str]) -> None:
@@ -227,6 +264,33 @@ def _taper_slope(distance: mx.array, radius: mx.array, width: float) -> mx.array
     return (2.0 * math.pi / width) * value * (1.0 - value) / (sine * sine)
 
 
+def _kept_width(graph: CandidateGraph, counts: mx.array, largest: int) -> int:
+    # Only the hard-limit diagnostic needs the index of the offending atom.
+    return edge_capacity(
+        counts if largest > MAX_KEPT_EDGES else np.asarray([largest]),
+        limit=MAX_KEPT_EDGES,
+        atom_indices=graph.active_indices,
+    )
+
+
+def _smooth_center_weights(logits: mx.array, factors: mx.array) -> mx.array:
+    """Normalize PET v2 center weights in linear space, with a unit center key."""
+
+    # Capping bounds the exponentials. Two exclusive scans avoid subtracting a
+    # dominant key from the total and never form a quadratic competitor matrix.
+    preference = mx.exp(5.0 * mx.tanh(logits / 5.0))
+    f = mx.where(factors > _SMALLEST_FACTOR, factors, mx.stop_gradient(factors))
+    established = preference * f**8
+    others = mx.cumsum(established, axis=-1, inclusive=False) + mx.cumsum(
+        established, axis=-1, inclusive=False, reverse=True
+    )
+    # The center can have no competitors. Inside keys get their full weight.
+    inside = factors >= 1.0
+    denominator = mx.where(inside, 1.0, others + (1.0 - factors) * preference)
+    weights = mx.where(inside, preference, f * preference * others / denominator)
+    return weights / mx.sum(weights, axis=-1, keepdims=True)
+
+
 class PETModel:
     """Per-atom energies of one PET model in FP32 or FP64.
 
@@ -247,6 +311,7 @@ class PETModel:
         *,
         solver: str = "polished",
         dtype: mx.Dtype = mx.float32,
+        num_neighbors: int | None = None,
     ) -> None:
         """Copy the parameters to MLX arrays.
 
@@ -255,6 +320,8 @@ class PETModel:
             solver: ``"polished"`` for dynamics, or ``"upstream"`` to reproduce the upstream
                 forces exactly.
             dtype: ``mx.float32`` or ``mx.float64``. FP64 needs the CPU device.
+            num_neighbors: Fixed target for this model within the trained range.
+                Defaults to the checkpoint target. This is not a cap on edges.
 
         Raises:
             ValueError: If ``solver`` or ``dtype`` is not supported.
@@ -264,7 +331,14 @@ class PETModel:
             raise ValueError(f"solver must be one of {SOLVER_MODES}, got {solver!r}")
         if dtype not in (mx.float32, mx.float64):
             raise ValueError("dtype must be mx.float32 or mx.float64")
-        self.config = weights.config
+        config = weights.config
+        if num_neighbors is not None:
+            target = config.num_neighbors_adaptive
+            low, high = config.neighbor_range or (target, target)
+            if type(num_neighbors) is not int or not low <= num_neighbors <= high:
+                raise ValueError(f"num_neighbors must be an integer in [{low}, {high}]")
+            config = replace(config, num_neighbors_adaptive=num_neighbors)
+        self.config = config
         self.solver = solver
         self.dtype = dtype
         self._energy_scale = weights.energy_scale
@@ -336,15 +410,26 @@ class PETModel:
 
         Returns:
             Energies in eV without the composition energies, shape ``(A,)``, and the number
-            of kept edges of each atom. The energies are wrong if a count exceeds
-            ``capacity``.
+            of kept edges of each atom. Discard the energies if any count exceeds
+            an explicit ``capacity``.
         """
 
+        energies, counts, _ = self._forward(species, graph, vectors, capacity)
+        return energies, counts
+
+    def _forward(
+        self, species: mx.array, graph: CandidateGraph, vectors: mx.array, capacity: int | None
+    ) -> tuple[mx.array, mx.array, int]:
+        """Choose a width on first use or execute at a known width without a host read."""
         config, arrays = self.config, self._arrays
         distance = _length(vectors) + _DISTANCE_OFFSET
         radius = self.atom_cutoffs(distance, graph.mask)
         pair_radius = 0.5 * (radius[:, None] + radius[graph.neighbors])
-        edges = pack_edges(graph, distance <= pair_radius, capacity)
+        keep = distance <= pair_radius
+        if capacity is None:
+            counts = mx.sum(mx.stop_gradient(keep & graph.mask), axis=1)
+            capacity = _kept_width(graph, counts, int(mx.max(counts).item()))
+        edges = pack_edges(graph, keep, capacity)
 
         taper = _taper(edges.gather(distance), edges.gather(pair_radius), config.cutoff_width)
         factors = mx.where(edges.mask, taper, 0.0)
@@ -355,7 +440,7 @@ class PETModel:
 
         node = arrays["node_embedders.0.weight"][species]
         message = arrays["edge_embedder.weight"][neighbors]
-        bias = self._attention_bias(factors)
+        bias = self._attention_bias(factors, edges.mask)
         for layer in range(config.num_gnn_layers):
             inputs = [self._linear(f"gnn_layers.{layer}.edge_embedder", geometry)]
             if layer > 0:
@@ -373,10 +458,10 @@ class PETModel:
 
         edge_energies = factors * self._readout("edge", message)
         energies = self._readout("node", node) + mx.sum(edge_energies, axis=1)
-        return self._energy_scale * energies, edges.counts
+        return self._energy_scale * energies, edges.counts, capacity
 
     def _transformer_layer(
-        self, name: str, node: mx.array, edge: mx.array, bias: mx.array
+        self, name: str, node: mx.array, edge: mx.array, bias: tuple[mx.array, mx.array | None]
     ) -> tuple[mx.array, mx.array]:
         """Update the node and edge features of each atom with one attention layer."""
 
@@ -393,23 +478,42 @@ class PETModel:
         edge = edge + self._gated(f"{name}.mlp", self._rms_norm(f"{name}.norm_mlp", edge))
         return node, edge
 
-    def _attention_bias(self, factors: mx.array) -> mx.array:
-        """Return the logarithm of the key weights, with the central token first."""
+    def _attention_bias(
+        self, factors: mx.array, mask: mx.array
+    ) -> tuple[mx.array, mx.array | None]:
+        """Build shared neighbor biases and optional center factors once per graph."""
 
         logarithm = mx.log(mx.maximum(factors, _SMALLEST_FACTOR))
         edge = mx.where(factors > 0, logarithm, -mx.inf)
         center = mx.zeros((factors.shape[0], 1), dtype=self.dtype)
-        return mx.concatenate([center, edge], axis=1)[:, None, None, :]
+        bias = mx.concatenate([center, edge], axis=1)[:, None, None, :]
+        if not self.config.smooth_attention_cutoff:
+            return bias, None
+        # A neighbor attends to itself at full weight, except in padded slots.
+        slots = mx.arange(factors.shape[1] + 1)
+        diagonal = slots[1:, None] == slots[None, :]
+        bias = mx.where(diagonal & mask[:, None, :, None], 0.0, bias)
+        keys = mx.concatenate([mx.ones_like(center), factors], axis=1)
+        return bias, keys[:, None, None, :]
 
-    def _attention(self, name: str, tokens: mx.array, bias: mx.array) -> mx.array:
+    def _attention(
+        self, name: str, tokens: mx.array, bias: tuple[mx.array, mx.array | None]
+    ) -> mx.array:
         # The attention built into MLX computes its softmax in FP32, so it is written out here.
         atoms, length, _ = tokens.shape
         config = self.config
         mixed = self._linear(f"{name}.input_linear", tokens)
         mixed = mixed.reshape(atoms, length, 3, config.num_heads, config.head_width)
         query, key, value = mixed.transpose(2, 0, 3, 1, 4)
-        scores = config.attention_scale * matmul_fp32(query, key.swapaxes(-1, -2)) + bias
-        joined = matmul_fp32(mx.softmax(scores, axis=-1), value).swapaxes(1, 2)
+        scores = config.attention_scale * matmul_fp32(query, key.swapaxes(-1, -2))
+        additive, center_factors = bias
+        if center_factors is None:
+            weights = mx.softmax(scores + additive, axis=-1)
+        else:
+            center = _smooth_center_weights(scores[:, :, :1], center_factors)
+            neighbors = mx.softmax(scores[:, :, 1:] + additive, axis=-1)
+            weights = mx.concatenate([center, neighbors], axis=2)
+        joined = matmul_fp32(weights, value).swapaxes(1, 2)
         return self._linear(f"{name}.output_linear", joined.reshape(tokens.shape))
 
     def _readout(self, side: str, features: mx.array) -> mx.array:
@@ -558,6 +662,8 @@ class PETForceTerm:
         solver: str = "polished",
         dtype: mx.Dtype = mx.float32,
         name: str = "pet",
+        num_neighbors: int | None = None,
+        energy_reference: Literal["default", "nsp"] = "default",
     ) -> None:
         """Bind a PET model to the elements of one system.
 
@@ -573,6 +679,11 @@ class PETForceTerm:
             solver: Mode of the cutoff search. See `PETModel`.
             dtype: Floating-point type of the model. FP64 needs the CPU device.
             name: Energy component label for MD diagnostics.
+            num_neighbors: Neighbor target within the trained range, fixed for this term.
+            energy_reference: Isolated-atom reference for `per_atom_energies`.
+                The default uses the checkpoint convention. ``"nsp"`` selects
+                non-spin-polarized atoms, the v1.6 convention. This constant
+                shift does not affect interaction energies, forces or stress.
 
         Raises:
             ValueError: If an element is not supported or an option is invalid.
@@ -581,7 +692,9 @@ class PETForceTerm:
         numbers = np.array(atomic_numbers)
         if numbers.ndim != 1 or not numbers.size or not np.issubdtype(numbers.dtype, np.integer):
             raise ValueError("atomic_numbers must be a nonempty vector of integers")
-        self.model = PETModel(weights, solver=solver, dtype=dtype)
+        if energy_reference not in ("default", "nsp"):
+            raise ValueError("energy_reference must be 'default' or 'nsp'")
+        self.model = PETModel(weights, solver=solver, dtype=dtype, num_neighbors=num_neighbors)
         self.atomic_numbers = numbers
         self.name = name
         self._graphs = CandidateGraphManager(
@@ -596,7 +709,10 @@ class PETForceTerm:
             raise ValueError(f"the model does not support atomic numbers {unsupported}")
         species = np.searchsorted(types, active)
         self._species = mx.array(species, dtype=mx.int32)
-        self._composition = weights.composition_energies[species]
+        composition = weights.composition_energies
+        if energy_reference == "nsp" and weights.nsp_composition_energies is not None:
+            composition = weights.nsp_composition_energies
+        self._composition = composition[species]
 
     def energy_forces(
         self,
@@ -761,32 +877,35 @@ class PETForceTerm:
 
         if np.shape(positions) != (self._atom_count, 3):
             raise ValueError(f"positions must have shape ({self._atom_count}, 3)")
+        first_graph = self._graphs.graph is None
         graph, vectors = self._graphs.update_and_edge_vectors(
             positions, cell, dtype=self.model.dtype
         )
+        # Size the first wide graph before attention. On subsequent evaluations
+        # check for growth together with the outputs, with no extra host barrier.
+        size_first = first_graph and graph.neighbors.shape[1] > self._capacity
 
-        def energy(edge_vectors: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array]]:
-            energies, counts = self.model.atom_energies(
-                self._species, graph, edge_vectors, self._capacity
+        def energy(edge_vectors: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array, int]]:
+            outputs = self.model._forward(
+                self._species, graph, edge_vectors, None if size_first else self._capacity
             )
-            return mx.sum(energies), (energies, counts)
+            return mx.sum(outputs[0]), outputs
 
         while True:
             if derivative:
-                (_, (energies, counts)), gradient = mx.value_and_grad(energy)(vectors)
-                max_edges_mx = mx.max(counts)
-                mx.eval(energies, max_edges_mx, gradient)
+                (_, (energies, counts, width)), gradient = mx.value_and_grad(energy)(vectors)
             else:
-                (_, (energies, counts)), gradient = energy(vectors), None
-                max_edges_mx = mx.max(counts)
-                mx.eval(energies, max_edges_mx)
-            if int(max_edges_mx.item()) <= self._capacity:
+                (_, (energies, counts, width)), gradient = energy(vectors), None
+            if size_first:
+                # The exact degree already determined the width inside _forward.
+                self._capacity = width
                 return graph, vectors, energies, gradient
-            needed = edge_capacity(
-                counts,
-                limit=MAX_KEPT_EDGES,
-                minimum=self._capacity,
-                atom_indices=graph.active_indices,
-            )
-            # Some kept edges did not fit, so this result is incomplete.
-            self._capacity = needed
+            max_edges = mx.max(counts)
+            if derivative:
+                mx.eval(energies, max_edges, gradient)
+            else:
+                mx.eval(energies, max_edges)
+            largest = int(max_edges.item())
+            if largest <= width:
+                return graph, vectors, energies, gradient
+            self._capacity = _kept_width(graph, counts, largest)

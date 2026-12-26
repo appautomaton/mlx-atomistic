@@ -9,6 +9,7 @@ name.
 
 from __future__ import annotations
 
+import hashlib
 import io
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ from mlx_atomistic.pet import PETConfig
 
 PET_CONVERTER_SCHEMA_VERSION = "pet-safetensors-v1"
 
-# Settings shared by all PET-MAD v1.6.0 sizes.
+# Settings shared by the supported PET-MAD checkpoints.
 _PET_MAD_SETTINGS: dict[str, Any] = {
     "cutoff_width": 1.0,
     "num_heads": 8,
@@ -63,6 +64,7 @@ _PET_MAD_SETTINGS: dict[str, Any] = {
 _INDEX_TABLE = "backend.species_to_species_index"
 _SCALE_BUFFER = "scaler.energy_scaler_buffer"
 _COMPOSITION_BUFFER = "additive_models.0.energy_composition_buffer"
+_NSP_BUFFER = "additive_models.0.energy/nsp_composition_buffer"
 # Direct outputs and their number of components.
 _DIRECT_OUTPUTS = {"non_conservative_force": 3, "non_conservative_stress": 9}
 _SCALE_NAMES = frozenset(
@@ -88,6 +90,16 @@ _UNCERTAINTY_NAMES = frozenset(
         ),
         *(f"llpr_ensemble_layers.{target}.weight" for target in ("energy", *_DIRECT_OUTPUTS)),
     }
+)
+_V2_UNCERTAINTY_NAMES = frozenset(
+    f"targets.{target}.{suffix}"
+    for target in ("energy", *_DIRECT_OUTPUTS)
+    for suffix in (
+        "multipliers",
+        "covariances.0.covariance",
+        "covariances.0.cholesky",
+        "ensemble_layers.0.weight",
+    )
 )
 
 
@@ -218,6 +230,74 @@ PET_CHECKPOINTS: dict[str, PETCheckpoint] = {
 }
 
 
+def _mad2_checkpoint(
+    size: str,
+    *,
+    targets: tuple[int, int],
+    byte_size: int,
+    sha256: str,
+    uncertainty_bytes: int,
+    content_sha256: str,
+) -> PETCheckpoint:
+    """V2 retains the per-size network dimensions and changes the cutoff and readout metadata."""
+    base = PET_CHECKPOINTS[f"pet-mad-{size}-v1.6.0"]
+    return PETCheckpoint(
+        repo=base.repo,
+        filename=f"models/pet-mad-{size}-v2.0.0.ckpt",
+        revision="b97bebf0b793719509d1fa1ab3954862172bfa06",
+        byte_size=byte_size,
+        sha256=sha256,
+        model_version=21,
+        wrapper_version=7,
+        settings={
+            **base.settings,
+            "smooth_attention_cutoff": True,
+            "variable_num_neighbors_adaptive": list(targets),
+            "head_type": "per_target",
+            "num_head_layers": 2,
+            "readout_type": None,
+        },
+        atomic_types=base.atomic_types,
+        groups={
+            "energy": base.groups["energy"],
+            "direct": base.groups["direct"],
+            "uncertainty": (12, uncertainty_bytes),
+            "scale": (3, 4_838),
+        },
+        content_sha256=content_sha256,
+    )
+
+
+PET_CHECKPOINTS.update(
+    {
+        "pet-mad-xs-v2.0.0": _mad2_checkpoint(
+            "xs",
+            targets=(8, 32),
+            byte_size=22_147_971,
+            sha256="348811a39685ab92e773233252bc1c2e839b5e7e638e5584904a3b4412a8a283",
+            uncertainty_bytes=4_063_244,
+            content_sha256="485bc7f9cc3958f368f37b5526c54d5e0a0caf844c9ee33a9c1b664a99617451",
+        ),
+        "pet-mad-s-v2.0.0": _mad2_checkpoint(
+            "s",
+            targets=(16, 64),
+            byte_size=116_684_404,
+            sha256="60d9eababc90ecd084395659ff55a9b276f4ef47aad2ef48eb83cbb4ff24add8",
+            uncertainty_bytes=12_845_068,
+            content_sha256="2afd36a77d48fba778e11adb687890ca0b8ecf2ba04af150ef0ffff46a8cfa7d",
+        ),
+        "pet-mad-m-v2.0.0": _mad2_checkpoint(
+            "m",
+            targets=(24, 72),
+            byte_size=461_027_843,
+            sha256="926ac5c36930079f75f431e0be456a15aa337ba2430d94e68869c06f2bdcf753",
+            uncertainty_bytes=26_345_484,
+            content_sha256="711e8499bb6968bb09f156500899f749dc0fce5a6489c3e6b898f795d4beb62e",
+        ),
+    }
+)
+
+
 @dataclass(frozen=True)
 class PETWeights:
     """Verified parameters of one PET energy model.
@@ -230,8 +310,10 @@ class PETWeights:
         checkpoint: Name of the entry in `PET_CHECKPOINTS`.
         config: Model settings.
         arrays: FP32 network parameters by name.
-        energy_scale: Factor of the network output in eV, from an FP64 value.
+        energy_scale: Factor of the network output in eV.
         composition_energies: FP64 reference energy of each element in eV.
+        nsp_composition_energies: Alternate non-spin-polarized reference energies
+            in eV when the checkpoint supplies a separate table.
     """
 
     checkpoint: str
@@ -239,6 +321,7 @@ class PETWeights:
     arrays: dict[str, np.ndarray]
     energy_scale: float
     composition_energies: np.ndarray
+    nsp_composition_energies: np.ndarray | None = None
 
 
 class _Record:
@@ -264,6 +347,72 @@ _INERT_TYPES = {
 }
 
 
+def _v2_unique_tensors(state: dict[str, Any], metadata: set[str]) -> dict[str, _TensorSpec]:
+    """Verify the v2 reference aliases without loading any parameter twice."""
+
+    tensors = {k: v for k, v in state.items() if k not in metadata and "/nsp" not in k}
+    aliases = {
+        k.replace(target, target + "/nsp"): v
+        for k, v in tensors.items()
+        for target in ("energy", *_DIRECT_OUTPUTS)
+        if f".{target}." in k
+    }
+    if state.keys() != tensors.keys() | aliases.keys() | metadata or any(
+        state[k] != spec for k, spec in aliases.items()
+    ):
+        raise ValueError("PET v2 reference heads must share their network tensors")
+    return tensors
+
+
+def _v2_maps(component: dict[str, Any], name: str, group: str) -> dict[str, _TensorSpec]:
+    """Unwrap the two reference conventions from metatrain's tensor maps."""
+
+    _require_equal(name, _identity(component), [name, 3])
+    state = _item(component, "best_model_state_dict", dict)
+    maps = _item(_item(state, "model._extra_state", dict), group, dict)
+    values = {}
+    for key in ("energy", "energy/nsp"):
+        entry = _item(maps, key, tuple)
+        if len(entry) != 3 or entry[0] != "metatensor.TensorMap":
+            raise ValueError(f"invalid {name} tensor map for {key}")
+        values[key] = entry[1]
+    return values
+
+
+def _v2_parts(root: dict[str, Any]) -> tuple[dict, dict, dict, dict]:
+    """Normalize the nested v2 checkpoint at the file boundary."""
+
+    wrapper = _item(root, "core", dict)
+    wrapped = _item(wrapper, "wrapped_model_checkpoint", dict)
+    for section in (root, wrapped):
+        _require_equal("container", section.get("model_ckpt_version"), 1)
+    if (
+        root.get("additive_models") != []
+        or root.get("scaler") is not None
+        or wrapped.get("extenders") != []
+    ):
+        raise ValueError("unsupported outer PET v2 terms")
+    model = _item(wrapped, "core", dict)
+    tensors = _v2_unique_tensors(
+        _item(model, "best_model_state_dict", dict),
+        {"_extra_state", "_mts_helper", "finetune_config"},
+    )
+    uncertainty = _v2_unique_tensors(
+        _item(wrapper, "model_state_dict", dict), {"_extra_state", "_mts_helper"}
+    )
+    terms = _item(wrapped, "additive_models", list)
+    if len(terms) != 1:
+        raise ValueError("expected one PET v2 composition model")
+    composition = _v2_maps(terms[0], "composition", "weights")
+    scales = _v2_maps(_item(wrapped, "scaler", dict), "scaler", "scales")
+    if scales["energy"] != scales["energy/nsp"]:
+        raise ValueError("PET v2 reference variants must share one energy scale")
+    tensors[_SCALE_BUFFER] = scales["energy"]
+    tensors[_COMPOSITION_BUFFER] = composition["energy"]
+    tensors[_NSP_BUFFER] = composition["energy/nsp"]
+    return wrapper, model, tensors, uncertainty
+
+
 def load_pet_checkpoint(path: str | Path, checkpoint: str = "pet-mad-xs-v1.6.0") -> PETWeights:
     """Read and verify a pinned upstream checkpoint file.
 
@@ -285,8 +434,14 @@ def load_pet_checkpoint(path: str | Path, checkpoint: str = "pet-mad-xs-v1.6.0")
         expected_byte_size=pinned.byte_size,
         inert_types=_INERT_TYPES,
     ) as archive:
-        wrapper = archive.root
-        model = _item(wrapper, "wrapped_model_checkpoint", dict)
+        v2 = pinned.wrapper_version == 7
+        if v2:
+            wrapper, model, tensors, uncertainty = _v2_parts(archive.root)
+        else:
+            wrapper = archive.root
+            model = _item(wrapper, "wrapped_model_checkpoint", dict)
+            tensors = _item(model, "best_model_state_dict", dict)
+            uncertainty = _item(wrapper, "model_state_dict", dict)
         _require_equal("wrapper", _identity(wrapper), ["llpr", pinned.wrapper_version])
         _require_equal("model", _identity(model), ["pet", pinned.model_version])
         data = _item(model, "model_data", dict)
@@ -301,8 +456,6 @@ def load_pet_checkpoint(path: str | Path, checkpoint: str = "pet-mad-xs-v1.6.0")
             _item(data, "model_hypers", dict),
             _item(dataset, "_atomic_types", list),
         )
-        tensors = _item(model, "best_model_state_dict", dict)
-        uncertainty = _item(wrapper, "model_state_dict", dict)
         shapes = _check_inventory(pinned, config, tensors, uncertainty)
 
         table, _ = archive.read_tensor(tensors[_INDEX_TABLE])
@@ -313,15 +466,31 @@ def load_pet_checkpoint(path: str | Path, checkpoint: str = "pet-mad-xs-v1.6.0")
         arrays = {
             name: archive.read_tensor(tensors[f"backend.{name}"])[0] for name in sorted(shapes)
         }
-        samples, scale = _read_tensor_map(archive, tensors[_SCALE_BUFFER], "atomic_type")
+        storage_dtype = "<f4" if v2 else "<f8"
+        samples, scale = _read_tensor_map(
+            archive, tensors[_SCALE_BUFFER], "atomic_type", storage_dtype
+        )
         if samples != [-1]:
             raise ValueError("the energy scale must be one value for all elements")
-        samples, composition = _read_tensor_map(
-            archive, tensors[_COMPOSITION_BUFFER], "center_type"
-        )
-        if samples != list(config.atomic_types):
-            raise ValueError("composition energies do not follow the order of atomic_types")
-    return _checked_weights(checkpoint, config, arrays, float(scale[0]), composition)
+
+        def reference(name: str) -> np.ndarray:
+            rows, values = _read_tensor_map(archive, tensors[name], "center_type", storage_dtype)
+            if rows != list(config.atomic_types):
+                raise ValueError("composition energies do not follow the order of atomic_types")
+            return values
+
+        composition = reference(_COMPOSITION_BUFFER)
+        nsp = reference(_NSP_BUFFER) if v2 else None
+    return _checked_weights(checkpoint, config, arrays, float(scale[0]), composition, nsp)
+
+
+def _package_identity(checkpoint: str) -> dict[str, str]:
+    return {
+        "model": "pet",
+        "checkpoint": checkpoint,
+        "converter_schema_version": PET_CONVERTER_SCHEMA_VERSION,
+        "source_sha256": PET_CHECKPOINTS[checkpoint].sha256,
+    }
 
 
 def export_pet_package(
@@ -359,12 +528,7 @@ def export_pet_package(
         destination=Path(destination),
         artifact_kind=MLIP_ARTIFACT_KIND,
         artifact_schema_version=MLIP_PACKAGE_SCHEMA_VERSION,
-        identity={
-            "model": "pet",
-            "checkpoint": checkpoint,
-            "converter_schema_version": PET_CONVERTER_SCHEMA_VERSION,
-            "source_sha256": PET_CHECKPOINTS[checkpoint].sha256,
-        },
+        identity=_package_identity(checkpoint),
     ) as generation:
         mx.save_safetensors(
             str(generation.path("model.safetensors")),
@@ -392,18 +556,24 @@ def load_pet_package(package_dir: str | Path) -> PETWeights:
     package = load_mlip_safetensors_package(package_dir)
     stored = package.config
     checkpoint = _item(stored, "checkpoint", str)
+    pinned = _pinned(checkpoint)
     config = _checked_config(
-        _pinned(checkpoint), _item(stored, "settings", dict), _item(stored, "atomic_types", list)
+        pinned, _item(stored, "settings", dict), _item(stored, "atomic_types", list)
     )
-    composition = _item(stored, "composition_energies", list)
-    if any(type(value) is not float for value in composition):
-        raise ValueError("composition_energies must be floating-point numbers")
+
+    def reference(key: str) -> np.ndarray:
+        values = _item(stored, key, list)
+        if any(type(value) is not float for value in values):
+            raise ValueError(f"{key} must be floating-point numbers")
+        return np.array(values, dtype=np.float64)
+
     weights = _checked_weights(
         checkpoint,
         config,
         {name: np.array(array) for name, array in sorted(package.weights.items())},
         _item(stored, "energy_scale", float),
-        np.array(composition, dtype=np.float64),
+        reference("composition_energies"),
+        reference("nsp_composition_energies") if pinned.wrapper_version == 7 else None,
     )
     expected = _package_config(weights)
     changed = sorted(
@@ -413,6 +583,9 @@ def load_pet_package(package_dir: str | Path) -> PETWeights:
     )
     if changed:
         raise ValueError(f"package config.json has other values than expected for {changed}")
+    _require_equal(
+        "package identity", package.manifest.get("identity"), _package_identity(checkpoint)
+    )
     return weights
 
 
@@ -429,6 +602,7 @@ def _package_config(weights: PETWeights) -> dict[str, Any]:
         "units": {"length": "angstrom", "energy": "eV"},
         "energy_scale": weights.energy_scale,
         "composition_energies": weights.composition_energies.tolist(),
+        **_alternate_reference(weights.nsp_composition_energies),
         "tensor_sha256": _digests(weights.arrays),
         "conversion": {
             "converter_schema_version": PET_CONVERTER_SCHEMA_VERSION,
@@ -468,6 +642,7 @@ def _checked_config(
 ) -> PETConfig:
     # The configuration is built first, because its errors name the wrong setting.
     config = PETConfig.from_settings(settings, atomic_types)
+    _require_equal("setting names", sorted(settings), sorted(pinned.settings))
     for name, expected in pinned.settings.items():
         _require_equal(f"setting {name}", settings[name], expected)
     _require_equal("atomic_types", atomic_types, list(pinned.atomic_types))
@@ -480,6 +655,7 @@ def _checked_weights(
     arrays: dict[str, np.ndarray],
     energy_scale: float,
     composition: np.ndarray,
+    nsp: np.ndarray | None = None,
 ) -> PETWeights:
     shapes = _energy_shapes(config)
     if {name: array.shape for name, array in arrays.items()} != shapes:
@@ -491,17 +667,32 @@ def _checked_weights(
         raise ValueError("a parameter is not finite")
     if composition.shape != (len(config.atomic_types),):
         raise ValueError("composition energies do not match atomic_types")
-    content = _content_sha256(arrays, energy_scale, composition)
+    if nsp is not None and (nsp.shape != composition.shape or not np.isfinite(nsp).all()):
+        raise ValueError("invalid non-spin-polarized composition energies")
+    content = _content_sha256(arrays, energy_scale, composition, nsp)
     _require_equal("parameter digest", content, PET_CHECKPOINTS[checkpoint].content_sha256)
-    return PETWeights(checkpoint, config, arrays, energy_scale, composition)
+    return PETWeights(checkpoint, config, arrays, energy_scale, composition, nsp)
+
+
+def _alternate_reference(nsp: np.ndarray | None) -> dict[str, Any]:
+    # Omitting this key preserves v1.6 package bytes and their pinned digests.
+    return {} if nsp is None else {"nsp_composition_energies": nsp.tolist()}
 
 
 def _digests(arrays: Mapping[str, np.ndarray]) -> dict[str, str]:
-    return {name: sha256_bytes(array.tobytes()) for name, array in arrays.items()}
+    # Hash contiguous buffers in place. A bytes copy of the largest layer can be
+    # tens of MiB for a medium model.
+    return {
+        name: hashlib.sha256(np.ascontiguousarray(array)).hexdigest()
+        for name, array in arrays.items()
+    }
 
 
 def _content_sha256(
-    arrays: Mapping[str, np.ndarray], energy_scale: float, composition: np.ndarray
+    arrays: Mapping[str, np.ndarray],
+    energy_scale: float,
+    composition: np.ndarray,
+    nsp: np.ndarray | None = None,
 ) -> str:
     """Return one digest of all values that determine the energy."""
 
@@ -509,6 +700,7 @@ def _content_sha256(
         "tensor_sha256": _digests(arrays),
         "energy_scale": energy_scale,
         "composition_energies": composition.tolist(),
+        **_alternate_reference(nsp),
     }
     return sha256_bytes(canonical_json_bytes(content))
 
@@ -582,8 +774,11 @@ def _check_inventory(
         direct |= _head_shapes(config, output, components)
     network = {f"backend.{name}": shape for name, shape in (energy | direct).items()}
     network[_INDEX_TABLE] = (max(config.atomic_types) + 1,)
-    _require_equal("tensor names", sorted(tensors), sorted(network.keys() | _SCALE_NAMES))
-    _require_equal("uncertainty tensor names", sorted(uncertainty), sorted(_UNCERTAINTY_NAMES))
+    v2 = pinned.wrapper_version == 7
+    scale_names = {_SCALE_BUFFER, _COMPOSITION_BUFFER, _NSP_BUFFER} if v2 else _SCALE_NAMES
+    uncertainty_names = _V2_UNCERTAINTY_NAMES if v2 else _UNCERTAINTY_NAMES
+    _require_equal("tensor names", sorted(tensors), sorted(network.keys() | scale_names))
+    _require_equal("uncertainty tensor names", sorted(uncertainty), sorted(uncertainty_names))
 
     storages: set[str] = set()
     for name, spec in [*tensors.items(), *uncertainty.items()]:
@@ -601,7 +796,7 @@ def _check_inventory(
         "energy": [tensors[_INDEX_TABLE], *(tensors[f"backend.{name}"] for name in energy)],
         "direct": [tensors[f"backend.{name}"] for name in direct],
         "uncertainty": list(uncertainty.values()),
-        "scale": [tensors[name] for name in _SCALE_NAMES],
+        "scale": [tensors[name] for name in scale_names],
     }
     totals = {
         group: [len(specs), sum(spec.storage.numel * spec.storage.token.itemsize for spec in specs)]
@@ -622,9 +817,9 @@ def _is_plain(spec: _TensorSpec) -> bool:
 
 
 def _read_tensor_map(
-    archive: _TorchArchive, spec: _TensorSpec, sample_name: str
+    archive: _TorchArchive, spec: _TensorSpec, sample_name: str, storage_dtype: str = "<f8"
 ) -> tuple[list[int], np.ndarray]:
-    """Read the samples and FP64 values of a one-block metatensor buffer.
+    """Read a one-block metatensor buffer and promote the values to FP64.
 
     The buffer is an uncompressed ZIP archive of ``.npy`` files.
     """
@@ -644,6 +839,6 @@ def _read_tensor_map(
     values, samples = parts["values"], parts["samples"]
     _require_equal("tensor map samples", list(samples.dtype.names or ()), [sample_name])
     _require_equal("tensor map property", list(parts["properties"].dtype.names or ()), ["energy"])
-    if values.dtype != np.dtype("<f8") or values.shape != (len(samples), 1):
-        raise ValueError("a tensor map must hold one FP64 value for each sample")
+    if values.dtype != np.dtype(storage_dtype) or values.shape != (len(samples), 1):
+        raise ValueError(f"a tensor map must hold one {storage_dtype} value for each sample")
     return samples[sample_name].tolist(), values[:, 0].astype(np.float64)

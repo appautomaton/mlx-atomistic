@@ -2,12 +2,96 @@
 
 PET (Point Edge Transformer) is a machine-learned interatomic potential. It
 predicts the energy of a molecule, a surface or a crystal from its atoms and
-positions. Forces and stress are derivatives of that energy. The PET-MAD v1.6.0
-models cover the elements 1 to 102 and were trained on r2SCAN density functional
-theory (DFT) data. `mlx_atomistic` runs all three sizes in MLX without PyTorch.
+positions. Forces and stress are derivatives of that energy. MLX runs
+the XS, S and M checkpoints of PET-MAD v1.6.0 and v2.0.0. Both families
+cover elements 1 to 102 and target r²SCAN density functional theory (DFT).
 
-**Status:** XS, S and M pass their gates on the CPU and on Metal. The
-[results](#results) list every gate and what it does not show.
+**Choose a version.** Use v1.6 for the [existing validation results](#results).
+Use v2 to study how the neighbor target affects accuracy and cost.
+The [v2 checks](#validation-of-version-2) cover a smaller set of cases.
+
+## Load a checkpoint directly
+
+Choose a size and download its original file once. The [registry](../src/mlx_atomistic/pet_weights.py)
+pins the revision, size and SHA-256 of each file. The weights are distributed
+separately under BSD-3-Clause. This example downloads only XS.
+
+```bash
+name=pet-mad-xs-v2.0.0
+revision=b97bebf0b793719509d1fa1ab3954862172bfa06
+folder=results/models/pet_mad_xs_v2_0_0/original
+mkdir -p "$folder"
+curl --fail --location --skip-existing \
+  "https://huggingface.co/lab-cosmo/upet/resolve/$revision/models/$name.ckpt" \
+  --output "$folder/$name.ckpt"
+```
+
+```python
+from mlx_atomistic import PETForceTerm
+from mlx_atomistic.pet_weights import load_pet_checkpoint
+
+name = "pet-mad-xs-v2.0.0"
+path = f"results/models/pet_mad_xs_v2_0_0/original/{name}.ckpt"
+weights = load_pet_checkpoint(path, checkpoint=name)
+term = PETForceTerm(weights, [14, 14], num_neighbors=16)
+```
+
+Keep the term alive for successive evaluations. Direct loading checks the
+original bytes and reads the conservative network in memory. It needs no
+Torch installation or converted copy. The default checkpoint name for
+existing callers remains `pet-mad-xs-v1.6.0`. Use `export_pet_package` only
+when you need a separate safetensors package.
+
+## Version 2 settings
+
+`source` [UPET 0.4.0](https://github.com/lab-cosmo/upet/blob/v0.4.0/docs/src/models.rst)
+uses smooth attention at the cutoff. Each neighbor can attend to itself at
+full weight. The central query limits how much influence a new neighbor
+can gain near the cutoff. The target is fixed when the term is constructed.
+
+| Checkpoint | Default target | Supported targets | File size |
+| --- | ---: | ---: | ---: |
+| `pet-mad-xs-v2.0.0` | 16 | 8–32 | 22.1 MB |
+| `pet-mad-s-v2.0.0` | 24 | 16–64 | 116.7 MB |
+| `pet-mad-m-v2.0.0` | 32 | 24–72 | 461.0 MB |
+
+The target counts weighted neighbors. The actual number of edges can be
+larger. On the first wide graph the term chooses a packed width before
+evaluating the network. Subsequent steps reuse that width and grow it if
+needed. Compare fresh terms on the same structures. Lower targets can leave
+the padded width unchanged and change the energy surface.
+
+Version 2 defaults to spin-polarized isolated atoms for the energy reference.
+Set `energy_reference="nsp"` on `PETForceTerm` to use the non-spin-polarized
+convention of v1.6. This changes the composition offsets included in
+`per_atom_energies`. It leaves interaction energies, forces and stresses
+unchanged for the same weights. Use consistent reference states when
+comparing structures of different composition.
+
+## Validation of version 2
+
+`project-derived` The [focused tests](../tests/test_pet_mad2.py) use
+[frozen arrays](../tests/fixtures/pet_jax/README.md) for the smooth attention
+weights and derivatives. XS uses a four-atom periodic Ni₂Bi₂ cell at target 16
+with `solver="upstream"`. The test compares total energy, forces and stress
+against published values on CPU float64 and Metal float32. The reference
+records the generator version and omits the checkpoint digest.
+
+For S and M, Metal checks the energy, one force component and one strain
+derivative against the repository's independent float64 implementation
+in polished mode. Synthetic inputs test the XS target range endpoints.
+These checks establish implementation agreement on selected inputs only.
+Long-time drift, general materials accuracy and pressure control remain open.
+
+```bash
+MLX_ENABLE_TF32=0 uv run --no-project scripts/worktree.py run python -B -m pytest \
+  -p no:cacheprovider --run-data --run-gpu tests/test_pet_mad2.py
+```
+
+Select only the relevant checks locally. Missing checkpoints skip the
+corresponding cases. The tables and timings below refer to v1.6.
+
+## Version 1.6 baseline
 
 | Model | Parameters | Cutoff | Published error in energy and force | Metal time for 64 Si atoms |
 | --- | ---: | ---: | --- | ---: |
@@ -22,21 +106,17 @@ leave out the direct force and stress heads, which this runtime does not load.
 
 ## Get the weights
 
-Download and convert each model once. The loader accepts only the pinned files. It
-compares the size, SHA-256, every setting and every tensor before it uses a value.
+The v1.6 examples below use an existing converted package. To make one
+from a [pinned v1.6 checkpoint](https://huggingface.co/lab-cosmo/upet/tree/ee840128e3f6d8bf1bc47963950939174643ee41/models),
+choose an unused destination and run the converter explicitly.
 
 ```bash
 size=xs   # or s, or m
 model=results/models/pet_mad_${size}_v1_6_0
-hf download lab-cosmo/upet "models/pet-mad-$size-v1.6.0.ckpt" \
-  --revision ee840128e3f6d8bf1bc47963950939174643ee41 --local-dir "$model"
-mv "$model/models" "$model/original"
-uv run --locked python scripts/convert_pet_weights.py --model "pet-mad-$size-v1.6.0" \
+uv run --no-project scripts/worktree.py run python -B scripts/convert_pet_weights.py \
+  --model "pet-mad-$size-v1.6.0" \
   --ckpt "$model/original/pet-mad-$size-v1.6.0.ckpt" --output "$model/mlx-fp32"
 ```
-
-`source` Upstream publishes the weights under BSD-3-Clause. They are not part of this
-package.
 
 ## Relax a crystal with ASE
 

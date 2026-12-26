@@ -188,11 +188,26 @@ class PETOracle:
         query, key, value = mixed
         score = query @ key.swapaxes(-1, -2) / (np.sqrt(width) * config.attention_temperature)
         floor = np.where(factors.real < ATTENTION_EPSILON, ATTENTION_EPSILON, factors)
-        score = score + np.log(floor)[:, None, None, :]
+        bias = np.log(floor)[:, None, None, :]
         allowed = (factors.real > 0)[:, None, None, :]
+        if config.smooth_attention_cutoff:
+            # Compute the competing mass by direct exclusion, independently
+            # of the two prefix sums in the production implementation.
+            eye = np.eye(length, dtype=bool)
+            preference = np.exp(5 * np.tanh(score[:, :, 0] / 5))
+            f = factors[:, None, :]
+            interior = f.real >= 1
+            active = np.where(f.real > ATTENTION_EPSILON, f, f.real)
+            other = (preference * active**8) @ (~eye).astype(float)
+            denominator = np.where(interior, 1, other + (1 - f) * preference)
+            central = preference * np.where(interior, 1, active * other / denominator)
+            bias = np.where(eye & allowed, 0, bias)
+        score = score + bias
         highest = np.where(allowed, score.real, -np.inf).max(axis=-1, keepdims=True)
         weight = np.where(allowed, np.exp(np.where(allowed, score - highest, 0.0)), 0.0)
         weight = weight / weight.sum(axis=-1, keepdims=True)
+        if config.smooth_attention_cutoff:
+            weight[:, :, 0] = central / central.sum(axis=-1, keepdims=True)
         joined = (weight @ value).swapaxes(1, 2).reshape(atoms, length, config.d_pet)
         return self._linear(f"{name}.output_linear", joined)
 
