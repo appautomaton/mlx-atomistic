@@ -31,6 +31,9 @@ from typing import Any
 
 WORKTREES_REL = Path(".agents") / "worktrees"
 META_DIR = ".meta"
+# uv treats a regular .venv file as a redirect. An intentionally invalid target
+# blocks project sync and shows the safe command without pointing at the primary.
+VENV_GUARD = b"Use uv run --no-project scripts/worktree.py run\n"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 STRIP_ENV = (
     "UV_PROJECT_ENVIRONMENT",
@@ -191,6 +194,15 @@ def _write_meta(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _is_venv_guard(path: Path) -> bool:
+    return (
+        not path.is_symlink()
+        and path.is_file()
+        and path.stat().st_size == len(VENV_GUARD)
+        and path.read_bytes() == VENV_GUARD
+    )
+
+
 def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str], list[str]]:
     """Return (dirty_entries, unexpected_ignored_entries) inside wt_path."""
     proc = subprocess.run(
@@ -226,7 +238,7 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
             continue
         rel = raw_rel.rstrip("/")
         full = wt_path / rel
-        if rel == ".venv" and full.is_dir() and not full.is_symlink():
+        if rel == ".venv" and _is_venv_guard(full):
             continue
         if rel == "vendors" and _symlink_matches(full, vendors_target):
             continue
@@ -342,6 +354,13 @@ def create_worktree(
 
     _git(["worktree", "add", "-b", branch_name, str(target), base_sha], primary)
 
+    # Never replace a tracked file or follow a link from the checked-out revision.
+    try:
+        with (target / ".venv").open("xb") as guard:
+            guard.write(VENV_GUARD)
+    except OSError as exc:
+        raise WorktreeError(f"Cannot guard {target}/.venv. Checkout preserved: {exc}") from exc
+
     wt_results = target / "results"
     if not os.path.lexists(wt_results):
         wt_results.mkdir()
@@ -428,7 +447,8 @@ def list_worktrees(*, repo: Path | None = None) -> dict[str, Any]:
                     "branch": entry.get("branch"),
                     "head": (entry.get("head") or "")[:7],
                     "status": status,
-                    "local_venv": os.path.lexists(path / ".venv"),
+                    "local_venv": os.path.lexists(path / ".venv")
+                    and not _is_venv_guard(path / ".venv"),
                 }
             )
         else:

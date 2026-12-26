@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,7 @@ def _init_repo(
     _git(repo, "config", "user.email", "test@example.com")
     ignores = [
         ".agents/",
-        ".venv/",
+        ".venv",
         "__pycache__/",
         "*.pyc",
         ".pytest_cache/",
@@ -92,7 +93,7 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     assert a["branch"] == "feat/alpha"
     assert a["base_commit"] == base_sha
     assert (wt_a / "README.md").read_text(encoding="utf-8") == "demo\n"
-    assert not os.path.lexists(wt_a / ".venv")
+    assert (wt_a / ".venv").read_bytes() == wt.VENV_GUARD
     assert _git(wt_a, "status", "--porcelain") == ""
 
     # Real results/ dir keeps git check-ignore working inside worktrees, and git add -A stays empty.
@@ -111,7 +112,7 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     wt_b = Path(b["path"])
     assert wt_b == repo / ".agents" / "worktrees" / "beta"
     assert not (wt_a / ".agents").exists()
-    assert not os.path.lexists(wt_b / ".venv")
+    assert (wt_b / ".venv").read_bytes() == wt.VENV_GUARD
     assert not any(m["local_venv"] for m in wt.list_worktrees(repo=wt_b)["managed"])
 
     # Per-tree results stay isolated, and unarchived results block removal until moved/cleaned.
@@ -313,7 +314,7 @@ print(json.dumps([
             str(checkout / "src"),
             str(venv / "bin"),
         ]
-    assert not os.path.lexists(local / ".venv")
+    assert (local / ".venv").read_bytes() == wt.VENV_GUARD
     local_init.unlink()
     proc = subprocess.run(argv, cwd=local, text=True, capture_output=True)
     assert proc.returncode == 1 and "Missing local package" in proc.stderr
@@ -321,6 +322,37 @@ print(json.dumps([
     proc = subprocess.run(argv, cwd=local, text=True, capture_output=True)
     assert proc.returncode == 1 and "uv.lock" in proc.stderr
     assert (repo / "uv.lock").read_text() == "locked\n"
+
+
+def test_guard_blocks_local_uv_and_preserves_replaced_marker(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("uv is required to exercise environment discovery")
+    repo = _init_repo(tmp_path)
+    local = Path(wt.create_worktree("guarded", repo=repo)["path"])
+    marker = local / ".venv"
+    (local / "pyproject.toml").write_text(
+        '[project]\nname="probe"\nversion="0.1"\nrequires-python=">=3.13"\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k not in wt.STRIP_ENV}
+    env.pop("UV_NO_SYNC", None)
+    for args in (["sync"], ["run", "python", "-c", "pass"]):
+        result = subprocess.run(
+            [uv, "--offline", "--no-python-downloads", *args],
+            cwd=local,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert ".venv" in result.stderr or "worktree.py" in result.stderr
+        assert marker.read_bytes() == wt.VENV_GUARD
+        assert not (local / "uv.lock").exists()
+    (local / "pyproject.toml").unlink()
+    marker.write_text("unrelated environment redirect\n")
+    with pytest.raises(wt.WorktreeError, match="unarchived outputs or ignored data"):
+        wt.remove_worktree("guarded", repo=repo)
+    assert marker.read_text() == "unrelated environment redirect\n"
 
 
 def test_run_refuses_missing_environment_or_external_tool(monkeypatch: pytest.MonkeyPatch) -> None:

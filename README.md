@@ -172,8 +172,12 @@ The runner selects tools in the primary `.venv/bin`, puts the current checkout's
 `src/` first on `PYTHONPATH`, and disables bytecode writes and automatic dependency
 sync for child commands. It stops if `.python-version` or `uv.lock` differs from the
 primary checkout. Coordinate dependency updates there before running more jobs.
-Plain `uv run` in a linked worktree can create another environment. A symlink to
-the shared `.venv` would let a sync change other workers' editable imports.
+Managed worktrees contain a small, ignored `.venv` guard file. It makes plain
+`uv run` and `uv sync` stop before creating an environment or changing the
+primary checkout's editable install. Keep the guard in place. Install or update
+packages once in the primary checkout. For older branches without the runner,
+invoke the primary checkout's `scripts/worktree.py` by absolute path from the
+linked checkout.
 
 The script links shared `.env`, `vendors/`, `results/models`, and
 `results/reference-inputs` when present. Treat these as read-only. Each worktree

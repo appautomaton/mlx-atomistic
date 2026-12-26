@@ -10,7 +10,7 @@
 *.log
 
 # Python environments and local config
-.venv/
+.venv
 .uv-cache/
 .env
 .env.*

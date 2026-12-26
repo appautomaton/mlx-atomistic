@@ -100,10 +100,10 @@ from its root using the primary checkout's single `.venv` and the local `src/`.
     uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
     uv run --no-project scripts/worktree.py run ruff check --no-cache src tests scripts
 
-Use this wrapper for project commands in linked checkouts. Plain `uv run` can
-create a local environment. Never run `uv sync`, change shared packages or
-create a `.venv` symlink from a worktree. Coordinate dependency changes in the
-primary checkout. Avoid model downloads unless the assignment requests them.
+Use this wrapper for project commands in linked checkouts. Keep the ignored
+`.venv` guard file in place. Never create a local environment, run `uv sync`,
+change shared packages or symlink `.venv` from a worktree. Coordinate dependency
+changes in the primary checkout. Avoid model downloads unless the assignment requests them.
 
 The linked `.env` (when present), `vendors/`, `results/models`, and
 `results/reference-inputs` paths are symlinks (read-only by convention, not
