@@ -365,6 +365,13 @@ def _solve_mbar_workspace_bytes(
     return max(solve_stage, weights_stage, cov_stage) + aux_bytes
 
 
+def _state_path_workspace_bytes(n_selected: int) -> int:
+    """Forecast peak scratch and output bytes for ``state_path_from_mbar``."""
+
+    # Three square arrays are alive, both while the states are checked and for the steps.
+    return 24 * n_selected * n_selected + 256 * n_selected + 65_536
+
+
 def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.ndarray]:
     raw_u, counts, _ = _inspect_mbar_inputs(u_kn, n_k)
     u = raw_u if raw_u.dtype == np.float64 else np.asarray(raw_u, dtype=np.float64)
