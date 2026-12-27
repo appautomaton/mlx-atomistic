@@ -26,6 +26,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _tuv_list,
 )
 from mlx_atomistic.qc._spherical import n_cart
+from mlx_atomistic.qc._validation import validate_rhf_identity
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.integrals import _as_real_f64_contiguous, _validate_basis_matches_system
 from mlx_atomistic.qc.molecule import MolecularSystem
@@ -699,8 +700,9 @@ def compute_excited_soc(
         `SOCResult` for the requested singlet-triplet pair.
 
     Raises:
-        ValueError: If ``rhf_result``, ``system``, ``basis``, ``soc_integrals``,
-            or amplitudes fail validation.
+        ValueError: If ``rhf_result`` is unconverged or belongs to another geometry or
+            basis, or if ``system``, ``basis``, ``soc_integrals``, or amplitudes fail
+            validation.
     """
 
     if not isinstance(rhf_result, RHFResult):
@@ -716,6 +718,8 @@ def compute_excited_soc(
             f"does not match basis.n_ao ({basis.n_ao})"
         )
         raise ValueError(msg)
+    # Point charges are not an argument here, so an embedded state is accepted as it is.
+    validate_rhf_identity(rhf_result, system=system, basis=basis, check_embedding=False)
     if soc_integrals is None:
         h_so = compute_soc_1e_integrals(
             system,

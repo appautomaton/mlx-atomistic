@@ -467,6 +467,32 @@ def test_supplied_close_roots_must_be_accurate_and_in_order(nh3_case):
     np.testing.assert_allclose(gradient(mixed, 1), exact[1].gradient, rtol=0.0, atol=1e-9)
 
 
+@pytest.mark.parametrize(
+    ("state_index", "label", "limit"),
+    ((2, "mlx_fp32", 1e-6), (2, "cpu", 1e-6), (1, "mlx_fp32", 5e-5), (1, "cpu", 1e-6)),
+)
+def test_missing_neighbor_limit_is_float64_for_a_close_root(
+    state_index, label, limit, nh3_case, monkeypatch
+):
+    """Verify the FP32 limit for a hidden neighbor applies only to an isolated root."""
+
+    system, basis, options, roots, exact = nh3_case
+    check = tda_grad._require_supplied_neighbors
+    limits = []
+
+    def record(*args, energy_tol):
+        limits.append(energy_tol)
+        check(*args, energy_tol=energy_tol)
+
+    monkeypatch.setattr(tda_grad, "_require_supplied_neighbors", record)
+    res = tda_grad.run_ri_tda_gradient(
+        system, basis, state_index=state_index, tda_result=replace(roots, backend_used=label),
+        backend="cpu", grid_backend="cpu", **options,
+    )
+    assert limits == [limit]
+    np.testing.assert_allclose(res.gradient, exact[state_index].gradient, rtol=0.0, atol=1e-9)
+
+
 def test_supplied_long_range_tensor_is_verified_for_a_close_root(monkeypatch):
     """Verify a rounded long-range tensor is refused. It is in both Fock matrices, so they agree."""
 

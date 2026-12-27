@@ -3075,7 +3075,7 @@ def _run_ri_tda_gradient_once(
                 _apply_tda,
                 eps_diff,
                 "tda_result",
-                energy_tol=_SUPPLIED_ROOT_ENERGY_TOL[is_fp32],
+                energy_tol=_SUPPLIED_ROOT_ENERGY_TOL[is_fp32 and not is_close_root],
             )
         except ValueError as exc:
             if not is_close_root:

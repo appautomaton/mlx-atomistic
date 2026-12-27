@@ -37,8 +37,10 @@ import numpy as np
 import scipy.linalg
 from scipy.optimize import linear_sum_assignment
 
+from mlx_atomistic.qc._supplied_results import _AMPLITUDE_ORTHONORMALITY_TOL
+from mlx_atomistic.qc._validation import validate_rhf_identity
 from mlx_atomistic.qc.basis import BasisSet
-from mlx_atomistic.qc.excited import CISResult
+from mlx_atomistic.qc.excited import _MATCH_TOL, CISResult
 from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.state_tracking import compute_cross_ao_overlap
 
@@ -207,6 +209,18 @@ def _validate_cis_step_inputs(
             f"wavefunction overlaps, got {cis.spin_state!r}"
         )
         raise ValueError(msg)
+    if not rhf.converged:
+        raise ValueError(f"rhf_{label} must be a converged RHFResult")
+    if not cis.converged:
+        raise ValueError(f"cis_{label} must be a converged CISResult")
+    # The basis carries the atom positions, so this also refuses the RHF state of another step.
+    validate_rhf_identity(rhf, basis=basis, check_embedding=False, context=f"rhf_{label}")
+    if not abs(float(cis.ground_energy) - float(rhf.total_energy)) <= _MATCH_TOL:
+        msg = (
+            f"cis_{label}.ground_energy does not match rhf_{label}.total_energy "
+            f"({cis.ground_energy:.12f} vs {rhf.total_energy:.12f})"
+        )
+        raise ValueError(msg)
 
     mo = _as_real_f64_array(rhf.mo_coefficients, f"rhf_{label}.mo_coefficients")
     if mo.ndim != 2 or mo.shape != (basis.n_ao, rhf.n_mo):
@@ -238,6 +252,11 @@ def _validate_cis_step_inputs(
             f"cis_{label}.amplitudes must have shape (n_roots, {cis.n_occ_active}, "
             f"{cis.n_virt}), got {amps.shape}"
         )
+        raise ValueError(msg)
+    vecs = amps.reshape(amps.shape[0], -1)
+    ortho_err = float(np.max(np.abs(vecs @ vecs.T - np.eye(amps.shape[0]))))
+    if not ortho_err <= _AMPLITUDE_ORTHONORMALITY_TOL:
+        msg = f"cis_{label}.amplitudes must be orthonormal (max error {ortho_err:.3e})"
         raise ValueError(msg)
 
     c_occ = np.ascontiguousarray(mo[:, : rhf.n_occ], dtype=np.float64)
@@ -433,6 +452,11 @@ def compute_cis_wavefunction_overlaps(
     spin-adapted singlet CIS wavefunctions. Uses SVD-based adjugate products so
     near-singular occupied MO overlap blocks never divide by zero.
 
+    Each step needs its own matching basis, RHF result, and CIS result. A result
+    of another geometry is refused. Pass the RHF result that the CIS calculation
+    used. A repeated SCF run can return orbitals with other signs at the same
+    energy, and this function has no integrals to detect that.
+
     Args:
         basis_prev: Orbital `BasisSet` at the previous nuclear geometry.
         rhf_prev: Closed-shell `RHFResult` at the previous geometry.
@@ -454,7 +478,9 @@ def compute_cis_wavefunction_overlaps(
 
     Raises:
         ValueError: If any input has an invalid type, mismatched basis or
-            orbital dimensions, non-singlet spin state, or non-finite values.
+            orbital dimensions, non-singlet spin state, or non-finite values, if a
+            result is unconverged, or if the RHF and CIS results of a step do not
+            belong together.
     """
 
     align_flag = _require_bool(phase_align, "phase_align")
