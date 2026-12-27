@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -33,6 +34,8 @@ from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc._validation import (
     _scf_overlap_mask,
+    _update_bool,
+    _update_f64_array,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -91,6 +94,7 @@ _LANCZOS_SEED: int = 0x504F4C4152
 _FP64_GERSHGORIN_CERT_LIMIT: float = 1.0 - 1.0e-12
 _FP32_GERSHGORIN_CERT_LIMIT: float = 1.0 - 1.0e-4
 _SYMMETRY_TOL: float = 1e-10
+_SITE_MODEL_DOMAIN: bytes = b"mlx_atomistic.qc.polarizable_site_model.v1\0"
 _POL_CATASTROPHE_MSG: str = (
     "polarization catastrophe: dipole response matrix is not positive definite"
 )
@@ -485,6 +489,21 @@ class PolarizableSiteField:
             exclusion_groups=exclusion_groups,
             include_nuc_mm=include_nuc_mm,
         )
+
+
+def _site_model_fingerprint(field: PolarizableSiteField) -> str:
+    """Return a SHA-256 digest of every value of a site model, and of no field integral."""
+
+    hasher = hashlib.sha256(_SITE_MODEL_DOMAIN)
+    _update_f64_array(hasher, field.positions_bohr, "positions_bohr")
+    _update_f64_array(hasher, field.charges, "charges")
+    _update_f64_array(hasher, field.polarizabilities_bohr3, "polarizabilities_bohr3")
+    _update_f64_array(hasher, np.array([field.thole_damping]), "thole_damping")
+    _update_bool(hasher, field.include_nuc_mm)
+    _update_bool(hasher, field.exclusion_groups is not None)
+    if field.exclusion_groups is not None:
+        hasher.update(field.exclusion_groups.astype("<i8").tobytes())
+    return hasher.hexdigest()
 
 
 def _check_field_integral_budget(n_sites: int, n_ao: int, max_bytes: int) -> None:
@@ -1688,6 +1707,10 @@ class PolarizableRHFResult:
         iterations: Number of coupled SCF iterations executed.
         dipole_backend: Execution backend used for induced-dipole solves
             (``"cpu"`` or ``"mlx_fp32"``).
+        site_model_fingerprint: Digest of the site model that the SCF used, or
+            ``None`` for a result from before this field existed. It detects a
+            replaced ``polarizable_field``, also one with the same permanent
+            charges. It does not cover the arrays of the result.
     """
 
     rhf: RHFResult
@@ -1704,6 +1727,34 @@ class PolarizableRHFResult:
     converged: bool
     iterations: int
     dipole_backend: DipoleBackend
+    site_model_fingerprint: str | None = None
+
+
+def _require_coupled_reference(result: PolarizableRHFResult) -> None:
+    """Refuse a result whose dipoles do not belong to a converged coupled state of its sites."""
+
+    rhf = result.rhf
+    if not isinstance(rhf, RHFResult) or not rhf.polarizable:
+        raise ValueError("the rhf of a polarizable result must come from the coupled calculation")
+    if not (result.converged and rhf.converged):
+        raise ValueError(
+            "a converged coupled reference is required, but the result has converged="
+            f"{result.converged} and its rhf has converged={rhf.converged}"
+        )
+    if result.total_energy != rhf.total_energy:
+        raise ValueError("the polarizable result and its rhf have different total energies")
+    field = result.polarizable_field
+    known = result.site_model_fingerprint
+    if known is not None:
+        same = known == _site_model_fingerprint(field)
+    else:
+        # An older result identifies only its permanent charges.
+        permanent = rhf.electronic_embedding_fingerprint
+        same = permanent is None or permanent == compute_electronic_embedding_fingerprint(
+            field.to_point_charge_field()
+        )
+    if not same:
+        raise ValueError("polarizable_field is not the site model of the converged calculation")
 
 
 def run_polarizable_ri_rhf(
@@ -2151,6 +2202,7 @@ def run_polarizable_ri_rhf(
         converged=converged,
         iterations=iterations,
         dipole_backend=dip_backend,
+        site_model_fingerprint=_site_model_fingerprint(polarizable_field),
     )
 
 
@@ -2180,9 +2232,15 @@ def compute_state_specific_polarization_shift(
     ``-mu_0^T Delta E_qm`` to return the full polarization energy difference
     ``E_pol(mu_exc, D_exc) - E_pol(mu_0, D_0)``.
 
+    The cross term is meaningful only for the converged dipoles ``mu_0``. After an
+    unfinished SCF it can even have the wrong sign, so such a result is refused with
+    either setting. A result from before ``site_model_fingerprint`` existed is
+    checked for its permanent charges only. Changed polarizabilities or damping stay
+    unnoticed there, and a new calculation makes them detectable.
+
     Args:
         polarizable_rhf_result: Converged `PolarizableRHFResult` for the
-            electronic ground state.
+            electronic ground state, with the site model it was calculated for.
         delta_density_ao: Symmetric AO difference density matrix
             ``D_excited - D_ground`` of shape ``(n_ao, n_ao)``.
         include_frozen_ground_shift: If ``True``, include the linear frozen
@@ -2199,8 +2257,10 @@ def compute_state_specific_polarization_shift(
         State-specific polarization energy shift in Hartree.
 
     Raises:
-        ValueError: If arguments have invalid types, shapes, asymmetry, or
-            non-finite values, or if polarization catastrophe occurs.
+        ValueError: If the reference is not converged, the result and its ``rhf``
+            disagree, the site model was replaced, arguments have invalid types,
+            shapes, asymmetry, or non-finite values, or polarization catastrophe
+            occurs.
         RuntimeError: If a requested Metal backend is unavailable or iterative
             CG fails to converge.
     """
@@ -2211,6 +2271,7 @@ def compute_state_specific_polarization_shift(
             f"got {type(polarizable_rhf_result).__name__}"
         )
         raise ValueError(msg)
+    _require_coupled_reference(polarizable_rhf_result)
     inc_frozen = _require_bool(include_frozen_ground_shift, "include_frozen_ground_shift")
     dip_backend = (
         polarizable_rhf_result.dipole_backend
