@@ -17,6 +17,10 @@ from mlx_atomistic import _admission
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ks_identity import KSModel
+from mlx_atomistic.qc._reference_stability import (
+    is_reference_stable,
+    require_stable_reference,
+)
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
@@ -368,6 +372,17 @@ class TDDFTResult:
         )
         object.__setattr__(self, "n_virt", _require_pos_int(self.n_virt, "n_virt"))
 
+    @property
+    def reference_stable_in_subspace(self) -> bool:
+        """Return whether every solved root lies above the RKS reference.
+
+        ``False`` means that a state of single excitations lies at or below the
+        reference, within ``1e-6`` Hartree. ``True`` covers only the solved roots
+        of ``spin_state``. Use `analyze_rks_stability` for a full test.
+        """
+
+        return is_reference_stable(self.excitation_energies)
+
     def __eq__(self, other: object) -> bool:
         """Compare two `TDDFTResult` instances by exact value equality."""
 
@@ -551,6 +566,17 @@ class UTDAResult:
         object.__setattr__(
             self, "n_virt_beta", _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
         )
+
+    @property
+    def reference_stable_in_subspace(self) -> bool:
+        """Return whether every solved root lies above the UKS reference.
+
+        ``False`` means that a state of single excitations lies at or below the
+        reference, within ``1e-6`` Hartree. ``True`` covers only the solved roots
+        that conserve spin. Use `analyze_uks_stability` for a full test.
+        """
+
+        return is_reference_stable(self.excitation_energies)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `UTDAResult` instances by exact value equality."""
@@ -3601,6 +3627,7 @@ def run_ri_tda(
     dipole_ao: np.ndarray | None = None,
     ao_cache: GridAOCache | None = None,
     density_floor: float | None = None,
+    allow_unstable_reference: bool = False,
 ) -> TDDFTResult:
     """Compute closed-shell density-fitted Tamm-Dancoff TDDFT (RI-TDA) states.
 
@@ -3650,6 +3677,9 @@ def run_ri_tda(
         density_floor: Positive density cutoff masking quadrature tail points. Uses
             the value of the SCF when omitted, or ``1e-15`` if the result does not
             record it.
+        allow_unstable_reference: Whether to return roots that lie at or below the
+            RKS reference instead of raising. The result then reports
+            ``reference_stable_in_subspace=False``. Defaults to ``False``.
 
     An explicit functional, grid or floor may differ from the SCF. This raises a
     `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
@@ -3662,6 +3692,8 @@ def run_ri_tda(
     Raises:
         ValueError: If ``rks_result`` is unconverged or any input, active-space
             count, or backend selection is invalid.
+            A lowest root at or below ``1e-6`` Hartree also raises unless
+            ``allow_unstable_reference`` is ``True``.
     """
 
     spin_norm = _require_spin_state(spin_state)
@@ -3672,6 +3704,7 @@ def run_ri_tda(
     if density_floor is not None:
         density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
 
@@ -3829,6 +3862,8 @@ def run_ri_tda(
         max_iter=max_it,
         antisymmetry_tol=_FP32_ANTISYMMETRY_TOL if use_fp32 else None,
     )
+    if not allow_unstable:
+        require_stable_reference(evals, "RI-TDA", "RKS")
     amps = np.ascontiguousarray(evecs.T.reshape(n_req, n_occ_act, n_virt), dtype=np.float64)
     y_zeros = np.zeros_like(amps)
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
@@ -4261,6 +4296,7 @@ def run_ri_utda(
     dipole_ao: np.ndarray | None = None,
     ao_cache: GridAOCache | None = None,
     density_floor: float | None = None,
+    allow_unstable_reference: bool = False,
 ) -> UTDAResult:
     """Compute spin-unrestricted open-shell collinear RI-UTDA excited states.
 
@@ -4307,6 +4343,9 @@ def run_ri_utda(
         density_floor: Positive density cutoff masking quadrature tail points. Uses
             the value of the SCF when omitted, or ``1e-15`` if the result does not
             record it.
+        allow_unstable_reference: Whether to return roots that lie at or below the
+            UKS reference instead of raising. The result then reports
+            ``reference_stable_in_subspace=False``. Defaults to ``False``.
 
     An explicit functional, grid or floor may differ from the SCF. This raises a
     `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
@@ -4318,6 +4357,8 @@ def run_ri_utda(
     Raises:
         ValueError: If ``uks_result`` is unconverged or any input, active-space
             count, or backend selection is invalid.
+            A lowest root at or below ``1e-6`` Hartree also raises unless
+            ``allow_unstable_reference`` is ``True``.
     """
 
     n_req = _require_pos_int(n_roots, "n_roots")
@@ -4327,6 +4368,7 @@ def run_ri_utda(
     if density_floor is not None:
         density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
 
@@ -4663,6 +4705,8 @@ def run_ri_utda(
         max_iter=max_it,
         antisymmetry_tol=_FP32_ANTISYMMETRY_TOL if use_fp32 else None,
     )
+    if not allow_unstable:
+        require_stable_reference(evals, "RI-UTDA", "UKS")
     amps_a = np.ascontiguousarray(evecs[:na1, :].T.reshape(n_req, noa, nva), dtype=np.float64)
     amps_b = np.ascontiguousarray(evecs[na1:, :].T.reshape(n_req, nob, nvb), dtype=np.float64)
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)

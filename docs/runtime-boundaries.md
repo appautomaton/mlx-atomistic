@@ -98,10 +98,11 @@ and angle 134.1°. The default start converged to an unstable state at
 −204.04587 Eh. Both other starts gave −204.11999 Eh, 195 kJ/mol lower, without
 an instability in real orbital rotations. This does not prove the lowest state.
 
-`qc.run_ri_ucis` warns when its lowest converged root is negative beyond the
-residual tolerance on the float64 CPU path. A state then lies below the
-reference, which also occurs for a determinant that was excited on purpose. The
-Metal FP32 path gives no warning, because its error has no such bound. All
+The CIS and TDA solvers refuse a reference when their lowest root is not above
+10⁻⁶ Eh. A state then lies at or below the reference. This also occurs for a
+determinant that was excited on purpose, for a stretched bond and for a
+spatially degenerate open shell. Pass `allow_unstable_reference=True` to inspect
+such roots. The result then reports `reference_stable_in_subspace=False`. All
 roots can be positive for an unstable reference, as for NO₂ with def2-SVP.
 
 A Kohn–Sham state also needs its molecule and basis, because the search

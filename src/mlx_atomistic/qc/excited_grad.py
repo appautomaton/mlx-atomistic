@@ -32,6 +32,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._reference_stability import require_stable_reference
 from mlx_atomistic.qc._response_exec import RICPUResponseExecutor, cpu_response_budget
 from mlx_atomistic.qc._supplied_results import (
     _SUPPLIED_ROOT_ENERGY_TOL,
@@ -1087,6 +1088,7 @@ def _run_ri_cis_gradient_core(
     reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
+    allow_unstable_reference: bool = False,
 ) -> tuple[
     RICISGradientResult,
     np.ndarray,
@@ -1123,6 +1125,7 @@ def _run_ri_cis_gradient_core(
         "reference_orbital_frame": reference_orbital_frame,
         "track_min_overlap": track_min_overlap,
         "allow_ambiguous_state_match": allow_ambiguous_state_match,
+        "allow_unstable_reference": allow_unstable_reference,
     }
     try:
         return _run_ri_cis_gradient_once(system, basis, **kwargs)
@@ -1188,6 +1191,7 @@ def _run_ri_cis_gradient_once(
     reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
+    allow_unstable_reference: bool = False,
     _force_cpu_cis: bool = False,
     _min_cis_roots: int = 0,
     _supplied_root: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
@@ -1220,6 +1224,7 @@ def _run_ri_cis_gradient_once(
     allow_ambig_match = _require_bool(
         allow_ambiguous_state_match, "allow_ambiguous_state_match"
     )
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     if n_roots is not None:
         n_roots_val = _require_pos_int(n_roots, "n_roots")
         if n_roots_val < state_idx:
@@ -1583,6 +1588,7 @@ def _run_ri_cis_gradient_once(
             tol=max(cis_tol_val, 1e-6) if solve_backend == "metal" else cis_tol_val,
             max_iter=cis_max_it,
             backend=solve_backend,
+            allow_unstable_reference=allow_unstable,
         )
         if not solved.converged:
             msg = (
@@ -1637,6 +1643,8 @@ def _run_ri_cis_gradient_once(
                 f"state_index={state_idx}"
             )
             raise ValueError(msg)
+        if not allow_unstable:
+            require_stable_reference(cis_result.excitation_energies, "RI-CIS gradient", "RHF")
         cis = cis_result
 
     tracking_res: StateTrackingResult | None = None
@@ -2151,6 +2159,7 @@ def run_ri_cis_gradient(
     reference_system: MolecularSystem | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
+    allow_unstable_reference: bool = False,
 ) -> RICISGradientResult:
     """Compute the analytical nuclear gradient for closed-shell RI-CIS.
 
@@ -2250,6 +2259,9 @@ def run_ri_cis_gradient(
         allow_ambiguous_state_match: If ``False``, fail closed with
             `StateTrackingError` when the tracked root is flagged ambiguous.
             Defaults to ``False``.
+        allow_unstable_reference: If ``False``, raise `ValueError` when a CIS
+            root lies at or below the RHF reference, within ``1e-6`` Hartree.
+            Defaults to ``False``.
 
     Returns:
         Frozen `RICISGradientResult` with total excited-state gradient, forces,
@@ -2261,9 +2273,10 @@ def run_ri_cis_gradient(
         ValueError: If inputs are invalid, ``system`` is open-shell,
             ``state_index`` exceeds the CIS space, direct ERI or backend
             options conflict with ``grad_config``, SCF or CIS fails to
-            converge, precomputed results are inconsistent, or the target
+            converge, precomputed results are inconsistent, the target
             excited state is degenerate with an adjacent root (within ``1e-6``
-            Hartree).
+            Hartree), or a CIS root is not above the RHF reference and
+            ``allow_unstable_reference`` is ``False``.
         StateTrackingError: If ``reference_amplitudes`` is supplied and state
             tracking fails overlap or ambiguity checks.
         RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
@@ -2308,6 +2321,7 @@ def run_ri_cis_gradient(
         reference_orbital_frame=reference_orbital_frame,
         track_min_overlap=track_min_overlap,
         allow_ambiguous_state_match=allow_ambiguous_state_match,
+        allow_unstable_reference=allow_unstable_reference,
     )
     return res
 
@@ -2363,6 +2377,7 @@ class CISForceTerm:
         require_reference_on_track: bool = False,
         track_min_overlap: float = 0.5,
         allow_ambiguous_state_match: bool = False,
+        allow_unstable_reference: bool = False,
         name: str = "cis",
     ) -> None:
         """Configure a closed-shell RI-CIS excited-state `ForceTerm`.
@@ -2438,6 +2453,11 @@ class CISForceTerm:
             allow_ambiguous_state_match: If ``False``, fail closed with
                 `StateTrackingError` on ambiguous state matches. Defaults to
                 ``False``.
+            allow_unstable_reference: If ``False``, raise `ValueError` when a CIS
+                root lies at or below the RHF reference, within ``1e-6`` Hartree. A
+                long trial step of an optimizer can reach such a geometry and end the
+                run. ``minimize_energy(..., method="l-bfgs-two-loop")`` limits its
+                steps. Defaults to ``False``.
             name: Force-term label for diagnostics. Defaults to ``"cis"``.
 
         Raises:
@@ -2490,6 +2510,7 @@ class CISForceTerm:
         allow_ambig_val = _require_bool(
             allow_ambiguous_state_match, "allow_ambiguous_state_match"
         )
+        allow_unstable_val = _require_bool(allow_unstable_reference, "allow_unstable_reference")
 
         init_ref_arr: np.ndarray | None = None
         if initial_reference_amplitudes is not None:
@@ -2682,6 +2703,7 @@ class CISForceTerm:
         self.require_reference_on_track = req_ref_val
         self.track_min_overlap = track_ovlp_val
         self.allow_ambiguous_state_match = allow_ambig_val
+        self.allow_unstable_reference = allow_unstable_val
         self.reference_amplitudes: np.ndarray | None = init_ref_arr
         self.reference_rhf: RHFResult | None = init_ref_rhf_val
         self.reference_positions: np.ndarray | None = init_ref_pos_ro
@@ -2691,29 +2713,34 @@ class CISForceTerm:
         self.last_result: RICISGradientResult | None = None
         self.last_tracking: StateTrackingResult | None = None
 
-    def energy_forces(
+    def energy_forces_with_mm(
         self,
         positions: mx.array,
+        point_charges: Any | None = None,
+        *,
         cell: Cell | None = None,
-        pairs: object | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        """Compute excited-state potential energy and analytical forces for ``positions``.
+    ) -> tuple[mx.array, mx.array, mx.array | None]:
+        """Compute excited-state energy, QM forces, and optional MM point-charge forces.
 
         Args:
             positions: Nuclear coordinates of shape ``(n_atoms, 3)`` in
                 ``self.unit``.
+            point_charges: Optional point-charge field overriding
+                ``self.point_charges`` for this evaluation.
             cell: Must be ``None``. Periodic boundary conditions are not
                 supported for molecular GTO quantum chemistry.
-            pairs: Ignored (``uses_neighbor_list = False``).
 
         Returns:
-            Tuple ``(energy, forces)`` as MLX arrays in ``self.energy_unit``
-            and ``self.energy_unit / self.unit``.
+            Tuple ``(energy, qm_forces, mm_forces)`` as MLX arrays in
+            ``self.energy_unit`` and ``self.energy_unit / self.unit``.
+            ``mm_forces`` is ``None`` when no point-charge field is active.
 
         Raises:
-            ValueError: If ``cell is not None``, ``positions`` shape or values
-                are invalid, SCF/CIS fails to converge, or the target excited
-                state is degenerate with an adjacent root.
+            ValueError: If ``cell is not None``, ``positions`` or
+                ``point_charges`` are invalid, SCF/CIS fails to converge, the
+                target excited state is degenerate with an adjacent root, or a
+                CIS root is not above the RHF reference and
+                ``allow_unstable_reference`` is ``False``.
             StateTrackingError: If ``track_state`` is enabled and the required
                 reference or orbital frame is missing, or state matching fails
                 overlap or ambiguity checks.
@@ -2722,7 +2749,6 @@ class CISForceTerm:
                 requested without a Metal GPU.
         """
 
-        _ = pairs
         if cell is not None:
             msg = "CISForceTerm only supports isolated non-periodic molecules (cell must be None)"
             raise ValueError(msg)
@@ -2747,6 +2773,11 @@ class CISForceTerm:
             )
             raise StateTrackingError(msg)
 
+        active_pc = (
+            self.point_charges
+            if point_charges is None
+            else _coerce_point_charge_field(point_charges)
+        )
         raw_pos = _validate_real_numeric_positions(positions, "positions")
         pos_np = np.asarray(raw_pos, dtype=np.float64)
         if pos_np.shape != (self.n_atoms, 3) or not np.all(np.isfinite(pos_np)):
@@ -2795,7 +2826,7 @@ class CISForceTerm:
             n_roots=self.n_roots,
             n_frozen=self.n_frozen,
             aux_basis=self.aux_basis,
-            point_charges=self.point_charges,
+            point_charges=active_pc,
             rhf_config=self.rhf_config,
             grad_config=g_cfg,
             cis_tol=self.cis_tol,
@@ -2811,6 +2842,7 @@ class CISForceTerm:
             reference_orbital_frame=ref_frame,
             track_min_overlap=self.track_min_overlap,
             allow_ambiguous_state_match=self.allow_ambiguous_state_match,
+            allow_unstable_reference=self.allow_unstable_reference,
         )
         if not res.cphf_converged:
             msg = (
@@ -2845,7 +2877,54 @@ class CISForceTerm:
         forces_out = res.forces * self._force_scale
 
         out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+        mm_forces_mx = (
+            None
+            if res.mm_forces is None
+            else as_mx_array(res.mm_forces * self._force_scale, dtype=out_dtype)
+        )
         return (
             as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
             as_mx_array(forces_out, dtype=out_dtype),
+            mm_forces_mx,
         )
+
+    def energy_forces(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Compute excited-state potential energy and analytical QM forces for ``positions``.
+
+        Args:
+            positions: Nuclear coordinates of shape ``(n_atoms, 3)`` in
+                ``self.unit``.
+            cell: Must be ``None``. Periodic boundary conditions are not
+                supported for molecular GTO quantum chemistry.
+            pairs: Ignored (``uses_neighbor_list = False``).
+
+        Returns:
+            Tuple ``(energy, forces)`` as MLX arrays in ``self.energy_unit``
+            and ``self.energy_unit / self.unit``.
+
+        Raises:
+            ValueError: If ``cell is not None``, ``positions`` shape or values
+                are invalid, SCF/CIS fails to converge, the target excited
+                state is degenerate with an adjacent root, or a CIS root is not
+                above the RHF reference and ``allow_unstable_reference`` is
+                ``False``.
+            StateTrackingError: If ``track_state`` is enabled and the required
+                reference or orbital frame is missing, or state matching fails
+                overlap or ambiguity checks.
+            RuntimeError: If the CPHF Z-vector linear solver fails to converge,
+                or if ``backend="metal"`` or ``eri_backend="metal"`` is
+                requested without a Metal GPU.
+        """
+
+        _ = pairs
+        energy, forces, _ = self.energy_forces_with_mm(
+            positions,
+            point_charges=self.point_charges,
+            cell=cell,
+        )
+        return energy, forces

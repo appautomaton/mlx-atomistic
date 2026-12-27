@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
-import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -34,6 +32,10 @@ from mlx_atomistic.qc._gto_kernels import (
     _group_shell_pairs_by_l,
     _hermite_e_1d,
     _transform_2d_block,
+)
+from mlx_atomistic.qc._reference_stability import (
+    is_reference_stable,
+    require_stable_reference,
 )
 from mlx_atomistic.qc._spherical import cart_exponents
 from mlx_atomistic.qc._supplied_results import (
@@ -1243,6 +1245,17 @@ class CISResult:
         object.__setattr__(self, "backend_used", backend_used)
         object.__setattr__(self, "eri_precision", eri_precision)
 
+    @property
+    def reference_stable_in_subspace(self) -> bool:
+        """Return whether every solved root lies above the RHF reference.
+
+        ``False`` means that a state of single excitations lies at or below the
+        reference, within ``1e-6`` Hartree. ``True`` covers only the solved roots
+        of ``spin_state``. Use `analyze_rhf_stability` for a full test.
+        """
+
+        return is_reference_stable(self.excitation_energies)
+
     def __eq__(self, other: object) -> bool:
         """Compare two `CISResult` instances by exact value equality."""
 
@@ -1562,8 +1575,8 @@ class UCISResult:
 
     Attributes:
         excitation_energies: Vertical excitation energies in Hartree of shape
-            ``(n_roots,)``. A negative value is kept. It means that the state lies
-            below the UHF reference.
+            ``(n_roots,)``. A negative value means that the state lies below the UHF
+            reference.
         excitation_energies_ev: Vertical excitation energies in eV.
         wavelengths_nm: Transition wavelengths in nanometers.
         amplitudes_alpha: Alpha-spin singles amplitudes of shape
@@ -1680,6 +1693,17 @@ class UCISResult:
         object.__setattr__(
             self, "n_virt_beta", _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
         )
+
+    @property
+    def reference_stable_in_subspace(self) -> bool:
+        """Return whether every solved root lies above the UHF reference.
+
+        ``False`` means that a state of single excitations lies at or below the
+        reference, within ``1e-6`` Hartree. ``True`` covers only the solved roots
+        that conserve spin. Use `analyze_uhf_stability` for a full test.
+        """
+
+        return is_reference_stable(self.excitation_energies)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `UCISResult` instances by exact value equality."""
@@ -2496,6 +2520,7 @@ def run_ri_cis(
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ExcitedBackend = "auto",
+    allow_unstable_reference: bool = False,
 ) -> CISResult:
     """Compute closed-shell RI-CIS singlet or triplet excited states.
 
@@ -2548,6 +2573,9 @@ def run_ri_cis(
         backend: Execution backend for RI contractions, one of ``"auto"``,
             ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
             float64 CPU when ``tol < 1e-8`` or problem size is small.
+        allow_unstable_reference: Whether to return roots that lie at or below the
+            RHF reference instead of raising. The result then reports
+            ``reference_stable_in_subspace=False``. Defaults to ``False``.
 
     Returns:
         Frozen `CISResult` containing excitation energies, wavelengths,
@@ -2558,6 +2586,8 @@ def run_ri_cis(
         ValueError: If inputs, orbital counts, ``spin_state``, ``n_roots``,
             ``n_frozen``, ``schwarz_tol``, ``eri_precision``, ``eri_backend``,
             or ``backend`` are invalid.
+            A lowest root at or below ``1e-6`` Hartree also raises unless
+            ``allow_unstable_reference`` is ``True``.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -2567,6 +2597,7 @@ def run_ri_cis(
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     backend_req = validate_excited_backend(backend)
     schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
     eri_prec = _validate_optional_eri_precision(eri_precision)
@@ -2619,6 +2650,8 @@ def run_ri_cis(
         max_iter=max_it,
         backend=resolved_backend,
     )
+    if not allow_unstable:
+        require_stable_reference(evals, "RI-CIS", "RHF")
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
     tdips, osc = _cis_transition_dipoles_closed_shell(
@@ -3252,7 +3285,8 @@ def run_ri_cis_d(
     Raises:
         ValueError: If inputs, ``schwarz_tol``, ``eri_precision``,
             ``eri_backend``, ``backend``, or precomputed ``cis_result`` are
-            invalid or inconsistent.
+            invalid or inconsistent, or if a CIS root is not above the RHF
+            reference by more than ``1e-6`` Hartree.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -3371,6 +3405,13 @@ def run_ri_cis_d(
         cis_converged = cis_result.converged
         cis_iters = cis_result.iterations
         cis_tdips = cis_result.transition_dipoles
+    # The doubles corrections and the MP2 ground state both expand around the reference.
+    require_stable_reference(
+        e_cis if cis_result is None else cis_result.excitation_energies,
+        "RI-CIS(D)",
+        "RHF",
+        can_allow=False,
+    )
 
     e_direct = np.empty(n_req, dtype=np.float64)
     e_indirect = np.empty(n_req, dtype=np.float64)
@@ -4175,6 +4216,7 @@ def run_ri_ucis(
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ExcitedBackend = "auto",
+    allow_unstable_reference: bool = False,
 ) -> UCISResult:
     """Compute spin-unrestricted open-shell RI-UCIS excited states.
 
@@ -4222,6 +4264,9 @@ def run_ri_ucis(
         backend: Execution backend for RI contractions, one of ``"auto"``,
             ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
             float64 CPU when ``tol < 1e-8`` or problem size is small.
+        allow_unstable_reference: Whether to return roots that lie at or below the
+            UHF reference instead of raising. The result then reports
+            ``reference_stable_in_subspace=False``. Defaults to ``False``.
 
     Returns:
         Frozen `UCISResult` with excitation energies, spin-resolved amplitudes,
@@ -4232,24 +4277,17 @@ def run_ri_ucis(
         ValueError: If inputs, orbital counts, ``n_roots``, ``n_frozen``,
             ``schwarz_tol``, ``eri_precision``, ``eri_backend``, or ``backend``
             are invalid.
+            A lowest root at or below ``1e-6`` Hartree also raises unless
+            ``allow_unstable_reference`` is ``True``.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
-
-    Warns:
-        RuntimeWarning: If the lowest converged root on the float64 CPU path is
-            below ``-tol``. The residual bounds the error of a root by ``tol``,
-            so a state then lies below the UHF reference. This happens when the
-            SCF stopped at an unstable point and for an intentionally excited
-            determinant. The roots and ``converged`` do not change. The Metal
-            FP32 path has no such error bound and does not warn. Without a
-            warning the reference can still be unstable. Use
-            `analyze_uhf_stability` to test it.
     """
 
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     backend_req = validate_excited_backend(backend)
     schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
     eri_prec = _validate_optional_eri_precision(eri_precision)
@@ -4321,17 +4359,8 @@ def run_ri_ucis(
         max_iter=max_it,
         backend=resolved_backend,
     )
-    # A symmetric matrix has an eigenvalue within the residual norm of each root.
-    if converged and resolved_backend == "cpu" and evals[0] < -tol_val:
-        msg = (
-            f"the lowest UCIS root is {evals[0]:.6g} Ha, below zero by more than the residual "
-            f"tolerance {tol_val:.1e}. A state of single excitations lies below the UHF reference. "
-            "This happens when the SCF stopped at an unstable point and for an intentionally "
-            "excited determinant. To check the reference, call analyze_uhf_stability and compare "
-            "UHF energies started with mix_homo_lumo=True and from ROHF orbitals"
-        )
-        # Name the line outside this package.
-        warnings.warn(msg, RuntimeWarning, skip_file_prefixes=(os.path.dirname(__file__),))
+    if not allow_unstable:
+        require_stable_reference(evals, "RI-UCIS", "UHF")
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
 

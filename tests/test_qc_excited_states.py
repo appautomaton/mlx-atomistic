@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import io
 import math
-import warnings
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -618,8 +617,10 @@ def test_cis_force_term_units_and_h2co_s1_geometry_optimization_stokes_shift():
         unit="angstrom",
         energy_unit="hartree",
     )
+    # The first trial step of "l-bfgs" stretches C=O to 2.6 Angstrom, where S1 lies below the RHF
+    # reference and the term refuses the state. The two-loop method limits its steps.
     opt_s1 = minimize_energy(
-        pos_s1_init, s1_term, method="l-bfgs", max_steps=50, force_tolerance=1e-4
+        pos_s1_init, s1_term, method="l-bfgs-two-loop", max_steps=80, force_tolerance=1e-4
     )
     assert opt_s1.converged
     assert float(np.asarray(opt_s1.energy)) < float(np.asarray(opt_s1.energy_history[0]))
@@ -1274,49 +1275,57 @@ def _lithium_states():
     return integrals, saddle, run_uhf(integrals, spin=1, config=config, initial_density=start)
 
 
-def test_ucis_reports_a_state_below_the_uhf_reference() -> None:
-    """A negative root warns once and stays in the result with its sign."""
+def test_ucis_refuses_a_state_below_the_uhf_reference() -> None:
+    """The default refuses a saddle point. On request the negative root keeps its sign."""
 
     integrals, saddle, ground = _lithium_states()
     assert saddle.converged and ground.converged
     assert ground.total_energy < saddle.total_energy - 0.05
 
-    with pytest.warns(RuntimeWarning, match="below zero by more than") as caught:
-        result = run_ri_ucis(saddle, integrals, n_roots=3, backend="cpu")
-    assert len(caught) == 1
-    assert caught[0].filename == __file__
-    message = str(caught[0].message)
-    for hint in ("intentionally excited", "analyze_uhf_stability", "mix_homo_lumo", "ROHF"):
+    with pytest.raises(ValueError, match="at or below the UHF reference") as caught:
+        run_ri_ucis(saddle, integrals, n_roots=3, backend="cpu")
+    message = str(caught.value)
+    for hint in (
+        "-0.0833024",
+        "intentionally excited",
+        "analyze_uhf_stability",
+        "mix_homo_lumo",
+        "ROHF",
+        "allow_unstable_reference=True",
+    ):
         assert hint in message
-    assert "minimum" not in message
+
+    result = run_ri_ucis(
+        saddle, integrals, n_roots=3, backend="cpu", allow_unstable_reference=True
+    )
     assert result.converged
+    assert result.reference_stable_in_subspace is False
     assert result.excitation_energies[0] == pytest.approx(-0.0833024, abs=1e-6)
     # Turning the open p shell costs nothing. These roots are zero within rounding.
     np.testing.assert_allclose(result.excitation_energies[1:], 0.0, atol=1e-10)
     assert result.excited_total_energies[0] < saddle.total_energy
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        positive = run_ri_ucis(ground, integrals, n_roots=3, backend="cpu")
+    positive = run_ri_ucis(ground, integrals, n_roots=3, backend="cpu")
+    assert positive.reference_stable_in_subspace is True
     assert positive.excitation_energies[0] > 0.05
 
 
 @pytest.mark.parametrize(
-    ("root", "converged", "backend", "warns"),
+    ("root", "converged", "backend", "stable"),
     [
-        (-2e-8, True, "cpu", True),
-        (-1e-8, True, "cpu", False),
+        (-0.05, True, "cpu", False),
         (-1e-12, True, "cpu", False),
         (0.0, True, "cpu", False),
-        (2e-8, True, "cpu", False),
-        (-0.05, False, "cpu", False),
+        (1e-12, True, "cpu", False),  # The sign of a zero root is only rounding.
+        (2e-6, True, "cpu", True),
+        (-0.05, False, "cpu", False),  # A Ritz value is an upper bound of the lowest root.
         (-0.05, True, "metal", False),
     ],
 )
-def test_ucis_notice_needs_a_converged_root_beyond_the_residual_tolerance(
-    monkeypatch: pytest.MonkeyPatch, root: float, converged: bool, backend: str, warns: bool
+def test_ucis_refusal_does_not_depend_on_the_sign_of_a_zero_root(
+    monkeypatch: pytest.MonkeyPatch, root: float, converged: bool, backend: str, stable: bool
 ) -> None:
-    """The notice uses the solver tolerance and only the float64 error bound."""
+    """Zero roots, unconverged negative roots and the Metal path are all refused."""
 
     excited = importlib.import_module("mlx_atomistic.qc.excited")
     integrals, _, ground = _lithium_states()
@@ -1333,12 +1342,15 @@ def test_ucis_notice_needs_a_converged_root_beyond_the_residual_tolerance(
     monkeypatch.setattr(
         excited, "_open_shell_cis_blocks", lambda *args, **kwargs: blocks(*args, backend="cpu")
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = run_ri_ucis(ground, integrals, n_roots=1, tol=1e-8)
-    assert [entry.category for entry in caught] == ([RuntimeWarning] if warns else [])
+    result = run_ri_ucis(ground, integrals, n_roots=1, allow_unstable_reference=True)
     assert result.excitation_energies[0] == root
     assert result.converged is converged
+    assert result.reference_stable_in_subspace is stable
+    if stable:
+        assert run_ri_ucis(ground, integrals, n_roots=1).excitation_energies[0] == root
+    else:
+        with pytest.raises(ValueError, match="at or below the UHF reference"):
+            run_ri_ucis(ground, integrals, n_roots=1)
 
 
 @pytest.mark.gpu
