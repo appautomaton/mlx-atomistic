@@ -956,6 +956,42 @@ def test_project_link_atoms_and_forces_match_autograd_exactly():
     assert np.all(np.asarray(projected_forces)[unaffected] == 0.0)
 
 
+@pytest.mark.parametrize("copy", [(0, 0, 0), (-1, 2, 0)], ids=["same-cell", "other-copy"])
+@pytest.mark.parametrize("tilt", [0, 10, -10])
+def test_float64_links_and_bonds_do_not_depend_on_the_cell_vectors(tilt, copy):
+    # One cube with edge 8. The second row may contain any number of copies of the first.
+    rows = np.array([[8.0, 0.0, 0.0], [8.0 * tilt, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    cell = Cell(rows)
+    bond = np.array([0.125, 1.5, 0.0])
+    positions = mx.array(np.stack([np.zeros(3), bond + np.array(copy) @ rows]), dtype=mx.float64)
+    spec = LinkAtomSpec(q1_local=0, q1_global=0, m1_global=1, scale=0.7)
+
+    def energy(moved: mx.array) -> mx.array:
+        cluster = project_link_atoms(moved, [0], [spec], cell=cell)
+        link = cluster[1] - cluster[0]
+        return 0.5 * mx.sum(link * link)
+
+    value, gradient = mx.value_and_grad(energy)(positions)
+    assert value.dtype == mx.float64
+    assert float(value.item()) == pytest.approx(0.555078125, rel=1.0e-14)
+    cluster = np.asarray(project_link_atoms(positions, [0], [spec], cell=cell))
+    link = 0.7 * bond
+    np.testing.assert_allclose(cluster[1] - cluster[0], link, atol=1.0e-14)
+    # The force on the link acts on both ends of the bond by the chain rule.
+    expected = np.stack([0.7 * link, -0.7 * link])
+    np.testing.assert_allclose(-np.asarray(gradient), expected, atol=1.0e-13)
+    projected = project_link_forces(mx.array(np.stack([link, -link])), [0], [spec], 2)
+    np.testing.assert_allclose(np.asarray(projected), expected, atol=1.0e-13)
+
+    bonded = np.asarray(project_link_atoms(positions, [0, 1], [], cell=cell, active_bonds=[(0, 1)]))
+    np.testing.assert_allclose(bonded[1] - bonded[0], bond, atol=1.0e-13)
+
+    # A move of 1e-11 is far below single precision at this distance and still reaches the link.
+    step = np.array([[0.0, 0.0, 0.0], [0.0, 1.0e-11, 0.0]])
+    moved = np.asarray(project_link_atoms(positions + mx.array(step), [0], [spec], cell=cell))
+    assert moved[1, 1] - cluster[1, 1] == pytest.approx(0.7e-11, rel=2.0e-3)
+
+
 def test_link_atom_spec_validation():
     with pytest.raises(ValueError, match="distinct"):
         LinkAtomSpec(q1_local=0, q1_global=3, m1_global=3, scale=0.7)
@@ -1310,6 +1346,18 @@ def test_covalent_mlmm_triclinic_fp64_finite_difference_and_pbc():
     assert float(shifted_e.item()) == pytest.approx(float(energy.item()), abs=1.0e-11)
     np.testing.assert_allclose(
         np.asarray(shifted_f, dtype=np.float64),
+        np.asarray(forces, dtype=np.float64),
+        atol=1.0e-11,
+    )
+
+    # So does another choice of vectors for the same lattice.
+    index = np.array([[1, 0, 0], [6, 1, 0], [-5, -4, 1]], dtype=np.float32)
+    sheared_e, sheared_f = term.energy_forces(
+        mx.array(shifted_pos, dtype=mx.float64), cell=Cell.triclinic(index @ triclinic_matrix)
+    )
+    assert float(sheared_e.item()) == pytest.approx(float(energy.item()), abs=1.0e-11)
+    np.testing.assert_allclose(
+        np.asarray(sheared_f, dtype=np.float64),
         np.asarray(forces, dtype=np.float64),
         atol=1.0e-11,
     )

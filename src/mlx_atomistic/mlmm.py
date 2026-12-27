@@ -22,6 +22,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._metal_precision import matmul_fp32
+from mlx_atomistic._nearest_image import prepare_cell
 from mlx_atomistic.artifacts import PreparedMLXArtifact
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm
@@ -1276,7 +1277,7 @@ def _spanning_forest_arrays(
 
 
 def _minimum_image_preserve_dtype(displacement: mx.array, cell: Cell) -> mx.array:
-    """Compute minimum-image displacements while preserving floating-point dtype."""
+    """Return the shortest periodic images of displacements in their own precision."""
 
     if displacement.size == 0:
         return displacement
@@ -1286,10 +1287,11 @@ def _minimum_image_preserve_dtype(displacement: mx.array, cell: Cell) -> mx.arra
         lengths = mx.diag(cell.matrix).astype(mx.float64)
         image = mx.stop_gradient(mx.round(displacement / lengths))
         return displacement - lengths * image
-    matrix_np = np.asarray(cell.matrix, dtype=np.float64)
-    inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=mx.float64)
-    matrix = mx.array(matrix_np, dtype=mx.float64)
-    fractional = mx.matmul(displacement, inv_matrix)
+    # Vectors of the same lattice in which the 27 nearest cells always hold the shortest image.
+    # The search gives the same image for every description of the cell.
+    basis, inverse = prepare_cell(np.asarray(cell.matrix, dtype=np.float64))
+    matrix = mx.array(basis, dtype=mx.float64)
+    fractional = mx.matmul(displacement, mx.array(inverse, dtype=mx.float64))
     base_offset = mx.stop_gradient(mx.round(fractional))
     detached_base = mx.stop_gradient(displacement) - mx.matmul(base_offset, matrix)
     offsets = mx.array(_TRICLINIC_OFFSETS_F64, dtype=mx.float64)
@@ -1359,7 +1361,8 @@ def project_link_atoms(
     to ``active_indices[0]`` along ``active_bonds`` (or by minimum image when
     ``active_bonds`` is omitted), so periodic wall crossings never tear the
     active region apart. Each link atom is then placed at
-    ``R_q1_unwrapped + g * minimum_image(R_m1 - R_q1, cell)``.
+    ``R_q1_unwrapped + g * minimum_image(R_m1 - R_q1, cell)``. Neither step depends
+    on which vectors describe the lattice.
 
     Args:
         positions: Full-system Cartesian coordinates of shape ``(N, 3)``.
@@ -1375,7 +1378,8 @@ def project_link_atoms(
 
     Raises:
         ValueError: If ``positions``, ``active_indices``, or ``link_specs`` are
-            inconsistent.
+            inconsistent, or if the cell vectors are too skewed to find the
+            shortest image.
         TypeError: If any entry of ``link_specs`` is not a `LinkAtomSpec`.
     """
 

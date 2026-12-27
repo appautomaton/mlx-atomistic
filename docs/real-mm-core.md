@@ -40,10 +40,10 @@ one evaluation path. It supports:
 - orthorhombic and full-rank triclinic `Cell` minimum-image geometry (with
   exact MLX gradients through `Cell.matrix` for stress and cell optimization)
 
-`Cell.minimum_image` and the `periodic_cell_list` neighbor backend find the
-shortest image whichever vectors describe the lattice. The `float64` QM/MM and
-PME reference paths still search only the cells next to the declared vectors.
-They always find distances below half of the smallest value in
+`Cell.minimum_image`, the `periodic_cell_list` neighbor backend and the link
+atoms of QM/MM find the shortest image whichever vectors describe the lattice.
+The `float64` PME reference path still searches only the cells next to the
+declared vectors. It always finds distances below half of the smallest value in
 `Cell.perpendicular_heights`, so keep cutoffs below that or use a cell without a
 long tilt.
 
