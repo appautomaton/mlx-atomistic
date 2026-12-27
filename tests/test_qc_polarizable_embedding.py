@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
 import tracemalloc
 from dataclasses import replace
 
@@ -12,6 +14,7 @@ import pytest
 import scipy.linalg
 
 from mlx_atomistic.qc import polarizable_embedding as _pe_mod
+from mlx_atomistic.qc import stability as _stability_mod
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField, compute_point_charge_attraction
 from mlx_atomistic.qc.excited import run_ri_cis
@@ -29,7 +32,8 @@ from mlx_atomistic.qc.polarizable_embedding import (
     solve_induced_dipoles,
     thole_damping_factors,
 )
-from mlx_atomistic.qc.rhf import RHFConfig, run_ri_rhf
+from mlx_atomistic.qc.rhf import RHFConfig, run_rhf, run_ri_rhf
+from mlx_atomistic.qc.stability import analyze_rhf_stability, build_rhf_stability_hvp
 
 
 def _solve_pcg(
@@ -524,15 +528,17 @@ _SITES = PolarizableSiteField(
 )
 
 
+_WATER = MolecularSystem.from_positions(
+    ["O", "H", "H"],
+    [[0.0, 0.0, 0.0], [-1.381, 0.122, 1.106], [1.442, -0.069, 1.143]],
+    unit="bohr",
+)
+
+
 def _bent_water(sites: PolarizableSiteField, **config):
-    system = MolecularSystem.from_positions(
-        ["O", "H", "H"],
-        [[0.0, 0.0, 0.0], [-1.381, 0.122, 1.106], [1.442, -0.069, 1.143]],
-        unit="bohr",
-    )
     options = {"backend": "cpu", "energy_tol": 1e-12, "density_tol": 1e-10, "grad_tol": 1e-10}
     return run_polarizable_ri_rhf(
-        system,
+        _WATER,
         "sto-3g",
         aux_basis="def2-svp-jkfit",
         polarizable_field=sites,
@@ -541,8 +547,8 @@ def _bent_water(sites: PolarizableSiteField, **config):
     )
 
 
-def _polarization_energy(sites: PolarizableSiteField, fields: np.ndarray) -> float:
-    """Return -E A^-1 E / 2, with the response matrix written out pair by pair."""
+def _response_matrix(sites: PolarizableSiteField) -> tuple[np.ndarray, np.ndarray]:
+    """Return the polarizable sites and their response matrix, written out pair by pair."""
 
     active = np.flatnonzero(sites.polarizabilities_bohr3 > 0.0)
     alpha = sites.polarizabilities_bohr3[active]
@@ -554,6 +560,13 @@ def _polarization_energy(sites: PolarizableSiteField, fields: np.ndarray) -> flo
         tensor = 3.0 * (1.0 - (1.0 + v) * math.exp(-v)) * np.outer(gap, gap) / distance**5
         tensor -= (1.0 - math.exp(-v)) * np.eye(3) / distance**3
         matrix[3 * i : 3 * i + 3, 3 * j : 3 * j + 3] = -tensor
+    return active, matrix
+
+
+def _polarization_energy(sites: PolarizableSiteField, fields: np.ndarray) -> float:
+    """Return -E A^-1 E / 2, the energy after the dipoles relax in the given fields."""
+
+    active, matrix = _response_matrix(sites)
     values = fields[active].ravel()
     return -0.5 * float(values @ np.linalg.solve(matrix, values))
 
@@ -1320,3 +1333,268 @@ def test_mlx_fp32_multi_tile_scratch_stays_within_documented_cap() -> None:
         solver.close()
     mu_cpu = _solve_pcg(grid, alpha, 0.39, e_ext, tol=1e-11, max_iter=100, backend="cpu")
     np.testing.assert_allclose(mu_gpu, mu_cpu, rtol=0.0, atol=2e-5 * np.max(np.abs(mu_cpu)))
+
+
+def _permanent_integrals(system: MolecularSystem, sites: PolarizableSiteField, **options):
+    defaults = {"point_charges": sites.to_point_charge_field(), "aux_basis": "def2-svp-jkfit"}
+    return build_ri_integrals(system, "sto-3g", **(defaults | options))
+
+
+def _relaxed_curvature(result, integrals, direction, *, opposite: bool) -> float:
+    """Differentiate the energy of rotated orbitals, with new dipoles at every rotation."""
+
+    rhf = result.rhf
+    n_occ = rhf.n_occ
+    outside = result.total_field_au - np.einsum(
+        "maij,ij->ma", result.electric_field_integrals, rhf.density_matrix
+    )
+    generator = np.zeros((rhf.n_mo, rhf.n_mo))
+    generator[:n_occ, n_occ:] = direction
+    generator[n_occ:, :n_occ] = -direction.T
+
+    def energy(step: float) -> float:
+        densities = []
+        for sign in (1.0, -1.0 if opposite else 1.0):
+            occupied = (rhf.mo_coefficients @ scipy.linalg.expm(sign * step * generator))[:, :n_occ]
+            densities.append(occupied @ occupied.T)
+        total = densities[0] + densities[1]
+        coulomb = np.einsum("pij,ij->p", integrals.b_tensor, total)
+        value = np.sum(total * (integrals.kinetic + integrals.nuclear)) + 0.5 * coulomb @ coulomb
+        for density in densities:
+            half = integrals.b_tensor @ density
+            value -= 0.5 * np.einsum("pij,pji->", half, half)
+        fields = outside + np.einsum("maij,ij->ma", result.electric_field_integrals, total)
+        return float(value) + _polarization_energy(result.polarizable_field, fields)
+
+    def second(step: float) -> float:
+        return (energy(step) - 2.0 * energy(0.0) + energy(-step)) / step**2
+
+    return (4.0 * second(2e-3) - second(4e-3)) / 3.0
+
+
+@pytest.mark.parametrize(
+    ("polarizability", "singlet"), [(0.0, 1.12837124), (0.25, 0.65022735), (4.0, -6.52193088)]
+)
+def test_relaxing_dipoles_change_stability_without_a_dipole(polarizability, singlet) -> None:
+    system = MolecularSystem.from_positions(
+        ["H", "H"], [[0.0, 0.0, -0.7], [0.0, 0.0, 0.7]], unit="bohr"
+    )
+    site = PolarizableSiteField(np.zeros((1, 3)), np.zeros(1), np.array([polarizability]))
+    integrals = _permanent_integrals(system, site)
+    config = RHFConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    fixed = run_rhf(integrals, config=config)
+    result = run_polarizable_ri_rhf(
+        system,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        polarizable_field=site,
+        rhf_config=config,
+        initial_density=fixed.density_matrix,
+    )
+    # The state of fixed charges is stationary with the site too. Only its curvature differs.
+    assert np.max(np.abs(result.induced_dipoles_au)) < 1e-12
+    np.testing.assert_allclose(result.rhf.fock_matrix, fixed.fock_matrix, atol=1e-12)
+
+    found = analyze_rhf_stability(result, integrals)
+    values = {name: channel.min_eigenvalue for name, channel in found.items()}
+    assert values["rhf_internal_singlet"] == pytest.approx(singlet, abs=1e-7)
+    assert values["rhf_to_uhf_triplet"] == pytest.approx(0.40371871, abs=1e-7)
+    assert found["rhf_internal_singlet"].is_stable is (singlet > 0.0)
+    for name, opposite in (("rhf_internal_singlet", False), ("rhf_to_uhf_triplet", True)):
+        curvature = _relaxed_curvature(result, integrals, np.ones((1, 1)), opposite=opposite)
+        assert curvature / 4.0 == pytest.approx(values[name], abs=1e-6)
+
+
+def test_coupled_stability_matches_a_dense_matrix_and_relaxed_energies() -> None:
+    result = _bent_water(_SITES)
+    integrals = _permanent_integrals(_WATER, _SITES)
+    rhf = result.rhf
+    n_occ, n_virt = rhf.n_occ, rhf.n_mo - rhf.n_occ
+    occupied, empty = rhf.mo_coefficients[:, :n_occ], rhf.mo_coefficients[:, n_occ:]
+    oo, ov, vv = (
+        np.einsum("pmn,mi,nj->pij", integrals.b_tensor, left, right)
+        for left, right in ((occupied, occupied), (occupied, empty), (empty, empty))
+    )
+    gaps = (rhf.orbital_energies[None, n_occ:] - rhf.orbital_energies[:n_occ, None]).ravel()
+    size = n_occ * n_virt
+    exchange = np.einsum("pij,pab->iajb", oo, vv) + np.einsum("pib,pja->iajb", ov, ov)
+    triplet = np.diag(gaps) - exchange.reshape(size, size)
+    active, matrix = _response_matrix(_SITES)
+    projected = np.einsum(
+        "maij,ib,jc->mabc", result.electric_field_integrals[active], occupied, empty
+    ).reshape(3 * active.size, size)
+    response = 4.0 * projected.T @ np.linalg.solve(matrix, projected)
+    singlet = triplet + 4.0 * np.einsum("pia,pjb->iajb", ov, ov).reshape(size, size) - response
+
+    dense = {"rhf_internal_singlet": singlet, "rhf_to_uhf_triplet": triplet}
+    found = analyze_rhf_stability(result, integrals, n_roots=2, tol=1e-9)
+    rng = np.random.default_rng(20261227)
+    normal = rng.standard_normal(size)
+    directions = (np.linalg.eigh(response)[1][:, -1], normal / np.linalg.norm(normal))
+    for name, expected in dense.items():
+        product, diagonal = build_rhf_stability_hvp(result, integrals, channel=name)
+        applied = np.stack([product(unit) for unit in np.eye(size)])
+        np.testing.assert_allclose(applied, expected, atol=1e-11)
+        np.testing.assert_allclose(applied, applied.T, atol=1e-12)
+        np.testing.assert_allclose(diagonal, np.diag(expected), atol=1e-11)
+        np.testing.assert_allclose(
+            found[name].lowest_eigenvalues, np.linalg.eigvalsh(expected)[:2], atol=1e-9
+        )
+        for direction in directions:
+            curvature = _relaxed_curvature(
+                result,
+                integrals,
+                direction.reshape(n_occ, n_virt),
+                opposite=name == "rhf_to_uhf_triplet",
+            )
+            assert curvature / 4.0 == pytest.approx(direction @ expected @ direction, abs=1e-6)
+    # Without the response the first direction would be off by far more than the tolerance.
+    assert directions[0] @ response @ directions[0] > 1e-3
+
+
+def test_coupled_stability_without_polarizabilities_is_the_ordinary_one() -> None:
+    inert = replace(_SITES, polarizabilities_bohr3=np.zeros(4))
+    integrals = _permanent_integrals(_WATER, inert)
+    result = _bent_water(inert)
+    ordinary = replace(result.rhf, polarizable=False)
+    assert analyze_rhf_stability(result, integrals) == analyze_rhf_stability(ordinary, integrals)
+    nothing = PolarizableSiteField(np.zeros((0, 3)), np.zeros(0), np.zeros(0))
+    vacuum = _permanent_integrals(_WATER, nothing)
+    isolated = _bent_water(nothing)
+    assert analyze_rhf_stability(isolated, vacuum) == analyze_rhf_stability(
+        replace(isolated.rhf, polarizable=False), vacuum
+    )
+
+
+def test_coupled_stability_refuses_other_problems_before_any_work(monkeypatch) -> None:
+    result = _bent_water(_SITES)
+    integrals = _permanent_integrals(_WATER, _SITES)
+    softer = replace(_SITES, polarizabilities_bohr3=0.5 * _SITES.polarizabilities_bohr3)
+    moved = MolecularSystem.from_positions(
+        _WATER.symbols, _WATER.positions_bohr + 0.01, unit="bohr"
+    )
+    rejected = (
+        ("complete PolarizableRHFResult", result.rhf, integrals),
+        ("converged coupled reference", _bent_water(_SITES, max_iterations=1), integrals),
+        ("not the site model", replace(result, polarizable_field=softer), integrals),
+        ("does not record its site model", replace(result, site_model_fingerprint=None), integrals),
+        ("dipole_backend='cpu'", replace(result, dipole_backend="mlx_fp32"), integrals),
+        (
+            "float64 SCF",
+            replace(result, rhf=replace(result.rhf, backend_used="mlx_fp32")),
+            integrals,
+        ),
+        ("float64 integrals", result, replace(integrals, eri_precision="fp32")),
+        ("match", result, _permanent_integrals(_WATER, _SITES, point_charges=None)),
+        (
+            "do not fit the sites",
+            replace(result, electric_field_integrals=result.electric_field_integrals[:3]),
+            integrals,
+        ),
+        ("match", result, _permanent_integrals(moved, _SITES)),
+        ("match", result, _permanent_integrals(_WATER, _SITES, aux_basis="def2-svp-rifit")),
+    )
+    def fail(*_, **__):
+        pytest.fail("work before the checks")
+
+    monkeypatch.setattr(_pe_mod, "_orbital_response_factor", fail)
+    monkeypatch.setattr(_stability_mod, "_build_spin_mo_blocks", fail)
+    for message, state, factors in rejected:
+        for call in (analyze_rhf_stability, build_rhf_stability_hvp):
+            with pytest.raises(ValueError, match=message):
+                call(state, factors)
+    with monkeypatch.context() as patch:
+        patch.setattr(_pe_mod, "_DIRECT_SOLVE_MAX_SITES", 2)
+        with pytest.raises(ValueError, match="polarizable sites"):
+            analyze_rhf_stability(result, integrals)
+
+    def refuse(*_, **__):
+        raise MemoryError("no room")
+
+    monkeypatch.setattr(_pe_mod._admission, "admit", refuse)
+    for call in (analyze_rhf_stability, build_rhf_stability_hvp):
+        with pytest.raises(MemoryError, match="no room"):
+            call(result, integrals)
+
+
+def test_ordinary_stability_does_not_need_the_embedding_module() -> None:
+    code = """
+import sys
+import numpy as np
+
+NAME = "mlx_atomistic.qc.polarizable_embedding"
+
+class Broken:
+    def find_spec(self, name, path=None, target=None):
+        if name == NAME:
+            raise ImportError("embedding is broken")
+
+broken = Broken()
+sys.meta_path.insert(0, broken)
+from mlx_atomistic import qc
+
+config = qc.RHFConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+
+def molecule(symbols, positions):
+    system = qc.MolecularSystem.from_positions(symbols, positions, unit="bohr")
+    ri = qc.build_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
+    return system, ri
+
+h2, ri = molecule(["H", "H"], [[0, 0, -0.7], [0, 0, 0.7]])
+rhf = qc.run_rhf(ri, config=config)
+found = qc.analyze_rhf_stability(rhf, ri)["rhf_internal_singlet"]
+assert abs(found.min_eigenvalue - 1.12837124) < 1e-7
+qc.build_rhf_stability_hvp(rhf, ri)[0](np.ones(1))
+assert qc.analyze_uhf_stability(qc.run_uhf(ri, spin=0), ri).converged
+qc.analyze_rks_stability
+_, helium = molecule(["He"], [[0, 0, 0]])
+empty = qc.analyze_rhf_stability(qc.run_rhf(helium, config=config), helium)
+assert all(channel.lowest_eigenvalues.size == 0 for channel in empty.values())
+try:
+    qc.analyze_rhf_stability("no result", ri)
+except ValueError:
+    assert NAME not in sys.modules
+else:
+    raise AssertionError("a string was accepted")
+
+# The same process can use the module once it works.
+sys.meta_path.remove(broken)
+site = qc.PolarizableSiteField(np.zeros((1, 3)), np.zeros(1), np.array([0.25]))
+coupled = qc.run_polarizable_ri_rhf(
+    h2, "sto-3g", aux_basis="def2-svp-jkfit", polarizable_field=site, rhf_config=config
+)
+charged = qc.build_ri_integrals(
+    h2, "sto-3g", aux_basis="def2-svp-jkfit", point_charges=site.to_point_charge_field()
+)
+found = qc.analyze_rhf_stability(coupled, charged)["rhf_internal_singlet"]
+assert abs(found.min_eigenvalue - 0.65022735) < 1e-7
+"""
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_coupled_stability_factors_once_and_requests_its_peak(monkeypatch) -> None:
+    result = _bent_water(_SITES)
+    integrals = _permanent_integrals(_WATER, _SITES)
+    requests: list[int] = []
+    built: list[int] = []
+    build = _pe_mod._build_dipole_response_matrix
+
+    def count(positions, *args):
+        built.append(len(positions))
+        return build(positions, *args)
+
+    monkeypatch.setattr(
+        _pe_mod._admission,
+        "admit",
+        lambda *, additional_bytes, refresh=False: requests.append(additional_bytes),
+    )
+    monkeypatch.setattr(_pe_mod, "_build_dipole_response_matrix", count)
+    peak = _peak_bytes(lambda: analyze_rhf_stability(result, integrals))
+    assert built == [3, 3] and len(requests) == 2  # One factor and one request for each call.
+    assert peak <= requests[0]
+    requests.clear()
+    build_rhf_stability_hvp(result, integrals, channel="rhf_to_uhf_triplet")
+    assert built == [3, 3] and len(requests) == 1

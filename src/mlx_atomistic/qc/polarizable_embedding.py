@@ -568,6 +568,37 @@ def _coupled_response_bytes(n_sites: int, n_pol: int, n_ao: int, backend: Dipole
     return reaction_field + held + max(setup, _dipole_response_bytes(n_sites, n_pol, backend))
 
 
+def _orbital_response_factor(
+    field: PolarizableSiteField, field_integrals: np.ndarray, c_occ: np.ndarray, c_virt: np.ndarray
+) -> np.ndarray:
+    """Return ``W = L^-1 G`` with ``A = L L^T`` and ``G[site axis, ia] = <i|F_site axis|a>``.
+
+    ``W^T W`` is then ``G^T A^-1 G``. Only polarizable sites have rows. The caller
+    already requested the memory and checked that the direct solver covers them.
+    """
+
+    sites = np.flatnonzero(field.polarizabilities_bohr3 > 0.0)
+    n_ao, n_virt = c_virt.shape
+    # LAPACK solves a column-major array in place, so G and W share their memory.
+    factor = np.empty((3 * sites.size, c_occ.shape[1] * n_virt), dtype=np.float64, order="F")
+    for row, site in enumerate(sites):
+        half = (field_integrals[site].reshape(3 * n_ao, n_ao) @ c_virt).reshape(3, n_ao, n_virt)
+        factor[3 * row : 3 * row + 3] = np.matmul(c_occ.T, half).reshape(3, -1)
+    solver = _PolarizableDipoleSolver(
+        field.positions_bohr[sites],
+        field.polarizabilities_bohr3[sites],
+        field.thole_damping,
+        backend="cpu",
+    )
+    try:
+        assert solver._cho is not None
+        return scipy.linalg.solve_triangular(
+            solver._cho[0], factor, lower=True, overwrite_b=True, check_finite=False
+        )
+    finally:
+        solver.close()
+
+
 def _check_field_integral_budget(n_sites: int, n_ao: int, max_bytes: int) -> None:
     """Admit the full site-resolved tensor before building RI factors or allocating it."""
 
