@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -147,8 +148,10 @@ def test_adapter_matches_the_embedded_term_in_both_unit_systems() -> None:
         np.testing.assert_array_equal(np.asarray(forces)[:3], np.asarray(direct[1]))
         np.testing.assert_array_equal(np.asarray(forces)[4:], np.asarray(direct[2]))
         assert not np.any(np.asarray(forces)[3])
-        single = mx.array(positions.astype(np.float32))
-        assert term.energy_forces(single)[1].dtype == mx.float32
+        # Input in lower precision does not reduce the precision of the output.
+        for dtype in (mx.float32, mx.float16):
+            lower = term.energy_forces(mx.array(positions, dtype=dtype))
+            assert lower[0].dtype == lower[1].dtype == mx.float64
         results[unit] = (_value(energy), np.asarray(forces))
     hartree = 2625.4996394799
     assert results["bohr"][0] * hartree == pytest.approx(results["angstrom"][0], abs=1e-5)
@@ -414,6 +417,7 @@ def test_composite_forces_dynamics_and_minimization() -> None:
     [
         ({"qm_indices": [0, 1, 3]}, r"atoms \[3\] are in both"),
         ({"qm_indices": [0, 1, True]}, "qm_indices must contain integers, not bools"),
+        ({"qm_indices": deque([0, 1, True])}, "qm_indices must contain integers, not bools"),
         ({"qm_indices": np.array([True, True, True])}, "qm_indices must be a nonempty 1D"),
         ({"qm_indices": [0.0, 1.0, 2.0]}, "qm_indices must be a nonempty 1D"),
         ({"qm_indices": [0, 1, 1]}, "qm_indices must not repeat"),
@@ -478,6 +482,28 @@ def test_unsuitable_qm_terms_and_coordinates_are_refused() -> None:
             method(_f64(broken))
 
 
+def test_output_is_float32_on_a_gpu_and_needs_mm_forces(monkeypatch) -> None:
+    """Float64 arrays cannot be used on Metal, whatever dtype the caller passes."""
+
+    def evaluate(positions, *, point_charges, cell):
+        mm_forces = mx.ones((3, 3), dtype=mx.float32) if with_forces else None
+        return mx.array(-1.5, dtype=mx.float32), mx.ones((3, 3), dtype=mx.float32), mm_forces
+
+    stub = SimpleNamespace(energy_forces_with_mm=evaluate, unit="angstrom", energy_unit="eV")
+    term = ElectrostaticQMMMForceTerm(stub, [0, 1, 2], [3, 4, 5], _CHARGES, atom_count=6)
+    positions = np.vstack([_WATER, _MM_WATER])
+    with_forces = True
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "default_device", lambda: mx.gpu)
+        for given in (positions, _f64(positions), mx.array(positions, dtype=mx.float16)):
+            energy, forces = term.energy_forces(given)
+            assert energy.dtype == forces.dtype == mx.float32
+            assert _value(energy) == -1.5
+    with_forces = False
+    with pytest.raises(ValueError, match="energy_forces_with_mm returned no MM forces"):
+        term.energy_forces(_f64(positions))
+
+
 def test_force_fields_that_would_count_twice_are_refused() -> None:
     """Every classical input that does not match the QM/MM partition stops the split."""
 
@@ -506,6 +532,17 @@ def test_force_fields_that_would_count_twice_are_refused() -> None:
                 sigma=[1.0], epsilon=[1.0], charges=[0.0], coulomb_constant=1389.35
             ),
             "has 1 charges, but the system has 6 atoms",
+        ),
+        (replace(bonds, bonds=[(0, 1), (0, 2), (3, 4), (3, -1)]), "refers to atom -1"),
+        (replace(nonbonded, lambda_lj=0.5), "scales interactions with lambda"),
+        (replace(nonbonded, lambda_electrostatics=0.5), "scales interactions with lambda"),
+        (
+            CoulombPotential(
+                charges=nonbonded.charges,
+                coulomb_constant=nonbonded.coulomb_constant,
+                topology=Topology.from_sequences(n_atoms=7),
+            ),
+            "topology has 7 atoms, but the system has 6",
         ),
         (replace(nonbonded, electrostatics="ewald_reference"), "needs 'cutoff'"),
         (

@@ -30,7 +30,7 @@ def _atom_indices(value: object, name: str, atom_count: int) -> np.ndarray:
     """Return validated unique atom indices in the given order."""
 
     # NumPy turns a list of mixed bools and integers into integers, so look at the entries first.
-    if isinstance(value, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in value):
+    if isinstance(value, Sequence) and any(isinstance(v, (bool, np.bool_)) for v in value):
         msg = f"{name} must contain integers, not bools"
         raise ValueError(msg)
     raw = np.asarray(value)
@@ -184,12 +184,14 @@ class ElectrostaticQMMMForceTerm:
         Returns:
             Tuple ``(energy, forces)`` in ``self.energy_unit`` and
             ``self.energy_unit / self.unit``. The forces have shape
-            ``(atom_count, 3)`` and the dtype of ``positions``.
+            ``(atom_count, 3)``. As for `QCForceTerm`, both are float64 on the CPU
+            and float32 on another default device, whatever the dtype of
+            ``positions``.
 
         Raises:
             ValueError: If ``cell is not None``, ``positions`` has a wrong shape or a
                 non-finite value, an MM charge coincides with a QM nucleus, or
-                ``qm_term`` cannot solve the QM state.
+                ``qm_term`` cannot solve the QM state or returns no MM forces.
             RuntimeError: If the response solver of ``qm_term`` does not converge.
         """
 
@@ -216,14 +218,15 @@ class ElectrostaticQMMMForceTerm:
             ),
             cell=None,
         )
+        if mm_forces is None:
+            msg = f"{type(self.qm_term).__name__}.energy_forces_with_mm returned no MM forces"
+            raise ValueError(msg)
         forces = np.zeros((self.atom_count, 3), dtype=np.float64)
         forces[self.qm_indices] = np.asarray(qm_forces)
         forces[self.mm_indices] = np.asarray(mm_forces)
-        if isinstance(positions, mx.array) and mx.issubdtype(positions.dtype, mx.floating):
-            dtype = positions.dtype
-        else:
-            dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
-        return energy, as_mx_array(forces, dtype=dtype)
+        # Total QM energies are so large that float32 would hide the energy change of a step.
+        dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+        return as_mx_array(np.asarray(energy), dtype=dtype), as_mx_array(forces, dtype=dtype)
 
     def potential_energy(
         self,
@@ -256,8 +259,9 @@ def _environment_rows(rows: object, is_qm: np.ndarray, label: str) -> np.ndarray
     """Return the mask of rows without QM atoms, and refuse rows with only some."""
 
     atoms = np.asarray(rows, dtype=np.int64)
-    if atoms.size and int(atoms.max()) >= is_qm.size:
-        msg = f"{label} refers to atom {atoms.max()}, but the system has {is_qm.size} atoms"
+    outside = atoms[(atoms < 0) | (atoms >= is_qm.size)]
+    if outside.size:
+        msg = f"{label} refers to atom {outside[0]}, but the system has {is_qm.size} atoms"
         raise ValueError(msg)
     n_qm = np.count_nonzero(is_qm[atoms], axis=1)
     mixed = (n_qm > 0) & (n_qm < atoms.shape[1])
@@ -301,6 +305,12 @@ def _environment_charges(
         raise ValueError(msg)
     charges[is_qm] = 0.0
     if term.topology is not None:
+        if term.topology.n_atoms != is_qm.size:
+            msg = (
+                f"{term.name}.topology has {term.topology.n_atoms} atoms, but the system has "
+                f"{is_qm.size}"
+            )
+            raise ValueError(msg)
         for label in ("bonds", "exclusions", "one_four_pairs"):
             _environment_rows(
                 getattr(term.topology, label), is_qm, f"{term.name}.topology.{label}"
@@ -315,6 +325,12 @@ def _environment_nonbonded(
         msg = (
             f"{term.name}.electrostatics is {term.electrostatics!r}, but a non-periodic cluster "
             "needs 'cutoff' (with cutoff=None for no truncation)"
+        )
+        raise ValueError(msg)
+    if term.has_soft_core:
+        msg = (
+            f"{term.name} scales interactions with lambda, but the QM-MM electrostatics cannot "
+            "follow. Use lambda_lj=1 and lambda_electrostatics=1"
         )
         raise ValueError(msg)
     charges = _environment_charges(qmmm_term, term, is_qm)
@@ -371,8 +387,8 @@ def prepare_cluster_qmmm_classical_terms(
 
     Raises:
         ValueError: If a term has another type, joins QM and MM atoms, has another
-            atom count or unit system, or gives an environment atom a charge that
-            differs from the one in ``qmmm_term``.
+            atom count or unit system, uses soft-core scaling, or gives an
+            environment atom a charge that differs from the one in ``qmmm_term``.
     """
 
     from mlx_atomistic.forcefields import (

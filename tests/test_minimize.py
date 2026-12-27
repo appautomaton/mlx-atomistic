@@ -809,6 +809,72 @@ def test_non_finite_energy_or_positions_never_report_converged(method, record_tr
     assert nan_pos_res.steps == 0
 
 
+class _RefusedGeometryError(ValueError):
+    rejects_trial_geometry = True
+
+
+class _WellWithForbiddenRegion:
+    """A harmonic well that raises an error for every displacement above 0.12 Angstrom."""
+
+    name = "forbidden_region"
+    limit = 0.12
+    center = np.array([[0.5, 0.0, 0.0]])
+
+    def __init__(self, error=_RefusedGeometryError):
+        self.error, self.calls, self.refused = error, 0, 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        self.calls += 1
+        x = positions - mx.array(self.center, dtype=positions.dtype)
+        if float(mx.max(mx.abs(x)).item()) > self.limit:
+            self.refused += 1
+            raise self.error("outside of the region")
+        stiffness = mx.array([[40.0, 10.0, 20.0]], dtype=positions.dtype)
+        return 0.5 * mx.sum(stiffness * x * x), -stiffness * x
+
+
+_ALL_METHODS = ("steepest_descent", "conjugate-gradient", "l-bfgs", "l-bfgs-two-loop")
+# The first step of every method crosses the well and ends outside of the region.
+_NEAR_THE_EDGE = mx.array(
+    _WellWithForbiddenRegion.center + [[0.10, 0.05, -0.05]], dtype=mx.float64
+)
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_trial_steps_back_from_a_refused_geometry(method, record):
+    """A refused trial shortens the step, and no such geometry is accepted."""
+    term = _WellWithForbiddenRegion()
+    result = minimize_energy(
+        _NEAR_THE_EDGE,
+        term,
+        method=method,
+        step_size=0.5,
+        force_tolerance=1e-4,
+        record_trajectory=record,
+    )
+    assert term.refused > 0
+    assert result.converged
+    np.testing.assert_allclose(np.asarray(result.positions), term.center, atol=1e-5)
+    assert np.all(np.isfinite(np.asarray(result.energy_history)))
+    if record:
+        visited = np.asarray(result.positions_history) - term.center
+        assert np.max(np.abs(visited)) <= term.limit
+
+
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_only_a_refused_trial_is_forgiven(method):
+    """The starting geometry and every other error still stop the run."""
+    outside = _WellWithForbiddenRegion()
+    with pytest.raises(_RefusedGeometryError, match="outside of the region"):
+        minimize_energy(np.array([[9.0, 0.0, 0.0]]), outside, method=method)
+    assert outside.calls == 1
+    other = _WellWithForbiddenRegion(error=ValueError)
+    with pytest.raises(ValueError, match="outside of the region"):
+        minimize_energy(_NEAR_THE_EDGE, other, method=method, step_size=0.5)
+    assert other.calls > 1
+
+
 def test_minimizer_rejects_non_finite_bool_and_empty_inputs():
     pos = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
     term = HarmonicWell(np.zeros_like(pos))

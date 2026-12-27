@@ -35,6 +35,7 @@ from mlx_atomistic.qc._gto_kernels import (
 )
 from mlx_atomistic.qc._reference_stability import (
     is_reference_stable,
+    require_roots_above_mp2,
     require_stable_reference,
 )
 from mlx_atomistic.qc._spherical import cart_exponents
@@ -3763,6 +3764,9 @@ def run_ri_adc2(
         ValueError: If inputs, orbital gaps, ``spin_state``, ``n_roots``,
             ``schwarz_tol``, ``eri_precision``, ``eri_backend``, or ``backend``
             are invalid.
+        UnstableReferenceError: If a CIS root is not above the RHF reference, or
+            a second-order root is not above the MP2 ground state, within ``1e-6``
+            Hartree. This check cannot be turned off.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -3836,6 +3840,7 @@ def run_ri_adc2(
             backend=resolved_backend,
             cis_metal_op=ctx._cis_metal,
         )
+        require_stable_reference(cis_evals, "RI-ADC(2)", "RHF", can_allow=False)
         vec_guesses = cis_amps.reshape(n_guess, ctx.n_dim).T
         omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
@@ -3857,6 +3862,7 @@ def run_ri_adc2(
             max_iter=max_it,
             fp32_operator=resolved_backend == "metal",
         )
+        require_roots_above_mp2(roots, "RI-ADC(2)", "MP2")
         amplitudes = np.ascontiguousarray(
             x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),
             dtype=np.float64,
@@ -4977,6 +4983,9 @@ def run_ri_uadc2(
         ValueError: If inputs, orbital gaps, ``n_roots``, ``n_frozen``,
             ``schwarz_tol``, ``eri_precision``, ``eri_backend``, or ``backend``
             are invalid.
+        UnstableReferenceError: If a UCIS root is not above the UHF reference, or
+            a second-order root is not above the UMP2 ground state, within ``1e-6``
+            Hartree. This check cannot be turned off.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -5052,6 +5061,7 @@ def run_ri_uadc2(
             backend=resolved_backend,
             ucis_metal_op=ctx._ucis_metal,
         )
+        require_stable_reference(ucis_evals, "RI-UADC(2)", "UHF", can_allow=False)
         vec_guesses = np.vstack(
             [
                 ucis_amps_a.reshape(n_guess, ctx.na1).T,
@@ -5077,6 +5087,7 @@ def run_ri_uadc2(
             max_iter=max_it,
             fp32_operator=resolved_backend == "metal",
         )
+        require_roots_above_mp2(roots, "RI-UADC(2)", "UMP2")
         amps_a = np.ascontiguousarray(
             x1_vecs[: ctx.na1, :].T.reshape(n_req, ctx.noa, ctx.nva), dtype=np.float64
         )

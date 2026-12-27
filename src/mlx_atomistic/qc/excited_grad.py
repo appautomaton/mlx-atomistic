@@ -2453,11 +2453,11 @@ class CISForceTerm:
             allow_ambiguous_state_match: If ``False``, fail closed with
                 `StateTrackingError` on ambiguous state matches. Defaults to
                 ``False``.
-            allow_unstable_reference: If ``False``, raise `ValueError` when a CIS
-                root lies at or below the RHF reference, within ``1e-6`` Hartree. A
-                long trial step of an optimizer can reach such a geometry and end the
-                run. ``minimize_energy(..., method="l-bfgs-two-loop")`` limits its
-                steps. Defaults to ``False``.
+            allow_unstable_reference: If ``False``, raise `UnstableReferenceError`
+                when a CIS root lies at or below the RHF reference, within
+                ``1e-6`` Hartree. `minimize_energy` shortens a trial step that
+                reaches such a geometry, and raises the error only for the starting
+                geometry. Defaults to ``False``.
             name: Force-term label for diagnostics. Defaults to ``"cis"``.
 
         Raises:

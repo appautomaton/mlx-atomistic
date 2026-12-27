@@ -12,6 +12,7 @@ if TYPE_CHECKING:
         compute_eri_3c_metal,
         compute_schwarz_shell_pair_bounds,
     )
+    from mlx_atomistic.qc._reference_stability import UnstableReferenceError
     from mlx_atomistic.qc.basis import (
         BasisSet,
         BasisShell,
@@ -639,6 +640,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.prediction_protocol",
         "UncertaintySweepResult",
     ),
+    "UnstableReferenceError": (
+        "mlx_atomistic.qc._reference_stability",
+        "UnstableReferenceError",
+    ),
     "WeightedBlockStats": ("mlx_atomistic.qc.model_eval", "WeightedBlockStats"),
     "WeightedClusterResult": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
@@ -1169,6 +1174,7 @@ __all__ = [
     "UKSXCEval",
     "UTDAResult",
     "UncertaintySweepResult",
+    "UnstableReferenceError",
     "WeightedBlockStats",
     "WeightedClusterResult",
     "align_overlap_signs",

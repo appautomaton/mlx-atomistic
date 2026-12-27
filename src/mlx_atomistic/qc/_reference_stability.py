@@ -32,10 +32,24 @@ _ADVICE = {
 }
 
 
-def is_reference_stable(excitation_energies: np.ndarray) -> bool:
-    """Return whether every excitation energy is positive beyond the zero-root tolerance."""
+class UnstableReferenceError(ValueError):
+    """An excited state lies at or below the state it is an excitation from.
 
-    return bool(np.all(np.asarray(excitation_energies) > _ZERO_ROOT_TOL_HA))
+    `minimize_energy` rejects a trial geometry with this error and tries a shorter step. It
+    still raises the error for the starting geometry.
+
+    Attributes:
+        rejects_trial_geometry: Marker that `minimize_energy` looks for.
+    """
+
+    rejects_trial_geometry = True
+
+
+def is_reference_stable(excitation_energies: np.ndarray) -> bool:
+    """Return whether there are roots and all are positive beyond the zero-root tolerance."""
+
+    roots = np.asarray(excitation_energies)
+    return bool(roots.size > 0 and np.all(roots > _ZERO_ROOT_TOL_HA))
 
 
 def require_stable_reference(
@@ -45,7 +59,7 @@ def require_stable_reference(
     *,
     can_allow: bool = True,
 ) -> None:
-    """Raise ``ValueError`` if a state of single excitations is not above the reference.
+    """Raise `UnstableReferenceError` if a state of single excitations is not above the reference.
 
     An unconverged solve is refused as well. A Ritz value is an upper bound of the lowest root,
     so a negative one already proves that a negative root exists.
@@ -55,10 +69,16 @@ def require_stable_reference(
         solver: Method label that starts the message.
         reference: Kind of SCF reference.
         can_allow: Whether the caller accepts ``allow_unstable_reference=True``.
+
+    Raises:
+        UnstableReferenceError: If a root is not above the reference.
+        ValueError: If there is no root to judge the reference by.
     """
 
     if is_reference_stable(excitation_energies):
         return
+    if np.size(excitation_energies) == 0:
+        raise ValueError(f"{solver} has no excitation energy to check the {reference} reference")
     lowest = float(np.min(excitation_energies))
     msg = (
         f"{solver} found a state at or below the {reference} reference: the lowest root is "
@@ -66,4 +86,27 @@ def require_stable_reference(
     )
     if can_allow:
         msg += ". To inspect the roots anyway, pass allow_unstable_reference=True"
-    raise ValueError(msg)
+    raise UnstableReferenceError(msg)
+
+
+def require_roots_above_mp2(excitation_energies: np.ndarray, solver: str, ground: str) -> None:
+    """Raise `UnstableReferenceError` if a second-order root is not above its MP2 ground state.
+
+    Args:
+        excitation_energies: Solved ADC(2) roots in Hartree, relative to the MP2 ground state.
+        solver: Method label that starts the message.
+        ground: Label of the ground-state method.
+
+    Raises:
+        UnstableReferenceError: If a root is not above the ground state.
+    """
+
+    if is_reference_stable(excitation_energies):
+        return
+    msg = (
+        f"{solver} found a state at or below the {ground} ground state: the lowest root is "
+        f"{float(np.min(excitation_energies)):.6g} Ha, although all states of single excitations "
+        "lie above the SCF reference. Second-order perturbation theory does not describe this "
+        "geometry"
+    )
+    raise UnstableReferenceError(msg)

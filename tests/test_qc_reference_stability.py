@@ -8,26 +8,34 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.qc import (
     CISForceTerm,
+    ElectrostaticQMMMForceTerm,
     MolecularSystem,
     TDAForceTerm,
+    UnstableReferenceError,
     build_molecular_grid,
     build_ri_integrals,
     compute_excited_soc,
     load_basis,
     run_rhf,
+    run_ri_adc2,
     run_ri_cis,
     run_ri_cis_d,
     run_ri_cis_gradient,
     run_ri_rocis,
     run_ri_tda,
     run_ri_tda_gradient,
+    run_ri_uadc2,
     run_ri_utda,
     run_rks,
     run_rohf,
+    run_uhf,
     run_uks,
 )
+from mlx_atomistic.qc import excited as excited_module
+from mlx_atomistic.qc._reference_stability import is_reference_stable, require_stable_reference
 
 _REFUSED = "at or below the {} reference: the lowest root is"
 
@@ -66,7 +74,7 @@ def test_cis_refuses_a_converged_saddle_point(nitrogen, spin_state: str, lowest:
 
     _, _, integrals, ground, saddle = nitrogen
     options = {"n_roots": 3, "spin_state": spin_state}
-    with pytest.raises(ValueError, match=_REFUSED.format("RHF")) as caught:
+    with pytest.raises(UnstableReferenceError, match=_REFUSED.format("RHF")) as caught:
         run_ri_cis(saddle, integrals, **options)
     for hint in (f"{lowest:.6g}", "analyze_rhf_stability", "allow_unstable_reference=True"):
         assert hint in str(caught.value)
@@ -121,6 +129,52 @@ def test_corrections_and_couplings_have_no_way_around_the_refusal(nitrogen) -> N
     for bad in ([], [np.nan], [[0.3]]):
         with pytest.raises(ValueError, match="excitation_energies must"):
             compute_excited_soc(*states, excitation_energies=bad)
+
+
+def test_adc2_refuses_an_unstable_reference_without_an_override(nitrogen, monkeypatch) -> None:
+    """RI-ADC(2) and RI-UADC(2) check the reference before their second-order roots."""
+
+    _, _, integrals, ground, saddle = nitrogen
+    for spin_state in ("singlet", "triplet"):
+        with pytest.raises(UnstableReferenceError, match=_REFUSED.format("RHF")) as caught:
+            run_ri_adc2(saddle, integrals, n_roots=2, spin_state=spin_state)
+        assert "allow_unstable_reference" not in str(caught.value)
+    assert np.all(run_ri_adc2(ground, integrals, n_roots=2).excitation_energies > 0.2)
+
+    # Li with its valence electron in 2p. The default start reaches this state today.
+    lithium = MolecularSystem.from_positions(["Li"], [[0, 0, 0]], spin=1)
+    open_integrals = build_ri_integrals(lithium, "sto-3g", aux_basis="def2-svp-jkfit")
+    first = run_uhf(open_integrals, spin=1)
+    alpha, beta = first.mo_coefficients_alpha[:, [0, 2]], first.mo_coefficients_beta[:, :1]
+    second = run_uhf(open_integrals, spin=1, initial_density=(alpha @ alpha.T, beta @ beta.T))
+    stable, excited = sorted((first, second), key=lambda scf: scf.total_energy)
+    assert excited.converged
+    assert excited.total_energy > stable.total_energy + 0.05
+    with pytest.raises(UnstableReferenceError, match=_REFUSED.format("UHF")):
+        run_ri_uadc2(excited, open_integrals, n_roots=2)
+    assert np.all(run_ri_uadc2(stable, open_integrals, n_roots=2).excitation_energies > 0.05)
+
+    # A stable reference can still have a second-order root below the MP2 ground state.
+    solve = excited_module._solve_folded_adc2_roots
+
+    def lowered(*args, **kwargs):
+        roots, *rest = solve(*args, **kwargs)
+        return roots - roots[0] - 0.01, *rest
+
+    monkeypatch.setattr(excited_module, "_solve_folded_adc2_roots", lowered)
+    with pytest.raises(UnstableReferenceError, match="at or below the MP2 ground state"):
+        run_ri_adc2(ground, integrals, n_roots=2)
+    with pytest.raises(UnstableReferenceError, match="at or below the UMP2 ground state"):
+        run_ri_uadc2(stable, open_integrals, n_roots=2)
+
+
+def test_a_reference_without_roots_is_not_stable() -> None:
+    """An empty list of roots proves nothing."""
+
+    assert is_reference_stable(np.array([])) is False
+    with pytest.raises(ValueError, match="has no excitation energy") as caught:
+        require_stable_reference(np.array([]), "RI-CIS", "RHF")
+    assert not isinstance(caught.value, UnstableReferenceError)
 
 
 def test_tda_refuses_the_saddle_point(nitrogen) -> None:
@@ -205,6 +259,10 @@ def test_gradients_and_force_terms_refuse_a_state_below_the_reference(method: st
     _, forces = allowed.energy_forces(positions)
     np.testing.assert_allclose(np.asarray(forces), shown.forces * allowed._force_scale, atol=1e-6)
 
+    embedded = ElectrostaticQMMMForceTerm(term, [0, 1], [2], [0.1], atom_count=3)
+    with pytest.raises(UnstableReferenceError, match=_REFUSED.format(label)):
+        embedded.energy_forces(np.vstack([stretched, [[0.0, 5.0, 0.0]]]))
+
     # The same term works at the bond length of the molecule.
     term.energy_forces(mx.array(stretched * 0.37, dtype=mx.float64))
     assert term.last_result.excitation_energy > 0.2
@@ -239,3 +297,71 @@ def test_supplied_roots_are_checked_by_the_gradients() -> None:
             **options,
         )
     assert replace(cis, excitation_energies=np.array([0.1, 0.2, 0.3])).reference_stable_in_subspace
+
+
+def test_supplied_tda_roots_are_checked_by_the_gradient() -> None:
+    """A supplied TDA result with a lower state is refused before it is used."""
+
+    system = MolecularSystem.from_positions(
+        ["H", "H"], [[0, 0, 0], [0, 0, 2.0]], unit="angstrom"
+    )
+    basis = load_basis(system, "def2-svp")
+    integrals = build_ri_integrals(system, basis)
+    grid = build_molecular_grid(system, level="coarse")
+    rks = run_rks(integrals, basis, grid, functional="hf")
+    options = {"grid": grid, "spin_state": "triplet"}
+    tda = run_ri_tda(
+        rks,
+        integrals,
+        system=system,
+        basis=basis,
+        n_roots=3,
+        tol=1e-10,
+        allow_unstable_reference=True,
+        **options,
+    )
+    assert tda.excitation_energies[0] < 0.0 < tda.excitation_energies[1]
+    options |= {"rks_result": rks, "integrals": integrals, "tda_result": tda, "functional": "hf"}
+    for state_index in (1, 2):
+        with pytest.raises(UnstableReferenceError, match="RI-TDA gradient found a state at"):
+            run_ri_tda_gradient(system, basis, state_index=state_index, **options)
+        run_ri_tda_gradient(
+            system, basis, state_index=state_index, allow_unstable_reference=True, **options
+        )
+
+
+@pytest.mark.parametrize(
+    ("method", "force_tolerance"),
+    [("steepest_descent", 20.0), ("conjugate-gradient", 1.0), ("l-bfgs", 1.0)],
+)
+def test_excited_state_optimization_steps_back_from_a_refused_geometry(
+    method: str, force_tolerance: float
+) -> None:
+    """Formaldehyde reaches its S1 minimum although a trial step stretches C=O too far."""
+
+    start = np.array(
+        [[0.0, 0.0, 0.0], [0.12, 0.0, 1.2167], [0.0, 0.92, -0.58], [0.0, -0.92, -0.58]]
+    )
+    refused = []
+
+    class CountingTerm(CISForceTerm):
+        def energy_forces(self, positions, cell=None, pairs=None):
+            try:
+                return super().energy_forces(positions, cell, pairs)
+            except UnstableReferenceError:
+                refused.append(np.asarray(positions))
+                raise
+
+    term = CountingTerm(["C", "O", "H", "H"], "sto-3g")
+    assert term.energy_unit == "kJ/mol"
+    relaxed = minimize_energy(
+        start, term, method=method, force_tolerance=force_tolerance
+    )
+    assert refused
+    assert relaxed.converged
+    energy = float(np.asarray(relaxed.energy)) / 2625.4996394799
+    assert energy == pytest.approx(-112.215145, abs=1e-3 if method == "steepest_descent" else 2e-6)
+
+    # The same geometry is an error as the starting point.
+    with pytest.raises(UnstableReferenceError):
+        minimize_energy(refused[0], CISForceTerm(["C", "O", "H", "H"], "sto-3g"), method=method)

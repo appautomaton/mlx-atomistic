@@ -701,8 +701,8 @@ def compute_excited_soc(
             that were solved with the amplitudes, singlets and triplets together.
             Every value must be above ``1e-6``, because the coupling is only
             meaningful for states above the RHF reference. Bare amplitudes do not
-            carry this information. `run_ri_cis` and `run_ri_tda` already refuse
-            such a reference, so pass the energies when the amplitudes come from
+            carry this information. `run_ri_cis` already refuses such a reference,
+            so pass the energies when the amplitudes come from
             ``allow_unstable_reference=True`` or from another program.
 
     Returns:

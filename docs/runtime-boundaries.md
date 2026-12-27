@@ -105,6 +105,13 @@ spatially degenerate open shell. Pass `allow_unstable_reference=True` to inspect
 such roots. The result then reports `reference_stable_in_subspace=False`. All
 roots can be positive for an unstable reference, as for NO₂ with def2-SVP.
 
+`run_ri_cis_d`, `run_ri_adc2` and `run_ri_uadc2` always refuse such a reference,
+because their corrections expand around it. The two ADC(2) solvers also refuse
+a root at or below the MP2 ground state. Spin-flip TDA (`run_ri_sftda`) has no
+such check, because its target states can lie below the high-spin reference by
+design. `minimize_energy` shortens a trial step that reaches a refused geometry
+and raises the error only for the starting geometry.
+
 A Kohn–Sham state also needs its molecule and basis, because the search
 integrates the exchange-correlation response on the SCF grid. Call
 [`qc.analyze_rks_stability`](../src/mlx_atomistic/qc/ks_stability.py) or
