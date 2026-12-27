@@ -60,6 +60,10 @@ if TYPE_CHECKING:
         BoreschRestraintPotential,
         COMRestraintPotential,
     )
+    from mlx_atomistic.enhanced_sampling.thermodynamic_integration import (
+        ThermodynamicIntegrationResult,
+        integrate_mean_derivatives,
+    )
     from mlx_atomistic.enhanced_sampling.umbrella import (
         HarmonicCVBiasPotential,
         PeriodicTorsionBiasPotential,
@@ -125,6 +129,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.umbrella",
         "PeriodicTorsionBiasPotential",
     ),
+    "ThermodynamicIntegrationResult": (
+        "mlx_atomistic.enhanced_sampling.thermodynamic_integration",
+        "ThermodynamicIntegrationResult",
+    ),
     "TimeSlicedConvergenceResult": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "TimeSlicedConvergenceResult",
@@ -181,6 +189,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "evaluate_umbrella_bias_matrix": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "evaluate_umbrella_bias_matrix",
+    ),
+    "integrate_mean_derivatives": (
+        "mlx_atomistic.enhanced_sampling.thermodynamic_integration",
+        "integrate_mean_derivatives",
     ),
     "metadynamics_time_sliced_convergence": (
         "mlx_atomistic.enhanced_sampling.analysis",
@@ -247,6 +259,7 @@ __all__ = [
     "PMF1DResult",
     "PMF2DResult",
     "PeriodicTorsionBiasPotential",
+    "ThermodynamicIntegrationResult",
     "TimeSlicedConvergenceResult",
     "TransitionCountResult",
     "UmbrellaBias",
@@ -262,6 +275,7 @@ __all__ = [
     "evaluate_alchemical_derivatives",
     "evaluate_alchemical_u_kn",
     "evaluate_umbrella_bias_matrix",
+    "integrate_mean_derivatives",
     "metadynamics_time_sliced_convergence",
     "pmf_1d_from_mbar",
     "pmf_2d_from_mbar",
