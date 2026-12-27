@@ -24,6 +24,7 @@ from mlx_atomistic.dft.pseudopotentials import (
     PseudopotentialData,
     PseudopotentialFormat,
 )
+from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -139,9 +140,23 @@ def test_pbe_potential_matches_the_analytic_derivative_on_a_skew_cell(amplitude,
 
     if amplitude:
         # Using cell columns as lattice vectors or dropping the gradient must be visible.
-        for wrong_vectors in (iso._reciprocal_vectors_f64(matrix.T, shape), 0.0 * vectors):
-            _, wrong, _ = iso._pbe_pw92_f64(rho, wrong_vectors, dv, density_floor=floor)
+        wrong_potentials = [
+            iso._pbe_pw92_f64(rho, wrong_vectors, dv, density_floor=floor)[1]
+            for wrong_vectors in (iso._reciprocal_vectors_f64(matrix.T, shape), 0.0 * vectors)
+        ]
+        for wrong in wrong_potentials:
             assert np.abs(potential - wrong).max() > 1e-3
+
+        # Equal-channel spin PBE shares the unpolarized derivative on non-floor densities.
+        if not below.any():
+            half_rho = mx.array((0.5 * rho).astype(np.float32))
+            spin_result = ProductionSpinPBEExchangeCorrelation().evaluate(half_rho, half_rho, grid)
+            assert float(spin_result.total_energy) == pytest.approx(energy, rel=1e-5)
+            for channel_potential in (spin_result.up_potential, spin_result.down_potential):
+                channel_f64 = np.asarray(channel_potential, dtype=np.float64)
+                np.testing.assert_allclose(channel_f64, expected, rtol=0.0, atol=2e-6)
+                for wrong in wrong_potentials:
+                    assert np.abs(channel_f64 - wrong).max() > 1e-3
 
 
 def test_double_float_matmul_uses_float32_and_beats_complex64_amplification():
