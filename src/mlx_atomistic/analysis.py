@@ -38,6 +38,7 @@ _HBOND_SCRATCH_CAP_BYTES = 16 << 20
 _EWALD_SCRATCH_CAP_BYTES = 16 << 20
 _GEOMETRY_SCRATCH_CAP_BYTES = 2 << 20
 _GEOMETRY_FINITE_BLOCK_ELEMS = 32_768
+_GEOMETRY_STAGE_ROWS = 1024
 _HBOND_DIST_REFINE_MARGIN = 1e-3
 _HBOND_ANGLE_REFINE_MARGIN_DEG = 5e-2
 _GEOMETRY_BOND_REL_TOL = 64.0 * float(np.finfo(np.float64).eps)
@@ -1175,93 +1176,164 @@ def _collapsed_bond_mask(
     return mic_norm <= _GEOMETRY_BOND_REL_TOL * wrap_norm
 
 
-def _peek_geometry_positions_spec(
+def _is_plain_sequence(obj: Any) -> bool:
+    return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray))
+
+
+def _array_shape_2d_or_3d(shape: tuple[int, ...]) -> tuple[int, int, bool]:
+    if len(shape) == 2:
+        if shape[1] != 3:
+            msg = "single-frame positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        return 1, int(shape[0]), True
+    if len(shape) == 3:
+        if shape[2] != 3:
+            msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        return int(shape[0]), int(shape[1]), False
+    msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+    raise ValueError(msg)
+
+
+def _inspect_geometry_positions(
     positions: Any,
 ) -> tuple[int, int, bool, int, bool]:
-    """Inspect position dimensions without promoting a NumPy trajectory to float64.
+    """Validate position dimensions upfront without promoting a NumPy trajectory to float64.
 
     Returns ``(n_frames, n_atoms, is_single, staged_bytes, is_integer)``.
-    Non-array Python sequences require staging into a float64 NumPy array before
-    indexed gathers and report their estimated staging footprint upfront.
+    Non-array Python sequences are staged in bounded row pieces into a float64
+    NumPy array and report both target storage and piece-conversion temporaries
+    upfront. Inputs with unknowable shapes (such as arbitrary ``__array__``
+    wrappers or generators) are rejected before materialization.
     """
 
     if isinstance(positions, np.ndarray):
         if np.iscomplexobj(positions):
             msg = "positions must be real-valued"
             raise ValueError(msg)
-        if positions.ndim == 2:
-            if positions.shape[1] != 3:
-                msg = "single-frame positions must have shape (n_atoms, 3)"
-                raise ValueError(msg)
-            n_frames, n_atoms, is_single = 1, int(positions.shape[0]), True
-        elif positions.ndim == 3:
-            if positions.shape[2] != 3:
-                msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
-                raise ValueError(msg)
-            n_frames, n_atoms, is_single = int(positions.shape[0]), int(positions.shape[1]), False
-        else:
-            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
-            raise ValueError(msg)
+        n_frames, n_atoms, is_single = _array_shape_2d_or_3d(tuple(positions.shape))
         is_numeric = positions.dtype != np.bool_ and (
             np.issubdtype(positions.dtype, np.floating)
             or np.issubdtype(positions.dtype, np.integer)
         )
-        staged_bytes = 0 if is_numeric else n_frames * n_atoms * 3 * 8
         is_integer = bool(
             positions.dtype != np.bool_ and np.issubdtype(positions.dtype, np.integer)
         )
+        staged_bytes = 0 if is_numeric else 3 * n_frames * n_atoms * 24
         return n_frames, n_atoms, is_single, staged_bytes, is_integer
 
     if isinstance(positions, mx.array):
         if mx.issubdtype(positions.dtype, mx.complexfloating):
             msg = "positions must be real-valued"
             raise ValueError(msg)
-        if positions.ndim == 2:
-            if positions.shape[1] != 3:
-                msg = "single-frame positions must have shape (n_atoms, 3)"
-                raise ValueError(msg)
-            n_frames, n_atoms, is_single = 1, int(positions.shape[0]), True
-        elif positions.ndim == 3:
-            if positions.shape[2] != 3:
-                msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
-                raise ValueError(msg)
-            n_frames, n_atoms, is_single = int(positions.shape[0]), int(positions.shape[1]), False
-        else:
-            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
-            raise ValueError(msg)
+        n_frames, n_atoms, is_single = _array_shape_2d_or_3d(tuple(positions.shape))
         is_integer = bool(
             positions.dtype != mx.bool_ and mx.issubdtype(positions.dtype, mx.integer)
         )
         staged_bytes = (
-            n_frames * n_atoms * 3 * 4
+            n_frames * n_atoms * 12
             if positions.dtype == mx.bfloat16
             else int(positions.nbytes)
         )
         return n_frames, n_atoms, is_single, staged_bytes, is_integer
 
-    if isinstance(positions, Sequence) and not isinstance(positions, (str, bytes, bytearray)):
-        outer = len(positions)
-        if outer > 0:
-            first = positions[0]
-            if isinstance(first, (np.ndarray, mx.array)):
-                if first.ndim == 2:
-                    n_atoms_est = int(first.shape[0])
-                    return outer, n_atoms_est, False, outer * n_atoms_est * 3 * 8, False
-                if first.ndim == 1:
-                    return 1, outer, True, outer * 3 * 8, False
-            elif isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray)):
-                inner = len(first)
-                if (
-                    inner > 0
-                    and isinstance(first[0], Sequence)
-                    and not isinstance(first[0], (str, bytes, bytearray))
-                ):
-                    return outer, inner, False, outer * inner * 3 * 8, False
-                return 1, outer, True, outer * 3 * 8, False
-    return 0, 0, False, 0, False
+    if not _is_plain_sequence(positions):
+        msg = "positions must be a NumPy array, MLX array, or 2D/3D sequence of coordinates"
+        raise ValueError(msg)
+
+    outer = len(positions)
+    if outer == 0:
+        msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+        raise ValueError(msg)
+    first = positions[0]
+    if isinstance(first, (np.ndarray, mx.array)):
+        if first.ndim == 2 and first.shape[1] == 3:
+            n_frames, n_atoms, is_single = outer, int(first.shape[0]), False
+        elif first.ndim == 1 and first.shape == (3,):
+            n_frames, n_atoms, is_single = 1, outer, True
+        else:
+            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+    elif _is_plain_sequence(first):
+        inner = len(first)
+        if inner == 0:
+            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        elem = first[0]
+        if isinstance(elem, (np.ndarray, mx.array)):
+            if elem.ndim == 1 and elem.shape == (3,):
+                n_frames, n_atoms, is_single = outer, inner, False
+            else:
+                msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+                raise ValueError(msg)
+        elif _is_plain_sequence(elem):
+            if len(elem) == 3 and not (
+                isinstance(elem[0], (np.ndarray, mx.array)) or _is_plain_sequence(elem[0])
+            ):
+                n_frames, n_atoms, is_single = outer, inner, False
+            else:
+                msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+                raise ValueError(msg)
+        elif inner == 3:
+            n_frames, n_atoms, is_single = 1, outer, True
+        else:
+            msg = "single-frame positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+    else:
+        msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+        raise ValueError(msg)
+
+    piece_rows = min(n_atoms, _GEOMETRY_STAGE_ROWS)
+    # Target float64 array plus bounded per-piece NumPy staging temporaries.
+    staged_bytes = n_frames * n_atoms * 24 + 4 * piece_rows * 24 + 32_768
+    return n_frames, n_atoms, is_single, staged_bytes, False
 
 
-def _materialize_geometry_positions(positions: Any) -> tuple[np.ndarray, bool]:
+def _fill_coord_rows(dest: np.ndarray, rows_seq: Any) -> None:
+    """Copy one 2D ``(n_atoms, 3)`` array or sequence of coordinate rows in bounded pieces."""
+
+    expected_rows = dest.shape[0]
+    if isinstance(rows_seq, (np.ndarray, mx.array)):
+        if isinstance(rows_seq, mx.array):
+            if mx.issubdtype(rows_seq.dtype, mx.complexfloating):
+                msg = "positions must be real-valued"
+                raise ValueError(msg)
+            src = np.asarray(
+                rows_seq.astype(mx.float32) if rows_seq.dtype == mx.bfloat16 else rows_seq
+            )
+        else:
+            src = rows_seq
+        if np.iscomplexobj(src):
+            msg = "positions must be real-valued"
+            raise ValueError(msg)
+        if src.shape != (expected_rows, 3):
+            msg = "positions must have consistent shape (n_atoms, 3) across frames"
+            raise ValueError(msg)
+        dest[:] = src
+        return
+
+    if not _is_plain_sequence(rows_seq) or len(rows_seq) != expected_rows:
+        msg = "positions must have consistent shape (n_atoms, 3) across frames"
+        raise ValueError(msg)
+    for r0 in range(0, expected_rows, _GEOMETRY_STAGE_ROWS):
+        r1 = min(expected_rows, r0 + _GEOMETRY_STAGE_ROWS)
+        raw_chunk = np.asarray(rows_seq[r0:r1])
+        if np.iscomplexobj(raw_chunk):
+            msg = "positions must be real-valued"
+            raise ValueError(msg)
+        if raw_chunk.shape != (r1 - r0, 3):
+            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        dest[r0:r1] = raw_chunk
+
+
+def _materialize_geometry_positions(
+    positions: Any,
+    *,
+    n_frames: int,
+    n_atoms: int,
+    is_single: bool,
+) -> tuple[np.ndarray, bool]:
     """Return ``(positions_3d, is_single_frame)`` without copying real numeric NumPy arrays."""
 
     if isinstance(positions, np.ndarray):
@@ -1270,32 +1342,25 @@ def _materialize_geometry_positions(positions: Any) -> tuple[np.ndarray, bool]:
             or np.issubdtype(positions.dtype, np.integer)
         )
         arr = positions if is_numeric else np.asarray(positions, dtype=np.float64)
-    elif isinstance(positions, mx.array):
+        return (arr[None, :, :] if is_single else arr), is_single
+
+    if isinstance(positions, mx.array):
         src = positions.astype(mx.float32) if positions.dtype == mx.bfloat16 else positions
         arr = np.asarray(src)
         if arr.dtype == np.bool_ or not (
             np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
         ):
             arr = np.asarray(arr, dtype=np.float64)
-    else:
-        # Non-array Python sequences require staging into a NumPy array before indexed gathers.
-        arr = np.asarray(positions, dtype=np.float64)
+        return (arr[None, :, :] if is_single else arr), is_single
 
-    if np.iscomplexobj(arr):
-        msg = "positions must be real-valued"
-        raise ValueError(msg)
-    if arr.ndim == 2:
-        if arr.shape[1] != 3:
-            msg = "single-frame positions must have shape (n_atoms, 3)"
-            raise ValueError(msg)
-        return arr[None, :, :], True
-    if arr.ndim == 3:
-        if arr.shape[2] != 3:
-            msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
-            raise ValueError(msg)
-        return arr, False
-    msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
-    raise ValueError(msg)
+    # Non-array Python sequences are staged piece-by-piece into the pre-admitted float64 buffer.
+    out = np.empty((n_frames, n_atoms, 3), dtype=np.float64)
+    if is_single:
+        _fill_coord_rows(out[0], positions)
+    else:
+        for frame_idx, frame in enumerate(positions):
+            _fill_coord_rows(out[frame_idx], frame)
+    return out, is_single
 
 
 def _validate_positions_finite_bounded(raw_3d: np.ndarray) -> None:
@@ -1405,10 +1470,10 @@ def _prepare_geometry_operation(
 ]:
     """Preflight, validate, and plan bounded block geometry over selected atoms."""
 
-    est_frames, est_atoms, _, staged_pos_bytes, est_integer = _peek_geometry_positions_spec(
+    n_frames, n_atoms, is_single, staged_pos_bytes, is_integer = _inspect_geometry_positions(
         positions
     )
-    est_sel = _peek_selector_count(
+    n_sel = _peek_selector_count(
         selectors,
         width=width,
         name=name,
@@ -1416,21 +1481,21 @@ def _prepare_geometry_operation(
     )
     periodic = cell is not None
     frame_block, sel_block, scratch_bytes = _geometry_block_plan(
-        n_frames=est_frames,
-        n_sel=est_sel,
+        n_frames=n_frames,
+        n_sel=n_sel,
         width=width,
         periodic=periodic,
     )
-    index_bytes = est_sel * width * 8
-    output_bytes = est_frames * est_sel * 8
+    index_bytes = n_sel * width * 8
+    output_bytes = n_frames * n_sel * 8
     cell_bytes = 0
-    if periodic and est_sel > 0:
+    if periodic and n_sel > 0:
         raw_cell_bytes = int(cell.nbytes) if isinstance(cell, (np.ndarray, mx.array)) else 0
-        cell_bytes = 320 * max(1, est_frames) + 1024 + raw_cell_bytes
+        cell_bytes = 320 * max(1, n_frames) + 1024 + raw_cell_bytes
     finite_bytes = (
         0
-        if est_integer or est_frames == 0 or est_atoms == 0
-        else min(est_frames * est_atoms * 3, int(_GEOMETRY_FINITE_BLOCK_ELEMS))
+        if is_integer or n_frames == 0 or n_atoms == 0
+        else min(n_frames * n_atoms * 3, int(_GEOMETRY_FINITE_BLOCK_ELEMS))
     )
     _admission.admit(
         additional_bytes=(
@@ -1443,9 +1508,13 @@ def _prepare_geometry_operation(
         )
     )
 
-    pos_3d, is_single = _materialize_geometry_positions(positions)
+    pos_3d, is_single = _materialize_geometry_positions(
+        positions,
+        n_frames=n_frames,
+        n_atoms=n_atoms,
+        is_single=is_single,
+    )
     _validate_positions_finite_bounded(pos_3d)
-    n_frames, n_atoms, _ = pos_3d.shape
     sel_arr = _normalize_atom_selectors(
         selectors,
         width=width,
@@ -1457,13 +1526,6 @@ def _prepare_geometry_operation(
     if sel_arr.shape[0] == 0:
         return pos_3d, is_single, sel_arr, None, 1, 1
     cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
-    if n_frames != est_frames or sel_arr.shape[0] != est_sel:
-        frame_block, sel_block, _ = _geometry_block_plan(
-            n_frames=n_frames,
-            n_sel=sel_arr.shape[0],
-            width=width,
-            periodic=cells is not None,
-        )
     return pos_3d, is_single, sel_arr, cells, frame_block, sel_block
 
 

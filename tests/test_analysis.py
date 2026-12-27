@@ -1703,3 +1703,51 @@ def test_geometry_bounded_preflight_blocks_and_solvent_memory(
     out_mx, peak_mx = _measure_peak(solvated_mx)
     np.testing.assert_array_equal(out_mx, ref_two)
     assert peak_mx < 256 * 1024
+
+    # 4. Nested sequences of arrays/lists are admitted for full staged size plus piece temporaries,
+    #    and inputs with unknowable shapes (arbitrary __array__ wrappers) fail before conversion.
+    seq_src = np.tile(
+        np.array([[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 2.0], [2.0, 0.0, 2.0]]),
+        (32, 32, 1),
+    )
+    seq_ref = compute_dihedrals(seq_src, [[0, 1, 2, 3]])
+    for nested in ([list(frame) for frame in seq_src], seq_src.tolist()):
+        admitted: list[int] = []
+
+        def _record_admit(*, additional_bytes: int, _sink: list[int] = admitted, **kw):
+            _sink.append(int(additional_bytes))
+            return orig_admit(additional_bytes=additional_bytes, **kw)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(_admission, "admit", _record_admit)
+            tracemalloc.start()
+            try:
+                out_nested = compute_dihedrals(nested, [[0, 1, 2, 3]])
+                _, peak_nested = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        np.testing.assert_array_equal(out_nested, seq_ref)
+        assert len(admitted) == 1
+        assert admitted[0] >= peak_nested
+
+    # Denied admission stops nested-sequence staging before allocating the float64 buffer.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(analysis_mod, "_materialize_geometry_positions", _forbid_materialize)
+        scoped.setattr(
+            _admission, "admit", lambda **_kw: (_ for _ in ()).throw(MemoryError("denied"))
+        )
+        with pytest.raises(MemoryError, match="denied"):
+            compute_dihedrals([list(frame) for frame in seq_src], [[0, 1, 2, 3]])
+    assert materialize_calls == 0
+
+    # Unknown __array__ wrappers and ragged frames are rejected before unbounded conversion.
+    class _UnknowableArray:
+        def __array__(self, dtype=None):
+            pytest.fail("__array__ was converted despite unknowable shape")
+
+    with pytest.raises(ValueError, match="NumPy array, MLX array, or 2D/3D sequence"):
+        compute_dihedrals(_UnknowableArray(), [[0, 1, 2, 3]])
+
+    ragged = [seq_src[0].tolist(), seq_src[1, :4].tolist()]
+    with pytest.raises(ValueError, match="consistent shape"):
+        compute_dihedrals(ragged, [[0, 1, 2, 3]])
