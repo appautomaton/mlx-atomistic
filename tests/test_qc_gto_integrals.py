@@ -255,19 +255,19 @@ def test_real_solid_harmonics_unit_overlap_and_so3_invariance():
 
 def test_basis_bundle_coverage_aliases_general_contractions_and_validation():
     bases = available_basis_sets()
-    assert len(bases) == 8
     assert set(bases) == {
         "sto-3g",
         "6-31g*",
         "def2-svp",
         "def2-tzvp",
+        "def2-tzvpd",
         "def2-svp-jkfit",
         "def2-tzvp-jkfit",
         "def2-svp-ri",
         "def2-tzvp-ri",
     }
 
-    # All 8 bases cover all Z = 1..36 cleanly.
+    # Every basis covers all Z = 1..36 cleanly.
     for b_name in bases:
         for z in range(1, 37):
             atom_sys = MolecularSystem.from_positions([z], [[0.0, 0.0, 0.0]], spin=z % 2)
