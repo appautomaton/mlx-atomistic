@@ -241,10 +241,12 @@ class _ArtifactPositionalRestraintPotential:
         object.__setattr__(self, "reference_positions", reference)
         object.__setattr__(self, "mask", as_mx_array(mask.astype(np.float32)))
 
+    def _displacement(self, positions: mx.array, cell: Cell | None) -> mx.array:
+        displacement = as_mx_array(positions) - self.reference_positions
+        return displacement if cell is None else cell.minimum_image(displacement)
+
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
-        del cell
-        positions = as_mx_array(positions)
-        displacement = positions - self.reference_positions
+        displacement = self._displacement(positions, cell)
         squared = mx.sum(displacement * displacement, axis=-1)
         return 0.5 * self.k * mx.sum(squared * self.mask)
 
@@ -255,9 +257,8 @@ class _ArtifactPositionalRestraintPotential:
         pairs: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         del pairs
-        positions = as_mx_array(positions)
         energy = self.potential_energy(positions, cell)
-        forces = -self.k * self.mask[:, None] * (positions - self.reference_positions)
+        forces = -self.k * self.mask[:, None] * self._displacement(positions, cell)
         return energy, forces
 
 

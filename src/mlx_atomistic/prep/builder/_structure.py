@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import importlib.util
 import math
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from mlx_atomistic.prep.builder._chemistry import (
     HEAVY_INTERNAL_COORDS,
     canonical_amino_acid,
     covalent_radius_from_symbol,
+    dihedral_iupac_deg,
     is_ion_residue,
     is_protein_residue,
     is_water_residue,
@@ -921,7 +923,7 @@ def _parse_mmcif(path: Path, *, model_index: int = 0) -> Structure:
 
     chains_order: list[str] = []
     chains_map: dict[str, Chain] = {}
-    residue_maps: dict[str, dict[ResidueKey, Residue]] = {}
+    residue_maps: dict[str, dict[tuple[ResidueKey, str], Residue]] = {}
 
     for row_num, row in enumerate(rows, start=1):
         if target_model is not None:
@@ -958,7 +960,8 @@ def _parse_mmcif(path: Path, *, model_index: int = 0) -> Structure:
             chains_map[chain_id] = Chain(chain_id=chain_id)
             residue_maps[chain_id] = {}
 
-        res_key: ResidueKey = (chain_id, resid, icode)
+        # Alternates with different residue names share one key. Do not mix their atoms.
+        res_key = ((chain_id, resid, icode), resname)
         residue = residue_maps[chain_id].get(res_key)
         if residue is None:
             residue = Residue(
@@ -1125,6 +1128,49 @@ def load_structure(
     return _parse_pdb(file_path, model_index=model_index)
 
 
+def _select_alternate_residues(chain: Chain) -> tuple[int, dict[ResidueKey, Residue]]:
+    """Keep one residue at each site that lists alternates with different names.
+
+    Such a site is a run of residues with one key in which every atom carries an
+    alternate location and no location belongs to two names. Other residues that
+    share a key, such as waters after the numbers wrap, stay separate. The name
+    of the alternate with the highest mean occupancy is kept.
+
+    Returns:
+        Number of removed atoms and the kept residue at each reduced site.
+    """
+
+    kept: list[Residue] = []
+    reduced: dict[ResidueKey, Residue] = {}
+    removed = 0
+    for key, run in groupby(chain.residues, key=lambda residue: residue.key):
+        candidates = list(run)
+        occupancies: dict[tuple[str, str], list[float]] = {}
+        for residue in candidates:
+            for atom in residue.atoms:
+                occupancies.setdefault((atom.altloc, residue.name), []).append(atom.occupancy)
+        altlocs = {altloc for altloc, _ in occupancies}
+        names = {name for _, name in occupancies}
+        if len(names) < 2 or "" in altlocs or len(altlocs) != len(occupancies):
+            kept.extend(candidates)
+            continue
+
+        def _rank(item: tuple[tuple[str, str], list[float]]) -> tuple[float, bool, str]:
+            (altloc, _), values = item
+            return (-float(np.mean(values)), altloc != "A", altloc)
+
+        (_, name), _ = min(occupancies.items(), key=_rank)
+        # Interleaved records split one alternate into several pieces.
+        pieces = [residue for residue in candidates if residue.name == name]
+        selected = pieces[0]
+        selected.atoms = [atom for piece in pieces for atom in piece.atoms]
+        removed += sum(map(len, occupancies.values())) - len(selected.atoms)
+        reduced[key] = selected
+        kept.append(selected)
+    chain.residues = kept
+    return removed, reduced
+
+
 def _resolve_altlocs(residue: Residue) -> int:
     """Resolve alternate conformations in place and return removed atom count."""
 
@@ -1182,6 +1228,18 @@ def _resolve_altlocs(residue: Residue) -> int:
     return removed
 
 
+def _observed_branch_turn_deg(
+    canon: str, frame: tuple[str, str, str], present: Mapping[str, AtomRecord]
+) -> float:
+    """Return how far a branch that is already present is turned from its table angle."""
+
+    for sibling, _, p1, p2, p3, _, _, table_deg in HEAVY_INTERNAL_COORDS[canon]:
+        if (p1, p2, p3) == frame and sibling in present:
+            points = (present[name].position for name in (*frame, sibling))
+            return dihedral_iupac_deg(*points) - table_deg
+    return 0.0
+
+
 def _rebuild_missing_heavy_atoms(
     residue: Residue,
     *,
@@ -1220,7 +1278,8 @@ def _rebuild_missing_heavy_atoms(
             present["O"] = o_atom
             rebuilt.append("O")
 
-        # Rebuild missing sidechain heavy atoms in topological order.
+        # Rebuild missing sidechain heavy atoms in topological order. A branch keeps its
+        # table angle relative to an observed one on the same center, in any rotamer.
         for name, elem, p1, p2, p3, length, angle_deg, dihed_deg in HEAVY_INTERNAL_COORDS.get(
             canon, ()
         ):
@@ -1233,7 +1292,7 @@ def _rebuild_missing_heavy_atoms(
                     present[p3].position,
                     length,
                     angle_deg,
-                    dihed_deg,
+                    dihed_deg + _observed_branch_turn_deg(canon, (p1, p2, p3), present),
                 )
                 atom = AtomRecord(name=name, element=elem, position=pos)
                 residue.atoms.append(atom)
@@ -1328,6 +1387,10 @@ def clean_structure(
 ) -> CleanStructureResult:
     """Clean, audit, and repair a biomolecular structure without OpenMM.
 
+    One conformation stays at each site with alternate locations, chosen by the
+    highest mean occupancy. This includes sites whose alternates have different
+    residue names. ``removed_altlocs`` counts the removed atoms.
+
     Args:
         structure: Input parsed ``Structure``.
         chains: Optional chain IDs to retain. ``None`` keeps all chains.
@@ -1361,11 +1424,24 @@ def clean_structure(
     if selected_chains is not None:
         work.chains = [c for c in work.chains if c.chain_id in selected_chains]
 
-    # Step 1: Resolve alternate conformations across all retained residues.
+    # Step 1: Select one residue name at each site, then resolve its conformations.
     removed_altlocs = 0
+    reduced_sites: dict[ResidueKey, Residue] = {}
     for chain in work.chains:
+        removed, reduced = _select_alternate_residues(chain)
+        removed_altlocs += removed
+        reduced_sites.update(reduced)
         for residue in chain.residues:
             removed_altlocs += _resolve_altlocs(residue)
+    # A link to an atom of a removed alternate must not reach the kept residue.
+    work.cross_links = [
+        link
+        for link in work.cross_links
+        if all(
+            atom[:3] not in reduced_sites or reduced_sites[atom[:3]].get_atom(atom[3]) is not None
+            for atom in (link.atom1, link.atom2)
+        )
+    ]
 
     # Step 2: Detect explicit LINK records and covalent inter-residue links to
     # modified residues (such as chromophores like CR2).

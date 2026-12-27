@@ -51,7 +51,7 @@ from mlx_atomistic._session.sinks import (
 )
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
-from mlx_atomistic.force_evaluation import ForceTerm
+from mlx_atomistic.force_evaluation import ForceTerm, _validate_neighbor_coverage
 from mlx_atomistic.io import SimulationCheckpoint
 from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.md import (
@@ -191,7 +191,8 @@ class Simulation:
             initialize an NPT session. Defaults to ``None``.
         constraints: Optional distance constraints. Defaults to ``None``.
         neighbor_manager: Optional `NeighborListManager` reused across segments.
-            Defaults to ``None``.
+            It must share ``cell`` and cover the interaction cutoff of every
+            term. Defaults to ``None``.
         dt: Default integration timestep. Defaults to ``0.001``.
         sample_interval: Default sampling stride in steps. Defaults to ``10``.
         diagnostic_interval: Default diagnostic stride in steps. Defaults to
@@ -312,6 +313,9 @@ class Simulation:
                 )
         else:
             carry = _carry
+        _validate_neighbor_coverage(
+            carry.force_terms, cell=carry.cell, neighbor_manager=carry.neighbor_manager
+        )
 
         if pressure_diagnostics:
             if isinstance(carry, SteeredHotCarry):
