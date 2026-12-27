@@ -348,7 +348,10 @@ def iter_molecular_displacements(
         molecule_ids, (Sequence, np.ndarray, mx.array)
     ):
         raise TypeError("molecule_ids must be a sequence or array of integers")
-    shape = tuple(molecule_ids.shape) if hasattr(molecule_ids, "shape") else (len(molecule_ids),)
+    if isinstance(molecule_ids, (np.ndarray, mx.array)):
+        shape = molecule_ids.shape
+    else:
+        shape = (len(molecule_ids),)
     if shape != (n_atoms,):
         raise ValueError("molecule_ids and masses must have one entry per atom")
 
@@ -357,7 +360,8 @@ def iter_molecular_displacements(
     vectors = 3
     if geometry is not None:
         vectors = 5 if geometry[1] is None else 10
-    _admission.admit(additional_bytes=n_atoms * (64 + 24 * vectors))
+    # NumPy may buffer strided or broadcast operands in 64 KiB blocks.
+    _admission.admit(additional_bytes=n_atoms * (64 + 24 * vectors) + (128 << 10))
     previous = None
     for number, frame in enumerate(frames):
         if tuple(np.shape(frame)) != (n_atoms, 3):

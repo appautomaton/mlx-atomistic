@@ -1,5 +1,7 @@
 """Molecular motion from small, independently wrapped CPU trajectories."""
 
+from collections.abc import Sequence
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -78,6 +80,28 @@ def test_sparse_ids_and_mass_scales_do_not_lose_molecules(unsigned):
     np.testing.assert_array_equal(masses, before)
 
 
+def test_python_labels_are_read_only_by_bounded_index():
+    class Labels(Sequence):
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            assert 0 <= index < 2
+            return 7 if index == 0 else -5
+
+        def __iter__(self):
+            pytest.fail("label iteration need not stop at the declared length")
+
+        @property
+        def shape(self):
+            pytest.fail("only an array has a trusted shape")
+
+    frames = np.zeros((2, 2, 3))
+    frames[1, :, 0] = [1, 2]
+    _, last = iter_molecular_displacements(frames, molecule_ids=Labels(), masses=[1, 1], cell=None)
+    np.testing.assert_array_equal(last[:, 0], [2, 1])
+
+
 def test_one_frame_at_a_time_with_reused_input_and_caller_owned_results(monkeypatch):
     requests = []
     monkeypatch.setattr(
@@ -104,7 +128,7 @@ def test_one_frame_at_a_time_with_reused_input_and_caller_owned_results(monkeypa
     *_, last = reader
     np.testing.assert_array_equal(second[:, 0], [2, 2.5])
     np.testing.assert_array_equal(last[:, 0], [8, 10])
-    assert len(requests) == 1
+    assert len(requests) == 1 and requests[0] >= 128 << 10
 
 
 def test_admission_before_materializing_labels_or_copying_a_frame(monkeypatch):
