@@ -325,6 +325,10 @@ if TYPE_CHECKING:
         sweep_assumed_rate_uncertainty,
         verify_protocol_integrity,
     )
+    from mlx_atomistic.qc.qmmm import (
+        ElectrostaticQMMMForceTerm,
+        prepare_cluster_qmmm_classical_terms,
+    )
     from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf, run_ri_rhf
     from mlx_atomistic.qc.rohf import (
         ROHFBackend,
@@ -440,6 +444,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "DecorrelatedEnsemble": ("mlx_atomistic.qc.ensemble_spectroscopy", "DecorrelatedEnsemble"),
     "EV_TO_MEV": ("mlx_atomistic.qc.model_eval", "EV_TO_MEV"),
+    "ElectrostaticQMMMForceTerm": ("mlx_atomistic.qc.qmmm", "ElectrostaticQMMMForceTerm"),
     "EmbeddingBackend": ("mlx_atomistic.qc.embedding", "EmbeddingBackend"),
     "EmbeddingBasisComparisonResult": (
         "mlx_atomistic.qc.embedding_comparison",
@@ -889,6 +894,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.embedding",
         "nuclear_mm_repulsion_gradients",
     ),
+    "prepare_cluster_qmmm_classical_terms": (
+        "mlx_atomistic.qc.qmmm",
+        "prepare_cluster_qmmm_classical_terms",
+    ),
     "prepare_grid_ao_cache": ("mlx_atomistic.qc.mol_grids", "prepare_grid_ao_cache"),
     "project_cis_amplitudes_across_geometries": (
         "mlx_atomistic.qc.state_tracking",
@@ -1019,6 +1028,7 @@ __all__ = [
     "DEFAULT_QUANTUM_FALLBACK_POLICY",
     "DecorrelatedEnsemble",
     "EV_TO_MEV",
+    "ElectrostaticQMMMForceTerm",
     "EmbeddingBackend",
     "EmbeddingBasisComparisonResult",
     "EmbeddingBasisFieldMatch",
@@ -1267,6 +1277,7 @@ __all__ = [
     "measure_transition_character",
     "nuclear_mm_repulsion_energy",
     "nuclear_mm_repulsion_gradients",
+    "prepare_cluster_qmmm_classical_terms",
     "prepare_grid_ao_cache",
     "project_cis_amplitudes_across_geometries",
     "project_scf_guess",
