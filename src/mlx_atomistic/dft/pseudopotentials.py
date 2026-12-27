@@ -158,12 +158,15 @@ class GTHProjectorChannel:
         if angular_momentum < 0:
             msg = "GTH angular momentum must be non-negative"
             raise ValueError(msg)
-        if radius <= 0.0:
-            msg = "GTH projector radius must be positive"
+        if not np.isfinite(radius) or radius <= 0.0:
+            msg = "GTH projector radius must be positive and finite"
             raise ValueError(msg)
         matrix = np.asarray(coupling_matrix, dtype=np.float64)
         if matrix.ndim != 2 or matrix.shape[0] == 0 or matrix.shape[0] != matrix.shape[1]:
             msg = "GTH coupling matrix must be non-empty and square"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(matrix)):
+            msg = "GTH coupling matrix entries must be finite"
             raise ValueError(msg)
         if not np.allclose(matrix, matrix.T, atol=1e-12, rtol=0.0):
             msg = "GTH coupling matrix must be symmetric"
@@ -199,6 +202,26 @@ class PseudopotentialData:
     metadata: dict[str, str | int | float | bool] | None = None
     pseudo_wavefunctions: tuple[PseudoWavefunctionData, ...] = ()
     core_charge_grid: RadialGrid | None = None
+    gth_local_only: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.gth_local_only) is not bool:
+            msg = "gth_local_only must be a boolean"
+            raise TypeError(msg)
+        if self.gth_local_only:
+            if self.format != PseudopotentialFormat.GTH:
+                msg = "gth_local_only is valid only for GTH pseudopotentials"
+                raise ValueError(msg)
+            if (
+                self.gth_channels
+                or self.nonlocal_projectors
+                or self.nonlocal_coupling_matrix
+            ):
+                msg = (
+                    "gth_local_only GTH pseudopotential cannot carry nonlocal "
+                    "channels or projectors"
+                )
+                raise ValueError(msg)
 
     @property
     def nonlocal_available(self) -> bool:
@@ -739,13 +762,27 @@ def read_gth(
         msg = "GTH source is empty"
         raise ValueError(msg)
     if payload[0].lower().startswith("goedecker"):
-        parsed_element, parsed_name, valence, functional, rloc, coefficients, channels = (
-            _parse_standalone_gth(path, payload, element=element)
-        )
+        (
+            parsed_element,
+            parsed_name,
+            valence,
+            functional,
+            rloc,
+            coefficients,
+            channels,
+            gth_local_only,
+        ) = _parse_standalone_gth(path, payload, element=element)
     else:
-        parsed_element, parsed_name, valence, functional, rloc, coefficients, channels = (
-            _parse_database_gth(payload, element=element, name=name)
-        )
+        (
+            parsed_element,
+            parsed_name,
+            valence,
+            functional,
+            rloc,
+            coefficients,
+            channels,
+            gth_local_only,
+        ) = _parse_database_gth(payload, element=element, name=name)
     projectors = tuple(
         NonlocalProjectorData(
             angular_momentum=channel.angular_momentum,
@@ -776,6 +813,7 @@ def read_gth(
         gth_channels=channels,
         nonlocal_projectors=projectors,
         metadata=metadata,
+        gth_local_only=gth_local_only,
     )
 
 
@@ -787,19 +825,82 @@ def _gth_payload(lines: Sequence[str]) -> list[str]:
     ]
 
 
+_SUPPORTED_GTH_PROJECTOR_COUNTS = {0: 3, 1: 3, 2: 2, 3: 1}
+
+
+def _parse_gth_float(token: str) -> float:
+    normalized = re.sub(r"(?<=[0-9.])([Dd])(?=[+-]?[0-9])", "e", token)
+    return float(normalized)
+
+
+def _is_numeric_token(token: str) -> bool:
+    try:
+        _parse_gth_float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_gth_int(token: str, field: str) -> int:
+    try:
+        return int(token)
+    except ValueError as err:
+        msg = f"GTH {field} must be an integer"
+        raise ValueError(msg) from err
+
+
+def _parse_nonlocal_channel_count(line: str) -> int:
+    parts = line.split()
+    if not parts:
+        msg = "GTH nonlocal channel declaration is missing"
+        raise ValueError(msg)
+    count = _parse_gth_int(parts[0], "nonlocal channel count")
+    if count < 0:
+        msg = "GTH nonlocal channel count must be non-negative"
+        raise ValueError(msg)
+    if count > len(_SUPPORTED_GTH_PROJECTOR_COUNTS):
+        msg = f"unsupported GTH nonlocal channel count {count}"
+        raise ValueError(msg)
+    if any(_is_numeric_token(token) for token in parts[1:]):
+        msg = "GTH nonlocal channel declaration contains unexpected numeric data"
+        raise ValueError(msg)
+    return count
+
+
+def _parse_upper_row(
+    tokens: Sequence[str],
+    *,
+    expected: int,
+    label: str,
+) -> list[float]:
+    values = _leading_floats(tokens)
+    if len(values) != expected or any(
+        _is_numeric_token(token) for token in tokens[len(values) :]
+    ):
+        msg = f"{label} row length does not match projector count"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(values)):
+        msg = f"{label} entries must be finite"
+        raise ValueError(msg)
+    return values
+
+
 def _upper_matrix(
-    first_values: Sequence[float],
+    first_tokens: Sequence[str],
     remaining_lines: Sequence[str],
     count: int,
 ) -> tuple[tuple[float, ...], ...]:
-    rows = [list(float(value) for value in first_values)]
-    rows.extend(_leading_floats(line.split()) for line in remaining_lines)
+    rows = [_parse_upper_row(first_tokens, expected=count, label="GTH coupling matrix")]
+    for row_index, line in enumerate(remaining_lines, start=1):
+        rows.append(
+            _parse_upper_row(
+                line.split(),
+                expected=count - row_index,
+                label="GTH coupling matrix",
+            )
+        )
     matrix = np.zeros((count, count), dtype=np.float64)
     for row_index, values in enumerate(rows):
-        expected = count - row_index
-        if len(values) != expected:
-            msg = "GTH coupling matrix row length does not match projector count"
-            raise ValueError(msg)
         matrix[row_index, row_index:] = values
         matrix[row_index:, row_index] = values
     return tuple(tuple(float(value) for value in row) for row in matrix)
@@ -812,6 +913,12 @@ def _parse_channels(
     *,
     standalone: bool,
 ) -> tuple[tuple[GTHProjectorChannel, ...], int]:
+    if count < 0:
+        msg = "GTH nonlocal channel count must be non-negative"
+        raise ValueError(msg)
+    if count > len(_SUPPORTED_GTH_PROJECTOR_COUNTS):
+        msg = f"unsupported GTH nonlocal channel count {count}"
+        raise ValueError(msg)
     channels: list[GTHProjectorChannel] = []
     for angular in range(count):
         if cursor >= len(payload):
@@ -822,13 +929,23 @@ def _parse_channels(
         if len(parts) < 2:
             msg = "GTH nonlocal projector line is incomplete"
             raise ValueError(msg)
-        radius = float(parts[0])
-        projector_count = int(parts[1])
+        radius = _parse_gth_float(parts[0])
+        if not np.isfinite(radius) or radius <= 0.0:
+            msg = "GTH projector radius must be positive and finite"
+            raise ValueError(msg)
+        projector_count = _parse_gth_int(parts[1], "projector count")
         if projector_count < 0:
             msg = "GTH projector count must be non-negative"
             raise ValueError(msg)
         if projector_count == 0:
+            if any(_is_numeric_token(token) for token in parts[2:]):
+                msg = "GTH zero-projector channel cannot carry coupling values"
+                raise ValueError(msg)
             continue
+        max_supported = _SUPPORTED_GTH_PROJECTOR_COUNTS[angular]
+        if projector_count > max_supported:
+            msg = f"unsupported GTH projector count {projector_count} for l={angular}"
+            raise ValueError(msg)
         if len(parts) < 3:
             msg = "GTH nonlocal projector line is incomplete"
             raise ValueError(msg)
@@ -836,17 +953,24 @@ def _parse_channels(
         if len(remaining) != projector_count - 1:
             msg = "GTH coupling matrix is incomplete"
             raise ValueError(msg)
-        matrix = _upper_matrix(_leading_floats(parts[2:]), remaining, projector_count)
+        matrix = _upper_matrix(parts[2:], remaining, projector_count)
         cursor += projector_count - 1
         channels.append(GTHProjectorChannel(angular, radius, matrix))
         if standalone and angular > 0:
             # Standalone QE GTH files carry an additional spin-orbit coupling
             # matrix after h_ij. The selected scalar-relativistic path records
-            # no spin-orbit operator, but the rows still have to be consumed.
-            cursor += projector_count
-            if cursor > len(payload):
+            # no spin-orbit operator, but the rows still have to be validated.
+            so_lines = payload[cursor : cursor + projector_count]
+            if len(so_lines) != projector_count:
                 msg = "GTH spin-orbit coupling matrix is incomplete"
                 raise ValueError(msg)
+            for row_index, so_line in enumerate(so_lines):
+                _parse_upper_row(
+                    so_line.split(),
+                    expected=projector_count - row_index,
+                    label="GTH spin-orbit coupling matrix",
+                )
+            cursor += projector_count
     return tuple(channels), cursor
 
 
@@ -855,7 +979,7 @@ def _parse_standalone_gth(
     payload: Sequence[str],
     *,
     element: str | None,
-) -> tuple[str, str, float, str, float, tuple[float, ...], tuple[GTHProjectorChannel, ...]]:
+) -> tuple[str, str, float, str, float, tuple[float, ...], tuple[GTHProjectorChannel, ...], bool]:
     if len(payload) < 5:
         msg = "standalone GTH entry is incomplete"
         raise ValueError(msg)
@@ -875,23 +999,42 @@ def _parse_standalone_gth(
         11: "PBE",
         18: "BLYP",
         -101130: "PBE",
-    }.get(int(metadata_parts[1]), "unknown")
+    }.get(_parse_gth_int(metadata_parts[1], "functional code"), "unknown")
     local_parts = payload[3].split()
-    local_count = int(local_parts[1])
+    if len(local_parts) < 2:
+        msg = "standalone GTH local parameter line is incomplete"
+        raise ValueError(msg)
+    rloc = _parse_gth_float(local_parts[0])
+    if not np.isfinite(rloc) or rloc <= 0.0:
+        msg = "GTH local radius must be positive and finite"
+        raise ValueError(msg)
+    local_count = _parse_gth_int(local_parts[1], "local coefficient count")
+    if local_count < 0:
+        msg = "GTH local coefficient count must be non-negative"
+        raise ValueError(msg)
     coefficients = tuple(_leading_floats(local_parts[2:]))
-    if len(coefficients) != local_count:
+    if len(coefficients) != local_count or any(
+        _is_numeric_token(token) for token in local_parts[2 + local_count :]
+    ):
         msg = "GTH local coefficient count does not match its declaration"
         raise ValueError(msg)
-    channel_count = int(payload[4].split()[0])
-    channels, _ = _parse_channels(payload, 5, channel_count, standalone=True)
+    if not np.all(np.isfinite(coefficients)):
+        msg = "GTH local coefficients must be finite"
+        raise ValueError(msg)
+    channel_count = _parse_nonlocal_channel_count(payload[4])
+    channels, next_cursor = _parse_channels(payload, 5, channel_count, standalone=True)
+    if next_cursor < len(payload):
+        msg = "standalone GTH entry contains unexpected trailing data after nonlocal block"
+        raise ValueError(msg)
     return (
         parsed_element,
         path.name,
         valence,
         functional,
-        float(local_parts[0]),
+        rloc,
         coefficients,
         channels,
+        channel_count == 0,
     )
 
 
@@ -900,31 +1043,57 @@ def _parse_database_gth(
     *,
     element: str | None,
     name: str | None,
-) -> tuple[str, str, float, str, float, tuple[float, ...], tuple[GTHProjectorChannel, ...]]:
+) -> tuple[str, str, float, str, float, tuple[float, ...], tuple[GTHProjectorChannel, ...], bool]:
     if element is None and name is None:
         msg = "element or name is required when reading a GTH database"
         raise ValueError(msg)
     for index, line in enumerate(payload):
         parts = line.split()
-        if not parts:
+        if not parts or _is_numeric_token(parts[0]):
             continue
         if element is not None and parts[0] != element:
             continue
         if name is not None and name not in parts[1:]:
             continue
         cursor = index + 1
-        charge_shells = tuple(int(value) for value in payload[cursor].split())
+        if cursor + 3 > len(payload):
+            msg = "GTH database entry is incomplete"
+            raise ValueError(msg)
+        charge_shells = tuple(
+            _parse_gth_int(value, "valence shell count") for value in payload[cursor].split()
+        )
+        if not charge_shells or any(shell < 0 for shell in charge_shells):
+            msg = "GTH valence shell counts must be non-negative integers"
+            raise ValueError(msg)
         cursor += 1
         local_parts = payload[cursor].split()
         cursor += 1
-        local_count = int(local_parts[1])
-        coefficients = tuple(float(value) for value in local_parts[2:])
-        if len(coefficients) != local_count:
+        if len(local_parts) < 2:
+            msg = "GTH database local parameter line is incomplete"
+            raise ValueError(msg)
+        rloc = _parse_gth_float(local_parts[0])
+        if not np.isfinite(rloc) or rloc <= 0.0:
+            msg = "GTH local radius must be positive and finite"
+            raise ValueError(msg)
+        local_count = _parse_gth_int(local_parts[1], "local coefficient count")
+        if local_count < 0:
+            msg = "GTH local coefficient count must be non-negative"
+            raise ValueError(msg)
+        coefficients = tuple(_leading_floats(local_parts[2:]))
+        if len(coefficients) != local_count or any(
+            _is_numeric_token(token) for token in local_parts[2 + local_count :]
+        ):
             msg = "GTH local coefficient count does not match its declaration"
             raise ValueError(msg)
-        channel_count = int(payload[cursor].split()[0])
+        if not np.all(np.isfinite(coefficients)):
+            msg = "GTH local coefficients must be finite"
+            raise ValueError(msg)
+        channel_count = _parse_nonlocal_channel_count(payload[cursor])
         cursor += 1
-        channels, _ = _parse_channels(payload, cursor, channel_count, standalone=False)
+        channels, next_cursor = _parse_channels(payload, cursor, channel_count, standalone=False)
+        if next_cursor < len(payload) and _is_numeric_token(payload[next_cursor].split()[0]):
+            msg = "GTH database entry contains unexpected trailing numeric data"
+            raise ValueError(msg)
         selected_name = name or (parts[1] if len(parts) > 1 else "unknown")
         upper_name = selected_name.upper()
         functional = (
@@ -941,9 +1110,10 @@ def _parse_database_gth(
             selected_name,
             float(sum(charge_shells)),
             functional,
-            float(local_parts[0]),
+            rloc,
             coefficients,
             channels,
+            channel_count == 0,
         )
     msg = "requested GTH entry was not found"
     raise ValueError(msg)
@@ -1027,7 +1197,7 @@ def _leading_floats(tokens: Sequence[str]) -> list[float]:
     values = []
     for token in tokens:
         try:
-            values.append(float(token))
+            values.append(_parse_gth_float(token))
         except ValueError:
             break
     return values

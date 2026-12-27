@@ -117,7 +117,13 @@ def _pseudopotential_fingerprint(pseudopotential: PseudopotentialData) -> str:
             _update_f64_array(digest, core_grid.values)
         return digest.hexdigest()
 
-    digest.update(b"mlx-atomistic.gth-nonlocal.v1\0")
+    if pseudopotential.gth_rloc is None:
+        raise ValueError("GTH local radius is missing")
+    digest.update(
+        b"mlx-atomistic.gth-local-only.v1\0"
+        if pseudopotential.gth_local_only
+        else b"mlx-atomistic.gth-nonlocal.v1\0"
+    )
     digest.update(pseudopotential.element.encode("utf-8"))
     digest.update(str(pseudopotential.format).encode("utf-8"))
     digest.update(
