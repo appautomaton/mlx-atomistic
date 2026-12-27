@@ -856,6 +856,96 @@ def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
     assert requests[2] > requests[0]
 
 
+def test_fit_tracer_msd_window_checks_drift_correction_frames(monkeypatch):
+    def frames():
+        for step in range(5):
+            yield np.array(
+                [[3.0 * step, 0.0, 0.0], [1.0 * step, 0.0, 0.0], [2.0 * step, 0.0, 0.0]],
+                dtype=np.float64,
+            )
+
+    def run(*, drift_reference=None, drift_reference_weights=None):
+        return multi_origin_tracer_mean_squared_displacement(
+            frames(),
+            frame_interval=1.0,
+            lags=[1, 2, 3, 4],
+            cell=None,
+            particles=[0, 1],
+            drift_reference=drift_reference,
+            drift_reference_weights=drift_reference_weights,
+        )
+
+    subtracted = run(drift_reference=[2])
+    raw = run()
+    weighted = run(drift_reference=[2], drift_reference_weights=[7.0])
+    two_ref = run(drift_reference=[0, 2])
+    legacy = MultiOriginTracerDisplacement(
+        subtracted.lag_times,
+        subtracted.origin_counts,
+        subtracted.mean_squared,
+        subtracted.largest_step,
+    )
+
+    np.testing.assert_allclose(subtracted.mean_squared, [1.0, 4.0, 9.0, 16.0], rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(raw.mean_squared, [5.0, 20.0, 45.0, 80.0], rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(weighted.mean_squared, [1.0, 4.0, 9.0, 16.0], rtol=0.0, atol=1e-15)
+    assert subtracted.drift_correction == "mean of 1 particles"
+    assert raw.drift_correction == "none"
+    assert weighted.drift_correction == "weighted mean of 1 particles"
+    assert two_ref.drift_correction == "mean of 2 particles"
+    assert legacy.drift_correction is None
+
+    for weighting in ("uniform", "inverse_time"):
+        expected_sub = fit_tracer_msd_window(
+            [subtracted], time_window=(1.0, 4.0), weighting=weighting
+        ).mean_apparent_diffusivity
+        expected_raw = fit_tracer_msd_window(
+            [raw], time_window=(1.0, 4.0), weighting=weighting
+        ).mean_apparent_diffusivity
+        if weighting == "uniform":
+            assert expected_sub == pytest.approx(5.0 / 6.0, rel=1e-14)
+            assert expected_raw == pytest.approx(25.0 / 6.0, rel=1e-14)
+        for group, expected in (
+            ([subtracted, subtracted], expected_sub),
+            ([raw, raw], expected_raw),
+            ([weighted, weighted], expected_sub),
+            ([legacy, legacy], expected_sub),
+            ([legacy, subtracted], expected_sub),
+            ([subtracted, legacy], expected_sub),
+        ):
+            fit = fit_tracer_msd_window(group, time_window=(1.0, 4.0), weighting=weighting)
+            assert fit.mean_apparent_diffusivity == pytest.approx(expected, rel=1e-14)
+
+    def forbid_admit(*args, **kwargs):
+        pytest.fail("fit_tracer_msd_window admitted before checking drift_correction")
+
+    def forbid_sort(*args, **kwargs):
+        pytest.fail("fit_tracer_msd_window sorted before checking drift_correction")
+
+    monkeypatch.setattr(_admission, "admit", forbid_admit)
+    monkeypatch.setattr(np, "argsort", forbid_sort)
+    for conflicting in (
+        [subtracted, raw],
+        [subtracted, legacy, raw],
+        [subtracted, weighted],
+        [subtracted, two_ref],
+    ):
+        for weighting in ("uniform", "inverse_time"):
+            with pytest.raises(ValueError, match="reference frame"):
+                fit_tracer_msd_window(conflicting, time_window=(1.0, 4.0), weighting=weighting)
+
+    for bad, exc in ((123, TypeError), ("", ValueError), ("   ", ValueError)):
+        broken = MultiOriginTracerDisplacement(
+            subtracted.lag_times,
+            subtracted.origin_counts,
+            subtracted.mean_squared,
+            subtracted.largest_step,
+            drift_correction=bad,  # type: ignore[arg-type]
+        )
+        with pytest.raises(exc, match="drift_correction"):
+            fit_tracer_msd_window([broken], time_window=(1.0, 4.0))
+
+
 def _weighted_line(times: np.ndarray, values: np.ndarray, power: float) -> np.ndarray:
     """Solve for intercept and slope with every row multiplied by the root of ``t**-power``."""
 
