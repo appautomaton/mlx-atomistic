@@ -125,6 +125,35 @@ new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
 
+### Molecules at a fixed torsion angle
+
+[`qc.rotate_to_dihedral`](../src/mlx_atomistic/qc/torsion.py) turns one
+side of a molecule as a rigid body. To compare relaxed conformers, use
+[`qc.relax_at_dihedral`](../src/mlx_atomistic/qc/fixed_torsion.py). It
+starts from that rotation, holds the signed angle exactly and lets all
+other coordinates relax. Any function that returns an energy in hartree
+and its gradient in hartree/bohr can drive it.
+
+```python
+def rhf(molecule):
+    result = qc.run_rhf_gradient(molecule, "def2-svp")
+    return result.total_energy, result.gradient
+
+relaxed = qc.relax_at_dihedral(
+    peroxide, atoms=(0, 1, 2, 3), moving_atoms=[3],
+    angle_rad=1.6, energy_gradient=rhf,
+)
+if relaxed.converged:
+    print(relaxed.energy - relaxed.start_energy, relaxed.energy_slope)
+```
+
+Use the geometry only if `converged` is true. It requires both the angle
+and the remaining gradient at the returned geometry to pass. `status`
+gives the reason otherwise, and `steps == 0` means that nothing was
+relaxed. `energy_slope` is the derivative of the relaxed energy in
+hartree/radian. The search finds a stationary point near the start. It
+does not compare other conformers or check second derivatives.
+
 ## Shared compute budget
 
 Local compute jobs for the same OS user share one admission ledger across
