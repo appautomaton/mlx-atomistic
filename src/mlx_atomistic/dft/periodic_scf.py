@@ -97,7 +97,7 @@ def run_periodic_scf(
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system. Scalar
             norm-conserving UPF inputs with nonlinear core correction are
-            supported on CPU for spin-unpolarized fixed-occupation
+            supported on CPU or Metal for spin-unpolarized fixed-occupation
             `ProductionPBEExchangeCorrelation` calculations without
             point-group-reduced k-point meshes, pause continuation, or
             durable checkpoints.

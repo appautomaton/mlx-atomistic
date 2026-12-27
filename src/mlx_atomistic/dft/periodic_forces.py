@@ -282,7 +282,9 @@ def periodic_scf_forces(
     pseudopotential phase factors. The ion-ion term uses the analytic Ewald
     derivative. Scalar norm-conserving UPF systems with nonlinear core
     correction also include the analytic core-density exchange-correlation
-    force on CPU for spin-unpolarized fixed-occupation production PBE states.
+    force on CPU or Metal for spin-unpolarized fixed-occupation production PBE
+    states, evaluating the exchange-correlation potential on the selected MLX
+    device and the core phase contraction in host float64.
     There is no ionic Pulay term because the fixed-cell plane-wave basis does
     not depend on ion positions. Finite-temperature results use their resolved
     occupations, yielding the stationary electronic free-energy force.
@@ -315,6 +317,7 @@ def periodic_scf_forces(
         xc_functional_name=result._xc_functional_name,
         require_xc_functional_name=True,
         point_group_symmetry_reduced=result.point_group_symmetry_reduced,
+        allow_gpu=True,
     )
     density, owned = _validated_periodic_force_state(system, result)
     nlcc_centers: np.ndarray | None = None
@@ -347,11 +350,12 @@ def periodic_scf_forces(
                 groups=nlcc_groups,
                 mode="density",
             )
-            + 12 * grid_size
+            + 16 * grid_size
             if nlcc_core is None
             else 0
         )
-        xc_bytes = 112 * grid_size
+        # MLX PBE XC evaluation (112 B/pt) plus host float64 v_xc staging (8 B/pt).
+        xc_bytes = 120 * grid_size
         _admission.ensure_workspace(
             max(forces_bytes, xc_bytes, core_bytes)
             + (12 * grid_size if nlcc_core is None else 0)
@@ -373,81 +377,85 @@ def periodic_scf_forces(
     cache_context = (
         nullcontext(retained_cache) if use_retained else _ProjectorCache()
     )
-    with _bounded_dft_allocator(), cache_context as projector_cache:
-        phase_start = perf_counter()
-        if has_nlcc:
-            local = _periodic_local_forces(
-                density,
-                system.pseudopotentials,
-                owned[0].basis,
-                system.positions,
-                allow_nlcc=True,
-            )
-        else:
-            local = _periodic_local_forces(
-                density,
-                system.pseudopotentials,
-                owned[0].basis,
-                system.positions,
-            )
-        timings["local"] = (perf_counter() - phase_start) * 1000.0
-
-        phase_start = perf_counter()
-        nonlocal_force = _periodic_nonlocal_forces(
-            system,
-            owned,
-            projector_cache=projector_cache,
-            retained_operators=retained_operators if use_retained else None,
-            allow_nlcc=has_nlcc,
-        )
-        timings["nonlocal"] = (perf_counter() - phase_start) * 1000.0
-
-    phase_start = perf_counter()
-    ion_ewald_f64 = np.asarray(
-        periodic_ewald_forces(
-            system.charges,
-            system.positions,
-            system.grid.cell,
-            tolerance=ewald_tolerance,
-            method="analytic",
-        ),
-        dtype=np.float64,
-    )
-    ion_ewald = mx.array(ion_ewald_f64.astype(np.float32), dtype=mx.float32)
-    mx.eval(ion_ewald)
-    timings["ion_ewald"] = (perf_counter() - phase_start) * 1000.0
-
     nlcc: mx.array | None = None
     nlcc_f64: np.ndarray | None = None
-    if has_nlcc:
-        phase_start = perf_counter()
-        if nlcc_core is None:
-            nlcc_core = _build_frozen_nlcc_core_admitted(
-                system.pseudopotentials,
-                owned[0].basis,
-                system.positions,
-                groups=nlcc_groups,
+    with _bounded_dft_allocator():
+        with cache_context as projector_cache:
+            phase_start = perf_counter()
+            if has_nlcc:
+                local = _periodic_local_forces(
+                    density,
+                    system.pseudopotentials,
+                    owned[0].basis,
+                    system.positions,
+                    allow_nlcc=True,
+                )
+            else:
+                local = _periodic_local_forces(
+                    density,
+                    system.pseudopotentials,
+                    owned[0].basis,
+                    system.positions,
+                )
+            timings["local"] = (perf_counter() - phase_start) * 1000.0
+
+            phase_start = perf_counter()
+            nonlocal_force = _periodic_nonlocal_forces(
+                system,
+                owned,
+                projector_cache=projector_cache,
+                retained_operators=retained_operators if use_retained else None,
+                allow_nlcc=has_nlcc,
             )
-        total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
-        xc_result = ProductionPBEExchangeCorrelation().evaluate(
-            total_density,
-            system.grid,
+            timings["nonlocal"] = (perf_counter() - phase_start) * 1000.0
+
+        phase_start = perf_counter()
+        ion_ewald_f64 = np.asarray(
+            periodic_ewald_forces(
+                system.charges,
+                system.positions,
+                system.grid.cell,
+                tolerance=ewald_tolerance,
+                method="analytic",
+            ),
+            dtype=np.float64,
         )
-        xc_finite = mx.all(mx.isfinite(xc_result.potential))
-        mx.eval(xc_result.potential, xc_finite)
-        if not bool(xc_finite):
-            msg = "periodic NLCC force XC potential is non-finite"
-            raise ValueError(msg)
-        vxc_f64 = np.asarray(xc_result.potential, dtype=np.float64)
-        nlcc_f64 = _periodic_upf_nlcc_forces_impl(
-            vxc_f64,
-            nlcc_groups,
-            ion_count=int(nlcc_centers.shape[0]) if nlcc_centers is not None else system.ion_count,
-            basis=owned[0].basis,
-        )
-        nlcc = mx.array(nlcc_f64.astype(np.float32), dtype=mx.float32)
-        mx.eval(nlcc)
-        timings["nlcc"] = (perf_counter() - phase_start) * 1000.0
+        ion_ewald = mx.array(ion_ewald_f64.astype(np.float32), dtype=mx.float32)
+        mx.eval(ion_ewald)
+        timings["ion_ewald"] = (perf_counter() - phase_start) * 1000.0
+
+        if has_nlcc:
+            phase_start = perf_counter()
+            if nlcc_core is None:
+                nlcc_core = _build_frozen_nlcc_core_admitted(
+                    system.pseudopotentials,
+                    owned[0].basis,
+                    system.positions,
+                    groups=nlcc_groups,
+                )
+            total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
+            xc_result = ProductionPBEExchangeCorrelation().evaluate(
+                total_density,
+                system.grid,
+            )
+            xc_finite = mx.all(mx.isfinite(xc_result.potential))
+            mx.eval(xc_result.potential, xc_finite)
+            if not bool(xc_finite):
+                msg = "periodic NLCC force XC potential is non-finite"
+                raise ValueError(msg)
+            vxc_f64 = np.asarray(xc_result.potential, dtype=np.float64)
+            del xc_result, total_density
+            nlcc_f64 = _periodic_upf_nlcc_forces_impl(
+                vxc_f64,
+                nlcc_groups,
+                ion_count=(
+                    int(nlcc_centers.shape[0]) if nlcc_centers is not None else system.ion_count
+                ),
+                basis=owned[0].basis,
+            )
+            nlcc = mx.array(nlcc_f64.astype(np.float32), dtype=mx.float32)
+            mx.eval(nlcc)
+            timings["nlcc"] = (perf_counter() - phase_start) * 1000.0
 
     forces = _validated_force_sum(local, nonlocal_force, ion_ewald_f64, nlcc_f64)
     timings["total"] = (perf_counter() - total_start) * 1000.0
@@ -464,9 +472,16 @@ def periodic_scf_forces(
         "stationarity": "converged_scf_required",
     }
     if has_nlcc:
+        active_device = "gpu" if mx.default_device().type == mx.DeviceType.gpu else "cpu"
         provenance["nlcc_upf"] = "analytic_xc_potential_core_phase_derivative"
         provenance["nlcc_xc_functional"] = ProductionPBEExchangeCorrelation.name
-        provenance["nlcc_device"] = "cpu"
+        provenance["nlcc_device"] = (
+            "gpu-xc-cpu-core" if active_device == "gpu" else "cpu"
+        )
+        provenance["nlcc_xc_device"] = active_device
+        provenance["nlcc_xc_precision"] = "float32"
+        provenance["nlcc_core_device"] = "cpu"
+        provenance["nlcc_core_precision"] = "float64"
     return PeriodicForceResult(
         forces=forces,
         local=local,
