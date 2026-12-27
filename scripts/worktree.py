@@ -157,7 +157,9 @@ def run_in_worktree(
     command: list[str], *, repo: Path | None = None, memory_mib: int | None = None
 ) -> None:
     """Run a primary environment tool with this checkout's code and working directory."""
-    if not command or not command[0] or Path(command[0]).name != command[0]:
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command or not command[0] or command[0] == "--" or Path(command[0]).name != command[0]:
         raise WorktreeError("Expected a tool name from the primary .venv/bin, e.g. python or ruff.")
     primary, current, _ = resolve_roots(repo)
     venv = primary / ".venv"

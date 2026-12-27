@@ -36,6 +36,7 @@ from mlx_atomistic.enhanced_sampling import (
     write_enhanced_sampling_bundle,
 )
 from mlx_atomistic.enhanced_sampling.mbar import _weights_from_free_energies
+from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
 
 
 def _two_basin_potential(phi: np.ndarray, psi: np.ndarray, kbt: float) -> np.ndarray:
@@ -731,7 +732,7 @@ def test_count_basin_transitions_hysteresis_and_exact_counts():
 def test_tiwary_parrinello_reweight_shift_invariance_and_analytical_recovery():
     """Verify exact c(t) shift invariance and unbiased reweighting on synthetic snapshots."""
 
-    kbt = 2.5
+    kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * 300.0
     beta = 1.0 / kbt
     gamma = 5.0
     g_width = 32
@@ -803,7 +804,7 @@ def test_tiwary_parrinello_reweight_shift_invariance_and_analytical_recovery():
 def test_metadynamics_time_sliced_convergence_rmse_drop_and_transitions():
     """Verify time-sliced RMSE drops to 0 and tracks basin Delta F and transitions."""
 
-    kbt = 2.5
+    kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * 300.0
     beta = 1.0 / kbt
     gamma = 6.0
     g_width = 24
@@ -1271,3 +1272,249 @@ def test_tiwary_parrinello_reweight_refuses_two_endpoint_intervening_history_and
     )
     c_ep, lw_ep = tiwary_parrinello_reweight(endpoint_only, kbt=kbt, bias_factor=gamma)
     assert c_ep.shape == (2,) and lw_ep.shape == (int(np.sum(endpoint_mask)),)
+
+
+def test_tiwary_parrinello_reweight_bounds_spline_cache_and_checks_bias_params(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify 2-snapshot spline cache bound, exact parity, and fail-closed parameter checks."""
+
+    import weakref
+    from types import SimpleNamespace
+
+    import mlx_atomistic.enhanced_sampling.analysis as es_analysis
+    import mlx_atomistic.enhanced_sampling.metadynamics as es_meta
+
+    class _TrackedCoeffs(np.ndarray):
+        """Weak-referenceable ndarray view to observe live spline cache residency."""
+
+    temp = 300.0
+    kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * temp
+    gamma = 5.0
+    g_width = 16
+    grid = np.linspace(-np.pi, np.pi, g_width, endpoint=False)
+    n_snaps = 7
+    snapshots = np.stack(
+        [0.4 * (k + 1) * np.cos(grid + 0.3 * k) for k in range(n_snaps)],
+        axis=0,
+    )
+    snap_steps = np.arange(n_snaps, dtype=np.int64) * 10
+    cv_steps = np.array([0, 5, 12, 24, 37, 45, 51, 60], dtype=np.int64)
+    cv_traj = np.linspace(-2.0, 2.0, cv_steps.size)[:, None]
+    metad = _make_synthetic_metad(
+        snapshots, snap_steps, cv_traj, cv_steps, bias_factor=gamma, temperature=temp
+    )
+
+    real_coeffs = es_analysis._snapshot_spline_coeffs
+    real_eval = es_meta._eval_periodic_spline_np
+    weak_refs: list[weakref.ref[_TrackedCoeffs]] = []
+    peak_cache_entries = 0
+    coeff_calls = 0
+
+    def _live_cached_arrays() -> int:
+        return sum(ref() is not None for ref in weak_refs)
+
+    def _tracked_coeffs(snapshot: np.ndarray) -> np.ndarray:
+        nonlocal coeff_calls
+        coeff_calls += 1
+        arr = real_coeffs(snapshot).view(_TrackedCoeffs)
+        weak_refs.append(weakref.ref(arr))
+        return arr
+
+    def _tracked_eval(
+        coeffs: np.ndarray, points: np.ndarray, widths: tuple[int, ...]
+    ) -> np.ndarray:
+        nonlocal peak_cache_entries
+        peak_cache_entries = max(peak_cache_entries, _live_cached_arrays())
+        return real_eval(coeffs, points, widths)
+
+    monkeypatch.setattr(es_analysis, "_snapshot_spline_coeffs", _tracked_coeffs)
+    monkeypatch.setattr(es_meta, "_eval_periodic_spline_np", _tracked_eval)
+
+    c_t, log_w = tiwary_parrinello_reweight(metad, kbt=kbt, bias_factor=gamma)
+    assert coeff_calls == n_snaps
+    assert peak_cache_entries == 2
+    assert _live_cached_arrays() == 0
+
+    # Non-contiguous snapshot intervals also bound residency to 2 and skip unused grids.
+    weak_refs.clear()
+    peak_cache_entries = 0
+    coeff_calls = 0
+    gap_steps = np.array([0, 5, 35, 45, 60], dtype=np.int64)
+    gap_traj = np.linspace(-1.5, 1.5, gap_steps.size)[:, None]
+    metad_gap = _make_synthetic_metad(
+        snapshots, snap_steps, gap_traj, gap_steps, bias_factor=gamma, temperature=temp
+    )
+    _, log_w_gap = tiwary_parrinello_reweight(metad_gap, kbt=kbt, bias_factor=gamma)
+    assert log_w_gap.shape == (gap_steps.size,)
+    assert coeff_calls == n_snaps - 1
+    assert peak_cache_entries == 2
+    assert _live_cached_arrays() == 0
+
+    # Exact parity against direct per-snapshot spline evaluation without caching.
+    beta = 1.0 / kbt
+    direct_v = np.empty(cv_steps.size, dtype=np.float64)
+    direct_c = np.empty(cv_steps.size, dtype=np.float64)
+    for i, step in enumerate(cv_steps.tolist()):
+        left = int(np.clip(np.searchsorted(snap_steps, step, side="right") - 1, 0, n_snaps - 1))
+        vl = real_eval(real_coeffs(snapshots[left]), cv_traj[i : i + 1], (g_width,))[0]
+        if left >= n_snaps - 1:
+            direct_v[i] = vl
+            direct_c[i] = c_t[left]
+        else:
+            frac = float((step - snap_steps[left]) / (snap_steps[left + 1] - snap_steps[left]))
+            vr = real_eval(real_coeffs(snapshots[left + 1]), cv_traj[i : i + 1], (g_width,))[0]
+            direct_v[i] = (1.0 - frac) * vl + frac * vr
+            direct_c[i] = (1.0 - frac) * c_t[left] + frac * c_t[left + 1]
+    raw_expected = beta * (direct_v - direct_c)
+    expected_log_w = raw_expected - float(logsumexp(raw_expected))
+    np.testing.assert_allclose(log_w, expected_log_w, rtol=0.0, atol=1e-14)
+
+    # Parameter mismatch discriminators and matched controls.
+    with pytest.raises(ValueError, match="bias_factor"):
+        tiwary_parrinello_reweight(metad, kbt=kbt, bias_factor=gamma + 0.1)
+    with pytest.raises(ValueError, match="kbt"):
+        tiwary_parrinello_reweight(metad, kbt=kbt * 1.1, bias_factor=gamma)
+
+    mock_only_gamma = MetadynamicsResult(
+        result=SimpleNamespace(),  # type: ignore[arg-type]
+        bias=SimpleNamespace(bias_factor=gamma),  # type: ignore[arg-type]
+        cv_steps=metad.cv_steps,
+        cv_time=metad.cv_time,
+        cv_trajectory=metad.cv_trajectory,
+        hill_steps=metad.hill_steps,
+        hill_time=metad.hill_time,
+        hill_centers=metad.hill_centers,
+        hill_heights=metad.hill_heights,
+        hill_sigmas=metad.hill_sigmas,
+        bias_snapshot_steps=metad.bias_snapshot_steps,
+        bias_snapshot_time=metad.bias_snapshot_time,
+        bias_snapshots=metad.bias_snapshots,
+        grid_edges=metad.grid_edges,
+        grid_centers=metad.grid_centers,
+        final_bias_grid=metad.final_bias_grid,
+        estimated_free_energy=metad.estimated_free_energy,
+    )
+    _, lw_mock = tiwary_parrinello_reweight(mock_only_gamma, kbt=kbt * 1.2, bias_factor=gamma)
+    assert lw_mock.shape == (cv_steps.size,)
+    with pytest.raises(ValueError, match="bias_factor"):
+        tiwary_parrinello_reweight(mock_only_gamma, kbt=kbt, bias_factor=gamma + 0.1)
+
+    mock_bad_kb = MetadynamicsResult(
+        result=SimpleNamespace(),  # type: ignore[arg-type]
+        bias=SimpleNamespace(
+            bias_factor=gamma,
+            boltzmann_constant=float("nan"),
+            temperature=temp,
+        ),  # type: ignore[arg-type]
+        cv_steps=metad.cv_steps,
+        cv_time=metad.cv_time,
+        cv_trajectory=metad.cv_trajectory,
+        hill_steps=metad.hill_steps,
+        hill_time=metad.hill_time,
+        hill_centers=metad.hill_centers,
+        hill_heights=metad.hill_heights,
+        hill_sigmas=metad.hill_sigmas,
+        bias_snapshot_steps=metad.bias_snapshot_steps,
+        bias_snapshot_time=metad.bias_snapshot_time,
+        bias_snapshots=metad.bias_snapshots,
+        grid_edges=metad.grid_edges,
+        grid_centers=metad.grid_centers,
+        final_bias_grid=metad.final_bias_grid,
+        estimated_free_energy=metad.estimated_free_energy,
+    )
+    with pytest.raises(ValueError, match="boltzmann_constant"):
+        tiwary_parrinello_reweight(mock_bad_kb, kbt=kbt, bias_factor=gamma)
+
+    mock_partial_thermal = MetadynamicsResult(
+        result=SimpleNamespace(),  # type: ignore[arg-type]
+        bias=SimpleNamespace(
+            bias_factor=gamma,
+            boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        ),  # type: ignore[arg-type]
+        cv_steps=metad.cv_steps,
+        cv_time=metad.cv_time,
+        cv_trajectory=metad.cv_trajectory,
+        hill_steps=metad.hill_steps,
+        hill_time=metad.hill_time,
+        hill_centers=metad.hill_centers,
+        hill_heights=metad.hill_heights,
+        hill_sigmas=metad.hill_sigmas,
+        bias_snapshot_steps=metad.bias_snapshot_steps,
+        bias_snapshot_time=metad.bias_snapshot_time,
+        bias_snapshots=metad.bias_snapshots,
+        grid_edges=metad.grid_edges,
+        grid_centers=metad.grid_centers,
+        final_bias_grid=metad.final_bias_grid,
+        estimated_free_energy=metad.estimated_free_energy,
+    )
+    with pytest.raises(ValueError, match="temperature"):
+        tiwary_parrinello_reweight(mock_partial_thermal, kbt=kbt, bias_factor=gamma)
+
+
+def test_metadynamics_time_sliced_convergence_rejects_mismatched_kbt():
+    """Require reference_pmf.kbt to match metad.bias thermal energy within rtol=1e-6."""
+
+    from types import SimpleNamespace
+
+    temp = 300.0
+    kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * temp
+    gamma = 6.0
+    snaps = np.zeros((2, 8, 8), dtype=np.float64)
+    metad = _make_synthetic_metad(
+        snaps,
+        np.array([0, 10]),
+        np.zeros((3, 2)),
+        np.array([0, 5, 10]),
+        bias_factor=gamma,
+        temperature=temp,
+    )
+    edges = np.linspace(-np.pi, np.pi, 5)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+
+    def _pmf(pmf_kbt: float) -> PMF2DResult:
+        return PMF2DResult(
+            phi_edges=edges,
+            psi_edges=edges,
+            phi_centers=centers,
+            psi_centers=centers,
+            free_energy=np.zeros((4, 4), dtype=np.float64),
+            uncertainty=np.zeros((4, 4), dtype=np.float64),
+            counts=np.ones((4, 4), dtype=np.int64),
+            neff=np.ones((4, 4), dtype=np.float64),
+            ref_bin=(0, 0),
+            kbt=pmf_kbt,
+            window_histograms=None,
+        )
+
+    # Matching kbt and just-inside rtol=1e-6 pass.
+    res_ok = metadynamics_time_sliced_convergence(metad, _pmf(kbt * (1.0 + 5e-7)))
+    assert res_ok.snapshot_steps.tolist() == [0, 10]
+
+    # kcal/mol vs kJ/mol or wrong temperature fails closed.
+    for bad_kbt in (0.001987204 * temp, kbt * 1.01, kbt * (1.0 + 2e-6)):
+        with pytest.raises(ValueError, match="does not match"):
+            metadynamics_time_sliced_convergence(metad, _pmf(bad_kbt))
+
+    # Missing thermal metadata on metad.bias fails closed.
+    mock_missing = MetadynamicsResult(
+        result=SimpleNamespace(),  # type: ignore[arg-type]
+        bias=SimpleNamespace(bias_factor=gamma),  # type: ignore[arg-type]
+        cv_steps=metad.cv_steps,
+        cv_time=metad.cv_time,
+        cv_trajectory=metad.cv_trajectory,
+        hill_steps=metad.hill_steps,
+        hill_time=metad.hill_time,
+        hill_centers=metad.hill_centers,
+        hill_heights=metad.hill_heights,
+        hill_sigmas=metad.hill_sigmas,
+        bias_snapshot_steps=metad.bias_snapshot_steps,
+        bias_snapshot_time=metad.bias_snapshot_time,
+        bias_snapshots=metad.bias_snapshots,
+        grid_edges=metad.grid_edges,
+        grid_centers=metad.grid_centers,
+        final_bias_grid=metad.final_bias_grid,
+        estimated_free_energy=metad.estimated_free_energy,
+    )
+    with pytest.raises(ValueError, match="boltzmann_constant"):
+        metadynamics_time_sliced_convergence(mock_missing, _pmf(kbt))

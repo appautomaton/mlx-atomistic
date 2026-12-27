@@ -376,9 +376,61 @@ def test_run_refuses_missing_environment_or_external_tool(monkeypatch: pytest.Mo
     monkeypatch.setattr(wt, "resolve_roots", lambda repo: (missing, missing, []))
     with pytest.raises(wt.WorktreeError, match="uv sync --locked"):
         wt.run_in_worktree(["python"])
-    for command in ([], ["../other/python"], ["/usr/bin/python"]):
+    for command in ([], ["--"], ["--", "--", "python"], ["../other/python"], ["/usr/bin/python"]):
         with pytest.raises(wt.WorktreeError, match="tool name"):
             wt.run_in_worktree(command)
+
+
+def test_run_strips_single_leading_posix_separator(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    package = repo / "src" / "mlx_atomistic"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("ORIGIN = 'primary'\n")
+    (repo / ".python-version").write_text("3.13\n")
+    (repo / "uv.lock").write_text("locked\n")
+    _git(repo, "add", "src", "uv.lock", ".python-version")
+    _git(repo, "commit", "-m", "seed project")
+    venv = repo / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").touch()
+    (venv / "bin" / "python").symlink_to(sys.executable)
+
+    launcher = [sys.executable, str(SCRIPT_PATH), "run"]
+    probe = "import json, sys\nprint(json.dumps(sys.argv[1:]))"
+
+    # Bare separator and doubled separator fail closed before launching anything.
+    for bad in (["--"], ["--memory-mib", "64", "--"], ["--", "--", "python", "-c", "pass"]):
+        proc = subprocess.run([*launcher, *bad], cwd=repo, text=True, capture_output=True)
+        assert proc.returncode == 1 and "tool name" in proc.stderr and not proc.stdout
+
+    # Leading separator is stripped while downstream "--" arguments reach the tool.
+    for prefix in (["--memory-mib", "64", "--"], ["--"]):
+        proc = subprocess.run(
+            [*launcher, *prefix, "python", "-B", "-c", probe, "--", "-k", "foo"],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+        )
+        if "--memory-mib" in prefix:
+            assert proc.returncode == 0, proc.stderr
+            assert json.loads(proc.stdout) == ["--", "-k", "foo"]
+        else:
+            # Reaches admission rather than failing to look up "--" in .venv/bin.
+            assert proc.returncode == 1 and "--memory-mib" in proc.stderr
+
+    # Managed checkout allows `run -- python ...` without --memory-mib.
+    (package / "_admission.py").write_text(
+        "def admit(n): return None\ndef status(): return {}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [*launcher, "--", "python", "-B", "-c", probe, "--", "-k", "bar"],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(proc.stdout) == ["--", "-k", "bar"]
 
 
 def test_remove_guards_and_unconditional_branch_preservation(tmp_path: Path) -> None:

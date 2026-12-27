@@ -446,9 +446,10 @@ OPC and TIP5P remain unsupported.
 Fixed-cell orthorhombic PME is a bounded production surface:
 accepted artifacts must provide complete configuration/readiness metadata and
 must fit the measured atom/mesh/cutoff/cell envelope. NPT remains a proof
-surface: `simulate_npt()` schedules molecule-aware Monte Carlo cell proposals
-at exact in-loop intervals, transactionally rebuilds cell-bound force and
-neighbor state, and persists barostat state for checkpoint continuation.
+surface: `simulate_npt()` supports molecule-aware `MonteCarloBarostat` cell
+proposals at exact in-loop intervals and continuous cell rescaling with
+`CRescaleBarostat`, transactionally rebuilds cell-bound force and neighbor
+state, and persists barostat state for checkpoint continuation.
 The [DHFR Metal check](#dhfr-npt-restart-on-metal) passed strict replay
 for one measured protocol. GPCRmd readiness tracks the remaining
 `npt_workload_certification` gap separately from runtime support.

@@ -1043,8 +1043,11 @@ def binding_free_energy_from_1d_pmf(
 ) -> tuple[float, float]:
     """Compute standard binding free energy and uncertainty from a 1D PMF.
 
-    Expects ``pmf.free_energy`` to be the raw 1D histogram PMF
-    ``F(r) = -kBT * ln P(r) + C`` as returned by ``pmf_1d_from_mbar``.
+    Expects ``pmf.free_energy`` to be the 1D probability-density PMF
+    ``F(r) = -kBT * ln p(r) + C`` with ``p(r)`` per unit coordinate length.
+    This differs from a uniform-bin histogram probability-mass PMF returned by
+    ``pmf_1d_from_mbar`` only by an irrelevant additive constant, and makes the
+    integration formula exact on variable-width bin edges as well.
 
     Each range is integrated exactly as given. A bin that a range cuts counts with
     the part inside the range, under one assumption about its interior:
