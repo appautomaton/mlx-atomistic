@@ -1446,7 +1446,15 @@ def test_spin_calculation_contract_uses_spin_band_default_and_spin_pbe_id():
     )
 
     assert contract["n_bands"] == 1
-    assert contract["xc_functional"] == "production-spin-pbe-v1"
+    assert contract["xc_functional"] == "production-spin-pbe-v2"
+    unpolarized_contract = periodic_scf_calculation_contract(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=PeriodicSCFConfig(),
+    )
+    assert unpolarized_contract["xc_functional"] == "production-pbe-v1"
     with pytest.raises(ValueError, match="unpolarized xc_functional"):
         periodic_scf_calculation_contract(
             system,
@@ -1454,6 +1462,72 @@ def test_spin_calculation_contract_uses_spin_band_default_and_spin_pbe_id():
             kpoint_mesh=mesh,
             config=spin_config,
             xc_functional=ProductionPBEExchangeCorrelation(),
+        )
+
+
+def test_legacy_spin_pbe_v1_checkpoint_and_ram_handle_are_rejected(tmp_path, monkeypatch):
+    import mlx_atomistic.dft.spin_gga as spin_gga_module
+
+    system, mesh, base_config = _problem(mixer="linear")
+    spin_config = replace(
+        base_config,
+        spin=PeriodicCollinearSpinConfig(
+            mode="fixed_magnetization",
+            magnetization=0.0,
+        ),
+    )
+    unpolarized_before = periodic_scf_calculation_contract(
+        system, cutoff_hartree=4.0, kpoint_mesh=mesh, n_bands=1, config=base_config
+    )
+    legacy_checkpoint = tmp_path / "spin-v1-checkpoint"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            spin_gga_module, "_PRODUCTION_SPIN_PBE_CONTRACT_ID", "production-spin-pbe-v1"
+        )
+        unpolarized_during = periodic_scf_calculation_contract(
+            system, cutoff_hartree=4.0, kpoint_mesh=mesh, n_bands=1, config=base_config
+        )
+        assert unpolarized_during == unpolarized_before
+        legacy_context = _execution_context(system, mesh, spin_config)
+        run_periodic_scf_checkpointed(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=spin_config,
+            execution_context=legacy_context,
+            checkpoint_to=legacy_checkpoint,
+            checkpoint_iteration=1,
+        )
+        legacy_paused = run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=spin_config,
+            pause_after_iteration=1,
+        )
+    assert legacy_paused.continuation is not None
+
+    current_context = _execution_context(system, mesh, spin_config)
+    with pytest.raises(ArtifactIntegrityError):
+        run_periodic_scf_checkpointed(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=spin_config,
+            execution_context=current_context,
+            resume_from=legacy_checkpoint,
+        )
+    with pytest.raises(ValueError, match="calculation identity"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=spin_config,
+            continue_from=legacy_paused.continuation,
         )
 
 

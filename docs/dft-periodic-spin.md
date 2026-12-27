@@ -78,10 +78,13 @@ densities. This makes the unpolarized subspace explicit and permits separate
 bounded damping of magnetic oscillations.
 
 The float32 spin-PBE graph applies a `1e-7 bohr^-3` per-channel numerical floor
-and a bounded polarization edge. These controls keep the functional derivative
-finite for a completely empty minority channel. Channel density construction,
-normalization, and reported electron counts still preserve an exactly empty
-channel when its occupation target is zero.
+before differentiation and evaluates `(1 + zeta)` and `(1 - zeta)` directly from
+the channel fractions `2 n_up / n` and `2 n_down / n` without a polarization
+clip. This keeps the functional derivative finite for an empty floored minority
+channel while preserving the potential of positive, above-floor dilute minority
+densities. Channel density construction, normalization, and reported electron
+counts still preserve an exactly empty channel when its occupation target is
+zero.
 
 ## Implementation Status
 
@@ -89,7 +92,13 @@ The shared controller, fixed and unconstrained occupation modes, charge and
 magnetization mixing, explicit channel results, non-magnetic equivalence, and
 atomic checkpoint/resume are implemented. Checkpoints persist total, spin-up,
 spin-down, compact orbital, charge-mixer, and magnetization-mixer state under
-the existing validated artifact envelope.
+the existing validated artifact envelope. The periodic calculation contract
+identifies this channel-ratio spin-PBE formulation as `production-spin-pbe-v2`,
+and collinear `PeriodicDFTForceTerm` MD session checkpoints bind the same
+identifier. Older `production-spin-pbe-v1` periodic checkpoints, stale
+continuation handles, and earlier collinear spin MD session checkpoints are
+rejected at resume so historical mixed potentials are not reused silently.
+Unpolarized periodic contracts and pseudopotential fingerprints are unchanged.
 
 The bcc iron PBE/GTH-q16 workload passes the magnetic validation checks.
 Its one-atom primitive cell uses exact index-2 unfolding of conventional-cell k-points, Fermi-Dirac width `0.01 Ha`, a 150 Ha selected

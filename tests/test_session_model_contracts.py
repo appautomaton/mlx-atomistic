@@ -19,12 +19,14 @@ from mlx_atomistic._session.carry import force_terms_identity
 from mlx_atomistic.bomd import PeriodicDFTForceTerm
 from mlx_atomistic.dft import (
     GTHProjectorChannel,
+    PeriodicCollinearSpinConfig,
     PeriodicSCFConfig,
     PseudopotentialData,
     PseudopotentialFormat,
 )
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.pseudopotentials import NonlocalProjectorData, RadialGrid
+from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 from mlx_atomistic.dft.xc import LDACorrelationPZ81, LDAExchangeCorrelation
 from mlx_atomistic.forcefields import HarmonicBondPotential
 from mlx_atomistic.mlip import MLIPForceTerm
@@ -477,3 +479,43 @@ def test_every_listed_model_class_exists():
     for name in {*model_contracts._INPUTS, *model_contracts._UNITS}:
         module, _, cls = name.rpartition(".")
         assert isinstance(getattr(importlib.import_module(module), cls), type), name
+
+
+def test_spin_periodic_dft_session_identity_binds_spin_pbe_version(monkeypatch):
+    unpolarized = periodic_dft()
+    assert isinstance(
+        model_contracts._periodic_dft(unpolarized)["functional"],
+        ProductionPBEExchangeCorrelation,
+    )
+
+    spin_config = PeriodicSCFConfig(
+        spin=PeriodicCollinearSpinConfig(mode="fixed_magnetization", magnetization=0.0)
+    )
+    spin_term = periodic_dft(scf_config=spin_config)
+    assert (
+        model_contracts._periodic_dft(spin_term)["functional"]
+        == _PRODUCTION_SPIN_PBE_CONTRACT_ID
+    )
+    assert _PRODUCTION_SPIN_PBE_CONTRACT_ID == "production-spin-pbe-v2"
+
+    saved = simulation(spin_term).checkpoint()
+    resumed = Simulation.from_checkpoint(saved, force_terms=periodic_dft(scf_config=spin_config))
+    assert resumed.step == 0
+
+    # Simulate an older spin session checkpoint that stored the unpolarized PBE default.
+    orig_reader = model_contracts._periodic_dft
+
+    def legacy_spin_reader(term):
+        payload = orig_reader(term)
+        return {**payload, "functional": ProductionPBEExchangeCorrelation()}
+
+    with monkeypatch.context() as scoped:
+        scoped.setitem(
+            model_contracts._INPUTS,
+            "mlx_atomistic.bomd.PeriodicDFTForceTerm",
+            legacy_spin_reader,
+        )
+        legacy_saved = simulation(spin_term).checkpoint()
+
+    with pytest.raises(ValueError, match="force-term parameters"):
+        Simulation.from_checkpoint(legacy_saved, force_terms=periodic_dft(scf_config=spin_config))

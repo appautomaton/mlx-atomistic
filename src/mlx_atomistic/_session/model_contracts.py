@@ -55,6 +55,7 @@ def _periodic_dft(term: Any) -> dict[str, Any]:
     from mlx_atomistic.dft._periodic_artifact_contracts import _config_payload
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
     from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
+    from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 
     symbols, pseudos = term._symbols, term._pseudopotentials
     if symbols is not None:
@@ -66,6 +67,14 @@ def _periodic_dft(term: Any) -> dict[str, Any]:
     else:
         pseudos = [_pseudopotential(pseudo) for pseudo in pseudos]
     mesh, functional = term._kpoint_mesh, term._xc_functional
+    if functional is None:
+        functional_payload: Any = (
+            _PRODUCTION_SPIN_PBE_CONTRACT_ID
+            if term._scf_config.spin is not None
+            else ProductionPBEExchangeCorrelation()
+        )
+    else:
+        functional_payload = functional
     return {
         "pseudopotentials": pseudos,
         "symbols": symbols,
@@ -74,7 +83,7 @@ def _periodic_dft(term: Any) -> dict[str, Any]:
         "kpoints": [(k.vector, k.weight, k.coordinate_system) for k in mesh.points],
         "kpoint_symmetry": mesh.to_dict().get("point_group_symmetry"),
         "scf": _config_payload(term._scf_config),
-        "functional": ProductionPBEExchangeCorrelation() if functional is None else functional,
+        "functional": functional_payload,
         "bands": None if term._n_bands is None else int(term._n_bands),
         "electrons": None if term._electron_count is None else float(term._electron_count),
         "default_cell": None if term._default_cell is None else term._default_cell.matrix,

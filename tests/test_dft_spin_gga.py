@@ -280,3 +280,169 @@ def test_spin_pbe_polarized_steep_tail_and_empty_minority_channel_stay_finite():
     # Clamping before autodiff keeps the floored minority potential smooth and
     # negative rather than jumping discontinuously to zero.
     assert np.all(np.asarray(empty.down_potential) < 0.0)
+
+
+@pytest.mark.parametrize("minority", [1.0e-6, 5.1e-7, 4.9e-7, 2.0e-7])
+def test_spin_pbe_dilute_positive_minority_matches_pw92_oracle(minority):
+    """Positive above-floor minority densities must keep their derivative across 1 - 1e-5."""
+
+    grid = RealSpaceGrid((4, 4, 4), (4.0, 4.0, 4.0))
+    up_val = float(np.float32(0.1))
+    down_val = float(np.float32(minority))
+    functional = ProductionSpinPBEExchangeCorrelation()
+    result = functional.evaluate(
+        mx.full(grid.shape, up_val, dtype=mx.float32),
+        mx.full(grid.shape, down_val, dtype=mx.float32),
+        grid,
+    )
+    swapped = functional.evaluate(
+        mx.full(grid.shape, down_val, dtype=mx.float32),
+        mx.full(grid.shape, up_val, dtype=mx.float32),
+        grid,
+    )
+    mx.eval(result.total_energy, result.potentials, swapped.total_energy, swapped.potentials)
+
+    density = up_val + down_val
+    polarization = (up_val - down_val) / density
+    rs = (3.0 / (4.0 * np.pi * density)) ** (1.0 / 3.0)
+    ec, vc_up, vc_down = _qe_pw92_spin(rs, polarization)
+    cx = (3.0 / np.pi) ** (1.0 / 3.0)
+    ex = -0.375 * cx * ((2.0 * up_val) ** (4.0 / 3.0) + (2.0 * down_val) ** (4.0 / 3.0))
+    expected_energy = grid.volume * (ex + density * ec)
+    expected_up = -cx * (2.0 * up_val) ** (1.0 / 3.0) + vc_up
+    expected_down = -cx * (2.0 * down_val) ** (1.0 / 3.0) + vc_down
+
+    # QE PW92 oracle uses 6-digit rounded constants (~4e-6 Ha shift from exact PW92).
+    assert result.total_energy_float64() == pytest.approx(expected_energy, abs=3.0e-5)
+    np.testing.assert_allclose(np.asarray(result.up_potential), expected_up, atol=1.0e-5)
+    np.testing.assert_allclose(np.asarray(result.down_potential), expected_down, atol=1.0e-5)
+    np.testing.assert_allclose(result.down_potential, swapped.up_potential, atol=1.0e-6)
+    np.testing.assert_allclose(result.up_potential, swapped.down_potential, atol=1.0e-6)
+
+
+def test_spin_pbe_dilute_minority_is_continuous_across_former_clip():
+    """Verify no step discontinuity between 5.1e-7 and 4.9e-7 bohr^-3 minority densities."""
+
+    grid = RealSpaceGrid((4, 4, 4), (4.0, 4.0, 4.0))
+    up = mx.full(grid.shape, 0.1, dtype=mx.float32)
+    functional = ProductionSpinPBEExchangeCorrelation()
+    above = functional.evaluate(up, mx.full(grid.shape, 5.1e-7, dtype=mx.float32), grid)
+    below = functional.evaluate(up, mx.full(grid.shape, 4.9e-7, dtype=mx.float32), grid)
+    mx.eval(above.potentials, below.potentials)
+
+    jump = abs(float(above.down_potential[0, 0, 0]) - float(below.down_potential[0, 0, 0]))
+    assert jump < 2.0e-4
+
+
+@pytest.mark.gpu
+def test_spin_pbe_dilute_minority_and_controls_on_metal(monkeypatch):
+    """Verify production spin-PBE dilute minority and controls execute on real Metal."""
+
+    import mlx_atomistic.dft.spin_gga as spin_gga_module
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    previous_device = mx.default_device()
+    strict_cache_limit = 32 * 1024 * 1024
+    previous_cache_limit: int | None = None
+    try:
+        mx.set_default_device(mx.cpu)
+        cpu_grid = RealSpaceGrid((4, 4, 4), (4.0, 4.0, 4.0))
+        functional = ProductionSpinPBEExchangeCorrelation()
+        cpu_results = {}
+        for minority in (5.1e-7, 4.9e-7, 2.0e-7):
+            res = functional.evaluate(
+                mx.full(cpu_grid.shape, 0.1, dtype=mx.float32),
+                mx.full(cpu_grid.shape, minority, dtype=mx.float32),
+                cpu_grid,
+            )
+            mx.eval(res.total_energy, res.potentials)
+            cpu_results[minority] = (
+                res.total_energy_float64(),
+                np.asarray(res.potentials),
+            )
+
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+        gpu_grid = RealSpaceGrid((4, 4, 4), (4.0, 4.0, 4.0))
+
+        gpu_calls = 0
+        orig_energy_density = spin_gga_module._spin_pbe_energy_density
+
+        def _spy_energy_density(spin_density, grid):
+            nonlocal gpu_calls
+            assert mx.default_device().type == mx.DeviceType.gpu
+            assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+            gpu_calls += 1
+            return orig_energy_density(spin_density, grid)
+
+        monkeypatch.setattr(spin_gga_module, "_spin_pbe_energy_density", _spy_energy_density)
+        mx.reset_peak_memory()
+
+        for minority in (5.1e-7, 4.9e-7, 2.0e-7):
+            up_val = float(np.float32(0.1))
+            down_val = float(np.float32(minority))
+            gpu_res = functional.evaluate(
+                mx.full(gpu_grid.shape, up_val, dtype=mx.float32),
+                mx.full(gpu_grid.shape, down_val, dtype=mx.float32),
+                gpu_grid,
+            )
+            mx.eval(gpu_res.total_energy, gpu_res.potentials)
+            cpu_energy, cpu_potentials = cpu_results[minority]
+            assert gpu_res.total_energy_float64() == pytest.approx(cpu_energy, abs=1.0e-5)
+            np.testing.assert_allclose(
+                np.asarray(gpu_res.potentials),
+                cpu_potentials,
+                rtol=0.0,
+                atol=2.0e-6,
+            )
+
+            density = up_val + down_val
+            rs = (3.0 / (4.0 * np.pi * density)) ** (1.0 / 3.0)
+            _, vc_up, vc_down = _qe_pw92_spin(rs, (up_val - down_val) / density)
+            cx = (3.0 / np.pi) ** (1.0 / 3.0)
+            np.testing.assert_allclose(
+                np.asarray(gpu_res.up_potential),
+                -cx * (2.0 * up_val) ** (1.0 / 3.0) + vc_up,
+                atol=1.0e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(gpu_res.down_potential),
+                -cx * (2.0 * down_val) ** (1.0 / 3.0) + vc_down,
+                atol=1.0e-5,
+            )
+
+        # Equal-channel parity and steep-spike / empty-minority controls on Metal.
+        density = _density(gpu_grid)
+        unpolarized = ProductionPBEExchangeCorrelation().evaluate(density, gpu_grid)
+        equal = functional.evaluate(0.5 * density, 0.5 * density, gpu_grid)
+        spike_grid = RealSpaceGrid((8, 8, 8), (6.0, 6.0, 6.0))
+        spike_np = np.full(spike_grid.shape, 2.0e-7, dtype=np.float32)
+        spike_np[4, 4, 4] = 1.0e6
+        empty = functional.evaluate(
+            mx.array(spike_np), mx.zeros(spike_grid.shape, dtype=mx.float32), spike_grid
+        )
+        mx.eval(
+            unpolarized.total_energy,
+            unpolarized.potential,
+            equal.total_energy,
+            equal.potentials,
+            empty.total_energy,
+            empty.potentials,
+        )
+        assert gpu_calls == 5
+        assert float(equal.total_energy) == pytest.approx(float(unpolarized.total_energy), abs=2e-6)
+        np.testing.assert_allclose(equal.up_potential, unpolarized.potential, atol=2.0e-5)
+        np.testing.assert_allclose(equal.down_potential, unpolarized.potential, atol=2.0e-5)
+        assert np.isfinite(float(empty.total_energy))
+        assert np.all(np.isfinite(np.asarray(empty.potentials)))
+        assert np.all(np.asarray(empty.down_potential) < 0.0)
+        assert mx.get_active_memory() + mx.get_cache_memory() >= 0
+        restored_cache = mx.set_cache_limit(strict_cache_limit)
+        assert restored_cache == strict_cache_limit
+    finally:
+        if previous_cache_limit is not None:
+            mx.set_cache_limit(previous_cache_limit)
+        mx.set_default_device(previous_device)
