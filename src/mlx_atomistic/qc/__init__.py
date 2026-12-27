@@ -28,8 +28,10 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.counterpoise import (
         CounterpoiseGradientResult,
         CounterpoiseResult,
+        CounterpoiseTotalGradientResult,
         compute_counterpoise_gradient,
         compute_counterpoise_interaction,
+        compute_counterpoise_total_gradient,
     )
     from mlx_atomistic.qc.dispersion import (
         D3BJParams,
@@ -425,6 +427,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "CounterpoiseGradientResult",
     ),
     "CounterpoiseResult": ("mlx_atomistic.qc.counterpoise", "CounterpoiseResult"),
+    "CounterpoiseTotalGradientResult": (
+        "mlx_atomistic.qc.counterpoise",
+        "CounterpoiseTotalGradientResult",
+    ),
     "D3BJParams": ("mlx_atomistic.qc.dispersion", "D3BJParams"),
     "D3DispersionResult": ("mlx_atomistic.qc.dispersion", "D3DispersionResult"),
     "D3ForceTerm": ("mlx_atomistic.qc.dispersion", "D3ForceTerm"),
@@ -715,6 +721,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.counterpoise",
         "compute_counterpoise_interaction",
     ),
+    "compute_counterpoise_total_gradient": (
+        "mlx_atomistic.qc.counterpoise",
+        "compute_counterpoise_total_gradient",
+    ),
     "compute_cross_ao_overlap": (
         "mlx_atomistic.qc.state_tracking",
         "compute_cross_ao_overlap",
@@ -1002,6 +1012,7 @@ __all__ = [
     "ChromophoreModeSummary",
     "CounterpoiseGradientResult",
     "CounterpoiseResult",
+    "CounterpoiseTotalGradientResult",
     "D3BJParams",
     "D3DispersionResult",
     "D3ForceTerm",
@@ -1190,6 +1201,7 @@ __all__ = [
     "compute_cis_wavefunction_overlaps",
     "compute_counterpoise_gradient",
     "compute_counterpoise_interaction",
+    "compute_counterpoise_total_gradient",
     "compute_cross_ao_overlap",
     "compute_d3bj_dispersion",
     "compute_dipole_integrals",

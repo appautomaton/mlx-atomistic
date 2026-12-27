@@ -1,4 +1,4 @@
-"""Boys-Bernardi counterpoise interaction of two closed-shell fragments, with its gradient.
+"""Boys-Bernardi counterpoise energies and gradients of two closed-shell fragments.
 
 The fragments of a dimer borrow basis functions from each other, which lowers the dimer
 energy in a finite basis. Counterpoise (Boys and Bernardi, Mol. Phys. 1970, 19, 553)
@@ -7,7 +7,8 @@ cancels from the difference. A two-body D3(BJ) dispersion correction can be requ
 depends only on real atoms and has no counterpoise term.
 
 The gradient is a separate call. Every site of the dimer has a derivative in all three
-energies, because the borrowed functions and the grid move with their atoms.
+energies, because the borrowed functions and the grid move with their atoms. The total
+gradient also includes the derivatives of the fragments in their own bases.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from mlx_atomistic.qc._validation import (
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.dispersion import (
     D3BJParams,
+    D3DispersionResult,
     compute_d3bj_dispersion,
     resolve_d3bj_params,
 )
@@ -69,8 +71,10 @@ if TYPE_CHECKING:
 __all__ = [
     "CounterpoiseGradientResult",
     "CounterpoiseResult",
+    "CounterpoiseTotalGradientResult",
     "compute_counterpoise_gradient",
     "compute_counterpoise_interaction",
+    "compute_counterpoise_total_gradient",
 ]
 
 # Functionals without range separation for which `resolve_d3bj_params` has damping parameters.
@@ -225,6 +229,88 @@ class CounterpoiseGradientResult:
         return None if gradient is None else _read_only(-gradient)
 
 
+@dataclass(frozen=True)
+class CounterpoiseTotalGradientResult:
+    """Counterpoise total energy and derivatives at the current fragment geometries.
+
+    Energies are in Hartree. Gradients and forces are read-only float64 arrays in
+    Hartree/bohr, with the atoms of A first and then those of B.
+
+    Attributes:
+        interaction: Three electronic energies in the shared dimer basis, the basis
+            names and the Kohn-Sham model. The grid fingerprint belongs to the dimer.
+        own_basis_energies: Energies of A and B in their own bases and grids.
+        electronic_gradient: Gradient of the five-energy sum including nuclear
+            repulsion, before dispersion.
+        dispersion: Two-body D3(BJ) result for the real dimer, or ``None``.
+    """
+
+    interaction: CounterpoiseResult
+    own_basis_energies: tuple[float, float]
+    electronic_gradient: np.ndarray
+    dispersion: D3DispersionResult | None = None
+
+    def __post_init__(self) -> None:
+        from mlx_atomistic.qc.grad import _freeze_grad_array, _require_finite_real_scalar
+
+        if self.interaction.dispersion_interaction_energy is not None:
+            raise ValueError("the shared-basis interaction must exclude dispersion")
+        if len(self.own_basis_energies) != 2:
+            raise ValueError("own_basis_energies must contain one energy per fragment")
+        energies = tuple(
+            _require_finite_real_scalar(energy, "own_basis_energies")
+            for energy in self.own_basis_energies
+        )
+        n_atoms = sum(self.interaction.fragment_atom_counts)
+        gradient = _freeze_grad_array(self.electronic_gradient, n_atoms, "electronic_gradient")
+        if self.dispersion is not None and (
+            self.dispersion.gradient is None or self.dispersion.gradient.shape != gradient.shape
+        ):
+            raise ValueError("dispersion must include a gradient for every dimer atom")
+        object.__setattr__(self, "own_basis_energies", energies)
+        object.__setattr__(self, "electronic_gradient", gradient)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two results by exact value equality."""
+
+        if not isinstance(other, CounterpoiseTotalGradientResult):
+            return NotImplemented
+        return (
+            self.interaction == other.interaction
+            and self.own_basis_energies == other.own_basis_energies
+            and np.array_equal(self.electronic_gradient, other.electronic_gradient)
+            and self.dispersion == other.dispersion
+        )
+
+    @property
+    def electronic_energy(self) -> float:
+        """Return the five-energy sum before dispersion."""
+
+        return self.interaction.interaction_energy + sum(self.own_basis_energies)
+
+    @property
+    def total_energy(self) -> float:
+        """Return the counterpoise total energy including any dimer dispersion."""
+
+        if self.dispersion is None:
+            return self.electronic_energy
+        return self.electronic_energy + self.dispersion.energy
+
+    @property
+    def gradient(self) -> np.ndarray:
+        """Return the gradient of ``total_energy`` with respect to all nuclear positions."""
+
+        if self.dispersion is None:
+            return self.electronic_gradient
+        return _read_only(self.electronic_gradient + self.dispersion.gradient)
+
+    @property
+    def forces(self) -> np.ndarray:
+        """Return the negative of ``gradient``."""
+
+        return _read_only(-self.gradient)
+
+
 def _read_only(array: np.ndarray) -> np.ndarray:
     array.setflags(write=False)
     return array
@@ -245,6 +331,7 @@ class _Problem:
     dispersion_energy: float | None
     dispersion_gradient: np.ndarray | None
     c6_table_sha256: str | None
+    dimer_dispersion: D3DispersionResult | None
 
     def components(self) -> Iterator[tuple[MolecularSystem, int, str]]:
         """Yield the nuclei, first dimer site and label of the three calculations in order."""
@@ -357,7 +444,7 @@ def compute_counterpoise_interaction(
         grid=grid,
         cfg=RKSConfig() if config is None else config,
         dispersion=dispersion,
-        with_gradient=False,
+        gradient=None,
     )
     integrals = build_ri_integrals(
         problem.dimer,
@@ -394,9 +481,8 @@ def compute_counterpoise_gradient(
     weights still move with them. Leaving out these rows gives a wrong interaction force.
 
     The result is the derivative of ``E(AB) - E(A) - E(B)`` at the given geometries. It gives
-    the forces between fragments of fixed shape. It is not the gradient for relaxing the
-    complex, which also needs each fragment in its own basis, and it is no force term for
-    dynamics.
+    the forces between fragments of fixed shape. For a flexible complex, use
+    `compute_counterpoise_total_gradient` to include each fragment in its own basis.
 
     Args:
         fragment_a: First closed-shell fragment, with its own charge. A `MolecularSystem`
@@ -431,7 +517,6 @@ def compute_counterpoise_gradient(
         MemoryError: If the calculation does not fit the shared memory budget.
     """
 
-    tight = RKSConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
     problem = _prepare(
         fragment_a,
         fragment_b,
@@ -439,10 +524,107 @@ def compute_counterpoise_gradient(
         functional=functional,
         aux_basis=aux_basis,
         grid=grid,
-        cfg=tight if config is None else config,
+        cfg=_gradient_config(config),
         dispersion=dispersion,
-        with_gradient=True,
+        gradient="interaction",
     )
+    return _shared_basis_gradient(problem)
+
+
+def compute_counterpoise_total_gradient(
+    fragment_a: MolecularSystem,
+    fragment_b: MolecularSystem,
+    basis: str,
+    *,
+    functional: str | FunctionalSpec | None = None,
+    aux_basis: str | None = None,
+    config: RKSConfig | None = None,
+    dispersion: Literal["d3bj"] | None = None,
+) -> CounterpoiseTotalGradientResult:
+    """Compute the total energy and gradient of a flexible dimer with counterpoise.
+
+    The electronic energy is ``E_AB[AB] - E_A[AB] - E_B[AB] + E_A[A] + E_B[B]``.
+    Brackets identify the centers of the orbital basis, auxiliary basis and grid.
+    All five calculations use the current nuclear positions. The shared-basis
+    derivatives include moving ghost functions and grid weights. A binding energy
+    would also require a choice of separated reference states.
+
+    Args:
+        fragment_a: First closed-shell fragment, with its own charge.
+        fragment_b: Second closed-shell fragment in the same coordinate frame.
+        basis: Bundled orbital basis name, used for the dimer and both fragments.
+        functional: Functional name or parameters without range separation. Defaults
+            to ``config.functional``, or PBE when the config is omitted.
+        aux_basis: Bundled auxiliary basis name. Defaults to the paired JK fit.
+        config: RKS settings including the grid level for all three atom sets. Runs
+            on CPU in float64. Omit for energy, density and orbital gradient
+            tolerances of 1e-12, 1e-10 and 1e-10 respectively.
+        dispersion: ``"d3bj"`` adds the ordinary two-body D3(BJ) energy and gradient
+            of the real dimer once. The default is no dispersion.
+
+    Returns:
+        Total energy in Hartree and its gradient and forces in Hartree/bohr,
+        with atoms of A followed by atoms of B.
+
+    Raises:
+        ValueError: If the model or fragments are unsupported, a basis is not a
+            bundled name, or any SCF calculation fails to converge.
+        MemoryError: If a calculation exceeds the shared memory budget.
+    """
+
+    from mlx_atomistic.qc.mol_ks_grad import run_rks_gradient
+
+    if not isinstance(basis, str) or (aux_basis is not None and not isinstance(aux_basis, str)):
+        raise ValueError("counterpoise total gradients require bundled basis and aux_basis names")
+    problem = _prepare(
+        fragment_a,
+        fragment_b,
+        basis,
+        functional=functional,
+        aux_basis=aux_basis,
+        grid=None,
+        cfg=_gradient_config(config),
+        dispersion=dispersion,
+        gradient="total",
+    )
+    interaction = _shared_basis_gradient(problem)
+    spec, cfg, d3 = problem.spec, problem.config, problem.dimer_dispersion
+    del problem  # Release the dimer grid and bases before building either smaller problem.
+    gradient = interaction.interaction_gradient.copy()
+    energies = []
+    start = 0
+    for label, fragment in (("A", fragment_a), ("B", fragment_b)):
+        try:
+            own = run_rks_gradient(
+                fragment,
+                basis,
+                functional=spec,
+                aux_basis=aux_basis,
+                rks_config=cfg,
+                backend="cpu",
+                eri_backend="cpu",
+                eri_precision="fp64",
+            )
+        except ValueError as err:
+            raise ValueError(f"fragment {label} in its own basis: {err}") from err
+        gradient[start : start + fragment.n_atoms] += own.gradient
+        start += fragment.n_atoms
+        energies.append(own.total_energy)
+        del own
+    return CounterpoiseTotalGradientResult(
+        interaction.energies, (energies[0], energies[1]), gradient, d3
+    )
+
+
+def _gradient_config(config: RKSConfig | None) -> RKSConfig:
+    if config is not None:
+        return config
+    return RKSConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+
+
+def _shared_basis_gradient(problem: _Problem) -> CounterpoiseGradientResult:
+    """Differentiate all three energies in the dimer basis and release the RI factors."""
+
     integrals, ri = _build_shared_ri(problem)
     energies, gradients, models = [], [], []
     ranks: set[int] = set()
@@ -473,7 +655,7 @@ def _prepare(
     grid: MolecularGrid | None,
     cfg: RKSConfig,
     dispersion: Literal["d3bj"] | None,
-    with_gradient: bool,
+    gradient: Literal["interaction", "total"] | None,
 ) -> _Problem:
     """Check all inputs, evaluate the dispersion part and build the dimer, bases and grid."""
 
@@ -507,6 +689,7 @@ def _prepare(
         raise ValueError(msg)
     cfg = replace(cfg, backend="cpu")
 
+    with_gradient = gradient is not None
     n_atoms = fragment_a.n_atoms + fragment_b.n_atoms
     workspace = _dimer_workspace_bytes(n_atoms)
     if d3bj_params is not None:
@@ -522,12 +705,20 @@ def _prepare(
     # Dispersion comes first, so an unsupported element stops the calculation early and the
     # pair arrays are gone before the integrals are allocated.
     dispersion_energy = dispersion_gradient = c6_table_sha256 = None
+    dimer_dispersion = None
     if d3bj_params is not None:
-        dispersion_energy, dispersion_gradient, c6_table_sha256 = _d3bj_interaction(
-            dimer, fragment_a, fragment_b, d3bj_params, with_gradient
-        )
+        if gradient == "total":
+            dimer_dispersion = compute_d3bj_dispersion(dimer, params=d3bj_params)
+            # The shared-basis interaction stays electronic for the five-energy sum.
+            d3bj_params = None
+        else:
+            dispersion_energy, dispersion_gradient, c6_table_sha256 = _d3bj_interaction(
+                dimer, fragment_a, fragment_b, d3bj_params, with_gradient
+            )
 
     orbital_basis, scf_aux_basis = _resolve_bases_for_driver(dimer, basis, aux_basis, None)
+    if gradient == "total" and (orbital_basis.role != "orbital" or scf_aux_basis.role == "orbital"):
+        raise ValueError("basis must be an orbital basis and aux_basis an auxiliary basis")
     if grid is None:
         grid = build_molecular_grid(dimer, level=cfg.grid_level)
     elif isinstance(grid, MolecularGrid):
@@ -550,6 +741,7 @@ def _prepare(
         dispersion_energy=dispersion_energy,
         dispersion_gradient=dispersion_gradient,
         c6_table_sha256=c6_table_sha256,
+        dimer_dispersion=dimer_dispersion,
     )
 
 
