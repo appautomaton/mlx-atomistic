@@ -11,30 +11,54 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._session import model_contracts as session_model_contracts
 from mlx_atomistic.dft import (
+    GammaCenteredGrid,
     GTHProjectorChannel,
     KPoint,
     KPointMesh,
+    LDAExchangeCorrelation,
     PeriodicCollinearSpinConfig,
     PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicFermiDiracSmearing,
+    PeriodicKohnShamOperator,
     PeriodicSCFConfig,
     PeriodicSCFContinuation,
+    ProductionPBEExchangeCorrelation,
     PseudopotentialData,
     PseudopotentialFormat,
+    evaluate_periodic_phonon_sample,
+    optimize_periodic_cell,
+    optimize_periodic_geometry,
+    periodic_scf_calculation_contract,
+    periodic_scf_forces,
+    periodic_upf,
+    plan_periodic_phonon_displacements,
     publish_periodic_scf_checkpoint,
     run_periodic_scf,
+    run_periodic_scf_checkpointed,
 )
+from mlx_atomistic.dft import _periodic_artifact_contracts as artifact_contracts
 from mlx_atomistic.dft import _periodic_checkpoint_codec as checkpoint_codec
+from mlx_atomistic.dft import _periodic_checkpoint_runner as checkpoint_runner
 from mlx_atomistic.dft import _periodic_resume as periodic_resume
 from mlx_atomistic.dft import _periodic_state as periodic_state
 from mlx_atomistic.dft import periodic_scf as periodic_scf_module
 from mlx_atomistic.dft._periodic_scf_engine import _run_periodic_scf_controlled
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.grids import RealSpaceGrid
+from mlx_atomistic.dft.kpoints import (
+    cubic_reciprocal_symmetry_operations,
+    reduce_kpoint_mesh_by_symmetry,
+)
 from mlx_atomistic.dft.mixing import LinearMixer
 from mlx_atomistic.dft.xc import _float64_grid_integral
+from tests.test_dft_upf_nlcc_scf import (
+    _asymmetric_triclinic_case,
+    _build_smooth_upf,
+    _tight_scf_config,
+)
 
 
 def _problem():
@@ -469,4 +493,449 @@ def test_restore_density_and_spin_moment_match_scf_reduction_precision_metal(mon
         assert resumed.total_energy == pytest.approx(baseline.total_energy, abs=2e-6, rel=0.0)
         np.testing.assert_allclose(resumed.density, baseline.density, atol=2e-6, rtol=0.0)
     finally:
+        mx.set_default_device(previous_device)
+
+
+@pytest.fixture(scope="module")
+def nlcc_ram_case(tmp_path_factory):
+    """Build one mixed NLCC + plain UPF fixture and a CPU paused handle."""
+
+    root = tmp_path_factory.mktemp("nlcc_ram")
+    base_sys, p_nlcc = _asymmetric_triclinic_case(
+        root, nlcc_amplitude=0.25, grid_shape=(12, 12, 12), name="ram_nlcc.upf"
+    )
+    p_plain = _build_smooth_upf(root / "ram_plain.upf", nlcc_amplitude=None)
+    p_changed_val = _build_smooth_upf(
+        root / "ram_nlcc_val.upf", nlcc_amplitude=0.33, element=p_nlcc.element
+    )
+    p_us = _build_smooth_upf(
+        root / "ram_nlcc_us.upf",
+        nlcc_amplitude=0.25,
+        is_ultrasoft="T",
+        pseudo_type="US",
+    )
+    assert p_nlcc.core_charge_grid is not None
+    assert p_nlcc.local_grid is not None
+    assert p_nlcc.core_charge_grid.integration_weights is not None
+    mutated_weights = np.array(p_nlcc.core_charge_grid.integration_weights, dtype=np.float64)
+    mutated_weights[10] *= 1.01
+    p_changed_wt = replace(
+        p_nlcc,
+        local_grid=replace(p_nlcc.local_grid, integration_weights=mutated_weights),
+        core_charge_grid=replace(p_nlcc.core_charge_grid, integration_weights=mutated_weights),
+        nonlocal_projectors=tuple(
+            replace(
+                proj,
+                radial_grid=(
+                    None
+                    if proj.radial_grid is None
+                    else replace(proj.radial_grid, integration_weights=mutated_weights)
+                ),
+            )
+            for proj in p_nlcc.nonlocal_projectors
+        ),
+    )
+    assert p_changed_wt.periodic_upf_nlcc_compatible is True
+
+    mixed_sys = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_nlcc, p_plain),
+    )
+    plain_sys = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_plain, p_plain),
+    )
+    call_kwargs = {
+        "system": mixed_sys,
+        "cutoff_hartree": 5.0,
+        "kpoint_mesh": GammaCenteredGrid((1, 1, 1)),
+        "config": _tight_scf_config(),
+    }
+    previous_device = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        paused = run_periodic_scf(**call_kwargs, pause_after_iteration=1)
+    finally:
+        mx.set_default_device(previous_device)
+    assert paused.continuation is not None
+    return {
+        "mixed_sys": mixed_sys,
+        "plain_sys": plain_sys,
+        "p_nlcc": p_nlcc,
+        "p_plain": p_plain,
+        "p_changed_val": p_changed_val,
+        "p_changed_wt": p_changed_wt,
+        "p_us": p_us,
+        "call_kwargs": call_kwargs,
+        "paused": paused,
+    }
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_nlcc_mixed_ram_continuation_parity(nlcc_ram_case, monkeypatch):
+    """Verify mixed NLCC pause/continue parity, single setup core build, and force reuse."""
+
+    assert mx.default_device().type == mx.DeviceType.cpu
+    mixed_sys = nlcc_ram_case["mixed_sys"]
+    call_kwargs = nlcc_ram_case["call_kwargs"]
+
+    baseline = run_periodic_scf(**call_kwargs)
+    assert baseline.converged and baseline.iterations >= 4
+    forces_base = periodic_scf_forces(mixed_sys, baseline)
+
+    events: list[str] = []
+    orig_density_build = periodic_upf._upf_core_charge_density_grid_impl
+    orig_radial = periodic_upf._upf_core_charge_radial_transform
+
+    def _record_event(event: dict[str, object]) -> None:
+        if event["event"] == "scf_iteration" and event["status"] == "started":
+            events.append(f"iter:{event['iteration']}")
+
+    def _spy_density(*args, **kwargs):
+        events.append("core_build")
+        return orig_density_build(*args, **kwargs)
+
+    def _spy_radial(*args, **kwargs):
+        events.append("core_radial")
+        return orig_radial(*args, **kwargs)
+
+    monkeypatch.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _spy_density)
+    monkeypatch.setattr(periodic_upf, "_upf_core_charge_radial_transform", _spy_radial)
+
+    split = run_periodic_scf(
+        **call_kwargs,
+        pause_after_iteration=2,
+        observer=RuntimeObserver(callback=_record_event),
+    )
+    handle = split.continuation
+    assert isinstance(handle, PeriodicSCFContinuation)
+    assert split.status == split.numerical_status == "paused"
+    assert split.iterations == handle.completed_iteration == 2
+    first_iter_idx = events.index("iter:1")
+    assert events[:first_iter_idx].count("core_build") == 1
+    assert events[:first_iter_idx].count("core_radial") == 1
+    assert "core_build" not in events[first_iter_idx:]
+    assert "core_radial" not in events[first_iter_idx:]
+
+    # Core charge never enters saved valence density or DIIS mixer history.
+    saved_state = handle._state
+    for stored_rho in (saved_state.density, *saved_state.mixer_state.densities):
+        assert _float64_grid_integral(stored_rho, mixed_sys.grid.dv) == pytest.approx(
+            mixed_sys.electron_count, abs=1.0e-4
+        )
+
+    split.density[...] = 0
+    split.history[-1]["total_energy_hartree"] = 0.0
+    events.clear()
+    resumed = run_periodic_scf(
+        **call_kwargs,
+        continue_from=handle,
+        observer=RuntimeObserver(callback=_record_event),
+    )
+    assert resumed.converged and resumed.continuation is None
+    assert resumed.lineage == (handle.provenance_id,)
+    assert resumed.iterations == baseline.iterations
+    first_resumed_idx = events.index("iter:3")
+    assert [int(e.split(":")[1]) for e in events if e.startswith("iter:")][0] == 3
+    assert events[:first_resumed_idx].count("core_build") == 1
+    assert events[:first_resumed_idx].count("core_radial") == 1
+    assert "core_build" not in events[first_resumed_idx:]
+    assert "core_radial" not in events[first_resumed_idx:]
+
+    assert resumed.total_energy == pytest.approx(baseline.total_energy, abs=2.0e-6, rel=0.0)
+    assert resumed.density_residual == pytest.approx(baseline.density_residual, abs=2.0e-6, rel=0.0)
+    assert resumed.electron_count == pytest.approx(mixed_sys.electron_count, abs=1.0e-4)
+    np.testing.assert_allclose(resumed.density, baseline.density, atol=2.0e-6, rtol=0.0)
+    for row_r, row_b in zip(resumed.history, baseline.history, strict=True):
+        for key, expected in row_b.items():
+            if isinstance(expected, float):
+                assert row_r[key] == pytest.approx(expected, abs=2.0e-6, rel=0.0), key
+            else:
+                assert row_r[key] == expected, key
+
+    events.clear()
+    monkeypatch.setattr(periodic_scf_module, "run_periodic_scf", _unexpected)
+    forces_resumed = periodic_scf_forces(mixed_sys, resumed)
+    assert "core_build" not in events
+    assert forces_resumed.nlcc is not None
+    np.testing.assert_allclose(
+        np.asarray(forces_resumed.forces, dtype=np.float64),
+        np.asarray(forces_base.forces, dtype=np.float64),
+        atol=2.0e-5,
+        rtol=0.0,
+    )
+    assert float(np.max(np.abs(np.asarray(forces_resumed.nlcc)[0]))) > 1.0e-3
+    np.testing.assert_array_equal(
+        np.asarray(forces_resumed.nlcc)[1], np.zeros(3, dtype=np.float32)
+    )
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_nlcc_mixed_ram_continuation_budget_and_identity(nlcc_ram_case, monkeypatch):
+    """Verify non-NLCC contract invariance, byte ceiling, NLCC identity, and tamper refusal."""
+
+    assert mx.default_device().type == mx.DeviceType.cpu
+    mixed_sys = nlcc_ram_case["mixed_sys"]
+    plain_sys = nlcc_ram_case["plain_sys"]
+    p_plain = nlcc_ram_case["p_plain"]
+    call_kwargs = nlcc_ram_case["call_kwargs"]
+    paused = nlcc_ram_case["paused"]
+    handle = paused.continuation
+
+    # Existing non-NLCC contracts and fingerprints stay byte-identical.
+    for kwargs in (_problem(), call_kwargs | {"system": plain_sys}):
+        c_pub = periodic_scf_calculation_contract(**kwargs)
+        c_ram = artifact_contracts._periodic_scf_calculation_contract(
+            **kwargs, allow_in_process_nlcc=True
+        )
+        assert c_ram == c_pub
+        assert artifact_contracts._calculation_fingerprint(
+            c_ram
+        ) == artifact_contracts._calculation_fingerprint(c_pub)
+
+    # Byte ceiling rejects before copying continuation arrays.
+    (owner,) = paused.owned_kpoints
+    required_bytes = (
+        paused.density.nbytes
+        + sum(arr.nbytes for arr in handle._state.mixer_state.densities)
+        + sum(arr.nbytes for arr in handle._state.mixer_state.residuals)
+        + 8 * owner.eigen.eigenvalues.size * owner.basis.active_count
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(periodic_resume, "_owned_device_copy", _unexpected)
+        with pytest.raises(MemoryError, match=f"requires {required_bytes} array bytes"):
+            run_periodic_scf(
+                **call_kwargs,
+                pause_after_iteration=1,
+                continuation_max_array_bytes=required_bytes - 1,
+            )
+
+    # Core-value, integration-weight, and physical-input changes reject before solver entry.
+    def _with_first_pseudo(pseudo):
+        return PeriodicDFTSystem(
+            mixed_sys.grid.cell,
+            mixed_sys.grid.shape,
+            mixed_sys.positions,
+            pseudopotentials=(pseudo, p_plain),
+        )
+
+    moved_sys = mixed_sys.with_positions(
+        mixed_sys.positions + np.array([[0.05, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(periodic_scf_module, "_run_periodic_scf_controlled", _unexpected)
+        for override in (
+            {"system": _with_first_pseudo(nlcc_ram_case["p_changed_val"])},
+            {"system": _with_first_pseudo(nlcc_ram_case["p_changed_wt"])},
+            {"system": moved_sys},
+            {"cutoff_hartree": call_kwargs["cutoff_hartree"] + 0.2},
+        ):
+            with pytest.raises(ValueError, match="calculation identity"):
+                run_periodic_scf(**(call_kwargs | override), continue_from=handle)
+
+    # Tampered handle fails during restore before starting any SCF iteration.
+    bad_state = replace(handle._state, density=handle._state.density * 2.0)
+    bad_handle = PeriodicSCFContinuation._capture(bad_state, handle.calculation_fingerprint)
+    started: list[int] = []
+    with pytest.raises(ValueError, match="misnormalized"):
+        run_periodic_scf(
+            **call_kwargs,
+            continue_from=bad_handle,
+            observer=RuntimeObserver(
+                callback=lambda ev: (
+                    started.append(int(ev["iteration"]))
+                    if ev["event"] == "scf_iteration" and ev["status"] == "started"
+                    else None
+                )
+            ),
+        )
+    assert started == []
+
+
+def test_nlcc_mixed_ram_continuation_unavailable_routes(nlcc_ram_case, tmp_path, monkeypatch):
+    """Verify durable checkpoints, outer callers, and unsupported physics stay closed for NLCC."""
+
+    mixed_sys = nlcc_ram_case["mixed_sys"]
+    p_nlcc = nlcc_ram_case["p_nlcc"]
+    p_plain = nlcc_ram_case["p_plain"]
+    call_kwargs = nlcc_ram_case["call_kwargs"]
+    paused = nlcc_ram_case["paused"]
+    handle = paused.continuation
+    cfg = call_kwargs["config"]
+    opt_kwargs = {
+        "cutoff_hartree": call_kwargs["cutoff_hartree"],
+        "kpoint_mesh": call_kwargs["kpoint_mesh"],
+    }
+
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        periodic_scf_calculation_contract(**call_kwargs)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        session_model_contracts._pseudopotential(p_nlcc)
+    with pytest.raises(ValueError, match="not eligible"):
+        publish_periodic_scf_checkpoint("unused", paused, **call_kwargs, execution_context={})
+    with monkeypatch.context() as scoped:
+        scoped.setattr(checkpoint_runner, "_coerce_identity", lambda _ctx: object())
+        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+            run_periodic_scf_checkpointed(
+                **call_kwargs,
+                execution_context={},
+                checkpoint_to=tmp_path / "ckpt",
+                checkpoint_iteration=1,
+            )
+    with pytest.raises(ValueError, match="does not support durable checkpoints"):
+        _run_periodic_scf_controlled(
+            **call_kwargs, checkpoint_iteration=1, checkpoint_callback=lambda _s: True
+        )
+    with pytest.raises(ValueError, match="does not support durable checkpoints"):
+        _run_periodic_scf_controlled(**call_kwargs, resume_state=handle._state)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_geometry(mixed_sys, **opt_kwargs)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_cell(mixed_sys, **opt_kwargs)
+    phonon_plan = plan_periodic_phonon_displacements(mixed_sys)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        evaluate_periodic_phonon_sample(mixed_sys, phonon_plan, 0, **opt_kwargs)
+
+    reduced_mesh = reduce_kpoint_mesh_by_symmetry(
+        GammaCenteredGrid((1, 1, 1)),
+        cubic_reciprocal_symmetry_operations(),
+    )
+    us_sys = PeriodicDFTSystem(
+        mixed_sys.grid.cell,
+        mixed_sys.grid.shape,
+        mixed_sys.positions,
+        pseudopotentials=(nlcc_ram_case["p_us"], p_plain),
+    )
+    gth_sys = PeriodicDFTSystem(
+        mixed_sys.grid.cell,
+        mixed_sys.grid.shape,
+        mixed_sys.positions,
+        pseudopotentials=(p_nlcc, _problem()["system"].pseudopotentials[0]),
+    )
+    for override, match in (
+        (
+            {"config": replace(cfg, spin=PeriodicCollinearSpinConfig(magnetization=0.0))},
+            "spin-unpolarized",
+        ),
+        (
+            {
+                "n_bands": 3,
+                "config": replace(cfg, smearing=PeriodicFermiDiracSmearing(width_hartree=0.01)),
+            },
+            "fixed occupations",
+        ),
+        ({"xc_functional": LDAExchangeCorrelation()}, "ProductionPBEExchangeCorrelation only"),
+        ({"kpoint_mesh": reduced_mesh}, "point-group-reduced"),
+        ({"system": us_sys}, "scalar norm-conserving"),
+        ({"system": gth_sys}, "one pseudopotential format per system"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            run_periodic_scf(**(call_kwargs | override), pause_after_iteration=1)
+
+
+@pytest.mark.gpu
+@pytest.mark.usefixtures("forbid_persistence")
+def test_nlcc_mixed_ram_continuation_metal_parity_and_limits(nlcc_ram_case, monkeypatch):
+    """Verify mixed NLCC RAM pause/continue on real Metal with active+cache and limit restore."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    mixed_sys = nlcc_ram_case["mixed_sys"]
+    call_kwargs = nlcc_ram_case["call_kwargs"]
+    cpu_handle = nlcc_ram_case["paused"].continuation
+    previous_device = mx.default_device()
+    strict_cache_limit = 32 * 1024 * 1024
+    previous_cache_limit: int | None = None
+    try:
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+
+        with pytest.raises(ValueError, match="calculation identity"):
+            run_periodic_scf(**call_kwargs, continue_from=cpu_handle)
+
+        baseline = run_periodic_scf(**call_kwargs)
+        assert baseline.converged
+        forces_base = periodic_scf_forces(mixed_sys, baseline)
+
+        xc_gpu = 0
+        hpsi_gpu = 0
+        core_builds = 0
+        orig_xc = ProductionPBEExchangeCorrelation.evaluate
+        orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
+        orig_core = periodic_upf._upf_core_charge_density_grid_impl
+
+        def _spy_xc(self, density, grid, *args, **kwargs):
+            nonlocal xc_gpu
+            assert mx.default_device().type == mx.DeviceType.gpu
+            assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+            current_cache = mx.set_cache_limit(strict_cache_limit)
+            mx.set_cache_limit(current_cache)
+            assert current_cache <= strict_cache_limit
+            xc_gpu += 1
+            return orig_xc(self, density, grid, *args, **kwargs)
+
+        def _spy_hpsi(*args, **kwargs):
+            nonlocal hpsi_gpu
+            assert mx.default_device().type == mx.DeviceType.gpu
+            assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+            hpsi_gpu += 1
+            return orig_hpsi(*args, **kwargs)
+
+        def _spy_core(*args, **kwargs):
+            nonlocal core_builds
+            core_builds += 1
+            return orig_core(*args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", _spy_xc)
+            scoped.setattr(
+                PeriodicKohnShamOperator,
+                "_apply_compact_batch",
+                staticmethod(_spy_hpsi),
+            )
+            scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _spy_core)
+
+            mx.reset_peak_memory()
+            paused = run_periodic_scf(**call_kwargs, pause_after_iteration=2)
+            assert paused.continuation is not None and paused.iterations == 2
+            assert core_builds == 1
+
+            resumed = run_periodic_scf(**call_kwargs, continue_from=paused.continuation)
+            peak_bytes = mx.get_peak_memory()
+            live_plus_cache = mx.get_active_memory() + mx.get_cache_memory()
+            assert resumed.converged and resumed.continuation is None
+            assert resumed.iterations == baseline.iterations
+            assert core_builds == 2
+            assert xc_gpu >= baseline.iterations
+            assert hpsi_gpu >= baseline.iterations
+            assert peak_bytes > 0 and live_plus_cache > 0
+
+            scoped.setattr(periodic_scf_module, "run_periodic_scf", _unexpected)
+            forces_resumed = periodic_scf_forces(mixed_sys, resumed)
+            assert core_builds == 2
+
+            restored_cache = mx.set_cache_limit(strict_cache_limit)
+            assert restored_cache == strict_cache_limit
+
+        assert resumed.total_energy == pytest.approx(baseline.total_energy, abs=5.0e-6, rel=0.0)
+        assert resumed.density_residual == pytest.approx(
+            baseline.density_residual, abs=5.0e-6, rel=0.0
+        )
+        np.testing.assert_allclose(resumed.density, baseline.density, atol=5.0e-6, rtol=0.0)
+        np.testing.assert_allclose(
+            np.asarray(forces_resumed.forces, dtype=np.float64),
+            np.asarray(forces_base.forces, dtype=np.float64),
+            atol=5.0e-5,
+            rtol=0.0,
+        )
+        assert forces_resumed.provenance["nlcc_xc_device"] == "gpu"
+    finally:
+        if previous_cache_limit is not None:
+            mx.set_cache_limit(previous_cache_limit)
         mx.set_default_device(previous_device)

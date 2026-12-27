@@ -98,8 +98,9 @@ def run_periodic_scf(
         system: Periodic GTH or scalar norm-conserving UPF system. Scalar
             norm-conserving UPF inputs with nonlinear core correction are
             supported on CPU or Metal for spin-unpolarized fixed-occupation
-            `ProductionPBEExchangeCorrelation` calculations without
-            point-group-reduced k-point meshes, pause continuation, or
+            `ProductionPBEExchangeCorrelation` calculations (including
+            same-process pause continuation via ``pause_after_iteration`` and
+            ``continue_from``) without point-group-reduced k-point meshes or
             durable checkpoints.
         cutoff_hartree: Kinetic cutoff in Hartree.
         kpoint_mesh: Weighted reduced-coordinate k-point mesh.
@@ -155,7 +156,7 @@ def run_periodic_scf(
     if pause_after_iteration is not None or continue_from is not None:
         from mlx_atomistic.dft._periodic_artifact_contracts import (
             _calculation_fingerprint,
-            periodic_scf_calculation_contract,
+            _periodic_scf_calculation_contract,
         )
 
         config = PeriodicSCFConfig() if config is None else config
@@ -181,13 +182,14 @@ def run_periodic_scf(
                 raise ValueError(msg)
 
         def calculation_fingerprint() -> str:
-            calculation = periodic_scf_calculation_contract(
+            calculation = _periodic_scf_calculation_contract(
                 system,
                 cutoff_hartree=cutoff_hartree,
                 kpoint_mesh=kpoint_mesh,
                 n_bands=n_bands,
                 config=config,
                 xc_functional=xc_functional,
+                allow_in_process_nlcc=True,
             )
             return _calculation_fingerprint(calculation)
 
@@ -221,6 +223,7 @@ def run_periodic_scf(
         observer=observer,
         resume_state=resume_state,
         pause=pause,
+        allow_in_process_resume=continue_from is not None,
     )
     return result if captured is None else replace(result, continuation=captured)
 

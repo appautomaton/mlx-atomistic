@@ -19,6 +19,9 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSCFConfig,
     _eigensolve_provenance,
 )
+from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _validate_periodic_upf_nlcc_execution,
+)
 from mlx_atomistic.dft._pseudopotential_identity import (
     _pseudopotential_fingerprint,
 )
@@ -406,6 +409,8 @@ def _validate_initialization_binding(
 
 def _single_pseudopotential_payload(
     pseudo: PseudopotentialData,
+    *,
+    allow_nlcc: bool = False,
 ) -> dict[str, object]:
     """Return one canonical periodic pseudopotential payload."""
 
@@ -428,7 +433,10 @@ def _single_pseudopotential_payload(
                 for channel in pseudo.gth_channels
             ],
         }
-    if not pseudo.periodic_upf_compatible:
+    compatible = pseudo.periodic_upf_compatible or (
+        allow_nlcc and pseudo.periodic_upf_nlcc_compatible
+    )
+    if not compatible:
         raise ValueError(
             "periodic SCF checkpoints require executable scalar norm-conserving UPF"
         )
@@ -464,14 +472,18 @@ def _single_pseudopotential_payload(
     }
 
 
-def _pseudopotential_payload(system: PeriodicDFTSystem) -> dict[str, object]:
+def _pseudopotential_payload(
+    system: PeriodicDFTSystem,
+    *,
+    allow_nlcc: bool = False,
+) -> dict[str, object]:
     """Return a deduplicated species table and ordered per-ion assignments."""
 
     species: list[dict[str, object]] = []
     species_by_payload: dict[bytes, int] = {}
     atom_species: list[int] = []
     for pseudo in system.pseudopotentials:
-        payload = _single_pseudopotential_payload(pseudo)
+        payload = _single_pseudopotential_payload(pseudo, allow_nlcc=allow_nlcc)
         identity = canonical_json_bytes(payload)
         species_index = species_by_payload.get(identity)
         if species_index is None:
@@ -510,7 +522,7 @@ def _upgrade_legacy_calculation_contract(
     return upgraded
 
 
-def periodic_scf_calculation_contract(
+def _periodic_scf_calculation_contract(
     system: PeriodicDFTSystem,
     *,
     cutoff_hartree: float,
@@ -518,31 +530,22 @@ def periodic_scf_calculation_contract(
     n_bands: int | None = None,
     config: PeriodicSCFConfig | None = None,
     xc_functional: ExchangeCorrelationFunctional | None = None,
+    allow_in_process_nlcc: bool = False,
 ) -> dict[str, object]:
-    """Build the path-independent calculation contract used by checkpoints.
-
-    Args:
-        system: Periodic system with an executable pseudopotential format.
-        cutoff_hartree: Plane-wave kinetic cutoff in Hartree.
-        kpoint_mesh: Weighted reduced-coordinate k-point mesh.
-        n_bands: Computed band count. Fixed occupations default to half the
-            electron count; smearing requires additional empty bands.
-        config: SCF controls. Defaults to ``PeriodicSCFConfig``.
-        xc_functional: Exchange-correlation functional. Only the deterministic
-            production PBE path is checkpointable.
-
-    Returns:
-        Canonical JSON-compatible calculation settings and physics identity.
-
-    Raises:
-        ValueError: If a custom exchange-correlation implementation lacks the
-            stable production-PBE identity.
-    """
-
     from mlx_atomistic.dft._periodic_scf_engine import _default_periodic_band_count
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 
     scf_config = PeriodicSCFConfig() if config is None else config
+    if allow_in_process_nlcc:
+        _validate_periodic_upf_nlcc_execution(
+            system.pseudopotentials,
+            spin=scf_config.spin,
+            smearing=scf_config.smearing,
+            xc_functional=xc_functional,
+            hpsi_precision=scf_config.hpsi_precision,
+            point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
+            allow_gpu=True,
+        )
     bands = (
         _default_periodic_band_count(system, scf_config)
         if n_bands is None
@@ -572,7 +575,10 @@ def periodic_scf_calculation_contract(
             "grid_shape": list(system.grid.shape),
             "positions_bohr": np.asarray(system.positions, dtype=np.float64).tolist(),
             "electron_count": system.electron_count,
-            "pseudopotentials": _pseudopotential_payload(system),
+            "pseudopotentials": _pseudopotential_payload(
+                system,
+                allow_nlcc=allow_in_process_nlcc,
+            ),
         },
         "cutoff_hartree": float(cutoff_hartree),
         "n_bands": int(bands),
@@ -591,6 +597,46 @@ def periodic_scf_calculation_contract(
         "selected_device": str(mx.default_device()),
         "eigensolve": _eigensolve_provenance(),
     }
+
+
+def periodic_scf_calculation_contract(
+    system: PeriodicDFTSystem,
+    *,
+    cutoff_hartree: float,
+    kpoint_mesh: KPointMesh,
+    n_bands: int | None = None,
+    config: PeriodicSCFConfig | None = None,
+    xc_functional: ExchangeCorrelationFunctional | None = None,
+) -> dict[str, object]:
+    """Build the path-independent calculation contract used by checkpoints.
+
+    Args:
+        system: Periodic system with an executable pseudopotential format.
+        cutoff_hartree: Plane-wave kinetic cutoff in Hartree.
+        kpoint_mesh: Weighted reduced-coordinate k-point mesh.
+        n_bands: Computed band count. Fixed occupations default to half the
+            electron count. Smearing requires additional empty bands.
+        config: SCF controls. Defaults to ``PeriodicSCFConfig``.
+        xc_functional: Exchange-correlation functional. Only the deterministic
+            production PBE path is checkpointable.
+
+    Returns:
+        Canonical JSON-compatible calculation settings and physics identity.
+
+    Raises:
+        ValueError: If a custom exchange-correlation implementation lacks the
+            stable production-PBE identity.
+    """
+
+    return _periodic_scf_calculation_contract(
+        system,
+        cutoff_hartree=cutoff_hartree,
+        kpoint_mesh=kpoint_mesh,
+        n_bands=n_bands,
+        config=config,
+        xc_functional=xc_functional,
+        allow_in_process_nlcc=False,
+    )
 
 
 def _calculation_fingerprint(contract: Mapping[str, object]) -> str:
