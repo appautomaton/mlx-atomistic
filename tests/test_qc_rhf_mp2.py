@@ -15,6 +15,7 @@ import pytest
 import scipy.linalg
 
 import mlx_atomistic.qc._mp2_metal as _mp2_metal
+import mlx_atomistic.qc.mp2 as mp2_module
 from mlx_atomistic._ozaki import metal as ozaki_metal
 from mlx_atomistic._ozaki.packing import Panel, squared_norm_bound
 from mlx_atomistic._ozaki.policy import MODULI, SLAB_K, Hardware, choose_prefix
@@ -25,9 +26,14 @@ from mlx_atomistic.qc import (
     RHFResult,
     RIIntegrals,
     RIMP2Config,
+    RKSConfig,
+    build_molecular_grid,
     build_ri_b_tensor,
+    build_ri_integrals,
+    load_basis,
     run_rhf,
     run_rimp2,
+    run_rks,
 )
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
@@ -713,6 +719,48 @@ def test_h2o_fixture_parity_invariants_and_validation():
     mp2_all_frozen = run_rimp2(rhf, integrals, config=RIMP2Config(n_frozen=rhf.n_occ))
     assert mp2_all_frozen.correlation_energy == 0.0
     assert mp2_all_frozen.n_occ_active == 0
+
+
+def test_mp2_refuses_every_reference_that_is_not_a_converged_rhf_state(monkeypatch):
+    """Water once gave a finite MP2 energy from an unconverged RHF and from a PBE state."""
+
+    water = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, 0.758, 0.586], [0.0, -0.758, 0.586]],
+        unit="angstrom",
+    )
+    basis = load_basis(water, "sto-3g")
+    integrals = build_ri_integrals(water, basis)
+    rhf = run_rhf(integrals)
+    explicit = run_rimp2(rhf, b_tensor=integrals.b_tensor)
+    assert run_rimp2(rhf, integrals).total_energy == pytest.approx(-74.998670869, abs=1e-7)
+    assert explicit.total_energy == pytest.approx(-74.998670869, abs=1e-7)
+    one_step = run_rhf(integrals, config=RHFConfig(max_iterations=1))
+    grid = build_molecular_grid(water, level="coarse", n_radial=20, angular_degree=11)
+    pbe = run_rks(integrals, basis, grid, functional="pbe", config=RKSConfig(backend="cpu"))
+    assert pbe.converged and not one_step.converged
+
+    def reached(*args, **kwargs):
+        pytest.fail("the reference must be checked before any other work")
+
+    for name in ("ensure_ozaki_available", "ensure_metal_fp32_available", "_resolve_b_tensor"):
+        monkeypatch.setattr(mp2_module, name, reached)
+    routes = [
+        {"integrals": integrals},
+        {"b_tensor": integrals.b_tensor},
+        {"integrals": integrals, "config": RIMP2Config(n_frozen=rhf.n_occ)},
+        {"integrals": integrals, "config": RIMP2Config(backend="ozaki")},
+        {"integrals": integrals, "config": RIMP2Config(backend="mlx_fp32")},
+        {"integrals": integrals, "profile": {}},
+    ]
+    for reference, message in (
+        (one_step, "requires a converged RHFResult"),
+        (pbe, "must be an RHFResult instance, got RKSResult"),
+        (replace(rhf, total_energy=float("nan")), "total_energy must be finite"),
+    ):
+        for route in routes:
+            with pytest.raises(ValueError, match=message):
+                mp2_module._run_rimp2_impl(reference, **route)
 
 
 def test_ozaki_row_rounding_and_hardware_guard(monkeypatch):
