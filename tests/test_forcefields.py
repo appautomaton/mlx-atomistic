@@ -5,12 +5,16 @@ from unittest.mock import MagicMock
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 import mlx_atomistic.forcefields as forcefields_module
 from mlx_atomistic import PMEConfig as ExportedPMEConfig
 from mlx_atomistic import PMEExecutionPlan as ExportedPMEExecutionPlan
 from mlx_atomistic import RBDihedralPotential as ExportedRBDihedralPotential
 from mlx_atomistic.core import Cell
+from mlx_atomistic.enhanced_sampling._alchemical_kernels import (
+    _openmm_dispersion_coefficient_from_arrays,
+)
 from mlx_atomistic.force_runtime import _PreparedForcePipeline
 from mlx_atomistic.forcefields import (
     CoulombPotential,
@@ -441,46 +445,106 @@ def _tail_term(sigma, epsilon, **kwargs):
     )
 
 
+def _class_weighted_tail(counts, table, overrides, cutoff=6.0):
+    """Average numerical tail integrals over type classes.
+
+    Classes are counted as in OpenMM. A type meets itself n(n+1)/2 times and
+    another type n*m times.
+    """
+
+    weighted, interactions = 0.0, 0
+    names = sorted(counts)
+    for index, left in enumerate(names):
+        for right in names[index:]:
+            sigma, epsilon = overrides.get(
+                (left, right),
+                (
+                    0.5 * (table[left][0] + table[right][0]),
+                    np.sqrt(table[left][1] * table[right][1]),
+                ),
+            )
+            count = counts[left] * (counts[left] + 1) // 2
+            if left != right:
+                count = counts[left] * counts[right]
+            integral, _ = quad(
+                lambda r, s=sigma, e=epsilon: 4 * e * ((s / r) ** 12 - (s / r) ** 6) * r * r,
+                cutoff,
+                np.inf,
+                epsabs=1e-14,
+                epsrel=1e-11,
+            )
+            weighted += count * integral
+            interactions += count
+    atoms = sum(counts.values())
+    assert interactions == atoms * (atoms + 1) // 2
+    return 2 * pi * atoms**2 * weighted / interactions
+
+
 def test_dispersion_tail_averages_type_nbfix_overrides():
-    # Two atoms of type C share the parameters of type A but have no override.
-    types = ["A", "A", "A", "B", "B", "C", "C"]
+    # Type C has the parameters of type A but no override.
+    counts = {"A": 3, "B": 2, "C": 2}
     table = {"A": (3.0, 0.2), "B": (3.4, 0.5), "C": (3.0, 0.2)}
     overrides = {("A", "A"): (3.1, 0.8), ("A", "B"): (2.9, 0.0)}
-    sigma, epsilon = (np.array([table[name][k] for name in types]) for k in (0, 1))
-    term = _tail_term(
-        sigma,
-        epsilon,
-        atom_types=types,
-        nbfix_type_pairs=list(overrides),
-        nbfix_type_sigma=[value[0] for value in overrides.values()],
-        nbfix_type_epsilon=[value[1] for value in overrides.values()],
-    )
-
-    def expected(selected):
-        # Count each unordered pair and each atom with itself once, as OpenMM does.
-        total = 0.0
-        for i, left in enumerate(types):
-            for j in range(i, len(types)):
-                pair = tuple(sorted((left, types[j])))
-                mixed = (0.5 * (sigma[i] + sigma[j]), np.sqrt(epsilon[i] * epsilon[j]))
-                sig, eps = selected.get(pair, mixed)
-                # Integral of 4 eps ((s/r)^12 - (s/r)^6) r^2 from the cutoff outward.
-                total += 4 * eps * (sig**12 / (9 * 6.0**9) - sig**6 / (3 * 6.0**3))
-        n = len(types)
-        return 2 * pi * n * n * total / (n * (n + 1) / 2)
-
-    assert term._dispersion_coefficient == pytest.approx(expected(overrides), rel=1e-6)
-    plain = _tail_term(sigma, epsilon)
-    assert plain._dispersion_coefficient == pytest.approx(expected({}), rel=1e-6)
+    types = [name for name, count in counts.items() for _ in range(count)]
+    sigma, epsilon = ([table[name][k] for name in types] for k in (0, 1))
+    nbfix = {
+        "atom_types": types,
+        "nbfix_type_pairs": list(overrides),
+        "nbfix_type_sigma": [value[0] for value in overrides.values()],
+        "nbfix_type_epsilon": [value[1] for value in overrides.values()],
+    }
+    mixed, plain = _tail_term(sigma, epsilon, **nbfix), _tail_term(sigma, epsilon)
+    references = [_class_weighted_tail(counts, table, values) for values in (overrides, {})]
+    assert mixed._dispersion_coefficient == pytest.approx(references[0], rel=1e-6)
+    assert plain._dispersion_coefficient == pytest.approx(references[1], rel=1e-6)
     # Declaring atom types without an override cannot change the existing sum.
     typed = _tail_term(sigma, epsilon, atom_types=types)
     assert typed._dispersion_coefficient == plain._dispersion_coefficient
 
-    # The energy carries the full difference between the two mixtures.
+    # The tail energy carries the full difference between the two mixtures.
     cell = Cell.cubic(20.0)
-    tails = [float(value._dispersion_correction_energy(cell)) for value in (term, plain)]
-    difference = (expected(overrides) - expected({})) / 20.0**3
+    tails = [float(value._dispersion_correction_energy(cell)) for value in (mixed, plain)]
+    difference = (references[0] - references[1]) / 20.0**3
     assert tails[0] - tails[1] == pytest.approx(difference, rel=1e-4)
+
+
+def test_dispersion_tail_without_overrides_is_unchanged():
+    # The alchemical tables keep their own copy of the sum without overrides.
+    rng = np.random.default_rng(4)
+    sigma = rng.choice([2.5, 3.0, 3.4], size=40)
+    epsilon = rng.choice([0.0, 0.2, 0.5], size=40)
+    term = _tail_term(sigma, epsilon)
+    expected = _openmm_dispersion_coefficient_from_arrays(term.sigma, term.epsilon, 6.0)
+    assert term._dispersion_coefficient == expected != 0.0
+
+
+def test_dispersion_tail_accepts_exclusions_and_one_four_exceptions():
+    # A chain of five atoms has excluded pairs, a scaled 1-4 pair and an exception.
+    topology = Topology.from_sequences(
+        n_atoms=5, bonds=[(0, 1), (1, 2), (2, 3), (3, 4)], one_four_pairs=[(0, 3)]
+    )
+    standard = {
+        "topology": topology,
+        "lj_one_four_scale": 0.5,
+        "coulomb_one_four_scale": 0.8333,
+        "exception_pairs": [(1, 4)],
+        "exception_charge_products": [0.0],
+        "exception_sigma": [2.0],
+        "exception_epsilon": [0.9],
+    }
+    base = ([3.0] * 5, [0.2] * 5)
+    nbfix = {
+        "atom_types": ["A"] * 5,
+        "nbfix_type_pairs": [("A", "A")],
+        "nbfix_type_sigma": [3.0],
+        "nbfix_type_epsilon": [0.8],
+    }
+    # The average covers the medium beyond the cutoff, so bonded pairs do not enter.
+    for extra in ({}, nbfix):
+        with_exceptions = _tail_term(*base, **standard, **extra)
+        assert with_exceptions._dispersion_coefficient == (
+            _tail_term(*base, **extra)._dispersion_coefficient
+        )
 
 
 def test_dispersion_tail_of_one_overridden_type_matches_uniform_parameters():
