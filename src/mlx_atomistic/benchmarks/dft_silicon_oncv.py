@@ -31,12 +31,18 @@ from mlx_atomistic.benchmarks._reference_inputs import (
 from mlx_atomistic.benchmarks.dft_silicon_bands import silicon_primitive_cell
 from mlx_atomistic.dft import (
     MonkhorstPackGrid,
+    PBEExchangeCorrelation,
     PeriodicDFTSystem,
     PeriodicForceResult,
     PeriodicSCFResult,
     PeriodicStressResult,
+    ProductionPBEExchangeCorrelation,
     PseudopotentialData,
+    periodic_analytic_stress,
+    periodic_scf_forces,
 )
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
+from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 TARGET_ID = "silicon-primitive-diamond-oncv-pbe"
 WORKLOAD_KIND = "two-atom-primitive-oncv-pbe"
@@ -262,59 +268,151 @@ def silicon_oncv_settings() -> dict[str, Any]:
     }
 
 
+def _verify_oncv_scf_result(
+    case_id: str,
+    system: PeriodicDFTSystem,
+    scf_result: PeriodicSCFResult,
+    xc_functional: ExchangeCorrelationFunctional | None,
+) -> None:
+    if not isinstance(system, PeriodicDFTSystem):
+        raise TypeError("system must be a PeriodicDFTSystem")
+    if not isinstance(scf_result, PeriodicSCFResult):
+        raise TypeError("scf_result must be a PeriodicSCFResult")
+    if not system.is_homogeneous:
+        raise ValueError("silicon ONCV cases require one shared silicon UPF across both ions")
+    expected_system = silicon_oncv_system(silicon_oncv_case(case_id), system.pseudopotential)
+    if system.fingerprint != expected_system.fingerprint:
+        raise ValueError(f"system does not match silicon ONCV case {case_id!r}")
+    if xc_functional is not None and not isinstance(
+        xc_functional, (PBEExchangeCorrelation, ProductionPBEExchangeCorrelation)
+    ):
+        raise ValueError("silicon ONCV cases require a PBE exchange-correlation functional")
+    if type(scf_result.converged) is not bool:
+        raise TypeError("scf_result.converged must be a bool")
+    if not scf_result.converged:
+        raise ValueError("silicon ONCV native record requires a converged SCF result")
+    if type(scf_result.iterations) is not int or scf_result.iterations <= 0:
+        raise ValueError("scf_result.iterations must be a positive integer")
+    if scf_result.system_fingerprint != system.fingerprint:
+        raise ValueError("scf_result does not match the silicon ONCV system fingerprint")
+    if scf_result.smearing_width_hartree is not None:
+        raise ValueError("silicon ONCV cases require fixed occupations without smearing")
+    if scf_result.spin_channels:
+        raise ValueError("silicon ONCV cases require spin-unpolarized SCF")
+    if scf_result.point_group_symmetry_reduced:
+        raise ValueError("silicon ONCV cases require nosym (no point-group symmetry reduction)")
+    if not np.isclose(scf_result.electron_count, ELECTRON_COUNT, rtol=0.0, atol=1.0e-4):
+        raise ValueError("scf_result electron_count does not match silicon ONCV")
+    if tuple(scf_result.density.shape) != FFT_SHAPE:
+        raise ValueError("scf_result density shape does not match silicon ONCV FFT_SHAPE")
+    expected_points = silicon_oncv_kpoint_mesh().points
+    if len(scf_result.kpoints) != len(expected_points):
+        raise ValueError("scf_result k-point count does not match silicon ONCV mesh")
+    expected_cell = np.asarray(system.grid.cell.matrix, dtype=np.float64)
+    for point, expected_point in zip(scf_result.kpoints, expected_points, strict=True):
+        if not np.allclose(point.reduced_kpoint, expected_point.vector, atol=1.0e-12, rtol=0.0):
+            raise ValueError("scf_result k-point vectors do not match silicon ONCV mesh")
+        if not np.isclose(point.weight, expected_point.weight, atol=1.0e-12, rtol=0.0):
+            raise ValueError("scf_result k-point weights do not match silicon ONCV mesh")
+        if not np.isclose(point.basis.cutoff_hartree, CUTOFF_HARTREE, atol=1.0e-12, rtol=0.0):
+            raise ValueError("scf_result cutoff does not match silicon ONCV CUTOFF_HARTREE")
+        if tuple(point.basis.grid.shape) != FFT_SHAPE:
+            raise ValueError("scf_result k-point FFT grid does not match silicon ONCV FFT_SHAPE")
+        if not np.array_equal(
+            np.asarray(point.basis.grid.cell.matrix, dtype=np.float64), expected_cell
+        ):
+            raise ValueError("scf_result k-point cell does not match silicon ONCV case")
+        if int(point.eigen.eigenvalues.shape[0]) != OCCUPIED_BAND_COUNT:
+            raise ValueError(
+                "scf_result band count does not match silicon ONCV OCCUPIED_BAND_COUNT"
+            )
+
+
 def silicon_oncv_native_case_record(
     case_id: str,
     *,
+    system: PeriodicDFTSystem,
     scf_result: PeriodicSCFResult,
-    force_result: PeriodicForceResult,
-    stress_result: PeriodicStressResult,
-    pseudopotential_sha256: str = UPF_SHA256,
-    settings: Mapping[str, Any] | None = None,
+    pseudopotential_sha256: str,
+    stress_result: PeriodicStressResult | None = None,
+    xc_functional: ExchangeCorrelationFunctional | None = None,
 ) -> dict[str, Any]:
-    """Package native periodic SCF, force, and stress results for one ONCV case.
+    """Build a reference-bound native ONCV case record from one converged SCF state.
 
-    The raw native forces and translational net force are preserved intact
-    before any mean-force subtraction, and the stress tensor retains the native
-    compression-positive sign convention in GPa.
+    Verifies that ``system`` and ``scf_result`` match the pinned geometry,
+    FFT grid, cutoff, k-point mesh, band count, spin/occupation settings, and
+    UPF digest for ``case_id``. Forces are derived directly from ``(system,
+    scf_result)`` via `periodic_scf_forces`. If ``stress_result`` is supplied,
+    it must be a symmetric `PeriodicStressResult` bound to the exact same
+    ``scf_result`` instance, otherwise it is derived via
+    `periodic_analytic_stress`.
 
     Args:
         case_id: Case name from `CASE_IDS`.
-        scf_result: Native periodic SCF result for ``case_id``.
-        force_result: Native periodic Hellmann-Feynman force result.
-        stress_result: Native periodic compression-positive stress result.
-        pseudopotential_sha256: SHA-256 hex digest of the UPF file used.
-        settings: Optional explicit settings dictionary. Defaults to
-            `silicon_oncv_settings`.
+        system: Native periodic system built for ``case_id``.
+        scf_result: Converged native periodic SCF result for ``system``.
+        pseudopotential_sha256: Verified SHA-256 hex digest of the pinned UPF.
+        stress_result: Optional symmetric `PeriodicStressResult` already
+            computed from ``scf_result``.
+        xc_functional: Optional PBE functional used for SCF and stress.
 
     Returns:
         Normalized native case record for `compare_silicon_oncv_cases`.
 
     Raises:
-        ValueError: If ``case_id`` is unknown or any numerical array has an
-            invalid shape or non-finite entry.
+        TypeError: If ``system``, ``scf_result``, ``stress_result``, or
+            ``scf_result.converged`` has an invalid type.
+        ValueError: If ``case_id``, ``pseudopotential_sha256``, geometry, mesh,
+            cutoff, SCF identity, or derivative provenance does not match.
     """
 
-    silicon_oncv_case(case_id)
+    if not isinstance(pseudopotential_sha256, str) or pseudopotential_sha256 != UPF_SHA256:
+        raise ValueError("pseudopotential_sha256 does not match pinned silicon ONCV UPF")
+    _verify_oncv_scf_result(case_id, system, scf_result, xc_functional)
+    force_result = periodic_scf_forces(system, scf_result)
+    if not isinstance(force_result, PeriodicForceResult):
+        raise TypeError("periodic_scf_forces did not return a PeriodicForceResult")
+    if force_result.provenance.get("pseudopotential_format") != "upf":
+        raise ValueError("native forces must originate from the UPF force path")
+    if stress_result is None:
+        stress_result = periodic_analytic_stress(
+            system,
+            scf_result,
+            cutoff_hartree=CUTOFF_HARTREE,
+            kpoint_mesh=silicon_oncv_kpoint_mesh(),
+            xc_functional=xc_functional,
+        )
+    else:
+        if not isinstance(stress_result, PeriodicStressResult):
+            raise TypeError("stress_result must be a PeriodicStressResult or None")
+        if stress_result.base_scf is not scf_result:
+            raise ValueError("stress_result is not bound to the supplied scf_result")
+        if stress_result.config.mode != "symmetric":
+            raise ValueError("silicon ONCV comparison requires full symmetric stress")
+
     forces = _finite_array(force_result.forces, (2, 3), "native forces")
     stress_gpa = _finite_array(stress_result.stress_gpa, (3, 3), "native stress_gpa")
     energy = float(scf_result.total_energy)
     if not np.isfinite(energy):
         raise ValueError("native total_energy must be finite")
     net_force = np.sum(forces, axis=0)
-    converged = bool(scf_result.converged)
     return {
         "schema_version": ONCV_NATIVE_RECORD_SCHEMA,
         "target_id": TARGET_ID,
         "case_id": case_id,
-        "settings": dict(silicon_oncv_settings() if settings is None else settings),
-        "pseudopotential_sha256": str(pseudopotential_sha256),
-        "converged": converged,
-        "complete": converged,
-        "iterations": int(scf_result.iterations),
+        "system_fingerprint": system.fingerprint,
+        "pseudopotential_fingerprint": _pseudopotential_fingerprint(system.pseudopotential),
+        "settings": silicon_oncv_settings(),
+        "pseudopotential_sha256": pseudopotential_sha256,
+        "converged": True,
+        "complete": True,
+        "iterations": scf_result.iterations,
         "total_energy_hartree": energy,
         "forces_hartree_per_bohr": forces.tolist(),
         "net_force_hartree_per_bohr": net_force.tolist(),
+        "force_pseudopotential_format": "upf",
         "stress_gpa": stress_gpa.tolist(),
+        "stress_mode": stress_result.config.mode,
         "stress_sign_convention": "compression-positive",
         "force_convention": "unsubtracted",
     }
@@ -368,6 +466,8 @@ def _validate_case_records(
 
     parsed_native: dict[str, dict[str, Any]] = {}
     parsed_qe: dict[str, dict[str, Any]] = {}
+    native_system_digests: list[str] = []
+    native_pseudo_digests: set[str] = set()
     qe_versions: set[str] = set()
     qe_digests: list[str] = []
 
@@ -383,16 +483,37 @@ def _validate_case_records(
                 blockers.append(f"native_target_id_mismatch:{case_id}")
             if native.get("case_id") != case_id:
                 blockers.append(f"native_case_id_mismatch:{case_id}")
+            sys_fp = native.get("system_fingerprint")
+            if not isinstance(sys_fp, str) or _SHA256_RE.fullmatch(sys_fp) is None:
+                blockers.append(f"native_system_fingerprint_invalid:{case_id}")
+            else:
+                native_system_digests.append(sys_fp)
+            pseudo_fp = native.get("pseudopotential_fingerprint")
+            if not isinstance(pseudo_fp, str) or _SHA256_RE.fullmatch(pseudo_fp) is None:
+                blockers.append(f"native_pseudopotential_fingerprint_invalid:{case_id}")
+            else:
+                native_pseudo_digests.add(pseudo_fp)
             if native.get("pseudopotential_sha256") != UPF_SHA256:
                 blockers.append(f"native_pseudopotential_sha256_mismatch:{case_id}")
             if not _canonical_settings_match(native.get("settings"), expected_settings):
                 blockers.append(f"native_settings_mismatch:{case_id}")
             if native.get("stress_sign_convention") != "compression-positive":
                 blockers.append(f"native_stress_sign_mismatch:{case_id}")
+            if native.get("stress_mode") != "symmetric":
+                blockers.append(f"native_stress_mode_mismatch:{case_id}")
             if native.get("force_convention") != "unsubtracted":
                 blockers.append(f"native_force_convention_mismatch:{case_id}")
-            if native.get("converged") is not True or native.get("complete") is not True:
+            if native.get("force_pseudopotential_format") != "upf":
+                blockers.append(f"native_force_format_mismatch:{case_id}")
+            if (
+                type(native.get("converged")) is not bool
+                or not native["converged"]
+                or type(native.get("complete")) is not bool
+                or not native["complete"]
+            ):
                 blockers.append(f"native_case_incomplete_or_unconverged:{case_id}")
+            if type(native.get("iterations")) is not int or native["iterations"] <= 0:
+                blockers.append(f"native_iterations_invalid:{case_id}")
             try:
                 energy = float(native["total_energy_hartree"])
                 if not np.isfinite(energy):
@@ -400,6 +521,14 @@ def _validate_case_records(
                 forces = _finite_array(
                     native["forces_hartree_per_bohr"], (2, 3), f"native {case_id} forces"
                 )
+                if "net_force_hartree_per_bohr" in native:
+                    declared_net = _finite_array(
+                        native["net_force_hartree_per_bohr"],
+                        (3,),
+                        f"native {case_id} net_force",
+                    )
+                    if not np.allclose(declared_net, np.sum(forces, axis=0), atol=1.0e-5, rtol=0.0):
+                        blockers.append(f"native_net_force_inconsistent:{case_id}")
                 stress = _finite_array(
                     native["stress_gpa"], (3, 3), f"native {case_id} stress_gpa"
                 )
@@ -424,14 +553,23 @@ def _validate_case_records(
                 blockers.append(f"qe_case_id_mismatch:{case_id}")
             if qe.get("pseudopotential_md5") != UPF_MD5:
                 blockers.append(f"qe_pseudopotential_md5_mismatch:{case_id}")
+            if "pseudopotential_sha256" in qe and qe["pseudopotential_sha256"] != UPF_SHA256:
+                blockers.append(f"qe_pseudopotential_sha256_mismatch:{case_id}")
             if not _canonical_settings_match(qe.get("settings"), expected_settings):
                 blockers.append(f"qe_settings_mismatch:{case_id}")
             if qe.get("stress_sign_convention") != "compression-positive":
                 blockers.append(f"qe_stress_sign_mismatch:{case_id}")
             if qe.get("force_convention") != "mean-subtracted":
                 blockers.append(f"qe_force_convention_mismatch:{case_id}")
-            if qe.get("converged") is not True or qe.get("complete") is not True:
+            if (
+                type(qe.get("converged")) is not bool
+                or not qe["converged"]
+                or type(qe.get("complete")) is not bool
+                or not qe["complete"]
+            ):
                 blockers.append(f"qe_case_incomplete_or_unconverged:{case_id}")
+            if type(qe.get("iterations")) is not int or qe["iterations"] <= 0:
+                blockers.append(f"qe_iterations_invalid:{case_id}")
             version = qe.get("qe_version")
             if not isinstance(version, str) or not version.strip():
                 blockers.append(f"qe_version_missing:{case_id}")
@@ -468,6 +606,12 @@ def _validate_case_records(
             except (KeyError, TypeError, ValueError):
                 blockers.append(f"qe_payload_invalid:{case_id}")
 
+    if len(native_system_digests) == len(CASE_IDS) and len(set(native_system_digests)) != len(
+        CASE_IDS
+    ):
+        blockers.append("native_duplicate_system_fingerprint")
+    if len(native_pseudo_digests) > 1:
+        blockers.append("native_pseudopotential_fingerprint_mismatch_across_cases")
     if len(qe_versions) > 1:
         blockers.append("qe_version_mismatch_across_cases")
     if len(qe_digests) == len(CASE_IDS) and len(set(qe_digests)) != len(CASE_IDS):

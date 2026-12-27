@@ -16,13 +16,20 @@ from scipy import constants
 from mlx_atomistic.benchmarks import dft_silicon_oncv as oncv
 from mlx_atomistic.benchmarks._reference_inputs import ReferenceInputIntegrityError
 from mlx_atomistic.dft import (
+    LDAExchangeCorrelation,
     NonlocalProjectorData,
+    PeriodicDFTSystem,
+    PeriodicForceResult,
+    PeriodicSCFResult,
+    PeriodicStressConfig,
+    PeriodicStressResult,
     PseudopotentialData,
     PseudopotentialFormat,
     RadialGrid,
     read_upf,
     recommend_fft_grid,
 )
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy, periodic_ewald_stress
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_qe_silicon_reference.py"
@@ -124,7 +131,11 @@ def _pseudopotential(**changes) -> PseudopotentialData:
         "element": "Si",
         "format": PseudopotentialFormat.UPF,
         "valence_charge": 4.0,
-        "local_grid": RadialGrid(radii, -4.0 / np.maximum(radii, 1.0)),
+        "local_grid": RadialGrid(
+            radii,
+            -4.0 / np.maximum(radii, 1.0),
+            integration_weights=np.full_like(radii, 0.1),
+        ),
         "nonlocal_projectors": (
             NonlocalProjectorData(angular_momentum=0, values=tuple(radii * np.exp(-radii))),
         ),
@@ -591,7 +602,7 @@ def _synthetic_qe_output(
 
 
 def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
-    from types import SimpleNamespace
+    """Build synthetic comparator-only records (no SCF or QE parity claimed)."""
 
     qe_specs = {
         "reference": (
@@ -616,6 +627,8 @@ def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
             ),
         ),
     }
+    pseudo = _pseudopotential()
+    pseudo_fp = _pseudopotential_fingerprint(pseudo)
     qe_records: dict[str, dict] = {}
     native_records: dict[str, dict] = {}
     # Constant absolute energy zero offset cancels in relative energies.
@@ -630,20 +643,232 @@ def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
         raw_forces = np.asarray(qe_rec["forces_hartree_per_bohr"], dtype=np.float64)
         if case_id == "displaced":
             raw_forces = raw_forces + small_drift_ha_bohr
-        scf = SimpleNamespace(
-            total_energy=qe_rec["total_energy_hartree"] + energy_offset_ha,
-            converged=True,
-            iterations=8,
-        )
-        force = SimpleNamespace(
-            forces=raw_forces,
-            net_force=tuple(float(v) for v in np.sum(raw_forces, axis=0)),
-        )
-        stress = SimpleNamespace(stress_gpa=np.asarray(qe_rec["stress_gpa"], dtype=np.float64))
-        native_records[case_id] = oncv.silicon_oncv_native_case_record(
-            case_id, scf_result=scf, force_result=force, stress_result=stress
-        )
+        system = oncv.silicon_oncv_system(oncv.silicon_oncv_case(case_id), pseudo)
+        native_records[case_id] = {
+            "schema_version": oncv.ONCV_NATIVE_RECORD_SCHEMA,
+            "target_id": oncv.TARGET_ID,
+            "case_id": case_id,
+            "system_fingerprint": system.fingerprint,
+            "pseudopotential_fingerprint": pseudo_fp,
+            "settings": oncv.silicon_oncv_settings(),
+            "pseudopotential_sha256": oncv.UPF_SHA256,
+            "converged": True,
+            "complete": True,
+            "iterations": 8,
+            "total_energy_hartree": qe_rec["total_energy_hartree"] + energy_offset_ha,
+            "forces_hartree_per_bohr": raw_forces.tolist(),
+            "net_force_hartree_per_bohr": np.sum(raw_forces, axis=0).tolist(),
+            "force_pseudopotential_format": "upf",
+            "stress_gpa": qe_rec["stress_gpa"],
+            "stress_mode": "symmetric",
+            "stress_sign_convention": "compression-positive",
+            "force_convention": "unsubtracted",
+        }
     return native_records, qe_records
+
+
+def _lightweight_oncv_scf(
+    system: PeriodicDFTSystem,
+    *,
+    cutoff_hartree: float = oncv.CUTOFF_HARTREE,
+    band_count: int = oncv.OCCUPIED_BAND_COUNT,
+    converged: object = True,
+    iterations: object = 8,
+    system_fingerprint: str | None = None,
+    smearing_width_hartree: float | None = None,
+) -> PeriodicSCFResult:
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    basis_stub = SimpleNamespace(cutoff_hartree=cutoff_hartree, grid=system.grid)
+    eigen_stub = SimpleNamespace(eigenvalues=mx.zeros((band_count,), dtype=mx.float32))
+    kpoints = tuple(
+        SimpleNamespace(
+            reduced_kpoint=point.vector,
+            weight=point.weight,
+            basis=basis_stub,
+            eigen=eigen_stub,
+        )
+        for point in oncv.silicon_oncv_kpoint_mesh().points
+    )
+    return PeriodicSCFResult(
+        converged=converged,  # type: ignore[arg-type]
+        status="converged",
+        iterations=iterations,  # type: ignore[arg-type]
+        total_energy=-7.9,
+        electron_count=float(oncv.ELECTRON_COUNT),
+        density_residual=1.0e-9,
+        energy_delta=1.0e-10,
+        density=mx.zeros(system.grid.shape, dtype=mx.float32),
+        kpoints=kpoints,  # type: ignore[arg-type]
+        energy_by_term={},
+        history=(),
+        timings={},
+        system_fingerprint=(
+            system.fingerprint if system_fingerprint is None else system_fingerprint
+        ),
+        smearing_width_hartree=smearing_width_hartree,
+    )
+
+
+def _lightweight_force(format_name: str = "upf") -> PeriodicForceResult:
+    import mlx.core as mx
+
+    zeros = mx.zeros((2, 3), dtype=mx.float32)
+    return PeriodicForceResult(
+        forces=zeros,
+        local=zeros,
+        nonlocal_force=zeros,
+        ion_ewald=zeros,
+        timings={},
+        provenance={"pseudopotential_format": format_name},
+    )
+
+
+def _lightweight_stress(
+    base_scf: PeriodicSCFResult, *, mode: str = "symmetric"
+) -> PeriodicStressResult:
+    return PeriodicStressResult(
+        stress=np.zeros((3, 3), dtype=np.float64),
+        pressure=0.0,
+        base_scf=base_scf,
+        samples=(),
+        config=PeriodicStressConfig(mode=mode),  # type: ignore[arg-type]
+        elapsed_ms=0.0,
+        scf_evaluations=0,
+        continuation_density_uses=0,
+        method="analytic",
+    )
+
+
+def test_native_case_record_verifies_system_scf_mesh_and_derivative_binding(monkeypatch):
+    pseudo = _pseudopotential()
+    ref_sys = oncv.silicon_oncv_system(oncv.silicon_oncv_case("reference"), pseudo)
+    disp_sys = oncv.silicon_oncv_system(oncv.silicon_oncv_case("displaced"), pseudo)
+    ref_scf = _lightweight_oncv_scf(ref_sys)
+    other_scf = _lightweight_oncv_scf(ref_sys)
+    ref_stress = _lightweight_stress(ref_scf)
+
+    monkeypatch.setattr(oncv, "periodic_scf_forces", lambda _s, _r: _lightweight_force("upf"))
+    record = oncv.silicon_oncv_native_case_record(
+        "reference",
+        system=ref_sys,
+        scf_result=ref_scf,
+        pseudopotential_sha256=oncv.UPF_SHA256,
+        stress_result=ref_stress,
+    )
+    assert record["system_fingerprint"] == ref_sys.fingerprint
+    assert record["stress_mode"] == "symmetric"
+    assert record["force_pseudopotential_format"] == "upf"
+
+    # Mismatched geometry, grid, fingerprint, convergence, mesh, functional, and derivatives.
+    with pytest.raises(ValueError, match="does not match silicon ONCV case"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=disp_sys,
+            scf_result=_lightweight_oncv_scf(disp_sys),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=ref_stress,
+        )
+    small_grid = PeriodicDFTSystem(
+        oncv.silicon_oncv_case("reference").cell_bohr,
+        (24, 24, 24),
+        oncv.silicon_oncv_case("reference").positions_bohr,
+        pseudo,
+        electron_count=oncv.ELECTRON_COUNT,
+    )
+    with pytest.raises(ValueError, match="does not match silicon ONCV case"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=small_grid,
+            scf_result=_lightweight_oncv_scf(small_grid),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="system fingerprint"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, system_fingerprint="0" * 64),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(TypeError, match="converged must be a bool"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, converged="False"),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="positive integer"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, iterations=float("nan")),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="CUTOFF_HARTREE"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, cutoff_hartree=15.0),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="OCCUPIED_BAND_COUNT"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, band_count=3),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="without smearing"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, smearing_width_hartree=0.01),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="not bound to the supplied scf_result"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=_lightweight_stress(other_scf),
+        )
+    with pytest.raises(ValueError, match="full symmetric stress"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=_lightweight_stress(ref_scf, mode="isotropic"),
+        )
+    with pytest.raises(ValueError, match="PBE"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=ref_stress,
+            xc_functional=LDAExchangeCorrelation(),
+        )
+    with pytest.raises(ValueError, match="pseudopotential_sha256"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256="0" * 64,
+            stress_result=ref_stress,
+        )
+    monkeypatch.setattr(oncv, "periodic_scf_forces", lambda _s, _r: _lightweight_force("gth"))
+    with pytest.raises(ValueError, match="UPF force path"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=ref_stress,
+        )
 
 
 def test_oncv_comparison_passes_with_energy_offset_net_force_and_full_stress():
@@ -713,6 +938,36 @@ def test_oncv_comparison_refuses_gth_target_identity_and_integrity_mismatches():
         "qe_pseudopotential_md5_mismatch:reference",
     )
     mutate_and_block(
+        lambda _n, q: q["reference"].__setitem__("pseudopotential_sha256", "0" * 64),
+        "qe_pseudopotential_sha256_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("converged", "False"),
+        "native_case_incomplete_or_unconverged:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("iterations", float("nan")),
+        "native_iterations_invalid:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("net_force_hartree_per_bohr", [999.0, 0.0, 0.0]),
+        "native_net_force_inconsistent:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["displaced"].__setitem__(
+            "system_fingerprint", n["reference"]["system_fingerprint"]
+        ),
+        "native_duplicate_system_fingerprint",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("force_pseudopotential_format", "gth"),
+        "native_force_format_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["strained"].__setitem__("stress_mode", "isotropic"),
+        "native_stress_mode_mismatch:strained",
+    )
+    mutate_and_block(
         lambda n, _q: n["reference"]["settings"].__setitem__("cutoff_hartree", 30.0),
         "native_settings_mismatch:reference",
     )
@@ -760,6 +1015,7 @@ def test_oncv_comparison_fails_on_relative_energy_net_force_and_stress_sign_or_s
     native, qe = _matched_synthetic_suite()
     shifted = np.asarray(qe["displaced"]["forces_hartree_per_bohr"]) + np.array([0.01, 0.0, 0.0])
     native["displaced"]["forces_hartree_per_bohr"] = shifted.tolist()
+    native["displaced"]["net_force_hartree_per_bohr"] = np.sum(shifted, axis=0).tolist()
     net = oncv.compare_silicon_oncv_cases(native, qe)
     assert net["status"] == "failed"
     assert net["metrics"]["forces"]["maximum_component_error_ev_per_angstrom"] == pytest.approx(
