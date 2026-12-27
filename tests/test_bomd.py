@@ -16,6 +16,7 @@ from mlx_atomistic.dft import (
     GTHProjectorChannel,
     KPoint,
     KPointMesh,
+    PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicSCFConfig,
     PseudopotentialData,
@@ -277,6 +278,7 @@ def test_bomd_invalidates_cache_and_warm_history_when_per_ion_assignment_changes
     pos1[0, 0] += 0.02
     atoms_ab = Atoms.from_sequences(["H", "Li"], pos0, masses=[1.008, 6.94])
     atoms_ba = Atoms.from_sequences(["Li", "H"], pos0, masses=[6.94, 1.008])
+    atoms_hh = Atoms.from_sequences(["H", "H"], pos0, masses=[1.008, 1.008])
     atoms_ab_moved = Atoms.from_sequences(["H", "Li"], pos1, masses=[1.008, 6.94])
 
     fp_calls = 0
@@ -289,7 +291,20 @@ def test_bomd_invalidates_cache_and_warm_history_when_per_ion_assignment_changes
 
     monkeypatch.setattr(bomd_module, "_pseudopotential_fingerprint", counted_fp)
 
-    cfg = _fast_scf_config()
+    cfg = PeriodicSCFConfig(
+        max_iterations=30,
+        min_iterations=2,
+        density_tolerance=1e-6,
+        energy_tolerance=1e-7,
+        orbital_tolerance=1e-6,
+        mixing_beta=0.5,
+        mixer="diis",
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=30,
+            tolerance=1e-6,
+            max_subspace_size=16,
+        ),
+    )
     mapping = {"H": pseudo_a, "Li": pseudo_b}
     term = PeriodicDFTForceTerm(
         pseudopotentials=mapping,
@@ -299,19 +314,26 @@ def test_bomd_invalidates_cache_and_warm_history_when_per_ion_assignment_changes
         cell=cell_ang,
         symbols=("H", "Li"),
     )
+    # Fingerprints are computed once at construction and the caller mapping is snapshotted.
+    assert fp_calls == 2
+    mapping["H"] = pseudo_b
 
     e_ab, f_ab = term.energy_forces(atoms_ab)
     assert len(term.scf_history) == 1
     assert fp_calls == 2
 
-    # Repeat queries at identical geometry and assignment hit cache without rehashing.
-    assert float(np.asarray(term.energy(atoms_ab))) == pytest.approx(float(np.asarray(e_ab)))
-    np.testing.assert_allclose(np.asarray(term.forces(atoms_ab)), np.asarray(f_ab))
+    # Repeat queries at identical geometry and assignment (including raw array input
+    # using default symbols) hit the exact cache without rehashing or rerunning SCF.
+    assert np.array_equal(np.asarray(term.energy(atoms_ab)), np.asarray(e_ab))
+    assert np.array_equal(np.asarray(term.forces(atoms_ab)), np.asarray(f_ab))
+    e_raw_hit, f_raw_hit = term.energy_forces(pos0.astype(np.float32))
+    assert np.array_equal(np.asarray(e_raw_hit), np.asarray(e_ab))
+    assert np.array_equal(np.asarray(f_raw_hit), np.asarray(f_ab))
     assert len(term.scf_history) == 1
     assert fp_calls == 2
 
     # Swapping per-site symbols with identical positions, cell and electron count
-    # must bypass the cache, reset warm history, and match a fresh force term.
+    # must bypass the cache, reset warm history, and match a fresh cold force term.
     e_ba, f_ba = term.energy_forces(atoms_ba)
     assert len(term.scf_history) == 2
     assert term.scf_history[-1].reset_reason == "pseudopotential_assignment_changed"
@@ -319,21 +341,41 @@ def test_bomd_invalidates_cache_and_warm_history_when_per_ion_assignment_changes
     assert term.scf_history[-1].used_coefficients is False
     assert fp_calls == 2
 
-    # Small displacement with a symbol swap also resets warm history cleanly.
-    e_moved, f_moved = term.energy_forces(atoms_ab_moved)
+    # Same-electron-count species replacement at identical positions also invalidates
+    # cache and warm history with a large physical energy and force shift.
+    e_hh, f_hh = term.energy_forces(atoms_hh)
     assert len(term.scf_history) == 3
+    assert term.scf_history[-1].reset_reason == "pseudopotential_assignment_changed"
+    assert term.scf_history[-1].warm_start_mode == "cold"
+    assert term.scf_history[-1].used_coefficients is False
+    assert abs(float(np.asarray(e_hh)) - float(np.asarray(e_ab))) > 10.0
+    assert float(np.max(np.abs(np.asarray(f_hh) - np.asarray(f_ab)))) > 5.0
+    assert fp_calls == 2
+
+    # Small displacement with a symbol change also resets warm history cleanly.
+    e_moved, f_moved = term.energy_forces(atoms_ab_moved)
+    assert len(term.scf_history) == 4
     assert term.scf_history[-1].reset_reason == "pseudopotential_assignment_changed"
     assert term.scf_history[-1].warm_start_mode == "cold"
     assert term.scf_history[-1].used_coefficients is False
     assert fp_calls == 2
 
-    # Raw array input falls back to default symbols and hits cache cleanly on repeats.
+    # Moving back to pos0 with the same assignment reuses warm history, hits cache
+    # on repeats, and agrees with the cold-start solution under tight SCF convergence.
     e_raw, f_raw = term.energy_forces(pos0.astype(np.float32))
-    assert len(term.scf_history) == 4
-    assert float(np.asarray(term.energy(pos0.astype(np.float32)))) == pytest.approx(
-        float(np.asarray(e_raw))
+    assert len(term.scf_history) == 5
+    assert term.scf_history[-1].reset_reason is None
+    assert term.scf_history[-1].warm_start_mode == "reuse"
+    assert term.scf_history[-1].used_coefficients is True
+    assert np.array_equal(
+        np.asarray(term.energy(pos0.astype(np.float32))),
+        np.asarray(e_raw),
     )
-    assert len(term.scf_history) == 4
+    assert np.array_equal(
+        np.asarray(term.forces(pos0.astype(np.float32))),
+        np.asarray(f_raw),
+    )
+    assert len(term.scf_history) == 5
     assert fp_calls == 2
     assert float(np.asarray(e_raw)) == pytest.approx(float(np.asarray(e_ab)), abs=1e-3)
     np.testing.assert_allclose(
@@ -342,33 +384,36 @@ def test_bomd_invalidates_cache_and_warm_history_when_per_ion_assignment_changes
         atol=1e-2,
     )
 
+    fresh_mapping = {"H": pseudo_a, "Li": pseudo_b}
     fresh_ba = PeriodicDFTForceTerm(
-        pseudopotentials=mapping,
+        pseudopotentials=fresh_mapping,
         grid_shape=(8, 8, 8),
         cutoff_hartree=3.0,
         scf_config=cfg,
         cell=cell_ang,
     )
     ref_e_ba, ref_f_ba = fresh_ba.energy_forces(atoms_ba)
-    assert float(np.asarray(e_ba)) == pytest.approx(float(np.asarray(ref_e_ba)), abs=1e-3)
+    assert float(np.asarray(e_ba)) == pytest.approx(float(np.asarray(ref_e_ba)), abs=1e-6)
     np.testing.assert_allclose(
         np.asarray(f_ba, dtype=np.float64),
         np.asarray(ref_f_ba, dtype=np.float64),
-        atol=1e-2,
+        atol=1e-5,
     )
-    assert float(np.max(np.abs(np.asarray(f_ba) - np.asarray(f_ab)))) > 1.0
+    assert float(np.max(np.abs(np.asarray(f_ba) - np.asarray(f_ab)))) > 0.1
 
     fresh_moved = PeriodicDFTForceTerm(
-        pseudopotentials=mapping,
+        pseudopotentials=fresh_mapping,
         grid_shape=(8, 8, 8),
         cutoff_hartree=3.0,
         scf_config=cfg,
         cell=cell_ang,
     )
     ref_e_moved, ref_f_moved = fresh_moved.energy_forces(atoms_ab_moved)
-    assert float(np.asarray(e_moved)) == pytest.approx(float(np.asarray(ref_e_moved)), abs=1e-3)
+    assert float(np.asarray(e_moved)) == pytest.approx(
+        float(np.asarray(ref_e_moved)), abs=1e-6
+    )
     np.testing.assert_allclose(
         np.asarray(f_moved, dtype=np.float64),
         np.asarray(ref_f_moved, dtype=np.float64),
-        atol=1e-2,
+        atol=1e-5,
     )

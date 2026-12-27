@@ -22,6 +22,7 @@ from mlx_atomistic.dft._runtime_observer import RuntimeObserver, add_observed_wo
 from mlx_atomistic.dft.grids import RealSpaceGrid
 from mlx_atomistic.dft.kpoints import KPoint, TimeReversalOwnership
 from mlx_atomistic.dft.periodic_electrostatics import (
+    _cell_matrix_and_orthorhombic,
     _validate_non_coincident_periodic_sites,
 )
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
@@ -106,12 +107,13 @@ class PeriodicDFTSystem:
         *,
         pseudopotentials: Sequence[PseudopotentialData] | None = None,
     ):
-        positions_np = np.asarray(positions, dtype=np.float64)
+        positions_np = np.array(positions, dtype=np.float64, copy=True)
         if positions_np.ndim != 2 or positions_np.shape[1] != 3 or positions_np.shape[0] == 0:
             msg = "positions must have shape (n_ions, 3)"
             raise ValueError(msg)
         if not np.isfinite(positions_np).all():
             raise ValueError("positions must contain only finite values")
+        positions_np.setflags(write=False)
         if (pseudopotential is None) == (pseudopotentials is None):
             msg = "provide exactly one of pseudopotential or pseudopotentials"
             raise ValueError(msg)
@@ -137,10 +139,19 @@ class PeriodicDFTSystem:
             msg = "electron_count must be positive"
             raise ValueError(msg)
         grid = RealSpaceGrid(grid_shape, cell_lengths)
+        grid_direct = np.asarray(grid.cell.matrix, dtype=np.float64)
+        if isinstance(cell_lengths, Cell):
+            ref_direct: np.ndarray | None = None
+            ref_is_ortho = False
+        else:
+            raw_direct, ref_is_ortho = _cell_matrix_and_orthorhombic(cell_lengths)
+            ref_direct = None if np.array_equal(raw_direct, grid_direct) else raw_direct
         _validate_non_coincident_periodic_sites(
             positions_np,
-            np.asarray(grid.cell.matrix, dtype=np.float64),
+            grid_direct,
             is_orthorhombic=grid.cell.is_orthorhombic,
+            reference_direct_matrix=ref_direct,
+            reference_is_orthorhombic=ref_is_ortho,
         )
         object.__setattr__(self, "grid", grid)
         object.__setattr__(self, "positions", positions_np)
@@ -211,13 +222,13 @@ class PeriodicDFTSystem:
                 raise ValueError(msg)
         if units == "angstrom":
             matrix_bohr = raw_matrix * _ANGSTROM_TO_BOHR
-            cell_bohr = Cell(matrix_bohr)
+            cell_arg: Cell | np.ndarray = matrix_bohr
         else:
             matrix_bohr = raw_matrix
-            cell_bohr = cell if isinstance(cell, Cell) else Cell(matrix_bohr)
+            cell_arg = cell if isinstance(cell, Cell) else matrix_bohr
         cartesian_positions = fractional_np @ matrix_bohr
         return cls(
-            cell_bohr,
+            cell_arg,
             grid_shape,
             cartesian_positions,
             pseudopotential,
@@ -329,8 +340,11 @@ class PeriodicDFTSystem:
             direct = np.asarray(self.grid.cell.matrix, dtype=np.float64)
             fractional = positions @ np.linalg.inv(direct)
             positions = fractional @ np.asarray(replacement.matrix, dtype=np.float64)
+            cell_arg: Cell | Sequence[float] | Sequence[Sequence[float]] = replacement
+        else:
+            cell_arg = cell
         return PeriodicDFTSystem(
-            replacement,
+            cell_arg,
             self.grid.shape,
             positions,
             electron_count=self.electron_count,

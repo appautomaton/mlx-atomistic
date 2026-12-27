@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal
 
 import mlx.core as mx
@@ -272,7 +273,42 @@ class PeriodicDFTForceTerm:
         resolved_units.validate()
 
         self.name = str(name)
-        self._pseudopotentials = pseudopotentials
+        if isinstance(pseudopotentials, PseudopotentialData):
+            self._pseudopotentials: (
+                PseudopotentialData
+                | tuple[PseudopotentialData, ...]
+                | Mapping[str, PseudopotentialData]
+            ) = pseudopotentials
+            self._shared_pseudo_fingerprint: str | None = _pseudopotential_fingerprint(
+                pseudopotentials
+            )
+            self._symbol_fingerprints: Mapping[str, str] | None = None
+            self._sequence_assignment_key: tuple[str, ...] | None = None
+        elif isinstance(pseudopotentials, Mapping):
+            copied_map: dict[str, PseudopotentialData] = {}
+            fingerprints: dict[str, str] = {}
+            for raw_symbol, value in pseudopotentials.items():
+                if not isinstance(value, PseudopotentialData):
+                    msg = f"pseudopotential for {raw_symbol!r} must be PseudopotentialData"
+                    raise TypeError(msg)
+                symbol_key = str(raw_symbol)
+                copied_map[symbol_key] = value
+                fingerprints[symbol_key] = _pseudopotential_fingerprint(value)
+            self._pseudopotentials = MappingProxyType(copied_map)
+            self._shared_pseudo_fingerprint = None
+            self._symbol_fingerprints = MappingProxyType(fingerprints)
+            self._sequence_assignment_key = None
+        else:
+            copied_seq = tuple(pseudopotentials)
+            if any(not isinstance(value, PseudopotentialData) for value in copied_seq):
+                msg = "pseudopotentials must contain PseudopotentialData instances"
+                raise TypeError(msg)
+            self._pseudopotentials = copied_seq
+            self._shared_pseudo_fingerprint = None
+            self._symbol_fingerprints = None
+            self._sequence_assignment_key = tuple(
+                _pseudopotential_fingerprint(value) for value in copied_seq
+            )
         self._grid_shape = parsed_grid
         self._cutoff_hartree = float(cutoff_hartree)
         self._symbols = None if symbols is None else tuple(str(s) for s in symbols)
@@ -296,7 +332,6 @@ class PeriodicDFTForceTerm:
         self._last_scf: PeriodicSCFResult | None = None
         self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
         self._cached_output: tuple[mx.array, mx.array] | None = None
-        self._pseudo_identity_cache: dict[int, tuple[PseudopotentialData, str]] = {}
         self._scf_history: list[BOMDSCFRecord] = []
 
     @property
@@ -328,16 +363,24 @@ class PeriodicDFTForceTerm:
         self._cached_key = None
         self._cached_output = None
 
-    def _pseudo_identity(self, pseudopotential: PseudopotentialData) -> str:
-        key = id(pseudopotential)
-        cached = self._pseudo_identity_cache.get(key)
-        if cached is not None and cached[0] is pseudopotential:
-            return cached[1]
-        digest = _pseudopotential_fingerprint(pseudopotential)
-        if len(self._pseudo_identity_cache) >= 256:
-            self._pseudo_identity_cache.clear()
-        self._pseudo_identity_cache[key] = (pseudopotential, digest)
-        return digest
+    def _resolve_assignment(
+        self,
+        *,
+        n_atoms: int,
+        symbols: Sequence[str] | None,
+    ) -> tuple[tuple[PseudopotentialData, ...], tuple[str, ...]]:
+        per_ion = _resolve_per_ion_pseudopotentials(
+            self._pseudopotentials,
+            n_atoms=n_atoms,
+            symbols=symbols,
+        )
+        if self._shared_pseudo_fingerprint is not None:
+            return per_ion, (self._shared_pseudo_fingerprint,) * n_atoms
+        if self._symbol_fingerprints is not None:
+            assert symbols is not None
+            return per_ion, tuple(self._symbol_fingerprints[str(s)] for s in symbols)
+        assert self._sequence_assignment_key is not None
+        return per_ion, self._sequence_assignment_key
 
     def _unpack_inputs(
         self,
@@ -368,12 +411,10 @@ class PeriodicDFTForceTerm:
         length_to_ang = self._unit_system.coordinate_scale_to_angstrom
         positions_ang = np.asarray(coord_md, dtype=np.float64) * length_to_ang
         cell_ang = np.asarray(cell_md.matrix, dtype=np.float64) * length_to_ang
-        per_ion = _resolve_per_ion_pseudopotentials(
-            self._pseudopotentials,
+        per_ion, assignment_key = self._resolve_assignment(
             n_atoms=int(positions_ang.shape[0]),
             symbols=symbols,
         )
-        assignment_key = tuple(self._pseudo_identity(value) for value in per_ion)
 
         cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
         if self._cached_key == cache_key and self._cached_output is not None:
