@@ -72,6 +72,24 @@ to those rotations. It cannot establish the lowest energy across electronic
 states. A polarizable RHF calculation needs the induced-dipole response,
 which the ordinary RHF stability operator does not provide.
 
+A Kohn–Sham state also needs its molecule and basis, because the search
+integrates the exchange-correlation response on the SCF grid. Call
+[`qc.analyze_rks_stability`](../src/mlx_atomistic/qc/ks_stability.py) or
+`qc.analyze_uks_stability` with the unchanged result and its integrals.
+They cover LDA, GGA and global hybrids in float64 on the CPU and refuse
+range-separated functionals, FP32 results and results that do not record
+or reproduce their own model. The curvature is that of the SCF energy,
+so its eigenvalues are not excitation energies. Use the medium grid or a
+finer one for open-shell atoms and linear molecules. Their free rotations
+of a partly filled shell can look unstable on a coarse grid.
+
+```python
+state = qc.run_rks(integrals, basis, grid, functional="b3lyp")
+found = qc.analyze_rks_stability(state, integrals, system=molecule, basis=basis)
+if found["rks_to_uks_triplet"].status == "unstable":
+    print("a broken-symmetry UKS state has lower energy")
+```
+
 Here `source` and `target` are two nearby closed-shell molecular systems.
 The projection takes place on the CPU in float64. It can cost more than
 the iterations it saves on small systems, so it is opt-in.

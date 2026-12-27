@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 import numpy as np
 import scipy.linalg
@@ -26,9 +26,15 @@ from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.rohf import ROHFResult
 from mlx_atomistic.qc.uhf import UHFResult
 
-StabilityReferenceKind = Literal["rhf", "rohf", "uhf"]
+StabilityReferenceKind = Literal["rhf", "rohf", "uhf", "rks", "uks"]
 StabilityChannel = Literal[
-    "rhf_internal_singlet", "rhf_to_uhf_triplet", "rohf_internal", "uhf_internal"
+    "rhf_internal_singlet",
+    "rhf_to_uhf_triplet",
+    "rohf_internal",
+    "uhf_internal",
+    "rks_internal_singlet",
+    "rks_to_uks_triplet",
+    "uks_internal",
 ]
 RHFStabilityChannel = Literal["rhf_internal_singlet", "rhf_to_uhf_triplet"]
 
@@ -138,7 +144,7 @@ def _canonicalize_unit_vector(vec: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class OrbitalStabilityResult:
-    """Result container for real RHF, ROHF or UHF orbital stability analysis.
+    """Result container for real orbital stability analysis of a molecular SCF state.
 
     The verdict only applies to the specified real orbital rotations. A
     converged search without negative curvature does not establish a global
@@ -146,11 +152,13 @@ class OrbitalStabilityResult:
     and read-only float64 arrays.
 
     Attributes:
-        reference_kind: Electronic reference type, ``"rhf"``, ``"rohf"`` or
-            ``"uhf"``.
+        reference_kind: Electronic reference type, ``"rhf"``, ``"rohf"``,
+            ``"uhf"``, ``"rks"`` or ``"uks"``.
         stability_channel: Hessian channel evaluated, one of
             ``"rhf_internal_singlet"``, ``"rhf_to_uhf_triplet"``,
-            ``"rohf_internal"``, or ``"uhf_internal"``.
+            ``"rohf_internal"``, ``"uhf_internal"``,
+            ``"rks_internal_singlet"``, ``"rks_to_uks_triplet"``, or
+            ``"uks_internal"``.
         lowest_eigenvalues: Read-only 1D float64 array of stability Hessian
             Ritz estimates in Hartree, sorted ascending. Empty when the
             occupied-virtual rotation space has zero dimension.
@@ -186,25 +194,13 @@ class OrbitalStabilityResult:
         return "stable" if self.is_stable else "unstable"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.reference_kind, str) or self.reference_kind not in (
-            "rhf",
-            "rohf",
-            "uhf",
+        for name, allowed in (
+            ("reference_kind", get_args(StabilityReferenceKind)),
+            ("stability_channel", get_args(StabilityChannel)),
         ):
-            msg = f"reference_kind must be 'rhf', 'rohf' or 'uhf', got {self.reference_kind!r}"
-            raise ValueError(msg)
-        if not isinstance(self.stability_channel, str) or self.stability_channel not in (
-            "rhf_internal_singlet",
-            "rhf_to_uhf_triplet",
-            "rohf_internal",
-            "uhf_internal",
-        ):
-            msg = (
-                "stability_channel must be 'rhf_internal_singlet', "
-                "'rhf_to_uhf_triplet', 'rohf_internal', or 'uhf_internal', "
-                f"got {self.stability_channel!r}"
-            )
-            raise ValueError(msg)
+            value = getattr(self, name)
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
         if not self.stability_channel.startswith(self.reference_kind + "_"):
             raise ValueError("stability_channel does not match reference_kind")
         evals = _freeze_1d_array(self.lowest_eigenvalues, "lowest_eigenvalues")

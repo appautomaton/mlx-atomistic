@@ -1834,7 +1834,8 @@ def run_rks(
     SCF continues from the lower state, and if it does not settle, the result has
     ``converged=False`` and a ``RuntimeWarning`` is raised. This is common for separated
     fragments, where many functionals favor fractional charges. No other test of stability is
-    made, so the state need not be the ground state.
+    made, so the state need not be the ground state. `analyze_rks_stability` searches for
+    orbital rotations that lower the energy.
 
     Args:
         integrals: Validated `RIIntegrals` container with an even electron
