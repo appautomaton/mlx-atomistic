@@ -33,8 +33,13 @@ def admit_scf(
     history: int,
     exchange_columns: int,
     lr_bytes: int = 0,
+    response_bytes: int = 0,
 ) -> None:
-    """Count shared inputs once and forecast dense orbital and DIIS storage."""
+    """Count shared inputs once and forecast dense orbital and DIIS storage.
+
+    ``response_bytes`` is what an environment that relaxes with the density
+    holds in addition. It is still to be allocated, like the SCF arrays.
+    """
     # Three shared matrices plus density, Fock, coefficients, error and a
     # Fock/error pair per DIIS record in each spin channel.
     n = integrals.n_ao
@@ -44,6 +49,7 @@ def admit_scf(
     row = 8 * n * exchange_columns
     n_aux = max(integrals.n_aux, lr_bytes // (8 * n**2))
     scratch += 2 * min(n_aux * row, max(row, _EXCHANGE_PANEL_BYTES))
+    scratch += response_bytes
     resident = resident_factor_bytes(integrals, integrals.b_tensor) + lr_bytes
     _admission.admit(int(resident) + scratch, additional_bytes=scratch)
 

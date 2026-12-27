@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import tracemalloc
 from dataclasses import replace
 
 import mlx.core as mx
@@ -625,6 +626,146 @@ def test_state_without_a_field_or_a_response_is_still_checked() -> None:
         compute_state_specific_polarization_shift(replace(result, polarizable_field=softer), delta)
     with pytest.raises(ValueError, match="converged coupled reference"):
         compute_state_specific_polarization_shift(_bent_water(quiet, max_iterations=1), delta)
+
+
+def _site_lattice(n_sites: int) -> tuple[PolarizableSiteField, np.ndarray]:
+    """Return jittered sites 4 bohr apart, close enough to need the full stability check."""
+
+    rng = np.random.default_rng(3)
+    grid = np.stack(np.meshgrid(*[np.arange(4.0)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+    positions = 4.0 * grid[:n_sites] + rng.normal(scale=0.2, size=(n_sites, 3))
+    sites = PolarizableSiteField(positions, rng.normal(size=n_sites), np.full(n_sites, 3.0))
+    return sites, 0.01 * rng.normal(size=(n_sites, 3))
+
+
+def _peak_bytes(call) -> int:
+    call()
+    tracemalloc.start()
+    try:
+        call()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_one_request_covers_the_measured_response_workspace(monkeypatch, direct) -> None:
+    sites, field = _site_lattice(60)
+    # Only the sizes of this state matter. Its field integrals are plain numbers.
+    delta = np.eye(20)
+    water = _bent_water(PolarizableSiteField(np.zeros((0, 3)), np.zeros(0), np.zeros(0)))
+    state = replace(
+        water,
+        rhf=replace(water.rhf, overlap_matrix=np.eye(20)),
+        polarizable_field=sites,
+        electric_field_integrals=1e-3 * np.ones((60, 3, 20, 20)),
+        induced_dipoles_au=np.zeros((60, 3)),
+        site_model_fingerprint=_pe_mod._site_model_fingerprint(sites),
+    )
+    requests: list[int] = []
+    monkeypatch.setattr(
+        _pe_mod._admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    if not direct:
+        # Nine tiles of 20 x 20 sites, a small stability basis and more than one CG step.
+        monkeypatch.setattr(_pe_mod, "_DIRECT_SOLVE_MAX_SITES", 0)
+        monkeypatch.setattr(_pe_mod, "_MATVEC_SCRATCH_CAP_BYTES", 256 * 20**2)
+    calls = {
+        "dipoles": lambda: solve_induced_dipoles(sites, field),
+        "dipoles from a sequence": lambda: solve_induced_dipoles(sites, field.tolist()),
+        "permanent field": lambda: compute_permanent_mm_field(sites),
+        "shift": lambda: compute_state_specific_polarization_shift(state, delta),
+    }
+    for name, call in calls.items():
+        requests.clear()
+        peak = _peak_bytes(call)
+        assert len(requests) == 2 and requests[0] == requests[1], name  # One for each call.
+        assert peak <= requests[0] <= 1.7 * peak, (name, peak, requests[0])
+
+
+def test_tiled_forecast_grows_with_the_sites_and_not_with_their_pairs() -> None:
+    limit = _pe_mod._DIRECT_SOLVE_MAX_SITES
+    forecast = _pe_mod._dipole_response_bytes
+    assert forecast(limit, limit, "cpu") > 512 * limit**2 > forecast(limit + 1, limit + 1, "cpu")
+    for backend in ("cpu", "mlx_fp32"):
+        sizes = [forecast(n, n, backend) for n in (10_000, 20_000, 30_000)]
+        assert sizes[2] - sizes[1] == sizes[1] - sizes[0] < 20_000 * 10_000
+    # Without a response only vectors remain.
+    assert forecast(30_000, 0, "cpu") == forecast(30_000, 0, "mlx_fp32") < 32 * 2**20
+
+
+def test_denied_response_memory_stops_before_conversion_and_work(monkeypatch) -> None:
+    sites, field = _site_lattice(6)
+    result = _bent_water(_SITES)
+    delta = np.zeros_like(result.rhf.density_matrix)
+
+    def refuse(*_, **__):
+        raise MemoryError("no room")
+
+    def fail(*_, **__):
+        pytest.fail("work after a refusal")
+
+    monkeypatch.setattr(_pe_mod._admission, "admit", refuse)
+    for name in (
+        "_as_real_f64_copy",
+        "_as_real_f64_contiguous",
+        "_permanent_mm_field",
+        "_build_dipole_response_matrix",
+        "_scan_dipole_stability_cpu",
+        "_scan_dipole_stability_mlx_fp32",
+    ):
+        monkeypatch.setattr(_pe_mod, name, fail)
+    for limit in (512, 0):
+        monkeypatch.setattr(_pe_mod, "_DIRECT_SOLVE_MAX_SITES", limit)
+        for backend in ("cpu", "mlx_fp32"):
+            with pytest.raises(MemoryError, match="no room"):
+                solve_induced_dipoles(sites, field, backend=backend)
+            with pytest.raises(MemoryError, match="no room"):
+                compute_state_specific_polarization_shift(result, delta, backend=backend)
+    with pytest.raises(MemoryError, match="no room"):
+        compute_permanent_mm_field(sites)
+    # A wrong shape is reported before any request.
+    for wrong in (field[:5], field[:, :2], field[:5].tolist()):
+        with pytest.raises(ValueError, match="external_field_at_sites must have shape"):
+            solve_induced_dipoles(sites, wrong)
+    for wrong in (delta[1:], delta[1:].tolist()):
+        with pytest.raises(ValueError, match="delta_density_ao must have shape"):
+            compute_state_specific_polarization_shift(result, wrong)
+
+
+def test_coupled_scf_requests_the_response_with_its_own_arrays(monkeypatch) -> None:
+    requests: list[int] = []
+
+    def record(planned=None, *, additional_bytes):
+        requests.append(additional_bytes)
+
+    monkeypatch.setattr(_pe_mod._admission, "admit", record)
+    empty = PolarizableSiteField(np.zeros((0, 3)), np.zeros(0), np.zeros(0))
+    _bent_water(empty, max_iterations=2)
+    alone = requests.copy()
+    requests.clear()
+    result = _bent_water(_SITES, max_iterations=2)
+    short = requests.copy()
+    requests.clear()
+    _bent_water(_SITES, max_iterations=6, diis_space=2)
+    # The RI build, the SCF with its response, and the field tensor. No step adds a request.
+    assert len(short) == len(requests) == 3 and len(alone) == 2
+    assert short[0] == alone[0]
+    held = result.electric_field_integrals.nbytes + _pe_mod._FIELD_INT_SCRATCH_CAP_BYTES
+    assert held <= short[1] - alone[1] < held + 2**20
+
+    def refuse_scf(planned=None, *, additional_bytes):
+        if additional_bytes == short[1]:
+            raise MemoryError("no room")
+
+    def fail(*_, **__):
+        pytest.fail("work after a refusal")
+
+    monkeypatch.setattr(_pe_mod._admission, "admit", refuse_scf)
+    for name in ("compute_electric_field_integrals", "_permanent_mm_field", "_diagonalize_fock"):
+        monkeypatch.setattr(_pe_mod, name, fail)
+    with pytest.raises(MemoryError, match="no room"):
+        _bent_water(_SITES, max_iterations=2)
 
 
 def test_large_site_matrix_free_tiled_pcg_and_validation_guards() -> None:
