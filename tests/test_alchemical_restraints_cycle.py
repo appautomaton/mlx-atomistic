@@ -12,7 +12,9 @@ from scipy.integrate import IntegrationWarning, quad
 from scipy.special import erf as sp_erf
 from scipy.special import erfc as sp_erfc
 
+import mlx_atomistic._nearest_image as nearest_image
 import mlx_atomistic.enhanced_sampling as enhanced_sampling
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling import (
     ABFECycleResult,
@@ -24,6 +26,12 @@ from mlx_atomistic.enhanced_sampling import (
     build_alchemical_force_terms,
     evaluate_alchemical_u_kn,
     wrap_periodic_angle,
+)
+from mlx_atomistic.enhanced_sampling._alchemical_ukn import (
+    _eval_sparse_coul_fp64,
+    _eval_sparse_lj_fp64,
+    _PairCoulombFP64,
+    _PairLJFP64,
 )
 from mlx_atomistic.enhanced_sampling._restraints_helpers import (
     _angle_fp64,
@@ -2189,6 +2197,126 @@ def test_quadrature_extreme_stiffness_zero_integration_warning():
         dg_quad = boresch.standard_state_correction(_KBT_300K, _V0_ANGSTROM3, analytical=False)
         dg_asym = boresch.standard_state_correction(_KBT_300K, _V0_ANGSTROM3, analytical=True)
         assert abs(dg_quad - dg_asym) < 1.0e-6
+
+
+def _box_with_added_rows(multiple: int) -> np.ndarray:
+    """Return a cubic cell whose second row also holds whole multiples of the first."""
+
+    return np.array([[8.0, 0.0, 0.0], [8.0 * multiple, 8.0, 0.0], [0.0, 0.0, 8.0]])
+
+
+def _pair_frames(cell: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return one pair and a periodic translation of it, and its squared distance."""
+
+    pair = np.array([[0.0, 0.0, 0.0], [0.25, 3.25, 0.0]])
+    return np.stack([pair, pair + np.array([[1, -2, 0], [0, 3, 1]]) @ cell]), 10.625
+
+
+@pytest.mark.parametrize("multiple", [0, 4, -4])
+def test_reduced_restraint_energy_does_not_depend_on_the_cell_vectors(multiple):
+    cell = _box_with_added_rows(multiple)
+    frames, r2 = _pair_frames(cell)
+    restraint = COMRestraintPotential([0], [1], masses=[1.0, 1.0], spring_constant=2.0)
+    np.testing.assert_allclose(restraint.unscaled_energy_fp64(frames, cells=cell), r2, rtol=1e-13)
+    energy, _ = restraint.energy_forces(mx.array(frames[1]), Cell(cell))
+    assert float(energy) == pytest.approx(r2, rel=1e-5)
+
+    ideal = NonbondedPotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.0, 0.0],
+        charges=[0.0, 0.0],
+        cutoff=0.9,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(16, 16, 16), alpha=0.4, real_cutoff=0.9),
+    )
+    u_kn = evaluate_alchemical_u_kn(
+        frames,
+        cell,
+        base_force_terms=[ideal],
+        alchemical_atoms=[0],
+        states=[AlchemicalState(0.0, 0.0, 0.0), AlchemicalState(0.0, 0.0, 1.0)],
+        restraint=restraint,
+        kbt=2.5,
+    )
+    np.testing.assert_array_equal(u_kn[0], 0.0)
+    np.testing.assert_allclose(u_kn[1] - u_kn[0], 4.25, rtol=1e-13)
+
+
+@pytest.mark.parametrize("multiple", [0, 4, -4])
+def test_angular_restraint_energy_does_not_depend_on_the_cell_vectors(multiple, monkeypatch):
+    # No component of a step along this chain reaches half of the edge.
+    whole = np.array(
+        [
+            [1.0, 0.5, 0.2],
+            [0.6, 3.7, 0.9],
+            [0.9, 6.6, 0.1],
+            [1.2, 9.8, 0.4],
+            [2.9, 12.7, 1.1],
+            [2.2, 16.0, 2.4],
+        ]
+    )
+    cell = _box_with_added_rows(multiple)
+    translations = [[0, 0, 0], [1, 2, 0], [0, -3, 1], [2, 0, 0], [0, 1, 0], [0, 0, 2]]
+    restraint = BoreschRestraintPotential(
+        (0, 1, 2, 3, 4, 5),
+        r0=3.0,
+        theta_a0=1.4,
+        theta_b0=1.7,
+        phi_a0=0.4,
+        phi_b0=-0.8,
+        phi_c0=1.9,
+        k_r=2.0,
+        k_theta_a=3.0,
+        k_theta_b=5.0,
+        k_phi_a=7.0,
+        k_phi_b=11.0,
+        k_phi_c=13.0,
+    )
+    expected = restraint.unscaled_energy_fp64(whole)[0]
+    assert expected > 1.0
+
+    preparations = []
+    original = nearest_image.compact_index
+    monkeypatch.setattr(
+        nearest_image, "compact_index", lambda matrix: preparations.append(1) or original(matrix)
+    )
+    nearest_image._prepare.cache_clear()
+    frames = np.stack([whole, whole + np.array(translations) @ cell, whole + 0.3, whole])
+    np.testing.assert_allclose(
+        restraint.unscaled_energy_fp64(frames, cells=cell), expected, rtol=1e-11
+    )
+    # A box needs no preparation, and other cells need one for all frames and vectors.
+    assert len(preparations) == (multiple != 0)
+
+
+@pytest.mark.parametrize("multiple", [0, 4, -4])
+def test_fixed_pair_energies_do_not_depend_on_the_cell_vectors(multiple, monkeypatch):
+    """Pairs with a declared interaction have no cutoff that could hide a wrong image."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a pair energy asked for memory")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    cell = _box_with_added_rows(multiple)
+    frames, r2 = _pair_frames(cell)
+    pair = np.array([0]), np.array([1])
+    charges = _PairCoulombFP64(*pair, np.array([-0.3]))
+    spheres = _PairLJFP64(*pair, np.array([1.0 / 9.0]), np.array([0.5]))
+    x = (9.0 / r2) ** 3
+    for points in frames:
+        coulomb = _eval_sparse_coul_fp64(points, cell, charges, coulomb_constant=2.0, mode="bare")
+        assert coulomb == pytest.approx(-0.6 / math.sqrt(r2), rel=1e-13)
+        lennard_jones = _eval_sparse_lj_fp64(
+            points,
+            cell,
+            spheres,
+            lambda_lj=1.0,
+            softcore_alpha=0.5,
+            cutoff=None,
+            lj_shift=False,
+            switch_distance=None,
+        )
+        assert lennard_jones == pytest.approx(2.0 * (x * x - x), rel=1e-12)
 
 
 def test_evaluate_alchemical_u_kn_env_chunk_boundary_crossing():
