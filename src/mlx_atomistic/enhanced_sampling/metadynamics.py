@@ -948,9 +948,6 @@ class WellTemperedMetadynamicsBias:
         if np.any(steps_arr < 0):
             msg = "hill_history.steps must be non-negative"
             raise ValueError(msg)
-        if n_hills > 1 and np.any(np.diff(steps_arr) < 0):
-            msg = "hill_history.steps must be monotonically non-decreasing"
-            raise ValueError(msg)
 
         time_arr = _validate_real_array(
             history_raw["time"],
@@ -959,9 +956,6 @@ class WellTemperedMetadynamicsBias:
         )
         if np.any(time_arr < 0.0):
             msg = "hill_history.time must be non-negative"
-            raise ValueError(msg)
-        if n_hills > 1 and np.any(np.diff(time_arr) < 0.0):
-            msg = "hill_history.time must be monotonically non-decreasing"
             raise ValueError(msg)
 
         centers_arr = _validate_real_array(

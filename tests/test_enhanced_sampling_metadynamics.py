@@ -613,21 +613,21 @@ def test_metadynamics_bias_from_state_dict_refuses_malformed_inputs():
     with pytest.raises(ValueError, match="cv.dim"):
         WellTemperedMetadynamicsBias.from_state_dict(bad_cv_dim)
 
-    # Corrupted hill history (mismatched lengths, non-monotonic steps, invalid bounds, bools).
+    # Corrupted hill history (mismatched lengths, invalid bounds, bools).
     bad_len = copy.deepcopy(valid)
     bad_len["hill_history"]["heights"] = np.array([1.2], dtype=np.float64)
     with pytest.raises(ValueError, match="hill_history.heights"):
         WellTemperedMetadynamicsBias.from_state_dict(bad_len)
 
-    bad_steps_order = copy.deepcopy(valid)
-    bad_steps_order["hill_history"]["steps"] = np.array([10, 5], dtype=np.int64)
-    with pytest.raises(ValueError, match="monotonically"):
-        WellTemperedMetadynamicsBias.from_state_dict(bad_steps_order)
-
     bad_steps_neg = copy.deepcopy(valid)
     bad_steps_neg["hill_history"]["steps"] = np.array([-1, 5], dtype=np.int64)
     with pytest.raises(ValueError, match="non-negative"):
         WellTemperedMetadynamicsBias.from_state_dict(bad_steps_neg)
+
+    bad_time_neg = copy.deepcopy(valid)
+    bad_time_neg["hill_history"]["time"] = np.array([0.0, -0.01], dtype=np.float64)
+    with pytest.raises(ValueError, match="non-negative"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_time_neg)
 
     bad_steps_bool = copy.deepcopy(valid)
     bad_steps_bool["hill_history"]["steps"] = np.array([False, True], dtype=bool)
@@ -648,6 +648,82 @@ def test_metadynamics_bias_from_state_dict_refuses_malformed_inputs():
     bad_sigma["hill_history"]["sigmas"] = np.array([[0.35], [0.0]], dtype=np.float64)
     with pytest.raises(ValueError, match="sigmas"):
         WellTemperedMetadynamicsBias.from_state_dict(bad_sigma)
+
+
+def test_bias_state_dict_roundtrip_after_two_default_initial_step_zero_runs():
+    """Reusing one bias across two initial_step=0 runs must round-trip at 0 ULP."""
+
+    positions = mx.array(_chain(40.0, rotated=True, seed=19))
+    velocities = mx.zeros_like(positions)
+    masses = mx.full((5,), 12.0, dtype=mx.float32)
+    bonds = HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=400.0, length=1.45)
+    angles = HarmonicAnglePotential([[0, 1, 2], [1, 2, 3], [2, 3, 4]], k=80.0, angle=1.95)
+    cv = DihedralCV([0, 1, 2, 3], name="phi")
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=1.5, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    cfg = SimulationConfig(
+        dt=0.001,
+        steps=20,
+        sample_interval=10,
+        diagnostic_interval=10,
+        evaluation_interval=10,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+
+    out1 = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=(bonds, angles),
+        bias=bias,
+        pace=10,
+        masses=masses,
+        config=cfg,
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=19),
+    )
+    out2 = simulate_metadynamics_nvt(
+        out1.result.final_state.positions,
+        out1.result.final_state.velocities,
+        base_force_terms=(bonds, angles),
+        bias=bias,
+        pace=10,
+        masses=masses,
+        config=cfg,
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=23),
+    )
+
+    hist_orig = out2.bias.hill_history()
+    assert hist_orig["steps"].tolist() == [10, 20, 10, 20]
+    assert hist_orig["time"][2] < hist_orig["time"][1]
+
+    state_dict = bias.to_state_dict()
+    json_state = json.loads(
+        json.dumps(
+            state_dict,
+            default=lambda obj: obj.tolist() if isinstance(obj, np.ndarray) else obj,
+        )
+    )
+    probe = mx.array(_chain(-25.0, rotated=True, seed=31))
+    e_orig, f_orig = bias.energy_forces(probe)
+
+    for restored in (
+        WellTemperedMetadynamicsBias.from_state_dict(state_dict),
+        WellTemperedMetadynamicsBias.from_state_dict(json_state),
+    ):
+        np.testing.assert_array_equal(restored._bias_grid, bias._bias_grid)
+        np.testing.assert_array_equal(restored._coefficients_fp64, bias._coefficients_fp64)
+        np.testing.assert_array_equal(
+            np.asarray(restored._coefficients),
+            np.asarray(bias._coefficients),
+        )
+        hist_rest = restored.hill_history()
+        for key in hist_orig:
+            np.testing.assert_array_equal(hist_rest[key], hist_orig[key])
+        e_rest, f_rest = restored.energy_forces(probe)
+        assert np.asarray(e_rest).tobytes() == np.asarray(e_orig).tobytes()
+        assert np.asarray(f_rest).tobytes() == np.asarray(f_orig).tobytes()
 
 
 def test_simulate_metadynamics_nvt_split_two_segment_continuation_parity():
