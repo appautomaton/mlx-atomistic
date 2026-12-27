@@ -32,6 +32,9 @@ _DECOMPOSITION_CHUNK = 65_536
 _ELEMENTARY_CHARGE_C = 1.602176634e-19
 _BOLTZMANN_J_PER_K = 1.380649e-23
 _CONDUCTIVITY_NUMERATOR = (_ELEMENTARY_CHARGE_C * _ELEMENTARY_CHARGE_C) * 1e22
+# Cell vectors rounded to float32 change the volume by a few float32 epsilons, and by more for
+# skewed vectors.
+_VOLUME_RTOL = 64.0 * float(np.finfo(np.float32).eps)
 _UNSET = object()
 
 
@@ -72,6 +75,9 @@ class CollectiveChargeDisplacement:
             length unit.
         species: The same displacements split by species as a
             `SpeciesChargeDisplacement`, or ``None`` when no species were given.
+        cell_volume: Volume of the fixed ``cell`` in the input length unit cubed,
+            or ``None`` when no cell was given. It has to be converted with the
+            other values when a record is converted to other units.
     """
 
     lag_times: np.ndarray
@@ -82,6 +88,7 @@ class CollectiveChargeDisplacement:
     net_charge: float
     largest_step: float
     species: SpeciesChargeDisplacement | None = None
+    cell_volume: float | None = None
 
 
 @dataclass(frozen=True)
@@ -575,8 +582,8 @@ def collective_charge_mean_squared_displacement(
     Returns:
         Lag times, origin counts, total, self, and cross collective charge
         mean squared displacements, net charge of the selection, the largest
-        adjacent-frame step across all tracked particles, and the parts of each
-        species if ``species`` was given.
+        adjacent-frame step across all tracked particles, the parts of each
+        species if ``species`` was given, and the volume of ``cell``.
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
@@ -696,6 +703,12 @@ def collective_charge_mean_squared_displacement(
         cross_mean_squared,
     ):
         arr.setflags(write=False)
+    cell_volume = None
+    if setup.matrix is not None:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            # The search vectors span a cell of the same lattice, so the volume is the same.
+            first, second, third = setup.matrix
+            cell_volume = abs(float(first @ np.cross(second, third)))
     return CollectiveChargeDisplacement(
         lag_times=setup.lag_times,
         origin_counts=origin_counts,
@@ -709,6 +722,7 @@ def collective_charge_mean_squared_displacement(
             if parts is None
             else parts.average(origin_counts, setup.zero_slot, _drift_correction(setup))
         ),
+        cell_volume=cell_volume,
     )
 
 
@@ -909,10 +923,16 @@ def fit_collective_conductivity_window(
     responsible for using corresponding groups and weights in all replicas, and for
     the frame of replicas without a record.
 
-    The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K),
-    common fixed volume, unaliased sampling, statistical independence of
-    replicas (do not pass split halves or pooled curves as independent
-    replicas), consistent charge convention, and physical reference frame.
+    Every replica that records its ``cell_volume`` must have the volume
+    ``volume_angstrom3``. Replicas in different cells are different systems and are
+    refused, not rescaled. Fit each volume on its own, with its own replicas. Records
+    without a volume, for example from unwrapped frames, rely on the argument alone.
+
+    The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K), a
+    common fixed volume where it is not recorded, unaliased sampling, statistical
+    independence of replicas (do not pass split halves or pooled curves as
+    independent replicas), consistent charge convention, and physical reference
+    frame.
     Charged subgroups (any replica with ``net_charge != 0``) require an
     explicit ``reference_frame`` label. This function reports apparent
     conductivities over the requested window only. It does not infer diffusive
@@ -927,7 +947,8 @@ def fit_collective_conductivity_window(
             interval in ps with ``0 < start_time < end_time`` selecting at
             least 4 distinct lag times.
         volume_angstrom3: Common positive fixed simulation cell volume in cubic
-            Angstrom.
+            Angstrom. It may differ from a recorded volume by the rounding of a cell
+            in single precision, a relative 7.6e-6.
         temperature_k: Common positive simulation temperature in kelvin.
         reference_frame: Optional non-empty label naming the physical reference
             frame used when computing the displacements. Required when any
@@ -947,8 +968,9 @@ def fit_collective_conductivity_window(
         ValueError: If ``replicas`` is empty, grids are invalid or mismatched,
             raw total or self MSD is negative, ``total == self + cross`` is
             incompatible, ``time_window`` selects fewer than 4 distinct times,
-            ``volume_angstrom3`` or ``temperature_k`` is not finite and
-            positive, ``reference_frame`` is empty or omitted for a charged
+            ``volume_angstrom3``, a recorded volume or ``temperature_k`` is not
+            finite and positive, a recorded volume differs from
+            ``volume_angstrom3``, ``reference_frame`` is empty or omitted for a charged
             subgroup or for species, the species of the replicas do not match or do
             not add up, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
@@ -992,6 +1014,13 @@ def fit_collective_conductivity_window(
                 f"replica {idx} has nonzero net_charge ({net_q_val}), "
                 "so an explicit reference_frame is required for charged subgroups"
             )
+        if replica.cell_volume is not None:
+            recorded = _positive_finite_float(replica.cell_volume, f"replica {idx} cell_volume")
+            if abs(recorded - volume) > _VOLUME_RTOL * volume:
+                raise ValueError(
+                    f"replica {idx} was recorded in a cell of {recorded:.10g} cubic Angstrom, "
+                    f"but volume_angstrom3 is {volume:.10g}"
+                )
         raw_times = np.asarray(replica.lag_times)
         raw_total = np.asarray(replica.total_mean_squared)
         raw_self = np.asarray(replica.self_mean_squared)
