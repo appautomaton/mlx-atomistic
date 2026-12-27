@@ -662,3 +662,185 @@ def test_steered_work_retain_diagnostics_false_keeps_latest_work(monkeypatch):
     assert session_partial._carry.segment_carry.accumulated_work_f64 == pytest.approx(
         carry.accumulated_work_f64, rel=1e-6, abs=1e-7
     )
+
+
+def test_steered_work_float64_persists_across_multiple_checkpoint_roundtrips():
+    """Steered work must keep float64 precision across checkpoint serialization and resume."""
+
+    import io
+    from dataclasses import replace
+
+    from mlx_atomistic._session.carry import _session_boundary_identity
+    from mlx_atomistic.io import load_simulation_checkpoint, save_simulation_checkpoint
+
+    positions = np.zeros((1, 3), dtype=np.float32)
+    velocities = np.zeros((1, 3), dtype=np.float32)
+    # Heavy particle keeps cv near zero so each step adds ~2e-6 work (< 0.5 FP32 ULP at 100.0).
+    masses = np.array([1.0e6], dtype=np.float32)
+    target_start = 1.0
+    target_velocity = 1.0e-3
+    bias_k = 2.0
+    dt = 1.0e-3
+    initial_work = 100.0
+    terms = (_ZeroForce(),)
+
+    base = Simulation.steered(
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        bias_k=bias_k,
+        force_terms=terms,
+        dt=dt,
+        sample_interval=10,
+        diagnostic_interval=10,
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+    )
+    assert base._carry.segment_carry.accumulated_work_f64 == 0.0
+    base_ckpt = base.checkpoint()
+    seeded_steering = {**base_ckpt.steering, "accumulated_work": initial_work}
+    seeded_meta = dict(base_ckpt.metadata)
+    seeded_ckpt = replace(base_ckpt, steering=seeded_steering, metadata=seeded_meta)
+    seeded_ckpt.metadata["session_boundary_sha256"] = _session_boundary_identity(seeded_ckpt)
+
+    # Round-trip the seeded checkpoint through the binary NPZ checkpoint codec.
+    seed_stream = io.BytesIO()
+    save_simulation_checkpoint(
+        seed_stream,
+        seeded_ckpt.state(),
+        thermostat=seeded_ckpt.thermostat,
+        neighbor_policy=seeded_ckpt.neighbor_policy,
+        force_terms=seeded_ckpt.force_terms,
+        diagnostic_cursor=seeded_ckpt.diagnostic_cursor,
+        metadata=seeded_ckpt.metadata,
+        prng_key=seeded_ckpt.prng_key,
+        steering=seeded_ckpt.steering,
+    )
+    seed_stream.seek(0)
+    seed_loaded = load_simulation_checkpoint(seed_stream)
+
+    # 1. Ten 1-step checkpoint round-trips where every single increment (~2e-6) is below
+    # half an FP32 ULP at 100.0 (~3.81e-6), so FP32 checkpoint narrowing would lose 100%.
+    sim_continuous = Simulation.from_checkpoint(seed_loaded, force_terms=terms)
+    sim_continuous.run(10)
+
+    sim_split = Simulation.from_checkpoint(seed_loaded, force_terms=terms)
+    for _ in range(10):
+        sim_split.run(1)
+        buf = io.BytesIO()
+        sim_split.export(buf, fmt="checkpoint")
+        buf.seek(0)
+        loaded = load_simulation_checkpoint(buf)
+        saved_work = loaded.steering["accumulated_work"]
+        assert isinstance(saved_work, float)
+        assert saved_work != float(np.float32(saved_work))
+        sim_split = Simulation.from_checkpoint(loaded, force_terms=terms)
+        assert sim_split.summary()["steering"]["accumulated_work"] == saved_work
+
+    work_continuous = sim_continuous.summary()["steering"]["accumulated_work"]
+    work_split = sim_split.summary()["steering"]["accumulated_work"]
+    assert work_split - initial_work > 1.5e-5
+    assert abs(work_split - work_continuous) < 1e-12
+
+    # 2. Multi-segment run (5 x 100 = 500 steps) across checkpoint boundaries.
+    sim_long_continuous = Simulation.from_checkpoint(seed_loaded, force_terms=terms)
+    sim_long_continuous.run(500)
+
+    sim_long_split = Simulation.from_checkpoint(seed_loaded, force_terms=terms)
+    for _ in range(5):
+        sim_long_split.run(100)
+        buf = io.BytesIO()
+        sim_long_split.export(buf, fmt="checkpoint")
+        buf.seek(0)
+        loaded = load_simulation_checkpoint(buf)
+        sim_long_split = Simulation.from_checkpoint(loaded, force_terms=terms)
+
+    long_continuous = sim_long_continuous.summary()["steering"]["accumulated_work"]
+    long_split = sim_long_split.summary()["steering"]["accumulated_work"]
+    assert abs(long_split - long_continuous) < 1e-12
+
+
+def test_steered_v1_checkpoint_backward_compatibility():
+    """Legacy v1 checkpoints with float32-rounded or omitted work must restore cleanly."""
+
+    import io
+    from dataclasses import replace
+
+    from mlx_atomistic._session.carry import _session_boundary_identity
+    from mlx_atomistic.io import load_simulation_checkpoint, save_simulation_checkpoint
+
+    positions = np.zeros((1, 3), dtype=np.float32)
+    velocities = np.zeros((1, 3), dtype=np.float32)
+    masses = np.array([1.0e6], dtype=np.float32)
+    terms = (_ZeroForce(),)
+    dt = 1.0e-3
+
+    base = Simulation.steered(
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=1.0,
+        target_velocity=1.0e-3,
+        bias_k=2.0,
+        force_terms=terms,
+        dt=dt,
+        sample_interval=10,
+        diagnostic_interval=10,
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+    )
+    base_ckpt = base.checkpoint()
+
+    # Legacy v1 checkpoint carrying a float32-rounded accumulated_work scalar.
+    v1_work = float(np.float32(100.123456))
+    v1_ckpt = replace(
+        base_ckpt,
+        steering={**base_ckpt.steering, "accumulated_work": v1_work},
+        metadata=dict(base_ckpt.metadata),
+    )
+    v1_ckpt.metadata["session_boundary_sha256"] = _session_boundary_identity(v1_ckpt)
+
+    stream = io.BytesIO()
+    save_simulation_checkpoint(
+        stream,
+        v1_ckpt.state(),
+        thermostat=v1_ckpt.thermostat,
+        neighbor_policy=v1_ckpt.neighbor_policy,
+        force_terms=v1_ckpt.force_terms,
+        diagnostic_cursor=v1_ckpt.diagnostic_cursor,
+        metadata=v1_ckpt.metadata,
+        prng_key=v1_ckpt.prng_key,
+        steering=v1_ckpt.steering,
+    )
+    stream.seek(0)
+    resumed_v1 = Simulation.from_checkpoint(load_simulation_checkpoint(stream), force_terms=terms)
+    assert resumed_v1.summary()["steering"]["accumulated_work"] == v1_work
+    assert resumed_v1._carry.segment_carry.accumulated_work_f64 == v1_work
+
+    # Subsequent tiny increments accumulate in float64 without FP32 swallowing.
+    resumed_v1.run(10)
+    work_after = resumed_v1.summary()["steering"]["accumulated_work"]
+    expected_delta = sum(
+        (-2.0 * (0.0 - (1.0 + 1.0e-3 * s * dt))) * (1.0e-3 * dt) for s in range(1, 11)
+    )
+    assert work_after - v1_work == pytest.approx(expected_delta, rel=1e-4, abs=1e-10)
+
+    # Direct carry mutation of accumulated_work remains consistent with steering.py.
+    resumed_v1._carry.segment_carry.accumulated_work = mx.array(7.5, dtype=mx.float32)
+    assert resumed_v1._carry.accumulated_work == pytest.approx(7.5, abs=0.0)
+
+    # Legacy checkpoint omitting accumulated_work from steering metadata defaults to 0.0.
+    omitted_steering = {k: v for k, v in base_ckpt.steering.items() if k != "accumulated_work"}
+    omitted_ckpt = replace(
+        base_ckpt,
+        steering=omitted_steering,
+        metadata=dict(base_ckpt.metadata),
+    )
+    omitted_ckpt.metadata["session_boundary_sha256"] = _session_boundary_identity(omitted_ckpt)
+    resumed_omitted = Simulation.from_checkpoint(omitted_ckpt, force_terms=terms)
+    assert resumed_omitted.summary()["steering"]["accumulated_work"] == 0.0
+    assert resumed_omitted._carry.segment_carry.accumulated_work_f64 == 0.0

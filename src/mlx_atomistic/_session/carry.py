@@ -2063,10 +2063,20 @@ class SteeredHotCarry:
         """Current cumulative external steering work."""
 
         work = self.segment_carry.accumulated_work
+        work_f64 = self.segment_carry.accumulated_work_f64
         if work is None:
-            return 0.0
-        mx.eval(work)
-        return float(np.asarray(work).item())
+            return 0.0 if work_f64 is None else float(work_f64)
+        if isinstance(work, (int, float, np.integer, np.floating)):
+            return float(work)
+        work_mx = as_mx_array(work)
+        mx.eval(work_mx)
+        work_np = np.asarray(work_mx)
+        work_val = float(work_np.item())
+        if work_f64 is not None and (
+            float(np.asarray(work_f64, dtype=work_np.dtype)) == work_val
+        ):
+            return float(work_f64)
+        return work_val
 
     @property
     def previous_target(self) -> float:
@@ -2191,6 +2201,7 @@ class SteeredHotCarry:
             prng_key=live_key,
             rng_step_offset=resolved_offset,
             accumulated_work=mx.array(0.0, dtype=pos_mx.dtype),
+            accumulated_work_f64=0.0,
             previous_target=target_start_f,
             protocol_time=0.0,
         )
@@ -2351,8 +2362,12 @@ class SteeredHotCarry:
                 msg = f"{key} does not match checkpoint steering metadata"
                 raise ValueError(msg)
 
+        accumulated_work_f64 = _validate_real_scalar(
+            ckpt_steering.get("accumulated_work", 0.0),
+            name="accumulated_work",
+        )
         accumulated_work = mx.array(
-            float(ckpt_steering.get("accumulated_work", 0.0)),
+            accumulated_work_f64,
             dtype=state.positions.dtype,
         )
         protocol_time = float(ckpt_steering.get("protocol_time", 0.0))
@@ -2384,6 +2399,7 @@ class SteeredHotCarry:
             prng_key=live_key,
             rng_step_offset=resolved_offset,
             accumulated_work=accumulated_work,
+            accumulated_work_f64=accumulated_work_f64,
             previous_target=previous_target,
             protocol_time=protocol_time,
             last_diagnostic_step=int(checkpoint.diagnostic_cursor),

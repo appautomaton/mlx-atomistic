@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._dihedral_geometry import (
     _signed_dihedral_angle_iupac,
     dihedral_forces_from_d_energy_d_theta,
@@ -21,10 +22,44 @@ from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.enhanced_sampling.cv import DihedralCV, wrap_periodic_angle
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms
 from mlx_atomistic.forcefields import _explicit_intramolecular_zero_virial
-from mlx_atomistic.md import Thermostat, simulate_nvt
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.md import (
+    LangevinThermostat,
+    NoseHooverThermostat,
+    Thermostat,
+    _admit_direct_md,
+    _flush_reporters,
+    _LangevinBlockRoute,
+    _NPTSegmentAccumulator,
+    _NVTSegmentCarry,
+    _reporters_need_energy_by_term,
+    _simulate_nvt,
+)
+from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 from mlx_atomistic.nonbonded import diagonal_strain_virial
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
+
+WELL_TEMPERED_METADYNAMICS_BIAS_STATE_SCHEMA = (
+    "mlx-atomistic.well-tempered-metadynamics-bias.v1"
+)
+_BIAS_STATE_KEYS = frozenset(
+    {
+        "schema",
+        "cv",
+        "height",
+        "sigmas",
+        "bias_factor",
+        "temperature",
+        "boltzmann_constant",
+        "grid_widths",
+        "name",
+        "supports_virial",
+        "analytic_virial_supported",
+        "bias_grid",
+        "hill_history",
+    }
+)
+_CV_SPEC_KEYS = frozenset({"type", "name", "atoms", "dim", "periodic", "period"})
+_HILL_HISTORY_KEYS = frozenset({"steps", "time", "centers", "heights", "sigmas"})
 
 _HERMITE_MATRIX = np.asarray(
     [
@@ -168,8 +203,155 @@ def _eval_periodic_spline_np(
     return np.einsum("...i,...ij,...j->...", p0, patch, p1)
 
 
+def _contains_bool(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, mx.array):
+        return bool(value.dtype == mx.bool_)
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return any(_contains_bool(item) for item in value.flat)
+        return False
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return any(_contains_bool(item) for item in value)
+    return False
+
+
+def _validate_real_scalar(
+    value: object,
+    *,
+    name: str,
+    allow_inf: bool = False,
+    min_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        msg = f"{name} must be a non-boolean real scalar"
+        raise ValueError(msg)
+    result = float(value)
+    if math.isnan(result):
+        msg = f"{name} must not be NaN"
+        raise ValueError(msg)
+    if not allow_inf and not math.isfinite(result):
+        msg = f"{name} must be finite"
+        raise ValueError(msg)
+    if result == -math.inf:
+        msg = f"{name} must not be negative infinity"
+        raise ValueError(msg)
+    if min_value is not None:
+        if strict_min and result <= min_value:
+            msg = f"{name} must be greater than {min_value}, got {result}"
+            raise ValueError(msg)
+        if not strict_min and result < min_value:
+            msg = f"{name} must be at least {min_value}, got {result}"
+            raise ValueError(msg)
+    return result
+
+
+def _validate_bool_scalar(value: object, *, name: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        msg = f"{name} must be a boolean"
+        raise ValueError(msg)
+    return bool(value)
+
+
+def _validate_int_scalar(value: object, *, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a non-boolean integer"
+        raise ValueError(msg)
+    return int(value)
+
+
+def _validate_real_array(
+    value: object,
+    *,
+    name: str,
+    expected_shape: tuple[int, ...] | None = None,
+    expected_ndim: int | None = None,
+) -> np.ndarray:
+    if isinstance(value, (str, bytes)) or _contains_bool(value):
+        msg = f"{name} must contain non-boolean finite real numbers"
+        raise ValueError(msg)
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError) as exc:
+        msg = f"{name} must be convertible to a real numeric array"
+        raise ValueError(msg) from exc
+    if (
+        raw.dtype == np.bool_
+        or raw.dtype.hasobject
+        or not np.issubdtype(raw.dtype, np.number)
+        or np.issubdtype(raw.dtype, np.complexfloating)
+    ):
+        msg = f"{name} must contain real numbers"
+        raise ValueError(msg)
+    arr = np.array(raw, dtype=np.float64, copy=True)
+    if expected_ndim is not None and arr.ndim != expected_ndim:
+        msg = f"{name} must have rank {expected_ndim}, got shape {arr.shape}"
+        raise ValueError(msg)
+    if expected_shape is not None and arr.shape != expected_shape:
+        msg = f"{name} must have shape {expected_shape}, got {arr.shape}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(arr)):
+        msg = f"{name} must contain only finite values"
+        raise ValueError(msg)
+    return arr
+
+
+def _validate_int_array(
+    value: object,
+    *,
+    name: str,
+    expected_shape: tuple[int, ...] | None = None,
+    expected_ndim: int | None = None,
+    dtype: type[np.integer] = np.int64,
+) -> np.ndarray:
+    if isinstance(value, (str, bytes)) or _contains_bool(value):
+        msg = f"{name} must contain non-boolean integers"
+        raise ValueError(msg)
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 0
+        and expected_ndim == 1
+        and (expected_shape is None or expected_shape == (0,))
+    ):
+        return np.empty((0,), dtype=dtype)
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError) as exc:
+        msg = f"{name} must be convertible to an integer array"
+        raise ValueError(msg) from exc
+    if raw.dtype == np.bool_ or raw.dtype.hasobject or not np.issubdtype(raw.dtype, np.integer):
+        msg = f"{name} must contain integers"
+        raise ValueError(msg)
+    arr = np.array(raw, dtype=dtype, copy=True)
+    if expected_ndim is not None and arr.ndim != expected_ndim:
+        msg = f"{name} must have rank {expected_ndim}, got shape {arr.shape}"
+        raise ValueError(msg)
+    if expected_shape is not None and arr.shape != expected_shape:
+        msg = f"{name} must have shape {expected_shape}, got {arr.shape}"
+        raise ValueError(msg)
+    return arr
+
+
 def _validate_positive_vector(value: object, *, count: int, name: str) -> np.ndarray:
-    arr = np.asarray(value, dtype=np.float64)
+    if isinstance(value, (str, bytes)) or _contains_bool(value):
+        msg = f"{name} values must be non-boolean finite positive numbers"
+        raise ValueError(msg)
+    raw = np.asarray(value)
+    if (
+        raw.dtype == np.bool_
+        or raw.dtype.hasobject
+        or not np.issubdtype(raw.dtype, np.number)
+        or np.issubdtype(raw.dtype, np.complexfloating)
+    ):
+        msg = f"{name} values must be finite and positive"
+        raise ValueError(msg)
+    arr = np.asarray(raw, dtype=np.float64)
     if arr.ndim == 0:
         arr = np.full((count,), float(arr), dtype=np.float64)
     if arr.shape != (count,):
@@ -235,6 +417,179 @@ def _validate_positive_int(value: object, *, name: str) -> int:
     return result
 
 
+def _eval_periodic_spline_mx(
+    coeffs: mx.array,
+    theta: mx.array,
+    grid_widths: tuple[int, ...],
+) -> tuple[mx.array, mx.array]:
+    """Evaluate spline energy and analytic ``dE / dtheta`` in MLX."""
+
+    pi_val = mx.array(np.pi, dtype=theta.dtype)
+    two_pi = mx.array(_TWO_PI, dtype=theta.dtype)
+
+    if len(grid_widths) == 1:
+        g0 = grid_widths[0]
+        g0_f = mx.array(float(g0), dtype=theta.dtype)
+        inv_h0 = g0_f / two_pi
+        u0 = (theta[0] + pi_val) * inv_h0
+        u0 = u0 - mx.floor(u0 / g0_f) * g0_f
+        u0_floor = mx.stop_gradient(mx.floor(u0))
+        idx0 = u0_floor.astype(mx.int32) % g0
+        t0 = u0 - u0_floor
+        patch = coeffs[idx0]
+        p0 = mx.stack([mx.ones_like(t0), t0, t0 * t0, t0 * t0 * t0], axis=-1)
+        dp0 = mx.stack([mx.zeros_like(t0), mx.ones_like(t0), 2.0 * t0, 3.0 * t0 * t0], axis=-1)
+        energy = mx.sum(patch * p0)
+        dv0 = mx.sum(patch * dp0) * inv_h0
+        return energy, mx.reshape(dv0, (1,))
+
+    g0, g1 = grid_widths
+    g0_f = mx.array(float(g0), dtype=theta.dtype)
+    g1_f = mx.array(float(g1), dtype=theta.dtype)
+    inv_h0 = g0_f / two_pi
+    inv_h1 = g1_f / two_pi
+
+    u0 = (theta[0] + pi_val) * inv_h0
+    u1 = (theta[1] + pi_val) * inv_h1
+    u0 = u0 - mx.floor(u0 / g0_f) * g0_f
+    u1 = u1 - mx.floor(u1 / g1_f) * g1_f
+    u0_floor = mx.stop_gradient(mx.floor(u0))
+    u1_floor = mx.stop_gradient(mx.floor(u1))
+    idx0 = u0_floor.astype(mx.int32) % g0
+    idx1 = u1_floor.astype(mx.int32) % g1
+    t0 = u0 - u0_floor
+    t1 = u1 - u1_floor
+
+    patch = coeffs[idx0, idx1]
+    p0 = mx.stack([mx.ones_like(t0), t0, t0 * t0, t0 * t0 * t0], axis=-1)
+    p1 = mx.stack([mx.ones_like(t1), t1, t1 * t1, t1 * t1 * t1], axis=-1)
+    dp0 = mx.stack([mx.zeros_like(t0), mx.ones_like(t0), 2.0 * t0, 3.0 * t0 * t0], axis=-1)
+    dp1 = mx.stack([mx.zeros_like(t1), mx.ones_like(t1), 2.0 * t1, 3.0 * t1 * t1], axis=-1)
+
+    tmp1 = mx.sum(patch * p1[None, :], axis=-1)
+    energy = mx.sum(p0 * tmp1)
+    dv0 = mx.sum(dp0 * tmp1) * inv_h0
+    tmp0 = mx.sum(p0[:, None] * patch, axis=0)
+    dv1 = mx.sum(tmp0 * dp1) * inv_h1
+    return energy, mx.stack([dv0, dv1])
+
+
+def _validate_positions_for_cv(positions: object, cv: DihedralCV) -> mx.array:
+    coords = as_mx_array(positions)
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        msg = "positions must have shape (n_atoms, 3)"
+        raise ValueError(msg)
+    if int(coords.shape[0]) <= cv._max_atom_index:
+        msg = (
+            f"positions contain {int(coords.shape[0])} atoms, "
+            f"but atom index {cv._max_atom_index} was requested"
+        )
+        raise ValueError(msg)
+    return coords
+
+
+def _energy_forces_from_spline(
+    positions: object,
+    *,
+    cv: DihedralCV,
+    coeffs: mx.array,
+    grid_widths: tuple[int, ...],
+    cell: Cell | None,
+) -> tuple[mx.array, mx.array]:
+    coords = _validate_positions_for_cv(positions, cv)
+    _, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
+        coords,
+        cv.atoms,
+        cell,
+    )
+    theta = _signed_dihedral_angle_iupac(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
+    energy, d_energy_d_theta = _eval_periodic_spline_mx(coeffs, theta, grid_widths)
+    forces = dihedral_forces_from_d_energy_d_theta(
+        coords,
+        cv.atoms,
+        delta_ab,
+        delta_bc,
+        delta_cd,
+        d_energy_d_theta,
+        cross_ab_bc=cross_ab_bc,
+        cross_bc_cd=cross_bc_cd,
+    )
+    return energy, forces
+
+
+@dataclass(frozen=True)
+class _FrozenMetadynamicsSplineBias:
+    """Compile-safe immutable spline snapshot used inside one inter-deposit chunk."""
+
+    cv: DihedralCV
+    grid_widths: tuple[int, ...]
+    coefficients: mx.array
+    name: str
+    supports_virial: bool
+    analytic_virial_supported: bool
+
+    uses_neighbor_list: ClassVar[bool] = False
+    _neighbor_tile_diagnostic_policy: ClassVar[str] = "ignore"
+    supports_compile: ClassVar[bool] = True
+
+    @classmethod
+    def from_bias(cls, bias: WellTemperedMetadynamicsBias) -> _FrozenMetadynamicsSplineBias:
+        return cls(
+            cv=bias.cv,
+            grid_widths=bias.grid_widths,
+            coefficients=bias._coefficients,
+            name=bias.name,
+            supports_virial=bias.supports_virial,
+            analytic_virial_supported=bias.analytic_virial_supported,
+        )
+
+    def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
+        theta = self.cv.evaluate(positions, cell=cell)
+        energy, _ = _eval_periodic_spline_mx(self.coefficients, theta, self.grid_widths)
+        return energy
+
+    def energy_forces(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        del pairs
+        return _energy_forces_from_spline(
+            positions,
+            cv=self.cv,
+            coeffs=self.coefficients,
+            grid_widths=self.grid_widths,
+            cell=cell,
+        )
+
+    def analytic_virial_tensor(
+        self,
+        positions: mx.array,
+        *,
+        cell: Cell,
+        pairs: object | None,
+        masses: mx.array | None,
+        molecule_ids: object | None,
+    ) -> mx.array:
+        del pairs
+        coords = _validate_positions_for_cv(positions, self.cv)
+        zero = _explicit_intramolecular_zero_virial(
+            self.cv.atoms,
+            coords,
+            molecule_ids,
+        )
+        if zero is not None:
+            return zero
+        return diagonal_strain_virial(
+            coords,
+            cell,
+            self.potential_energy,
+            masses=masses,
+            molecule_ids=molecule_ids,
+        )
+
+
 class WellTemperedMetadynamicsBias:
     """Mutable periodic 1D or 2D Well-Tempered Metadynamics bias potential.
 
@@ -247,6 +602,7 @@ class WellTemperedMetadynamicsBias:
     metadynamics.
     """
 
+    STATE_SCHEMA: ClassVar[str] = WELL_TEMPERED_METADYNAMICS_BIAS_STATE_SCHEMA
     uses_neighbor_list: ClassVar[bool] = False
     _neighbor_tile_diagnostic_policy: ClassVar[str] = "ignore"
     supports_compile: ClassVar[bool] = False
@@ -298,25 +654,31 @@ class WellTemperedMetadynamicsBias:
             msg = f"WellTemperedMetadynamicsBias supports 1D or 2D CVs, got dim={cv.dim}"
             raise ValueError(msg)
 
-        height_val = float(height)
-        if not math.isfinite(height_val) or height_val < 0.0:
-            msg = "height must be finite and non-negative"
-            raise ValueError(msg)
-
-        bias_factor_val = float(bias_factor)
-        if math.isnan(bias_factor_val) or bias_factor_val <= 1.0:
-            msg = "bias_factor must be > 1.0 or +inf"
-            raise ValueError(msg)
-
-        temperature_val = float(temperature)
-        if not math.isfinite(temperature_val) or temperature_val <= 0.0:
-            msg = "temperature must be finite and positive"
-            raise ValueError(msg)
-
-        kb_val = float(boltzmann_constant)
-        if not math.isfinite(kb_val) or kb_val <= 0.0:
-            msg = "boltzmann_constant must be finite and positive"
-            raise ValueError(msg)
+        height_val = _validate_real_scalar(
+            height,
+            name="height",
+            min_value=0.0,
+            strict_min=False,
+        )
+        bias_factor_val = _validate_real_scalar(
+            bias_factor,
+            name="bias_factor",
+            allow_inf=True,
+            min_value=1.0,
+            strict_min=True,
+        )
+        temperature_val = _validate_real_scalar(
+            temperature,
+            name="temperature",
+            min_value=0.0,
+            strict_min=True,
+        )
+        kb_val = _validate_real_scalar(
+            boltzmann_constant,
+            name="boltzmann_constant",
+            min_value=0.0,
+            strict_min=True,
+        )
 
         sigmas_np = _validate_positive_vector(sigmas, count=cv.dim, name="sigmas")
         widths = _validate_grid_widths(grid_widths, sigmas_np)
@@ -349,6 +711,308 @@ class WellTemperedMetadynamicsBias:
         self._hill_centers: list[np.ndarray] = []
         self._hill_heights: list[float] = []
         self._hill_sigmas: list[np.ndarray] = []
+
+    def to_state_dict(self) -> dict[str, Any]:
+        """Serialize exact FP64 bias state, CV specification, and hill history.
+
+        All returned arrays and nested containers are freshly copied so mutating
+        the snapshot or continuing to deposit hills never aliases internal
+        state.
+
+        Returns:
+            Dictionary containing the versioned schema tag, CV specification,
+            bias parameters, exact FP64 bias grid, and full hill history.
+        """
+
+        return {
+            "schema": self.STATE_SCHEMA,
+            "cv": {
+                "type": "DihedralCV",
+                "name": str(self.cv.name),
+                "atoms": np.asarray(self.cv.atoms, dtype=np.int32).copy(),
+                "dim": int(self.cv.dim),
+                "periodic": bool(self.cv.periodic),
+                "period": float(self.cv.period),
+            },
+            "height": float(self.height),
+            "sigmas": np.asarray(self._sigmas_np, dtype=np.float64).copy(),
+            "bias_factor": float(self.bias_factor),
+            "temperature": float(self.temperature),
+            "boltzmann_constant": float(self.boltzmann_constant),
+            "grid_widths": tuple(int(w) for w in self._grid_widths),
+            "name": str(self.name),
+            "supports_virial": bool(self.supports_virial),
+            "analytic_virial_supported": bool(self.analytic_virial_supported),
+            "bias_grid": self._bias_grid.copy(),
+            "hill_history": self.hill_history(),
+        }
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state: Mapping[str, Any],
+        *,
+        cv: DihedralCV | None = None,
+    ) -> WellTemperedMetadynamicsBias:
+        """Restore a bias instance with exact FP64 grid and spline parity.
+
+        Reconstructs periodic spline coefficients directly from the serialized
+        FP64 bias grid instead of replaying deposited hills, preserving
+        bit-identical grids, coefficients, energies, and forces.
+
+        Args:
+            state: State mapping previously produced by ``to_state_dict``.
+            cv: Optional ``DihedralCV`` to bind instead of reconstructing one
+                from the serialized CV specification. Must match the serialized
+                type, dimension, atom indices, and periodicity. Defaults to
+                ``None``.
+
+        Returns:
+            Restored ``WellTemperedMetadynamicsBias`` instance.
+
+        Raises:
+            TypeError: If ``state`` is not a mapping.
+            ValueError: If keys, schema, CV specification, parameters, bias
+                grid, hill history, or explicit ``cv`` are invalid or
+                mismatched.
+        """
+
+        if not isinstance(state, Mapping):
+            msg = "metadynamics bias state must be a mapping"
+            raise TypeError(msg)
+
+        keys = set(state.keys())
+        missing = _BIAS_STATE_KEYS - keys
+        if missing:
+            msg = f"metadynamics bias state is missing required keys: {sorted(missing)}"
+            raise ValueError(msg)
+        extra = keys - _BIAS_STATE_KEYS
+        if extra:
+            msg = f"metadynamics bias state contains unexpected keys: {sorted(extra)}"
+            raise ValueError(msg)
+
+        schema = state["schema"]
+        if not isinstance(schema, str) or schema != cls.STATE_SCHEMA:
+            msg = f"unsupported metadynamics bias state schema {schema!r}"
+            raise ValueError(msg)
+
+        cv_spec = state["cv"]
+        if not isinstance(cv_spec, Mapping):
+            msg = "cv specification must be a mapping"
+            raise ValueError(msg)
+        cv_keys = set(cv_spec.keys())
+        if cv_keys != _CV_SPEC_KEYS:
+            msg = f"cv specification keys must be exactly {sorted(_CV_SPEC_KEYS)}"
+            raise ValueError(msg)
+        cv_type = cv_spec["type"]
+        if not isinstance(cv_type, str) or cv_type != "DihedralCV":
+            msg = f"unsupported serialized CV type {cv_type!r}"
+            raise ValueError(msg)
+        cv_name = cv_spec["name"]
+        if not isinstance(cv_name, str):
+            msg = "cv.name must be a string"
+            raise ValueError(msg)
+        cv_dim = _validate_int_scalar(cv_spec["dim"], name="cv.dim")
+        if cv_dim not in (1, 2):
+            msg = f"cv.dim must be 1 or 2, got {cv_dim}"
+            raise ValueError(msg)
+        cv_periodic = _validate_bool_scalar(cv_spec["periodic"], name="cv.periodic")
+        if not cv_periodic:
+            msg = "cv.periodic must be True for periodic metadynamics"
+            raise ValueError(msg)
+        cv_period = _validate_real_scalar(
+            cv_spec["period"],
+            name="cv.period",
+            min_value=0.0,
+            strict_min=True,
+        )
+        if not math.isclose(cv_period, _TWO_PI, rel_tol=1e-12, abs_tol=1e-12):
+            msg = f"cv.period must equal 2 * pi, got {cv_period}"
+            raise ValueError(msg)
+        atoms_np = _validate_int_array(
+            cv_spec["atoms"],
+            name="cv.atoms",
+            expected_shape=(cv_dim, 4),
+            dtype=np.int32,
+        )
+        if np.any(atoms_np < 0):
+            msg = "cv.atoms indices must be non-negative"
+            raise ValueError(msg)
+        for row_idx, row in enumerate(atoms_np.tolist()):
+            if len(set(row)) != 4:
+                msg = f"cv.atoms row {row_idx} must contain 4 distinct atom indices"
+                raise ValueError(msg)
+
+        spec_cv = DihedralCV(atoms_np, name=cv_name)
+        if cv is not None:
+            if not isinstance(cv, DihedralCV):
+                msg = (
+                    "cv does not match serialized DihedralCV specification, "
+                    f"got {type(cv).__name__}"
+                )
+                raise ValueError(msg)
+            if cv.dim != cv_dim:
+                msg = f"cv dimension mismatch: expected {cv_dim}, got {cv.dim}"
+                raise ValueError(msg)
+            if not bool(cv.periodic) or not math.isclose(
+                float(cv.period),
+                _TWO_PI,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                msg = "cv periodicity does not match serialized specification"
+                raise ValueError(msg)
+            if not np.array_equal(np.asarray(cv.atoms, dtype=np.int32), atoms_np):
+                msg = "cv atom indices do not match serialized specification"
+                raise ValueError(msg)
+            resolved_cv = cv
+        else:
+            resolved_cv = spec_cv
+
+        height_val = _validate_real_scalar(
+            state["height"],
+            name="height",
+            min_value=0.0,
+            strict_min=False,
+        )
+        sigmas_np = _validate_real_array(
+            state["sigmas"],
+            name="sigmas",
+            expected_shape=(cv_dim,),
+        )
+        if np.any(sigmas_np <= 0.0):
+            msg = "sigmas values must be finite and positive"
+            raise ValueError(msg)
+        bias_factor_val = _validate_real_scalar(
+            state["bias_factor"],
+            name="bias_factor",
+            allow_inf=True,
+            min_value=1.0,
+            strict_min=True,
+        )
+        temperature_val = _validate_real_scalar(
+            state["temperature"],
+            name="temperature",
+            min_value=0.0,
+            strict_min=True,
+        )
+        kb_val = _validate_real_scalar(
+            state["boltzmann_constant"],
+            name="boltzmann_constant",
+            min_value=0.0,
+            strict_min=True,
+        )
+        widths_arr = _validate_int_array(
+            state["grid_widths"],
+            name="grid_widths",
+            expected_shape=(cv_dim,),
+            dtype=np.int64,
+        )
+        widths = tuple(int(w) for w in widths_arr.tolist())
+        if any(w < 8 for w in widths):
+            msg = f"grid_widths entries must be at least 8, got {widths}"
+            raise ValueError(msg)
+        name_val = state["name"]
+        if not isinstance(name_val, str):
+            msg = "name must be a string"
+            raise ValueError(msg)
+        supports_virial = _validate_bool_scalar(
+            state["supports_virial"],
+            name="supports_virial",
+        )
+        analytic_virial_supported = _validate_bool_scalar(
+            state["analytic_virial_supported"],
+            name="analytic_virial_supported",
+        )
+
+        bias_grid = _validate_real_array(
+            state["bias_grid"],
+            name="bias_grid",
+            expected_shape=widths,
+        )
+
+        history_raw = state["hill_history"]
+        if not isinstance(history_raw, Mapping):
+            msg = "hill_history must be a mapping"
+            raise ValueError(msg)
+        if set(history_raw.keys()) != _HILL_HISTORY_KEYS:
+            msg = f"hill_history keys must be exactly {sorted(_HILL_HISTORY_KEYS)}"
+            raise ValueError(msg)
+        steps_arr = _validate_int_array(
+            history_raw["steps"],
+            name="hill_history.steps",
+            expected_ndim=1,
+            dtype=np.int64,
+        )
+        n_hills = int(steps_arr.shape[0])
+        if np.any(steps_arr < 0):
+            msg = "hill_history.steps must be non-negative"
+            raise ValueError(msg)
+
+        time_arr = _validate_real_array(
+            history_raw["time"],
+            name="hill_history.time",
+            expected_shape=(n_hills,),
+        )
+        if np.any(time_arr < 0.0):
+            msg = "hill_history.time must be non-negative"
+            raise ValueError(msg)
+
+        centers_arr = _validate_real_array(
+            history_raw["centers"],
+            name="hill_history.centers",
+            expected_shape=(n_hills, cv_dim),
+        )
+        if n_hills > 0 and np.any((centers_arr < -np.pi) | (centers_arr >= np.pi)):
+            msg = "hill_history.centers must lie within [-pi, pi)"
+            raise ValueError(msg)
+
+        heights_arr = _validate_real_array(
+            history_raw["heights"],
+            name="hill_history.heights",
+            expected_shape=(n_hills,),
+        )
+        if np.any(heights_arr < 0.0):
+            msg = "hill_history.heights must be non-negative"
+            raise ValueError(msg)
+
+        hist_sigmas_arr = _validate_real_array(
+            history_raw["sigmas"],
+            name="hill_history.sigmas",
+            expected_shape=(n_hills, cv_dim),
+        )
+        if np.any(hist_sigmas_arr <= 0.0):
+            msg = "hill_history.sigmas must be positive"
+            raise ValueError(msg)
+
+        restored = cls(
+            resolved_cv,
+            height=height_val,
+            sigmas=sigmas_np,
+            bias_factor=bias_factor_val,
+            temperature=temperature_val,
+            boltzmann_constant=kb_val,
+            grid_widths=widths,
+            name=name_val,
+            supports_virial=supports_virial,
+            analytic_virial_supported=analytic_virial_supported,
+        )
+        restored._bias_grid = bias_grid.copy()
+        if np.any(restored._bias_grid != 0.0):
+            if cv_dim == 1:
+                restored._coefficients_fp64 = _periodic_cubic_coefficients_1d(restored._bias_grid)
+            else:
+                restored._coefficients_fp64 = _periodic_bicubic_coefficients_2d(restored._bias_grid)
+            restored._coefficients = mx.array(
+                restored._coefficients_fp64.astype(np.float32),
+                dtype=mx.float32,
+            )
+        restored._hill_steps = [int(step) for step in steps_arr.tolist()]
+        restored._hill_time = [float(t) for t in time_arr.tolist()]
+        restored._hill_centers = [centers_arr[idx].copy() for idx in range(n_hills)]
+        restored._hill_heights = [float(h) for h in heights_arr.tolist()]
+        restored._hill_sigmas = [hist_sigmas_arr[idx].copy() for idx in range(n_hills)]
+        return restored
 
     @property
     def bias_grid(self) -> np.ndarray:
@@ -515,68 +1179,10 @@ class WellTemperedMetadynamicsBias:
     def _eval_spline_mx(self, theta: mx.array) -> tuple[mx.array, mx.array]:
         """Evaluate spline energy and analytic ``dE / dtheta`` in MLX."""
 
-        pi_val = mx.array(np.pi, dtype=theta.dtype)
-        two_pi = mx.array(_TWO_PI, dtype=theta.dtype)
-        coeffs = self._coefficients
-
-        if self.cv.dim == 1:
-            g0 = self._grid_widths[0]
-            g0_f = mx.array(float(g0), dtype=theta.dtype)
-            inv_h0 = g0_f / two_pi
-            u0 = (theta[0] + pi_val) * inv_h0
-            u0 = u0 - mx.floor(u0 / g0_f) * g0_f
-            u0_floor = mx.stop_gradient(mx.floor(u0))
-            idx0 = u0_floor.astype(mx.int32) % g0
-            t0 = u0 - u0_floor
-            patch = coeffs[idx0]
-            p0 = mx.stack([mx.ones_like(t0), t0, t0 * t0, t0 * t0 * t0], axis=-1)
-            dp0 = mx.stack([mx.zeros_like(t0), mx.ones_like(t0), 2.0 * t0, 3.0 * t0 * t0], axis=-1)
-            energy = mx.sum(patch * p0)
-            dv0 = mx.sum(patch * dp0) * inv_h0
-            return energy, mx.reshape(dv0, (1,))
-
-        g0, g1 = self._grid_widths
-        g0_f = mx.array(float(g0), dtype=theta.dtype)
-        g1_f = mx.array(float(g1), dtype=theta.dtype)
-        inv_h0 = g0_f / two_pi
-        inv_h1 = g1_f / two_pi
-
-        u0 = (theta[0] + pi_val) * inv_h0
-        u1 = (theta[1] + pi_val) * inv_h1
-        u0 = u0 - mx.floor(u0 / g0_f) * g0_f
-        u1 = u1 - mx.floor(u1 / g1_f) * g1_f
-        u0_floor = mx.stop_gradient(mx.floor(u0))
-        u1_floor = mx.stop_gradient(mx.floor(u1))
-        idx0 = u0_floor.astype(mx.int32) % g0
-        idx1 = u1_floor.astype(mx.int32) % g1
-        t0 = u0 - u0_floor
-        t1 = u1 - u1_floor
-
-        patch = coeffs[idx0, idx1]
-        p0 = mx.stack([mx.ones_like(t0), t0, t0 * t0, t0 * t0 * t0], axis=-1)
-        p1 = mx.stack([mx.ones_like(t1), t1, t1 * t1, t1 * t1 * t1], axis=-1)
-        dp0 = mx.stack([mx.zeros_like(t0), mx.ones_like(t0), 2.0 * t0, 3.0 * t0 * t0], axis=-1)
-        dp1 = mx.stack([mx.zeros_like(t1), mx.ones_like(t1), 2.0 * t1, 3.0 * t1 * t1], axis=-1)
-
-        tmp1 = mx.sum(patch * p1[None, :], axis=-1)
-        energy = mx.sum(p0 * tmp1)
-        dv0 = mx.sum(dp0 * tmp1) * inv_h0
-        tmp0 = mx.sum(p0[:, None] * patch, axis=0)
-        dv1 = mx.sum(tmp0 * dp1) * inv_h1
-        return energy, mx.stack([dv0, dv1])
+        return _eval_periodic_spline_mx(self._coefficients, theta, self._grid_widths)
 
     def _validate_positions(self, positions: object) -> mx.array:
-        coords = as_mx_array(positions)
-        if coords.ndim != 2 or coords.shape[1] != 3:
-            msg = "positions must have shape (n_atoms, 3)"
-            raise ValueError(msg)
-        if int(coords.shape[0]) <= self.cv._max_atom_index:
-            msg = (
-                f"positions contain {int(coords.shape[0])} atoms, "
-                f"but atom index {self.cv._max_atom_index} was requested"
-            )
-            raise ValueError(msg)
-        return coords
+        return _validate_positions_for_cv(positions, self.cv)
 
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
         """Return the scalar metadynamics bias energy at ``positions``.
@@ -615,25 +1221,13 @@ class WellTemperedMetadynamicsBias:
         """
 
         del pairs
-        coords = self._validate_positions(positions)
-        _, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
-            coords,
-            self.cv.atoms,
-            cell,
+        return _energy_forces_from_spline(
+            positions,
+            cv=self.cv,
+            coeffs=self._coefficients,
+            grid_widths=self._grid_widths,
+            cell=cell,
         )
-        theta = _signed_dihedral_angle_iupac(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
-        energy, d_energy_d_theta = self._eval_spline_mx(theta)
-        forces = dihedral_forces_from_d_energy_d_theta(
-            coords,
-            self.cv.atoms,
-            delta_ab,
-            delta_bc,
-            delta_cd,
-            d_energy_d_theta,
-            cross_ab_bc=cross_ab_bc,
-            cross_bc_cd=cross_bc_cd,
-        )
-        return energy, forces
 
     def analytic_virial_tensor(
         self,
@@ -711,6 +1305,44 @@ def _normalize_user_reporters(
     return tuple(reporters)
 
 
+def _admit_metadynamics_md(
+    positions: object,
+    config: SimulationConfig,
+    terms: tuple[ForceTerm, ...],
+    reporters: tuple[RuntimeReporter, ...],
+    *,
+    bias: WellTemperedMetadynamicsBias,
+    pace: int,
+    grid_snapshot_interval: int | None,
+    neighbor_manager: NeighborListManager | None,
+) -> None:
+    """Admit full NVT working set plus metadynamics telemetry once up front."""
+
+    _admit_direct_md(
+        positions,
+        config,
+        terms,
+        reporters,
+        neighbor_manager=neighbor_manager,
+    )
+    dim = bias.cv.dim
+    sample_count = 2 + (int(config.steps) // int(config.sample_interval))
+    hill_count = len(bias._hill_steps) + (int(config.steps) // pace)
+    snapshot_count = 2 + (
+        0 if grid_snapshot_interval is None else (int(config.steps) // grid_snapshot_interval)
+    )
+    grid_bytes = int(bias._bias_grid.nbytes)
+    extra_bytes = (
+        2 * snapshot_count * grid_bytes
+        + sample_count * (16 + 8 * dim)
+        + hill_count * (24 + 16 * dim)
+    )
+    if extra_bytes > 0:
+        _admission.admit(additional_bytes=int(extra_bytes))
+
+
+@_admission.workspace_scope()
+@_bounded_metal_md_cache()
 def simulate_metadynamics_nvt(
     positions: object,
     velocities: object,
@@ -727,11 +1359,14 @@ def simulate_metadynamics_nvt(
     reporters: RuntimeReporter | Sequence[RuntimeReporter] | None = None,
     grid_snapshot_interval: int | None = None,
 ) -> MetadynamicsResult:
-    """Run Well-Tempered Metadynamics using one continuous ``simulate_nvt`` call.
+    """Run Well-Tempered Metadynamics NVT with inter-deposit chunked integration.
 
-    User reporters and returned ``NVTResult`` sampled trajectories stay strictly
-    at ``config.sample_interval`` even when ``pace`` or
-    ``grid_snapshot_interval`` differs.
+    Splits execution at Gaussian deposit boundaries while carrying thermostat
+    PRNG state, prepared force pipelines, and neighbor lists across chunks so
+    compiled multi-step Langevin blocks can run between deposits without caching
+    stale spline coefficients. User reporters and returned ``NVTResult`` sampled
+    trajectories stay strictly at ``config.sample_interval`` even when ``pace``
+    or ``grid_snapshot_interval`` differs.
 
     Args:
         positions: Initial atomic coordinates, shape ``(n_atoms, 3)``.
@@ -743,8 +1378,8 @@ def simulate_metadynamics_nvt(
         cell: Optional periodic cell.
         neighbor_manager: Optional neighbor-list manager.
         config: Optional simulation configuration. Defaults to ``SimulationConfig()``.
-        thermostat: Optional thermostat forwarded to ``simulate_nvt``.
-        constraints: Optional distance constraints forwarded to ``simulate_nvt``.
+        thermostat: Optional thermostat forwarded to ``_simulate_nvt``.
+        constraints: Optional distance constraints forwarded to ``_simulate_nvt``.
         reporters: Optional user reporter or sequence of reporters.
         grid_snapshot_interval: Optional step interval for recording bias grid
             snapshots (positive integer). Defaults to ``None`` (initial and final
@@ -773,130 +1408,216 @@ def simulate_metadynamics_nvt(
     base_terms = _as_force_terms(base_force_terms)
     cfg = SimulationConfig() if config is None else config
     user_reporters = _normalize_user_reporters(reporters)
+    need_reporter_terms = _reporters_need_energy_by_term(user_reporters)
 
-    # Fold cadences and initial_step so simulate_nvt hits every event step.
-    inner_interval = math.gcd(cfg.sample_interval, pace_val)
-    if snap_interval is not None:
-        inner_interval = math.gcd(inner_interval, snap_interval)
-    if cfg.initial_step > 0:
-        inner_interval = math.gcd(inner_interval, cfg.initial_step)
-
-    # Keep block_size=1 so compiled Langevin blocks cannot cache stale splines.
-    inner_config = replace(
+    _admit_metadynamics_md(
+        positions,
         cfg,
-        sample_interval=inner_interval,
-        retain_sampled_frames=False,
-        block_size=1,
+        (*base_terms, bias),
+        user_reporters,
+        bias=bias,
+        pace=pace_val,
+        grid_snapshot_interval=snap_interval,
+        neighbor_manager=neighbor_manager,
     )
+
+    active_thermostat: Thermostat = LangevinThermostat() if thermostat is None else thermostat
+    start_step = int(cfg.initial_step)
+    start_time = float(cfg.initial_time)
+    total_steps = int(cfg.steps)
+    if isinstance(active_thermostat, LangevinThermostat):
+        base_rng_offset = (
+            start_step
+            if active_thermostat.rng_step_offset is None
+            else int(active_thermostat.rng_step_offset)
+        )
+    else:
+        base_rng_offset = start_step
+
+    max_chunk_steps = min(pace_val, total_steps)
+    resolved_block_route: _LangevinBlockRoute | None = None
+    if cfg.block_size > 1:
+        if total_steps == 0:
+            effective_block_size = 1
+        elif pace_val == 1:
+            effective_block_size = 1
+            resolved_block_route = _LangevinBlockRoute(
+                block_size=1,
+                fallback_reason="metadynamics deposit pace is 1",
+            )
+        elif max_chunk_steps <= 1:
+            effective_block_size = 1
+            resolved_block_route = _LangevinBlockRoute(
+                block_size=1,
+                fallback_reason="single-step metadynamics run",
+            )
+        else:
+            effective_block_size = min(int(cfg.block_size), max_chunk_steps)
+    else:
+        effective_block_size = 1
 
     cv_steps: list[int] = []
     cv_time: list[float] = []
     cv_values: list[np.ndarray] = []
-    sampled_positions: list[mx.array] = []
-    sampled_velocities: list[mx.array] = []
-    sampled_steps: list[int] = []
-    sampled_times: list[float] = []
-    snapshot_steps: list[int] = []
-    snapshot_time: list[float] = []
-    snapshots: list[np.ndarray] = []
-    last_user_sample_step: int | None = None
-    last_deposit_step: int | None = None
-    last_snapshot_step: int | None = None
+    snapshot_steps: list[int] = [start_step]
+    snapshot_time: list[float] = [start_time]
+    snapshots: list[np.ndarray] = [bias.bias_grid]
+    last_snapshot_step: int = start_step
+    next_snap_local: int | None = snap_interval
 
-    def _deposit_reporter(event: ReporterEvent) -> None:
-        nonlocal last_user_sample_step, last_deposit_step, last_snapshot_step
-        if event.event_type != "sample":
-            for rep in user_reporters:
-                rep(event)
+    last_sample_step: int | None = None
+    last_sample_cv: np.ndarray | None = None
+
+    def _chunk_reporter(event: ReporterEvent) -> None:
+        nonlocal last_sample_step, last_sample_cv
+        if event.event_type == "sample":
+            step = int(event.step)
+            if step != last_sample_step:
+                raw_cv = bias.cv.evaluate(event.state.positions, cell=cell)
+                cv_val = np.asarray(
+                    wrap_periodic_angle(np.asarray(raw_cv, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+                last_sample_step = step
+                last_sample_cv = cv_val
+                cv_steps.append(step)
+                cv_time.append(float(event.time))
+                cv_values.append(cv_val)
+                for rep in user_reporters:
+                    rep(event)
             return
+        for rep in user_reporters:
+            rep(event)
 
-        step = int(event.step)
-        time_val = float(event.time)
-        local_step = step - cfg.initial_step
-        is_initial = local_step == 0
-        is_final = local_step == cfg.steps
-        is_user_sample = is_initial or (step % cfg.sample_interval == 0) or is_final
-        is_deposit = (local_step > 0) and (local_step % pace_val == 0)
-        is_snapshot = is_initial or (
-            snap_interval is not None and local_step > 0 and local_step % snap_interval == 0
+    _chunk_reporter._needs_energy_by_term = need_reporter_terms  # type: ignore[attr-defined]
+
+    accumulator = _NPTSegmentAccumulator(retain_diagnostics=cfg.retain_diagnostics)
+    carry = _NVTSegmentCarry()
+    boundary_term_names: tuple[str, ...] | None = None
+    current_positions: object = positions
+    current_velocities: object = velocities
+    current_masses: object | None = masses
+    chunk_start_local = 0
+
+    while accumulator.segment_count == 0 or chunk_start_local < total_steps:
+        is_first_chunk = accumulator.segment_count == 0
+        chunk_end_local = min(chunk_start_local + pace_val, total_steps)
+        chunk_steps = chunk_end_local - chunk_start_local
+        is_final_chunk = chunk_end_local == total_steps
+        should_deposit = (chunk_end_local > 0) and (chunk_end_local % pace_val == 0)
+
+        chunk_start_step = start_step + chunk_start_local
+        chunk_start_time = start_time + chunk_start_local * cfg.dt
+        chunk_config = replace(
+            cfg,
+            steps=chunk_steps,
+            initial_step=chunk_start_step,
+            initial_time=chunk_start_time,
+            block_size=effective_block_size,
+        )
+        if isinstance(active_thermostat, LangevinThermostat):
+            chunk_thermostat: Thermostat = replace(
+                active_thermostat,
+                rng_step_offset=base_rng_offset + chunk_start_local,
+            )
+        else:
+            chunk_thermostat = active_thermostat
+
+        frozen_bias = _FrozenMetadynamicsSplineBias.from_bias(bias)
+        segment = _simulate_nvt(
+            current_positions,
+            current_velocities,
+            masses=current_masses,
+            cell=cell,
+            force_terms=(*base_terms, frozen_bias),
+            neighbor_manager=neighbor_manager,
+            config=chunk_config,
+            thermostat=chunk_thermostat,
+            constraints=constraints,
+            reporters=(_chunk_reporter,),
+            initial_forces=None,
+            initial_constraint_error=None if is_first_chunk else carry.boundary_constraint_error,
+            resumed_boundary=False,
+            record_initial_frame=is_first_chunk,
+            record_final_frame_always=is_final_chunk,
+            boundary_energy_term_names=boundary_term_names,
+            segment_carry=carry,
+            block_route=resolved_block_route,
+            _admit_public=False,
         )
 
-        cv_val: np.ndarray | None = None
-        if (is_user_sample and step != last_user_sample_step) or (
-            is_deposit and step != last_deposit_step
-        ):
-            raw_cv = bias.cv.evaluate(event.state.positions, cell=cell)
-            cv_val = np.asarray(
-                wrap_periodic_angle(np.asarray(raw_cv, dtype=np.float64)),
-                dtype=np.float64,
+        if is_first_chunk and resolved_block_route is None:
+            fallback_reason = segment.nonbonded_report.get("langevin_block_fallback_reason")
+            resolved_block_route = _LangevinBlockRoute(
+                block_size=int(segment.nonbonded_report.get("langevin_block_size", 1)),
+                fallback_reason=None if fallback_reason is None else str(fallback_reason),
             )
+        if boundary_term_names is None and segment.potential_energy_by_term:
+            boundary_term_names = tuple(segment.potential_energy_by_term.keys())
 
-        if is_user_sample and step != last_user_sample_step:
-            assert cv_val is not None
-            last_user_sample_step = step
-            cv_steps.append(step)
-            cv_time.append(time_val)
-            cv_values.append(cv_val)
-            if cfg.retain_sampled_frames:
-                sampled_positions.append(event.state.positions)
-                sampled_velocities.append(event.state.velocities)
-                sampled_steps.append(step)
-                sampled_times.append(time_val)
-            for rep in user_reporters:
-                rep(event)
+        accumulator.add_segment(segment)
 
-        if is_deposit and step != last_deposit_step:
-            assert cv_val is not None
-            last_deposit_step = step
-            bias.deposit(cv_val, step=step, time=time_val)
+        # Snapshots strictly inside the chunk observe the constant pre-deposit grid.
+        if next_snap_local is not None and snap_interval is not None:
+            while next_snap_local < chunk_end_local:
+                snap_step = start_step + next_snap_local
+                snapshot_steps.append(snap_step)
+                snapshot_time.append(start_time + next_snap_local * cfg.dt)
+                snapshots.append(bias.bias_grid)
+                last_snapshot_step = snap_step
+                next_snap_local += snap_interval
 
-        if is_snapshot and step != last_snapshot_step:
-            last_snapshot_step = step
-            snapshot_steps.append(step)
-            snapshot_time.append(time_val)
+        chunk_end_step = int(segment.final_state.step)
+        chunk_end_time = float(segment.final_state.time)
+        if should_deposit:
+            if last_sample_step == chunk_end_step and last_sample_cv is not None:
+                deposit_cv = last_sample_cv
+            else:
+                raw_cv = bias.cv.evaluate(segment.final_state.positions, cell=cell)
+                deposit_cv = np.asarray(
+                    wrap_periodic_angle(np.asarray(raw_cv, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+            bias.deposit(deposit_cv, step=chunk_end_step, time=chunk_end_time)
+            # Clear cached compiled Langevin blocks so the next chunk compiles
+            # against the newly deposited spline coefficients.
+            carry.langevin_block_executor = None
+            carry.langevin_block_signature = None
+
+        if (
+            next_snap_local is not None
+            and snap_interval is not None
+            and next_snap_local == chunk_end_local
+        ):
+            snapshot_steps.append(chunk_end_step)
+            snapshot_time.append(chunk_end_time)
             snapshots.append(bias.bias_grid)
+            last_snapshot_step = chunk_end_step
+            next_snap_local += snap_interval
 
-    nvt_raw = simulate_nvt(
-        positions,
-        velocities,
-        masses=masses,
-        cell=cell,
-        force_terms=[*base_terms, bias],
-        neighbor_manager=neighbor_manager,
-        config=inner_config,
-        thermostat=thermostat,
-        constraints=constraints,
-        reporters=(_deposit_reporter,),
-    )
+        current_positions = segment.final_state.positions
+        current_velocities = segment.final_state.velocities
+        current_masses = segment.final_state.masses
+        if isinstance(active_thermostat, NoseHooverThermostat):
+            active_thermostat = replace(
+                active_thermostat,
+                chain_position=float(segment.thermostat_metadata["chain_position"]),
+                chain_velocity=float(segment.thermostat_metadata["chain_velocity"]),
+            )
+        chunk_start_local = chunk_end_local
+        del segment
+        if chunk_start_local >= total_steps:
+            break
 
-    final_step = int(nvt_raw.final_state.step)
-    final_time = float(nvt_raw.final_state.time)
+    _flush_reporters(user_reporters)
+    nvt_result = accumulator.finalize_production()
+
+    final_step = int(nvt_result.final_state.step)
+    final_time = float(nvt_result.final_state.time)
     if last_snapshot_step != final_step:
         snapshot_steps.append(final_step)
         snapshot_time.append(final_time)
         snapshots.append(bias.bias_grid)
-
-    pos_dtype = nvt_raw.final_state.positions.dtype
-    vel_dtype = nvt_raw.final_state.velocities.dtype
-    n_atoms = int(nvt_raw.final_state.positions.shape[0])
-    if cfg.retain_sampled_frames and sampled_positions:
-        rebuilt_positions = mx.stack(sampled_positions)
-        rebuilt_velocities = mx.stack(sampled_velocities)
-        rebuilt_steps = mx.array(sampled_steps, dtype=mx.int32)
-        rebuilt_times = mx.array(sampled_times, dtype=pos_dtype)
-    else:
-        rebuilt_positions = mx.zeros((0, n_atoms, 3), dtype=pos_dtype)
-        rebuilt_velocities = mx.zeros((0, n_atoms, 3), dtype=vel_dtype)
-        rebuilt_steps = mx.zeros((0,), dtype=mx.int32)
-        rebuilt_times = mx.zeros((0,), dtype=pos_dtype)
-
-    nvt_result = replace(
-        nvt_raw,
-        sampled_positions=rebuilt_positions,
-        sampled_velocities=rebuilt_velocities,
-        sampled_steps=rebuilt_steps,
-        sampled_time=rebuilt_times,
-    )
 
     dim = bias.cv.dim
     cv_traj = (
@@ -933,6 +1654,7 @@ def simulate_metadynamics_nvt(
 
 
 __all__ = [
+    "WELL_TEMPERED_METADYNAMICS_BIAS_STATE_SCHEMA",
     "MetadynamicsResult",
     "WellTemperedMetadynamicsBias",
     "simulate_metadynamics_nvt",
