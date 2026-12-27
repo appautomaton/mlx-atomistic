@@ -702,6 +702,10 @@ def test_fit_tracer_msd_window_invalid_inputs_and_windows():
         fit_tracer_msd_window(
             [_msd_curve(t5, [0.0, 1.0, np.nan, 3.0, 4.0])], time_window=(1.0, 4.0)
         )
+    with pytest.raises(ValueError, match="nonnegative"):
+        fit_tracer_msd_window(
+            [_msd_curve(t5, [0.0, 1.0, -0.1, 3.0, 4.0])], time_window=(1.0, 4.0)
+        )
     with pytest.raises(ValueError, match="origin_counts"):
         fit_tracer_msd_window(
             [_msd_curve(t5, 6.0 * t5, [5, 0, 5, 5, 5])], time_window=(1.0, 4.0)
@@ -713,3 +717,50 @@ def test_fit_tracer_msd_window_invalid_inputs_and_windows():
             [_msd_curve([1.0, 2.0, 3.0, 4.0], [0.0, 1e308, 2e307, 1e308])],
             time_window=(1.0, 4.0),
         )
+
+
+def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
+    calls: list[int] = []
+
+    def record(*, additional_bytes: int) -> int:
+        calls.append(additional_bytes)
+        return additional_bytes
+
+    def forbid_stack(*args, **kwargs):
+        pytest.fail("fit_tracer_msd_window should not 2D-stack replica curves")
+
+    monkeypatch.setattr(_admission, "admit", record)
+    monkeypatch.setattr(np, "stack", forbid_stack)
+    t4 = np.array([1.0, 2.0, 3.0, 4.0])
+    fit = fit_tracer_msd_window(
+        [_msd_curve(t4, 6.0 * d * t4) for d in (1.0, 2.0, 3.0)],
+        time_window=(1.0, 4.0),
+    )
+    assert len(calls) == 1 and calls[0] > 0
+    assert fit.mean_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    orig_empty = np.empty
+
+    def guarded_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 1024:
+            pytest.fail(f"allocated large buffer {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    def forbid_sort(*args, **kwargs):
+        pytest.fail("sorted curve before admission")
+
+    huge = MultiOriginTracerDisplacement(
+        lag_times=np.broadcast_to(np.float32(1.0), (100_000_000,)),
+        origin_counts=np.broadcast_to(np.int64(1), (100_000_000,)),
+        mean_squared=np.broadcast_to(np.float32(1.0), (100_000_000,)),
+        largest_step=0.1,
+    )
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "empty", guarded_empty)
+    monkeypatch.setattr(np, "argsort", forbid_sort)
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        fit_tracer_msd_window([huge], time_window=(1.0, 4.0))

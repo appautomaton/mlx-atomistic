@@ -436,11 +436,15 @@ def fit_tracer_msd_window(
 ) -> TracerWindowFit:
     """Fit ``y = intercept + slope * t`` on an explicit 3D MSD time window.
 
-    Each replica is fit separately on the CPU in float64 by unweighted ordinary
-    least squares with a free intercept and without weighting by
-    ``origin_counts``. Overlapping origins inside a replica are correlated, so
-    uncertainty is reported only as the between-replica standard error of the
-    arithmetic mean for two or more replicas. Negative slopes stay signed.
+    Replicas are processed one at a time on the CPU in float64, retaining only
+    the common lag-time grid and per-replica fit outputs, with shared compute
+    admission checked once before sorting or casting curves. Each replica is
+    fit separately by unweighted ordinary least squares with a free intercept
+    and without weighting by ``origin_counts``. Overlapping origins inside a
+    replica are correlated, so uncertainty is reported only as the
+    between-replica standard error of the arithmetic mean for two or more
+    replicas. Negative raw ``mean_squared`` values are rejected, while negative
+    fitted slopes on decreasing nonnegative curves stay signed.
 
     To expose curvature, the sorted window points are split into disjoint early
     and late halves (at least two distinct times each) and fit the same way.
@@ -463,21 +467,22 @@ def fit_tracer_msd_window(
 
     Raises:
         TypeError: If ``replicas`` or ``time_window`` has an invalid type.
-        ValueError: If ``replicas`` is empty, grids are invalid or mismatched,
-            ``time_window`` is invalid or selects fewer than 4 distinct times,
-            or the fit overflows float64.
+        ValueError: If ``replicas`` is empty, grids are invalid, negative, or
+            mismatched, ``time_window`` is invalid or selects fewer than 4
+            distinct times, or the fit overflows float64.
+        MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
     if isinstance(
         replicas, (str, bytes, bytearray, MultiOriginTracerDisplacement)
     ) or not isinstance(replicas, Sequence):
         raise TypeError("replicas must be a sequence of MultiOriginTracerDisplacement objects")
-    if len(replicas) == 0:
+    n_replicas = len(replicas)
+    if n_replicas == 0:
         raise ValueError("replicas must contain at least one MultiOriginTracerDisplacement")
     start, end = _parse_time_window(time_window)
 
-    common_times: np.ndarray | None = None
-    sorted_curves: list[np.ndarray] = []
+    grid_len: int | None = None
     for idx, replica in enumerate(replicas):
         if not isinstance(replica, MultiOriginTracerDisplacement):
             raise TypeError(f"replica {idx} must be a MultiOriginTracerDisplacement")
@@ -485,49 +490,80 @@ def fit_tracer_msd_window(
         counts = np.asarray(replica.origin_counts)
         if raw_times.dtype.kind not in "iuf" or raw_msd.dtype.kind not in "iuf":
             raise TypeError(f"replica {idx} lag_times and mean_squared must contain real numbers")
-        times = raw_times.astype(np.float64, copy=False)
-        msd = raw_msd.astype(np.float64, copy=False)
         if (
-            times.ndim != 1
-            or times.size == 0
-            or msd.shape != times.shape
-            or counts.shape != times.shape
+            raw_times.ndim != 1
+            or raw_times.size == 0
+            or raw_msd.shape != raw_times.shape
+            or counts.shape != raw_times.shape
         ):
             raise ValueError(f"replica {idx} arrays must be non-empty 1D arrays of matching length")
-        if not np.issubdtype(counts.dtype, np.integer) or int(counts.min()) <= 0:
+        if not np.issubdtype(counts.dtype, np.integer):
             raise ValueError(f"replica {idx} origin_counts must contain positive integers")
-        if not np.isfinite(times).all() or float(times.min()) < 0.0 or not np.isfinite(msd).all():
-            raise ValueError(f"replica {idx} lag_times and mean_squared must be finite")
+        if grid_len is None:
+            grid_len = int(raw_times.size)
+        elif int(raw_times.size) != grid_len:
+            raise ValueError("replicas must share a common lag_times grid")
+
+    assert grid_len is not None
+    # Single-curve sorting/casting scratch, common grid, window basis, and per-replica outputs.
+    _admission.admit(additional_bytes=104 * grid_len + 48 * n_replicas)
+
+    common_times: np.ndarray | None = None
+    mask: np.ndarray | None = None
+    window_times: np.ndarray | None = None
+    full_basis: tuple[float, np.ndarray, float] | None = None
+    early_basis: tuple[float, np.ndarray, float] | None = None
+    late_basis: tuple[float, np.ndarray, float] | None = None
+    mid = 0
+    apparent = np.empty(n_replicas, dtype=np.float64)
+    intercepts = np.empty(n_replicas, dtype=np.float64)
+    early_apparent = np.empty(n_replicas, dtype=np.float64)
+    late_apparent = np.empty(n_replicas, dtype=np.float64)
+
+    for idx, replica in enumerate(replicas):
+        counts = np.asarray(replica.origin_counts)
+        if int(counts.min()) <= 0:
+            raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        times = np.asarray(replica.lag_times, dtype=np.float64)
+        msd = np.asarray(replica.mean_squared, dtype=np.float64)
+        if not np.isfinite(times).all() or float(times.min()) < 0.0:
+            raise ValueError(f"replica {idx} lag_times must be finite and nonnegative")
+        if not np.isfinite(msd).all() or float(msd.min()) < 0.0:
+            raise ValueError(f"replica {idx} mean_squared must be finite and nonnegative")
         order = np.argsort(times, kind="mergesort")
         ordered_times = times[order]
-        if ordered_times.size > 1 and np.any(np.diff(ordered_times) <= 0.0):
-            raise ValueError(f"replica {idx} has duplicate lag times")
         if common_times is None:
+            if ordered_times.size > 1 and np.any(np.diff(ordered_times) <= 0.0):
+                raise ValueError(f"replica {idx} has duplicate lag times")
             common_times = ordered_times
+            mask = (common_times >= start) & (common_times <= end)
+            window_times = np.array(common_times[mask], dtype=np.float64, copy=True)
+            if window_times.size < 4:
+                raise ValueError("time_window must select at least 4 distinct lag times")
+            mid = window_times.size // 2
+            full_basis = _ols_basis(window_times)
+            early_basis = _ols_basis(window_times[:mid])
+            late_basis = _ols_basis(window_times[mid:])
         elif not np.array_equal(ordered_times, common_times):
             raise ValueError("replicas must share a common lag_times grid")
-        sorted_curves.append(msd[order])
 
-    assert common_times is not None
-    mask = (common_times >= start) & (common_times <= end)
-    window_times = np.array(common_times[mask], dtype=np.float64, copy=True)
-    if window_times.size < 4:
-        raise ValueError("time_window must select at least 4 distinct lag times")
-    window_msd = np.stack([curve[mask] for curve in sorted_curves], axis=0)
+        assert mask is not None and full_basis is not None
+        assert early_basis is not None and late_basis is not None
+        window_y = msd[order[mask]]
+        intercept, slope = _ols_1d(window_y, full_basis)
+        intercepts[idx] = intercept
+        apparent[idx] = slope / 6.0
+        early_apparent[idx] = _ols_1d(window_y[:mid], early_basis)[1] / 6.0
+        late_apparent[idx] = _ols_1d(window_y[mid:], late_basis)[1] / 6.0
 
-    intercepts, slopes = _ols_line(window_times, window_msd)
-    apparent = slopes / 6.0
-    mid = window_times.size // 2
-    early_apparent = _ols_line(window_times[:mid], window_msd[:, :mid])[1] / 6.0
-    late_apparent = _ols_line(window_times[mid:], window_msd[:, mid:])[1] / 6.0
-
+    assert window_times is not None
     with np.errstate(over="ignore"):
         mean_apparent = float(np.mean(apparent))
         mean_early = float(np.mean(early_apparent))
         mean_late = float(np.mean(late_apparent))
         standard_error = (
-            float(np.std(apparent, ddof=1)) / float(np.sqrt(apparent.size))
-            if apparent.size >= 2
+            float(np.std(apparent, ddof=1)) / float(np.sqrt(n_replicas))
+            if n_replicas >= 2
             else None
         )
     if any(not np.isfinite(v) for v in (mean_apparent, mean_early, mean_late)) or (
@@ -671,22 +707,27 @@ def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
     return start, end
 
 
-def _ols_line(t: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Fit y = intercept + slope * t per row in centered float64 OLS."""
-
+def _ols_basis(t: np.ndarray) -> tuple[float, np.ndarray, float]:
     with np.errstate(over="ignore", invalid="ignore"):
         t_mean = float(np.mean(t))
         dt = t - t_mean
         denom = float(np.dot(dt, dt))
-        if not np.isfinite(denom) or denom <= 0.0:
-            raise ValueError("time_window points cannot fit a finite slope in float64")
-        y_mean = np.mean(y, axis=1)
-        dy = y - y_mean[:, None]
-        slopes = (dy @ dt) / denom
-        intercepts = y_mean - slopes * t_mean
-    if not np.isfinite(slopes).all() or not np.isfinite(intercepts).all():
+    if not np.isfinite(denom) or denom <= 0.0:
+        raise ValueError("time_window points cannot fit a finite slope in float64")
+    return t_mean, dt, denom
+
+
+def _ols_1d(y: np.ndarray, basis: tuple[float, np.ndarray, float]) -> tuple[float, float]:
+    """Fit y = intercept + slope * t on one replica in centered float64 OLS."""
+
+    t_mean, dt, denom = basis
+    with np.errstate(over="ignore", invalid="ignore"):
+        y_mean = float(np.mean(y))
+        slope = float(np.dot(y - y_mean, dt)) / denom
+        intercept = y_mean - slope * t_mean
+    if not np.isfinite(slope) or not np.isfinite(intercept):
         raise ValueError("linear window fit overflowed float64")
-    return intercepts, slopes
+    return intercept, slope
 
 
 def _prepare_periodic_cell(
