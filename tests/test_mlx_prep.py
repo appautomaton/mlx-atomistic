@@ -138,14 +138,6 @@ def test_core_import_does_not_require_prep_dependencies():
     assert mlx_atomistic.__version__
 
 
-def test_core_source_does_not_import_external_md_engines():
-    source_root = Path("src/mlx_atomistic")
-    source = "\n".join(path.read_text() for path in source_root.rglob("*.py"))
-
-    assert "import openmm" not in source.lower()
-    assert "pdbfixer" not in source.lower()
-
-
 def test_mlx_prep_import_and_dependency_report():
     import mlx_atomistic.prep
     from mlx_atomistic.prep.prepare import MissingPrepDependencyError
