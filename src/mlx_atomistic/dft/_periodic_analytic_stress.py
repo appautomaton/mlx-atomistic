@@ -550,9 +550,11 @@ def _spin_analytic_stress_workspace_bytes(
         + owned_active_total * 12
         + 2 * len(owned_active_counts) * band_count * 4
     )
-    # Grid differentiation: strained reciprocal vectors, Parseval reductions, and spin-PBE AD.
+    # Single-pass grid value_and_grad tape: float64 strained reciprocal vectors,
+    # Parseval local/Hartree reductions, batched 2-ch FFT / 6-ch IFFT, and spin-PBE
+    # forward+VJP working grids (including prime-length FFT scratch).
     reduction_bytes = 104 * grid_size if _is_cpu_device() else 144 * grid_size
-    grid_ad_bytes = reduction_bytes + (40 + 360) * grid_size
+    grid_ad_bytes = reduction_bytes + (240 + 720) * grid_size
     # One bounded k-point AD chunk: shared phases, shared GTH projectors, and overlaps.
     chunk_phase_bytes = (
         chunk_lanes * n_ions * max_active * 8 if projector_rows > 0 else 0
