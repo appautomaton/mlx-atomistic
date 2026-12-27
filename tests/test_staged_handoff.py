@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic import md
+from mlx_atomistic.forcefields import PositionalRestraintPotential
 from mlx_atomistic.prep import cli, runner
 from mlx_atomistic.prep.io import synthetic_prepared_system
 
@@ -302,22 +303,34 @@ def test_explicit_velocity_boundary_never_seeds_or_rescales(initial, monkeypatch
     np.testing.assert_array_equal(result.final_state.velocities, prepared.velocities)
 
 
-def test_heated_molecule_across_a_face_enters_npt_whole(monkeypatch):
+@pytest.mark.parametrize("restraint_k", [0.0, 5.0])
+def test_heated_molecule_across_a_face_enters_npt_whole(monkeypatch, restraint_k):
     prepared = _prepared("npt")
     positions = np.asarray(prepared.positions)
     # Heating wraps each atom, which splits the molecule at the x face.
     positions = (positions - positions.mean(axis=0) + [0.0, 6.0, 6.0]).astype(np.float32)
-    prepared = replace(prepared, positions=positions, reference_positions=positions.copy())
+    prepared = replace(
+        prepared,
+        positions=positions,
+        reference_positions=positions.copy(),
+        restraint_mask=np.ones(prepared.atom_count, dtype=bool),
+    )
     extents = {"input": [], "move": []}
+    restraint_energies = []
     simulate_npt, attempt = cli.simulate_npt, md._attempt_barostat_move
 
     def record_input(coordinates, velocities, **kwargs):
         extents["input"].append(np.ptp(np.asarray(coordinates)[:, 0]))
         return simulate_npt(coordinates, velocities, **kwargs)
 
-    def record_move(state, *args, **kwargs):
+    def record_move(state, terms, cell, **kwargs):
         extents["move"].append(np.ptp(np.asarray(state.positions)[:, 0]))
-        return attempt(state, *args, **kwargs)
+        restraint_energies.extend(
+            float(term.potential_energy(state.positions, cell))
+            for term in terms
+            if isinstance(term, PositionalRestraintPotential)
+        )
+        return attempt(state, terms, cell, **kwargs)
 
     monkeypatch.setattr(cli, "simulate_npt", record_input)
     monkeypatch.setattr(md, "_attempt_barostat_move", record_move)
@@ -332,7 +345,7 @@ def test_heated_molecule_across_a_face_enters_npt_whole(monkeypatch):
             barostat_interval=2,
             sample_interval=2,
             diagnostic_interval=2,
-            restraint_k=0.0,
+            restraint_k=restraint_k,
             temperature=1.0,
             dt=1e-4,
             require_production=False,
@@ -340,3 +353,7 @@ def test_heated_molecule_across_a_face_enters_npt_whole(monkeypatch):
     )
     assert extents["input"][0] > 6.0
     assert extents["move"] and max(extents["move"]) < 2.0
+    # Atoms barely move in four steps. A lost image would cost k * 12**2 / 2 = 360.
+    # The protocol releases the restraints before its last volume moves.
+    assert bool(restraint_energies) == (restraint_k > 0.0)
+    assert all(energy < 0.01 for energy in restraint_energies)

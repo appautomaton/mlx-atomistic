@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlx_atomistic.benchmarks.charged_pme import prepare_payload
+from mlx_atomistic.core import Cell
+from mlx_atomistic.forcefields import HarmonicBondPotential, PositionalRestraintPotential
 from mlx_atomistic.prep.io import (
     load_prepared_system,
     save_prepared_system,
@@ -536,6 +539,26 @@ def test_replication_rejoins_wrapped_molecules_and_their_references():
     held = np.asarray(result.reference_positions) - result.positions
     np.testing.assert_allclose(held, np.tile(offset, (8, 1)), atol=2e-6)
     np.testing.assert_array_equal(source.positions, wrapped.astype(np.float32))
+
+    # Bonds, constraints and restraints cost the same in the larger cell.
+    cells = [Cell(np.asarray(value.cell_lengths)) for value in (source, result)]
+    for term in (
+        lambda value: HarmonicBondPotential(value.bonds, value.bond_k, value.bond_length),
+        lambda value: HarmonicBondPotential(
+            value.constraints, np.full(len(value.constraints), 9.0), value.constraint_distance
+        ),
+        lambda value: PositionalRestraintPotential(
+            value.reference_positions, np.ones(len(value.symbols), dtype=bool), k=3.0
+        ),
+    ):
+        energies = [
+            float(term(value).potential_energy(mx.array(value.positions), cell))
+            for value, cell in zip((source, result), cells, strict=True)
+        ]
+        assert energies[1] == pytest.approx(2.0 * energies[0], rel=1e-4, abs=1e-6)
+        # Continuous coordinates give the same energy without the cell.
+        direct = float(term(result).potential_energy(mx.array(result.positions)))
+        assert direct == pytest.approx(energies[1], rel=1e-4, abs=1e-6)
 
     # One replica keeps the source images exactly.
     single = replicate_prepared_system(source, (1, 1, 1))

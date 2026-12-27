@@ -95,6 +95,7 @@ def molecule_image_offsets(
         atom = int(source[np.argmax(winding)])
         raise ValueError(
             f"the molecule containing atom {atom} is bonded to its own periodic image, "
-            "so it has no continuous coordinates"
+            "so it has no continuous coordinates. Molecular volume moves and replication "
+            "need finite molecules."
         )
     return images @ matrix

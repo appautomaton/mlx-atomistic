@@ -57,6 +57,11 @@ def test_images_that_bonds_cannot_define_are_refused():
     with pytest.raises(ValueError, match="bonded to its own periodic image"):
         molecule_image_offsets(ring, [[0, 1], [1, 2], [2, 3], [3, 0]], cell)
 
+    # A finite ring that crosses a face closes consistently.
+    square = np.array([[5.5, 1.0, 1.0], [0.9, 1.0, 1.0], [0.9, 2.4, 1.0], [5.5, 2.4, 1.0]])
+    offsets = molecule_image_offsets(square, [[0, 1], [1, 2], [2, 3], [3, 0]], cell)
+    np.testing.assert_allclose(offsets[:, 0], [0.0, 6.0, 6.0, 0.0], atol=1e-6)
+
     pairs = np.array([[5.8, 1.0, 1.0], [0.4, 1.0, 1.0], [2.0, 1.0, 1.0], [3.0, 1.0, 1.0]])
     edges = [[0, 1], [2, 3]]
     with pytest.raises(ValueError, match="molecule 0 is split .* no bond or constraint connects"):
@@ -141,6 +146,33 @@ def test_sessions_rejoin_molecules_at_every_coordinate_entry():
     assert 1.1 < extent(session) < 1.4
     session._carry.update_state(positions=SPLIT)
     assert extent(session) == pytest.approx(1.1, abs=1e-5)
+
+
+def test_bond_graph_is_read_at_entry_and_not_per_step(monkeypatch):
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(molecule_image_offsets(*args, **kwargs))
+        return calls[-1]
+
+    monkeypatch.setattr(md_module, "molecule_image_offsets", counted)
+    session = _session(WHOLE)
+    assert calls == [None]
+    session.run(12)
+    session.run(8)
+    assert session.summary()["barostat_attempts"] == 4
+    assert calls == [None]
+
+    simulate_npt(
+        WHOLE,
+        np.zeros((2, 3), dtype=np.float32),
+        cell=Cell.cubic(SIDE),
+        force_terms=HarmonicBondPotential([[0, 1]], [50.0], [1.3]),
+        molecule_ids=[0, 0],
+        config=SimulationConfig(steps=20, dt=1e-3, sample_interval=5),
+        barostat=MonteCarloBarostat(temperature=1.0, pressure=1e-4, interval=5, seed=5),
+    )
+    assert calls == [None, None]
 
 
 def test_continuous_coordinates_are_not_copied_or_changed():
