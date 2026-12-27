@@ -136,6 +136,25 @@ fixed-occupation collinear spin `PeriodicSCFResult` using
 both spin potentials once, and returns energies and direct residuals for both
 channels without retaining eigenspaces or inferring a Fermi level or band gap.
 
+`occupied_berry_phase` turns the occupied eigenvectors of one scalar band result
+into their geometric phase around a closed string of k-points. List N points in
+steps of 1/N along one reduced axis, leave out the repeated endpoint and solve at
+least one empty band.
+
+```python
+string = BandPath([KPoint((i / 5, 0, 0), coordinate_system="reduced") for i in range(5)])
+bands = run_periodic_band_structure(system, scf, string, n_bands=occupied + 1)
+result = occupied_berry_phase(bands, axis=0)
+print(result.phase_rad, result.minimum_link_singular_value)
+```
+
+The phase counts each spatial band once, without a factor for spin. Moving all
+atoms by a fraction `t` of the first lattice vector adds `2πt` for each occupied
+band, so compare phases modulo `2π`. Add k-points until the phase stops changing,
+because the built-in checks do not test that. One string is not a bulk
+polarization. That needs a mesh of strings, one consistent branch and the ionic
+charges.
+
 ## Stress, Relaxation, And Restart
 
 The legacy finite-difference stress remains an orthorhombic teaching surface.
