@@ -782,11 +782,8 @@ class MLXCalculator(_ASECalculatorBase):
         if (
             manager_cell is not None
             and cell_md is not None
-            and np.allclose(
-                np.asarray(manager_cell.matrix, dtype=np.float64),
-                np.asarray(cell_md.matrix, dtype=np.float64),
-                atol=1e-6,
-            )
+            # A nearby cell can move a boundary pair out of the list, so match exactly.
+            and np.array_equal(np.asarray(manager_cell.matrix), np.asarray(cell_md.matrix))
         ):
             return manager.update(positions_md).force_candidates(prefer_tiles=False)
         return None
@@ -868,7 +865,8 @@ class MLXCalculator(_ASECalculatorBase):
         cell_md = (
             None
             if cell_ang is None
-            else Cell(np.asarray(cell_ang.matrix, dtype=np.float64) * ang_to_md)
+            # Convert before rounding to float32, as a cell built in these units does.
+            else Cell(np.asarray(ase_atoms.cell.array, dtype=np.float64) * ang_to_md)
         )
         pairs = self._neighbor_pairs(positions_md, cell_md)
         for term in terms:

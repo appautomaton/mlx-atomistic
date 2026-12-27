@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -162,11 +164,77 @@ def test_sufficient_lists_and_all_pairs_give_the_analytic_energy(manager_cutoff)
     assert float(result.potential_energy[0]) == pytest.approx(PAIR_ENERGY, rel=1e-6)
 
 
+def _boundary_case(name):
+    """Return a pair just inside the force cutoff that a nearly equal list omits."""
+
+    if name == "radius":
+        x, listed_side, listed_cutoff = 7.999998, SIDE, 6.999995
+        return np.array([[1.0, 5.0, 5.0], [x, 5.0, 5.0]], np.float32), listed_side, listed_cutoff
+    # The nearest image is 6.99999 away in the cell and 7.0000076 in the listed cell.
+    return np.array([[0.0, 5.0, 5.0], [13.00001, 5.0, 5.0]], np.float32), 20.000018, CUTOFF
+
+
+@pytest.mark.parametrize("case", ["radius", "cell"])
+def test_nearly_equal_lists_that_omit_a_boundary_pair_are_refused(case):
+    positions, listed_side, listed_cutoff = _boundary_case(case)
+    cell, listed = Cell.cubic(SIDE), Cell.cubic(listed_side)
+    manager = NeighborListManager(listed, listed_cutoff, skin=0.0)
+    assert manager.update(positions).pairs.shape[0] == 0
+    energy, _ = _lj().energy_forces(mx.array(positions), cell)
+    assert float(energy) == pytest.approx(-0.01232, abs=1e-5)
+    # Both differences are below one part in a million.
+    assert abs(listed_side / SIDE - 1) < 1e-6 and abs(listed_cutoff / CUTOFF - 1) < 1e-6
+    with pytest.raises(ValueError, match="cutoff >= 7.0|share a periodic cell"):
+        minimize_energy(positions, _lj(), cell=cell, neighbor_manager=manager, max_steps=1)
+
+
+def test_next_representable_radius_and_cell_are_distinct():
+    shorter = float(np.nextafter(np.float32(CUTOFF), np.float32(0.0)))
+    with pytest.raises(ValueError, match="cutoff >= 7.0"):
+        _session(Cell.cubic(SIDE), _lj(), _manager(shorter))
+    wider = float(np.nextafter(np.float32(SIDE), np.float32(np.inf)))
+    with pytest.raises(ValueError, match="share a periodic cell"):
+        _session(Cell.cubic(SIDE), _lj(), _manager(CUTOFF, side=wider))
+
+
+@pytest.mark.parametrize("angstrom", [9.1, 9.0, 11.0, 12.3])
+def test_unit_converted_radii_and_cells_are_accepted(angstrom):
+    # Prepared systems keep the PME radius in float32 beside a float64 LJ cutoff.
+    for radius in (angstrom / 10.0 * 10.0, float(np.float32(angstrom))):
+        cell = Cell.cubic(40.0)
+        listed = Cell(np.full(3, 4.0) * 10.0)
+        manager = NeighborListManager(listed, angstrom, skin=0.25)
+        assert _session(cell, _lj(cutoff=radius), manager) is not None
+
+
+def test_ase_uses_all_pairs_for_a_nearly_equal_listed_cell():
+    ase = pytest.importorskip("ase")
+    from mlx_atomistic.ase import MLXCalculator
+
+    positions, listed_side, _ = _boundary_case("cell")
+    manager = NeighborListManager(Cell.cubic(listed_side), CUTOFF, skin=0.0)
+    energies = []
+    for neighbor_manager in (manager, None):
+        atoms = ase.Atoms("Ar2", positions=positions, cell=[SIDE] * 3, pbc=True)
+        atoms.calc = MLXCalculator.from_force_terms(_lj(), neighbor_manager=neighbor_manager)
+        energies.append(atoms.get_potential_energy())
+    assert energies[0] == energies[1] != 0.0
+
+
 def test_each_term_sharing_the_list_is_checked():
     coulomb = CoulombPotential(charges=[1.0, -1.0], cutoff=8.0)
     with pytest.raises(ValueError, match="coulomb requires .* cutoff >= 8.0"):
         _nvt(Cell.cubic(SIDE), [_lj(), coulomb], _manager(CUTOFF))
     result = _nvt(Cell.cubic(SIDE), [_lj(), coulomb], _manager(8.0))
+    assert float(result.potential_energy[0]) == pytest.approx(PAIR_ENERGY - 0.2, rel=1e-6)
+
+
+def test_one_unbounded_term_refuses_the_list_shared_with_bounded_terms():
+    coulomb = CoulombPotential(charges=[1.0, -1.0])
+    for terms in ([_lj(), coulomb], [coulomb, _lj()]):
+        with pytest.raises(ValueError, match="coulomb has no finite interaction cutoff"):
+            _nvt(Cell.cubic(SIDE), terms, _manager(CUTOFF))
+    result = _nvt(Cell.cubic(SIDE), [_lj(), coulomb], None)
     assert float(result.potential_energy[0]) == pytest.approx(PAIR_ENERGY - 0.2, rel=1e-6)
 
 
@@ -233,7 +301,11 @@ def test_volume_moves_do_not_repeat_the_cell_comparison(monkeypatch):
 
     cell = Cell.cubic(SIDE)
     manager = NeighborListManager(cell, CUTOFF, skin=0.25)
-    monkeypatch.setattr(force_evaluation.np, "allclose", fail)
+    # Later segments may compare radii, but must not read either cell again.
+    reads = SimpleNamespace(
+        float32=np.float32, isfinite=np.isfinite, asarray=fail, array_equal=fail
+    )
+    monkeypatch.setattr(force_evaluation, "np", reads)
     result = simulate_npt(
         POSITIONS,
         VELOCITIES,

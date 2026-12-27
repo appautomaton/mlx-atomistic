@@ -13,9 +13,6 @@ from mlx_atomistic.virtual_sites import VirtualSiteManager
 if TYPE_CHECKING:
     from mlx_atomistic.neighbors import NeighborListManager
 
-# Relative rounding allowed when a radius or cell length was converted between units.
-_COVERAGE_TOLERANCE = 1e-6
-
 
 class ForceTerm(Protocol):
     """Protocol for composable force terms.
@@ -60,7 +57,12 @@ def _validate_neighbor_coverage(
     cell: Cell | None,
     neighbor_manager: NeighborListManager | None,
 ) -> None:
-    """Refuse a shared pair list that would omit interactions of any term."""
+    """Refuse a shared pair list that would omit interactions of any term.
+
+    Every term receives the same pairs, so one uncovered term is enough to refuse.
+    Lists, cells and MD forces use float32 coordinates. Radii are therefore compared
+    as float32 values, which accepts unit conversions but not a shorter radius.
+    """
 
     checked_cell = False
     for term in force_terms:
@@ -79,7 +81,7 @@ def _validate_neighbor_coverage(
                 "pairs. Set a cutoff or evaluate without a neighbor manager."
             )
         # Skin protects a list between rebuilds and cannot extend its physical reach.
-        if neighbor_manager.cutoff < required * (1.0 - _COVERAGE_TOLERANCE):
+        if np.float32(neighbor_manager.cutoff) < np.float32(required):
             raise ValueError(
                 f"{name} requires a neighbor manager with cutoff >= {required}, "
                 f"got {neighbor_manager.cutoff}"
@@ -92,12 +94,7 @@ def _validate_neighbor_coverage(
         if listed is not cell and (
             cell is None
             or listed is None
-            or not np.allclose(
-                np.asarray(listed.matrix),
-                np.asarray(cell.matrix),
-                rtol=_COVERAGE_TOLERANCE,
-                atol=_COVERAGE_TOLERANCE,
-            )
+            or not np.array_equal(np.asarray(listed.matrix), np.asarray(cell.matrix))
         ):
             raise ValueError("neighbor manager and force term must share a periodic cell")
         checked_cell = True
