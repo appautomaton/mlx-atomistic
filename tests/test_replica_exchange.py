@@ -8,6 +8,7 @@ from mlx_atomistic.artifacts import MLXCompatibilityError, validate_mlx_compatib
 from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.md import SimulationConfig, SimulationState
 from mlx_atomistic.replica_exchange import (
+    metropolis_acceptance_probability,
     simulate_replica_exchange,
     temperature_exchange_probability,
 )
@@ -598,3 +599,175 @@ def test_simulate_replica_exchange_validates_initial_step_and_time():
     assert [attempt.step for attempt in res.swap_attempts] == [6, 7]
     assert all(state.step == 7 for state in res.replica_states)
     assert all(state.time == pytest.approx(0.007, abs=1e-12) for state in res.replica_states)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("arg_index", [0, 1, 2, 3])
+def test_metropolis_acceptance_probability_rejects_nonfinite_energies(bad_value, arg_index):
+    args = [1.0, 2.0, 1.5, 1.2]
+    args[arg_index] = bad_value
+    with pytest.raises(ValueError, match="must be finite"):
+        metropolis_acceptance_probability(*args, 0.8, 0.4)
+
+
+@pytest.mark.parametrize("bad_beta", [float("nan"), float("inf"), float("-inf"), 0.0, -0.5])
+def test_metropolis_acceptance_probability_rejects_invalid_betas(bad_beta):
+    with pytest.raises(ValueError, match="beta_left"):
+        metropolis_acceptance_probability(1.0, 2.0, 1.5, 1.2, bad_beta, 0.4)
+    with pytest.raises(ValueError, match="beta_right"):
+        metropolis_acceptance_probability(1.0, 2.0, 1.5, 1.2, 0.8, bad_beta)
+
+
+def test_metropolis_acceptance_probability_controls_and_overflow_rejection():
+    prob_accept, log_accept = metropolis_acceptance_probability(3.0, 1.0, 1.0, 3.0, 0.8, 0.2)
+    assert log_accept == pytest.approx(1.2)
+    assert prob_accept == pytest.approx(1.0)
+
+    prob_reject, log_reject = metropolis_acceptance_probability(1.0, 3.0, 3.0, 1.0, 0.8, 0.2)
+    assert log_reject == pytest.approx(-1.2)
+    assert prob_reject == pytest.approx(np.exp(-1.2))
+
+    # Very negative finite log acceptance underflows cleanly to zero probability.
+    prob_zero, log_zero = metropolis_acceptance_probability(0.0, 0.0, 1e4, 0.0, 1.0, 1.0)
+    assert log_zero == pytest.approx(-1e4)
+    assert prob_zero == 0.0
+
+    # Overflowing log acceptance from extreme finite inputs is rejected.
+    with pytest.raises(ValueError, match="log_acceptance must be finite"):
+        metropolis_acceptance_probability(1e308, 0.0, -1e308, 0.0, 10.0, 1.0)
+
+    with pytest.raises(ValueError, match="must be finite"):
+        temperature_exchange_probability(float("nan"), 1.0, 0.8, 0.2)
+
+
+def test_simulate_replica_exchange_rejects_nonfinite_initial_states():
+    nan_pos = replace(_state(0.0), positions=mx.array([[float("nan"), 0.0, 0.0]], dtype=mx.float32))
+    with pytest.raises(ValueError, match=r"replica 1.*initial setup.*positions"):
+        simulate_replica_exchange(
+            [_state(1.0), nan_pos],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=0),
+        )
+
+    inf_vel = replace(
+        _state(0.0),
+        velocities=mx.array([[float("inf"), 0.0, 0.0]], dtype=mx.float32),
+    )
+    with pytest.raises(ValueError, match=r"replica 0.*initial setup.*velocities"):
+        simulate_replica_exchange(
+            [inf_vel, _state(1.0)],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=2),
+            swap_interval=1,
+        )
+
+    overflow_vel = replace(_state(0.0), velocities=mx.array([[1e25, 0.0, 0.0]], dtype=mx.float32))
+    with pytest.raises(ValueError, match=r"replica 1.*initial setup.*kinetic_energy"):
+        simulate_replica_exchange(
+            [_state(1.0), overflow_vel],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1),
+            swap_interval=1,
+        )
+
+    nan_mass = replace(_state(0.0), masses=mx.array([float("nan")], dtype=mx.float32))
+    with pytest.raises(ValueError, match=r"replica 1.*initial setup.*masses"):
+        simulate_replica_exchange(
+            [_state(1.0), nan_mass],
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=0),
+        )
+
+
+def test_simulate_replica_exchange_fails_closed_on_diverged_replica_chunk():
+    class DivergeOnStepTerm:
+        name = "diverge_on_step"
+        supports_virial = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls += 1
+            pos = mx.array(positions)
+            if self.calls == 1:
+                return 0.5 * mx.sum(pos * pos), -pos
+            return mx.array(float("nan"), dtype=pos.dtype), mx.full(
+                pos.shape, float("nan"), dtype=pos.dtype
+            )
+
+    class InfiniteEnergyAfterSetup:
+        name = "inf_energy_after_setup"
+        supports_virial = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls += 1
+            pos = mx.array(positions)
+            if self.calls == 1:
+                return mx.array(0.0, dtype=pos.dtype), mx.zeros_like(pos)
+            return mx.array(float("inf"), dtype=pos.dtype), mx.zeros_like(pos)
+
+    # Replica 1 diverges to NaN during chunk 1 and aborts before later rounds.
+    diverging_term = DivergeOnStepTerm()
+    with pytest.raises(ValueError, match=r"replica 1.*chunk 1"):
+        simulate_replica_exchange(
+            [_state(2.0), _state(1.0)],
+            [(HarmonicWell(k=1.0),), (diverging_term,)],
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=6, compile_force_evaluator=False),
+            swap_interval=2,
+            thermostat_friction=0.0,
+            seed=11,
+        )
+    # Only setup plus the first 2-step chunk ran on replica 1 before refusal.
+    assert diverging_term.calls == 3
+
+    # Non-finite potential energy alone also fails closed at the chunk boundary.
+    with pytest.raises(ValueError, match=r"replica 1.*chunk 1.*potential_energy"):
+        simulate_replica_exchange(
+            [_state(2.0), _state(1.0)],
+            [(HarmonicWell(k=1.0),), (InfiniteEnergyAfterSetup(),)],
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=4, compile_force_evaluator=False),
+            swap_interval=2,
+            thermostat_friction=0.0,
+            seed=11,
+        )
+
+    # Exploding time step overflows positions/velocities and fails closed immediately.
+    with pytest.raises(ValueError, match=r"replica 0.*chunk 1"):
+        simulate_replica_exchange(
+            [_state(2.0), _state(0.5)],
+            HarmonicWell(k=10.0),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=1e12, steps=10, compile_force_evaluator=False),
+            swap_interval=5,
+            thermostat_friction=0.0,
+            seed=11,
+        )
+
+    # Valid multi-replica control completes cleanly with finite energies and swaps.
+    control = simulate_replica_exchange(
+        [_state(2.0), _state(0.0), _state(-1.5)],
+        HarmonicWell(k=1.0),
+        temperatures=[1.0, 2.0, 3.0],
+        config=SimulationConfig(dt=0.001, steps=4, compile_force_evaluator=False),
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=11,
+    )
+    assert len(control.swap_attempts) == 2
+    assert np.isfinite(np.asarray(control.energy_history)).all()
+    for state in control.replica_states:
+        assert np.isfinite(np.asarray(state.positions)).all()
+        assert np.isfinite(np.asarray(state.velocities)).all()
+        assert np.isfinite(np.asarray(state.forces)).all()

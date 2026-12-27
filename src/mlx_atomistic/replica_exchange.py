@@ -10,6 +10,11 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
+from mlx_atomistic._md_thermodynamics import (
+    _temperature_degrees_of_freedom,
+    instantaneous_temperature,
+    kinetic_energy,
+)
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm, _energy_forces_from_terms
@@ -19,6 +24,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     SimulationState,
+    _finite_boundary,
     _local_prng_key,
     _NVTSegmentCarry,
     _simulate_nvt,
@@ -62,12 +68,35 @@ def metropolis_acceptance_probability(
 ) -> tuple[float, float]:
     """Return generalized replica-exchange Metropolis probability and log value."""
 
+    e_left_at_left = float(energy_left_at_left)
+    e_right_at_right = float(energy_right_at_right)
+    e_left_at_right = float(energy_left_at_right)
+    e_right_at_left = float(energy_right_at_left)
+    b_left = float(beta_left)
+    b_right = float(beta_right)
+    for name, value in (
+        ("energy_left_at_left", e_left_at_left),
+        ("energy_right_at_right", e_right_at_right),
+        ("energy_left_at_right", e_left_at_right),
+        ("energy_right_at_left", e_right_at_left),
+    ):
+        if not isfinite(value):
+            msg = f"{name} must be finite, got {value!r}"
+            raise ValueError(msg)
+    for name, value in (("beta_left", b_left), ("beta_right", b_right)):
+        if not isfinite(value) or value <= 0.0:
+            msg = f"{name} must be finite and positive, got {value!r}"
+            raise ValueError(msg)
+
     log_acceptance = (
-        beta_left * energy_left_at_left
-        + beta_right * energy_right_at_right
-        - beta_left * energy_left_at_right
-        - beta_right * energy_right_at_left
+        b_left * e_left_at_left
+        + b_right * e_right_at_right
+        - b_left * e_left_at_right
+        - b_right * e_right_at_left
     )
+    if not isfinite(log_acceptance):
+        msg = f"log_acceptance must be finite, got {log_acceptance!r}"
+        raise ValueError(msg)
     if log_acceptance >= 0.0:
         return 1.0, log_acceptance
     return exp(log_acceptance), log_acceptance
@@ -145,14 +174,14 @@ def simulate_replica_exchange(
                 f"config.initial_step ({config.initial_step})"
             )
             raise ValueError(msg)
-        if not isclose(
+        if not isfinite(float(state.time)) or not isclose(
             float(state.time),
             float(config.initial_time),
             rel_tol=0.0,
             abs_tol=1e-12,
         ):
             msg = (
-                f"replica {index} state.time ({state.time}) must match "
+                f"replica {index} state.time ({state.time}) must be finite and match "
                 f"config.initial_time ({config.initial_time})"
             )
             raise ValueError(msg)
@@ -183,6 +212,7 @@ def simulate_replica_exchange(
         states,
         term_sets,
         cell=cell,
+        config=config,
     )
     energy_history = [initial_energies]
     state_indices = list(range(len(states)))
@@ -203,6 +233,8 @@ def simulate_replica_exchange(
                 steps=chunk_steps,
                 carry=carries[index],
                 thermostat_friction=thermostat_friction,
+                replica_index=index,
+                chunk_round=swap_round + 1,
             )
             for index, state in enumerate(current_states)
         ]
@@ -256,6 +288,53 @@ def _initial_replica_carries(
     return tuple(_NVTSegmentCarry(prng_key=key, rng_step_offset=0) for key in random_keys)
 
 
+def _require_finite_replica_state(
+    *,
+    replica_index: int,
+    stage: str,
+    state: SimulationState,
+    boundary_finite: mx.array,
+    potential_energy: float,
+    kinetic_energy_value: float,
+    temperature_value: float,
+    masses_finite: bool = True,
+) -> None:
+    if (
+        bool(boundary_finite)
+        and masses_finite
+        and isfinite(float(state.time))
+        and isfinite(potential_energy)
+        and isfinite(kinetic_energy_value)
+        and isfinite(temperature_value)
+    ):
+        return
+    nonfinite_fields: list[str] = []
+    if not bool(mx.all(mx.isfinite(state.positions))):
+        nonfinite_fields.append("positions")
+    if not bool(mx.all(mx.isfinite(state.velocities))):
+        nonfinite_fields.append("velocities")
+    if not bool(mx.all(mx.isfinite(state.forces))):
+        nonfinite_fields.append("forces")
+    if not masses_finite or not bool(mx.all(mx.isfinite(state.masses))):
+        nonfinite_fields.append("masses")
+    if not isfinite(float(state.time)):
+        nonfinite_fields.append("time")
+    if not isfinite(potential_energy):
+        nonfinite_fields.append("potential_energy")
+    if not isfinite(kinetic_energy_value):
+        nonfinite_fields.append("kinetic_energy")
+    if not isfinite(temperature_value):
+        nonfinite_fields.append("temperature")
+    if not nonfinite_fields:
+        nonfinite_fields.append("boundary_finite")
+    fields = ", ".join(nonfinite_fields)
+    msg = (
+        f"replica {replica_index} diverged at {stage} "
+        f"(step {state.step}): non-finite {fields}"
+    )
+    raise ValueError(msg)
+
+
 def _run_replica_chunk(
     state: SimulationState,
     terms: tuple[ForceTerm, ...],
@@ -266,6 +345,8 @@ def _run_replica_chunk(
     steps: int,
     carry: _NVTSegmentCarry,
     thermostat_friction: float,
+    replica_index: int,
+    chunk_round: int,
 ) -> tuple[SimulationState, float]:
     end_interval = max(1, state.step + steps + 1)
     chunk_config = replace(
@@ -297,7 +378,23 @@ def _run_replica_chunk(
         record_final_frame_always=True,
         segment_carry=carry,
     )
-    return result.final_state, float(np.asarray(result.potential_energy[-1]))
+    boundary_finite = carry.boundary_finite
+    if boundary_finite is None:
+        boundary_finite = _finite_boundary(result.final_state)
+        mx.eval(boundary_finite)
+    potential_energy = float(np.asarray(result.potential_energy[-1]))
+    kinetic_energy_value = float(np.asarray(result.kinetic_energy[-1]))
+    temperature_value = float(np.asarray(result.temperature[-1]))
+    _require_finite_replica_state(
+        replica_index=replica_index,
+        stage=f"chunk {chunk_round}",
+        state=result.final_state,
+        boundary_finite=boundary_finite,
+        potential_energy=potential_energy,
+        kinetic_energy_value=kinetic_energy_value,
+        temperature_value=temperature_value,
+    )
+    return result.final_state, potential_energy
 
 
 def _same_term_set(
@@ -330,6 +427,7 @@ def _attempt_adjacent_swaps(
         right = left + 1
         beta_left = 1.0 / (boltzmann_constant * temperatures[left])
         beta_right = 1.0 / (boltzmann_constant * temperatures[right])
+        cross_forces_finite: tuple[mx.array, mx.array] | None = None
         if _same_term_set(term_sets[left], term_sets[right]):
             energy_left_at_right = mutable_energies[right]
             energy_right_at_left = mutable_energies[left]
@@ -348,14 +446,25 @@ def _attempt_adjacent_swaps(
                 cell=cell,
                 pairs=None,
             )
+            left_forces_finite = mx.all(mx.isfinite(forces_left_at_right))
+            right_forces_finite = mx.all(mx.isfinite(forces_right_at_left))
             mx.eval(
                 energy_left_at_right_arr,
                 forces_left_at_right,
                 energy_right_at_left_arr,
                 forces_right_at_left,
+                left_forces_finite,
+                right_forces_finite,
             )
+            cross_forces_finite = (left_forces_finite, right_forces_finite)
             energy_left_at_right = float(np.asarray(energy_left_at_right_arr))
             energy_right_at_left = float(np.asarray(energy_right_at_left_arr))
+            if not isfinite(energy_left_at_right) or not isfinite(energy_right_at_left):
+                msg = (
+                    f"replica pair ({left}, {right}) diverged at exchange step {step}: "
+                    "non-finite cross-Hamiltonian potential_energy"
+                )
+                raise ValueError(msg)
         probability, log_acceptance = metropolis_acceptance_probability(
             mutable_energies[left],
             mutable_energies[right],
@@ -367,6 +476,19 @@ def _attempt_adjacent_swaps(
         random_value = float(rng.random())
         accepted = random_value < probability
         if accepted:
+            if cross_forces_finite is not None:
+                if not bool(cross_forces_finite[0]):
+                    msg = (
+                        f"replica {left} diverged at exchange step {step}: "
+                        "non-finite swapped forces"
+                    )
+                    raise ValueError(msg)
+                if not bool(cross_forces_finite[1]):
+                    msg = (
+                        f"replica {right} diverged at exchange step {step}: "
+                        "non-finite swapped forces"
+                    )
+                    raise ValueError(msg)
             left_state = _rescale_state_temperature(
                 mutable_states[right],
                 old_temperature=temperatures[right],
@@ -383,6 +505,21 @@ def _attempt_adjacent_swaps(
                 cell=cell,
                 forces=forces_right_at_left,
             )
+            left_vel_finite = mx.all(mx.isfinite(left_state.velocities))
+            right_vel_finite = mx.all(mx.isfinite(right_state.velocities))
+            mx.eval(left_vel_finite, right_vel_finite)
+            if not bool(left_vel_finite):
+                msg = (
+                    f"replica {left} diverged at exchange step {step}: "
+                    "non-finite rescaled velocities"
+                )
+                raise ValueError(msg)
+            if not bool(right_vel_finite):
+                msg = (
+                    f"replica {right} diverged at exchange step {step}: "
+                    "non-finite rescaled velocities"
+                )
+                raise ValueError(msg)
             mutable_states[left], mutable_states[right] = left_state, right_state
             mutable_indices[left], mutable_indices[right] = (
                 mutable_indices[right],
@@ -427,25 +564,53 @@ def _evaluate_initial_states(
     term_sets: tuple[tuple[ForceTerm, ...], ...],
     *,
     cell: Cell | None,
+    config: SimulationConfig,
 ) -> tuple[tuple[SimulationState, ...], list[float]]:
     updated_states: list[SimulationState] = []
     energies: list[float] = []
-    for state, terms in zip(states, term_sets, strict=True):
+    for index, (state, terms) in enumerate(zip(states, term_sets, strict=True)):
         positions = as_mx_array(state.positions)
         velocities = as_mx_array(state.velocities)
         masses = as_mx_array(state.masses)
         energy, forces = _energy_forces_from_terms(positions, terms, cell=cell, pairs=None)
-        mx.eval(energy, forces)
-        updated_states.append(
-            replace(
-                state,
-                positions=positions,
-                velocities=velocities,
-                masses=masses,
-                forces=forces,
-            )
+        ke = kinetic_energy(
+            velocities,
+            masses,
+            kinetic_energy_scale=config.kinetic_energy_scale,
         )
-        energies.append(float(np.asarray(energy)))
+        dof = _temperature_degrees_of_freedom(positions, None)
+        temp = instantaneous_temperature(
+            velocities,
+            masses,
+            dof=dof,
+            kinetic_energy_scale=config.kinetic_energy_scale,
+            boltzmann_constant=config.boltzmann_constant,
+        )
+        updated_state = replace(
+            state,
+            positions=positions,
+            velocities=velocities,
+            masses=masses,
+            forces=forces,
+        )
+        boundary_finite = _finite_boundary(updated_state)
+        masses_finite = mx.all(mx.isfinite(masses))
+        mx.eval(energy, forces, ke, temp, boundary_finite, masses_finite)
+        potential_energy = float(np.asarray(energy))
+        kinetic_energy_value = float(np.asarray(ke))
+        temperature_value = float(np.asarray(temp))
+        _require_finite_replica_state(
+            replica_index=index,
+            stage="initial setup",
+            state=updated_state,
+            boundary_finite=boundary_finite,
+            potential_energy=potential_energy,
+            kinetic_energy_value=kinetic_energy_value,
+            temperature_value=temperature_value,
+            masses_finite=bool(masses_finite),
+        )
+        updated_states.append(updated_state)
+        energies.append(potential_energy)
     return tuple(updated_states), energies
 
 

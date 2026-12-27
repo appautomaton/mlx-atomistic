@@ -584,6 +584,17 @@ class BoundedFrameStore:
         self._allocated_capacity += cap
         return chunk
 
+    def _validate_frame_shape_fast(self, value: Any, *, name: str) -> bool:
+        expected = (self._n_atoms, 3)
+        shape = getattr(value, "shape", None)
+        if isinstance(shape, tuple):
+            actual = tuple(int(dim) for dim in shape)
+            if actual != expected:
+                msg = f"expected {name} shape {expected}, got {actual}"
+                raise ValueError(msg)
+            return True
+        return False
+
     def append(
         self,
         *,
@@ -599,14 +610,41 @@ class BoundedFrameStore:
         if self._policy.mode == "none" or index % self._sample_stride:
             self._total_seen += 1
             return
-        if self._policy.mode == "decimate" and self._count == self._capacity:
+
+        will_decimate = self._policy.mode == "decimate" and self._count == self._capacity
+        skip_after_decimate = will_decimate and bool(index % (self._sample_stride * 2))
+
+        # Validate shapes before decimation mutates retained history or stride.
+        pos_shape_ok = self._validate_frame_shape_fast(positions, name="positions")
+        if self._policy.retain_velocities:
+            if velocities is None:
+                msg = "retain_velocities=True requires frame velocities"
+                raise ValueError(msg)
+            vel_shape_ok = self._validate_frame_shape_fast(velocities, name="velocities")
+        else:
+            vel_shape_ok = True
+
+        if skip_after_decimate:
+            if not pos_shape_ok and isinstance(positions, (list, tuple)):
+                pos_shape = np.asarray(positions, dtype=np.float32).shape
+                if pos_shape != (self._n_atoms, 3):
+                    msg = f"expected positions shape {(self._n_atoms, 3)}, got {pos_shape}"
+                    raise ValueError(msg)
+            if (
+                self._policy.retain_velocities
+                and not vel_shape_ok
+                and isinstance(velocities, (list, tuple))
+            ):
+                vel_shape = np.asarray(velocities, dtype=np.float32).shape
+                if vel_shape != (self._n_atoms, 3):
+                    msg = f"expected velocities shape {(self._n_atoms, 3)}, got {vel_shape}"
+                    raise ValueError(msg)
             assert self._fixed_chunk is not None
             self._fixed_chunk.keep_even_rows()
             self._count = self._write_index = self._fixed_chunk.count
             self._sample_stride *= 2
-            if index % self._sample_stride:
-                self._total_seen += 1
-                return
+            self._total_seen += 1
+            return
 
         pos_np = np.asarray(positions, dtype=np.float32)
         if pos_np.shape != (self._n_atoms, 3):
@@ -614,18 +652,29 @@ class BoundedFrameStore:
             raise ValueError(msg)
         vel_np: np.ndarray | None = None
         if self._policy.retain_velocities:
-            if velocities is None:
-                msg = "retain_velocities=True requires frame velocities"
-                raise ValueError(msg)
             vel_np = np.asarray(velocities, dtype=np.float32)
             if vel_np.shape != (self._n_atoms, 3):
                 msg = f"expected velocities shape {(self._n_atoms, 3)}, got {vel_np.shape}"
                 raise ValueError(msg)
-        if (
-            self._fixed_cell is not None
-            and cell is not None
-            and cell is not self._fixed_cell
-            and not np.array_equal(np.asarray(cell.matrix), np.asarray(self._fixed_cell.matrix))
+
+        step_int = int(step)
+        time_float = float(time)
+
+        if will_decimate:
+            assert self._fixed_chunk is not None
+            self._fixed_chunk.keep_even_rows()
+            self._count = self._write_index = self._fixed_chunk.count
+            self._sample_stride *= 2
+
+        if self._store_cells and self._fixed_cell is not None and (
+            cell is None
+            or (
+                cell is not self._fixed_cell
+                and not np.array_equal(
+                    np.asarray(cell.matrix),
+                    np.asarray(self._fixed_cell.matrix),
+                )
+            )
         ):
             self.prepare_cell_change()
         cell_np = (
@@ -654,8 +703,8 @@ class BoundedFrameStore:
             chunk.velocities[idx] = vel_np
         if chunk.cells is not None and cell_np is not None:
             chunk.cells[idx] = cell_np
-        chunk.steps[idx] = int(step)
-        chunk.times[idx] = float(time)
+        chunk.steps[idx] = step_int
+        chunk.times[idx] = time_float
         self._total_seen += 1
         if chunk.count < chunk.capacity:
             chunk.count += 1

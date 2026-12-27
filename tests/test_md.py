@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LennardJonesPotential, simulate
@@ -838,3 +839,308 @@ def test_add_forces_and_velocity_kick_fallback_and_optional_metal_hook(monkeypat
     assert hook_calls == 1
     np.testing.assert_allclose(np.asarray(hook_forces), np.asarray(ref_forces), atol=1.0e-6)
     np.testing.assert_allclose(np.asarray(hook_vel), np.asarray(ref_vel), atol=1.0e-6)
+
+
+def test_virial_oracle_rebuilds_pme_pairs_to_required_neighbor_cutoff():
+    import mlx.core as mx
+
+    import mlx_atomistic.md as md_module
+    from mlx_atomistic.forcefields import NonbondedPotential
+    from mlx_atomistic.md import (
+        analytic_configurational_virial_tensor,
+        finite_difference_configurational_virial_oracle,
+    )
+    from mlx_atomistic.neighbors import NeighborListManager
+    from mlx_atomistic.pme import PMEConfig
+
+    # Distance 2.6 sits strictly inside [cutoff=2.0, real_cutoff=3.2).
+    positions = mx.array([[1.0, 1.0, 1.0], [3.6, 1.0, 1.0]], dtype=mx.float32)
+    cell = Cell.cubic(10.0)
+    term = NonbondedPotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.1, 0.1],
+        charges=[0.6, -0.6],
+        cutoff=2.0,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(8, 8, 8), alpha=0.4, real_cutoff=3.2),
+    )
+    assert term.required_neighbor_cutoff == pytest.approx(3.2)
+
+    compact_pairs = (
+        NeighborListManager(cell, cutoff=3.2, skin=0.0).update(positions).diagnostic_pairs
+    )
+    block_pairs = (
+        NeighborListManager(cell, cutoff=3.2, skin=0.0, backend="mlx_cell_blocks")
+        .update(positions)
+        .interactions
+    )
+
+    dense_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(positions, (term,), cell=cell, pairs=None)
+        )
+    )
+    compact_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(
+                positions, (term,), cell=cell, pairs=compact_pairs
+            )
+        )
+    )
+    block_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(
+                positions, (term,), cell=cell, pairs=block_pairs
+            )
+        )
+    )
+    empty_pairs = mx.zeros((0, 2), dtype=mx.int32)
+    rebuilt_from_empty_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(
+                positions, (term,), cell=cell, pairs=empty_pairs
+            )
+        )
+    )
+    # Without the pair in [2.0, 3.2), real-space PME Coulomb energy is dropped.
+    truncated_energy = float(np.asarray(term.energy_forces(positions, cell, pairs=empty_pairs)[0]))
+    assert abs(dense_energy - truncated_energy) > 1e-2
+    assert compact_energy == pytest.approx(dense_energy, abs=1e-6)
+    assert block_energy == pytest.approx(dense_energy, abs=1e-6)
+    assert rebuilt_from_empty_energy == pytest.approx(dense_energy, abs=1e-6)
+
+    # Strained energy difference through _potential_energy_for_virial matches both
+    # analytic_virial_tensor and finite_difference_configurational_virial_oracle.
+    eps = 2.0e-3
+    manual_diag = []
+    for axis in range(3):
+        plus_cell = Cell(md_module._strained_cell_matrix(cell.matrix, axis, eps))
+        minus_cell = Cell(md_module._strained_cell_matrix(cell.matrix, axis, -eps))
+        plus_pos = md_module._molecularly_strained_positions(
+            positions, source_cell=cell, target_cell=plus_cell, masses=None, molecule_ids=None
+        )
+        minus_pos = md_module._molecularly_strained_positions(
+            positions, source_cell=cell, target_cell=minus_cell, masses=None, molecule_ids=None
+        )
+        e_plus = md_module._potential_energy_for_virial(
+            plus_pos, (term,), cell=plus_cell, pairs=compact_pairs
+        )
+        e_minus = md_module._potential_energy_for_virial(
+            minus_pos, (term,), cell=minus_cell, pairs=compact_pairs
+        )
+        manual_diag.append(float(np.asarray(-(e_plus - e_minus) / (2.0 * eps))))
+
+    _, forces = term.energy_forces(positions, cell, pairs=compact_pairs)
+    analytic = analytic_configurational_virial_tensor(
+        positions, forces, (term,), cell=cell, pairs=compact_pairs
+    )
+    oracle = finite_difference_configurational_virial_oracle(
+        positions, forces, (term,), cell=cell, pairs=compact_pairs, strain_epsilon=eps
+    )
+    assert abs(manual_diag[0]) > 1e-2
+    np.testing.assert_allclose(manual_diag, np.diag(np.asarray(analytic)), rtol=5e-3, atol=5e-4)
+    np.testing.assert_allclose(manual_diag, np.diag(np.asarray(oracle)), rtol=5e-3, atol=5e-4)
+
+
+def test_virial_oracle_mixed_virtual_sites_with_bonded_and_pme_nonbonded_terms():
+    import mlx.core as mx
+
+    import mlx_atomistic.md as md_module
+    from mlx_atomistic.force_evaluation import _energy_forces_from_terms
+    from mlx_atomistic.forcefields import HarmonicBondPotential, NonbondedPotential
+    from mlx_atomistic.md import finite_difference_configurational_virial_oracle
+    from mlx_atomistic.neighbors import NeighborListManager
+    from mlx_atomistic.pme import PMEConfig
+    from mlx_atomistic.virtual_sites import (
+        VirtualSiteManager,
+        tip4p_ew_reference_positions,
+        tip4p_ew_virtual_site,
+    )
+
+    # Two rigid TIP4P-Ew-like waters: 6 real atoms + 2 M sites = 8 total particles.
+    # Separation 2.6 puts intermolecular M-M pairs inside [cutoff=2.0, real_cutoff=3.5).
+    ideal = tip4p_ew_reference_positions()[:3]
+    water0 = ideal + np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    water1 = ideal + np.array([3.6, 1.0, 1.0], dtype=np.float32)
+    real_positions = mx.array(np.concatenate([water0, water1], axis=0), dtype=mx.float32)
+    cell = Cell.cubic(10.0)
+    molecule_ids = np.array([0, 0, 0, 1, 1, 1], dtype=np.int32)
+    virtual_sites = VirtualSiteManager(
+        (tip4p_ew_virtual_site(0, 1, 2), tip4p_ew_virtual_site(3, 4, 5)),
+        n_real_atoms=6,
+    )
+    bond_term = HarmonicBondPotential(
+        [(0, 1), (0, 2), (3, 4), (3, 5)],
+        k=50.0,
+        length=0.9572,
+    )
+    nonbonded_term = NonbondedPotential(
+        sigma=[3.16, 1.0, 1.0, 3.16, 1.0, 1.0, 1.0, 1.0],
+        epsilon=[0.68, 0.0, 0.0, 0.68, 0.0, 0.0, 0.0, 0.0],
+        charges=[0.0, 0.52, 0.52, 0.0, 0.52, 0.52, -1.04, -1.04],
+        cutoff=2.0,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(8, 8, 8), alpha=0.4, real_cutoff=3.5),
+    )
+    terms = (bond_term, nonbonded_term)
+
+    extended = virtual_sites.extend_positions(real_positions, cell=cell)
+    compact_pairs = (
+        NeighborListManager(cell, cutoff=3.5, skin=0.0).update(extended).diagnostic_pairs
+    )
+    block_pairs = (
+        NeighborListManager(cell, cutoff=3.5, skin=0.0, backend="mlx_cell_blocks")
+        .update(extended)
+        .interactions
+    )
+
+    eps = 2.0e-3
+    dense_oracle = finite_difference_configurational_virial_oracle(
+        real_positions,
+        mx.zeros_like(real_positions),
+        terms,
+        cell=cell,
+        pairs=None,
+        virtual_sites=virtual_sites,
+        molecule_ids=molecule_ids,
+        strain_epsilon=eps,
+    )
+    compact_oracle = finite_difference_configurational_virial_oracle(
+        real_positions,
+        mx.zeros_like(real_positions),
+        terms,
+        cell=cell,
+        pairs=compact_pairs,
+        virtual_sites=virtual_sites,
+        molecule_ids=molecule_ids,
+        strain_epsilon=eps,
+    )
+    block_oracle = finite_difference_configurational_virial_oracle(
+        real_positions,
+        mx.zeros_like(real_positions),
+        terms,
+        cell=cell,
+        pairs=block_pairs,
+        virtual_sites=virtual_sites,
+        molecule_ids=molecule_ids,
+        strain_epsilon=eps,
+    )
+
+    # Compare against direct strained _energy_forces_from_terms with dense evaluation.
+    direct_diag = []
+    for axis in range(3):
+        plus_cell = Cell(md_module._strained_cell_matrix(cell.matrix, axis, eps))
+        minus_cell = Cell(md_module._strained_cell_matrix(cell.matrix, axis, -eps))
+        plus_pos = md_module._molecularly_strained_positions(
+            real_positions,
+            source_cell=cell,
+            target_cell=plus_cell,
+            masses=None,
+            molecule_ids=molecule_ids,
+        )
+        minus_pos = md_module._molecularly_strained_positions(
+            real_positions,
+            source_cell=cell,
+            target_cell=minus_cell,
+            masses=None,
+            molecule_ids=molecule_ids,
+        )
+        e_plus, _ = _energy_forces_from_terms(
+            plus_pos,
+            md_module._cell_bound_force_terms(terms, plus_cell, rebuild_plans=True),
+            cell=plus_cell,
+            pairs=None,
+            virtual_sites=virtual_sites,
+        )
+        e_minus, _ = _energy_forces_from_terms(
+            minus_pos,
+            md_module._cell_bound_force_terms(terms, minus_cell, rebuild_plans=True),
+            cell=minus_cell,
+            pairs=None,
+            virtual_sites=virtual_sites,
+        )
+        direct_diag.append(float(np.asarray(-(e_plus - e_minus) / (2.0 * eps))))
+
+    assert np.max(np.abs(direct_diag)) > 1e-2
+    dense_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(
+                real_positions, terms, cell=cell, pairs=None, virtual_sites=virtual_sites
+            )
+        )
+    )
+    compact_energy = float(
+        np.asarray(
+            md_module._potential_energy_for_virial(
+                real_positions,
+                terms,
+                cell=cell,
+                pairs=compact_pairs,
+                virtual_sites=virtual_sites,
+            )
+        )
+    )
+    assert compact_energy == pytest.approx(dense_energy, abs=1e-6)
+    np.testing.assert_allclose(np.diag(np.asarray(dense_oracle)), direct_diag, atol=1e-5)
+    # Compact pair summation differs from dense summation by ~1 float32 ULP in energy
+    # (~1e-7), which scales by 1 / (2 * eps) ~ 2.5e-4 in finite-difference virial.
+    np.testing.assert_allclose(
+        np.asarray(compact_oracle), np.asarray(dense_oracle), rtol=5e-3, atol=2e-4
+    )
+    np.testing.assert_allclose(
+        np.asarray(block_oracle), np.asarray(compact_oracle), rtol=1e-6, atol=1e-6
+    )
+
+
+def test_virial_oracle_preserves_supplied_pairs_for_non_finite_cutoff_terms():
+    import mlx.core as mx
+
+    from mlx_atomistic.forcefields import CoulombPotential
+    from mlx_atomistic.md import finite_difference_configurational_virial_oracle
+
+    class InfiniteCutoffPairTerm:
+        name = "inf_cutoff_pair"
+        cutoff = float("inf")
+        supports_virial = True
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            if pairs is None:
+                pair_arr = mx.array([[0, 1]], dtype=mx.int32)
+            else:
+                pair_arr = mx.array(pairs, dtype=mx.int32)
+            if pair_arr.shape[0] == 0:
+                return mx.array(0.0, dtype=positions.dtype), mx.zeros_like(positions)
+            disp = positions[pair_arr[:, 0]] - positions[pair_arr[:, 1]]
+            if cell is not None:
+                disp = cell.minimum_image(disp)
+            dist = mx.sqrt(mx.sum(disp * disp, axis=-1))
+            energy = mx.sum(1.0 / dist)
+            return energy, mx.zeros_like(positions)
+
+    positions = mx.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=mx.float32)
+    cell = Cell.cubic(10.0)
+    terms = (
+        LennardJonesPotential(cutoff=2.0),
+        CoulombPotential(charges=[1.0, 1.0], cutoff=None),
+        InfiniteCutoffPairTerm(),
+    )
+
+    supplied = mx.array([[0, 1]], dtype=mx.int32)
+    empty = mx.zeros((0, 2), dtype=mx.int32)
+
+    virial_supplied = finite_difference_configurational_virial_oracle(
+        positions, mx.zeros_like(positions), terms, cell=cell, pairs=supplied
+    )
+    virial_dense = finite_difference_configurational_virial_oracle(
+        positions, mx.zeros_like(positions), terms, cell=cell, pairs=None
+    )
+    virial_empty = finite_difference_configurational_virial_oracle(
+        positions, mx.zeros_like(positions), terms, cell=cell, pairs=empty
+    )
+
+    # Both uncut terms contribute 1/3 each along x, while LJ is outside cutoff=2.0.
+    assert float(np.asarray(virial_supplied[0, 0])) == pytest.approx(2.0 / 3.0, abs=5e-5)
+    np.testing.assert_allclose(np.asarray(virial_supplied), np.asarray(virial_dense), atol=1e-6)
+    assert float(np.asarray(virial_empty[0, 0])) == pytest.approx(0.0, abs=1e-7)

@@ -444,8 +444,10 @@ class WellTemperedMetadynamicsBias:
             raise ValueError(msg)
         center = np.asarray(wrap_periodic_angle(raw), dtype=np.float64)
 
-        v_curr = float(
-            _eval_periodic_spline_np(self._coefficients_fp64, center, self._grid_widths)
+        # Clamp negative spline Gibbs undershoot so hills never amplify or overflow.
+        v_curr = max(
+            0.0,
+            float(_eval_periodic_spline_np(self._coefficients_fp64, center, self._grid_widths)),
         )
         if math.isfinite(self.bias_factor):
             delta_t = self.temperature * (self.bias_factor - 1.0)

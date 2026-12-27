@@ -420,6 +420,14 @@ def _strained_cell_matrix(matrix: mx.array, axis: int, strain: float) -> mx.arra
     return matrix * factors[:, None]
 
 
+def _virial_neighbor_cutoff(term: ForceTerm) -> float | None:
+    required = getattr(term, "required_neighbor_cutoff", None)
+    if required is not None:
+        return float(required)
+    cutoff = getattr(term, "cutoff", None)
+    return None if cutoff is None else float(cutoff)
+
+
 def _potential_energy_for_virial(
     positions: mx.array,
     force_terms: tuple[ForceTerm, ...],
@@ -439,23 +447,49 @@ def _potential_energy_for_virial(
     if pairs is not None:
         # Compression can admit pairs even when the original list was empty.
         # Never narrow the supplied interaction set for a term without a cutoff.
-        cutoffs = tuple(getattr(term, "cutoff", None) for term in candidate_terms)
-        finite = tuple(value is not None and np.isfinite(float(value)) for value in cutoffs)
+        cutoffs = tuple(_virial_neighbor_cutoff(term) for term in candidate_terms)
+        finite = tuple(value is not None and np.isfinite(value) for value in cutoffs)
         if any(finite):
-            eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
+            eval_positions = _neighbor_evaluation_positions(
+                as_mx_array(positions),
+                virtual_sites,
+                cell=cell,
+            )
             candidate_pairs = build_neighbor_list(
                 eval_positions,
                 cell,
-                cutoff=max(float(c) for c, use in zip(cutoffs, finite, strict=True) if use),
+                cutoff=max(
+                    value for value, use in zip(cutoffs, finite, strict=True) if use
+                ),
                 skin=0.0,
                 backend="mlx_cell_blocks" if isinstance(pairs, NeighborBlocks) else None,
             ).diagnostic_pairs
-            total = None
-            for term, use_cutoff in zip(candidate_terms, finite, strict=True):
-                energy, _ = term.energy_forces(
-                    eval_positions, cell, pairs=candidate_pairs if use_cutoff else pairs
+            cutoff_terms = tuple(
+                term
+                for term, use_cutoff in zip(candidate_terms, finite, strict=True)
+                if use_cutoff
+            )
+            uncut_terms = tuple(
+                term
+                for term, use_cutoff in zip(candidate_terms, finite, strict=True)
+                if not use_cutoff
+            )
+            total, _ = _energy_forces_from_terms(
+                positions,
+                cutoff_terms,
+                cell=cell,
+                pairs=candidate_pairs,
+                virtual_sites=virtual_sites,
+            )
+            if uncut_terms:
+                uncut_energy, _ = _energy_forces_from_terms(
+                    positions,
+                    uncut_terms,
+                    cell=cell,
+                    pairs=pairs,
+                    virtual_sites=virtual_sites,
                 )
-                total = energy if total is None else total + energy
+                total = total + uncut_energy
             return total
         if uses_pme:
             raise ValueError("PME virial oracle requires an explicit direct-space cutoff")

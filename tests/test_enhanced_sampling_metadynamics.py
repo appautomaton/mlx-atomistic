@@ -237,6 +237,81 @@ def test_well_tempered_height_decay_and_untempered_mode():
     assert float(fe_inf[32]) == 0.0
 
 
+def test_deposit_clamps_negative_spline_gibbs_undershoot_without_overflow():
+    """Negative cubic-spline Gibbs undershoot must never amplify or overflow hill height."""
+
+    # 1D steep narrow hill on a coarse grid creates negative spline undershoot.
+    cv1 = DihedralCV([0, 1, 2, 3])
+    height = 50.0
+    bias_factor = 1.001
+    temperature = 300.0
+    bias1 = WellTemperedMetadynamicsBias(
+        cv1,
+        height=height,
+        sigmas=0.05,
+        bias_factor=bias_factor,
+        temperature=temperature,
+        grid_widths=16,
+    )
+    node = float(bias1.grid_centers[0][8])
+    bias1.deposit([node], step=1, time=0.002)
+
+    spacing = 2.0 * math.pi / 16.0
+    undershoot_theta = float(bias1.grid_centers[0][9] + 0.5 * spacing)
+    v_undershoot = float(bias1.evaluate_bias_from_cv(np.array([undershoot_theta])))
+    delta_t = temperature * (bias_factor - 1.0)
+    # Confirm unclamped math.exp(-v_undershoot / (kB * delta_t)) would overflow.
+    assert v_undershoot < -1.0
+    assert -v_undershoot / (bias1.boltzmann_constant * delta_t) > 710.0
+
+    eff_undershoot = bias1.deposit([undershoot_theta], step=2, time=0.004)
+    assert math.isfinite(eff_undershoot)
+    assert eff_undershoot <= height
+    assert eff_undershoot == pytest.approx(height, rel=1e-12, abs=1e-12)
+
+    # 2D bicubic spline undershoot also clamps cleanly without amplification or overflow.
+    cv2 = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]])
+    bias2 = WellTemperedMetadynamicsBias(
+        cv2,
+        height=height,
+        sigmas=(0.05, 0.05),
+        bias_factor=bias_factor,
+        temperature=temperature,
+        grid_widths=(16, 16),
+    )
+    bias2.deposit([node, node], step=1, time=0.002)
+    undershoot_2d = np.array([undershoot_theta, node], dtype=np.float64)
+    v_undershoot_2d = float(bias2.evaluate_bias_from_cv(undershoot_2d))
+    assert v_undershoot_2d < -1.0
+    assert -v_undershoot_2d / (bias2.boltzmann_constant * delta_t) > 710.0
+
+    eff_undershoot_2d = bias2.deposit(undershoot_2d, step=2, time=0.004)
+    assert math.isfinite(eff_undershoot_2d)
+    assert eff_undershoot_2d <= height
+    assert eff_undershoot_2d == pytest.approx(height, rel=1e-12, abs=1e-12)
+
+    # Positive-v_curr control still applies exact well-tempered attenuation.
+    control = WellTemperedMetadynamicsBias(
+        cv1,
+        height=2.0,
+        sigmas=0.35,
+        bias_factor=4.0,
+        temperature=temperature,
+        grid_widths=32,
+    )
+    center = float(control.grid_centers[0][16])
+    control.deposit([center], step=1, time=0.002)
+    flank = center + 0.2
+    v_pos = float(control.evaluate_bias_from_cv(np.array([flank])))
+    assert v_pos > 0.0
+    expected = 2.0 * math.exp(
+        -v_pos / (control.boltzmann_constant * temperature * (control.bias_factor - 1.0))
+    )
+    eff_pos = control.deposit([flank], step=2, time=0.004)
+    assert 0.0 < eff_pos < control.height
+    assert eff_pos == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
 def test_simulate_metadynamics_nvt_cadences_compile_safety_and_reporters():
     positions = mx.array(_chain(40.0, rotated=True))
     velocities = mx.zeros_like(positions)
