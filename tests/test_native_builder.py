@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import itertools
 import tracemalloc
 from pathlib import Path
 from unittest.mock import patch
@@ -1333,10 +1334,30 @@ def test_only_the_central_bond_has_to_be_single() -> None:
     assert molecule.moving_atoms((0, 1, 2, 3)) == (3, 4, 5)
 
 
-@pytest.mark.parametrize("bonds", [[[0, 1.5]], [[False, True]], [[0, 2**40]], [[0, np.nan]]])
-def test_bond_indices_are_not_rounded(bonds) -> None:
+@pytest.mark.parametrize(
+    "bond", [(0, 1.5), (False, True), (False, 1), (np.True_, 2), (0, 2**40), (0, np.nan), (0, "1")]
+)
+def test_bond_indices_are_not_changed_by_the_conversion(bond) -> None:
+    # NumPy alone would read (False, 1) as the bond between atoms 0 and 1.
+    for bonds in ([(1, 2), bond], np.array([bond], dtype=object)):
+        with pytest.raises(ValueError, match="integer atom indices"):
+            _molecule("CCC", bonds)
+
+
+def test_whole_numbers_are_accepted_as_bond_indices_in_any_numeric_type() -> None:
+    pairs = [(0, 1), (1, 2)]
+    for bonds in (pairs, *(np.array(pairs, dtype) for dtype in (np.uint8, float, object))):
+        molecule = _molecule("CCC", bonds)
+        assert molecule.bonds.dtype == np.int32 and molecule.bonds.tolist() == [[0, 1], [1, 2]]
     with pytest.raises(ValueError, match="integer atom indices"):
-        _molecule("CCC", bonds)
+        _molecule("CCC", np.array(pairs, bool))
+
+
+def test_an_endless_dihedral_is_refused_after_five_items() -> None:
+    indices = itertools.count()
+    with pytest.raises(ValueError, match="four different atoms"):
+        _molecule("C" * 7, _CHAIN).moving_atoms(indices)
+    assert next(indices) == 5
 
 
 def test_a_long_chain_needs_no_recursion_or_dense_graph() -> None:

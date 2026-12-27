@@ -6,7 +6,7 @@ import contextlib
 import importlib.util
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +58,29 @@ def _require_integer(value: object, name: str) -> int:
     return int(value)
 
 
+def _bond_array(bonds: object) -> np.ndarray:
+    """Return bond indices as int32, or raise if that would change what the caller wrote."""
+
+    try:
+        # NumPy turns a truth value next to integers into 0 or 1, so look at the items first.
+        # An array with a numeric type cannot hide one.
+        raw = bonds if isinstance(bonds, np.ndarray) else np.asarray(bonds, dtype=object)
+        if raw.size == 0:
+            return np.empty((0, 2), dtype=np.int32)
+        has_truth_value = raw.dtype == np.bool_ or (
+            raw.dtype == object and any(isinstance(item, (bool, np.bool_)) for item in raw.flat)
+        )
+        with np.errstate(invalid="ignore"):
+            indices = raw.astype(np.int32)
+        is_exact = not has_truth_value and np.array_equal(indices, raw)
+    except (OverflowError, TypeError, ValueError):
+        is_exact = False
+    if not is_exact:
+        msg = "bonds must contain pairs of integer atom indices"
+        raise ValueError(msg)
+    return indices
+
+
 @dataclass(frozen=True)
 class MoleculeInput:
     """Lightweight molecular geometry container for MLIP, QC, and MD workflows.
@@ -68,7 +91,8 @@ class MoleculeInput:
         positions: Cartesian coordinates in Angstrom with shape ``(n_atoms, 3)``.
         masses: Atomic masses in Dalton with shape ``(n_atoms,)``.
         bonds: Optional covalent bond index pairs with shape ``(n_bonds, 2)``, counted from
-            zero.
+            zero. Whole numbers stored as floats are accepted here, fractions and booleans
+            are not.
         bond_orders: Optional floating-point bond orders with shape ``(n_bonds,)``. Every
             order is 1 if they are omitted.
         total_charge: Net integer molecular charge in elementary charge units.
@@ -78,8 +102,8 @@ class MoleculeInput:
         source_path: Optional path to the originating structure file.
 
     Raises:
-        ValueError: If an array has the wrong shape, or if a charge, a spin or a bond index is
-            not an integer. Such a value is never rounded.
+        ValueError: If an array has the wrong shape, if the charge or spin is not an integer,
+            or if a bond index is a fraction or a boolean. None of them is ever rounded.
     """
 
     symbols: tuple[str, ...]
@@ -102,16 +126,7 @@ class MoleculeInput:
         z = np.asarray(self.atomic_numbers, dtype=np.int32)
         pos = np.asarray(self.positions, dtype=np.float64)
         masses = np.asarray(self.masses, dtype=np.float64)
-        raw_bonds = np.asarray(self.bonds)
-        if raw_bonds.size == 0:
-            bonds = np.empty((0, 2), dtype=np.int32)
-        else:
-            with np.errstate(invalid="ignore"):
-                bonds = raw_bonds.astype(np.int32)
-            # A fraction or a truth value would name another atom.
-            if raw_bonds.dtype == np.bool_ or not np.array_equal(bonds, raw_bonds):
-                msg = "bonds must contain integer atom indices"
-                raise ValueError(msg)
+        bonds = _bond_array(self.bonds)
         orders = np.asarray(self.bond_orders, dtype=np.float32)
         if orders.size == 0 and bonds.shape[0] > 0:
             orders = np.ones((bonds.shape[0],), dtype=np.float32)
@@ -218,7 +233,8 @@ class MoleculeInput:
         """
 
         n_atoms = self.atom_count
-        atoms = tuple(_require_integer(index, "dihedral") for index in dihedral)
+        # Five items are enough to see that there are too many.
+        atoms = tuple(_require_integer(index, "dihedral") for index in islice(dihedral, 5))
         if len(atoms) != 4 or len(set(atoms)) != 4 or not all(0 <= i < n_atoms for i in atoms):
             msg = f"dihedral must name four different atoms from 0 to {n_atoms - 1}, got {atoms}"
             raise ValueError(msg)
