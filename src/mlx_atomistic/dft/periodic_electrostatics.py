@@ -15,6 +15,8 @@ from mlx_atomistic.core import Cell
 _EWALD_LATTICE_CACHE_LIMIT = 32
 _REAL_PAIR_CHUNK_BUDGET = 250_000
 _RECIPROCAL_PHASE_CHUNK_BUDGET = 2_000_000
+_COINCIDENT_SITE_TOL_BOHR = 1.0e-10
+_COINCIDENT_PAIR_ROW_BLOCK = 256
 _CORNER_SIGNS = np.asarray(
     (
         (1.0, 1.0, 1.0),
@@ -33,6 +35,50 @@ def _positions(positions: Sequence[Sequence[float]]) -> np.ndarray:
         raise ValueError(msg)
     values.setflags(write=False)
     return values
+
+
+def _validate_non_coincident_periodic_sites(
+    positions: np.ndarray,
+    direct_matrix: np.ndarray,
+    *,
+    is_orthorhombic: bool,
+    tol_bohr: float = _COINCIDENT_SITE_TOL_BOHR,
+) -> None:
+    """Reject identical or periodic-image-coincident ionic sites in bohr."""
+
+    n_ions = int(positions.shape[0])
+    if n_ions < 2:
+        return
+    if is_orthorhombic:
+        lengths = np.diag(direct_matrix)
+        fractional = positions / lengths[None, :]
+    else:
+        fractional = np.linalg.solve(direct_matrix.T, positions.T).T
+    tol2 = float(tol_bohr) * float(tol_bohr)
+    for start in range(0, n_ions - 1, _COINCIDENT_PAIR_ROW_BLOCK):
+        stop = min(n_ions - 1, start + _COINCIDENT_PAIR_ROW_BLOCK)
+        block_frac = fractional[start:stop]
+        for j_start in range(start + 1, n_ions, _COINCIDENT_PAIR_ROW_BLOCK):
+            j_stop = min(n_ions, j_start + _COINCIDENT_PAIR_ROW_BLOCK)
+            delta_frac = block_frac[:, None, :] - fractional[None, j_start:j_stop, :]
+            delta_frac -= np.rint(delta_frac)
+            diff = delta_frac @ direct_matrix
+            dist2 = np.sum(diff * diff, axis=-1)
+            if j_start < stop:
+                row_idx = np.arange(start, stop)[:, None]
+                col_idx = np.arange(j_start, j_stop)[None, :]
+                dist2 = np.where(col_idx > row_idx, dist2, np.inf)
+            if np.any(dist2 <= tol2):
+                flat_min = int(np.argmin(dist2))
+                local_i, local_j = divmod(flat_min, j_stop - j_start)
+                ion_i = start + local_i
+                ion_j = j_start + local_j
+                distance = sqrt(float(dist2[local_i, local_j]))
+                msg = (
+                    "periodic ionic sites must not coincide modulo the lattice "
+                    f"(ions {ion_i} and {ion_j} are separated by {distance:.3e} bohr)"
+                )
+                raise ValueError(msg)
 
 
 def _cell_matrix_and_orthorhombic(
@@ -230,6 +276,11 @@ def _validated_ewald_parameters(
     if tolerance <= 0.0 or tolerance >= 1.0:
         msg = "tolerance must lie in (0, 1)"
         raise ValueError(msg)
+    _validate_non_coincident_periodic_sites(
+        centers,
+        direct,
+        is_orthorhombic=is_orthorhombic,
+    )
     if is_orthorhombic:
         lengths = np.diag(direct).copy()
         volume = float(lengths[0] * lengths[1] * lengths[2])

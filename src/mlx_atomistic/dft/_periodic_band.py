@@ -789,6 +789,27 @@ def _validated_band_request(
         allow_gpu=True,
     )
     normalized = _normalized_band_source_metadata(system, source)
+    if isinstance(source, PeriodicSCFResult):
+        source_xc_name = source._xc_functional_name
+        if not isinstance(source_xc_name, str) or not source_xc_name:
+            msg = (
+                "periodic SCF result lacks verified XC functional provenance. "
+                "Use PeriodicFrozenDensity for an unbound fixed-density band calculation"
+            )
+            raise ValueError(msg)
+        requested_xc_name = getattr(xc, "name", None)
+        if (
+            not isinstance(requested_xc_name, str)
+            or not requested_xc_name
+            or source_xc_name != requested_xc_name
+        ):
+            msg = (
+                f"periodic SCF result XC functional {source_xc_name!r} does not match "
+                f"requested XC functional {requested_xc_name!r}. Pass matching "
+                "xc_functional or use PeriodicFrozenDensity for an explicit "
+                "cross-functional comparison"
+            )
+            raise ValueError(msg)
     physical_electron_count = float(system.electron_count)
     occupied_bands = int(round(physical_electron_count / 2.0))
     if occupied_bands <= 0 or abs(2.0 * occupied_bands - physical_electron_count) > 1e-8:

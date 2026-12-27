@@ -1243,3 +1243,69 @@ def test_batched_gga_and_spin_gga_fft_dispatch_and_reciprocal_cache(monkeypatch)
 
     assert builds == 0
     assert calls == {"fftn": 3, "ifftn": 3}
+
+
+def test_periodic_dft_system_and_ewald_reject_coincident_sites_but_keep_close_valid_pairs():
+    pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    cube = (6.0, 6.0, 6.0)
+    skew = _skew_cell_matrix()
+
+    # Exact duplicate, one whole lattice vector apart, and triclinic periodic image.
+    coincident_cases = (
+        (cube, ((2.3, 3.0, 3.0), (2.3, 3.0, 3.0))),
+        (cube, ((2.3, 3.0, 3.0), (8.3, 3.0, 3.0))),
+        (
+            skew,
+            (
+                (1.1, 0.8, 0.9),
+                tuple(
+                    np.asarray((1.1, 0.8, 0.9), dtype=np.float64)
+                    + skew[0]
+                    - 2.0 * skew[1]
+                    + skew[2]
+                ),
+            ),
+        ),
+    )
+    for cell_arg, positions in coincident_cases:
+        with pytest.raises(ValueError, match="coincide"):
+            PeriodicDFTSystem(cell_arg, (11, 11, 11), positions, pseudo)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_energy((1.0, 1.0), positions, cell_arg)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_forces((1.0, 1.0), positions, cell_arg)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_stress((1.0, 1.0), positions, cell_arg)
+
+    with pytest.raises(ValueError, match="coincide"):
+        PeriodicDFTSystem.from_fractional(
+            skew,
+            (8, 8, 8),
+            ((0.25, 0.5, 0.5), (1.25, 0.5, -0.5)),
+            pseudo,
+        )
+
+    # Valid short separations and boundary-adjacent positions are preserved.
+    valid_cases = (
+        (cube, ((2.3, 3.0, 3.0), (2.5, 3.0, 3.0))),
+        (cube, ((2.3, 3.0, 3.0), (2.3 + 1.0e-4, 3.0, 3.0))),
+        (cube, ((0.0, 3.0, 3.0), (5.9, 3.0, 3.0))),
+        (cube, ((0.0, 3.0, 3.0), (6.0 - 1.0e-4, 3.0, 3.0))),
+        (skew, ((0.0, 0.0, 0.0), tuple(0.99 * skew[0]))),
+    )
+    for cell_arg, positions in valid_cases:
+        sys_ok = PeriodicDFTSystem(cell_arg, (8, 8, 8), positions, pseudo)
+        assert sys_ok.ion_count == 2
+        energy = periodic_ewald_energy((1.0, 1.0), positions, cell_arg)
+        assert np.isfinite(energy)
+
+    # Single-ion cells remain valid.
+    single = PeriodicDFTSystem(cube, (8, 8, 8), ((0.0, 0.0, 0.0),), pseudo)
+    assert single.ion_count == 1

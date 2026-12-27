@@ -31,6 +31,7 @@ from mlx_atomistic.dft import (
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _validate_periodic_upf_nlcc_execution,
 )
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.units import PRODUCTION_MD_UNITS, MDUnitSystem
 
 # CODATA 2018 / exact SI 2019 constants matching mlx_atomistic.units and
@@ -169,8 +170,9 @@ class PeriodicDFTForceTerm:
     density (clamped non-negative and renormalized to the exact valence electron
     count). When atomic positions jump by more than
     ``max_extrapolation_displacement_angstrom`` (measured using periodic
-    minimum-image displacements), or when the cell or atom count changes, the
-    extrapolation history resets automatically.
+    minimum-image displacements), or when the cell, atom count, or effective
+    per-ion pseudopotential assignment changes, the result cache and
+    extrapolation history reset automatically.
 
     Because periodic DFT virials are not evaluated by finite-difference cell
     strain during MD steps, ``supports_virial`` is ``False``. Pass
@@ -290,9 +292,11 @@ class PeriodicDFTForceTerm:
         self._density_history: deque[mx.array] = deque(maxlen=3)
         self._last_positions_ang: np.ndarray | None = None
         self._last_cell_ang: np.ndarray | None = None
+        self._last_assignment_key: tuple[str, ...] | None = None
         self._last_scf: PeriodicSCFResult | None = None
-        self._cached_key: tuple[bytes, bytes] | None = None
+        self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
         self._cached_output: tuple[mx.array, mx.array] | None = None
+        self._pseudo_identity_cache: dict[int, tuple[PseudopotentialData, str]] = {}
         self._scf_history: list[BOMDSCFRecord] = []
 
     @property
@@ -319,21 +323,32 @@ class PeriodicDFTForceTerm:
         self._density_history.clear()
         self._last_positions_ang = None
         self._last_cell_ang = None
+        self._last_assignment_key = None
         self._last_scf = None
         self._cached_key = None
         self._cached_output = None
+
+    def _pseudo_identity(self, pseudopotential: PseudopotentialData) -> str:
+        key = id(pseudopotential)
+        cached = self._pseudo_identity_cache.get(key)
+        if cached is not None and cached[0] is pseudopotential:
+            return cached[1]
+        digest = _pseudopotential_fingerprint(pseudopotential)
+        if len(self._pseudo_identity_cache) >= 256:
+            self._pseudo_identity_cache.clear()
+        self._pseudo_identity_cache[key] = (pseudopotential, digest)
+        return digest
 
     def _unpack_inputs(
         self,
         positions: mx.array | Atoms,
         cell: Cell | None,
     ) -> tuple[mx.array, Cell, tuple[str, ...] | None]:
-        symbols = self._symbols
         if isinstance(positions, Atoms):
-            if symbols is None:
-                symbols = positions.symbols
+            symbols: tuple[str, ...] | None = tuple(str(s) for s in positions.symbols)
             coord_array = positions.positions
         else:
+            symbols = self._symbols
             coord_array = as_mx_array(positions)
         if coord_array.ndim != 2 or coord_array.shape[1] != 3 or coord_array.shape[0] == 0:
             msg = "positions must have shape (n_atoms, 3)"
@@ -353,16 +368,17 @@ class PeriodicDFTForceTerm:
         length_to_ang = self._unit_system.coordinate_scale_to_angstrom
         positions_ang = np.asarray(coord_md, dtype=np.float64) * length_to_ang
         cell_ang = np.asarray(cell_md.matrix, dtype=np.float64) * length_to_ang
-
-        cache_key = (positions_ang.tobytes(), cell_ang.tobytes())
-        if self._cached_key == cache_key and self._cached_output is not None:
-            return self._cached_output
-
         per_ion = _resolve_per_ion_pseudopotentials(
             self._pseudopotentials,
             n_atoms=int(positions_ang.shape[0]),
             symbols=symbols,
         )
+        assignment_key = tuple(self._pseudo_identity(value) for value in per_ion)
+
+        cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
+        if self._cached_key == cache_key and self._cached_output is not None:
+            return self._cached_output
+
         system = PeriodicDFTSystem(
             cell_ang * ANGSTROM_TO_BOHR,
             self._grid_shape,
@@ -385,6 +401,8 @@ class PeriodicDFTForceTerm:
         if self._last_positions_ang is not None and self._last_cell_ang is not None:
             if self._last_positions_ang.shape != positions_ang.shape:
                 reset_reason = "atom_count_changed"
+            elif self._last_assignment_key != assignment_key:
+                reset_reason = "pseudopotential_assignment_changed"
             elif not np.allclose(self._last_cell_ang, cell_ang, atol=1e-6):
                 reset_reason = "cell_changed"
             else:
@@ -445,6 +463,7 @@ class PeriodicDFTForceTerm:
         self._density_history.append(mx.real(mx.array(scf_result.density)).astype(mx.float32))
         self._last_positions_ang = positions_ang.copy()
         self._last_cell_ang = cell_ang.copy()
+        self._last_assignment_key = assignment_key
         self._last_scf = scf_result
         self._cached_key = cache_key
         self._cached_output = (energy_mx, forces_mx)

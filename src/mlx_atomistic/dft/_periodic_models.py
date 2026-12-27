@@ -21,6 +21,9 @@ from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerp
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver, add_observed_work
 from mlx_atomistic.dft.grids import RealSpaceGrid
 from mlx_atomistic.dft.kpoints import KPoint, TimeReversalOwnership
+from mlx_atomistic.dft.periodic_electrostatics import (
+    _validate_non_coincident_periodic_sites,
+)
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
 
@@ -133,7 +136,13 @@ class PeriodicDFTSystem:
         if count <= 0.0:
             msg = "electron_count must be positive"
             raise ValueError(msg)
-        object.__setattr__(self, "grid", RealSpaceGrid(grid_shape, cell_lengths))
+        grid = RealSpaceGrid(grid_shape, cell_lengths)
+        _validate_non_coincident_periodic_sites(
+            positions_np,
+            np.asarray(grid.cell.matrix, dtype=np.float64),
+            is_orthorhombic=grid.cell.is_orthorhombic,
+        )
+        object.__setattr__(self, "grid", grid)
         object.__setattr__(self, "positions", positions_np)
         object.__setattr__(self, "pseudopotentials", per_ion)
         object.__setattr__(self, "electron_count", count)
