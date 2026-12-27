@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan pull-request pytest file selection for reviewed QC and periodic DFT changes.
+"""Plan pull-request pytest file selection for reviewed QC, periodic DFT and transport changes.
 
 Uses only the Python standard library and Git plumbing. Evaluates one shared
 fail-broad decision for both GitHub Actions pull-request merge commits and local
@@ -26,6 +26,7 @@ from pathlib import Path
 
 ALLOWED_MODES: frozenset[str] = frozenset({"report-only", "enforce", "broad"})
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ROOT_INIT = "src/mlx_atomistic/__init__.py"
 QC_TEST_RE = re.compile(r"^tests/test_qc_[A-Za-z0-9_]+\.py$")
 SAFE_TEST_RE = re.compile(r"^tests/test_[A-Za-z0-9_]+\.py$")
 ROOT_QC_EXPORT_RE = re.compile(
@@ -175,10 +176,10 @@ class DomainRule:
 
     name: str
     eligible_reason: str
-    package_prefix: str
+    package_prefix: str | None
     module_dot_prefix: str
     rel_import_stem: str
-    root_export_re: re.Pattern[str]
+    root_export_re: re.Pattern[str] | None
     special_symbols: frozenset[str]
     allowlisted_modules: frozenset[str]
     allowlisted_test_re: re.Pattern[str]
@@ -229,7 +230,45 @@ PERIODIC_DFT_DOMAIN_RULE = DomainRule(
     ),
 )
 
-DOMAIN_RULES: tuple[DomainRule, ...] = (QC_DOMAIN_RULE, PERIODIC_DFT_DOMAIN_RULE)
+# This script is scanned too. Keep the pattern together so it isn't a bare import name.
+_TRANSPORT_PATTERN = "displacement|_species_transport"
+_TRANSPORT_STEMS = _TRANSPORT_PATTERN.split("|")
+_TRANSPORT_FILENAMES = frozenset(f"{stem}.py" for stem in _TRANSPORT_STEMS)
+_TRANSPORT_FROM_IMPORT = re.compile(
+    rf"\bfrom\s+mlx_atomistic\s+import\s+(?:\([^)]*|[^;\n]*)\b(?:{_TRANSPORT_PATTERN})\b"
+)
+_TRANSPORT_TESTS = frozenset(
+    f"tests/test_{name}.py"
+    for name in (
+        _TRANSPORT_STEMS[0],
+        "collective_conductivity",
+        "molecular_displacements",
+        "species_transport",
+    )
+)
+_TRANSPORT_TEST_RE = re.compile("|".join(map(re.escape, sorted(_TRANSPORT_TESTS))))
+TRANSPORT_DOMAIN_RULE = DomainRule(
+    name="transport",
+    eligible_reason="eligible_transport_allowlist",
+    package_prefix=None,
+    module_dot_prefix=f"mlx_atomistic.{_TRANSPORT_STEMS[0]}",
+    rel_import_stem=_TRANSPORT_STEMS[0],
+    extra_module_prefixes=(f"mlx_atomistic.{_TRANSPORT_STEMS[1]}",),
+    root_export_re=None,
+    special_symbols=frozenset(),
+    allowlisted_modules=frozenset(f"src/mlx_atomistic/{name}" for name in _TRANSPORT_FILENAMES),
+    allowlisted_test_re=_TRANSPORT_TEST_RE,
+    candidate_test_re=_TRANSPORT_TEST_RE,
+    baseline_crossing_tests=_TRANSPORT_TESTS
+    | {
+        "tests/test_runtime_boundaries.py",
+        "tests/test_site_docs.py",
+        "tests/test_worker_origin.py",
+    },
+    reviewed_app_consumers=frozenset(),
+)
+
+DOMAIN_RULES = (QC_DOMAIN_RULE, PERIODIC_DFT_DOMAIN_RULE, TRANSPORT_DOMAIN_RULE)
 
 
 @dataclass(frozen=True)
@@ -337,17 +376,20 @@ def _resolve_relative_module(path: str, module: str | None, level: int) -> str:
 
 
 def _extract_root_exports(init_bytes: bytes, rule: DomainRule) -> frozenset[str] | None:
+    if rule.root_export_re is None:
+        # Transport has no root exports. Scan the root itself as an unreviewed consumer.
+        return frozenset()
     text = init_bytes.decode("utf-8", errors="replace")
     names = set(rule.root_export_re.findall(text))
     try:
-        tree = ast.parse(init_bytes, filename="src/mlx_atomistic/__init__.py")
+        tree = ast.parse(init_bytes, filename=ROOT_INIT)
     except SyntaxError:
         return None
     dot_sub = f"{rule.module_dot_prefix}."
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             mod = _resolve_relative_module(
-                "src/mlx_atomistic/__init__.py",
+                ROOT_INIT,
                 node.module,
                 node.level,
             )
@@ -356,6 +398,24 @@ def _extract_root_exports(init_bytes: bytes, rule: DomainRule) -> frozenset[str]
                     if alias.name != "*":
                         names.add(alias.asname or alias.name)
     return frozenset(names)
+
+
+def _transport_string_reference(path: str, value: str, nodes: list[ast.AST]) -> bool:
+    if value in _TRANSPORT_STEMS:
+        # A bare physics label is common. A package/path marker or a dynamic import
+        # in the same file can assemble a reference from separate literals.
+        return path == ROOT_INIT or any(
+            (isinstance(n, ast.Constant) and n.value in ("mlx_atomistic", "mlx_atomistic.", ".py"))
+            or (isinstance(n, ast.Name) and n.id in ("import_module", "__import__"))
+            or (isinstance(n, ast.Attribute) and n.attr == "import_module")
+            or (isinstance(n, ast.alias) and n.name == "import_module")
+            for n in nodes
+        )
+    return (
+        value.lstrip(".") in _TRANSPORT_STEMS
+        or value.rsplit("/", 1)[-1] in _TRANSPORT_FILENAMES
+        or bool(_TRANSPORT_FROM_IMPORT.search(value))
+    )
 
 
 def _first_domain_reference(
@@ -376,8 +436,11 @@ def _first_domain_reference(
     stem_sub = f"{stem}."
     special = rule.special_symbols
     extra_prefixes = rule.extra_module_prefixes
+    transport = rule is TRANSPORT_DOMAIN_RULE
 
     def _matches_module(mod_name: str) -> bool:
+        if transport and mod_name in _TRANSPORT_STEMS:
+            return True
         if mod_name == dot_prefix or mod_name.startswith(dot_sub):
             return True
         for extra in extra_prefixes:
@@ -505,6 +568,7 @@ def _first_domain_reference(
                 dot_prefix in node.value
                 or any(extra in node.value for extra in extra_prefixes)
                 or (special and node.value in special)
+                or (transport and _transport_string_reference(path, node.value, nodes))
             )
         ):
             return f"{prefix}_string_ref:{path}"
@@ -524,7 +588,10 @@ def scan_domain_consumer_drift(
     reviewed = (
         rule.reviewed_app_consumers if reviewed_app_consumers is None else reviewed_app_consumers
     )
-    for req in sorted(reviewed):
+    required = reviewed
+    if rule is TRANSPORT_DOMAIN_RULE:
+        required = reviewed | rule.allowlisted_modules | {ROOT_INIT}
+    for req in sorted(required):
         if tracked_modes.get(req) != "100644":
             return (f"missing_reviewed_consumer:{req}",)
 
@@ -536,25 +603,29 @@ def scan_domain_consumer_drift(
             if mode != "100644":
                 return (f"non_regular_python_file:{path}",)
             continue
+        in_domain = (
+            path in rule.allowlisted_modules
+            if rule.package_prefix is None
+            else path.startswith(rule.package_prefix)
+        )
         in_unreviewed_src = (
-            path.startswith("src/mlx_atomistic/")
-            and not path.startswith(rule.package_prefix)
-            and path not in reviewed
+            path.startswith("src/mlx_atomistic/") and not in_domain and path not in reviewed
         )
         in_unselected_tests = path.startswith("tests/") and path not in candidate_tests
-        if in_unreviewed_src or in_unselected_tests:
+        in_scripts = rule is TRANSPORT_DOMAIN_RULE and path.startswith("scripts/")
+        if in_unreviewed_src or in_unselected_tests or in_scripts:
             if mode != "100644":
                 return (f"non_regular_python_file:{path}",)
             scan_paths.append(path)
 
-    blobs = blob_loader(["src/mlx_atomistic/__init__.py", *scan_paths])
-    init_bytes = blobs.get("src/mlx_atomistic/__init__.py")
+    blobs = blob_loader([ROOT_INIT, *scan_paths])
+    init_bytes = blobs.get(ROOT_INIT)
     if init_bytes is None:
         return ("unreadable_root_exports:src/mlx_atomistic/__init__.py",)
     domain_exports = _extract_root_exports(init_bytes, rule)
     if domain_exports is None:
         return ("syntax_error:src/mlx_atomistic/__init__.py",)
-    if not domain_exports:
+    if not domain_exports and rule is not TRANSPORT_DOMAIN_RULE:
         return ("empty_root_exports:src/mlx_atomistic/__init__.py",)
 
     findings: list[str] = []
@@ -570,6 +641,10 @@ def scan_domain_consumer_drift(
 
 
 def _domain_for_path(path: str) -> str:
+    if path in TRANSPORT_DOMAIN_RULE.allowlisted_modules:
+        return "transport-allowlist"
+    if path in _TRANSPORT_TESTS:
+        return "transport-tests"
     if path in ALLOWLISTED_QC_MODULES:
         return "qc-allowlist"
     if QC_TEST_RE.fullmatch(path):
@@ -703,9 +778,7 @@ def decide_selection(
         effective_reviewed: AbstractSet[str] = frozenset(
             path
             for path in rule.reviewed_app_consumers
-            if path == "src/mlx_atomistic/__init__.py"
-            or path in historical_base_modes
-            or path in tracked_modes
+            if path == ROOT_INIT or path in historical_base_modes or path in tracked_modes
         )
     else:
         effective_reviewed = rule.reviewed_app_consumers

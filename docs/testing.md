@@ -70,12 +70,24 @@ that workflow line returns all pull requests to the broad run in one edit.
 Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs, so
 every push to `main` runs all non-slow tests. A pull request qualifies for narrowed
 selection only when its verified two-parent merge diff stays within one reviewed
-allowlist (molecular quantum chemistry modules under `src/mlx_atomistic/qc/` with
-`tests/test_qc_*.py`, or periodic plane-wave DFT modules under `src/mlx_atomistic/dft/`
-with `tests/test_dft.py`, `tests/test_dft_*.py`, `tests/test_mgo_*.py`, or
-`tests/test_pbe_*.py`) using regular `100644` file modes and zero static consumer drift.
-Both narrow sets always include `tests/test_runtime_boundaries.py`, which runs the
-package-wide external-engine and source boundary assertions.
+allowlist, uses regular `100644` file modes and passes the static consumer checks.
+Source files must already exist. The eligible changes fall into three groups.
+
+- Molecular quantum chemistry modules on the list under `src/mlx_atomistic/qc/`
+  and `tests/test_qc_*.py`.
+- Periodic plane-wave DFT modules on the list under `src/mlx_atomistic/dft/`
+  and `tests/test_dft.py`, `tests/test_dft_*.py`, `tests/test_mgo_*.py` or
+  `tests/test_pbe_*.py`.
+- Only `displacement.py` and `_species_transport.py` under `src/mlx_atomistic/`
+  and their four tests under `tests/`. These are `test_displacement.py`,
+  `test_collective_conductivity.py`, `test_molecular_displacements.py` and
+  `test_species_transport.py`. The transport selection runs all four and
+  `test_worker_origin.py`. A new package export or a reference from another
+  runtime module, an unselected test or a Python script triggers the broad run.
+
+All three selections include the selector contract, site documentation and
+`tests/test_runtime_boundaries.py`, which checks package-wide source and
+external-engine boundaries.
 Mixed-domain changes and all other edits, including deletions, renames, non-regular
 files, shared helpers, workflow edits, missing planner outputs, and unexpected event or
 history shapes, fall back to the broad all-non-slow run before `pytest` starts, and a

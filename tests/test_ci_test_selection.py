@@ -46,6 +46,7 @@ def _synthetic_tracked(
     extra_tests: tuple[str, ...] = (),
 ):
     paths = (
+        sel.ROOT_INIT,
         *rule.allowlisted_modules,
         *rule.required_crossing_tests,
         *rule.reviewed_app_consumers,
@@ -63,6 +64,148 @@ def _synthetic_tracked(
         return out
 
     return modes, _loader
+
+
+_TRANSPORT = ("src/mlx_atomistic/displacement.py", "src/mlx_atomistic/_species_transport.py")
+_TRANSPORT_TESTS = {
+    "tests/test_collective_conductivity.py",
+    "tests/test_displacement.py",
+    "tests/test_molecular_displacements.py",
+    "tests/test_species_transport.py",
+}
+_TRANSPORT_SELECTION = _TRANSPORT_TESTS | {
+    "tests/test_ci_test_selection.py",
+    "tests/test_runtime_boundaries.py",
+    "tests/test_site_docs.py",
+    "tests/test_worker_origin.py",
+}
+
+
+def _edit(path: str) -> sel.ChangedRecord:
+    return sel.ChangedRecord("100644", "100644", "M", path)
+
+
+def test_transport_selection_covers_all_readers_in_the_checkout(repo_tracked) -> None:
+    modes, loader = repo_tracked
+    plan = sel.decide_selection(tuple(map(_edit, _TRANSPORT)), modes, loader, mode="enforce")
+    assert plan.actual_scope == "narrow", plan.reason
+    assert plan.reason == "eligible_transport_allowlist"
+    assert plan.selected_tests == tuple(sorted(_TRANSPORT_SELECTION))
+
+
+def test_transport_edits_require_the_complete_set_and_one_domain(root_init_bytes) -> None:
+    modes, loader = _synthetic_tracked(sel.TRANSPORT_DOMAIN_RULE, root_init_bytes)
+    for path in (*_TRANSPORT, *_TRANSPORT_TESTS):
+        plan = sel.decide_selection((_edit(path),), modes, loader)
+        assert plan.proposed_scope == "narrow" and plan.actual_scope == "broad"
+        assert set(plan.selected_tests) == _TRANSPORT_SELECTION
+
+    edits = (_edit(_TRANSPORT[0]),)
+    for event in ("push", "schedule", "workflow_dispatch", "local_replay"):
+        plan = sel.decide_selection(edits, modes, loader, mode="enforce", event_name=event)
+        assert plan.actual_scope == "broad"
+    added_test = sel.ChangedRecord("000000", "100644", "A", "tests/test_molecular_displacements.py")
+    assert sel.decide_selection((*edits, added_test), modes, loader).proposed_scope == "narrow"
+    for path in (*_TRANSPORT, *_TRANSPORT_SELECTION, sel.ROOT_INIT):
+        missing = modes.copy()
+        del missing[path]
+        for tree in (missing, {**modes, path: "120000"}):
+            assert sel.decide_selection(edits, tree, loader).proposed_scope == "broad", path
+    for path in (
+        "src/mlx_atomistic/qc/mol_xc.py",
+        "src/mlx_atomistic/dft/periodic_scf.py",
+        "src/mlx_atomistic/harmonic_thermal.py",
+        "src/mlx_atomistic/analysis.py",
+        "src/mlx_atomistic/minimize.py",
+        "src/mlx_atomistic/_nearest_image.py",
+        "src/mlx_atomistic/displacement_extra.py",
+        "tests/test_displacement_extra.py",
+        "tests/test_worker_origin.py",
+        "scripts/select_ci_tests.py",
+    ):
+        plan = sel.decide_selection((*edits, _edit(path)), {**modes, path: "100644"}, loader)
+        assert plan.proposed_scope == "broad" and not plan.selected_tests, path
+    for status, old, new in (
+        ("A", "000000", "100644"),
+        ("D", "100644", "000000"),
+        ("M", "100755", "100644"),
+        ("R", "100644", "100644"),
+        ("C", "100644", "100644"),
+    ):
+        record = sel.ChangedRecord(old, new, status, _TRANSPORT[1])
+        assert sel.decide_selection((*edits, record), modes, loader).proposed_scope == "broad"
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        (sel.ROOT_INIT, 'exports = {"move": ("mlx_atomistic.displacement", "f")}'),
+        (sel.ROOT_INIT, '_SUBMODULES = {"_species_transport"}'),
+        (sel.ROOT_INIT, "from ._species_transport import read_species as read"),
+        (sel.ROOT_INIT, "broken = ("),
+        (sel.ROOT_INIT, None),
+        ("src/mlx_atomistic/neighbor.py", "from . import displacement as d"),
+        ("src/mlx_atomistic/neighbor.py", "from . import _species_transport"),
+        ("src/mlx_atomistic/qc/new.py", "from .. import _species_transport as t"),
+        ("tests/test_new.py", "import mlx_atomistic as ma\nf = ma.displacement.msd_log_slope"),
+        ("tests/test_new.py", "from mlx_atomistic import _species_transport as t"),
+        ("tests/test_new.py", "import mlx_atomistic as ma\ngetattr(ma, '_species_transport')"),
+        ("tests/test_new.py", 'source = Path("src/mlx_atomistic/displacement.py")'),
+        ("tests/test_new.py", 'code = "from mlx_atomistic import _species_transport as t"'),
+        ("scripts/report.py", '__import__("mlx_atomistic", fromlist=["displacement"])'),
+        ("scripts/report.py", "import mlx_atomistic._species_transport as t"),
+        ("scripts/report.py", "from ._species_transport import read_species"),
+        ("scripts/report.py", 'import_module(".displacement", "mlx_atomistic")'),
+        (
+            "scripts/report.py",
+            'from importlib import import_module as m\nm("._species_transport", pkg)',
+        ),
+        ("scripts/report.py", 'source = Path(root) / "_species_transport.py"'),
+        ("scripts/report.py", 'import_module("mlx_atomistic." + "displacement")'),
+        (
+            "scripts/report.py",
+            'for p in ("_species_transport",): importlib.import_module("mlx_atomistic." + p)',
+        ),
+        ("tests/test_new.py", 'p = Path("src") / "mlx_atomistic" / ("displacement" + ".py")'),
+        (
+            "tests/test_new.py",
+            'from importlib import import_module as load\nload("." + "_species_transport", pkg)',
+        ),
+        ("scripts/report.py", "not valid python !"),
+        ("scripts/report.py", None),
+    ],
+)
+def test_transport_unreviewed_consumers_force_broad(root_init_bytes, path, source) -> None:
+    modes, loader = _synthetic_tracked(sel.TRANSPORT_DOMAIN_RULE, root_init_bytes)
+    modes[path] = "100644"
+
+    def patched(paths):
+        blobs = loader(paths)
+        if source is None:
+            blobs.pop(path, None)
+        elif path in paths:
+            blobs[path] = source.encode()
+        return blobs
+
+    plan = sel.decide_selection((_edit(_TRANSPORT[1]),), modes, patched, mode="enforce")
+    assert plan.actual_scope == "broad" and not plan.selected_tests
+    assert plan.reason.startswith("consumer_drift:") and path in plan.reason
+
+
+@pytest.mark.parametrize("rule", sel.DOMAIN_RULES)
+def test_only_transport_accepts_an_empty_root_export_set(rule) -> None:
+    modes, loader = _synthetic_tracked(rule, b"__all__ = []\n")
+    path = "src/mlx_atomistic/dft/forces.py"
+    modes[path] = "100644"
+
+    def patched(paths):
+        return {**loader(paths), path: b'data = {"displacement": self.displacement}\n'}
+
+    plan = sel.decide_selection((_edit(sorted(rule.allowlisted_modules)[0]),), modes, patched)
+    if rule is sel.TRANSPORT_DOMAIN_RULE:
+        assert plan.proposed_scope == "narrow", plan.reason
+    else:
+        assert plan.reason.startswith("consumer_drift:empty_root_exports:")
 
 
 def _is_expected_qc_test(path: str, crossing: frozenset[str]) -> bool:
