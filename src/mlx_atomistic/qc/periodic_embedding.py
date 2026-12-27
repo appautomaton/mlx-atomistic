@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import mlx.core as mx
@@ -20,6 +21,7 @@ import numpy as np
 import scipy.linalg
 import scipy.special
 
+from mlx_atomistic import _admission
 from mlx_atomistic._nearest_image import prepare_cell, shortest_images
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
@@ -45,6 +47,7 @@ _COINCIDENT_TOL_BOHR: float = 1e-12
 _COINCIDENT_TOL_SQ: float = _COINCIDENT_TOL_BOHR * _COINCIDENT_TOL_BOHR
 _METAL_CLOSE_PAIR_SQ: float = 1e-10
 _DISTANCE_POINTS_PER_BLOCK: int = 256
+_N_HELD_OUT_PROBES: int = 72
 _MIN_SURFACE_CHARGES: int = 32
 _MIN_PROBE_MM_CLEARANCE_BOHR: float = 0.5
 _GOLDEN_ANGLE: float = math.pi * (3.0 - math.sqrt(5.0))
@@ -128,9 +131,51 @@ def _validate_surface_boundary(surface_boundary: object) -> SurfaceBoundary:
     return surface_boundary
 
 
+def _declared_shape(value: object) -> tuple[int, ...]:
+    """Return the shape of an array or the length of a sequence as ``(n,)`` without reading it."""
+
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        if isinstance(value, Sequence):
+            return (len(value),)
+        # Other objects have no size until NumPy has converted them.
+        shape = np.shape(value)
+    return tuple(int(size) for size in shape)
+
+
+def _is_plain_sequence(value: object) -> bool:
+    return isinstance(value, Sequence) and not hasattr(value, "shape")
+
+
+def _count_coords(value: object, name: str) -> int:
+    """Return the number of points, or refuse an array of another shape before it is copied."""
+
+    shape = _declared_shape(value)
+    if shape == (0,) or _is_plain_sequence(value) or (len(shape) == 2 and shape[1] == 3):
+        return shape[0]
+    msg = f"{name} must have shape (n, 3), got {shape}"
+    raise ValueError(msg)
+
+
+def _check_charge_count(value: object, expected_len: int, name: str) -> None:
+    """Refuse charges of another length before they are copied."""
+
+    shape = _declared_shape(value)
+    if shape != (expected_len,):
+        msg = f"{name} must have shape ({expected_len},), got {shape}"
+        raise ValueError(msg)
+
+
 def _validate_cell_bohr(
     cell_bohr: Sequence[Sequence[float]] | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float]:
+    shape = _declared_shape(cell_bohr)
+    if _is_plain_sequence(cell_bohr) and shape == (3,):
+        rows = {_declared_shape(row) for row in cell_bohr}
+        shape = (3, 3) if rows == {(3,)} else shape
+    if shape != (3, 3):
+        msg = f"cell_bohr must be a finite (3, 3) matrix, got shape {shape}"
+        raise ValueError(msg)
     cell = _as_real_f64_copy(cell_bohr, "cell_bohr")
     if cell.shape != (3, 3) or not np.all(np.isfinite(cell)):
         msg = f"cell_bohr must be a finite (3, 3) matrix, got shape {cell.shape}"
@@ -156,6 +201,10 @@ def _validate_coords_2d(
     *,
     allow_empty: bool = True,
 ) -> np.ndarray:
+    _count_coords(value, name)
+    if _is_plain_sequence(value) and any(_declared_shape(row) != (3,) for row in value):
+        msg = f"{name} must have shape (n, 3), got a row of another length"
+        raise ValueError(msg)
     arr = _as_real_f64_copy(value, name)
     if arr.ndim == 1 and arr.size == 0 and allow_empty:
         arr = np.empty((0, 3), dtype=np.float64)
@@ -176,6 +225,10 @@ def _validate_charges_1d(
     expected_len: int,
     name: str,
 ) -> np.ndarray:
+    _check_charge_count(value, expected_len, name)
+    if _is_plain_sequence(value) and any(np.ndim(item) for item in value):
+        msg = f"{name} must have shape ({expected_len},), got a nested sequence"
+        raise ValueError(msg)
     arr = _as_real_f64_copy(value, name)
     if arr.ndim != 1 or arr.shape[0] != expected_len:
         msg = f"{name} must have shape ({expected_len},), got {arr.shape}"
@@ -319,6 +372,25 @@ def _resolve_ewald_parameters(
     return alpha_val, r_cut_val, g_cut_val
 
 
+def _real_index_limits(inv_cell: np.ndarray, r_cut: float) -> list[int]:
+    """Return the largest image index along each cell vector within ``r_cut``."""
+
+    heights = 1.0 / np.linalg.norm(inv_cell, axis=0)
+    limits = [r_cut / float(height) + 0.5 for height in heights]
+    if not all(map(math.isfinite, limits)):
+        raise ValueError(f"r_cut is too large for the cell, got {r_cut!r}")
+    return [math.ceil(limit) for limit in limits]
+
+
+def _recip_index_limits(cell: np.ndarray, g_cut: float) -> list[int]:
+    """Return the largest index of a reciprocal vector along each axis within ``g_cut``."""
+
+    limits = [g_cut * float(length) / (2.0 * math.pi) for length in np.linalg.norm(cell, axis=1)]
+    if not all(map(math.isfinite, limits)):
+        raise ValueError(f"g_cut is too large for the cell, got {g_cut!r}")
+    return [math.floor(limit) for limit in limits]
+
+
 def _enumerate_real_shifts(
     cell: np.ndarray,
     inv_cell: np.ndarray,
@@ -326,9 +398,7 @@ def _enumerate_real_shifts(
 ) -> np.ndarray:
     """Enumerate all periodic image shifts ``n @ H`` reachable within ``r_cut``."""
 
-    heights = 1.0 / np.linalg.norm(inv_cell, axis=0)
-    n_max = [int(math.ceil(r_cut / float(h) + 0.5)) for h in heights]
-    axes = [np.arange(-m, m + 1, dtype=np.float64) for m in n_max]
+    axes = [np.arange(-m, m + 1, dtype=np.float64) for m in _real_index_limits(inv_cell, r_cut)]
     gx, gy, gz = np.meshgrid(*axes, indexing="ij")
     int_shifts = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
     shifts = int_shifts @ cell
@@ -347,9 +417,7 @@ def _enumerate_half_recip_vectors(
     """Enumerate nonzero half-space reciprocal vectors ``0 < |G| <= g_cut``."""
 
     recip_basis = 2.0 * math.pi * inv_cell.T
-    row_norms = np.linalg.norm(cell, axis=1)
-    m_max = [int(math.floor(g_cut * float(norm) / (2.0 * math.pi))) for norm in row_norms]
-    axes = [np.arange(-m, m + 1, dtype=np.int64) for m in m_max]
+    axes = [np.arange(-m, m + 1, dtype=np.int64) for m in _recip_index_limits(cell, g_cut)]
     mx0, mx1, mx2 = np.meshgrid(*axes, indexing="ij")
     m0 = mx0.ravel()
     m1 = mx1.ravel()
@@ -715,6 +783,43 @@ def _ewald_recip_mlx_fp32(
     return phi, e_field
 
 
+def _block_pairs(n_targets: int, n_sources: int, bytes_per_pair: int) -> int:
+    """Return the largest number of pairs in one block of a loop with the scratch limit."""
+
+    return min(min(n_targets, 256) * n_sources, _EWALD_SCRATCH_CAP_BYTES // bytes_per_pair)
+
+
+def _ewald_bytes(
+    n_mm: int,
+    n_probes: int,
+    *,
+    real_limits: Sequence[int],
+    recip_limits: Sequence[int],
+    backend: EwaldBackend,
+) -> int:
+    """Forecast an Ewald solve from Python integers, without its inputs."""
+
+    # Potential and field of both sums, their total and the read-only copies.
+    result = 160 * n_probes + 40 * n_mm + 65_536
+    if n_mm == 0 or n_probes == 0:
+        return result
+    n_shifts = math.prod(2 * limit + 1 for limit in real_limits)
+    n_waves = math.prod(2 * limit + 1 for limit in recip_limits)
+    # Both grids are built in full before the cutoff removes points. The kept images stay while
+    # the waves are listed, and at most half of the waves are kept.
+    listing = max(144 * n_shifts, 24 * n_shifts + 96 * n_waves)
+    kept = 24 * n_shifts + 16 * n_waves
+    real = 256 * _block_pairs(n_probes, n_mm, 256)
+    m_chunk, p_chunk = min(n_mm, 4096), min(n_probes, 1024)
+    k_chunk = min(n_waves // 2, max(1, _EWALD_SCRATCH_CAP_BYTES // (32 * (m_chunk + p_chunk))))
+    recip = 96 * (n_mm + n_probes) + 16 * n_waves + k_chunk * (24 * m_chunk + 48 * p_chunk + 64)
+    metal = 0
+    if backend == "mlx_fp32":
+        # Single precision copies of the inputs and lists, and the idle buffers that MLX keeps.
+        metal = 32 * (n_mm + n_probes) + kept + _EWALD_METAL_CACHE_LIMIT_BYTES
+    return max(listing, kept + max(real, recip)) + metal + result
+
+
 def compute_periodic_ewald_potential(
     cell_bohr: Sequence[Sequence[float]] | np.ndarray,
     mm_positions_bohr: Sequence[Sequence[float]] | np.ndarray,
@@ -784,28 +889,69 @@ def compute_periodic_ewald_potential(
             mode, or backend are invalid.
         RuntimeError: If ``backend="mlx_fp32"`` is requested without an
             available Apple Silicon Metal GPU.
+        MemoryError: If the shared memory budget refuses the lattice sums. The
+            request is made before the coordinates are read.
     """
 
     backend_val = _validate_backend(backend)
     boundary_val = _validate_surface_boundary(surface_boundary)
     cell, inv_cell, volume = _validate_cell_bohr(cell_bohr)
+    n_mm = _count_coords(mm_positions_bohr, "mm_positions_bohr")
+    _check_charge_count(mm_charges, n_mm, "mm_charges")
+    n_probes = _count_coords(probe_positions_bohr, "probe_positions_bohr")
+    parameters = _resolve_ewald_parameters(
+        volume, n_mm, alpha=alpha, r_cut=r_cut, g_cut=g_cut, ewald_tol=ewald_tol
+    )
+    _require_metal(backend_val)
+    # Converting an input takes one copy to read it and one to keep it.
+    _admission.admit(
+        additional_bytes=72 * n_mm
+        + 56 * n_probes
+        + _ewald_bytes(
+            n_mm,
+            n_probes,
+            real_limits=_real_index_limits(inv_cell, parameters[1]),
+            recip_limits=_recip_index_limits(cell, parameters[2]),
+            backend=backend_val,
+        )
+    )
     mm_pos = _validate_coords_2d(mm_positions_bohr, "mm_positions_bohr", allow_empty=True)
     mm_q = _validate_charges_1d(mm_charges, int(mm_pos.shape[0]), "mm_charges")
     probes = _validate_coords_2d(probe_positions_bohr, "probe_positions_bohr", allow_empty=True)
-
-    alpha_val, r_cut_val, g_cut_val = _resolve_ewald_parameters(
+    return _solve_ewald(
+        cell,
+        inv_cell,
         volume,
-        int(mm_pos.shape[0]),
-        alpha=alpha,
-        r_cut=r_cut,
-        g_cut=g_cut,
-        ewald_tol=ewald_tol,
+        mm_pos,
+        mm_q,
+        probes,
+        parameters=parameters,
+        boundary_val=boundary_val,
+        backend_val=backend_val,
     )
 
-    if backend_val == "mlx_fp32" and not mx.metal.is_available():
+
+def _require_metal(backend: EwaldBackend) -> None:
+    if backend == "mlx_fp32" and not mx.metal.is_available():
         msg = "periodic Ewald backend='mlx_fp32' requires Apple Silicon Metal GPU"
         raise RuntimeError(msg)
 
+
+def _solve_ewald(
+    cell: np.ndarray,
+    inv_cell: np.ndarray,
+    volume: float,
+    mm_pos: np.ndarray,
+    mm_q: np.ndarray,
+    probes: np.ndarray,
+    *,
+    parameters: tuple[float, float, float],
+    boundary_val: SurfaceBoundary,
+    backend_val: EwaldBackend,
+) -> EwaldPotentialResult:
+    """Evaluate the lattice sums for checked inputs, whose caller has reserved the memory."""
+
+    alpha_val, r_cut_val, g_cut_val = parameters
     n_probes = int(probes.shape[0])
     n_mm = int(mm_pos.shape[0])
     q_tot = math.fsum(mm_q.tolist()) if n_mm > 0 else 0.0
@@ -996,6 +1142,56 @@ def _min_distance_to_mm(
         lambda p, m: shortest_images(p[:, None, :] - m[None, :, :], basis, inverse),
     )
     return nearest
+
+
+def _svd_bytes(n_rows: int, n_columns: int) -> int:
+    """Forecast a thin decomposition with SciPy.
+
+    The input is copied. The workspace follows the documented need of LAPACK's ``gesdd`` with
+    blocks of 64. A library may choose a larger block.
+    """
+
+    rank = min(n_rows, n_columns)
+    vectors = n_rows * n_columns + (n_rows + n_columns) * rank
+    return 8 * (vectors + 5 * rank * rank + 64 * (n_rows + n_columns) + 16 * rank)
+
+
+def _fit_bytes(n_train: int, n_surface: int, *, preserve_charge: bool) -> int:
+    """Forecast the distance matrix, the decomposition and the solution of the surface fit."""
+
+    elements = n_train * n_surface
+    if preserve_charge:
+        # Distances, their inverse, the centered matrix and its product with the zero-sum basis.
+        solve = 40 * elements + 40 * n_surface * n_surface + _svd_bytes(n_train, n_surface - 1)
+    else:
+        solve = 24 * elements + _svd_bytes(n_train, n_surface)
+    return max(80 * elements, solve)
+
+
+def _embedding_bytes(
+    *,
+    n_qm: int,
+    n_box: int,
+    n_near: int,
+    n_surface: int,
+    n_shell_probes: int,
+    preserve_charge: bool,
+    ewald_bytes: Callable[[int], int],
+) -> int:
+    """Forecast a whole fit from Python integers, with its lattice sums at all probes."""
+
+    n_train = n_qm + 1 + n_shell_probes
+    n_held_out = max(_N_HELD_OUT_PROBES, n_qm)
+    n_probes = n_train + n_held_out
+    inputs = 72 * n_box + 56 * n_qm
+    points = 192 * n_probes
+    pairs = _block_pairs(max(n_shell_probes, _N_HELD_OUT_PROBES), max(n_box, n_near), 128)
+    # The search of 27 cells holds a table for up to 4096 pairs.
+    distances = 128 * pairs + 1800 * min(pairs, 4096)
+    coulomb = 96 * max(_block_pairs(n_probes, n_near, 64), _block_pairs(n_held_out, n_surface, 64))
+    fit = _fit_bytes(n_train, n_surface, preserve_charge=preserve_charge)
+    result = 192 * (n_near + n_surface)
+    return inputs + points + max(distances, ewald_bytes(n_probes), coulomb, fit) + result
 
 
 @dataclass(frozen=True)
@@ -1272,17 +1468,16 @@ def build_periodic_compensated_embedding(
             find the nearest image in float64.
         RuntimeError: If ``backend="mlx_fp32"`` is requested without an
             available Apple Silicon Metal GPU.
+        MemoryError: If the shared memory budget refuses the fit. One request
+            covers the lattice sums and the fit before the coordinates are read.
     """
 
-    qm_pos = _validate_coords_2d(qm_positions_bohr, "qm_positions_bohr", allow_empty=False)
     if not isinstance(near_shell, EmbeddingShell):
         msg = f"near_shell must be an EmbeddingShell, got {type(near_shell).__name__}"
         raise ValueError(msg)
-    cell = _validate_cell_bohr(cell_bohr)[0]
+    cell, inv_cell, volume = _validate_cell_bohr(cell_bohr)
     # Distances to the periodic atoms use compact vectors of the same lattice.
     basis, inverse = prepare_cell(cell)
-    box_pos = _validate_coords_2d(box_mm_positions_bohr, "box_mm_positions_bohr", allow_empty=True)
-    box_q = _validate_charges_1d(box_mm_charges, int(box_pos.shape[0]), "box_mm_charges")
 
     n_surf = _require_int_at_least(n_surface_charges, "n_surface_charges", _MIN_SURFACE_CHARGES)
     margin = _require_pos_float(surface_margin_bohr, "surface_margin_bohr")
@@ -1290,6 +1485,41 @@ def build_periodic_compensated_embedding(
     reg = _require_nonneg_float(regularization, "regularization")
     boundary_val = _validate_surface_boundary(surface_boundary)
     backend_val = _validate_backend(backend)
+    if n_probe_points is None:
+        n_outer = max(2 * n_surf, 128)
+        n_inner = max(n_surf, 64)
+    else:
+        n_total_shell = _require_int_at_least(n_probe_points, "n_probe_points", n_surf + 8)
+        n_outer = (2 * n_total_shell) // 3
+        n_inner = n_total_shell - n_outer
+
+    n_qm = _count_coords(qm_positions_bohr, "qm_positions_bohr")
+    n_box = _count_coords(box_mm_positions_bohr, "box_mm_positions_bohr")
+    _check_charge_count(box_mm_charges, n_box, "box_mm_charges")
+    parameters = _resolve_ewald_parameters(
+        volume, n_box, alpha=alpha, r_cut=r_cut, g_cut=g_cut, ewald_tol=ewald_tol
+    )
+    _require_metal(backend_val)
+    _admission.admit(
+        additional_bytes=_embedding_bytes(
+            n_qm=n_qm,
+            n_box=n_box,
+            n_near=near_shell.field.n_charges,
+            n_surface=n_surf,
+            n_shell_probes=n_outer + n_inner,
+            preserve_charge=preserve_q,
+            ewald_bytes=partial(
+                _ewald_bytes,
+                n_box,
+                real_limits=_real_index_limits(inv_cell, parameters[1]),
+                recip_limits=_recip_index_limits(cell, parameters[2]),
+                backend=backend_val,
+            ),
+        )
+    )
+    qm_pos = _validate_coords_2d(qm_positions_bohr, "qm_positions_bohr", allow_empty=False)
+    box_pos = _validate_coords_2d(box_mm_positions_bohr, "box_mm_positions_bohr", allow_empty=True)
+    box_q = _validate_charges_1d(box_mm_charges, int(box_pos.shape[0]), "box_mm_charges")
 
     qm_center = np.mean(qm_pos, axis=0)
     r_qm = float(np.max(np.linalg.norm(qm_pos - qm_center[None, :], axis=1)))
@@ -1338,14 +1568,6 @@ def build_periodic_compensated_embedding(
             probe_radius + max(margin, 2.0),
         )
 
-    if n_probe_points is None:
-        n_outer = max(2 * n_surf, 128)
-        n_inner = max(n_surf, 64)
-    else:
-        n_total_shell = _require_int_at_least(n_probe_points, "n_probe_points", n_surf + 8)
-        n_outer = (2 * n_total_shell) // 3
-        n_inner = n_total_shell - n_outer
-
     # Build deterministic training probes: QM nuclei + centroid + 2 concentric Fibonacci shells.
     shell_outer = qm_center[None, :] + probe_radius * _fibonacci_sphere_unit_vectors(
         n_outer, phase_offset=0.19
@@ -1373,7 +1595,9 @@ def build_periodic_compensated_embedding(
     val_blocks: list[np.ndarray] = []
     for idx_s, frac_r in enumerate((0.25, 0.55, 0.85)):
         unit_v = (
-            _fibonacci_sphere_unit_vectors(24, phase_offset=0.61 + 0.23 * idx_s)
+            _fibonacci_sphere_unit_vectors(
+                _N_HELD_OUT_PROBES // 3, phase_offset=0.61 + 0.23 * idx_s
+            )
             @ _VAL_ROTATION.T
         )
         val_blocks.append(qm_center[None, :] + (frac_r * probe_radius) * unit_v)
@@ -1389,17 +1613,17 @@ def build_periodic_compensated_embedding(
     n_train = int(train_probes.shape[0])
     all_probes = np.ascontiguousarray(np.vstack((train_probes, val_probes)), dtype=np.float64)
 
-    ewald_res = compute_periodic_ewald_potential(
+    # The request above includes this solve.
+    ewald_res = _solve_ewald(
         cell,
+        inv_cell,
+        volume,
         box_pos,
         box_q,
         all_probes,
-        alpha=alpha,
-        r_cut=r_cut,
-        g_cut=g_cut,
-        ewald_tol=ewald_tol,
-        surface_boundary=boundary_val,
-        backend=backend_val,
+        parameters=parameters,
+        boundary_val=boundary_val,
+        backend_val=backend_val,
     )
     phi_near_all = _finite_coulomb_potential(all_probes, near_coords, near_charges)
     delta_phi_all = ewald_res.potential_ha_per_e - phi_near_all
