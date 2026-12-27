@@ -7,6 +7,7 @@ import math
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic.enhanced_sampling.alchemical import assemble_abfe_cycle
 from mlx_atomistic.enhanced_sampling.analysis import (
     basin_free_energy_difference,
@@ -373,3 +374,68 @@ def test_target_u_n_validation_and_manual_mbar_result_compatibility():
     assert manual_disconnected.overlap_null_modes == 2
     assert not manual_disconnected.overlap_connected
     assert not manual_disconnected.supports_estimate
+
+
+def test_solve_mbar_preflight_admission_once_and_refuses_before_cast(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rng = np.random.default_rng(11)
+    centers = np.linspace(-1.5, 1.5, 5)
+    x = np.concatenate([rng.normal(c, 0.5, size=24) for c in centers])
+    u_f64 = 0.5 * 4.0 * (x[None, :] - centers[:, None]) ** 2
+    u_f32 = u_f64.astype(np.float32)
+    n_k = np.full(5, 24, dtype=np.int64)
+
+    admitted: list[int] = []
+    orig_admit = _admission.admit
+
+    def spy_admit(*, additional_bytes: int = 0, **kwargs):
+        admitted.append(int(additional_bytes))
+        return orig_admit(additional_bytes=additional_bytes, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", spy_admit)
+
+    # Single entry-level admission across SC + L-BFGS-B + Newton iterations.
+    res_f64 = solve_mbar(u_f64, n_k, max_sc_iter=2)
+    assert res_f64.converged and res_f64.n_iterations > 2
+    assert len(admitted) == 1
+    req_f64 = admitted[0]
+    assert req_f64 > 0
+
+    admitted.clear()
+    res_f32 = solve_mbar(u_f32, n_k, max_sc_iter=2)
+    assert res_f32.converged
+    assert len(admitted) == 1
+    req_f32 = admitted[0]
+    assert req_f32 >= req_f64
+
+    # Partial sampled states and heterogeneous g_k each admit once.
+    admitted.clear()
+    n_part = np.array([30, 30, 30, 30, 0], dtype=np.int64)
+    res_part = solve_mbar(u_f64, n_part, max_sc_iter=2)
+    assert res_part.converged
+    assert len(admitted) == 1
+
+    admitted.clear()
+    g_k = np.array([1.0, 1.5, 2.0, 2.5, 3.0], dtype=np.float64)
+    res_gk = solve_mbar(u_f64, n_k, statistical_inefficiencies=g_k)
+    assert res_gk.converged
+    assert len(admitted) == 1
+
+    # Refusal propagates before casting a large float32 broadcast view to float64.
+    big_row = np.zeros((1, 200_000), dtype=np.float32)
+    big_row[0, 0] = np.nan
+    big_bcast = np.broadcast_to(big_row, (27, 200_000))
+    big_n = np.full(27, 200_000 // 27, dtype=np.int64)
+    big_n[0] += 200_000 - int(np.sum(big_n))
+    refused_bytes: list[int] = []
+
+    def refuse_admit(*, additional_bytes: int = 0, **kwargs):
+        refused_bytes.append(int(additional_bytes))
+        raise MemoryError("budget exceeded")
+
+    monkeypatch.setattr(_admission, "admit", refuse_admit)
+    with pytest.raises(MemoryError, match="budget exceeded"):
+        solve_mbar(big_bcast, big_n)
+    assert len(refused_bytes) == 1
+    assert refused_bytes[0] >= 8 * 27 * 200_000

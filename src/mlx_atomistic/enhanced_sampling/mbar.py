@@ -8,14 +8,19 @@ from typing import Literal
 import numpy as np
 from scipy.special import logsumexp
 
+from mlx_atomistic import _admission
 from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _EIG_TOL,
     _as_real_float64_array,
     _bin_axis,
     _bin_axis_explicit,
+    _check_rows_finite,
     _count_woodbury_null_modes,
     _freeze_array,
     _geyer_ips_1d,
+    _inspect_mbar_inputs,
+    _inspect_target_u_n,
+    _log_denom_shifted_from_u,
     _mbar_objective_grad_hessian,
     _normalize_bins_1d,
     _normalize_bins_2d,
@@ -24,10 +29,10 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _pmf_profile_with_covariance_from_bins,
     _scale_mbar_covariance_g_k,
     _solve_mbar_sampled,
+    _solve_mbar_workspace_bytes,
     _validate_mbar_inputs,
     _validate_positive_scalar,
     _validate_range_pair,
-    _validate_target_u_n,
     _weights_from_free_energies,
     _woodbury_mbar_covariance,
     _woodbury_mbar_covariance_from_factor,
@@ -293,16 +298,51 @@ def solve_mbar(
 
     Raises:
         ValueError: If inputs have invalid shapes, types, or non-finite values.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget.
     """
 
-    u, counts = _validate_mbar_inputs(u_kn, n_k)
-    k_states, n_total = u.shape
+    raw_u, counts, u_cast_bytes = _inspect_mbar_inputs(u_kn, n_k)
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
     g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
-    target_u = None if target_u_n is None else _validate_target_u_n(target_u_n, n_total=n_total)
+    raw_t: np.ndarray | None = None
+    target_cast_bytes = 0
+    if target_u_n is not None:
+        raw_t, target_cast_bytes = _inspect_target_u_n(target_u_n, n_total=n_total)
+
     sampled_mask = counts > 0
-    u_s = u[sampled_mask]
+    k_sampled = int(np.count_nonzero(sampled_mask))
+    all_sampled = k_sampled == k_states
+    heterogeneous_g_k = False
+    if g_k is not None and k_states > 1:
+        sampled_g = g_k[sampled_mask]
+        heterogeneous_g_k = not bool(np.allclose(sampled_g, sampled_g[0]))
+
+    _admission.admit(
+        additional_bytes=_solve_mbar_workspace_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            max_window_n=int(np.max(counts)),
+            u_cast_bytes=u_cast_bytes,
+            target_cast_bytes=target_cast_bytes,
+            heterogeneous_g_k=heterogeneous_g_k,
+        )
+    )
+
+    u = raw_u if raw_u.dtype == np.float64 else np.asarray(raw_u, dtype=np.float64)
+    del raw_u
+    _check_rows_finite(u)
+    target_u: np.ndarray | None = None
+    if raw_t is not None:
+        target_u = raw_t if raw_t.dtype == np.float64 else np.asarray(raw_t, dtype=np.float64)
+        if not np.all(np.isfinite(target_u)):
+            msg = "target_u_n values must be finite"
+            raise ValueError(msg)
+    del raw_t
+
+    u_s = u if all_sampled else u[sampled_mask]
     n_s = counts[sampled_mask]
-    log_n_s = np.log(n_s.astype(np.float64))
     col_ref = np.min(u_s, axis=0)
 
     f_s, max_grad, converged, total_iters = _solve_mbar_sampled(
@@ -314,20 +354,24 @@ def solve_mbar(
         max_newton_iter=max_newton_iter,
         col_ref=col_ref,
     )
+    del u_s
 
-    # Compute unsampled state free energies directly from the converged denominator.
-    log_terms_s = col_ref[None, :] - u_s
-    log_terms_s += (log_n_s + f_s)[:, None]
-    log_denom_shifted = logsumexp(log_terms_s, axis=0)
+    # Compute unsampled state free energies row by row in O(N) scratch.
     f_all = np.empty(k_states, dtype=np.float64)
     f_all[sampled_mask] = f_s
-    if not np.all(sampled_mask):
-        unsamp_terms = col_ref[None, :] - u[~sampled_mask]
-        unsamp_terms -= log_denom_shifted[None, :]
-        f_all[~sampled_mask] = -logsumexp(unsamp_terms, axis=1)
+    if not all_sampled:
+        log_denom_pre = _log_denom_shifted_from_u(u, f_s, counts, col_ref)
+        row_buf = np.empty(n_total, dtype=np.float64)
+        for k_idx in np.flatnonzero(~sampled_mask).tolist():
+            np.subtract(col_ref, u[k_idx], out=row_buf)
+            row_buf -= log_denom_pre
+            f_all[k_idx] = -float(logsumexp(row_buf))
+        del log_denom_pre, row_buf
     f_all -= f_all[0]
 
     log_denom_shifted, w_all = _weights_from_free_energies(f_all, u, counts, col_ref=col_ref)
+    del u
+
     target_diff = col_ref if target_u is None else (col_ref - target_u)
     target_diff = target_diff - float(np.max(target_diff))
     log_unnorm = target_diff - log_denom_shifted
@@ -338,10 +382,9 @@ def solve_mbar(
     overlap_matrix = w_t_w * counts.astype(np.float64)[None, :]
 
     # One shared spectral decomposition supplies overlap eigenvalues and Woodbury covariance.
-    q_mat, s_eigvals, eigvecs, alpha = _woodbury_spectral_decomposition(
-        w_all[:, sampled_mask],
-        n_s,
-    )
+    w_s = w_all if all_sampled else w_all[:, sampled_mask]
+    q_mat, s_eigvals, eigvecs, alpha = _woodbury_spectral_decomposition(w_s, n_s)
+    del w_s
     overlap_eigenvalues = np.zeros(k_states, dtype=np.float64)
     overlap_eigenvalues[: n_s.shape[0]] = np.clip(s_eigvals[::-1], 0.0, 1.0)
 
