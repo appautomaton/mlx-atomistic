@@ -517,3 +517,274 @@ def test_pinned_upf_builds_every_native_case():
         assert system.electron_count == 8
         text = QE.render_silicon_oncv_input(case_id, scratch=Path("/scratch"))
         assert f"pseudo_dir = '{path.parent.resolve()}'" in text
+
+
+def _synthetic_qe_output(
+    case_id: str,
+    *,
+    energy_ry: float,
+    forces_ry_au: np.ndarray,
+    stress_ry_bohr3: np.ndarray,
+    qe_version: str = "7.6",
+) -> bytes:
+    """Format one synthetic QE output matching ``case_id`` geometry for parser controls."""
+
+    case = oncv.silicon_oncv_case(case_id)
+    alat = float(np.linalg.norm(case.cell_bohr[0]))
+    axes = case.cell_bohr / alat
+    sites = case.positions_bohr / alat
+    stress_kbar = stress_ry_bohr3 * QE.RYDBERG_PER_BOHR3_TO_GPA * 10.0
+    pressure_kbar = float(np.trace(stress_kbar) / 3.0)
+    axis_lines = "\n".join(
+        f"               a({i}) = ({row[0]:11.6f}{row[1]:11.6f}{row[2]:11.6f} )"
+        for i, row in enumerate(axes, start=1)
+    )
+    site_lines = "\n".join(
+        f"         {i}        Si     tau({i:4d}) = "
+        f"({row[0]:12.7f}{row[1]:12.7f}{row[2]:12.7f}  )"
+        for i, row in enumerate(sites, start=1)
+    )
+    force_lines = "\n".join(
+        f"     atom{i:5d} type  1   force ={row[0]:15.8f}{row[1]:13.8f}{row[2]:13.8f}"
+        for i, row in enumerate(forces_ry_au, start=1)
+    )
+    stress_lines = "\n".join(
+        f"{ry[0]:13.8f}{ry[1]:12.8f}{ry[2]:12.8f}"
+        f"{kb[0]:16.2f}{kb[1]:12.2f}{kb[2]:12.2f}"
+        for ry, kb in zip(stress_ry_bohr3, stress_kbar, strict=True)
+    )
+    text = f"""
+     Program PWSCF v.{qe_version} starts on  1Jan2026 at  0: 0: 0
+     Exchange-correlation= PBE
+     bravais-lattice index     =            0
+     number of atoms/cell      =            2
+     number of atomic types    =            1
+     number of electrons       =         8.00
+     number of Kohn-Sham states=            4
+     kinetic-energy cutoff     =      40.0000  Ry
+     charge density cutoff     =     160.0000  Ry
+     scf convergence threshold =      1.0E-12
+     celldm(1)= {alat:10.6f}  celldm(2)=   0.000000  celldm(3)=   0.000000
+     crystal axes: (cart. coord. in units of alat)
+{axis_lines}
+     MD5 check sum: {oncv.UPF_MD5}
+     site n.     atom                  positions (alat units)
+{site_lines}
+     site n.     atom                  positions (cryst. coord.)
+         1        Si     tau(   1) = (  0.0000000  0.0000000  0.0000000  )
+         2        Si     tau(   2) = (  0.2500000  0.2500000  0.2500000  )
+     number of k points=    64
+                       cryst. coord.
+{KPOINT_LINES}
+     Dense  grid:    11849 G-vectors     FFT dimensions: (  32,  32,  32)
+!    total energy              = {energy_ry:16.8f} Ry
+     estimated scf accuracy    <          1.0E-13 Ry
+     convergence has been achieved in   9 iterations
+     Forces acting on atoms (cartesian axes, Ry/au):
+{force_lines}
+          total   stress  (Ry/bohr**3)                   (kbar)     P={pressure_kbar:12.2f}
+{stress_lines}
+
+     JOB DONE.
+"""
+    return text.encode()
+
+
+def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
+    from types import SimpleNamespace
+
+    qe_specs = {
+        "reference": (
+            -15.80000000,
+            np.zeros((2, 3), dtype=np.float64),
+            np.diag([-0.00020, -0.00020, -0.00020]),
+        ),
+        "displaced": (
+            -15.79400000,
+            np.array([[0.0120, -0.0060, 0.0030], [-0.0120, 0.0060, -0.0030]]),
+            np.diag([-0.00018, -0.00019, -0.00021]),
+        ),
+        "strained": (
+            -15.78800000,
+            np.zeros((2, 3), dtype=np.float64),
+            np.array(
+                [
+                    [-0.00040, 0.00015, -0.00010],
+                    [0.00015, 0.00025, 0.00012],
+                    [-0.00010, 0.00012, -0.00015],
+                ]
+            ),
+        ),
+    }
+    qe_records: dict[str, dict] = {}
+    native_records: dict[str, dict] = {}
+    # Constant absolute energy zero offset cancels in relative energies.
+    energy_offset_ha = 5.0
+    small_drift_ha_bohr = np.array([2.0e-5, -1.0e-5, 1.0e-5])
+    for case_id, (e_ry, f_ry, s_ry) in qe_specs.items():
+        raw_bytes = _synthetic_qe_output(
+            case_id, energy_ry=e_ry, forces_ry_au=f_ry, stress_ry_bohr3=s_ry
+        )
+        qe_rec = QE.parse_silicon_oncv_record(raw_bytes, case_id=case_id)
+        qe_records[case_id] = qe_rec
+        raw_forces = np.asarray(qe_rec["forces_hartree_per_bohr"], dtype=np.float64)
+        if case_id == "displaced":
+            raw_forces = raw_forces + small_drift_ha_bohr
+        scf = SimpleNamespace(
+            total_energy=qe_rec["total_energy_hartree"] + energy_offset_ha,
+            converged=True,
+            iterations=8,
+        )
+        force = SimpleNamespace(
+            forces=raw_forces,
+            net_force=tuple(float(v) for v in np.sum(raw_forces, axis=0)),
+        )
+        stress = SimpleNamespace(stress_gpa=np.asarray(qe_rec["stress_gpa"], dtype=np.float64))
+        native_records[case_id] = oncv.silicon_oncv_native_case_record(
+            case_id, scf_result=scf, force_result=force, stress_result=stress
+        )
+    return native_records, qe_records
+
+
+def test_oncv_comparison_passes_with_energy_offset_net_force_and_full_stress():
+    native, qe = _matched_synthetic_suite()
+    report = oncv.compare_silicon_oncv_cases(native, qe)
+
+    assert report["status"] == "passed"
+    assert report["blockers"] == []
+    assert report["schema_version"] == oncv.ONCV_COMPARISON_SCHEMA
+    assert report["target_id"] == oncv.TARGET_ID
+    assert report["stress_sign_conventions"] == oncv.ONCV_STRESS_SIGN_CONVENTIONS
+    assert report["force_conventions"] == oncv.ONCV_FORCE_CONVENTIONS
+    assert report["metrics"]["relative_energy"]["maximum_absolute_error_mev_per_atom"] == (
+        pytest.approx(0.0, abs=1e-11)
+    )
+    # Absolute offset is reported transparently without failing relative-energy parity.
+    offsets = [
+        row["signed_offset_hartree"]
+        for row in report["metrics"]["relative_energy"]["absolute_energies"]
+    ]
+    np.testing.assert_allclose(offsets, [5.0, 5.0, 5.0], atol=1e-12)
+    # Mean-subtracted forces agree while raw native net force is preserved.
+    assert report["metrics"]["forces"]["maximum_component_error_ev_per_angstrom"] == (
+        pytest.approx(0.0, abs=1e-11)
+    )
+    displaced_force = next(
+        row for row in report["metrics"]["forces"]["cases"] if row["case_id"] == "displaced"
+    )
+    np.testing.assert_allclose(
+        displaced_force["native_raw_net_force_hartree_per_bohr"],
+        [4.0e-5, -2.0e-5, 2.0e-5],
+        atol=1e-12,
+    )
+    assert report["metrics"]["stress"]["maximum_component_error_gpa"] == pytest.approx(
+        0.0, abs=1e-12
+    )
+
+
+def test_oncv_comparison_refuses_gth_target_identity_and_integrity_mismatches():
+    def mutate_and_block(mutator, expected_blocker):
+        native, qe = _matched_synthetic_suite()
+        mutator(native, qe)
+        report = oncv.compare_silicon_oncv_cases(native, qe)
+        assert report["status"] == "blocked"
+        assert expected_blocker in report["blockers"]
+
+    # Eight-atom GTH record must never compare against two-atom ONCV.
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("target_id", "silicon-diamond-pbe-8atom"),
+        "native_target_id_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda _n, q: q["strained"].__setitem__("target_id", "silicon-diamond-pbe-8atom"),
+        "qe_target_id_mismatch:strained",
+    )
+    mutate_and_block(lambda n, _q: n.pop("strained"), "native_case_set_mismatch")
+    mutate_and_block(
+        lambda n, _q: n["displaced"].__setitem__("case_id", "strained"),
+        "native_case_id_mismatch:displaced",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("pseudopotential_sha256", "0" * 64),
+        "native_pseudopotential_sha256_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda _n, q: q["reference"].__setitem__("pseudopotential_md5", "0" * 32),
+        "qe_pseudopotential_md5_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"]["settings"].__setitem__("cutoff_hartree", 30.0),
+        "native_settings_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda _n, q: q["displaced"].__setitem__("converged", False),
+        "qe_case_incomplete_or_unconverged:displaced",
+    )
+    mutate_and_block(
+        lambda n, _q: n["strained"].__setitem__("stress_sign_convention", "tension-positive"),
+        "native_stress_sign_mismatch:strained",
+    )
+    mutate_and_block(
+        lambda n, _q: n["strained"]["stress_gpa"][0].__setitem__(1, 99.0),
+        "native_stress_asymmetric:strained",
+    )
+    mutate_and_block(
+        lambda _n, q: q["displaced"].__setitem__(
+            "forces_hartree_per_bohr", [[0.1, 0.0, 0.0], [0.1, 0.0, 0.0]]
+        ),
+        "qe_forces_not_mean_subtracted:displaced",
+    )
+    mutate_and_block(
+        lambda _n, q: q["displaced"].__setitem__(
+            "output_sha256", q["reference"]["output_sha256"]
+        ),
+        "qe_duplicate_output_sha256",
+    )
+    mutate_and_block(
+        lambda _n, q: q["strained"].__setitem__("qe_version", "7.4"),
+        "qe_version_mismatch_across_cases",
+    )
+    with pytest.raises(ValueError, match="finite positive"):
+        oncv.SiliconOncvTolerances(stress_max_component_gpa=0.0)
+
+
+def test_oncv_comparison_fails_on_relative_energy_net_force_and_stress_sign_or_shear():
+    # 1. Relative energy error fails even if absolute energies stay near each other.
+    native, qe = _matched_synthetic_suite()
+    native["displaced"]["total_energy_hartree"] += 0.002
+    rel = oncv.compare_silicon_oncv_cases(native, qe)
+    assert rel["status"] == "failed"
+    assert rel["blockers"] == ["relative_energy_tolerance_exceeded"]
+
+    # 2. Large raw native net force fails even when mean-subtracted forces match QE exactly.
+    native, qe = _matched_synthetic_suite()
+    shifted = np.asarray(qe["displaced"]["forces_hartree_per_bohr"]) + np.array([0.01, 0.0, 0.0])
+    native["displaced"]["forces_hartree_per_bohr"] = shifted.tolist()
+    net = oncv.compare_silicon_oncv_cases(native, qe)
+    assert net["status"] == "failed"
+    assert net["metrics"]["forces"]["maximum_component_error_ev_per_angstrom"] == pytest.approx(
+        0.0, abs=1e-11
+    )
+    assert net["blockers"] == ["native_net_force_tolerance_exceeded"]
+
+    # 3. Negating compression-positive stress (tension-positive sign error) fails.
+    native, qe = _matched_synthetic_suite()
+    native["strained"]["stress_gpa"] = (-np.asarray(native["strained"]["stress_gpa"])).tolist()
+    sign = oncv.compare_silicon_oncv_cases(native, qe)
+    assert sign["status"] == "failed"
+    assert sign["blockers"] == ["stress_tolerance_exceeded"]
+
+    # 4. Flipping shear signs alone fails even when diagonal and hydrostatic pressure match.
+    native, qe = _matched_synthetic_suite()
+    s = np.asarray(native["strained"]["stress_gpa"], dtype=np.float64)
+    flipped = np.diag(np.diag(s)) - (s - np.diag(np.diag(s)))
+    native["strained"]["stress_gpa"] = flipped.tolist()
+    shear = oncv.compare_silicon_oncv_cases(native, qe)
+    assert shear["status"] == "failed"
+    assert shear["blockers"] == ["stress_tolerance_exceeded"]
+    strained_row = next(
+        row for row in shear["metrics"]["stress"]["cases"] if row["case_id"] == "strained"
+    )
+    assert strained_row["maximum_diagonal_error_gpa"] == pytest.approx(0.0, abs=1e-12)
+    assert strained_row["signed_pressure_error_gpa"] == pytest.approx(0.0, abs=1e-12)
+    assert strained_row["maximum_shear_error_gpa"] > 2.0

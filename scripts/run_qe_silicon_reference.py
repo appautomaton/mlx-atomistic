@@ -34,10 +34,13 @@ from mlx_atomistic.benchmarks.dft_silicon_oncv import (
     ELECTRON_COUNT,
     FFT_SHAPE,
     OCCUPIED_BAND_COUNT,
+    ONCV_QE_RECORD_SCHEMA,
     TARGET_ID,
     UPF_MD5,
+    UPF_SHA256,
     silicon_oncv_case,
     silicon_oncv_kpoint_mesh,
+    silicon_oncv_settings,
     silicon_oncv_upf_path,
 )
 from mlx_atomistic.benchmarks.dft_silicon_parity import (
@@ -481,6 +484,36 @@ def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
         **parse_qe_output(output, atom_count=2),
         "target_id": TARGET_ID,
         "case_id": case_id,
+    }
+
+
+def parse_silicon_oncv_record(output_bytes: bytes, *, case_id: str) -> dict[str, Any]:
+    """Parse raw PWscf output bytes into a source-bound ONCV comparison record.
+
+    Args:
+        output_bytes: Exact raw bytes of one finished PWscf output file.
+        case_id: Case name from `CASE_IDS`.
+
+    Returns:
+        Normalized QE ONCV case record with ``output_sha256``, pinned UPF
+        digests, canonical settings, and force/stress conventions for
+        `compare_silicon_oncv_cases`.
+
+    Raises:
+        ValueError: If the output fails any ONCV identity, geometry,
+            convergence, force, or stress check.
+    """
+
+    parsed = parse_silicon_oncv_output(output_bytes.decode(), case_id=case_id)
+    return {
+        **parsed,
+        "schema_version": ONCV_QE_RECORD_SCHEMA,
+        "output_sha256": hashlib.sha256(output_bytes).hexdigest(),
+        "pseudopotential_md5": UPF_MD5,
+        "pseudopotential_sha256": UPF_SHA256,
+        "settings": silicon_oncv_settings(),
+        "stress_sign_convention": "compression-positive",
+        "force_convention": "mean-subtracted",
     }
 
 
