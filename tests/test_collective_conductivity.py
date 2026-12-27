@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 import mlx.core as mx
 import numpy as np
@@ -866,3 +867,97 @@ def test_conductivity_validation_decomposition_tolerance_and_refusal_before_work
     assert requests[0] >= 5 * 8 * n_long
     assert requests[1] - requests[0] >= 5 * 8 * n_long
     assert requests[2] > requests[0]
+
+
+def _marker_record(cell, **options) -> CollectiveChargeDisplacement:
+    """Return the record of two opposite charges that move apart along x."""
+
+    steps = np.arange(7.0)
+    frames = np.zeros((7, 2, 3))
+    frames[:, 0, 0] = 0.125 * steps
+    frames[:, 1, 0] = 1.0 - 0.0625 * steps
+    return collective_charge_mean_squared_displacement(
+        frames,
+        charges=[1.0, -1.0],
+        frame_interval=1.0,
+        lags=range(1, 6),
+        cell=None if cell is None else Cell(cell),
+        **options,
+    )
+
+
+def _marker_fit(records, volume, **options) -> CollectiveConductivityFit:
+    return fit_collective_conductivity_window(
+        records, time_window=(1.0, 5.0), volume_angstrom3=volume, temperature_k=298.0, **options
+    )
+
+
+def test_recorded_cells_decide_which_volume_a_fit_may_use(monkeypatch):
+    small, large, unknown = (_marker_record(cell) for cell in ([10.0] * 3, [11.0] * 3, None))
+    assert (small.cell_volume, unknown.cell_volume) == (1000.0, None)
+    assert large.cell_volume == pytest.approx(1331.0, rel=1e-15)
+    assert _marker_fit([small], 1000.0).mean_apparent_conductivity == pytest.approx(
+        2.193430, abs=6e-7
+    )
+    assert _marker_fit([large, large], 1331.0).mean_apparent_conductivity == pytest.approx(
+        1.647956, abs=6e-7
+    )
+    # An unknown volume is the statement of the caller, alone and next to a known one.
+    for records in ([unknown], [unknown, small]):
+        fit = _marker_fit(records, 1000.0)
+        np.testing.assert_array_equal(
+            fit.apparent_conductivities, _marker_fit([small], 1000.0).apparent_conductivities[0]
+        )
+    np.testing.assert_allclose(
+        _marker_fit([unknown], 2000.0).apparent_conductivities, 0.5 * 2.193430, atol=6e-7
+    )
+
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("a request came first"))
+    for records, volume, index in (
+        ([large], 1000.0, 0),
+        ([small, large], 1000.0, 1),
+        ([large, small], 1000.0, 0),
+        ([small, large], 1331.0, 0),
+        ([unknown, large], 1000.0, 1),
+        ([unknown, small, large], 1000.0, 2),
+    ):
+        with pytest.raises(ValueError, match=f"replica {index} was recorded in a cell of 1"):
+            _marker_fit(records, volume)
+    for value in (np.nan, np.inf, 0.0):
+        with pytest.raises(ValueError, match="replica 1 cell_volume"):
+            _marker_fit([small, replace(small, cell_volume=value)], 1000.0)
+    for value in (True, "1000"):
+        with pytest.raises(TypeError, match="replica 1 cell_volume"):
+            _marker_fit([unknown, replace(small, cell_volume=value)], 1000.0)
+
+
+def test_volume_check_allows_the_rounding_of_a_cell_and_not_more():
+    # The vectors reach the cell in single precision, and the caller has the exact volume.
+    edges = np.array([19.1234567, 20.7654321, 23.4567891])
+    volume = float(np.prod(edges))
+    record = _marker_record(edges.tolist())
+    assert record.cell_volume != volume
+    assert _marker_fit([record], volume).volume_angstrom3 == volume
+    for factor in (1.0 - 2e-5, 1.0 + 2e-5):
+        with pytest.raises(ValueError, match="was recorded in a cell"):
+            _marker_fit([record], factor * volume)
+    # Other vectors of the same lattice have the same volume.
+    for change in (
+        np.eye(3),
+        [[1, 0, 0], [7, 1, 0], [-3, 5, 1]],
+        [[0, 1, 0], [0, 0, 1], [1, 0, 0]],
+    ):
+        cell = np.asarray(change, dtype=float) @ SKEWED
+        assert _marker_record(cell.tolist()).cell_volume == pytest.approx(720.0, rel=1e-12)
+
+
+def test_volume_check_covers_the_parts_of_the_species():
+    options = {"species": [3, 11]}
+    small, large = (_marker_record([edge] * 3, **options) for edge in (10.0, 11.0))
+    fit = _marker_fit([small], 1000.0, reference_frame="cell")
+    assert np.sum(fit.species.mean_total_conductivities) == pytest.approx(
+        fit.mean_apparent_conductivity, rel=1e-12
+    )
+    for records in ([small, large], [large, small], [replace(large, cell_volume=None), large]):
+        with pytest.raises(ValueError, match="was recorded in a cell of 1331"):
+            _marker_fit(records, 1000.0, reference_frame="cell")
