@@ -249,6 +249,11 @@ its own source tree. Keep that checkout intact while the session is active.
 - Checkpoints of absolute steering from earlier versions hold wrapped
   coordinates. They resume, but the crossings and false work before the save
   cannot be reconstructed. Repeat such a run if the ligand crossed a cell face.
+- `block_size` compiles several Langevin steps between neighbor checks for
+  simple periodic runs without constraints. Systems with PME, exclusions or
+  constraints use the per-step path. Read `langevin_block_size` and
+  `langevin_block_fallback_reason` in the `nonbonded_report` of a run result to
+  see which path ran.
 
 For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
 or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the

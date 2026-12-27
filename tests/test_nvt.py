@@ -1,26 +1,41 @@
+from collections import Counter
+from dataclasses import replace
+from functools import partial
+
 import mlx.core as mx
 import numpy as np
 import pytest
 from scipy.integrate import solve_ivp
 
 import mlx_atomistic.md as md_module
+from mlx_atomistic._md_langevin import _LangevinBlockExecutor
+from mlx_atomistic.charmm_terms import CHARMMForceSwitchNonbondedPotential
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
-from mlx_atomistic.forcefields import PositionalRestraintPotential
+from mlx_atomistic.forcefields import (
+    HarmonicBondPotential,
+    NonbondedPotential,
+    PositionalRestraintPotential,
+)
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
 from mlx_atomistic.md import (
     LangevinThermostat,
     LennardJonesPotential,
+    MonteCarloBarostat,
     NoseHooverThermostat,
     SimulationConfig,
     _diagnostic_cutoff_strain_pairs,
     _evaluate_force_terms,
     _ForceEvaluationRequest,
-    _langevin_block_execution_enabled,
+    _select_langevin_block_route,
+    simulate_npt,
     simulate_nve,
     simulate_nvt,
 )
 from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.pme import PMEConfig
+from mlx_atomistic.topology import Topology
+from tests.helpers.metal import metal_device
 
 
 def _small_system():
@@ -487,42 +502,36 @@ def _batched_fcc_system(n=256):
     )
 
 
-def test_block_execution_gate_requires_supported_langevin_config():
+def test_block_route_requires_a_supported_langevin_run():
+    cell = Cell.cubic(6.0)
     config = SimulationConfig(steps=10, block_size=8)
-    manager = NeighborListManager(Cell.cubic(6.0), cutoff=2.5, skin=1.0)
-    langevin = LangevinThermostat(temperature=1.0, friction=0.5, seed=1)
-    # Supported: Langevin + managed neighbors + no constraints/virtual sites.
-    assert _langevin_block_execution_enabled(
-        config, thermostat=langevin, neighbor_manager=manager,
-        constraints=None, virtual_sites=None,
-    )
-    # block_size == 1 is the per-step path.
-    assert not _langevin_block_execution_enabled(
-        SimulationConfig(steps=10, block_size=1), thermostat=langevin,
-        neighbor_manager=manager, constraints=None, virtual_sites=None,
-    )
-    # No neighbor manager (dense path) cannot batch.
-    assert not _langevin_block_execution_enabled(
-        config, thermostat=langevin, neighbor_manager=None,
-        constraints=None, virtual_sites=None,
-    )
-    # Nose-Hoover is not supported by the fast path.
-    assert not _langevin_block_execution_enabled(
-        config, thermostat=NoseHooverThermostat(temperature=1.0),
-        neighbor_manager=manager, constraints=None, virtual_sites=None,
-    )
-    # A scheduled center-of-mass operation requires the per-step path.
-    assert not _langevin_block_execution_enabled(
-        SimulationConfig(
-            steps=10,
-            block_size=8,
-            center_of_mass_motion_interval=1,
+    supported = {
+        "force_terms": (LennardJonesPotential(cutoff=2.5),),
+        "positions": mx.zeros((2, 3)),
+        "cell": cell,
+        "thermostat": LangevinThermostat(temperature=1.0, friction=0.5, seed=1),
+        "neighbor_manager": NeighborListManager(cell, cutoff=2.5, skin=1.0),
+        "constraints": None,
+    }
+
+    def select(config=config, **changes):
+        route = _select_langevin_block_route(config, **{**supported, **changes})
+        return route.block_size, route.fallback_reason
+
+    assert select() == (8, None)
+    # A block size of one is the per-step path, so nothing was declined.
+    assert select(replace(config, block_size=1)) == (1, None)
+    for reason, changes in (
+        ("no periodic neighbor manager", {"neighbor_manager": None}),
+        ("thermostat", {"thermostat": NoseHooverThermostat(temperature=1.0)}),
+        ("constraints", {"constraints": DistanceConstraints([(0, 1)], distances=1.0)}),
+        ("runtime profile", {"config": replace(config, runtime_profile=True)}),
+        (
+            "center-of-mass motion removal",
+            {"config": replace(config, center_of_mass_motion_interval=1)},
         ),
-        thermostat=langevin,
-        neighbor_manager=manager,
-        constraints=None,
-        virtual_sites=None,
-    )
+    ):
+        assert select(**changes) == (1, reason)
 
 
 def test_nvt_center_of_mass_motion_uses_global_step_schedule():
@@ -712,8 +721,8 @@ def test_batched_langevin_replays_when_skin_is_crossed_mid_block(check_interval)
     reference, reference_manager = run(1, 1)
     batched, batched_manager = run(4, check_interval)
 
-    assert reference_manager.rebuild_count >= 2
-    assert batched_manager.rebuild_count >= reference_manager.rebuild_count
+    # The replay checks every step, but rebuilds only where the per-step run does.
+    assert batched_manager.rebuild_count == reference_manager.rebuild_count >= 2
     np.testing.assert_allclose(
         np.asarray(batched.final_state.positions),
         np.asarray(reference.final_state.positions),
@@ -726,6 +735,275 @@ def test_batched_langevin_replays_when_skin_is_crossed_mid_block(check_interval)
         rtol=2.0e-5,
         atol=2.0e-6,
     )
+
+
+def _count_block_work(monkeypatch, run):
+    """Return the result of ``run`` with counts of rebuilds, blocks and force calls."""
+
+    counts = Counter()
+
+    def counted(owner, name, key, amount=lambda *args: 1):
+        original = getattr(owner, name)
+
+        def wrapper(*args, **kwargs):
+            counts[key] += amount(*args)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wrapper)
+
+    counted(NeighborListManager, "rebuild", "rebuilds")
+    counted(NeighborListManager, "needs_rebuild", "step checks")
+    counted(_LangevinBlockExecutor, "advance", "proposed steps", lambda *args: args[2])
+    counted(_LangevinBlockExecutor, "_replay", "replayed steps", lambda *args: args[-1])
+    with monkeypatch.context():
+        result = run()
+    monkeypatch.undo()
+    return result, counts
+
+
+@pytest.mark.parametrize("skin", [0.3, 1.2], ids=["rebuild inside a block", "no rebuild"])
+def test_blocks_repeat_no_neighbor_work(monkeypatch, skin):
+    positions, velocities, cell, potential = _batched_fcc_system()
+    steps, block = 24, 8
+
+    def run(block_size):
+        return simulate_nvt(
+            positions,
+            velocities,
+            cell=cell,
+            force_terms=potential,
+            neighbor_manager=NeighborListManager(
+                cell, cutoff=2.5, skin=skin, backend="mlx_cell_pairs"
+            ),
+            config=SimulationConfig(
+                dt=0.004,
+                steps=steps,
+                sample_interval=steps,
+                diagnostic_interval=steps,
+                pressure_diagnostics=False,
+                block_size=block_size,
+            ),
+            thermostat=LangevinThermostat(temperature=1.0, friction=0.5, seed=7),
+        )
+
+    reference, per_step = _count_block_work(monkeypatch, lambda: run(1))
+    blocked, work = _count_block_work(monkeypatch, lambda: run(block))
+
+    # The first list is built once for the initial frame.
+    assert per_step["step checks"] == steps + 1
+    assert work["rebuilds"] == per_step["rebuilds"]
+    assert work["proposed steps"] == steps
+    if skin == 1.2:
+        assert work["rebuilds"] == 1
+        assert work["replayed steps"] == 0 and work["step checks"] == 1
+    else:
+        assert work["rebuilds"] > 1
+        # Only blocks that outlived their list are replayed.
+        assert 0 < work["replayed steps"] <= block * (work["rebuilds"] - 1)
+        assert work["step checks"] == 1 + work["replayed steps"]
+    assert blocked.nonbonded_report["langevin_block_size"] == block
+    assert blocked.nonbonded_report["langevin_block_fallback_reason"] is None
+    np.testing.assert_allclose(
+        blocked.final_state.positions, reference.final_state.positions, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        blocked.final_state.velocities, reference.final_state.velocities, atol=2e-3
+    )
+    np.testing.assert_allclose(blocked.total_energy, reference.total_energy, rtol=1e-5)
+
+
+class _HostTerm:
+    """A caller's force term that reads coordinates on the host without declaring it."""
+
+    name = "host_well"
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        values = np.asarray(positions, dtype=np.float32)
+        center = np.float32(6.0)
+        return mx.array(0.05 * np.sum((values - center) ** 2)), mx.array(0.1 * (center - values))
+
+
+def _ionic_grid():
+    grid = np.stack(np.meshgrid(*[np.arange(4)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+    positions = 3.0 * grid.astype(np.float32)
+    positions[1::2] = positions[0::2] + np.array([1.2, 0.0, 0.0], dtype=np.float32)
+    charges = np.where(np.arange(64) % 2, 0.3, -0.3)
+    return positions, charges, np.arange(64).reshape(-1, 2)
+
+
+def _nonbonded(kind):
+    _, charges, bonds = _ionic_grid()
+    sigma, epsilon = np.full(64, 1.0), np.full(64, 0.3)
+    options = {
+        "plain": {},
+        "pme": {
+            "electrostatics": "pme",
+            "lj_shift": False,
+            "pme_config": PMEConfig(
+                mesh_shape=(16, 16, 16), alpha=0.7, real_cutoff=4.0, assignment_order=5
+            ),
+        },
+        "topology": {"topology": Topology.from_sequences(n_atoms=64, bonds=bonds.tolist())},
+        "exceptions": {
+            "exception_pairs": bonds,
+            "exception_charge_products": np.zeros(32),
+            "exception_sigma": np.full(32, 1.0),
+            "exception_epsilon": np.full(32, 0.1),
+        },
+    }
+    if kind == "host term":
+        return _HostTerm()
+    if kind == "force switch":
+        return CHARMMForceSwitchNonbondedPotential(
+            sigma, epsilon, charges, switch_distance=3.0, cutoff=4.0
+        )
+    return NonbondedPotential(sigma, epsilon, charges, cutoff=4.0, **options[kind])
+
+
+@pytest.mark.parametrize("ensemble", ["nvt", "npt"])
+@pytest.mark.parametrize(
+    "kind", ["plain", "pme", "topology", "exceptions", "force switch", "host term"]
+)
+def test_terms_that_read_the_host_run_step_by_step(monkeypatch, kind, ensemble):
+    positions, _, bonds = _ionic_grid()
+    cell = Cell.cubic(12.0)
+    classified = []
+    untraceable = md_module._untraceable_force_term
+
+    def classify(*args):
+        classified.append(untraceable(*args))
+        return classified[-1]
+
+    monkeypatch.setattr(md_module, "_untraceable_force_term", classify)
+
+    def run(block_size):
+        term = _nonbonded(kind)
+        bonded = HarmonicBondPotential(bonds, np.full(32, 50.0), np.full(32, 1.2))
+        arguments = {
+            "cell": cell,
+            "force_terms": [bonded, term],
+            "neighbor_manager": NeighborListManager(cell, cutoff=4.0, skin=0.5),
+            "config": SimulationConfig(
+                dt=0.005,
+                steps=12,
+                sample_interval=6,
+                diagnostic_interval=6,
+                block_size=block_size,
+                pressure_diagnostics=False,
+            ),
+            "thermostat": LangevinThermostat(temperature=0.5, friction=1.0, seed=1),
+        }
+        velocities = np.zeros_like(positions)
+        if ensemble == "nvt":
+            return term, simulate_nvt(positions, velocities, **arguments)
+        barostat = MonteCarloBarostat(temperature=0.5, pressure=0.01, interval=4, seed=2)
+        return term, simulate_npt(positions, velocities, barostat=barostat, **arguments)
+
+    _, single = run(1)
+    assert classified == []
+    term, blocked = run(4)
+    # Three volume moves do not repeat the classification.
+    expected = None if kind == "plain" else term.name
+    assert classified == [expected]
+    single, blocked = (getattr(result, "production", result) for result in (single, blocked))
+    report = blocked.nonbonded_report
+    assert single.nonbonded_report["langevin_block_size"] == 1
+    assert single.nonbonded_report["langevin_block_fallback_reason"] is None
+    if kind == "plain":
+        assert report["langevin_block_size"] == 4
+        assert report["langevin_block_fallback_reason"] is None
+        compare = partial(np.testing.assert_allclose, rtol=1e-5, atol=1e-4)
+    else:
+        assert report["langevin_block_size"] == 1
+        assert report["langevin_block_fallback_reason"] == (
+            f"force term {term.name} reads values on the host"
+        )
+        compare = np.testing.assert_array_equal
+    compare(blocked.final_state.positions, single.final_state.positions)
+    compare(blocked.final_state.velocities, single.final_state.velocities)
+    compare(blocked.final_state.forces, single.final_state.forces)
+    compare(blocked.total_energy, single.total_energy)
+    np.testing.assert_array_equal(blocked.diagnostic_steps, single.diagnostic_steps)
+    np.testing.assert_array_equal(blocked.sampled_steps, single.sampled_steps)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["plain", "pme", "topology"])
+def test_block_route_stays_on_metal(monkeypatch, kind):
+    positions, _, bonds = _ionic_grid()
+    drifts = Counter()
+    drift = md_module._fused_langevin_baoab_drift
+
+    def counted(*args):
+        drifts["per-step kernel"] += 1
+        return drift(*args)
+
+    monkeypatch.setattr(md_module, "_fused_langevin_baoab_drift", counted)
+
+    def run(block_size):
+        drifts.clear()
+        cell = Cell.cubic(12.0)
+        bonded = HarmonicBondPotential(bonds, np.full(32, 50.0), np.full(32, 1.2))
+        result = simulate_nvt(
+            positions,
+            np.zeros_like(positions),
+            cell=cell,
+            force_terms=[bonded, _nonbonded(kind)],
+            neighbor_manager=NeighborListManager(cell, cutoff=4.0, skin=0.5),
+            config=SimulationConfig(
+                dt=0.005,
+                steps=12,
+                sample_interval=12,
+                diagnostic_interval=12,
+                pressure_diagnostics=False,
+                block_size=block_size,
+            ),
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=1),
+        )
+        assert mx.default_device() == mx.Device(mx.gpu, 0)
+        return result, drifts["per-step kernel"]
+
+    with metal_device(monkeypatch):
+        single, single_drifts = run(1)
+        blocked, blocked_drifts = run(4)
+        assert single_drifts == 12
+        # Declined blocks use the same Metal kernel at every step.
+        assert blocked_drifts == (0 if kind == "plain" else 12)
+        assert blocked.nonbonded_report["langevin_block_size"] == (4 if kind == "plain" else 1)
+        # Metal adds pair forces in no fixed order. In reduced units, eight repeated
+        # per-step runs differed by at most 7e-10 in positions, 3e-8 in velocities and
+        # 1.2e-7 in forces of magnitude 1.5. Their energies of up to 13.5 were identical.
+        # Compiled blocks added at most 9e-8 in velocities and 9.5e-7 in total energy. One
+        # float32 step is 9.5e-7 for the largest coordinates and energies.
+        for name, atol in (("positions", 1e-6), ("velocities", 1e-6), ("forces", 1e-6)):
+            np.testing.assert_allclose(
+                getattr(blocked.final_state, name),
+                getattr(single.final_state, name),
+                rtol=0.0,
+                atol=atol,
+            )
+        for name in ("potential_energy", "total_energy"):
+            np.testing.assert_allclose(
+                getattr(blocked, name), getattr(single, name), rtol=0.0, atol=5e-6
+            )
+
+
+def test_compiled_evaluator_option_accepts_pme():
+    positions, _, _ = _ionic_grid()
+
+    def run(compiled):
+        return simulate_nvt(
+            positions,
+            np.zeros_like(positions),
+            cell=Cell.cubic(12.0),
+            force_terms=_nonbonded("pme"),
+            config=SimulationConfig(
+                dt=0.005, steps=4, sample_interval=4, compile_force_evaluator=compiled
+            ),
+            thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=1),
+        )
+
+    np.testing.assert_array_equal(run(True).total_energy, run(False).total_energy)
 
 
 def test_batched_block_size_falls_back_without_neighbor_manager():

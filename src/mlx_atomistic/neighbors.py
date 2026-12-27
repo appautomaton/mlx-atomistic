@@ -1474,6 +1474,16 @@ class NeighborListManager:
         finally:
             self.update_wall_seconds += perf_counter() - start
 
+    def _update_checked(self, positions) -> NeighborList:
+        """Return a list that covers these positions, without skipping the check.
+
+        A replayed block already outlived its list, so ``check_interval`` cannot
+        defer the displacement measurement. The list is rebuilt only when needed.
+        """
+
+        self.updates_since_check = self.effective_check_interval
+        return self.update(positions)
+
     def _admit_block(
         self,
         max_displacement: mx.array,
@@ -1497,7 +1507,6 @@ class NeighborListManager:
 
         start = perf_counter()
         try:
-            self._interaction32.record_updates(steps)
             mx.eval(max_displacement, admissible)
             if not bool(np.asarray(admissible)):
                 return False
@@ -1513,6 +1522,7 @@ class NeighborListManager:
             if self.neighbor_list is None or self.reference_positions is None:
                 msg = "neighbor list manager has no current neighbor list"
                 raise RuntimeError(msg)
+            self._interaction32.record_updates(steps)
             self.last_max_displacement = displacement
             self.updates_since_check = 0
             return True

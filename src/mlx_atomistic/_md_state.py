@@ -63,6 +63,14 @@ class SimulationConfig:
     keeps the full proposal history when ``retain_sampled_frames`` is ``True``,
     and keeps the most recent 256 proposals when ``retain_sampled_frames`` is
     ``False``.
+
+    ``block_size`` above one compiles up to that many Langevin steps between
+    neighbor checks. It applies to periodic runs with a neighbor manager and
+    without constraints, virtual sites or scheduled center-of-mass removal. Runs
+    that need the host at every step use the per-step path on the same device.
+    PME, topology exclusions and nonbonded exceptions are examples. The
+    ``nonbonded_report`` of a result gives the ``langevin_block_size`` that ran
+    and, for a declined request, the ``langevin_block_fallback_reason``.
     """
 
     dt: float = 0.005

@@ -1885,10 +1885,20 @@ def _nonbonded_runtime_report(
     neighbor_list: NeighborList | None,
     force_evaluation_wall_seconds: float = 0.0,
     runtime_sync_report: dict[str, int | float] | None = None,
+    block_route: _LangevinBlockRoute | None = None,
 ) -> dict[str, int | float | str | None]:
+    route: dict[str, int | str | None] = (
+        {}
+        if block_route is None
+        else {
+            "langevin_block_size": block_route.block_size,
+            "langevin_block_fallback_reason": block_route.fallback_reason,
+        }
+    )
     if neighbor_list is None:
         dense_pair_count = _dense_pair_count(positions)
         report = {
+            **route,
             "backend": "dense_all_pairs",
             "pair_count": dense_pair_count,
             "compact_pair_count": dense_pair_count,
@@ -1926,6 +1936,7 @@ def _nonbonded_runtime_report(
         else neighbor_manager._interaction32.observed_updates
     )
     report = {
+        **route,
         "backend": neighbor_list.backend,
         "pair_count": neighbor_list.pair_count,
         "compact_pair_count": neighbor_list.compact_pair_count,
@@ -2079,34 +2090,76 @@ def _is_diagnostic_step(step: int, config: SimulationConfig, *, final: bool = Fa
     return step % config.diagnostic_interval == 0 or final
 
 
-def _langevin_block_execution_enabled(
+@dataclass(frozen=True)
+class _LangevinBlockRoute:
+    """Block size that a run executes, and why a larger request was declined."""
+
+    block_size: int = 1
+    fallback_reason: str | None = None
+
+
+def _untraceable_force_term(
+    force_terms: tuple[ForceTerm, ...],
+    positions: mx.array,
+    cell: Cell | None,
+) -> str | None:
+    """Name the first term whose forces cannot be compiled for changing pairs.
+
+    Topology filters and PME validation, for example, read values on the host. Each
+    term is traced once with a single placeholder pair and nothing is evaluated.
+    """
+
+    pairs = mx.zeros((1, 2), dtype=mx.int32)
+    for term in force_terms:
+        traceable = getattr(term, "supports_compile", True)
+        if traceable:
+            forces = partial(_forces_from_terms, force_terms=(term,), cell=cell, virtual_sites=None)
+            try:
+                mx.compile(lambda x, p, forces=forces: forces(x, pairs=p))(positions, pairs)
+            except (RuntimeError, TypeError, ValueError):
+                # The per-step path repeats a genuine input error with its own message.
+                traceable = False
+        if not traceable:
+            return str(getattr(term, "name", type(term).__name__))
+    return None
+
+
+def _select_langevin_block_route(
     config: SimulationConfig,
     *,
+    force_terms: tuple[ForceTerm, ...],
+    positions: mx.array,
+    cell: Cell | None,
     thermostat: object,
     neighbor_manager: NeighborListManager | None,
     constraints: object | None,
-    virtual_sites: VirtualSiteManager | None,
-) -> bool:
-    """Whether the compiled batched-block fast path applies to this NVT run.
+) -> _LangevinBlockRoute:
+    """Choose compiled Langevin blocks or the per-step path once for a run.
 
-    The fast path runs `block_size` velocity-Verlet/Langevin substeps as one
-    compiled block between neighbor rebuilds, syncing to the host once per block
-    instead of every step. It is only safe when nothing in the loop needs
-    per-step host interaction or per-step force bookkeeping: a Langevin
-    thermostat (deterministic threaded PRNG, compiles cleanly), a managed
-    neighbor list, no constraints, and no virtual sites. Block length is capped
-    at the next sampling/diagnostic boundary at run time, so recording cadences
-    need not divide `block_size` and no recorded step is ever skipped.
+    A block runs ``block_size`` substeps between neighbor checks as one compiled
+    function and syncs to the host once. This is only possible when nothing in the
+    loop needs the host at each step. Every other run uses the prepared per-step
+    path on the same device. Recording cadences need not divide ``block_size``,
+    because a block ends at the next sampling or diagnostic step.
     """
 
-    return (
-        config.block_size > 1
-        and isinstance(thermostat, LangevinThermostat)
-        and neighbor_manager is not None
-        and constraints is None
-        and virtual_sites is None
-        and config.center_of_mass_motion_interval is None
+    if config.block_size <= 1:
+        return _LangevinBlockRoute()
+    blockers = (
+        (not isinstance(thermostat, LangevinThermostat), "thermostat"),
+        (cell is None or neighbor_manager is None, "no periodic neighbor manager"),
+        (constraints is not None, "constraints"),
+        (config.virtual_sites is not None, "virtual sites"),
+        (config.center_of_mass_motion_interval is not None, "center-of-mass motion removal"),
+        (config.runtime_profile, "runtime profile"),
     )
+    reason = next((name for blocked, name in blockers if blocked), None)
+    if reason is None:
+        term = _untraceable_force_term(force_terms, positions, cell)
+        reason = None if term is None else f"force term {term} reads values on the host"
+    if reason is None:
+        return _LangevinBlockRoute(config.block_size)
+    return _LangevinBlockRoute(fallback_reason=reason)
 
 
 def _stack_or_empty(
@@ -3934,6 +3987,7 @@ def _simulate_nvt(
     record_final_frame_always: bool = True,
     boundary_energy_term_names: tuple[str, ...] | None = None,
     segment_carry: _NVTSegmentCarry | None = None,
+    block_route: _LangevinBlockRoute | None = None,
     _admit_public: bool = False,
 ) -> NVTResult:
     """Run the NVT core with optional NPT boundary-diagnostic reuse."""
@@ -4430,17 +4484,17 @@ def _simulate_nvt(
             runtime_sync=runtime_sync,
         )
 
-    _batched = (
-        route_profiler is None
-        and _terms_support_compile(unnamed_terms)
-        and _langevin_block_execution_enabled(
+    if block_route is None:
+        block_route = _select_langevin_block_route(
             config,
+            force_terms=unnamed_terms,
+            positions=state.positions,
+            cell=cell,
             thermostat=thermostat,
             neighbor_manager=neighbor_manager,
             constraints=constraints,
-            virtual_sites=virtual_sites,
         )
-    )
+    _batched = block_route.block_size > 1
     async_force_submission = _async_force_submission_enabled(
         config,
         thermostat=thermostat,
@@ -4527,7 +4581,7 @@ def _simulate_nvt(
             local_step = 0
             while local_step < config.steps:
                 next_recording_step = _next_recording_local_step(config, local_step)
-                n = min(config.block_size, next_recording_step - local_step)
+                n = min(block_route.block_size, next_recording_step - local_step)
                 block_state = block_executor.advance(block_state, n)
                 local_step += n
                 current_step = config.initial_step + local_step
@@ -5529,6 +5583,7 @@ def _simulate_nvt(
             neighbor_list=None if neighbor_manager is None else neighbor_manager.neighbor_list,
             force_evaluation_wall_seconds=force_evaluation_wall_seconds,
             runtime_sync_report=runtime_sync_report,
+            block_route=block_route,
         ),
         runtime_sync_report=runtime_sync_report,
         route_profile=route_profile,
@@ -5752,6 +5807,16 @@ def _simulate_npt(
         base_rng_offset = int(config.initial_step)
         live_prng_key = None
     active_thermostat: Thermostat = thermostat
+    # A volume move rebinds terms to a new cell but does not change how they run.
+    block_route = _select_langevin_block_route(
+        config,
+        force_terms=current_terms,
+        positions=current_positions,
+        cell=current_cell,
+        thermostat=active_thermostat,
+        neighbor_manager=neighbor_manager,
+        constraints=constraints,
+    )
     accumulator = _NPTSegmentAccumulator(
         cell_dtype=cell.matrix.dtype,
         retain_diagnostics=config.retain_diagnostics,
@@ -5961,6 +6026,7 @@ def _simulate_npt(
             record_final_frame_always=sub_record_final_frame_always,
             boundary_energy_term_names=boundary_term_names,
             segment_carry=nvt_segment_carry,
+            block_route=block_route,
         )
         live_prng_key = nvt_segment_carry.prng_key
         live_prepared_pipeline = nvt_segment_carry.prepared_force_pipeline
@@ -6809,7 +6875,8 @@ def _npt_production_with_final_barostat_state(
         if update_sampled_frame and production.sampled_velocities.shape[0] > 0
         else production.sampled_velocities
     )
-    updated_report = _nonbonded_runtime_report(
+    # The segments already reported the integration route, which stays the same.
+    updated_report = production.nonbonded_report | _nonbonded_runtime_report(
         eval_positions,
         neighbor_manager=neighbor_manager,
         neighbor_list=neighbor_list,

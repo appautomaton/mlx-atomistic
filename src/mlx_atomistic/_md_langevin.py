@@ -73,7 +73,7 @@ class _LangevinBlockExecutor:
         state: _LangevinBlockState,
         n_substeps: int,
     ) -> _LangevinBlockState:
-        """Advance one proposed block, replaying it if its Verlet list expires."""
+        """Advance one proposed block, replaying it step by step if its list expires."""
 
         if n_substeps < 1:
             msg = "n_substeps must be positive"
@@ -199,7 +199,7 @@ class _LangevinBlockExecutor:
             if self.wrap_positions:
                 positions = self.cell.wrap(positions)
 
-            neighbor_list = self.neighbor_manager.rebuild(positions)
+            neighbor_list = self.neighbor_manager._update_checked(positions)
             pairs = neighbor_list.force_candidates(prefer_tiles=False)
             if self.prepared_force_pipeline is None:
                 forces = self.force_evaluator(positions, pairs=pairs)
