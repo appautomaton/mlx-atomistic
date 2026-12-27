@@ -214,6 +214,8 @@ CANONICAL_HEAVY_ATOMS: dict[str, tuple[str, ...]] = {
 # Internal coordinate definitions for deterministic heavy-atom reconstruction.
 # Each entry maps atom_name -> (element, p1, p2, p3, bond_len_A, angle_deg, dihedral_deg)
 # where placement computes D from (p1, p2, p3) with bond p3-D, angle p2-p3-D, dihedral p1-p2-p3-D.
+# The sign of the step between two branches on one center sets its handedness. The second
+# branch of ILE and THR lies 120 degrees below the first one, and that of VAL and LEU above it.
 _CB_SPEC = ("C", "C", "N", "CA", 1.530, 110.5, -122.5)
 
 HEAVY_INTERNAL_COORDS: dict[
@@ -236,7 +238,7 @@ HEAVY_INTERNAL_COORDS: dict[
     "ILE": (
         ("CB", *_CB_SPEC),
         ("CG1", "C", "N", "CA", "CB", 1.530, 110.4, -60.0),
-        ("CG2", "C", "N", "CA", "CB", 1.526, 110.5, 60.0),
+        ("CG2", "C", "N", "CA", "CB", 1.526, 110.5, 180.0),
         ("CD1", "C", "CA", "CB", "CG1", 1.518, 113.8, 170.0),
     ),
     "SER": (
@@ -714,3 +716,22 @@ def nerf_place(
     local_y = bond_length * math.sin(theta) * math.cos(phi)
     local_z = bond_length * math.sin(theta) * math.sin(phi)
     return pc + local_x * bc_unit + local_y * in_plane + local_z * normal_unit
+
+
+def dihedral_iupac_deg(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    p3: np.ndarray,
+) -> float:
+    """Compute the IUPAC signed dihedral angle in degrees on [-180, 180)."""
+
+    delta_ab = p1 - p0
+    delta_bc = p1 - p2
+    delta_cd = p3 - p2
+    cross_1 = np.cross(delta_ab, delta_bc)
+    cross_2 = np.cross(delta_bc, delta_cd)
+    bc_norm = float(np.linalg.norm(delta_bc))
+    sine = bc_norm * float(np.dot(delta_ab, cross_2))
+    cosine = float(np.dot(cross_1, cross_2))
+    return math.degrees(math.atan2(-sine, cosine))

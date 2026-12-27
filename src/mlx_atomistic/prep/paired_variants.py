@@ -25,6 +25,7 @@ from mlx_atomistic.prep.builder._chemistry import (
     RESIDUE_FORMAL_CHARGES,
     canonical_amino_acid,
     covalent_radius_from_symbol,
+    dihedral_iupac_deg,
     is_ion_residue,
     is_protein_residue,
     is_water_residue,
@@ -847,25 +848,6 @@ def audit_chromophore_linkages(
     )
 
 
-def _dihedral_iupac_deg(
-    p0: np.ndarray,
-    p1: np.ndarray,
-    p2: np.ndarray,
-    p3: np.ndarray,
-) -> float:
-    """Compute the IUPAC signed dihedral angle in degrees on [-180, 180)."""
-
-    delta_ab = p1 - p0
-    delta_bc = p1 - p2
-    delta_cd = p3 - p2
-    cross_1 = np.cross(delta_ab, delta_bc)
-    cross_2 = np.cross(delta_bc, delta_cd)
-    bc_norm = float(np.linalg.norm(delta_bc))
-    sine = bc_norm * float(np.dot(delta_ab, cross_2))
-    cosine = float(np.dot(cross_1, cross_2))
-    return math.degrees(math.atan2(-sine, cosine))
-
-
 def _rodrigues_rotate(
     point: np.ndarray,
     origin: np.ndarray,
@@ -941,7 +923,7 @@ def _build_sidechain_coords(
     torsion_spec = _ROTAMER_TORSION_SPECS[target_aa3]
     if torsion_spec.chi1_atoms is not None and len(chi_angles_deg) >= 1:
         a0, a1, a2, a3 = torsion_spec.chi1_atoms
-        current_chi1 = _dihedral_iupac_deg(coords[a0], coords[a1], coords[a2], coords[a3])
+        current_chi1 = dihedral_iupac_deg(coords[a0], coords[a1], coords[a2], coords[a3])
         _rotate_atoms_around_bond(
             coords,
             a1,
@@ -951,7 +933,7 @@ def _build_sidechain_coords(
         )
     if torsion_spec.chi2_atoms is not None and len(chi_angles_deg) >= 2:
         b0, b1, b2, b3 = torsion_spec.chi2_atoms
-        current_chi2 = _dihedral_iupac_deg(coords[b0], coords[b1], coords[b2], coords[b3])
+        current_chi2 = dihedral_iupac_deg(coords[b0], coords[b1], coords[b2], coords[b3])
         _rotate_atoms_around_bond(
             coords,
             b1,
