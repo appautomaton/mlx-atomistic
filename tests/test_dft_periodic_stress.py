@@ -592,7 +592,9 @@ def test_periodic_analytic_stress_chunked_kpoints_and_upf_match_oracles():
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 
     # Verify chunked k-point AD matches unchunked graph across >8 owned k-points.
-    system = _small_silicon_system()
+    # The 4^3 fixture omits (+2, 0, 0) at 1.61828 Ha for shifted MP k=(-1/3, -1/3, -1/4),
+    # so keep it as a refusal control and use the smallest complete grid (5, 5, 5).
+    clipped_system = _small_silicon_system()
     # 3x3x2 = 18 k-points -> 9 owned representatives with time-reversal (> chunk size 8).
     mesh = MonkhorstPackGrid((3, 3, 2))
     scf_config = PeriodicSCFConfig(
@@ -600,6 +602,20 @@ def test_periodic_analytic_stress_chunked_kpoints_and_upf_match_oracles():
         density_tolerance=2.0e-4,
         energy_tolerance=2.0e-5,
         orbital_tolerance=2.0e-4,
+    )
+    with pytest.raises(ValueError, match="clips the plane-wave wavefunction basis"):
+        run_periodic_scf(
+            clipped_system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            n_bands=2,
+            config=scf_config,
+        )
+    system = PeriodicDFTSystem(
+        clipped_system.grid.cell,
+        (5, 5, 5),
+        clipped_system.positions,
+        clipped_system.pseudopotential,
     )
     base_scf = run_periodic_scf(
         system,
