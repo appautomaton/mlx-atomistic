@@ -1488,6 +1488,40 @@ def test_replay_neb_path_refuses_huge_band_before_allocation(monkeypatch):
         replay_neb_path(huge_images, energies, huge_forces)
 
 
+def test_replay_neb_path_preserves_source_energy_precision_for_barrier_resolution():
+    images = np.zeros((3, 1, 3), dtype=np.float64)
+    images[:, 0, 0] = [-1.0, 0.0, 1.0]
+    forces = np.zeros_like(images)
+
+    # Single float32 ULP at -1000 is 6.10e-5, below 4 * finfo(float32).eps * 1000 = 4.77e-4.
+    x32 = np.float32(-1000.0)
+    e32_ulp = np.array([x32, np.nextafter(x32, np.float32(0.0)), x32], dtype=np.float32)
+    res_f32_np = replay_neb_path(images, e32_ulp, forces, climb=True)
+    assert res_f32_np.forward_barrier > 0.0
+    assert res_f32_np.barrier_status == "below_endpoints"
+    assert not res_f32_np.has_resolved_barrier
+
+    res_f32_mx = replay_neb_path(images, mx.array(e32_ulp, dtype=mx.float32), forces, climb=True)
+    assert res_f32_mx.barrier_status == "below_endpoints"
+    assert not res_f32_mx.has_resolved_barrier
+
+    # Analogous float64 single-ULP bump is also below_endpoints.
+    x64 = np.float64(-1000.0)
+    e64_ulp = np.array([x64, np.nextafter(x64, np.float64(0.0)), x64], dtype=np.float64)
+    res_f64_ulp = replay_neb_path(images, e64_ulp, forces, climb=True)
+    assert res_f64_ulp.forward_barrier > 0.0
+    assert res_f64_ulp.barrier_status == "below_endpoints"
+    assert not res_f64_ulp.has_resolved_barrier
+
+    # Real float32 barrier well above 4-ULP resolution still classifies as resolved.
+    e32_real = np.array([-1000.0, -999.2, -999.85], dtype=np.float32)
+    res_f32_real = replay_neb_path(images, e32_real, forces, climb=True)
+    assert res_f32_real.barrier_status == "resolved"
+    assert res_f32_real.has_resolved_barrier
+    assert res_f32_real.forward_barrier == pytest.approx(0.8, abs=1e-4)
+    assert res_f32_real.reverse_barrier == pytest.approx(0.65, abs=1e-4)
+
+
 def test_replay_neb_path_rejects_changing_cells_and_invalid_inputs():
     cell, image_cells, images, energies, forces = _make_fixed_cell_periodic_replay_control()
 

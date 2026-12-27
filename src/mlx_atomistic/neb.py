@@ -291,8 +291,9 @@ class NEBPathReplayResult:
     as resolved.
 
     Args:
-        neb_result: Zero-step ``NEBResult`` produced by ``run_neb`` with
-            ``max_steps=0`` and ``climb_after_steps=0``.
+        neb_result: Zero-step ``NEBResult`` assembled directly from the
+            recorded images, energies, and projected NEB forces without
+            running optimization.
         energies: Read-only float64 array of recorded potential energies with
             shape ``(n_images,)``.
         forward_barrier: Activation barrier from reactant to saddle,
@@ -465,11 +466,9 @@ def _make_host_wrapper_f64(cell: Cell) -> Callable[[np.ndarray], np.ndarray]:
     return lambda coords: coords - np.floor(coords @ inv_matrix) @ matrix
 
 
-def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
-    raw = np.asarray(initial_images, dtype=np.float64)
+def _unwrap_band_np(raw: np.ndarray, cell: Cell | None, *, fp64: bool) -> np.ndarray:
     if cell is None:
         return raw.copy()
-    fp64 = initial_images.dtype == mx.float64
     unwrapped = np.empty_like(raw)
     unwrapped[0] = raw[0]
     for idx in range(1, raw.shape[0]):
@@ -477,6 +476,11 @@ def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
             raw[idx] - raw[idx - 1], cell, fp64=fp64
         )
     return unwrapped
+
+
+def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
+    raw = np.asarray(initial_images, dtype=np.float64)
+    return _unwrap_band_np(raw, cell, fp64=initial_images.dtype == mx.float64)
 
 
 def _evaluate_image(
@@ -591,6 +595,32 @@ def _compute_neb_forces(
             neb_forces[idx] = f_perp + f_spring
 
     return neb_forces, true_forces_perp, spring_forces_par, tangents, saddle_index
+
+
+def _classify_barrier_status(
+    unwrapped: np.ndarray,
+    energies_arr: np.ndarray,
+    *,
+    saddle_idx: int,
+    max_force: float,
+    energy_eps: float,
+    converged: bool,
+    climbed: bool,
+) -> BarrierStatus:
+    """Classify barrier significance using force work and source energy precision."""
+
+    if not converged:
+        return "not_converged"
+    saddle_e = float(energies_arr[saddle_idx])
+    # A smaller rise is energy rounding, or work the residual force can account for.
+    higher = 0 if energies_arr[0] >= energies_arr[-1] else unwrapped.shape[0] - 1
+    distance = float(np.sum(np.linalg.norm(unwrapped[saddle_idx] - unwrapped[higher], axis=1)))
+    resolution = max_force * distance + _BARRIER_NOISE_ULPS * energy_eps * float(
+        np.max(np.abs(energies_arr))
+    )
+    if not saddle_e - float(energies_arr[higher]) > resolution:
+        return "below_endpoints"
+    return "resolved" if climbed else "not_climbed"
 
 
 def _max_atomic_force_norm(forces: np.ndarray) -> float:
@@ -977,19 +1007,15 @@ def run_neb(
         climbed: bool = False,
     ) -> NEBResult:
         saddle_e = float(energies_arr[saddle_idx])
-        # A smaller rise is energy rounding, or work the residual force can account for.
-        higher = 0 if energies_arr[0] >= energies_arr[-1] else n_images - 1
-        distance = float(np.sum(np.linalg.norm(unwrapped[saddle_idx] - unwrapped[higher], axis=1)))
-        resolution = max_force * distance + _BARRIER_NOISE_ULPS * energy_eps * float(
-            np.max(np.abs(energies_arr))
+        status = _classify_barrier_status(
+            unwrapped,
+            energies_arr,
+            saddle_idx=saddle_idx,
+            max_force=max_force,
+            energy_eps=energy_eps,
+            converged=converged,
+            climbed=climbed,
         )
-        status: BarrierStatus
-        if not converged:
-            status = "not_converged"
-        elif not saddle_e - float(energies_arr[higher]) > resolution:
-            status = "below_endpoints"
-        else:
-            status = "resolved" if climbed else "not_climbed"
         stacked_images = mx.stack(eval_imgs)
         if dtype == mx.float64:
             mx.eval(stacked_images)
@@ -1500,115 +1526,23 @@ def _validate_spins(
     _assert_constant_real_state(num_values, state_name="spin state", label="spin")
 
 
-class _RecordedPathForceTerm:
-    """ForceTerm that replays pre-recorded energies and forces for fixed images."""
+def _energy_precision_eps(energies: mx.array | np.ndarray | Sequence[object]) -> float:
+    """Return machine epsilon matching the input ``energies`` precision."""
 
-    def __init__(
-        self,
-        images_mx: mx.array,
-        images_f64: np.ndarray,
-        energies: np.ndarray,
-        forces: np.ndarray,
-        *,
-        cell: Cell | None,
-    ) -> None:
-        self._raw = images_f64
-        self._energies = energies
-        self._forces = forces
-        self._cell = cell
-        unwrapped = _unwrap_band(images_mx, cell)
-        if cell is not None:
-            host_wrap = _make_host_wrapper_f64(cell)
-            self._expected = tuple(host_wrap(unwrapped[idx]) for idx in range(unwrapped.shape[0]))
-        else:
-            self._expected = tuple(unwrapped[idx].copy() for idx in range(unwrapped.shape[0]))
-        n_images = energies.shape[0]
-        # Default run_neb step-0 evaluation order: endpoints 0 and -1, then interior 1..n-2.
-        self._order = [0, n_images - 1, *range(1, n_images - 1)]
-        self._cursor = 0
-        self._remaining = set(range(n_images))
-
-    def _matches(self, pos_np: np.ndarray, idx: int) -> bool:
-        if np.allclose(pos_np, self._expected[idx], rtol=1e-12, atol=1e-12):
-            return True
-        if self._cell is None:
-            return False
-        disp = _minimum_image_np(pos_np - self._raw[idx], self._cell, fp64=True)
-        return float(np.max(np.abs(disp))) <= 1e-9
-
-    def energy_forces(
-        self,
-        positions: mx.array,
-        cell: Cell | None = None,
-        pairs: object | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        del cell, pairs
-        pos_np = np.asarray(positions, dtype=np.float64)
-        chosen: int | None = None
-        if self._cursor < len(self._order):
-            candidate = self._order[self._cursor]
-            if candidate in self._remaining and self._matches(pos_np, candidate):
-                chosen = candidate
-                self._cursor += 1
-        if chosen is None:
-            matches = [idx for idx in sorted(self._remaining) if self._matches(pos_np, idx)]
-            if len(matches) != 1:
-                raise RuntimeError(
-                    "recorded-path replay received coordinates that do not uniquely match "
-                    "an unevaluated image"
-                )
-            chosen = matches[0]
-        self._remaining.remove(chosen)
-        return (
-            mx.array(self._energies[chosen], dtype=mx.float64),
-            mx.array(self._forces[chosen], dtype=mx.float64),
-        )
-
-    def verify_complete(self) -> None:
-        if self._remaining:
-            raise RuntimeError(
-                "recorded-path replay did not evaluate all images: "
-                f"remaining={sorted(self._remaining)}"
-            )
-
-
-def _interior_neb_force_norms(
-    neb_result: NEBResult,
-    interior_true_forces: np.ndarray,
-    *,
-    climb: bool,
-) -> np.ndarray:
-    """Compute per-image max atomic NEB force norms from a zero-step NEBResult."""
-
-    if (
-        neb_result.true_forces_perp_history is None
-        or neb_result.spring_forces_par_history is None
-        or neb_result.tangents_history is None
-    ):
-        raise RuntimeError("replay requires single-step NEB force history")
-
-    f_perp = neb_result.true_forces_perp_history[0]
-    f_spring = neb_result.spring_forces_par_history[0]
-    tangents = neb_result.tangents_history[0]
-    n_interior = interior_true_forces.shape[0]
-    norms = np.empty(n_interior, dtype=np.float64)
-
-    for idx in range(n_interior):
-        if climb and (idx + 1) == neb_result.saddle_index:
-            if not np.isfinite(f_perp[idx]).all():
-                norms[idx] = float("nan")
-                continue
-            f_true = interior_true_forces[idx]
-            tangent = tangents[idx]
-            f_par_scalar = float(np.vdot(f_true, tangent))
-            if not np.isfinite(f_par_scalar):
-                norms[idx] = float("nan")
-                continue
-            neb_force = f_true - 2.0 * f_par_scalar * tangent
-        else:
-            neb_force = f_perp[idx] + f_spring[idx]
-        norms[idx] = _max_atomic_force_norm(neb_force)
-    return _as_readonly_f64(norms)
+    if isinstance(energies, mx.array):
+        if energies.dtype == mx.float64:
+            return float(np.finfo(np.float64).eps)
+        if energies.dtype == mx.float16:
+            return float(np.finfo(np.float16).eps)
+        if energies.dtype == mx.bfloat16:
+            return float(2.0**-7)
+        return float(np.finfo(np.float32).eps)
+    raw = np.asarray(energies)
+    if raw.dtype == np.float16:
+        return float(np.finfo(np.float16).eps)
+    if raw.dtype == np.float32:
+        return float(np.finfo(np.float32).eps)
+    return float(np.finfo(np.float64).eps)
 
 
 @_admission.workspace_scope()
@@ -1627,15 +1561,16 @@ def replay_neb_path(
     climb: bool = True,
     force_tolerance: float = 0.05,
 ) -> NEBPathReplayResult:
-    """Validate and replay a recorded fixed-cell NEB path through ``run_neb``.
+    """Validate and replay a recorded fixed-cell NEB path without optimization.
 
     Replaying recorded images verifies path assembly, NEB force projection, and
-    barrier reporting at ``max_steps=0`` and ``climb_after_steps=0`` without
-    performing geometry optimization or establishing physical barrier accuracy
-    on an unverified model. Recorded coordinates, energies, and forces are
-    replayed in CPU float64 precision through ``run_neb`` so zero projection
-    math is duplicated. Raw physical forces on all images, including both
-    endpoints, remain separate from projected interior NEB residuals.
+    barrier reporting directly through the shared periodic unwrapping,
+    NEB force projection, and barrier-resolution helpers without running
+    geometry optimization or establishing physical barrier accuracy on an
+    unverified model. Source ``energies`` precision is preserved for barrier
+    resolution so float32 rounding noise is never promoted to a resolved
+    barrier. Raw physical forces on all images, including both endpoints,
+    remain separate from projected interior NEB residuals.
 
     The caller remains responsible for verifying consistent atom ordering,
     fixed cell, composition, charge, spin, and reuse rights for external
@@ -1667,12 +1602,12 @@ def replay_neb_path(
             non-empty string label, or a per-image sequence of length
             ``n_images``. Per-image spin states must be consistent across all
             images.
-        spring_constant: Parallel elastic spring constant passed to
-            ``NEBConfig``.
+        spring_constant: Parallel elastic spring constant used for interior
+            image spring forces.
         climb: Whether to apply the climbing-image force projection on the
             highest-energy interior image.
-        force_tolerance: Convergence threshold on ``max_neb_force`` used by
-            ``run_neb`` to classify ``barrier_status``.
+        force_tolerance: Convergence threshold on ``max_neb_force`` used to
+            classify ``barrier_status``.
 
     Returns:
         NEBPathReplayResult: Zero-step ``NEBResult``, read-only recorded
@@ -1695,7 +1630,7 @@ def replay_neb_path(
         climb_after_steps=0,
         force_tolerance=force_tolerance,
         max_steps=0,
-        record_history=True,
+        record_history=False,
     )
 
     images_shape = _real_numeric_shape(images, "images")
@@ -1725,28 +1660,73 @@ def replay_neb_path(
     _validate_charges(charges, n_images=n_images)
     _validate_spins(spins, n_images=n_images)
 
+    energy_eps = _energy_precision_eps(energies)
     n_interior = n_images - 2
     xyz = 8 * n_atoms * 3
-    replay_bytes = 3 * n_images * xyz + 8 * (2 * n_images + n_interior)
-    neb_state = xyz * (3 * n_images + 6 * n_interior)
-    neb_history = 2 * (xyz * (n_images + 3 * n_interior) + 8 * n_images)
-    _admission.admit(additional_bytes=replay_bytes + neb_state + neb_history)
+    # images, unwrapped, wrapped output, forces, and 4 interior NEB projection arrays.
+    replay_bytes = xyz * (4 * n_images + 4 * n_interior) + 8 * (3 * n_images + n_interior)
+    _admission.admit(additional_bytes=replay_bytes)
 
     images_f64 = _to_finite_f64(images, "images")
     energies_f64 = _to_finite_f64(energies, "energies")
     forces_f64 = _to_finite_f64(forces, "forces")
 
+    unwrapped = _unwrap_band_np(images_f64, cell, fp64=True)
+    neb_forces, f_perp, f_spring, tangents, saddle_index = _compute_neb_forces(
+        unwrapped,
+        energies_f64,
+        forces_f64[1:-1],
+        spring_constant=cfg.spring_constant,
+        climbing_active=cfg.climb,
+    )
+    max_neb_force = _max_atomic_force_norm(neb_forces)
+    all_finite = bool(
+        np.isfinite(max_neb_force)
+        and np.isfinite(neb_forces).all()
+        and np.isfinite(f_perp).all()
+        and np.isfinite(f_spring).all()
+        and np.isfinite(tangents).all()
+    )
+    if not all_finite:
+        converged = False
+        convergence_reason = "non_finite"
+    else:
+        converged = max_neb_force <= cfg.force_tolerance
+        convergence_reason = "force_tolerance" if converged else "max_steps"
+
+    barrier_status = _classify_barrier_status(
+        unwrapped,
+        energies_f64,
+        saddle_idx=saddle_index,
+        max_force=max_neb_force,
+        energy_eps=energy_eps,
+        converged=converged,
+        climbed=cfg.climb,
+    )
+
+    if cell is not None:
+        host_wrap = _make_host_wrapper_f64(cell)
+        wrapped_np = np.stack([host_wrap(unwrapped[idx]) for idx in range(n_images)])
+    else:
+        wrapped_np = unwrapped
     with mx.stream(mx.cpu):
-        images_mx = as_mx_array(images_f64, dtype=mx.float64)
-        term = _RecordedPathForceTerm(
-            images_mx,
-            images_f64,
-            energies_f64,
-            forces_f64,
-            cell=cell,
-        )
-        neb_result = run_neb(images_mx, term, cell=cell, config=cfg)
-        term.verify_complete()
+        wrapped_mx = as_mx_array(wrapped_np, dtype=mx.float64)
+        mx.eval(wrapped_mx)
+
+    saddle_e = float(energies_f64[saddle_index])
+    neb_result = NEBResult(
+        images=wrapped_mx,
+        energies=_as_readonly_f64(energies_f64),
+        max_neb_force=float(max_neb_force),
+        saddle_index=int(saddle_index),
+        saddle_energy=saddle_e,
+        forward_barrier=float(saddle_e - float(energies_f64[0])),
+        reverse_barrier=float(saddle_e - float(energies_f64[-1])),
+        steps=0,
+        converged=converged,
+        convergence_reason=convergence_reason,
+        barrier_status=barrier_status,
+    )
 
     raw_max_image_forces = _as_readonly_f64(
         [_max_atomic_force_norm(forces_f64[idx]) for idx in range(n_images)]
@@ -1756,10 +1736,8 @@ def replay_neb_path(
         float(raw_max_image_forces[-1]),
     )
     max_raw_interior_force = float(np.max(raw_max_image_forces[1:-1]))
-    interior_neb_forces = _interior_neb_force_norms(
-        neb_result,
-        forces_f64[1:-1],
-        climb=cfg.climb,
+    interior_neb_forces = _as_readonly_f64(
+        [_max_atomic_force_norm(neb_forces[idx]) for idx in range(n_interior)]
     )
 
     return NEBPathReplayResult(
