@@ -1057,6 +1057,46 @@ def test_com_standard_state_correction_exact_analytic_and_flat_bottom():
     assert dg_calc < 0.0
 
 
+def test_radial_restraint_release_and_binding_shift_with_standard_volume():
+    # The two central anchors are also the COMs. Every orientation contributes.
+    com = COMRestraintPotential(
+        receptor_atoms=[2], ligand_atoms=[3], masses=np.ones(6), r0=5.0, spring_constant=0.5
+    )
+    boresch = BoreschRestraintPotential(
+        anchor_atoms=(0, 1, 2, 3, 4, 5),
+        r0=com.r0,
+        theta_a0=math.pi / 2,
+        theta_b0=math.pi / 2,
+        phi_a0=0.0,
+        phi_b0=0.0,
+        phi_c0=0.0,
+        k_r=com.spring_constant,
+        k_theta_a=0.0,
+        k_theta_b=0.0,
+        k_phi_a=0.0,
+        k_phi_b=0.0,
+        k_phi_c=0.0,
+    )
+    release = boresch.standard_state_correction(_KBT_300K)
+    com_release = com.standard_state_correction(_KBT_300K, _V0_ANGSTROM3)
+    assert release == pytest.approx(com_release, abs=1e-12)
+    release_2v = boresch.standard_state_correction(_KBT_300K, 2.0 * _V0_ANGSTROM3)
+    shift = _KBT_300K * math.log(2.0)
+    assert release > 0.0 > release_2v
+    assert release_2v - release == pytest.approx(-shift, abs=1e-12)
+
+    # Identical legs isolate the contribution from releasing the restraint.
+    u_kn = np.zeros((2, 2))
+    n_k = np.array([1, 1])
+
+    def binding(correction: float) -> float:
+        return assemble_abfe_cycle(
+            u_kn, n_k, u_kn, n_k, restraint_correction_kj_mol=correction, kbt=_KBT_300K
+        ).delta_g_bind
+
+    assert binding(release_2v) - binding(release) == pytest.approx(shift, abs=1e-12)
+
+
 def test_boresch_standard_state_correction_stiff_symmetry_and_weak_mc():
     # 1. Stiff springs: quadrature matches Boresch (2003) Eq. (32) within 0.05 kJ/mol.
     stiff = BoreschRestraintPotential(

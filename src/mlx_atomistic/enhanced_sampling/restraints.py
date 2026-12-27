@@ -360,18 +360,17 @@ class COMRestraintPotential:
 
             DeltaG_rest_off = -kbt * ln(V0 / Z_r)
 
-        Sign convention: ``DeltaG_rest_off`` is the free energy of turning OFF
-        (releasing) the restraint on a decoupled ligand into the 1 M standard
-        volume ``V0``, which is negative for a tight restraint (``Z_r < V0``).
-        Pass this value directly to `assemble_abfe_cycle` as
-        ``restraint_correction_kj_mol``.
+        Releasing the decoupled ligand into the standard volume ``V0`` gives
+        a negative free energy for a tight restraint (``Z_r < V0``) and a
+        positive one when ``Z_r > V0``. Pass this value unchanged as
+        ``restraint_correction_kj_mol`` to `assemble_abfe_cycle`, which
+        subtracts it when computing the binding free energy.
 
         Args:
             kbt: Thermal energy ``k_B * T`` in the same energy units as
                 ``spring_constant``. Must be finite and strictly positive.
-            standard_volume_angstrom3: Standard-state volume ``V0`` in cubic
-                Angstrom (1 M corresponds to ``1660.539067``). Defaults to
-                ``1660.539067``.
+            standard_volume_angstrom3: Standard volume ``V0`` in Å³ per molecule.
+                Defaults to ``1660.539067`` for 1 M.
 
         Returns:
             Release free energy ``DeltaG_rest_off`` in the units of ``kbt``.
@@ -745,33 +744,35 @@ class BoreschRestraintPotential:
     ) -> float:
         """Compute the standard-state Boresch restraint release free energy.
 
-        By default (``analytical=False``), evaluates the exact factorized 6D
-        configuration integral ``I_r * I_theta_A * I_theta_B * I_phi_A * I_phi_B * I_phi_C``
+        By default (``analytical=False``), evaluates the exact 6D configuration
+        integral ``I_6 = I_r * I_theta_A * I_theta_B * I_phi_A * I_phi_B * I_phi_C``
         via adaptive FP64 1D quadrature with peak-centered breakpoints. When
         ``analytical=True``, uses the stiff-spring harmonic approximation of
         Boresch et al. (2003) Eq. (32). Returns:
 
             DeltaG_rest_off = -kbt * ln((8 * pi^2 * V0) / (symmetry_number * I_6))
 
-        Sign convention: ``DeltaG_rest_off`` is the free energy of turning OFF
-        (releasing) the restraint on a decoupled ligand into the 1 M standard
-        volume ``V0`` and full ``8 * pi^2`` orientational space, which is
-        negative for a tight restraint. Pass this value directly to
-        `assemble_abfe_cycle` as ``restraint_correction_kj_mol``.
+        Release gives the decoupled ligand the standard volume ``V0`` and
+        the full ``8 * pi^2`` orientational space. The free energy is negative
+        for a tight restraint and can be positive for a loose one. Pass it
+        unchanged as ``restraint_correction_kj_mol`` to `assemble_abfe_cycle`,
+        which subtracts it when computing the binding free energy.
 
-        Symmetry accounting: do not double-count rotational symmetry by setting
-        both ``symmetry_number > 1`` here and a nonzero
-        ``symmetry_correction_kj_mol`` in `assemble_abfe_cycle`. Apply the
-        symmetry factor in only one place.
+        Use ``symmetry_number=1`` if all equivalent orientations contributed.
+        If the restrained calculation included only one of ``n`` equivalent,
+        nonoverlapping poses, use ``symmetry_number=n`` to lower the binding
+        free energy by ``RT ln(n)``. Apply this correction only once. The
+        rotational symmetry number in a free molecule's partition function
+        cannot tell you which poses contributed.
 
         Args:
             kbt: Thermal energy ``k_B * T`` in the same energy units as the
                 spring constants. Must be finite and strictly positive.
-            standard_volume_angstrom3: Standard-state volume ``V0`` in cubic
-                Angstrom (1 M corresponds to ``1660.539067``). Defaults to
-                ``1660.539067``.
-            symmetry_number: Positive integer rotational symmetry number
-                ``sigma >= 1`` of the ligand. Defaults to ``1``.
+            standard_volume_angstrom3: Standard volume ``V0`` in Å³ per molecule.
+                Defaults to ``1660.539067`` for 1 M.
+            symmetry_number: Positive integer multiplier for equivalent
+                orientations omitted from the restrained calculation.
+                Defaults to ``1``.
             analytical: If ``True``, use Boresch et al. (2003) Eq. (32)
                 instead of exact 1D numerical quadrature. Requires all six
                 force constants to be strictly positive. Defaults to ``False``.
