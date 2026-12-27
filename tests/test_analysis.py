@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import math
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -177,6 +179,150 @@ def test_runtime_boundary_no_forbidden_imports() -> None:
             root = node.module.split(".")[0]
             assert root not in forbidden_roots
             assert not node.module.startswith("mlx_atomistic.prep")
+
+
+def test_analysis_survives_pme_import_fault_and_retries_after_recovery() -> None:
+    root = Path(__file__).resolve().parents[1]
+    code = """
+import sys
+import mlx.core as mx
+import numpy as np
+
+mx.set_default_device(mx.cpu)
+
+
+class _BlockPME:
+    def find_spec(self, name, path=None, target=None):
+        if name == "mlx_atomistic.pme":
+            raise RuntimeError("injected pme fault")
+        return None
+
+
+fault = _BlockPME()
+sys.meta_path.insert(0, fault)
+
+import mlx_atomistic
+
+coords = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, -1.0],
+    ],
+    dtype=np.float64,
+)
+dihedral = mlx_atomistic.compute_dihedrals(coords, [[0, 1, 2, 3]], degrees=True)
+np.testing.assert_allclose(dihedral, [90.0], atol=1e-12)
+
+rg = mlx_atomistic.compute_rg(coords)
+assert np.isfinite(float(rg)) and float(rg) > 0.0
+
+box = np.array([12.0, 12.0, 12.0], dtype=np.float64)
+positions = np.array([[2.0, 3.0, 4.0], [8.0, 7.0, 6.0]], dtype=np.float64)
+charges = np.array([0.6, -0.6], dtype=np.float64)
+probe = np.array([[5.0, 5.0, 5.0]], dtype=np.float64)
+
+non_pme_min = mlx_atomistic.compute_local_electric_field(
+    positions, charges, probe, cell=box, mode="minimum_image"
+)
+non_pme_ewald = mlx_atomistic.compute_local_electric_field(
+    positions, charges, probe, cell=box, mode="ewald", alpha=0.35, kmax=5
+)
+assert np.all(np.isfinite(non_pme_min.field_mv_cm))
+assert np.all(np.isfinite(non_pme_ewald.field_mv_cm))
+assert "mlx_atomistic.pme" not in sys.modules
+assert "mlx_atomistic.io" not in sys.modules
+
+try:
+    mlx_atomistic.compute_local_electric_field(
+        positions,
+        charges,
+        probe,
+        cell=box,
+        mode="pme",
+        alpha=0.35,
+        pme_mesh_shape=(16, 16, 16),
+    )
+except RuntimeError as error:
+    assert str(error) == "injected pme fault", repr(error)
+else:
+    raise AssertionError("PME call did not surface the injected import fault")
+
+sys.meta_path.remove(fault)
+recovered = mlx_atomistic.compute_local_electric_field(
+    positions,
+    charges,
+    probe,
+    cell=box,
+    mode="pme",
+    alpha=0.35,
+    pme_mesh_shape=(20, 20, 20),
+)
+assert "mlx_atomistic.pme" in sys.modules
+np.testing.assert_allclose(
+    recovered.field_mv_cm, non_pme_ewald.field_mv_cm, rtol=1e-3, atol=1e-2
+)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pme_electric_field_loads_helpers_once_outside_frame_loop(monkeypatch) -> None:
+    import mlx_atomistic.analysis as analysis_mod
+
+    orig_loader = analysis_mod._load_pme_helpers
+    load_calls = 0
+
+    def counted_loader():
+        nonlocal load_calls
+        load_calls += 1
+        return orig_loader()
+
+    monkeypatch.setattr(analysis_mod, "_load_pme_helpers", counted_loader)
+
+    box = np.array([12.0, 12.0, 12.0], dtype=np.float64)
+    positions = np.broadcast_to(
+        np.array([[2.0, 3.0, 4.0], [8.0, 7.0, 6.0], [4.0, 9.0, 3.0]], dtype=np.float64),
+        (3, 3, 3),
+    ).copy()
+    charges = np.array([0.5, -0.3, -0.2], dtype=np.float64)
+    probes = np.array([[5.0, 5.0, 5.0], [6.5, 4.5, 7.0]], dtype=np.float64)
+
+    compute_local_electric_field(
+        positions, charges, probes, cell=box, mode="minimum_image", exclude_indices=[[0], [1]]
+    )
+    compute_local_electric_field(
+        positions,
+        charges,
+        probes,
+        cell=box,
+        mode="ewald",
+        alpha=0.35,
+        kmax=4,
+        exclude_indices=[[0], [1]],
+    )
+    assert load_calls == 0
+
+    pme_res = compute_local_electric_field(
+        positions,
+        charges,
+        probes,
+        cell=box,
+        mode="pme",
+        alpha=0.35,
+        pme_mesh_shape=(16, 16, 16),
+        exclude_indices=[[0], [1]],
+    )
+    assert load_calls == 1
+    assert pme_res.field_mv_cm.shape == (3, 2, 3)
+    assert np.all(np.isfinite(pme_res.field_mv_cm))
 
 
 def test_read_dcd_trajectory_orthorhombic_triclinic_and_charmm_cosines(tmp_path: Path) -> None:

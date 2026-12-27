@@ -14,12 +14,6 @@ import numpy as np
 from scipy.special import erfc
 
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.io import read_dcd_frames
-from mlx_atomistic.pme import (
-    _assign_charges_bspline_mx,
-    _influence_function_mx,
-    _interpolate_bspline_mx,
-)
 from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
 
 # Exact SI 2019 / CODATA 2018 conversion:
@@ -251,6 +245,8 @@ def read_dcd_trajectory(path: str | Path) -> DCDTrajectoryData:
         ValueError: If the binary DCD header, records, or unit-cell parameters
             are malformed or define a non-positive volume.
     """
+
+    from mlx_atomistic.io import read_dcd_frames
 
     raw = read_dcd_frames(path)
     if raw.unit_cell_lengths is None or raw.unit_cell_angles is None:
@@ -1927,6 +1923,22 @@ def _ewald_reciprocal_field_frame(
     return field
 
 
+def _load_pme_helpers() -> tuple[Any, Any, Any]:
+    """Import PME reciprocal helpers on demand without masking import errors."""
+
+    from mlx_atomistic.pme import (
+        _assign_charges_bspline_mx,
+        _influence_function_mx,
+        _interpolate_bspline_mx,
+    )
+
+    return (
+        _assign_charges_bspline_mx,
+        _influence_function_mx,
+        _interpolate_bspline_mx,
+    )
+
+
 def _pme_reciprocal_field_orthorhombic(
     positions: np.ndarray,
     charges: np.ndarray,
@@ -1938,6 +1950,7 @@ def _pme_reciprocal_field_orthorhombic(
     mesh_shape: tuple[int, int, int],
     pme_order: int,
     coulomb_constant: float,
+    pme_helpers: tuple[Any, Any, Any] | None = None,
 ) -> np.ndarray:
     """Compute PME reciprocal electric field via `mlx_atomistic.pme` on an orthorhombic cell."""
 
@@ -1946,6 +1959,9 @@ def _pme_reciprocal_field_orthorhombic(
     if active_idx.size == 0 or n_probes == 0:
         return np.zeros((n_probes, 3), dtype=np.float64)
 
+    assign_charges_bspline_mx, influence_function_mx, interpolate_bspline_mx = (
+        _load_pme_helpers() if pme_helpers is None else pme_helpers
+    )
     active_pos = positions[active_idx]
     active_q = charges[active_idx]
     # Wrap in FP64 before casting to FP32 so drifted trajectories keep sub-Angstrom accuracy.
@@ -1954,14 +1970,14 @@ def _pme_reciprocal_field_orthorhombic(
     )
     wrapped_probes = probes - np.floor(probes / cell_lengths[None, :]) * cell_lengths[None, :]
     lengths_mx = as_mx_array(cell_lengths, dtype=mx.float32)
-    charge_grid = _assign_charges_bspline_mx(
+    charge_grid = assign_charges_bspline_mx(
         as_mx_array(wrapped_active_pos, dtype=mx.float32),
         as_mx_array(active_q, dtype=mx.float32),
         lengths_mx,
         mesh_shape,
         assignment_order=pme_order,
     )
-    influence_k, wavevectors, _ = _influence_function_mx(
+    influence_k, wavevectors, _ = influence_function_mx(
         cell_lengths,
         mesh_shape,
         alpha=alpha,
@@ -1989,7 +2005,7 @@ def _pme_reciprocal_field_orthorhombic(
         * grid_size
     )
     probes_mx = as_mx_array(wrapped_probes, dtype=mx.float32)
-    field_at_probes = _interpolate_bspline_mx(
+    field_at_probes = interpolate_bspline_mx(
         probes_mx,
         field_grid,
         lengths_mx,
@@ -2011,6 +2027,7 @@ def _pme_reciprocal_field_triclinic(
     mesh_shape: tuple[int, int, int],
     pme_order: int,
     coulomb_constant: float,
+    pme_helpers: tuple[Any, Any, Any] | None = None,
 ) -> np.ndarray:
     """Compute PME reciprocal electric field via MLX fractional B-splines and FFT."""
 
@@ -2019,6 +2036,9 @@ def _pme_reciprocal_field_triclinic(
     if active_idx.size == 0 or n_probes == 0:
         return np.zeros((n_probes, 3), dtype=np.float64)
 
+    assign_charges_bspline_mx, influence_function_mx, interpolate_bspline_mx = (
+        _load_pme_helpers() if pme_helpers is None else pme_helpers
+    )
     active_pos = positions[active_idx]
     active_q = charges[active_idx]
     # Wrap in FP64 before casting to FP32 so drifted trajectories keep sub-Angstrom accuracy.
@@ -2029,7 +2049,7 @@ def _pme_reciprocal_field_triclinic(
 
     cell_lengths_mx = as_mx_array(np.linalg.norm(matrix, axis=1), dtype=mx.float32)
     inv_matrix_mx = as_mx_array(inv_matrix, dtype=mx.float32)
-    charge_grid = _assign_charges_bspline_mx(
+    charge_grid = assign_charges_bspline_mx(
         as_mx_array(wrapped_active_pos, dtype=mx.float32),
         as_mx_array(active_q, dtype=mx.float32),
         cell_lengths_mx,
@@ -2037,7 +2057,7 @@ def _pme_reciprocal_field_triclinic(
         assignment_order=pme_order,
         inv_cell_matrix=inv_matrix_mx,
     )
-    influence_k, wavevectors, _ = _influence_function_mx(
+    influence_k, wavevectors, _ = influence_function_mx(
         matrix,
         mesh_shape,
         alpha=alpha,
@@ -2065,7 +2085,7 @@ def _pme_reciprocal_field_triclinic(
         * grid_size
     )
     probes_mx = as_mx_array(wrapped_probes, dtype=mx.float32)
-    field_at_probes = _interpolate_bspline_mx(
+    field_at_probes = interpolate_bspline_mx(
         probes_mx,
         field_grid,
         cell_lengths_mx,
@@ -2208,6 +2228,7 @@ def compute_local_electric_field(
 
     field_kj = np.zeros((n_frames, n_probes, 3), dtype=np.float64)
     coulomb_val = float(coulomb_constant)
+    pme_helpers = _load_pme_helpers() if mode == "pme" else None
 
     for frame_idx in range(n_frames):
         frame_pos = pos_3d[frame_idx]
@@ -2329,6 +2350,7 @@ def compute_local_electric_field(
                     mesh_shape=mesh_tuple,
                     pme_order=int(pme_order),
                     coulomb_constant=coulomb_val,
+                    pme_helpers=pme_helpers,
                 )
             else:
                 recip = _pme_reciprocal_field_triclinic(
@@ -2342,6 +2364,7 @@ def compute_local_electric_field(
                     mesh_shape=mesh_tuple,
                     pme_order=int(pme_order),
                     coulomb_constant=coulomb_val,
+                    pme_helpers=pme_helpers,
                 )
             field_kj[frame_idx, p_idx, :] = direct + recip
 
