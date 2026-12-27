@@ -2,6 +2,9 @@
 
 Shortest periodic images do not depend on which vectors describe the lattice. Vectors that are
 too skewed to find them in float64 raise a ``ValueError``.
+
+With three frames, an all-positive right-handed 3×3 matrix is ambiguous.
+Pass a `Cell` for a static box or three `Cell` objects for changing lengths.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from math import ceil, sqrt
 from pathlib import Path
 from typing import Any, Literal
@@ -377,10 +381,13 @@ def _normalize_cells(
         treat_as_per_frame_lengths = False
         if arr.shape[0] == 3:
             if not is_single_frame and n_frames == 3 and np.all(arr > 0.0):
-                det = float(np.linalg.det(arr))
-                row_norms = np.linalg.norm(arr, axis=1)
-                norm_prod = float(np.prod(row_norms))
-                if det <= 0.0 or abs(det) < 0.05 * norm_prod:
+                if not np.isfinite(arr).all():
+                    raise ValueError("cell entries must be finite")
+                # Only a positive determinant permits both readings. Compute its
+                # sign exactly here so roundoff cannot turn singular lengths into a cell.
+                a, b, c, d, e, f, g, h, i = map(Fraction, arr.flat)
+                det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+                if det <= 0:
                     treat_as_per_frame_lengths = True
                 else:
                     msg = (
@@ -1111,6 +1118,10 @@ def _normalize_atom_selectors(
 
     if isinstance(selectors, (np.ndarray, mx.array)):
         arr = np.asarray(selectors)
+        if width == 1:
+            if arr.ndim != 1:
+                raise ValueError(f"{name} must be a 1D sequence of atom indices")
+            arr = arr[:, None]
         if arr.size == 0:
             if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u", "f"}:
                 raise ValueError(f"{name} must contain integer atom indices")
@@ -1136,6 +1147,8 @@ def _normalize_atom_selectors(
 
     normalized = np.empty((len(selectors), width), dtype=np.int64)
     for row_idx, row in enumerate(selectors):
+        if width == 1:
+            row = (row,)
         if isinstance(row, (str, bytes, bytearray)):
             raise ValueError(f"{name} must contain integer atom indices")
         if isinstance(row, (np.ndarray, mx.array)):
@@ -1235,6 +1248,8 @@ def _inspect_geometry_positions(
             if positions.dtype == mx.bfloat16
             else int(positions.nbytes)
         )
+        if positions.dtype == mx.bool_:
+            staged_bytes += n_frames * n_atoms * 24
         return n_frames, n_atoms, is_single, staged_bytes, is_integer
 
     if not _is_plain_sequence(positions):
@@ -1406,7 +1421,10 @@ def _peek_selector_count(
                 raise ValueError(f"{name} must contain integer atom indices")
         elif selectors.dtype == mx.bool_ or not mx.issubdtype(selectors.dtype, mx.integer):
             raise ValueError(f"{name} must contain integer atom indices")
-        if selectors.ndim != 2 or selectors.shape[1] != width:
+        if width == 1:
+            if selectors.ndim != 1:
+                raise ValueError(f"{name} must be a 1D sequence of atom indices")
+        elif selectors.ndim != 2 or selectors.shape[1] != width:
             raise ValueError(f"{name} must have shape ({shape_label}, {width})")
         return int(selectors.shape[0])
     if not isinstance(selectors, Sequence):
@@ -1451,6 +1469,15 @@ def _geometry_block_plan(
     return frame_block, sel_block, scratch_bytes
 
 
+def _geometry_validation_bytes(n_frames: int, n_atoms: int, is_integer: bool, cell: Any) -> int:
+    """Budget bounded finiteness checks and normalized periodic image geometry."""
+    size = 0 if is_integer else min(n_frames * n_atoms * 3, _GEOMETRY_FINITE_BLOCK_ELEMS)
+    if cell is not None:
+        raw_cell_bytes = int(cell.nbytes) if isinstance(cell, (np.ndarray, mx.array)) else 0
+        size += 320 * max(1, n_frames) + 1024 + raw_cell_bytes
+    return size
+
+
 def _prepare_geometry_operation(
     positions: Any,
     selectors: Any,
@@ -1488,25 +1515,11 @@ def _prepare_geometry_operation(
     )
     index_bytes = n_sel * width * 8
     output_bytes = n_frames * n_sel * 8
-    cell_bytes = 0
-    if periodic and n_sel > 0:
-        raw_cell_bytes = int(cell.nbytes) if isinstance(cell, (np.ndarray, mx.array)) else 0
-        cell_bytes = 320 * max(1, n_frames) + 1024 + raw_cell_bytes
-    finite_bytes = (
-        0
-        if is_integer or n_frames == 0 or n_atoms == 0
-        else min(n_frames * n_atoms * 3, int(_GEOMETRY_FINITE_BLOCK_ELEMS))
+    validation_bytes = _geometry_validation_bytes(
+        n_frames, n_atoms, is_integer, cell if n_sel else None
     )
-    _admission.admit(
-        additional_bytes=(
-            staged_pos_bytes
-            + index_bytes
-            + cell_bytes
-            + output_bytes
-            + finite_bytes
-            + scratch_bytes
-        )
-    )
+    workspace = staged_pos_bytes + index_bytes + validation_bytes + output_bytes + scratch_bytes
+    _admission.admit(additional_bytes=workspace)
 
     pos_3d, is_single = _materialize_geometry_positions(
         positions,
@@ -1836,6 +1849,29 @@ def compute_dihedrals(
     return out[0] if is_single else out
 
 
+def _hbond_triplets(
+    pairs: np.ndarray, acceptors: np.ndarray, chunk: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Index only participating atoms and fill the Cartesian product in bounded blocks."""
+    sites, local = np.unique(np.concatenate((pairs.ravel(), acceptors)), return_inverse=True)
+    local_pairs = local[: pairs.size].reshape(-1, 2)
+    local_acc = local[pairs.size :]
+    capacity = len(pairs) * len(acceptors)
+    triplets = np.empty((capacity, 3), dtype=np.int64)
+    used = 0
+    for start in range(0, capacity, chunk):
+        indices = np.arange(start, min(start + chunk, capacity))
+        dh = local_pairs[indices // len(acceptors)]
+        a = local_acc[indices % len(acceptors)]
+        keep = (a != dh[:, 0]) & (a != dh[:, 1])
+        end = used + np.count_nonzero(keep)
+        triplets[used:end, :2] = dh[keep]
+        triplets[used:end, 2] = a[keep]
+        used = end
+    triplets.resize((used, 3))
+    return sites, triplets
+
+
 def compute_hbonds(
     positions: Any,
     donor_hydrogen_pairs: Any,
@@ -1853,12 +1889,16 @@ def compute_hbonds(
     when the selected distance is at most ``distance_cutoff`` and the
     ``D-H...A`` angle (vertex at ``H``) is at least ``angle_cutoff_deg``.
 
+    In a periodic cell, use the shortest D-H bond and the acceptor image
+    closest to D in donor mode or H in hydrogen mode. Both the distance and
+    the angle use that same acceptor image.
+
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
             ``(n_frames, n_atoms, 3)``.
-        donor_hydrogen_pairs: Covalent ``(donor, hydrogen)`` atom index pairs
+        donor_hydrogen_pairs: Covalent ``(donor, hydrogen)`` integer atom index pairs
             with shape ``(n_dh, 2)``.
-        acceptors: 1D sequence of acceptor atom indices.
+        acceptors: 1D sequence of integer acceptor atom indices.
         cell: Optional periodic cell (orthorhombic or triclinic, static or
             per-frame). Defaults to ``None``.
         distance_cutoff: Maximum heavy-atom or hydrogen-acceptor distance in
@@ -1875,6 +1915,8 @@ def compute_hbonds(
 
     Raises:
         ValueError: If ``distance_mode``, cutoffs, or atom indices are invalid.
+        MemoryError: If the shared budget refuses the candidate table, contacts
+            or scratch space.
     """
 
     if distance_mode not in _SUPPORTED_HBOND_MODES:
@@ -1888,45 +1930,56 @@ def compute_hbonds(
         msg = "angle_cutoff_deg must lie in [0, 180]"
         raise ValueError(msg)
 
-    pos_3d, is_single = _normalize_positions(positions)
-    n_frames, n_atoms, _ = pos_3d.shape
+    n_frames, n_atoms, is_single, staged_bytes, is_integer = _inspect_geometry_positions(positions)
+    n_dh = _peek_selector_count(
+        donor_hydrogen_pairs, width=2, name="donor_hydrogen_pairs", shape_label="n_dh"
+    )
+    n_acc = _peek_selector_count(acceptors, width=1, name="acceptors", shape_label="n_acceptors")
+    # Budget before excluding self-contacts. Each candidate has three int64
+    # indices, one float64 occupancy and one boolean per frame.
+    capacity = n_dh * n_acc
+    outputs = capacity * (32 + n_frames) + 8 * n_frames
+    # Selection normalization, unique inverse indices and a single selected
+    # frame with its float64 wrapping temporaries and float32 device copy.
+    n_indices = 2 * n_dh + n_acc
+    selection = 80 * n_indices + 160 * min(n_atoms, n_indices)
+    # Include a full borderline refinement block and the 27 periodic images.
+    per_candidate = 2048 if cell is not None else 512
+    cand_chunk = max(1, min(65536, capacity, _HBOND_SCRATCH_CAP_BYTES // per_candidate))
+    scratch = min(capacity, cand_chunk) * per_candidate + (128 << 10)
+    validation = _geometry_validation_bytes(n_frames, n_atoms, is_integer, cell)
+    _admission.admit(additional_bytes=staged_bytes + validation + selection + outputs + scratch)
 
-    dh_arr = np.asarray(donor_hydrogen_pairs, dtype=np.int64)
-    if dh_arr.size == 0:
-        dh_arr = np.empty((0, 2), dtype=np.int64)
-    elif dh_arr.ndim != 2 or dh_arr.shape[1] != 2:
-        msg = "donor_hydrogen_pairs must have shape (n_dh, 2)"
-        raise ValueError(msg)
-    elif np.any(dh_arr < 0) or np.any(dh_arr >= n_atoms):
-        msg = f"donor_hydrogen_pairs indices must lie in [0, {n_atoms})"
-        raise ValueError(msg)
-    elif np.any(dh_arr[:, 0] == dh_arr[:, 1]):
+    pos_3d, _ = _materialize_geometry_positions(
+        positions, n_frames=n_frames, n_atoms=n_atoms, is_single=is_single
+    )
+    _validate_positions_finite_bounded(pos_3d)
+
+    dh_arr = _normalize_atom_selectors(
+        donor_hydrogen_pairs,
+        width=2,
+        n_atoms=n_atoms,
+        name="donor_hydrogen_pairs",
+        shape_label="n_dh",
+        item_label="donor or hydrogen",
+    )
+    if np.any(dh_arr[:, 0] == dh_arr[:, 1]):
         msg = "donor_hydrogen_pairs cannot contain self-pairs where donor equals hydrogen"
         raise ValueError(msg)
 
-    acc_arr = np.asarray(acceptors, dtype=np.int64)
-    if acc_arr.size == 0:
-        acc_arr = np.empty((0,), dtype=np.int64)
-    elif acc_arr.ndim != 1:
-        msg = "acceptors must be a 1D sequence of atom indices"
-        raise ValueError(msg)
-    elif np.any(acc_arr < 0) or np.any(acc_arr >= n_atoms):
-        msg = f"acceptor indices must lie in [0, {n_atoms})"
-        raise ValueError(msg)
+    acc_arr = _normalize_atom_selectors(
+        acceptors,
+        width=1,
+        n_atoms=n_atoms,
+        name="acceptors",
+        shape_label="n_acceptors",
+        item_label="acceptor",
+    )[:, 0]
 
     # Validate cell early even when no candidates exist.
     cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
 
-    n_dh = dh_arr.shape[0]
-    n_acc = acc_arr.shape[0]
-    if n_dh == 0 or n_acc == 0:
-        triplets = np.empty((0, 3), dtype=np.int64)
-    else:
-        d_rep = np.repeat(dh_arr[:, 0], n_acc)
-        h_rep = np.repeat(dh_arr[:, 1], n_acc)
-        a_tile = np.tile(acc_arr, n_dh)
-        valid_trip = (a_tile != d_rep) & (a_tile != h_rep)
-        triplets = np.stack((d_rep[valid_trip], h_rep[valid_trip], a_tile[valid_trip]), axis=1)
+    sites, triplets = _hbond_triplets(dh_arr, acc_arr, cand_chunk)
 
     n_cand = int(triplets.shape[0])
     if n_cand == 0:
@@ -1946,6 +1999,7 @@ def compute_hbonds(
     contacts = np.zeros((n_frames, n_cand), dtype=bool)
     dist_cut = float(distance_cutoff)
     ang_cut = float(angle_cutoff_deg)
+    donor_mode = distance_mode == "donor_acceptor"
     triclinic_offsets_mx = as_mx_array(IMAGE_OFFSETS, dtype=mx.float32)
 
     def _min_image_frame_mx(
@@ -1972,17 +2026,15 @@ def compute_hbonds(
         inv_f64: np.ndarray | None,
         is_ortho: bool,
     ) -> np.ndarray:
-        b_raw_dist = (
-            frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 0]]
-            if distance_mode == "donor_acceptor"
-            else frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
-        )
+        origin = sub_trip[:, 0 if donor_mode else 1]
+        b_raw_dist = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[origin]
         b_raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
-        b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
         if mat_f64 is not None and inv_f64 is not None:
             b_raw_dist = _minimum_image_single(b_raw_dist, mat_f64, inv_f64, is_ortho)
             b_raw_hd = _minimum_image_single(b_raw_hd, mat_f64, inv_f64, is_ortho)
-            b_raw_ha = _minimum_image_single(b_raw_ha, mat_f64, inv_f64, is_ortho)
+            b_raw_ha = b_raw_hd + b_raw_dist if donor_mode else b_raw_dist
+        else:
+            b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
         b_dist = np.linalg.norm(b_raw_dist, axis=-1)
         b_ang = np.degrees(
             np.arctan2(
@@ -1993,7 +2045,7 @@ def compute_hbonds(
         return (b_dist <= dist_cut) & (b_ang >= ang_cut)
 
     for fi in range(n_frames):
-        frame_pos_f64 = pos_3d[fi]
+        frame_pos_f64 = np.asarray(pos_3d[fi, sites], dtype=np.float64)
         use_fp64_frame = False
         if cells is not None:
             matrices, inv_matrices, ortho_flags = cells
@@ -2024,10 +2076,6 @@ def compute_hbonds(
             else:
                 frame_pos_mx = as_mx_array(centered_f64, dtype=mx.float32)
 
-        # Bound temporary scratch to <= 16 MiB, accounting for 27-shift triclinic expansion.
-        bytes_per_cand = 128 if is_ortho else 2048
-        cand_chunk = min(n_cand, max(1, min(65536, _HBOND_SCRATCH_CAP_BYTES // bytes_per_cand)))
-
         for c0 in range(0, n_cand, cand_chunk):
             c1 = min(n_cand, c0 + cand_chunk)
             sub_trip = triplets[c0:c1]
@@ -2045,16 +2093,15 @@ def compute_hbonds(
             pos_h = frame_pos_mx[h_idx]
             pos_a = frame_pos_mx[a_idx]
 
-            raw_dist = (pos_a - pos_d) if distance_mode == "donor_acceptor" else (pos_a - pos_h)
+            raw_dist = pos_a - (pos_d if donor_mode else pos_h)
             raw_hd = pos_d - pos_h
-            raw_ha = pos_a - pos_h
             if cells is not None:
                 assert mat_mx is not None and inv_mx is not None
                 disp_dist = _min_image_frame_mx(raw_dist, mat_mx, inv_mx, is_ortho)
                 vec_hd = _min_image_frame_mx(raw_hd, mat_mx, inv_mx, is_ortho)
-                vec_ha = _min_image_frame_mx(raw_ha, mat_mx, inv_mx, is_ortho)
+                vec_ha = vec_hd + disp_dist if donor_mode else disp_dist
             else:
-                disp_dist, vec_hd, vec_ha = raw_dist, raw_hd, raw_ha
+                disp_dist, vec_hd, vec_ha = raw_dist, raw_hd, pos_a - pos_h
 
             dist_mx = mx.sqrt(mx.sum(disp_dist * disp_dist, axis=-1))
             hd_r2_mx = mx.sum(vec_hd * vec_hd, axis=-1)
@@ -2086,6 +2133,10 @@ def compute_hbonds(
 
             contacts[fi, c0:c1] = chunk_contacts
 
+    # Restore caller indices without retaining a second triplet table.
+    for c0 in range(0, n_cand, cand_chunk):
+        block = triplets[c0 : c0 + cand_chunk]
+        block[:] = sites[block]
     occupancy = (
         np.mean(contacts, axis=0, dtype=np.float64)
         if n_frames > 0

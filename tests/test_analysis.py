@@ -685,6 +685,154 @@ def test_pbc_distances_angles_dihedrals_and_hbonds() -> None:
     np.testing.assert_allclose(res_ha.occupancy, [0.5, 0.0], atol=1e-12)
 
 
+def test_three_frame_cell_disambiguation_preserves_skew_and_singular_lengths() -> None:
+    matrix = np.array([[10, 1, 1], [61, 16, 7], [61, 7, 16]], dtype=np.float64)
+    points = np.array([[0.95, 0.25, 0.25], [0.05, 0.25, 0.25], [0.25, 0.25, 0.25]]) @ matrix
+    frames = np.broadcast_to(points, (3, 3, 3))
+    with pytest.raises(ValueError, match="ambiguous"):
+        compute_distances(frames, [[0, 2]], cell=matrix)
+    with pytest.raises(ValueError, match="ambiguous"):
+        compute_hbonds(frames, [[0, 1]], [2], cell=matrix)
+    with pytest.raises(ValueError, match="ambiguous"):
+        unwrap_molecules(frames, [[0, 1]], cell=matrix)
+    with pytest.raises(ValueError, match="ambiguous"):
+        compute_local_electric_field(frames, [1, 0, -1], [[0, 0, 0]], cell=matrix)
+    for cell in (Cell(matrix), np.broadcast_to(matrix, (3, 3, 3))):
+        distances = compute_distances(frames, [[0, 2]], cell=cell)
+        np.testing.assert_allclose(distances, 0.3 * np.sqrt(102))
+        result = compute_hbonds(frames, [[0, 1]], [2], cell=cell)
+        np.testing.assert_array_equal(result.counts_per_frame, [1, 1, 1])
+
+    # These lengths are exactly linearly dependent, without any repeated rows.
+    lengths = np.array([[10, 11, 12], [12, 14, 16], [14, 17, 20]], dtype=np.float64)
+    pair = np.zeros((3, 2, 3))
+    pair[:, 1, 0] = 9
+    np.testing.assert_allclose(compute_distances(pair, [[0, 1]], cell=lengths)[:, 0], [1, 3, 5])
+
+
+def _check_hbond_images() -> None:
+    # With H one unit right of D, the first acceptor is either 3.25 to the
+    # left (angle 0) or 4.75 to the right (angle 180). Neither is a donor contact.
+    xyz = np.ones((5, 3))
+    xyz[:, 0] = [7.5, 0.5, 4.25, 2.75, 2.75 + 1e-8]
+    images = np.array([[0, 1, 0], [-2, 1, 1], [1, -2, 0], [0, 0, -1], [2, -1, 1]])
+    for tilt in (0, 1, 41):
+        box = np.array([[8, 0, 0], [tilt, 10, 0], [0, 0, 10]], dtype=np.float64)
+        frames = np.stack([xyz, xyz + images @ box])
+        for mode, cutoff, expected in (
+            ("donor_acceptor", 3.5, [False, True, True]),
+            ("donor_acceptor", 3.25, [False, True, False]),
+            ("hydrogen_acceptor", 3.75, [True, True, True]),
+        ):
+            result = compute_hbonds(
+                frames, [[0, 1]], [2, 3, 4], cell=box, distance_mode=mode, distance_cutoff=cutoff
+            )
+            np.testing.assert_array_equal(result.contacts, [expected, expected])
+            np.testing.assert_array_equal(result.counts_per_frame, [sum(expected)] * 2)
+
+
+def test_hbond_distance_and_angle_use_the_same_acceptor_image() -> None:
+    _check_hbond_images()
+
+
+@pytest.mark.gpu
+def test_hbond_images_on_metal(monkeypatch) -> None:
+    import mlx.core as mx
+
+    from tests.helpers.metal import metal_device
+
+    real_eval = mx.eval
+    samples = []
+
+    def observe(*arrays):
+        real_eval(*arrays)
+        if len(arrays) == 2 and arrays[0].shape == (3,) and arrays[1].shape == ():
+            assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+            samples.append((bool(arrays[1].item()), mx.get_active_memory() + mx.get_cache_memory()))
+
+    with metal_device(monkeypatch):
+        previous = mx.set_cache_limit(8 << 20)
+        try:
+            monkeypatch.setattr(mx, "eval", observe)
+            _check_hbond_images()
+        finally:
+            mx.set_cache_limit(previous)
+        assert mx.set_cache_limit(previous) == previous
+    assert len(samples) == 18
+    assert sum(refine for refine, _ in samples) == 12
+    assert max(size for _, size in samples) > 0
+    print(f"Metal batches={len(samples)}, max active+cache={max(s for _, s in samples)} bytes")
+
+
+def test_hbond_validates_selectors_before_casting_and_excludes_self() -> None:
+    import mlx.core as mx
+
+    pos = np.array([[0, 0, 0], [1, 0, 0], [3, 0, 0]], dtype=np.float32)
+    for bad in (True, 0.5, "0", np.bool_(False)):
+        for pairs, acceptors in (([[bad, 1]], [2]), ([[0, bad]], [2]), ([[0, 1]], [bad])):
+            with pytest.raises(ValueError, match="integer"):
+                compute_hbonds(pos, pairs, acceptors)
+    for bad in (np.array([2.0]), np.array([True]), np.array([[2]]), [2**64], [-1]):
+        with pytest.raises(ValueError, match="acceptor"):
+            compute_hbonds(pos, [[0, 1]], bad)
+    for pairs, acceptors in (([], [2]), ([[0, 1]], []), ([[0, 1]], [0, 1])):
+        result = compute_hbonds(pos, pairs, acceptors)
+        assert result.triplets.shape == (0, 3) and result.contacts.shape == (1, 0)
+    for source in (pos.tolist(), mx.array(pos)):
+        result = compute_hbonds(source, mx.array([[0, 1]]), mx.array([2]))
+        assert result.contacts.tolist() == [[True]]
+    empty = compute_hbonds(np.empty((0, 3, 3)), [[0, 1]], [2])
+    assert empty.contacts.shape == (0, 1) and empty.occupancy.tolist() == [0.0]
+
+
+def test_hbond_admits_once_before_staging_and_only_promotes_selected_atoms(monkeypatch) -> None:
+    import mlx_atomistic.analysis as analysis
+    from mlx_atomistic import _admission
+
+    frames = np.zeros((3, 17, 3), dtype=np.float32)
+    frames[:, [8, 5, 2, 3, 10], 0] = [0, 1, 6, 5, 3]
+    pairs, acceptors = [[8, 5], [2, 3]], [2, 3, 8, 5, 10]
+
+    def deny(**kwargs):
+        raise MemoryError("denied")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("read coordinates or constructed candidates before admission")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_admission, "admit", deny)
+        patch.setattr(analysis, "_materialize_geometry_positions", forbidden)
+        patch.setattr(analysis, "_hbond_triplets", forbidden)
+        with pytest.raises(MemoryError, match="denied"):
+            compute_hbonds(frames, pairs, acceptors)
+
+    requests, staged_shapes = [], []
+    admit = _admission.admit
+
+    def record(*, additional_bytes):
+        requests.append(additional_bytes)
+        return admit(additional_bytes=additional_bytes)
+
+    def stage(array, **kwargs):
+        staged_shapes.append(array.shape)
+        return as_mx_array(array, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", record)
+    monkeypatch.setattr(analysis, "as_mx_array", stage)
+    monkeypatch.setattr(analysis, "_HBOND_SCRATCH_CAP_BYTES", 512)
+    monkeypatch.setattr(analysis, "_normalize_positions", forbidden)
+    result = compute_hbonds(frames, pairs, acceptors)
+    assert len(requests) == 1 and requests[0] >= result.contacts.nbytes + result.triplets.nbytes
+    assert staged_shapes.count((5, 3)) == 3 and (17, 3) not in staged_shapes
+    assert result.triplets.tolist() == [
+        [8, 5, 2], [8, 5, 3], [8, 5, 10], [2, 3, 8], [2, 3, 5], [2, 3, 10],
+    ]
+    np.testing.assert_array_equal(result.counts_per_frame, [2, 2, 2])
+    frames[-1, -1, 2] = np.nan
+    with pytest.raises(ValueError, match="positions must be finite"):
+        compute_hbonds(frames, pairs, acceptors)
+
+
 def test_electric_field_unit_conversion_projection_and_stark_shift() -> None:
     # Exact SI 2019 identity: 1 eV / (A * e) == 96.48533212331002 kJ / (mol * A * e) == 100 MV/cm.
     np.testing.assert_allclose(
