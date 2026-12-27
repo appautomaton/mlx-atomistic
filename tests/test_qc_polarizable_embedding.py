@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import mlx.core as mx
 import numpy as np
@@ -511,6 +512,119 @@ def test_state_specific_s0_to_s1_reaction_field_shift() -> None:
         system, basis, polarizable_field=zero_field, rhf_config=rhf_cfg
     )
     assert compute_state_specific_polarization_shift(pol_zero, delta_d) == 0.0
+
+
+# Water between four sites, one without a polarizability. All values are in atomic units.
+_SITES = PolarizableSiteField(
+    np.array([[0.14, 5.10, 0.31], [1.40, 6.15, -0.27], [-4.40, -1.85, 2.20], [3.18, -1.20, 4.68]]),
+    np.array([-0.75, 0.30, 0.15, 0.30]),
+    np.array([8.2, 4.1, 0.0, 6.4]),
+    exclusion_groups=np.array([0, 0, 1, 2]),
+)
+
+
+def _bent_water(sites: PolarizableSiteField, **config):
+    system = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [-1.381, 0.122, 1.106], [1.442, -0.069, 1.143]],
+        unit="bohr",
+    )
+    options = {"backend": "cpu", "energy_tol": 1e-12, "density_tol": 1e-10, "grad_tol": 1e-10}
+    return run_polarizable_ri_rhf(
+        system,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        polarizable_field=sites,
+        rhf_config=RHFConfig(**(options | config)),
+        dipole_tol=1e-13,
+    )
+
+
+def _polarization_energy(sites: PolarizableSiteField, fields: np.ndarray) -> float:
+    """Return -E A^-1 E / 2, with the response matrix written out pair by pair."""
+
+    active = np.flatnonzero(sites.polarizabilities_bohr3 > 0.0)
+    alpha = sites.polarizabilities_bohr3[active]
+    matrix = np.kron(np.diag(1.0 / alpha), np.eye(3))
+    for i, j in ((i, j) for i in range(len(active)) for j in range(len(active)) if i != j):
+        gap = sites.positions_bohr[active[i]] - sites.positions_bohr[active[j]]
+        distance = np.linalg.norm(gap)
+        v = sites.thole_damping * distance**3 / math.sqrt(alpha[i] * alpha[j])
+        tensor = 3.0 * (1.0 - (1.0 + v) * math.exp(-v)) * np.outer(gap, gap) / distance**5
+        tensor -= (1.0 - math.exp(-v)) * np.eye(3) / distance**3
+        matrix[3 * i : 3 * i + 3, 3 * j : 3 * j + 3] = -tensor
+    values = fields[active].ravel()
+    return -0.5 * float(values @ np.linalg.solve(matrix, values))
+
+
+def test_shift_needs_the_converged_state_and_its_site_model(monkeypatch) -> None:
+    result = _bent_water(_SITES)
+    # Move one electron from the highest occupied to the lowest empty orbital.
+    donor, acceptor = result.rhf.mo_coefficients[:, 4:6].T
+    delta = np.outer(acceptor, acceptor) - np.outer(donor, donor)
+    change = np.einsum("maij,ij->ma", result.electric_field_integrals, delta)
+    expected = _polarization_energy(_SITES, result.total_field_au + change) - _polarization_energy(
+        _SITES, result.total_field_au
+    )
+    full = compute_state_specific_polarization_shift(
+        result, delta, include_frozen_ground_shift=True
+    )
+    assert full == pytest.approx(expected, abs=1e-12)
+    legacy = replace(result, site_model_fingerprint=None)
+    assert (
+        compute_state_specific_polarization_shift(legacy, delta, include_frozen_ground_shift=True)
+        == full
+    )
+
+    # One step leaves dipoles that do not belong to the density. The number would be wrong.
+    early = _bent_water(_SITES, max_iterations=1)
+    assert not early.converged and not early.rhf.converged
+    reorganization = compute_state_specific_polarization_shift(result, delta)
+    stale = reorganization - float(np.sum(early.induced_dipoles_au * change))
+    assert abs(stale - expected) > 1e-3
+
+    for name in ("_as_real_f64_contiguous", "_PolarizableDipoleSolver"):
+        monkeypatch.setattr(_pe_mod, name, lambda *_, **__: pytest.fail("work on a bad state"))
+    plain = replace(result.rhf, polarizable=False)
+    stiffer = replace(_SITES, polarizabilities_bohr3=1.01 * _SITES.polarizabilities_bohr3)
+    edits = {
+        "converged coupled reference": (
+            early,
+            replace(result, converged=False),
+            replace(result, rhf=replace(result.rhf, converged=False)),
+            replace(early, converged=True),
+        ),
+        "come from the coupled calculation": (replace(result, rhf=plain),),
+        "different total energies": (replace(result, total_energy=result.total_energy + 1e-9),),
+        "not the site model": (
+            replace(result, polarizable_field=stiffer),
+            replace(result, polarizable_field=replace(_SITES, thole_damping=0.4)),
+            replace(result, polarizable_field=replace(_SITES, exclusion_groups=None)),
+            replace(result, polarizable_field=replace(_SITES, charges=2.0 * _SITES.charges)),
+            # An older result still knows its permanent charges.
+            replace(legacy, polarizable_field=replace(_SITES, charges=2.0 * _SITES.charges)),
+        ),
+    }
+    for message, results in edits.items():
+        for edited in results:
+            for frozen in (False, True):
+                with pytest.raises(ValueError, match=message):
+                    compute_state_specific_polarization_shift(
+                        edited, delta, include_frozen_ground_shift=frozen
+                    )
+
+
+def test_state_without_a_field_or_a_response_is_still_checked() -> None:
+    # Without a response all dipoles are zero, so they cannot reveal another polarizability.
+    quiet = PolarizableSiteField(_SITES.positions_bohr, np.zeros(4), np.zeros(4))
+    result = _bent_water(quiet)
+    delta = np.zeros_like(result.rhf.density_matrix)
+    assert compute_state_specific_polarization_shift(result, delta) == 0.0
+    softer = replace(quiet, polarizabilities_bohr3=np.ones(4))
+    with pytest.raises(ValueError, match="not the site model"):
+        compute_state_specific_polarization_shift(replace(result, polarizable_field=softer), delta)
+    with pytest.raises(ValueError, match="converged coupled reference"):
+        compute_state_specific_polarization_shift(_bent_water(quiet, max_iterations=1), delta)
 
 
 def test_large_site_matrix_free_tiled_pcg_and_validation_guards() -> None:
