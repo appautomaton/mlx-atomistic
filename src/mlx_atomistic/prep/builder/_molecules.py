@@ -397,17 +397,30 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
 
     if "V3000" in counts_line.upper():
         return _parse_sdf_v3000(lines, path, mol_name, total_charge=total_charge, spin=spin)
+    return _parse_sdf_v2000(lines, path, mol_name, total_charge=total_charge, spin=spin)
 
+
+def _parse_sdf_v2000(
+    lines: Sequence[str],
+    path: Path | None,
+    mol_name: str,
+    *,
+    total_charge: int | None,
+    spin: int,
+) -> MoleculeInput:
+    # Text that was never in a file has no path.
+    source = "the V2000 record" if path is None else str(path)
+    counts_line = lines[3]
     # V2000 fixed-width counts line (3-char atom count, 3-char bond count).
     try:
         n_atoms = int(counts_line[0:3].strip())
         n_bonds = int(counts_line[3:6].strip())
     except ValueError as exc:
-        msg = f"malformed V2000 counts line in {path}: {counts_line!r}"
+        msg = f"malformed V2000 counts line in {source}: {counts_line!r}"
         raise ValueError(msg) from exc
 
     if len(lines) < 4 + n_atoms + n_bonds:
-        msg = f"truncated V2000 CTAB in {path}"
+        msg = f"truncated V2000 CTAB in {source}"
         raise ValueError(msg)
 
     symbols: list[str] = []
@@ -419,7 +432,7 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
         y = float(line[10:20].strip())
         z = float(line[20:30].strip())
         sym_raw = line[31:34].strip() if len(line) >= 34 else line.split()[3]
-        sym = _strict_element_symbol(sym_raw, context=str(path))
+        sym = _strict_element_symbol(sym_raw, context=source)
         chg_code = 0
         if len(line) >= 39 and line[36:39].strip():
             try:
@@ -441,7 +454,7 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
             msg = f"V2000 bond indices ({a1 + 1}, {a2 + 1}) out of range for {n_atoms} atoms"
             raise ValueError(msg)
         btype = int(line[6:9].strip())
-        order = _mdl_bond_order(btype, context=str(path))
+        order = _mdl_bond_order(btype, context=source)
         bonds.append((min(a1, a2), max(a1, a2)))
         orders.append(order)
 
@@ -456,7 +469,7 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
             if toks:
                 count = int(toks[0])
                 if len(toks) < 1 + 2 * count:
-                    msg = f"truncated M  CHG record in {path}: {line!r}"
+                    msg = f"truncated M  CHG record in {source}: {line!r}"
                     raise ValueError(msg)
                 for pair_idx in range(count):
                     a_idx = int(toks[1 + 2 * pair_idx]) - 1
@@ -476,7 +489,7 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
         total_charge=parsed_charge if total_charge is None else int(total_charge),
         spin=spin,
         name=mol_name,
-        source_path=str(path),
+        source_path=None if path is None else source,
         strict_elements=True,
     )
 
@@ -687,6 +700,11 @@ def prepare_molecule_from_file(
     spin: int = 0,
 ) -> MoleculeInput:
     """Import a small molecule or general structure from XYZ, SDF, MOL, MOL2, PDB, or mmCIF.
+
+    The result describes a geometry with a net charge. It does not say which atom
+    carries a charge or how a stereo bond points, so it cannot tell such molecules
+    apart. Use `read_molfile_record` when that matters. An SDF file with several
+    records gives only the first one.
 
     Args:
         path: Path to a ``.xyz``, ``.sdf``, ``.mol``, ``.mol2``, ``.pdb``,

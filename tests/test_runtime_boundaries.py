@@ -498,6 +498,33 @@ assert not hasattr(builder, "prepare_everything")
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_reading_a_molfile_record_loads_no_solver_model_or_chemistry_package():
+    code = """
+import sys
+from mlx_atomistic.prep import read_molfile_record
+
+counts = "  1  0  0  0  0  0  0  0  0  0999 V2000"
+atom = "    0.0000    0.0000    0.0000 He  0  0"
+record = read_molfile_record("\\n".join(["helium", "", "", counts, atom, "M  END"]))
+assert record.comparison_key()
+unwanted = (
+    "mlx_atomistic.qc", "mlx_atomistic.dft", "mlx_atomistic.mlip", "mlx_atomistic.pet",
+    "mlx_atomistic.tensornet2", "mlx_atomistic._bioemu2", "rdkit", "gemmi",
+)
+loaded = [name for name in sys.modules if name.startswith(unwanted)]
+assert loaded == [], loaded
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_legacy_prep_import_is_removed():
     code = """
 import importlib.util

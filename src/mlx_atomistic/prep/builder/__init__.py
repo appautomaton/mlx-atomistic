@@ -11,6 +11,11 @@ from mlx_atomistic.prep.builder._molecules import (
     prepare_molecule_from_file,
     prepare_molecule_from_smiles,
 )
+from mlx_atomistic.prep.builder._molfile import (
+    MolfileBond,
+    MolfileRecord,
+    read_molfile_record,
+)
 from mlx_atomistic.prep.builder._protonation import add_hydrogens
 from mlx_atomistic.prep.builder._solvate import solvate_and_ionize
 from mlx_atomistic.prep.builder._structure import (
@@ -65,6 +70,8 @@ __all__ = [
     "MissingAtomsReport",
     "MissingLoop",
     "MoleculeInput",
+    "MolfileBond",
+    "MolfileRecord",
     "Residue",
     "Structure",
     "XMLForceField",
@@ -76,6 +83,7 @@ __all__ = [
     "prepare_molecule_from_file",
     "prepare_molecule_from_smiles",
     "prepare_pdb",
+    "read_molfile_record",
     "resolve_ff_xml_path",
     "solvate_and_ionize",
     "write_bioemu2_pdb",
