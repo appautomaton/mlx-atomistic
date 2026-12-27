@@ -414,55 +414,6 @@ def _iter_distance_blocks(
             yield c_start, c_stop, p_start, p_stop, distances
 
 
-def _flush_contact_block(
-    *,
-    active_c_start: int,
-    block_hits: list[dict[int, tuple[float, int, int, int]]],
-    block_atom_totals: list[int],
-    unique_groups: list[Hashable],
-    offsets: np.ndarray,
-    center_group_counts: np.ndarray,
-    center_atom_counts: np.ndarray,
-    out_group_ids: list[Hashable],
-    out_distances: array,
-    out_partner_idx: array,
-    out_group_atoms: array,
-    out_cap: int,
-    block_pairs: int,
-) -> int:
-    if active_c_start < 0:
-        return out_cap
-    new_entries = sum(len(hits) for hits in block_hits)
-    max_center_hits = max((len(hits) for hits in block_hits), default=0)
-    needed_out = len(out_group_ids) + new_entries
-    if needed_out > out_cap:
-        next_out_cap = out_cap
-        while next_out_cap < needed_out:
-            next_out_cap *= 2
-        # Reserve full unallocated output growth plus sort scratch relative to resident.
-        _admission.admit(
-            additional_bytes=_OUT_ENTRY_BYTES * (next_out_cap - len(out_group_ids))
-            + 32 * max_center_hits
-            + 64 * block_pairs
-        )
-        out_cap = next_out_cap
-
-    for local_c, hits in enumerate(block_hits):
-        c_idx = active_c_start + local_c
-        center_atom_counts[c_idx] = block_atom_totals[local_c]
-        center_group_counts[c_idx] = len(hits)
-        if hits:
-            # Strict total order on (nearest_distance, nearest_partner_index).
-            for dist, atom_id, atom_count, code in sorted(hits.values()):
-                out_group_ids.append(unique_groups[code])
-                out_distances.append(dist)
-                out_partner_idx.append(atom_id)
-                out_group_atoms.append(atom_count)
-            hits.clear()
-        offsets[c_idx + 1] = len(out_group_ids)
-    return out_cap
-
-
 def nearest_group_contacts(
     positions: Any,
     *,
@@ -542,14 +493,16 @@ def nearest_group_contacts(
         n_centers * n_partners,
         _BLOCK_PAIRS_TRICLINIC if is_triclinic else _BLOCK_PAIRS_ORTHO,
     )
+    block_scratch_bytes = 64 * block_pairs + (
+        _TRICLINIC_BYTES_PER_PAIR * block_pairs if is_triclinic else 0
+    )
     init_block_cap = max(512, min(n_centers * n_partners, 2_048))
     init_out_cap = max(1_024, 8 * n_centers)
     workspace_bytes = (
         24 * (n_centers + n_partners)
         + 32 * n_centers
         + 128 * n_partners
-        + 64 * block_pairs
-        + (_TRICLINIC_BYTES_PER_PAIR * block_pairs if is_triclinic else 0)
+        + block_scratch_bytes
         + _BLOCK_ENTRY_BYTES * init_block_cap
         + _OUT_ENTRY_BYTES * init_out_cap
         + 65_536
@@ -585,10 +538,7 @@ def nearest_group_contacts(
     block_atom_totals: list[int] = []
     block_cap = init_block_cap
     live_block_entries = 0
-    active_c_start = -1
-    active_c_stop = -1
-
-    for c_start, c_stop, p_start, _p_stop, distances in _iter_distance_blocks(
+    for c_start, c_stop, p_start, p_stop, distances in _iter_distance_blocks(
         center_pos,
         partner_pos,
         cell_ctx=cell_ctx,
@@ -596,30 +546,13 @@ def nearest_group_contacts(
         partner_atoms=partner_idx,
         exclude_self=has_overlap,
     ):
-        if c_start != active_c_start:
-            out_cap = _flush_contact_block(
-                active_c_start=active_c_start,
-                block_hits=block_hits,
-                block_atom_totals=block_atom_totals,
-                unique_groups=unique_groups,
-                offsets=offsets,
-                center_group_counts=center_group_counts,
-                center_atom_counts=center_atom_counts,
-                out_group_ids=out_group_ids,
-                out_distances=out_distances,
-                out_partner_idx=out_partner_idx,
-                out_group_atoms=out_group_atoms,
-                out_cap=out_cap,
-                block_pairs=block_pairs,
-            )
-            active_c_start = c_start
-            active_c_stop = c_stop
-            block_size = active_c_stop - active_c_start
+        block_size = c_stop - c_start
+        if p_start == 0:
             block_hits = [{} for _ in range(block_size)]
             block_atom_totals = [0] * block_size
             live_block_entries = 0
 
-        for lc in range(active_c_stop - active_c_start):
+        for lc in range(block_size):
             row = distances[lc]
             hit_p = np.flatnonzero(row <= cutoff_val)
             n_hits = int(hit_p.size)
@@ -635,7 +568,7 @@ def nearest_group_contacts(
                     next_cap *= 2
                 _admission.admit(
                     additional_bytes=_BLOCK_ENTRY_BYTES * (next_cap - live_block_entries)
-                    + 64 * block_pairs
+                    + block_scratch_bytes
                 )
                 block_cap = next_cap
             for pos_i in range(n_hits):
@@ -654,22 +587,39 @@ def nearest_group_contacts(
                         hits_dict[code] = (dist, atom_id, p_count + 1, code)
                     else:
                         hits_dict[code] = (p_dist, p_atom, p_count + 1, code)
+        del row, distances
 
-    out_cap = _flush_contact_block(
-        active_c_start=active_c_start,
-        block_hits=block_hits,
-        block_atom_totals=block_atom_totals,
-        unique_groups=unique_groups,
-        offsets=offsets,
-        center_group_counts=center_group_counts,
-        center_atom_counts=center_atom_counts,
-        out_group_ids=out_group_ids,
-        out_distances=out_distances,
-        out_partner_idx=out_partner_idx,
-        out_group_atoms=out_group_atoms,
-        out_cap=out_cap,
-        block_pairs=block_pairs,
-    )
+        if p_stop == n_partners:
+            new_entries = sum(len(hits) for hits in block_hits)
+            max_center_hits = max((len(hits) for hits in block_hits), default=0)
+            needed_out = len(out_group_ids) + new_entries
+            if needed_out > out_cap:
+                next_out_cap = out_cap
+                while next_out_cap < needed_out:
+                    next_out_cap *= 2
+                # Reserve full unallocated output growth plus sort and block scratch.
+                _admission.admit(
+                    additional_bytes=_OUT_ENTRY_BYTES * (next_out_cap - len(out_group_ids))
+                    + 32 * max_center_hits
+                    + block_scratch_bytes
+                )
+                out_cap = next_out_cap
+
+            for local_c, hits in enumerate(block_hits):
+                c_idx = c_start + local_c
+                center_atom_counts[c_idx] = block_atom_totals[local_c]
+                center_group_counts[c_idx] = len(hits)
+                if hits:
+                    # Strict total order on (nearest_distance, nearest_partner_index).
+                    for dist, atom_id, atom_count, code in sorted(hits.values()):
+                        out_group_ids.append(unique_groups[code])
+                        out_distances.append(dist)
+                        out_partner_idx.append(atom_id)
+                        out_group_atoms.append(atom_count)
+                    hits.clear()
+                offsets[c_idx + 1] = len(out_group_ids)
+            block_hits.clear()
+
     del block_hits, center_pos, partner_pos, partner_codes
 
     n_out = len(out_group_ids)
@@ -821,12 +771,13 @@ def radial_distribution_function(
 
     center_arr, n_centers, max_center = _inspect_indices(centers, "centers")
     partner_arr, n_partners, max_partner = _inspect_indices(partners, "partners")
-    if (
-        center_arr is not None
-        and partner_arr is not None
-        and np.intersect1d(center_arr, partner_arr).size > 0
-    ):
-        raise ValueError("centers and partners must be disjoint for radial_distribution_function")
+    disjoint_checked = False
+    if center_arr is not None and partner_arr is not None:
+        if np.intersect1d(center_arr, partner_arr).size > 0:
+            raise ValueError(
+                "centers and partners must be disjoint for radial_distribution_function"
+            )
+        disjoint_checked = True
 
     n_edges = _inspect_bin_edges(bin_edges)
     n_bins = n_edges - 1
@@ -852,8 +803,7 @@ def radial_distribution_function(
         _BLOCK_PAIRS_TRICLINIC if is_triclinic else _BLOCK_PAIRS_ORTHO,
     )
     workspace_bytes = (
-        24 * (n_centers + n_partners)
-        + 24 * (n_centers + n_partners)
+        48 * (n_centers + n_partners)
         + 64 * block_pairs
         + (_TRICLINIC_BYTES_PER_PAIR * block_pairs if is_triclinic else 0)
         + 48 * n_bins
@@ -865,7 +815,7 @@ def radial_distribution_function(
         edges = _materialize_bin_edges(bin_edges, max_valid_radius=cell_ctx.max_valid_radius)
     center_idx = _materialize_range(centers) if center_arr is None else center_arr
     partner_idx = _materialize_range(partners) if partner_arr is None else partner_arr
-    if np.intersect1d(center_idx, partner_idx).size > 0:
+    if not disjoint_checked and np.intersect1d(center_idx, partner_idx).size > 0:
         raise ValueError("centers and partners must be disjoint for radial_distribution_function")
 
     counts = np.zeros(n_bins, dtype=np.int64)
