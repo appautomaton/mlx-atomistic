@@ -4,9 +4,13 @@ Periodic PBE/GTH calculations use separate spin-up and spin-down densities
 in a shared self-consistent field (SCF) solver. The calculation can constrain
 the total magnetic moment or use a common Fermi level.
 
-The solver provides collinear forces. Non-collinear magnetism, spin-orbit
-coupling, constrained local moments, DFT+U and magnetic stress are outside
-the scope of this calculation.
+The solver provides collinear forces. Scalar norm-conserving UPF inputs with
+`PP_NLCC` nonlinear core correction are also supported on CPU for
+`fixed_magnetization` fixed-occupation SCF and analytic fixed-cell forces,
+keeping Metal, unconstrained spin, smearing, pause continuation, checkpoints,
+bands, stress, optimization, phonons and session adapters closed. Non-collinear
+magnetism, spin-orbit coupling, constrained local moments, DFT+U and magnetic
+stress are outside the scope of this calculation.
 
 ## Public Contract
 

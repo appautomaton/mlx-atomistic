@@ -47,16 +47,20 @@ that format-neutral runtime boundary.
 
 The periodic boundary is fail-closed. Non-NLCC scalar norm-conserving UPF
 inputs without ultrasoft augmentation, PAW or spin-orbit terms run through
-the full periodic surface, including checkpoints. Scalar norm-conserving UPF
-inputs with valid `PP_NLCC` nonlinear core correction are supported on one
-restricted route: spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF (including same-process pause
-continuation via `pause_after_iteration` and `continue_from`), frozen-density
-bands, analytic fixed-cell forces and analytic or finite-difference stress run
-on CPU or Metal (with host float64 core preprocessing, radial splines, Ewald
-terms and force contractions, plus double-float compensated stress grid
-reductions on Metal). Geometry and cell optimization, point-group-reduced
-meshes, and durable checkpoints remain closed for NLCC inputs. Parsing an unsupported
+the full periodic surface, including checkpoints. Scalar norm-conserving UPF inputs with valid `PP_NLCC` nonlinear core
+correction are supported on two restricted routes. Spin-unpolarized
+fixed-occupation `ProductionPBEExchangeCorrelation` SCF (including same-process
+pause continuation via `pause_after_iteration` and `continue_from`),
+frozen-density bands, analytic fixed-cell forces and analytic or
+finite-difference stress run on CPU or Metal (with host float64 core
+preprocessing, radial splines, Ewald terms and force contractions, plus
+double-float compensated stress grid reductions on Metal). Collinear
+`fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
+runs CPU `run_periodic_scf` and `periodic_scf_forces` only, keeping Metal,
+unconstrained spin, pause continuation, durable checkpoints, bands, stress,
+optimization, phonons and session adapters closed. Geometry and cell
+optimization, point-group-reduced meshes, and durable checkpoints remain closed
+for all NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
 or routes before large allocations.
 
