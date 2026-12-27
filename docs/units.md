@@ -106,11 +106,17 @@ same trajectory without changing global random state.
 ## Diagnostic Summaries
 
 `mlx_atomistic.diagnostics.summarize_md_result()` converts an MD result into a
-small dictionary of Python scalars for notebooks and CLI output. It reports
-initial/final/mean temperature, total-energy drift, and neighbor-list pair/rebuild
-counts when those fields are present. It also reports per-term potential-energy
-summaries when energy decomposition is available. For NVT results it reports
-target temperature and final/mean temperature error.
+small dictionary of Python scalars for notebooks and CLI output. It resolves
+elapsed steps and times from retained step metadata, preserving nonzero resumed
+starting steps and sparse diagnostic strides. It reports initial, final, and
+mean temperature, total-energy drift, finiteness, and neighbor-list pair and
+rebuild counts when those fields are present, along with per-term potential
+energy summaries when energy decomposition is available. For NVT and NPT
+results it also reports target temperature, temperature errors, and target
+pressure when present. When initial or full diagnostic history is not retained,
+unavailable quantities such as `steps`, `initial_total_energy`,
+`mean_temperature`, and `max_energy_drift` are returned as `None` instead of
+being invented as zero or an unverified trajectory length.
 
 When distance constraints are active, NVE/NVT results also include dense
 `constraint_max_error` diagnostics in the same reduced length unit as positions.
