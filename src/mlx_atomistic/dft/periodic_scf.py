@@ -112,7 +112,10 @@ def run_periodic_scf(
             same-process pause continuation via ``pause_after_iteration`` and
             ``continue_from``, while excluding point-group-reduced k-point
             meshes and durable checkpoints.
-        cutoff_hartree: Kinetic cutoff in Hartree.
+        cutoff_hartree: Kinetic cutoff in Hartree. When not transporting an
+            explicit integer-G basis, ``system.grid`` must represent the full
+            wavefunction sphere ``0.5 |G + k|^2 <= cutoff_hartree`` for every
+            k-point without clipping.
         kpoint_mesh: Weighted reduced-coordinate k-point mesh.
         n_bands: Number of computed bands. Fixed occupations default to half
             the electron count. Smearing requires enough additional bands to
