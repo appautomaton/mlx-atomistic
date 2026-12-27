@@ -67,6 +67,9 @@ def _compact_davidson_bytes(
     max_transient_bytes: int,
 ) -> int:
     """Estimate paired compact states, Ritz work and one physical Hpsi batch."""
+    # Every caller has loaded the planner. Lighter users of this module have not.
+    from mlx_atomistic.dft._periodic_davidson_planner import _finite_lane_capacity
+
     subspaces = tuple(min(max_subspace_size, active) for active in active_counts)
     complex64 = 8
     # V and H(V) persist per lane. Trial, Ritz and residual stacks add a few
@@ -76,8 +79,9 @@ def _compact_davidson_bytes(
         for active, width in zip(active_counts, subspaces, strict=True)
     )
     # Match the compact planner's grid buffers and padded coefficient work.
-    # The scheduler splits larger submissions, so count one bounded batch.
-    lanes = min(batch_cap, len(active_counts))
+    # The scheduler pads a batch to its lane bucket and splits larger submissions,
+    # so count one bounded batch at its padded width.
+    lanes = _finite_lane_capacity(min(batch_cap, len(active_counts)), batch_cap)
     width = max(subspaces)
     active = min(grid_size, ceil(4 * max(active_counts) / 3))
     fft = lanes * (4 * width * grid_size + 6 * width * active + active) * complex64
