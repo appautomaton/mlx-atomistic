@@ -15,6 +15,7 @@ from mlx_atomistic.dft import (
     PeriodicDFTSystem,
     PeriodicFrozenDensity,
     PeriodicSCFConfig,
+    PlaneWaveBasis,
     PseudopotentialData,
     PseudopotentialFormat,
     RuntimeObserver,
@@ -23,6 +24,7 @@ from mlx_atomistic.dft import (
     run_periodic_scf,
     unfold_periodic_band_structure,
 )
+from mlx_atomistic.dft import _periodic_band as band
 
 
 def _hydrogen_gth() -> PseudopotentialData:
@@ -268,6 +270,57 @@ def test_periodic_band_batched_waves_and_warm_start_match_serial_oracle(
         np.asarray(serial_eigenvalues, dtype=np.float64),
         atol=1.0e-6,
     )
+
+
+def test_warm_start_keeps_the_first_of_two_equidistant_states(monkeypatch, converged_gamma_scf):
+    system, _ = converged_gamma_scf
+
+    def basis_at(x):
+        return PlaneWaveBasis.from_reduced_kpoint(system.grid, 2.5, (x, 0.0, 0.0))
+
+    def start(x, previous):
+        point = KPoint((x, 0.0, 0.0), coordinate_system="reduced")
+        return band._warm_start_trial_state(
+            point, basis_at(x), previous, solved_bands=2, max_subspace_size=8
+        )
+
+    states = [
+        (np.array([x, 0.0, 0.0]), band._initial_coefficients(basis_at(x), 2)) for x in (0.0, 0.1)
+    ]
+    used = []
+    remap = band._remap_initial_coefficients
+    monkeypatch.setattr(
+        band, "_remap_initial_coefficients", lambda *args: used.append(args[0]) or remap(*args)
+    )
+    monkeypatch.setattr(
+        type(states[0][1]), "__eq__", lambda *_args: pytest.fail("compared two states")
+    )
+    for previous in (states, states[::-1]):
+        used.clear()
+        start(0.05, previous)
+        assert [state is previous[0][1] for state in used] == [True]
+    # Both states are equally far from this point, and too far to help.
+    used.clear()
+    states[1] = (np.array([0.8, 0.0, 0.0]), states[1][1])
+    distant = start(0.4, states)
+    assert used == []
+    np.testing.assert_array_equal(
+        distant.values, band._initial_coefficients(basis_at(0.4), 2).values
+    )
+
+
+def test_a_band_path_may_reach_a_point_halfway_between_two_solved_points(converged_gamma_scf):
+    system, scf = converged_gamma_scf
+    # The ninth point starts the second group, and it ties with the first two.
+    path, single = (
+        BandPath([KPoint((x, 0.0, 0.0), coordinate_system="reduced") for x in values])
+        for values in ((0.0, 0.1, 0.2, 0.3, 0.4, 0.5, -0.4, -0.3, 0.05), (0.05,))
+    )
+    bands, reference = (
+        run_periodic_band_structure(system, scf, points, n_bands=1, config=_solver_config())
+        for points in (path, single)
+    )
+    np.testing.assert_allclose(bands.eigenvalues[-1], reference.eigenvalues[0], atol=2.0e-6)
 
 
 def test_periodic_guard_bands_are_solved_but_not_published(converged_gamma_scf):
