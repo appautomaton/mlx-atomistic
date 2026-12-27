@@ -11,6 +11,7 @@ import mlx.core as mx
 from mlx_atomistic.dft._compact import (
     _DEFAULT_COMPACT_BATCH_POLICY,
     _CompactBatch,
+    _CompactBatchPlan,
     _CompactBatchPolicy,
     _CompactLaneState,
 )
@@ -74,7 +75,7 @@ class _CompactHamiltonianBatchResult:
 
 def _estimated_batch_transient_bytes(
     operators: Sequence[PeriodicKohnShamOperator],
-    batch: _CompactBatch,
+    batch: _CompactBatch | _CompactBatchPlan,
     *,
     captured_density_lanes: int = 0,
 ) -> int:
@@ -739,7 +740,7 @@ class PeriodicKohnShamOperator:
     @staticmethod
     def _estimated_batch_transient_bytes(
         operators: Sequence[PeriodicKohnShamOperator],
-        batch: _CompactBatch,
+        batch: _CompactBatch | _CompactBatchPlan,
         *,
         captured_density_lanes: int = 0,
     ) -> int:

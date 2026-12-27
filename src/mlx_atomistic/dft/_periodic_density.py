@@ -31,9 +31,9 @@ def _cached_density_batch_bytes(*, lane_capacity: int, grid_size: int) -> int:
     return (lane_capacity + 1) * grid_size * 4
 
 
-def _density_batch_bytes(batch: _CompactBatch | _CompactBatchPlan, *, grid_size: int) -> int:
+def _density_batch_bytes(batch: _CompactBatch | _CompactBatchPlan) -> int:
     return batch.estimated_transient_bytes + _cached_density_batch_bytes(
-        lane_capacity=batch.lane_capacity, grid_size=grid_size
+        lane_capacity=batch.lane_capacity, grid_size=batch.grid_size
     )
 
 
@@ -259,12 +259,10 @@ class _PeriodicDensityBuilder:
     def _batch_bytes(
         self,
         indices: tuple[int, ...],
-        batch: _CompactBatch,
+        batch: _CompactBatchPlan,
     ) -> int:
         if self.orbital_densities is None:
-            return _density_batch_bytes(
-                batch, grid_size=batch.grid_size
-            ) + self._symmetry_expansion_bytes(indices)
+            return _density_batch_bytes(batch) + self._symmetry_expansion_bytes(indices)
         return (
             _cached_density_batch_bytes(
                 lane_capacity=batch.lane_capacity,
@@ -299,9 +297,9 @@ class _PeriodicDensityBuilder:
             vector_capacity=capacity.vectors,
             active_capacity=capacity.active,
         )
-        estimated_transient_bytes = _density_batch_bytes(
-            batch, grid_size=batch.grid_size
-        ) + self._symmetry_expansion_bytes(indices)
+        estimated_transient_bytes = (
+            _density_batch_bytes(batch) + self._symmetry_expansion_bytes(indices)
+        )
         if estimated_transient_bytes > self.policy.max_transient_bytes:
             msg = "density batch exceeds the complete transient byte budget"
             raise ValueError(msg)
