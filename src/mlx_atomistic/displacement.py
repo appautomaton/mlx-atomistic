@@ -132,6 +132,14 @@ class MultiOriginTracerDisplacement:
             which is its trace up to rounding.
         origin_mode: Choice of the time origins, ``"all"`` or ``"common"``, or
             ``None`` when not recorded.
+        mean_fourth_power: Read-only float64 mean of the fourth power of the
+            displacement length, with shape ``(n_lags,)`` in the fourth power of
+            the length unit, or ``None`` when not requested. It averages the
+            same displacements as ``mean_squared``.
+        non_gaussian_parameter: Read-only float64 value of
+            ``3 <r**4> / (5 <r**2>**2) - 1`` at each lag, with shape
+            ``(n_lags,)``, or ``None`` when not requested. It is NaN where
+            ``mean_squared`` is zero, which includes lag 0.
     """
 
     lag_times: np.ndarray
@@ -141,6 +149,8 @@ class MultiOriginTracerDisplacement:
     drift_correction: str | None = None
     displacement_tensor: np.ndarray | None = None
     origin_mode: str | None = None
+    mean_fourth_power: np.ndarray | None = None
+    non_gaussian_parameter: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -521,6 +531,7 @@ def multi_origin_tracer_mean_squared_displacement(
     drift_reference_weights: Sequence[float] | np.ndarray | None = None,
     origin_mode: Literal["all", "common"] = "all",
     return_tensor: bool = False,
+    return_fourth_moment: bool = False,
 ) -> MultiOriginTracerDisplacement:
     """Average squared tracer displacement over many time origins.
 
@@ -576,6 +587,20 @@ def multi_origin_tracer_mean_squared_displacement(
     plane. `fit_tracer_msd_window` divides by 6 and fits only the sum of all
     three directions.
 
+    With ``return_fourth_moment=True`` the result also shows how unevenly the
+    tracers move. The same mean squared displacement can come from many equal
+    moves or from a few long ones. The non-Gaussian parameter
+    ``3 <r**4> / (5 <r**2>**2) - 1`` is -0.4 when all displacements have the
+    same length, 0 for Gaussian displacements that are equal in all directions,
+    and larger when a few are much longer than the others. Both averages run
+    over all tracers and origins of a lag before the ratio is formed. Gaussian
+    motion that differs between directions also gives a value above 0, so the
+    number alone does not prove hopping or two groups of particles.
+
+    Row ``i`` has to be the same particle in every frame, and the frames have to
+    be in the order of time. A trajectory file that changes the order of its
+    atoms needs sorting first. The function cannot detect this.
+
     Overlapping time origins are correlated across origins and across lags. This
     function reports displacement only, not a fitted diffusion coefficient or
     ionic conductivity. It records a ``drift_correction`` description so replica
@@ -605,19 +630,22 @@ def multi_origin_tracer_mean_squared_displacement(
         origin_mode: ``"all"`` for every possible origin at each lag, or
             ``"common"`` for the same origins at every lag.
         return_tensor: Whether to return ``displacement_tensor`` as well.
+        return_fourth_moment: Whether to return ``mean_fourth_power`` and
+            ``non_gaussian_parameter`` as well.
 
     Returns:
         Lag times, origin counts, mean squared displacement at each requested
         lag, the largest adjacent-frame step across all tracked particles, and
-        the displacement tensor if requested.
+        the displacement tensor and the fourth moment if requested.
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``frame_interval`` is not a real number, if ``lags``, ``particles``,
             or ``drift_reference`` does not hold integers, if
             ``drift_reference_weights`` does not hold real numbers, if
-            ``origin_mode`` is not a string, if ``return_tensor`` is not a
-            truth value, or if a frame is not real.
+            ``origin_mode`` is not a string, if ``return_tensor`` or
+            ``return_fourth_moment`` is not a truth value, or if a frame is not
+            real.
         ValueError: If ``frame_interval`` is not finite and positive, if
             ``origin_mode`` is not supported, if ``lags``, ``particles``,
             ``drift_reference``, or ``drift_reference_weights`` is invalid, if
@@ -625,14 +653,17 @@ def multi_origin_tracer_mean_squared_displacement(
             with mismatched length, if ``frames`` has too few frames for
             ``max(lags)``, if a shape or index is invalid, if a tracked
             coordinate is not finite, if a periodic step or the cell vectors are
-            too extreme to unwrap in float64, or if a step, norm, or mean squared
-            displacement overflows float64.
+            too extreme to unwrap in float64, if a step, norm, or mean squared
+            displacement overflows float64, or if a requested fourth moment is
+            too large or too small for float64.
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
     _check_origin_mode(origin_mode)
     if not isinstance(return_tensor, (bool, np.bool_)):
         raise TypeError("return_tensor must be True or False")
+    if not isinstance(return_fourth_moment, (bool, np.bool_)):
+        raise TypeError("return_fourth_moment must be True or False")
     setup = _prepare_multi_origin_run(
         frames,
         frame_interval=frame_interval,
@@ -642,6 +673,7 @@ def multi_origin_tracer_mean_squared_displacement(
         drift_reference=drift_reference,
         drift_reference_weights=drift_reference_weights,
         displacement_tensor=bool(return_tensor),
+        fourth_moment=bool(return_fourth_moment),
     )
     history = np.empty((setup.window, setup.n_selected, 3), dtype=np.float64)
     displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
@@ -653,6 +685,9 @@ def multi_origin_tracer_mean_squared_displacement(
     origin_counts = np.zeros(setup.lag_indices.size, dtype=np.int64)
     tensor = np.zeros((setup.lag_indices.size, 3, 3), dtype=np.float64) if return_tensor else None
     outer = np.empty((3, 3), dtype=np.float64) if return_tensor else None
+    fourth = None
+    if return_fourth_moment:
+        fourth = _FourthMoment(setup.n_selected, setup.lag_indices.size)
     common = origin_mode == "common"
     largest_step = 0.0
     n_frames = 1
@@ -682,6 +717,9 @@ def multi_origin_tracer_mean_squared_displacement(
                         origin_counts[slot] += 1
                         if tensor is not None:
                             tensor[slot] += np.dot(diff.T, diff, out=outer)
+                        if fourth is not None:
+                            # This is the last use of the differences, which it overwrites.
+                            fourth.add(slot, diff, sq_sum, end)
         n_frames = number + 1
 
     if n_frames <= setup.max_lag:
@@ -704,6 +742,9 @@ def multi_origin_tracer_mean_squared_displacement(
         mean_squared[setup.zero_slot] = 0.0
     if not np.isfinite(largest_step) or not np.isfinite(mean_squared).all():
         raise ValueError("mean squared displacement overflowed float64")
+    fourth_power, non_gaussian = (
+        (None, None) if fourth is None else fourth.average(samples, mean_squared)
+    )
     setup.lag_times.setflags(write=False)
     origin_counts.setflags(write=False)
     mean_squared.setflags(write=False)
@@ -715,6 +756,8 @@ def multi_origin_tracer_mean_squared_displacement(
         drift_correction=_drift_correction(setup),
         displacement_tensor=tensor,
         origin_mode=origin_mode,
+        mean_fourth_power=fourth_power,
+        non_gaussian_parameter=non_gaussian,
     )
 
 
@@ -1735,6 +1778,49 @@ class _MultiOriginSetup:
     species: tuple[np.ndarray, np.ndarray] | None = None
 
 
+class _FourthMoment:
+    """Sums of the fourth power of displacement lengths for each lag."""
+
+    def __init__(self, n_tracers: int, n_lags: int) -> None:
+        self._squares = np.empty(n_tracers, dtype=np.float64)
+        self._sums = np.zeros(n_lags, dtype=np.float64)
+        self._lost = np.zeros(n_lags, dtype=np.bool_)
+
+    def add(self, slot: int, diff: np.ndarray, sq_sum: float, frame: int) -> None:
+        """Add the displacements of one origin and replace them by their squares."""
+
+        if sq_sum == 0.0 and np.any(diff):
+            self._lost[slot] = True
+        np.multiply(diff, diff, out=diff)
+        np.sum(diff, axis=1, out=self._squares)
+        total = self._sums[slot] + np.dot(self._squares, self._squares)
+        if not np.isfinite(total):
+            raise ValueError(f"frame {frame} fourth power of a displacement overflowed float64")
+        self._sums[slot] = total
+
+    def average(
+        self, samples: np.ndarray, mean_squared: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the mean fourth power and the non-Gaussian parameter of each lag."""
+
+        mean = np.divide(self._sums, samples, out=self._sums)
+        moved = mean_squared > 0.0
+        # Below the smallest normal number a mean loses digits or looks like no motion.
+        self._lost &= ~moved
+        self._lost |= moved & (mean < np.finfo(np.float64).tiny)
+        if self._lost.any():
+            raise ValueError("fourth power of the displacements underflowed float64")
+        # The square of the mean could leave the range of float64, so divide twice.
+        ratio = np.full(mean.size, np.nan, dtype=np.float64)
+        np.divide(mean, mean_squared, out=ratio, where=moved)
+        np.divide(ratio, mean_squared, out=ratio, where=moved)
+        ratio *= 0.6
+        ratio -= 1.0
+        mean.setflags(write=False)
+        ratio.setflags(write=False)
+        return mean, ratio
+
+
 def _drift_correction(setup: _MultiOriginSetup) -> str:
     """Describe the subtracted motion, so that results in different frames can be told apart."""
 
@@ -1932,6 +2018,7 @@ def _prepare_multi_origin_run(
     charges: Sequence[float] | np.ndarray | object = _UNSET,
     species: Sequence[int] | np.ndarray | None = None,
     displacement_tensor: bool = False,
+    fourth_moment: bool = False,
 ) -> _MultiOriginSetup:
     if cell is not None and not isinstance(cell, Cell):
         raise TypeError("cell must be a Cell, or None for unwrapped frames")
@@ -2017,6 +2104,7 @@ def _prepare_multi_origin_run(
         collective_charge=has_charges,
         weighted_reference=drift_reference_weights is not None,
         displacement_tensor=displacement_tensor,
+        fourth_moment=fourth_moment,
     )
     species_axes: tuple[np.ndarray, np.ndarray] | None = None
     if species is not None:
@@ -2140,6 +2228,7 @@ def _multi_origin_workspace_bytes(
     collective_charge: bool = False,
     weighted_reference: bool = False,
     displacement_tensor: bool = False,
+    fourth_moment: bool = False,
 ) -> int:
     # Ring buffer, accumulated displacement, diff scratch, and tracer gather/drift temps.
     tracer_buffers = window + 4
@@ -2162,6 +2251,9 @@ def _multi_origin_workspace_bytes(
     if displacement_tensor:
         # One matrix for each lag, which becomes the result, and one product.
         total += 72 * (n_lags + 1)
+    if fourth_moment:
+        # One length for each tracer, two results for each lag and four truth values.
+        total += 8 * n_tracers + 20 * n_lags
     return total
 
 

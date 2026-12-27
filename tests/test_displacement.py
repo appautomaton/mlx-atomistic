@@ -575,15 +575,14 @@ def test_multi_origin_checks_admission_once_and_refuses_before_large_allocation(
 
 
 def _direct_tensors(moved: np.ndarray, lags: list[int], *, common: bool):
-    """Return the origin counts and mean outer products from plain coordinate differences."""
+    """Return the counts, mean outer products and fourth powers from plain differences."""
 
     counts = [len(moved) - (max(lags) if common else lag) for lag in lags]
     differences = [
         moved[lag : lag + count] - moved[:count] for lag, count in zip(lags, counts, strict=True)
     ]
-    return counts, np.stack(
-        [np.einsum("fni,fnj->ij", d, d) / (d.shape[0] * d.shape[1]) for d in differences]
-    )
+    outer = [np.einsum("fni,fnj->ij", d, d) / (d.shape[0] * d.shape[1]) for d in differences]
+    return counts, np.stack(outer), [np.mean(np.sum(d * d, axis=-1) ** 2) for d in differences]
 
 
 @pytest.mark.parametrize("matrix", [CUBIC, SKEWED], ids=["cubic", "skewed"])
@@ -614,15 +613,24 @@ def test_common_origins_and_tensor_match_plain_differences(matrix):
     results = {}
     for mode in ("all", "common"):
         result = multi_origin_tracer_mean_squared_displacement(
-            one_buffer(), lags=lags, origin_mode=mode, return_tensor=True, **run
+            one_buffer(),
+            lags=lags,
+            origin_mode=mode,
+            return_tensor=True,
+            return_fourth_moment=True,
+            **run,
         )
-        counts, tensors = _direct_tensors(relative, lags, common=mode == "common")
+        counts, tensors, fourth = _direct_tensors(relative, lags, common=mode == "common")
         np.testing.assert_array_equal(result.origin_counts, counts)
         np.testing.assert_allclose(result.displacement_tensor, tensors, rtol=1e-11, atol=1e-11)
         trace = np.trace(result.displacement_tensor, axis1=1, axis2=2)
         np.testing.assert_allclose(result.mean_squared, trace, rtol=1e-14)
         assert not np.any(result.displacement_tensor[1]) and result.mean_squared[1] == 0.0
         assert not result.displacement_tensor.flags.writeable
+        np.testing.assert_allclose(result.mean_fourth_power, fourth, rtol=1e-11)
+        squared = np.where(np.array(lags) > 0, trace, np.nan)
+        expected = 3.0 * np.array(fourth) / (5.0 * squared**2) - 1.0
+        np.testing.assert_allclose(result.non_gaussian_parameter, expected, rtol=1e-11)
         results[mode] = result
     assert results["common"].origin_counts.tolist() == [5] * 4
     # The longest lag has the same origins in both modes, and the shorter ones do not.
@@ -633,6 +641,7 @@ def test_common_origins_and_tensor_match_plain_differences(matrix):
     np.testing.assert_array_equal(default.mean_squared, results["all"].mean_squared)
     np.testing.assert_array_equal(default.origin_counts, results["all"].origin_counts)
     assert default.displacement_tensor is None and default.origin_mode == "all"
+    assert default.mean_fourth_power is None and default.non_gaussian_parameter is None
     assert results["common"].origin_mode == "common"
 
     # One common origin is enough, and lag 0 alone has every frame as its origin.
@@ -691,6 +700,62 @@ def test_tensor_separates_directions_with_the_same_scalar_displacement():
     np.testing.assert_allclose(in_plane, 0.0, atol=1e-14)
 
 
+def _fourth_moment(path, lags=(1,), **options):
+    return multi_origin_tracer_mean_squared_displacement(
+        np.asarray(path, dtype=np.float64),
+        frame_interval=1.0,
+        lags=lags,
+        cell=None,
+        return_fourth_moment=True,
+        **options,
+    )
+
+
+def test_fourth_moment_tells_equal_moves_from_one_long_move():
+    start = np.zeros((2, 3))
+    equal = _fourth_moment([start, [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]])
+    single = _fourth_moment([start, [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]]])
+    assert equal.mean_squared[0] == single.mean_squared[0] == 1.0
+    assert (equal.mean_fourth_power[0], single.mean_fourth_power[0]) == (1.0, 2.0)
+    assert equal.non_gaussian_parameter[0] == pytest.approx(-0.4, abs=1e-15)
+    assert single.non_gaussian_parameter[0] == pytest.approx(0.2, abs=1e-15)
+
+    # Steps of 1 and 3 for one tracer and of 1 and 1 for the other. Averages over all four steps
+    # give 3 and 21, so the parameter is 0.4. The mean over both origins would be -0.208.
+    path = np.zeros((3, 2, 3))
+    path[:, 0, 1], path[:, 1, 2] = [0.0, 1.0, 4.0], [0.0, 1.0, 2.0]
+    every = _fourth_moment(path, [2, 0, 1])
+    np.testing.assert_allclose(every.mean_squared, [10.0, 0.0, 3.0], rtol=1e-15)
+    np.testing.assert_allclose(every.mean_fourth_power, [136.0, 0.0, 21.0], rtol=1e-15)
+    np.testing.assert_allclose(every.non_gaussian_parameter, [-0.184, np.nan, 0.4], rtol=1e-14)
+    first = _fourth_moment(path, [2, 0, 1], origin_mode="common")
+    np.testing.assert_allclose(first.non_gaussian_parameter, [-0.184, np.nan, -0.4], rtol=1e-14)
+    for array in (every.mean_fourth_power, every.non_gaussian_parameter):
+        assert array.dtype == np.float64 and not array.flags.writeable
+
+
+def test_fourth_moment_outside_float64_is_not_taken_for_rest():
+    rest = _fourth_moment(np.ones((3, 2, 3)), [0, 1])
+    assert not rest.mean_squared.any() and not rest.mean_fourth_power.any()
+    assert np.isnan(rest.non_gaussian_parameter).all()
+
+    def moves(*lengths):
+        path = np.zeros((len(lengths) + 1, 1, 3))
+        path[1:, 0, 0] = lengths
+        return path
+
+    with pytest.raises(ValueError, match="frame 1 fourth power .* overflowed"):
+        _fourth_moment(moves(1e80))
+    # The square is a number in the first case and zero in the second.
+    for length in (1e-90, 1e-170):
+        with pytest.raises(ValueError, match="underflowed"):
+            _fourth_moment(moves(length))
+        # Next to an ordinary step the lost part is far below the rounding of the average.
+        mixed = _fourth_moment(moves(length, 1.0))
+        assert mixed.mean_fourth_power[0] == 0.5
+        assert mixed.non_gaussian_parameter[0] == pytest.approx(0.2, abs=1e-15)
+
+
 def test_origin_and_tensor_options_are_checked_and_counted_in_one_request(monkeypatch):
     taken = [0]
 
@@ -709,6 +774,7 @@ def test_origin_and_tensor_options_are_checked_and_counted_in_one_request(monkey
         ({"origin_mode": None}, TypeError),
         ({"return_tensor": 1}, TypeError),
         ({"return_tensor": None}, TypeError),
+        ({"return_fourth_moment": 1}, TypeError),
     ):
         with pytest.raises(error, match=next(iter(options))):
             run([0, 1], **options)
@@ -717,10 +783,17 @@ def test_origin_and_tensor_options_are_checked_and_counted_in_one_request(monkey
     calls: list[int] = []
     with monkeypatch.context() as patch:
         patch.setattr(_admission, "admit", lambda **sizes: calls.append(sizes["additional_bytes"]))
-        for options in ({}, {"origin_mode": "common"}, {"return_tensor": True}):
+        for options in (
+            {},
+            {"origin_mode": "common"},
+            {"return_tensor": True},
+            {"return_fourth_moment": True},
+        ):
             run([0, 1], **options)
     # The origins cost nothing, and the tensor adds one matrix for each lag and one product.
-    assert len(calls) == 3 and calls[1] == calls[0] and calls[2] - calls[0] == 72 * 3
+    assert len(calls) == 4 and calls[1] == calls[0] and calls[2] - calls[0] == 72 * 3
+    # The fourth moment needs one number for each of two tracers and 20 bytes for each lag.
+    assert calls[3] - calls[0] == 8 * 2 + 20 * 2
 
     requests = _deny_memory(monkeypatch)
     taken[0] = 0
