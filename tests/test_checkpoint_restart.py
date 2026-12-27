@@ -1234,6 +1234,7 @@ def test_restore_checkpoint_neighbor_state_validates_extended_virtual_site_count
 def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(overrides, match):
     from types import SimpleNamespace
 
+    from mlx_atomistic.io import SimulationCheckpoint
     from mlx_atomistic.prep.runner import _validate_resume_checkpoint
     from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3, MDUnitSystem
 
@@ -1245,7 +1246,7 @@ def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(o
         cell=cell,
         molecule_ids=np.asarray([0, 0], dtype=np.int32),
     )
-    checkpoint = SimpleNamespace(
+    checkpoint = SimulationCheckpoint(
         positions=positions,
         velocities=np.zeros_like(positions),
         forces=np.zeros_like(positions),
@@ -1264,8 +1265,8 @@ def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(o
         thermostat={"temperature": 300.0, "friction": 1.0, "seed": 7, "rng_step_offset": 4},
         neighbor_policy={"skin": 0.5, "check_interval": 1},
         force_terms=("lj",),
+        diagnostic_cursor=4,
         metadata={"dt": 0.001},
-        hmr_state={"status": "absent"},
     )
     kwargs = {
         "system": system,

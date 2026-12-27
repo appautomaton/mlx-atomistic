@@ -52,7 +52,7 @@ from mlx_atomistic._session.sinks import (
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm, _validate_neighbor_coverage
-from mlx_atomistic.io import SimulationCheckpoint
+from mlx_atomistic.io import SimulationCheckpoint, _require_finite_checkpoint
 from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.md import (
     Barostat,
@@ -598,7 +598,8 @@ class Simulation:
             ValueError: If ``force_terms`` is ``None`` or mismatches the
                 checkpoint, if session settings or physics constraints disagree
                 with the checkpoint, if a built-in model is set up for other
-                units, or if NPT and steering are combined.
+                units, if NPT and steering are combined, or if a restart value is
+                not finite.
         """
 
         expected = checkpoint.metadata.get("session_boundary_sha256")
@@ -606,6 +607,7 @@ class Simulation:
             raise ValueError(
                 "missing Simulation boundary checksum. Resume prepared checkpoints with run_mlx"
             )
+        _require_finite_checkpoint(checkpoint)
         if expected != _session_boundary_identity(checkpoint):
             raise ValueError("Simulation checkpoint boundary checksum mismatch")
         raw_session = checkpoint.metadata.get("session")
@@ -1015,6 +1017,11 @@ class Simulation:
 
         Returns:
             A bounded `SegmentSummary` describing the completed segment.
+
+        Raises:
+            FloatingPointError: If the state that the next segment needs is not
+                finite. The advance is not committed. Restore a checkpoint taken
+                before it.
         """
 
         self._require_committed_state()
@@ -1186,6 +1193,9 @@ class Simulation:
             A `SimulationCheckpoint` containing scientific state, integration
             settings, force/constraint identities, and the live two-word MLX
             PRNG key when using a Langevin thermostat.
+
+        Raises:
+            ValueError: If a restart value is not finite.
         """
 
         self._require_committed_state()
@@ -1209,6 +1219,7 @@ class Simulation:
             diagnostic_cursor=self._diagnostics.last_step,
             metadata=merged,
         )
+        _require_finite_checkpoint(checkpoint)
         checkpoint.metadata["session_boundary_sha256"] = _session_boundary_identity(checkpoint)
         return checkpoint
 

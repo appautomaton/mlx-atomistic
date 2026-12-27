@@ -173,6 +173,22 @@ class SimulationCheckpoint:
         return _hmr_state_from_metadata(self.metadata)
 
 
+def _require_finite_checkpoint(
+    checkpoint: SimulationCheckpoint, *, label: str = "checkpoint"
+) -> None:
+    """Refuse nonfinite arrays and control values, which cannot continue a run."""
+
+    names = ("positions", "velocities", "forces", "masses", "cell", "neighbor_reference_positions")
+    for name in names:
+        values = getattr(checkpoint, name)
+        if values is not None and not np.isfinite(values).all():
+            raise ValueError(f"{label} {name} must be finite")
+    for section in ("thermostat", "steering"):
+        for name, value in getattr(checkpoint, section).items():
+            if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+                raise ValueError(f"{label} {section} {name} must be finite")
+
+
 def _hmr_state_from_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     raw_state = metadata.get("hydrogen_mass_repartitioning") or metadata.get("hmr")
     if isinstance(raw_state, dict):
@@ -603,6 +619,10 @@ def save_simulation_checkpoint(
             stream recovery. Defaults to ``None``.
         steering: Optional steered-MD continuation state (cumulative work,
             previous target, protocol time). Defaults to ``None``.
+
+    Raises:
+        ValueError: If the state, cell or a thermostat or steering value is not
+            finite. Nothing is written.
     """
 
     materialization_start = perf_counter()
@@ -646,6 +666,7 @@ def save_simulation_checkpoint(
 
 def _simulation_checkpoint_payload(checkpoint: SimulationCheckpoint) -> dict[str, np.ndarray]:
     """Build the NPZ columns once, borrowing the host checkpoint's state arrays."""
+    _require_finite_checkpoint(checkpoint)
     thermostat = dict(checkpoint.thermostat)
     if thermostat.get("family") == "nose_hoover":
         thermostat.setdefault("deterministic_state", True)

@@ -2233,6 +2233,31 @@ class _NVTSegmentCarry:
     langevin_block_executor: _LangevinBlockExecutor | None = None
     langevin_block_signature: tuple[Any, ...] | None = None
     last_diagnostic_step: int | None = None
+    boundary_finite: mx.array | None = None
+
+
+def _finite_boundary(state: SimulationState, *carried: mx.array) -> mx.array:
+    """Return one lazy flag for the arrays and scalars that the next segment starts from.
+
+    Integrators evaluate it together with the final state, which adds no sync.
+    """
+
+    finite = mx.all(mx.isfinite(state.forces))
+    for values in (state.positions, state.velocities, *carried):
+        finite = finite & mx.all(mx.isfinite(values))
+    return finite
+
+
+def _require_finite_boundary(finite: mx.array, step: int) -> None:
+    """Refuse to commit a state that has diverged. Nonfinite energies alone are allowed."""
+
+    if not bool(finite):
+        msg = (
+            f"the simulation state is not finite at step {step}, so this advance is not "
+            "committed. Restore a checkpoint taken before it, then minimize the structure "
+            "or reduce the time step"
+        )
+        raise FloatingPointError(msg)
 
 
 @dataclass(frozen=True)
@@ -2328,6 +2353,7 @@ class _NPTHotSegmentCarry:
     emitted_sample_count: int = 0
     initial_volume: float | None = None
     barostat_state_initialized: bool = False
+    boundary_finite: mx.array | None = None
 
 
 def _prepare_barostat_topology(
@@ -4864,11 +4890,16 @@ def _simulate_nvt(
                 # update above already materialized positions. This covers the
                 # velocity/force/PRNG state carried into the next block and any
                 # queued diagnostic scalars from intermediate blocks.
+                finite_values = ()
+                if segment_carry is not None and is_final_local:
+                    segment_carry.boundary_finite = _finite_boundary(state)
+                    finite_values = (segment_carry.boundary_finite,)
                 runtime_sync.record_sync(
                     "failure_check",
                     vel,
                     forces,
                     block_state.key,
+                    *finite_values,
                     *pending_diagnostic_eval,
                 )
                 pending_diagnostic_eval.clear()
@@ -5473,6 +5504,10 @@ def _simulate_nvt(
             else:
                 thermostat_eval_values = ()
             extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
+            if segment_carry is not None and local_step == config.steps:
+                chain = () if nh_chain_position is None else (nh_chain_position, nh_chain_velocity)
+                segment_carry.boundary_finite = _finite_boundary(state, *chain)
+                extra_eval_values = (*extra_eval_values, segment_carry.boundary_finite)
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -5502,9 +5537,10 @@ def _simulate_nvt(
             pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
-        # Nonempty runs already evaluate the key at the final step or compiled block.
-        if config.steps == 0 and key is not None:
-            mx.eval(key)
+        # Nonempty runs already evaluate these at the final step or compiled block.
+        if config.steps == 0:
+            segment_carry.boundary_finite = _finite_boundary(state)
+            mx.eval(segment_carry.boundary_finite, *(() if key is None else (key,)))
         segment_carry.prng_key = key
         segment_carry.rng_step_offset = (
             None if rng_step_offset is None else int(rng_step_offset) + int(config.steps)
@@ -6197,6 +6233,14 @@ def _simulate_npt(
             if (boundary_energy_by_term and not segment.potential_energy_by_term)
             else ()
         )
+        if segment_carry is not None and final_state.step >= end_step:
+            segment_carry.boundary_finite = nvt_segment_carry.boundary_finite
+            if should_attempt:
+                # An accepted volume move replaces the state and cell after the last step.
+                segment_carry.boundary_finite = segment_carry.boundary_finite & _finite_boundary(
+                    final_state, current_cell.matrix
+                )
+            extra_materialize = (*extra_materialize, segment_carry.boundary_finite)
         _materialize_npt_segment(
             segment,
             segment_cells,

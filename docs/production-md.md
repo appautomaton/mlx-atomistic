@@ -254,6 +254,21 @@ its own source tree. Keep that checkout intact while the session is active.
   constraints use the per-step path. Read `langevin_block_size` and
   `langevin_block_fallback_reason` in the `nonbonded_report` of a run result to
   see which path ran.
+- A run stops with `FloatingPointError` when its positions, velocities, forces
+  or carried thermostat, cell or steering values are NaN or infinite. The check
+  runs at each commit, which happens at least every `evaluation_interval`
+  steps. The failed advance is not committed. The session then refuses its
+  state, frames, exports and checkpoints, including frames kept before the
+  failure.
+  Restore a checkpoint taken before that run, then minimize the structure or
+  reduce the time step.
+- A nonfinite energy, temperature or pressure with a finite state does not stop
+  a run. Diagnostics count it in `nonfinite_count`.
+- Checkpoints with nonfinite restart values are refused when they are created,
+  written or resumed. `run_mlx` stops before it writes a final checkpoint or
+  trajectory archive. Files that stream during the run keep the frames written
+  before the failure. Functions such as `simulate_nvt` return their raw arrays
+  without this check.
 
 For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
 or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the

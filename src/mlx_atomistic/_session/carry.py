@@ -44,6 +44,7 @@ from mlx_atomistic.md import (
     _prepare_barostat_topology,
     _prng_key_from_words,
     _prng_key_to_words,
+    _require_finite_boundary,
     _restore_barostat_state,
     _simulate_npt,
     _simulate_nvt,
@@ -600,6 +601,7 @@ class NVTHotCarry:
             segment_carry=self.segment_carry,
         )
 
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
         self.state = result.final_state
         if isinstance(self.thermostat, LangevinThermostat):
             offset = result.thermostat_metadata.get("rng_step_offset")
@@ -1891,6 +1893,7 @@ class NPTHotCarry:
             segment_carry=self.segment_carry,
         )
 
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
         self.state = result.final_state
         self.cell = result.final_cell
         self.force_terms = result.final_force_terms
@@ -2547,6 +2550,7 @@ class SteeredHotCarry:
             segment_carry=self.segment_carry,
         )
 
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
         self.state = result.final_state
         if self.segment_carry.rng_step_offset is not None:
             self.thermostat = replace(
