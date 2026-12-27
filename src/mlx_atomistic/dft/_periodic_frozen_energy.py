@@ -12,6 +12,7 @@ import numpy as np
 
 from mlx_atomistic.dft._compact import _CompactLaneState, _remap_initial_coefficients
 from mlx_atomistic.dft._memory import (
+    _active_plane_wave_bound,
     _bounded_dft_allocator,
     _compact_projector_bytes,
 )
@@ -307,7 +308,10 @@ def _evaluate_periodic_frozen_energy(
     xc_functional: ExchangeCorrelationFunctional | None,
     observer: RuntimeObserver | None,
 ) -> _PeriodicFrozenEnergyResult:
-    """Evaluate the source variational state on a replacement periodic cell."""
+    """Evaluate the source variational state on a replacement periodic cell.
+
+    The public stress functions reserve the memory for this before the first call.
+    """
 
     xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
     has_nlcc = _validate_periodic_upf_nlcc_execution(
@@ -353,7 +357,12 @@ def _evaluate_periodic_frozen_energy(
         hartree = hartree_potential(density, system.grid)
         xc_density = density
         if has_nlcc:
-            core = _frozen_nlcc_core_for_system(system, source, gamma_basis)
+            core = _frozen_nlcc_core_for_system(
+                system,
+                source,
+                gamma_basis,
+                admitted=True,
+            )
             xc_density = (density + core.core_density_f32).astype(mx.float32)
         xc_result = xc.evaluate(xc_density, system.grid)
         local = _periodic_local_potential_grid(
@@ -363,6 +372,8 @@ def _evaluate_periodic_frozen_energy(
             allow_nlcc=has_nlcc,
         )
         effective = mx.array(local + hartree + xc_result.potential)
+        # Release the PBE derivative now. Metal would keep it through the first band batch.
+        mx.eval(effective, xc_result.energy_density)
         band_energy = _frozen_band_energy(
             owned,
             effective,
@@ -411,6 +422,120 @@ def _evaluate_periodic_frozen_energy(
     )
 
 
+def _frozen_evaluation_bytes(
+    system: PeriodicDFTSystem,
+    owned_active_counts: tuple[int, ...],
+    *,
+    layout_active_total: int,
+    channels: int,
+    field_bytes: int,
+    xc_bytes: int,
+    band_count: int,
+    config: PeriodicSCFConfig,
+) -> int:
+    """Estimate the live arrays that every frozen evaluation on one cell shares.
+
+    ``layout_active_total`` counts the plane waves of all transported basis layouts.
+    ``field_bytes`` covers densities and potentials, and ``xc_bytes`` the PBE derivative.
+    """
+
+    grid_size = system.grid.size
+    owned_active_total = sum(owned_active_counts)
+    padded_active = min(grid_size, ceil(4 * max(owned_active_counts) / 3))
+    policy = config._compact_batch_policy()
+    batch_lanes = min(policy.batch_cap, len(owned_active_counts))
+
+    # ReciprocalGrid: float32 vectors (3), g2 (1), bool zero_mask (1 B), int32 integer_g (3).
+    reciprocal_bytes = (3 * 4 + 4 + 1 + 3 * 4) * grid_size
+    # Basis layouts (48 B + 8/3 B padding <= 56 B per active wave) plus the compact
+    # orbitals of every spin channel.
+    transported_bytes = (
+        56 * layout_active_total + 8 * channels * owned_active_total * band_count
+    )
+    # One projector cache, shared by the spin channels, for one strained cell.
+    projector_bytes = _compact_projector_bytes(
+        system.pseudopotentials,
+        owned_active_counts,
+        _ProjectorCache.DEFAULT_BUDGET_BYTES,
+    )
+    nlcc_core_bytes = 0
+    core_field_bytes = 0
+    if _has_upf_nlcc(system.pseudopotentials):
+        _, core_build_bytes = _nlcc_core_density_plan(
+            system.pseudopotentials,
+            system.positions,
+            grid_size=grid_size,
+        )
+        # The retained float32 core and one core-augmented XC density per channel.
+        core_field_bytes = (1 + channels) * 4 * grid_size
+        nlcc_core_bytes = core_build_bytes + core_field_bytes
+    # Cold UPF radial spline table build (covers cache eviction even with no NLCC).
+    # Persistent spline tables are charged once across all perturbations, and the
+    # radial transform chunk slab is sequential scratch against XC, batch, and core builds.
+    spline_persistent_bytes, spline_scratch_bytes = _upf_spline_workspace_bytes(
+        system.pseudopotentials,
+        cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+        grid_shape=system.grid.shape,
+        q_scale=1.05,
+        need_nonlocal=True,
+        need_core=False,
+    )
+    # The Hamiltonian batch on Metal sets this. Its measured peak was about five complex64
+    # grids plus 41 values per plane wave, for each band and k-point.
+    batch_bytes = min(
+        policy.max_transient_bytes,
+        batch_lanes
+        * (6 * band_count * grid_size + 32 * band_count * padded_active + padded_active)
+        * 8,
+    )
+    # Sequential peak: PBE value_and_grad, density/Hpsi batch, deformed-cell
+    # NLCC core build, or one cold UPF spline radial transform slab.
+    return (
+        reciprocal_bytes
+        + field_bytes
+        + transported_bytes
+        + projector_bytes
+        + spline_persistent_bytes
+        + max(
+            xc_bytes + core_field_bytes,
+            batch_bytes,
+            nlcc_core_bytes,
+            spline_scratch_bytes,
+        )
+    )
+
+
+def _frozen_energy_workspace_bytes(
+    system: PeriodicDFTSystem,
+    source: PeriodicSCFResult,
+    *,
+    cutoff_hartree: float,
+    band_count: int,
+    config: PeriodicSCFConfig,
+) -> int:
+    """Estimate live arrays for one strained unpolarized frozen evaluation."""
+
+    grid_size = system.grid.size
+    is_cpu = mx.default_device().type == mx.DeviceType.cpu
+    return _frozen_evaluation_bytes(
+        system,
+        tuple(int(point.basis.active_count) for point in source.owned_kpoints),
+        # Every k-point gets a layout here, and the local potential uses a Gamma basis.
+        layout_active_total=(
+            sum(int(point.basis.active_count) for point in source.kpoints)
+            + _active_plane_wave_bound(system.grid, cutoff_hartree)
+        ),
+        channels=1,
+        # Density, Hartree (+FFT scratch), local, V_eff, XC potential, and XC energy density.
+        field_bytes=(6 * 4 + 2 * 8) * grid_size,
+        # Measured peaks per grid point: 300 B on the CPU and 800 B on Metal, which
+        # keeps more of the derivative alive.
+        xc_bytes=(80 if is_cpu else 225) * 4 * grid_size,
+        band_count=band_count,
+        config=config,
+    )
+
+
 def _spin_frozen_energy_workspace_bytes(
     system: PeriodicDFTSystem,
     source: PeriodicSCFResult,
@@ -423,14 +548,6 @@ def _spin_frozen_energy_workspace_bytes(
 
     grid_size = system.grid.size
     owned_active_counts = tuple(int(point.basis.active_count) for point in owned_up)
-    owned_active_total = sum(owned_active_counts)
-    max_active = max(owned_active_counts)
-    padded_active = min(grid_size, ceil(4 * max_active / 3))
-    policy = config._compact_batch_policy()
-    batch_lanes = min(policy.batch_cap, len(owned_active_counts))
-
-    # ReciprocalGrid: float32 vectors (3), g2 (1), bool zero_mask (1 B), int32 integer_g (3).
-    reciprocal_bytes = (3 * 4 + 4 + 1 + 3 * 4) * grid_size
     # Non-float32-MLX source density copies and base sum/difference check buffers.
     raw_arrays = (
         source.density,
@@ -442,57 +559,18 @@ def _spin_frozen_energy_workspace_bytes(
         sum(0 if _is_real_float32_mx(raw) else 4 * grid_size for raw in raw_arrays)
         + 2 * 4 * grid_size
     )
-    # Up, down, and total densities plus local, Hartree (+FFT scratch), shared, and two V_eff.
-    density_and_potential_bytes = (9 * 4 + 2 * 8) * grid_size
-    # Owned transported basis layouts (48 B + 8/3 B padding <= 56 B per active wave)
-    # plus owned compact orbital payloads for both spin channels.
-    transported_bytes = 56 * owned_active_total + 2 * 8 * owned_active_total * band_count
-    # Shared projector cache across both spin channels for one strained cell.
-    projector_bytes = _compact_projector_bytes(
-        system.pseudopotentials,
+    is_cpu = mx.default_device().type == mx.DeviceType.cpu
+    return source_check_bytes + _frozen_evaluation_bytes(
+        system,
         owned_active_counts,
-        _ProjectorCache.DEFAULT_BUDGET_BYTES,
-    )
-    nlcc_core_bytes = 0
-    if _has_upf_nlcc(system.pseudopotentials):
-        _, core_build_bytes = _nlcc_core_density_plan(
-            system.pseudopotentials,
-            system.positions,
-            grid_size=grid_size,
-        )
-        # Core build workspace plus retained float32 core and two core-augmented XC grids.
-        nlcc_core_bytes = core_build_bytes + 3 * 4 * grid_size
-    # Cold UPF radial spline table build (covers cache eviction even with no NLCC).
-    # Persistent spline tables are charged once across all perturbations, and the
-    # radial transform chunk slab is sequential scratch against XC, batch, and core builds.
-    spline_persistent_bytes, spline_scratch_bytes = _upf_spline_workspace_bytes(
-        system.pseudopotentials,
-        cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
-        grid_shape=system.grid.shape,
-        q_scale=1.05,
-        need_nonlocal=True,
-        need_core=False,
-    )
-    # Sequential peak: spin-PBE value_and_grad, density/Hpsi batch, deformed-cell
-    # NLCC core build, or one cold UPF spline radial transform slab.
-    spin_xc_bytes = (
-        128 if mx.default_device().type == mx.DeviceType.cpu else 280
-    ) * 4 * grid_size
-    xc_stage_bytes = spin_xc_bytes + (3 * 4 * grid_size if nlcc_core_bytes else 0)
-    batch_bytes = min(
-        policy.max_transient_bytes,
-        batch_lanes
-        * (6 * band_count * grid_size + 6 * band_count * padded_active + padded_active)
-        * 8,
-    )
-    return (
-        reciprocal_bytes
-        + source_check_bytes
-        + density_and_potential_bytes
-        + transported_bytes
-        + projector_bytes
-        + spline_persistent_bytes
-        + max(xc_stage_bytes, batch_bytes, nlcc_core_bytes, spline_scratch_bytes)
+        layout_active_total=sum(owned_active_counts),
+        channels=2,
+        # Up, down, and total densities plus local, Hartree (+FFT scratch), shared, and two V_eff.
+        field_bytes=(9 * 4 + 2 * 8) * grid_size,
+        # Measured peaks per grid point: 450 B on the CPU and 1710 B on Metal.
+        xc_bytes=(128 if is_cpu else 450) * 4 * grid_size,
+        band_count=band_count,
+        config=config,
     )
 
 

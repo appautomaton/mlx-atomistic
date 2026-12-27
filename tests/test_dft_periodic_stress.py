@@ -6,6 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.dft import (
     GTHProjectorChannel,
@@ -20,6 +21,8 @@ from mlx_atomistic.dft import (
     periodic_analytic_stress,
     periodic_finite_difference_stress,
 )
+from tests.helpers.metal import metal_device
+from tests.test_dft_spin_frozen_stress import _smooth_upf_pseudo
 
 
 def _system() -> PeriodicDFTSystem:
@@ -895,7 +898,7 @@ def test_analytic_stress_grid_reductions_match_float64_oracle_and_strain():
     )
 
 
-def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays_f32(
+def test_analytic_stress_graph_requests_no_memory_and_non_cpu_stays_f32(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from mlx_atomistic.dft import _periodic_analytic_stress as mod
@@ -916,30 +919,24 @@ def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays
         n_bands=2,
         config=scf_config,
     )
-    requests: list[int] = []
-    monkeypatch.setattr(mod._admission, "ensure_workspace", requests.append)
+    # The public stress function has reserved the whole working set before this point.
+    monkeypatch.setattr(_admission, "admit", lambda **_kw: pytest.fail("second request"))
     graph = mod._PeriodicAnalyticStressGraph(
         system,
         base_scf,
         ProductionPBEExchangeCorrelation(),
     )
-    assert requests == [104 * system.grid.size]
-
-    # No additional admission calls during forward or gradient evaluation.
     zero = mx.zeros((3, 3), dtype=mx.float32)
     (grid_total, _terms), grid_grad = mx.value_and_grad(graph._grid_terms)(zero)
     mx.eval(grid_total, grid_grad)
-    assert len(requests) == 1
 
-    # Non-CPU route stays on float32 without float64 casts and reserves double-float scratch once.
+    # Non-CPU route stays on float32 without float64 casts.
     monkeypatch.setattr(mod, "_is_cpu_device", lambda: False)
-    requests.clear()
     graph_non_cpu = mod._PeriodicAnalyticStressGraph(
         system,
         base_scf,
         ProductionPBEExchangeCorrelation(),
     )
-    assert requests == [144 * system.grid.size]
     sample = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
     reduced = mod._stable_scaled_real_sum(sample, mx.array(2.0, dtype=mx.float32), factor=0.5)
     mx.eval(reduced)
@@ -947,9 +944,219 @@ def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays
     assert float(reduced) == pytest.approx(6.0, abs=1.0e-6)
     (grid_non_cpu, _), grad_non_cpu = mx.value_and_grad(graph_non_cpu._grid_terms)(zero)
     mx.eval(grid_non_cpu, grad_non_cpu)
-    assert len(requests) == 1
     assert grid_non_cpu.dtype == mx.float32
     assert grad_non_cpu.dtype == mx.float32
+
+
+@pytest.fixture(scope="module")
+def _unpolarized_stress_sources():
+    """Return converged GTH, UPF, and UPF core-correction states on grids that need memory."""
+
+    from mlx_atomistic.dft import run_periodic_scf
+
+    silicon = _small_silicon_system()
+    upf_positions = ((1.2, 1.8, 2.4), (3.9, 2.0, 4.1))
+    systems = {
+        "gth": PeriodicDFTSystem(
+            silicon.grid.cell, (20, 20, 20), silicon.positions, silicon.pseudopotential
+        ),
+        "upf": PeriodicDFTSystem(
+            (7.0, 7.0, 7.0), (16, 16, 16), upf_positions, _smooth_upf_pseudo(core_amplitude=None)
+        ),
+        "nlcc": PeriodicDFTSystem(
+            (7.0, 7.0, 7.0), (16, 16, 16), upf_positions, _smooth_upf_pseudo(core_amplitude=0.046)
+        ),
+    }
+    scf_config = PeriodicSCFConfig(
+        max_iterations=40,
+        density_tolerance=1.0e-5,
+        energy_tolerance=1.0e-6,
+        orbital_tolerance=1.0e-5,
+    )
+    sources = {}
+    for kind, system in systems.items():
+        controls = {
+            "cutoff_hartree": 2.0,
+            "kpoint_mesh": _mesh(),
+            "n_bands": int(system.electron_count) // 2,
+        }
+        result = run_periodic_scf(system, config=scf_config, **controls)
+        assert result.converged
+        sources[kind] = (system, {**controls, "scf_config": scf_config, "base_result": result})
+    return sources
+
+
+@pytest.mark.parametrize("kind", ["gth", "upf", "nlcc"])
+@pytest.mark.parametrize("entry", ["analytic", "finite_difference"])
+def test_unpolarized_stress_requests_its_whole_workspace_before_any_work(
+    _unpolarized_stress_sources, monkeypatch, entry, kind
+):
+    """Verify one request covers the measured peak, and a limit just below it stops all work."""
+
+    from mlx_atomistic.dft import _periodic_analytic_stress as analytic_module
+    from mlx_atomistic.dft import periodic_stress as module
+    from mlx_atomistic.dft import periodic_upf
+
+    system, controls = _unpolarized_stress_sources[kind]
+    stress = {
+        "analytic": periodic_analytic_stress,
+        "finite_difference": periodic_finite_difference_stress,
+    }[entry]
+    config = PeriodicStressConfig(mode="isotropic")
+    reserve = _admission.admit
+    requests: list[int] = []
+
+    def limited(limit):
+        def admit(planned_bytes=0, *, additional_bytes=0, **options):
+            requests.append(additional_bytes)
+            if limit is not None and additional_bytes > limit:
+                raise MemoryError("compute admission denied")
+            return reserve(planned_bytes, additional_bytes=additional_bytes, **options)
+
+        return admit
+
+    # A cold spline cache, as in the first stress call of a process.
+    periodic_upf._clear_upf_spline_cache()
+    monkeypatch.setattr(_admission, "admit", limited(None))
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    accepted = stress(system, config=config, **controls)
+    peak = mx.get_peak_memory() - before
+    assert len(requests) == 1
+    assert requests[0] >= peak
+
+    periodic_upf._clear_upf_spline_cache()
+    monkeypatch.setattr(_admission, "admit", limited(requests[0]))
+    at_limit = stress(system, config=config, **controls)
+    np.testing.assert_array_equal(at_limit.stress, accepted.stress)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("the calculation started before its memory was reserved")
+
+    monkeypatch.setattr(_admission, "admit", limited(requests[0] - 1))
+    monkeypatch.setattr(module, "_evaluate_periodic_frozen_energy", forbidden)
+    monkeypatch.setattr(module, "_evaluate_periodic_analytic_stress", forbidden)
+    monkeypatch.setattr(periodic_upf, "_get_upf_radial_spline_table", forbidden)
+    monkeypatch.setattr(analytic_module, "_get_upf_radial_spline_table", forbidden)
+    with pytest.raises(MemoryError, match="denied"):
+        stress(system, config=config, **controls)
+
+
+def _eight_silicon_atoms() -> PeriodicDFTSystem:
+    """Return a cell where bands and projectors need more memory than the grid fields."""
+
+    length = 10.26
+    sites = np.array(
+        [(0, 0, 0), (0, 2, 2), (2, 0, 2), (2, 2, 0), (1, 1, 1), (1, 3, 3), (3, 1, 3), (3, 3, 1)]
+    )
+    return PeriodicDFTSystem(
+        (length,) * 3,
+        (18, 18, 18),
+        length * (sites / 4.0 + 0.01),
+        _small_silicon_system().pseudopotential,
+    )
+
+
+def test_analytic_request_covers_the_projectors_of_one_kpoint():
+    """Verify the k-point stage of a cell where projectors need more memory than the grid."""
+
+    from mlx_atomistic.dft import _periodic_analytic_stress as mod
+    from mlx_atomistic.dft import run_periodic_scf
+    from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+
+    system = _eight_silicon_atoms()
+    # Only the shapes matter here, so one SCF iteration is enough.
+    source = run_periodic_scf(
+        system,
+        cutoff_hartree=5.0,
+        kpoint_mesh=_mesh(),
+        n_bands=16,
+        config=PeriodicSCFConfig(max_iterations=1),
+    )
+    graph = mod._PeriodicAnalyticStressGraph(system, source, ProductionPBEExchangeCorrelation())
+    zero = mx.zeros((3, 3), dtype=mx.float32)
+    phases = graph._chunk_phases(0, 1)
+    mx.eval(phases)
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    value, grad = mx.value_and_grad(
+        lambda strain: graph._kpoint_chunk_terms(strain, 0, 1, chunk_phases=phases)[0]
+    )(zero)
+    mx.eval(value, grad)
+    peak = mx.get_peak_memory() - before
+    # Leave out the grid derivative and the retained grids to compare this stage alone.
+    estimate = mod._analytic_graph_bytes(
+        system,
+        (int(source.kpoints[0].basis.active_count),),
+        channels=1,
+        density_fields=1,
+        grid_ad_bytes=0,
+        band_count=16,
+    )
+    assert estimate - 61 * system.grid.size >= peak
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mesh_shape", [(1, 1, 1), (2, 2, 2)])
+def test_unpolarized_stress_request_covers_the_metal_peak_of_many_bands(monkeypatch, mesh_shape):
+    """Verify the band stage on Metal. It once kept the whole PBE derivative alive as well."""
+
+    from mlx_atomistic.dft import MonkhorstPackGrid, run_periodic_scf
+    from mlx_atomistic.dft import periodic_stress as module
+
+    system = _eight_silicon_atoms()
+    controls = {
+        "cutoff_hartree": 5.0,
+        "kpoint_mesh": MonkhorstPackGrid(mesh_shape),
+        "n_bands": 16,
+    }
+    scf_config = PeriodicSCFConfig(
+        max_iterations=40,
+        density_tolerance=1.0e-4,
+        energy_tolerance=1.0e-5,
+        orbital_tolerance=1.0e-4,
+    )
+    requests: list[int] = []
+    reserve = _admission.admit
+
+    def recorded(planned_bytes=0, *, additional_bytes=0, **options):
+        requests.append(additional_bytes)
+        return reserve(planned_bytes, additional_bytes=additional_bytes, **options)
+
+    evaluate = module._evaluate_periodic_frozen_energy
+    devices = []
+
+    def on_device(*args, **options):
+        result = evaluate(*args, **options)
+        devices.append(mx.default_device().type)
+        return result
+
+    pressures = []
+    with metal_device(monkeypatch):
+        base = run_periodic_scf(system, config=scf_config, **controls)
+        assert base.converged
+        monkeypatch.setattr(_admission, "admit", recorded)
+        monkeypatch.setattr(module, "_evaluate_periodic_frozen_energy", on_device)
+        for stress in (periodic_analytic_stress, periodic_finite_difference_stress):
+            requests.clear()
+            mx.clear_cache()
+            before = mx.get_active_memory()
+            mx.reset_peak_memory()
+            result = stress(
+                system,
+                config=PeriodicStressConfig(mode="isotropic"),
+                scf_config=scf_config,
+                base_result=base,
+                **controls,
+            )
+            assert len(requests) == 1
+            assert requests[0] >= mx.get_peak_memory() - before
+            pressures.append(result.pressure)
+    # One analytic evaluation, then the base and four strained cells.
+    assert devices == [mx.DeviceType.gpu] * 6
+    assert pressures[0] == pytest.approx(pressures[1], abs=2.0e-6)
 
 
 @pytest.mark.gpu

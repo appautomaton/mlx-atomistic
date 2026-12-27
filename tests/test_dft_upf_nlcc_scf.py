@@ -2137,13 +2137,13 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
         grid_devices: list[mx.DeviceType] = []
         kpt_devices: list[mx.DeviceType] = []
         xc_devices: list[mx.DeviceType] = []
-        ensure_requests: list[int] = []
+        memory_requests: list[int] = []
         core_builds = 0
         clear_calls = 0
         orig_grid = _PeriodicAnalyticStressGraph._grid_terms
         orig_kpt = _PeriodicAnalyticStressGraph._kpoint_chunk_terms
         orig_xc = ProductionPBEExchangeCorrelation.evaluate
-        orig_ensure = _admission.ensure_workspace
+        orig_admit = _admission.admit
         orig_core_build = periodic_upf._upf_core_charge_density_grid_impl
         orig_clear = mx.clear_cache
 
@@ -2171,9 +2171,9 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
             xc_devices.append(dev)
             return orig_xc(self, density, grid, *args, **kwargs)
 
-        def spy_ensure(needed_bytes: int) -> int:
-            ensure_requests.append(int(needed_bytes))
-            return orig_ensure(needed_bytes)
+        def spy_admit(*args, additional_bytes: int = 0, **kwargs) -> int:
+            memory_requests.append(int(additional_bytes))
+            return orig_admit(*args, additional_bytes=additional_bytes, **kwargs)
 
         def spy_core_build(*args, **kwargs):
             nonlocal core_builds
@@ -2192,7 +2192,7 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
             scoped.setattr(_PeriodicAnalyticStressGraph, "_grid_terms", spy_grid)
             scoped.setattr(_PeriodicAnalyticStressGraph, "_kpoint_chunk_terms", spy_kpt)
             scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
-            scoped.setattr(_admission, "ensure_workspace", spy_ensure)
+            scoped.setattr(_admission, "admit", spy_admit)
             scoped.setattr(
                 periodic_upf, "_upf_core_charge_density_grid_impl", spy_core_build
             )
@@ -2201,6 +2201,7 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
                 "mlx_atomistic.dft.periodic_stress.run_periodic_scf", forbid_scf
             )
 
+            stress_start_bytes = mx.get_active_memory()
             mx.reset_peak_memory()
             stress_gpu = periodic_analytic_stress(
                 mixed_sys,
@@ -2219,7 +2220,8 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
             assert len(grid_devices) == 1
             assert len(kpt_devices) >= 1
             assert len(xc_devices) == 1
-            assert len(ensure_requests) == 1
+            assert len(memory_requests) == 1
+            assert memory_requests[0] >= stress_peak_bytes - stress_start_bytes
             assert core_builds == 0
             assert clear_calls == 0
 
