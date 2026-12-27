@@ -246,6 +246,22 @@ def _validate_spin_resume_arrays(
     return up_raw, down_raw
 
 
+def _validate_mixer_arrays(
+    state: _PeriodicSCFContinuationState,
+    expected_shape: tuple[int, ...],
+) -> None:
+    """Check every history array by its metadata before anything is copied."""
+
+    for values in (*state.mixer_state.densities, *state.mixer_state.residuals):
+        if not _has_exact_shape_and_dtype(
+            values,
+            expected_shape=expected_shape,
+            mlx_dtype=mx.float32,
+            numpy_dtype=np.float32,
+        ):
+            raise ValueError("DIIS checkpoint arrays have incompatible shape or dtype")
+
+
 def _restore_density(
     state: _PeriodicSCFContinuationState,
     *,
@@ -424,6 +440,7 @@ def _restore_continuation_state(
     grid: RealSpaceGrid,
     electron_count: float,
     mixer: LinearMixer | PulayDIISMixer,
+    mixer_shape: tuple[int, ...] | None = None,
 ) -> tuple[
     mx.array,
     dict[int, _CompactLaneState],
@@ -448,7 +465,10 @@ def _restore_continuation_state(
         ownership=ownership,
         band_count=band_count,
     )
-    mixer._restore_checkpoint_state(state.mixer_state, expected_shape=grid.shape)
+    mixer._restore_checkpoint_state(
+        state.mixer_state,
+        expected_shape=grid.shape if mixer_shape is None else mixer_shape,
+    )
     return (
         density,
         previous_states,
@@ -470,6 +490,7 @@ def _restore_spin_continuation_state(
     expected_magnetization: float | None,
     mixer: LinearMixer | PulayDIISMixer,
     magnetization_mixer: LinearMixer,
+    mixer_shape: tuple[int, ...] | None = None,
 ) -> tuple[
     mx.array,
     tuple[dict[int, _CompactLaneState], dict[int, _CompactLaneState]],
@@ -480,6 +501,7 @@ def _restore_spin_continuation_state(
 ]:
     up_raw, down_raw = _validate_spin_resume_arrays(state, grid=grid)
     if isinstance(state, _PeriodicSCFContinuationState):
+        _validate_mixer_arrays(state, grid.shape if mixer_shape is None else mixer_shape)
         _validate_owner_lanes(
             state.down_coefficient_map,
             state.down_owned_coefficients,
@@ -498,6 +520,7 @@ def _restore_spin_continuation_state(
             grid=grid,
             electron_count=electron_count,
             mixer=mixer,
+            mixer_shape=mixer_shape,
         )
     )
     up = _owned_device_copy(up_raw, dtype=mx.float32)

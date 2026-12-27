@@ -425,6 +425,14 @@ class PeriodicSCFConfig:
     in the local Hamiltonian action and shorter GTH overlap reductions.
     This trades speed for accuracy without changing solver tolerances.
     The default ``"standard"`` keeps the FFT path.
+
+    ``mixer="spin_diis"`` updates both spin densities with one Pulay history
+    and one set of coefficients. The default ``"diis"`` and ``"linear"`` mix
+    the charge and damp the magnetization separately. The option needs a fixed
+    magnetization without smearing. ``mixing_beta`` damps the charge and
+    ``spin.magnetization_mixing_beta`` the magnetization, as in the other
+    modes. A paused run can continue in the same process, but durable
+    checkpoints are not supported.
     """
 
     max_iterations: int = 40
@@ -468,7 +476,21 @@ class PeriodicSCFConfig:
         ):
             msg = "unconstrained collinear spin requires Fermi-Dirac smearing"
             raise ValueError(msg)
+        if self.mixer == "spin_diis" and (
+            self.spin is None
+            or self.spin.mode != "fixed_magnetization"
+            or self.smearing is not None
+        ):
+            msg = "mixer 'spin_diis' requires fixed_magnetization spin without smearing"
+            raise ValueError(msg)
         self._compact_batch_policy()
+
+    def _require_durable_mixer(self) -> None:
+        """Refuse a mixer whose history the durable checkpoint format cannot hold."""
+
+        if self.mixer == "spin_diis":
+            msg = "mixer 'spin_diis' does not support durable checkpoints"
+            raise ValueError(msg)
 
     def _validate_iteration_controls(self) -> None:
         if self.max_iterations <= 0:
@@ -486,8 +508,8 @@ class PeriodicSCFConfig:
         if not 0.0 < self.mixing_beta <= 1.0:
             msg = "mixing_beta must lie in (0, 1]"
             raise ValueError(msg)
-        if self.mixer not in {"linear", "diis"}:
-            msg = "mixer must be 'linear' or 'diis'"
+        if self.mixer not in {"linear", "diis", "spin_diis"}:
+            msg = "mixer must be 'linear', 'diis' or 'spin_diis'"
             raise ValueError(msg)
 
     def _validate_eigensolver_controls(self) -> None:
