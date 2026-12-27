@@ -939,6 +939,10 @@ class Simulation:
             virtual_sites=self._carry.virtual_sites,
         )
         new_pos = result.positions
+        if isinstance(self._carry, NPTHotCarry):
+            # The minimizer wraps atoms, but volume moves need the images they came from.
+            start = self._carry.state.positions
+            new_pos = start + self._carry.cell.minimum_image(new_pos - start)
         new_vel = self._carry.state.velocities
         if self._carry.constraints is not None:
             new_pos, _ = self._carry.constraints.apply_positions(
