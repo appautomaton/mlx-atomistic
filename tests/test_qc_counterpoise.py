@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
+import sys
 import tracemalloc
+import weakref
 from dataclasses import fields, replace
 from types import SimpleNamespace
 
@@ -26,7 +29,11 @@ from mlx_atomistic.qc import (
 from mlx_atomistic.qc._gto_kernels import compute_eri_2c_matrix
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._validation import compute_core_hamiltonian_fingerprint
-from mlx_atomistic.qc.counterpoise import compute_counterpoise_interaction
+from mlx_atomistic.qc.counterpoise import (
+    CounterpoiseGradientResult,
+    compute_counterpoise_gradient,
+    compute_counterpoise_interaction,
+)
 from mlx_atomistic.qc.grad import _factorize_metric_2c
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_ks import run_rks
@@ -224,8 +231,14 @@ def test_dispersion_is_off_by_default_and_never_changes_the_electronic_energies(
     corrected = compute_counterpoise_interaction(*fragments, **inputs, dispersion="d3bj")
     for name in ("compute_d3bj_dispersion", "resolve_d3bj_params"):
         monkeypatch.setattr(counterpoise, name, lambda *_, **__: pytest.fail("D3 was used"))
-    monkeypatch.setattr(counterpoise, "_admission", None)
+    requests = []
+    monkeypatch.setattr(
+        counterpoise,
+        "_admission",
+        SimpleNamespace(admit=lambda *, additional_bytes: requests.append(additional_bytes)),
+    )
     default = compute_counterpoise_interaction(*fragments, **inputs)
+    assert requests == [64 * 3**2]  # Only the dimer, without the tiles of D3.
 
     assert default.dispersion_interaction_energy is default.dispersion_params is None
     assert default.dispersion_c6_table_sha256 is None
@@ -248,21 +261,29 @@ def _traced_peak(function):
 def test_dispersion_forecast_covers_the_dimer_and_the_pair_arrays():
     # 300 atoms fill one whole D3 tile and start a second one. Larger sizes use the count only.
     count, symbols = 300, ["H", "C", "N", "O", "S", "H"] * 50
+    for_gradient = {"with_gradient": True}
     positions = np.stack(np.unravel_index(np.arange(count), (7, 7, 7)), axis=1) * 3.0
     system = MolecularSystem.from_positions(symbols, positions)
     forecast = counterpoise._d3bj_workspace_bytes
     evaluation = _traced_peak(lambda: compute_d3bj_dispersion(system, compute_gradient=False))
     assert 4 << 20 < evaluation < forecast(count, 5)
+    gradient = _traced_peak(lambda: compute_d3bj_dispersion(system, compute_gradient=True))
+    assert evaluation < gradient < forecast(count, 5, **for_gradient)
 
     construction = _traced_peak(lambda: MolecularSystem.from_positions(symbols, positions))
     pair_bytes = construction / (count * (count - 1) / 2)
     assert 80 < pair_bytes < 128
     for atoms in (1_000, 100_000):
-        assert forecast(atoms, 5) > pair_bytes * atoms * (atoms - 1) / 2
+        pairs = pair_bytes * atoms * (atoms - 1) / 2
+        assert forecast(atoms, 5) >= counterpoise._dimer_workspace_bytes(atoms) > pairs
     assert forecast(count, 36) - forecast(count, 1) == 8 * count * 5 * 35
 
 
-def test_dispersion_memory_refusal_comes_before_the_dimer(monkeypatch):
+@pytest.mark.parametrize(
+    "compute", [compute_counterpoise_interaction, compute_counterpoise_gradient]
+)
+@pytest.mark.parametrize("dispersion", [None, "d3bj"])
+def test_memory_refusal_comes_before_the_dimer(monkeypatch, compute, dispersion):
     fragments, requests = _water_and_hydrogen_fluoride(), []
 
     def refuse(**kwargs):
@@ -274,13 +295,17 @@ def test_dispersion_memory_refusal_comes_before_the_dimer(monkeypatch):
 
     monkeypatch.setattr(counterpoise, "_admission", SimpleNamespace(admit=refuse))
     monkeypatch.setattr(molecule, "_pairwise_nuclear_repulsion", fail)
-    for name in ("compute_d3bj_dispersion", "build_ri_integrals"):
+    for name in ("compute_d3bj_dispersion", "build_ri_integrals", "compute_eri_3c"):
         monkeypatch.setattr(counterpoise, name, fail)
     with pytest.raises(MemoryError, match="refused"):
-        compute_counterpoise_interaction(
-            *fragments, "sto-3g", functional="b3lyp", dispersion="d3bj"
-        )
-    assert requests == [{"additional_bytes": counterpoise._d3bj_workspace_bytes(5, 3)}]
+        compute(*fragments, "sto-3g", functional="b3lyp", dispersion=dispersion)
+    with_gradient = compute is compute_counterpoise_gradient
+    expected = (
+        counterpoise._dimer_workspace_bytes(5)
+        if dispersion is None
+        else counterpoise._d3bj_workspace_bytes(5, 3, with_gradient)
+    )
+    assert requests == [{"additional_bytes": expected}]
 
 
 @pytest.mark.parametrize(
@@ -453,3 +478,218 @@ def test_component_gradient_moves_real_and_ghost_sites(functional, which):
         assert slope == pytest.approx((ahead - behind) / 6e-4, abs=2e-8)
         # A ghost has no nucleus, but the energy follows its functions.
         assert abs(slope) > 2e-5
+
+
+def _dimer_grid(fragments):
+    dimer = _joined(*fragments)
+    return build_molecular_grid(dimer, level="coarse", n_radial=14, angular_degree=9)
+
+
+def test_interaction_gradient_is_the_derivative_of_the_interaction_energy():
+    fragments = _helium(), _helium_hydride(2.0)
+    options = {"functional": "b3lyp", "dispersion": "d3bj"}
+    result = compute_counterpoise_gradient(
+        *fragments, "def2-svp", grid=_dimer_grid(fragments), **options
+    )
+    # Real and ghost atoms of both fragments move at once and by different amounts.
+    direction = np.array([[0.3, -0.2, 0.5], [-0.4, 0.1, 0.2], [0.25, 0.35, -0.6]])
+    ahead, behind = (
+        compute_counterpoise_interaction(
+            *moved, "def2-svp", grid=_dimer_grid(moved), config=_TIGHT, **options
+        )
+        for moved in (_displaced(fragments, h * direction) for h in (3e-4, -3e-4))
+    )
+    for gradient, name in (
+        (result.interaction_gradient, "interaction_energy"),
+        (result.dispersion_interaction_gradient, "dispersion_interaction_energy"),
+        (
+            result.dispersion_corrected_interaction_gradient,
+            "dispersion_corrected_interaction_energy",
+        ),
+    ):
+        slope = (getattr(ahead, name) - getattr(behind, name)) / 6e-4
+        assert np.sum(gradient * direction) == pytest.approx(slope, abs=2e-8)
+    np.testing.assert_array_equal(result.interaction_forces, -result.interaction_gradient)
+    np.testing.assert_array_equal(
+        result.dispersion_corrected_interaction_forces,
+        -result.interaction_gradient - result.dispersion_interaction_gradient,
+    )
+
+    same = compute_counterpoise_interaction(
+        *fragments, "def2-svp", grid=_dimer_grid(fragments), config=_TIGHT, **options
+    )
+    for name in ("dimer_energy", "fragment_a_energy", "fragment_b_energy"):
+        assert getattr(result.energies, name) == pytest.approx(getattr(same, name), abs=1e-10)
+    for name in ("ks_model", "geometry_fingerprint", "basis_fingerprint", "fragment_charges"):
+        assert getattr(result.energies, name) == getattr(same, name)
+    assert result.energies.dispersion_interaction_energy == same.dispersion_interaction_energy
+
+    arrays = [getattr(result, f.name) for f in fields(result) if f.name != "energies"]
+    arrays += [result.interaction_gradient, result.dispersion_corrected_interaction_forces]
+    for array in arrays:
+        assert array.shape == (3, 3) and array.dtype == np.float64 and not array.flags.writeable
+        np.testing.assert_allclose(array.sum(axis=0), 0.0, atol=1e-10)
+
+    # The same dimer with its fragments in the other order only permutes the rows.
+    exchanged = compute_counterpoise_gradient(
+        *fragments[::-1], "def2-svp", grid=_dimer_grid(fragments[::-1]), **options
+    )
+    order = [2, 0, 1]
+    np.testing.assert_allclose(
+        exchanged.interaction_gradient[order], result.interaction_gradient, atol=1e-9
+    )
+    np.testing.assert_allclose(
+        exchanged.fragment_b_gradient[order], result.fragment_a_gradient, atol=1e-9
+    )
+
+    # The interaction weakens with distance. It need not vanish in a finite basis.
+    apart = _helium(), _helium_hydride(5.0)
+    far = compute_counterpoise_gradient(
+        *apart, "def2-svp", grid=_dimer_grid(apart), functional="b3lyp"
+    )
+    assert far.dispersion_interaction_gradient is None
+    assert far.dispersion_corrected_interaction_forces is None
+    pull = [abs(found.interaction_gradient[0, 2]) for found in (result, far)]
+    assert 0.0 < pull[1] < 0.1 * pull[0]
+
+
+def test_gradient_builds_ri_once_and_keeps_one_state(monkeypatch):
+    from mlx_atomistic.qc import mol_ks_grad
+
+    fragments = _helium(), _helium_hydride(2.0)
+    dimer = _joined(*fragments)
+    basis, aux = load_basis(dimer, "def2-svp"), load_basis(dimer, _AUX_BASIS)
+    grid = _dimer_grid(fragments)
+    raw, gammas, states, live = [], [], [], []
+    build, density, solve = (
+        counterpoise.compute_eri_3c,
+        mol_ks_grad._build_rks_2e_densities,
+        counterpoise.run_rks,
+    )
+
+    def alive(references):
+        return sum(reference() is not None for reference in references)
+
+    def build_raw(*args, **kwargs):
+        array = build(*args, **kwargs)
+        raw.append(weakref.ref(array))
+        return array
+
+    def build_density(*args, **kwargs):
+        assert alive(gammas) == 0
+        gamma_3c, gamma_2c = density(*args, **kwargs)
+        gammas.append(weakref.ref(gamma_3c))
+        return gamma_3c, gamma_2c
+
+    def solve_state(*args, **kwargs):
+        live.append((alive(raw), alive(gammas), alive(states)))
+        result = solve(*args, **kwargs)
+        states.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(counterpoise, "compute_eri_3c", build_raw)
+    monkeypatch.setattr(mol_ks_grad, "_build_rks_2e_densities", build_density)
+    monkeypatch.setattr(counterpoise, "run_rks", solve_state)
+    monkeypatch.setattr(
+        counterpoise, "build_ri_integrals", lambda *_, **__: pytest.fail("built RI twice")
+    )
+    plain = compute_counterpoise_gradient(
+        *fragments, basis, aux_basis=aux, functional="pbe0", grid=grid
+    )
+    # The raw integrals are gone before the first SCF, and each state before the next one.
+    assert len(raw) == 1 and len(gammas) == len(states) == 3 and live == [(0, 0, 0)] * 3
+
+    # A repeated function changes nothing but the rank. The projection keeps the raw integrals.
+    def repeat(functions):
+        first = functions.shells[0]
+        return replace(
+            functions,
+            shells=(*functions.shells, first),
+            n_ao=functions.n_ao + first.n_functions,
+        )
+
+    for bases, kept in (((basis, repeat(aux)), 1), ((repeat(basis), aux), 0)):
+        for record in (raw, gammas, states, live):
+            record.clear()
+        redundant = compute_counterpoise_gradient(
+            *fragments, bases[0], aux_basis=bases[1], functional="pbe0", grid=grid
+        )
+        assert len(raw) == 1 and live == [(kept, 0, 0)] * 3
+        for name in ("dimer_gradient", "fragment_a_gradient", "fragment_b_gradient"):
+            np.testing.assert_allclose(
+                getattr(redundant, name), getattr(plain, name), rtol=0, atol=2e-8
+            )
+
+
+def test_gradient_refuses_unsupported_input_before_integrals(monkeypatch):
+    fragments = _helium(), _helium(4.0)
+    with pytest.raises(ValueError, match="n_electrons must be at least 1"):
+        MolecularSystem.from_positions(["H"], [[0.0, 0.0, 4.0]], charge=1)
+    grid = build_molecular_grid(_joined(*fragments), n_radial=2, angular_degree=3)
+    unlabeled = replace(grid, atom_positions_bohr=None, atomic_numbers=None)
+    with monkeypatch.context() as patch:
+        for name in ("compute_eri_3c", "compute_eri_2c_matrix", "build_ri_integrals"):
+            patch.setattr(counterpoise, name, lambda *_, **__: pytest.fail("integrals were built"))
+        for changes, message in (
+            ({"fragment_b": _helium(4.0, charge=1, spin=1)}, "must be closed-shell"),
+            ({"grid": unlabeled}, "grid has no atom_positions_bohr"),
+            ({"functional": "cam-b3lyp"}, "range-separated"),
+            ({"config": RKSConfig(backend="mlx_fp32")}, "only on the CPU"),
+            ({"dispersion": "d3bj", "functional": "lda"}, "no D3.BJ. parameters match"),
+        ):
+            inputs = {"fragment_a": fragments[0], "fragment_b": fragments[1], "basis": "sto-3g"}
+            with pytest.raises(ValueError, match=message):
+                compute_counterpoise_gradient(**(inputs | {"functional": "pbe"} | changes))
+
+    # Exact exchange uses no grid, so its derivative does not depend on the labels of one.
+    labels = (
+        compute_counterpoise_gradient(*fragments, "sto-3g", functional="hf", grid=given)
+        for given in (grid, unlabeled)
+    )
+    assert next(labels) == next(labels)
+
+    # A dimer that does not converge stops the fragments and every derivative.
+    solves = _record_calls(monkeypatch, "run_rks")
+    monkeypatch.setattr(
+        counterpoise, "_component_gradient", lambda *_: pytest.fail("used an unconverged state")
+    )
+    with pytest.raises(ValueError, match="SCF for the dimer did not converge"):
+        compute_counterpoise_gradient(
+            *fragments, "sto-3g", functional="hf", config=RKSConfig(max_iterations=1)
+        )
+    assert len(solves) == 1
+    # Only the omitted config is tight.
+    assert solves[0][1]["config"].energy_tol == RKSConfig().energy_tol
+
+
+def test_gradient_result_checks_its_parts():
+    fragments = _helium(), _helium(4.0)
+    energies = compute_counterpoise_interaction(*fragments, "sto-3g", functional="hf")
+    rows = np.arange(6.0).reshape(2, 3)
+    result = CounterpoiseGradientResult(energies, rows, 0.5 * rows, 0.25 * rows)
+    rows[0, 0] = 9.0
+    assert result.dimer_gradient[0, 0] == 0.0 and result == replace(result)
+    np.testing.assert_array_equal(result.interaction_gradient, 0.25 * result.dimer_gradient)
+    assert result != replace(result, fragment_a_gradient=rows)
+    with pytest.raises(ValueError, match="fragment_b_gradient must be a finite"):
+        replace(result, fragment_b_gradient=rows[:1])
+    with pytest.raises(ValueError, match="have to come together"):
+        replace(result, dispersion_interaction_gradient=rows)
+
+
+def test_energies_do_not_load_the_gradient_modules():
+    code = """
+import sys
+from mlx_atomistic import qc
+
+a, b = (qc.MolecularSystem.from_positions(["He"], [[0, 0, z]]) for z in (0.0, 4.0))
+qc.compute_counterpoise_interaction(a, b, "sto-3g", functional="hf")
+drivers = {"mlx_atomistic.qc.mol_ks_grad", "mlx_atomistic.qc.grad"}
+assert not drivers & set(sys.modules), drivers & set(sys.modules)
+qc.compute_counterpoise_gradient(a, b, "sto-3g", functional="hf")
+assert drivers <= set(sys.modules)
+"""
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
