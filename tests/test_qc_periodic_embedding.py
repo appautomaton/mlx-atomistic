@@ -11,6 +11,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._nearest_image import prepare_cell
+from mlx_atomistic.qc import periodic_embedding as module
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell, select_embedding_shell
@@ -20,6 +22,8 @@ from mlx_atomistic.qc.periodic_embedding import (
     PeriodicEmbeddingResult,
     _ewald_real_cpu,
     _fibonacci_sphere_unit_vectors,
+    _finite_coulomb_potential,
+    _min_distance_to_mm,
     _validate_cell_bohr,
     build_periodic_compensated_embedding,
     compute_periodic_ewald_potential,
@@ -353,6 +357,113 @@ def test_periodic_compensated_embedding_accuracy_conservation_and_ri_rhf() -> No
     # Periodic outer-sphere reaction field shifts the embedded electronic energy distinctly.
     assert abs(rhf_comp.total_energy - rhf_gas.total_energy) > 1e-4
     assert abs(rhf_comp.total_energy - rhf_near.total_energy) > 1e-5
+
+
+_NO_SHELL = EmbeddingShell(PointChargeField.from_positions([], []), (), 0.0)
+_PAIR = np.array([[1.5, -3.0, 0.0], [-1.5, 3.0, 0.0]])
+
+
+def _embed_origin(
+    cell: np.ndarray, *, positions: np.ndarray = _PAIR, preserve: bool = True
+) -> tuple[PeriodicEmbeddingResult, np.ndarray, np.ndarray]:
+    """Fit the field of a neutral pair around the origin, and evaluate it and the direct sum."""
+
+    ewald = {"alpha": 0.65, "r_cut": 8.0, "g_cut": 6.0}
+    result = build_periodic_compensated_embedding(
+        [[0.0, 0.0, 0.0]],
+        _NO_SHELL,
+        cell,
+        positions,
+        [1.0, -1.0],
+        n_surface_charges=32,
+        n_probe_points=48,
+        preserve_shell_net_charge=preserve,
+        **ewald,
+    )
+    probes = np.array([[0.0, 0.25, 0.0], [0.5, -0.8, 0.2]])
+    direct = compute_periodic_ewald_potential(cell, positions, [1.0, -1.0], probes, **ewald)
+    fitted = _finite_coulomb_potential(probes, result.surface_coords_bohr, result.surface_charges)
+    return (
+        result,
+        fitted + result.potential_offset_ha_per_e,
+        direct.potential_ha_per_e,
+    )
+
+
+@pytest.mark.parametrize("preserve", [True, False], ids=["keep-charge", "free-charge"])
+def test_fitted_field_does_not_depend_on_the_cell_vectors(preserve: bool) -> None:
+    cube = np.diag([8.0, 8.0, 8.0])
+    expected, field, direct = _embed_origin(cube, preserve=preserve)
+    # The nearest atom sets the radius of the probes and with it that of the surface.
+    distance = math.sqrt(11.25)
+    assert expected.probe_radius_bohr == pytest.approx(0.5 * distance, rel=1e-14)
+    assert expected.surface_radius_bohr == pytest.approx(0.5 * distance + 2.0, rel=1e-14)
+    np.testing.assert_allclose(direct, [-0.02458591, 0.12641870], atol=1e-8)
+    assert expected.rms_potential_error_ha_per_e < 0.0062
+
+    cases = [
+        (np.array([[8.0, 0.0, 0.0], [8.0 * k, 8.0, 0.0], [0.0, 0.0, 8.0]]), _PAIR)
+        for k in (1, -1, 4, -4)
+    ]
+    # The atoms may also be given in other periodic copies.
+    cases.append((cube, _PAIR + [[8.0, -16.0, 0.0], [-24.0, 0.0, 8.0]]))
+    for cell, positions in cases:
+        result, moved_field, moved_direct = _embed_origin(
+            cell, positions=positions, preserve=preserve
+        )
+        np.testing.assert_allclose(moved_direct, direct, atol=1e-13)
+        assert result.probe_radius_bohr == pytest.approx(expected.probe_radius_bohr, rel=1e-13)
+        assert result.surface_radius_bohr == pytest.approx(expected.surface_radius_bohr, rel=1e-13)
+        # Rounding of the geometry is about 1e-15 and grows with the norm of the charges.
+        np.testing.assert_allclose(moved_field, field, atol=1e-12)
+        assert result.rms_potential_error_ha_per_e == pytest.approx(
+            expected.rms_potential_error_ha_per_e, abs=1e-12
+        )
+
+
+def test_distances_equal_a_search_of_all_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(12)
+    turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    # A flat oblique cell, where many points have no atom within half the smallest height.
+    vectors = np.array([[9.0, 0.0, 0.0], [3.0, 8.0, 0.0], [1.0, -1.5, 4.0]]) @ turn
+    sheared = np.array([[1.0, 0.0, 0.0], [5.0, 1.0, 0.0], [-3.0, 4.0, 1.0]]) @ vectors
+    points = rng.uniform(-10.0, 10.0, (30, 3))
+    atoms = rng.uniform(-10.0, 10.0, (3, 3))
+    steps = np.arange(-7, 8)
+    images = np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), axis=-1).reshape(-1, 3)
+    copies = (atoms[:, None] + images @ vectors).reshape(-1, 3)
+    expected = np.min(np.linalg.norm(points[:, None] - copies, axis=2), axis=1)
+
+    searched = []
+    original = module.shortest_images
+
+    def record(displacements: np.ndarray, *cell: np.ndarray) -> np.ndarray:
+        searched.append(displacements.shape[:2])
+        return original(displacements, *cell)
+
+    monkeypatch.setattr(module, "shortest_images", record)
+    monkeypatch.setattr(module, "_DISTANCE_POINTS_PER_BLOCK", 7)
+    # At most seven points and fourteen pairs in one block.
+    monkeypatch.setattr(module, "_EWALD_SCRATCH_CAP_BYTES", 14 * 128)
+    none = np.empty((0, 3))
+    basis, inverse = prepare_cell(sheared)
+    found = _min_distance_to_mm(points, none, atoms, basis, inverse)
+    np.testing.assert_allclose(found, expected, rtol=1e-12)
+    # Rounding alone settles the points with an atom within half the smallest height.
+    half_height = 0.5 * np.min(1.0 / np.linalg.norm(np.linalg.inv(basis), axis=0))
+    n_far = int(np.sum(expected > half_height))
+    assert 0 < n_far < 30
+    assert sum(n_points * n_atoms for n_points, n_atoms in searched) == n_far * 3
+    assert all(n_points <= 7 and n_points * n_atoms <= 14 for n_points, n_atoms in searched)
+
+    # Atoms of the explicit shell count only where they are.
+    shell = points[:1] + vectors[0] + [0.0, 0.3, 0.0]
+    alone = _min_distance_to_mm(points[:1], shell, none, basis, inverse)
+    np.testing.assert_allclose(alone, np.linalg.norm(shell - points[0]), rtol=1e-14)
+    assert alone[0] > 5.0
+    np.testing.assert_allclose(
+        _min_distance_to_mm(points[:1], none, shell, basis, inverse), 0.3, rtol=1e-12
+    )
 
 
 def test_periodic_embedding_edge_cases_and_validation_guards() -> None:
