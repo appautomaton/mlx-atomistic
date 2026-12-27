@@ -102,7 +102,11 @@ from mlx_atomistic.dft.periodic_upf import (
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
-from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation, SpinXCResult
+from mlx_atomistic.dft.spin_gga import (
+    _PRODUCTION_SPIN_PBE_CONTRACT_ID,
+    ProductionSpinPBEExchangeCorrelation,
+    SpinXCResult,
+)
 from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
     XCResult,
@@ -2489,6 +2493,13 @@ class _PeriodicSCFController:
                 self.setup.spin_xc.name
                 if self.setup.spin_xc is not None
                 else (None if self.setup.xc is None else self.setup.xc.name)
+            ),
+            _spin_mode=(None if self.setup.spin is None else self.setup.spin.mode),
+            _hpsi_precision=self.setup.config.hpsi_precision,
+            _spin_xc_revision=(
+                _PRODUCTION_SPIN_PBE_CONTRACT_ID
+                if type(self.setup.spin_xc) is ProductionSpinPBEExchangeCorrelation
+                else None
             ),
         )
         if self.progress.converged and self.setup.nlcc_core is not None:

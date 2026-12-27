@@ -950,6 +950,21 @@ class PeriodicSCFResult:
         repr=False,
         compare=False,
     )
+    _spin_mode: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    _hpsi_precision: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    _spin_xc_revision: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     # These optional accelerators belong to this result only. A dataclass
     # replacement must not inherit another result's live runtime resources.
@@ -1174,6 +1189,109 @@ class PeriodicBandStructureResult:
             "density_source": self.density_source,
             "guard_band_count": self.guard_band_count,
             "timings_ms": dict(self.timings),
+            "reused_density": True,
+            "self_consistency_iterations": 0,
+            "dense_full_hamiltonian": False,
+        }
+
+
+@dataclass(frozen=True)
+class PeriodicSpinBandChannelEnergies:
+    """Frozen-density band energies and residuals for one collinear spin channel.
+
+    Args:
+        label: Spin channel identifier (``"up"`` or ``"down"``).
+        eigenvalues: Band energies in Hartree with shape ``(n_kpoints, n_bands)``.
+        residuals: Direct eigensolver residuals with the same shape.
+        occupied_band_count: Fixed integer occupied band count from the source SCF.
+    """
+
+    label: str
+    eigenvalues: mx.array
+    residuals: mx.array
+    occupied_band_count: int
+
+    @property
+    def n_bands(self) -> int:
+        """Return the number of bands solved at every k-point."""
+
+        return int(self.eigenvalues.shape[1])
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-safe channel band-energy summary."""
+
+        return {
+            "label": self.label,
+            "occupied_band_count": self.occupied_band_count,
+            "n_bands": self.n_bands,
+            "eigenvalues_hartree": np.asarray(self.eigenvalues).tolist(),
+            "residuals": np.asarray(self.residuals).tolist(),
+        }
+
+
+@dataclass(frozen=True)
+class PeriodicSpinBandEnergiesResult:
+    """Fixed-density collinear spin band energies along a reduced-coordinate path.
+
+    Retains energies and direct residuals only, without keeping per-point
+    eigenvectors or inferring a Fermi level or band gap.
+
+    Args:
+        kpoints: Evaluated reduced-coordinate path points in request order.
+        channels: Ordered ``("up", "down")`` spin-channel band energies.
+        cutoff_hartree: Plane-wave kinetic cutoff in Hartree from the source SCF.
+        source_system_fingerprint: Exact SHA-256 fingerprint of the source system.
+        source_xc_functional: Verified spin exchange-correlation identifier.
+        source_spin_mode: Verified source collinear spin mode.
+        source_magnetization: Fixed integrated magnetization ``N_up - N_down``.
+        timings: Wall-clock phase timings in milliseconds.
+        guard_band_count: Additional unpublished states used to stabilize the
+            requested eigenspace boundary.
+    """
+
+    kpoints: tuple[KPoint, ...]
+    channels: tuple[PeriodicSpinBandChannelEnergies, PeriodicSpinBandChannelEnergies]
+    cutoff_hartree: float
+    source_system_fingerprint: str
+    source_xc_functional: str
+    source_spin_mode: str
+    source_magnetization: float
+    timings: dict[str, float]
+    guard_band_count: int = 0
+
+    @property
+    def up(self) -> PeriodicSpinBandChannelEnergies:
+        """Return the spin-up channel band energies."""
+
+        return self.channels[0]
+
+    @property
+    def down(self) -> PeriodicSpinBandChannelEnergies:
+        """Return the spin-down channel band energies."""
+
+        return self.channels[1]
+
+    @property
+    def n_bands(self) -> int:
+        """Return the common number of bands solved per channel and k-point."""
+
+        return self.channels[0].n_bands
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-safe summary without eigenspaces or gap claims."""
+
+        return {
+            "kpoints": [point.to_dict() for point in self.kpoints],
+            "channels": [channel.to_dict() for channel in self.channels],
+            "n_bands": self.n_bands,
+            "cutoff_hartree": self.cutoff_hartree,
+            "source_system_fingerprint": self.source_system_fingerprint,
+            "source_xc_functional": self.source_xc_functional,
+            "source_spin_mode": self.source_spin_mode,
+            "source_magnetization": self.source_magnetization,
+            "guard_band_count": self.guard_band_count,
+            "timings_ms": dict(self.timings),
+            "density_source": "scf_result",
             "reused_density": True,
             "self_consistency_iterations": 0,
             "dense_full_hamiltonian": False,

@@ -10,6 +10,9 @@ import mlx.core as mx
 from mlx_atomistic.dft._periodic_band import (
     run_periodic_band_structure as _run_periodic_band_structure,
 )
+from mlx_atomistic.dft._periodic_band import (
+    run_periodic_spin_band_energies as _run_periodic_spin_band_energies,
+)
 from mlx_atomistic.dft._periodic_davidson import (
     solve_periodic_eigenproblem as solve_periodic_eigenproblem,
 )
@@ -43,6 +46,12 @@ from mlx_atomistic.dft._periodic_models import (
 )
 from mlx_atomistic.dft._periodic_models import PeriodicSCFConfig as PeriodicSCFConfig
 from mlx_atomistic.dft._periodic_models import PeriodicSCFResult as PeriodicSCFResult
+from mlx_atomistic.dft._periodic_models import (
+    PeriodicSpinBandChannelEnergies as PeriodicSpinBandChannelEnergies,
+)
+from mlx_atomistic.dft._periodic_models import (
+    PeriodicSpinBandEnergiesResult as PeriodicSpinBandEnergiesResult,
+)
 from mlx_atomistic.dft._periodic_models import (
     PeriodicSpinChannelResult as PeriodicSpinChannelResult,
 )
@@ -305,5 +314,58 @@ def run_periodic_band_structure(
         guard_bands=guard_bands,
         config=config,
         xc_functional=xc_functional,
+        observer=observer,
+    )
+
+
+def run_periodic_spin_band_energies(
+    system: PeriodicDFTSystem,
+    source: PeriodicSCFResult,
+    band_path: BandPath,
+    *,
+    n_bands: int | None = None,
+    guard_bands: int = 0,
+    config: PeriodicDavidsonConfig | None = None,
+    observer: RuntimeObserver | None = None,
+) -> PeriodicSpinBandEnergiesResult:
+    """Solve fixed-density collinear spin band energies along a reduced path.
+
+    The ionic local potential and valence Hartree potential are built once from
+    ``source``, and ``ProductionSpinPBEExchangeCorrelation`` is evaluated once
+    per path to form separate up and down effective potentials. Scalar
+    norm-conserving UPF inputs with verified nonlinear core correction split
+    the frozen core equally between the two exchange-correlation inputs only.
+    Only band energies and direct residuals are retained.
+
+    Args:
+        system: Periodic GTH or scalar norm-conserving UPF system matching the
+            source SCF calculation.
+        source: Converged fixed-magnetization fixed-occupation collinear spin
+            ``PeriodicSCFResult`` produced with ``ProductionSpinPBEExchangeCorrelation``
+            and standard ``Hpsi`` precision.
+        band_path: Explicit reduced-coordinate k-point path.
+        n_bands: Lowest bands to return for each spin channel. Defaults to
+            ``max(N_up, N_down) + 8`` and must be at least ``max(1, N_up, N_down)``.
+        guard_bands: Extra unpublished states around the requested boundary.
+        config: Davidson controls. Defaults to ``PeriodicDavidsonConfig``.
+        observer: Optional progress and work observer.
+
+    Returns:
+        Compact spin-resolved band energies, direct residuals, ordered path
+        points, channel filling counts, cutoff, guard count, and source identity.
+
+    Raises:
+        RuntimeError: If a channel path-point Davidson solve fails or does not converge.
+        TypeError: If ``source``, ``band_path``, or ``config`` has an unsupported type.
+        ValueError: If source, path, density, filling, or band controls are invalid.
+    """
+
+    return _run_periodic_spin_band_energies(
+        system,
+        source,
+        band_path,
+        n_bands=n_bands,
+        guard_bands=guard_bands,
+        config=config,
         observer=observer,
     )
