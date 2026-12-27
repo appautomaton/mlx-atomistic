@@ -34,10 +34,10 @@ class BenchmarkResult:
     pairs: int | None
     rebuilds: int
     ms_per_step: float
-    energy_drift: float
-    mean_temperature: float
-    final_temperature: float
-    final_potential_energy_by_term: dict[str, float]
+    energy_drift: float | None
+    mean_temperature: float | None
+    final_temperature: float | None
+    final_potential_energy_by_term: dict[str, float | None]
 
 
 def run_case(
@@ -106,9 +106,9 @@ def run_case(
         pairs=pair_count,
         rebuilds=rebuilds,
         ms_per_step=elapsed * 1000.0 / steps,
-        energy_drift=float(summary["max_energy_drift"]),
-        mean_temperature=float(summary["mean_temperature"]),
-        final_temperature=float(summary["final_temperature"]),
+        energy_drift=summary["max_energy_drift"],
+        mean_temperature=summary["mean_temperature"],
+        final_temperature=summary["final_temperature"],
         final_potential_energy_by_term=dict(summary.get("final_potential_energy_by_term", {})),
     )
 
@@ -178,11 +178,18 @@ def main(argv: list[str] | None = None) -> None:
     )
     for result in results:
         pair_text = "-" if result.pairs is None else str(result.pairs)
+        drift_text = "-" if result.energy_drift is None else f"{result.energy_drift:.6g}"
+        mean_t_text = (
+            "-" if result.mean_temperature is None else f"{result.mean_temperature:.4g}"
+        )
+        final_t_text = (
+            "-" if result.final_temperature is None else f"{result.final_temperature:.4g}"
+        )
         print(
             f"{result.mode:9s} particles={result.particles} steps={result.steps} "
             f"pairs={pair_text} rebuilds={result.rebuilds} ms/step={result.ms_per_step:.3f} "
-            f"energy_drift={result.energy_drift:.6g} "
-            f"mean_T={result.mean_temperature:.4g} final_T={result.final_temperature:.4g}"
+            f"energy_drift={drift_text} "
+            f"mean_T={mean_t_text} final_T={final_t_text}"
         )
 
 
