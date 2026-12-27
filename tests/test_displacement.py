@@ -163,7 +163,7 @@ def test_invalid_inputs_are_rejected():
     for particles in ([], [[0]], [-1], [0, 0], [2]):
         with pytest.raises(ValueError, match="particles"):
             run([frame], particles=particles)
-    for particles in ([0.0], [True, False]):
+    for particles in ([0.0], [True, False], [0, np.array(True)]):
         with pytest.raises(TypeError, match="integer"):
             run([frame], particles=particles)
     for values in (frame.astype(complex), frame.astype(str)):
@@ -175,6 +175,94 @@ def test_invalid_inputs_are_rejected():
         run([frame], cell=[10.0, 10.0, 10.0])
     # Only selected particles must be finite.
     assert run([frame, bad], particles=[0]).mean_squared[1] == 0.0
+    # A finite move can still have a length or a mean square beyond float64.
+    with pytest.raises(ValueError, match="frame 1 step norm overflowed"):
+        run([frame, frame + 1e160])
+    far = [np.array([[1e154 * number, 0.0, 0.0]]) for number in range(3)]
+    with pytest.raises(ValueError, match="frame 2 mean squared displacement overflowed"):
+        run(far)
+
+
+def _numbered_frames(n_frames: int, taken: list[int]):
+    for number in range(n_frames):
+        taken.append(number)
+        yield np.full((4, 3), 0.5 * number)
+
+
+def test_first_origin_requests_memory_before_it_copies_a_frame(monkeypatch):
+    requests = _deny_memory(monkeypatch)
+
+    def fail(*_args):
+        pytest.fail("copied before the memory request")
+
+    monkeypatch.setattr(displacement_module, "_selected_coordinates", fail)
+    monkeypatch.setattr(displacement_module, "_materialize_range", fail)
+    for particles in (None, range(2), [0, 1]):
+        taken: list[int] = []
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            tracer_mean_squared_displacement(
+                _numbered_frames(3, taken), cell=None, particles=particles
+            )
+        assert taken == [0]
+    assert len(requests) == 3
+    # The shape of the first frame is enough to refuse a range, and no index list holds rows.
+    with pytest.raises(ValueError, match="particles contains an index outside"):
+        tracer_mean_squared_displacement([np.zeros((4, 3))], cell=None, particles=range(5))
+    monkeypatch.setattr(np, "asarray", fail)
+    for rows in ([np.arange(3)] * 2, [[0, 1]] * 2, [range(2)]):
+        with pytest.raises(ValueError, match="particles must be a non-empty one-dimensional"):
+            tracer_mean_squared_displacement([], cell=None, particles=rows)
+    assert len(requests) == 3
+
+
+class _WrongLength:
+    def __init__(self, stated: int, n_frames: int) -> None:
+        self.stated, self.n_frames = stated, n_frames
+
+    def __len__(self) -> int:
+        return self.stated
+
+    def __iter__(self):
+        return _numbered_frames(self.n_frames, [])
+
+
+def test_first_origin_grows_its_results_only_after_another_request(monkeypatch):
+    monkeypatch.setattr(displacement_module, "_STREAM_FRAMES", 4)
+    requests: list[int] = []
+    allowed = [10]
+
+    def admit(*, additional_bytes: int) -> None:
+        requests.append(additional_bytes)
+        if len(requests) > allowed[0]:
+            raise MemoryError("budget exhausted")
+
+    monkeypatch.setattr(_admission, "admit", admit)
+    # A list and an array know their length. A stream starts with 4 results and doubles them.
+    for frames, n_requests in (
+        (list(_numbered_frames(10, [])), 1),
+        (np.stack(list(_numbered_frames(10, []))), 1),
+        (_numbered_frames(4, []), 1),
+        (_numbered_frames(10, []), 3),
+        (_WrongLength(3, 10), 3),
+        (_WrongLength(40, 10), 1),
+        (_WrongLength(0, 10), 5),
+    ):
+        requests.clear()
+        result = tracer_mean_squared_displacement(frames, cell=None)
+        expected = 0.75 * np.arange(len(result.mean_squared)) ** 2
+        np.testing.assert_allclose(result.mean_squared, expected, rtol=1e-14)
+        assert len(requests) == n_requests
+        # The result owns exactly its numbers.
+        assert result.mean_squared.base is None and not result.mean_squared.flags.writeable
+
+    requests.clear()
+    allowed[0] = 1
+    taken: list[int] = []
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        tracer_mean_squared_displacement(_numbered_frames(10, taken), cell=None)
+    # Four results fit. The fifth frame needs eight, next to the four and the work of one frame.
+    assert taken == [0, 1, 2, 3, 4]
+    assert requests[1] - requests[0] == 16 * (8 - 4)
 
 
 def _direct_multi_origin_msd(
