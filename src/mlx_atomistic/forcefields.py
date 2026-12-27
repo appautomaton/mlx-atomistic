@@ -485,7 +485,11 @@ class HarmonicAnglePotential:
 
 @dataclass(frozen=True)
 class PositionalRestraintPotential:
-    """Harmonic positional restraint for selected atoms."""
+    """Harmonic positional restraint for selected atoms.
+
+    With a periodic cell, each atom is held to the nearest image of its
+    reference, so wrapping its coordinates does not change energy or force.
+    """
 
     _neighbor_tile_diagnostic_policy = "ignore"
 
@@ -511,21 +515,23 @@ class PositionalRestraintPotential:
         object.__setattr__(self, "reference_positions", reference)
         object.__setattr__(self, "mask", as_mx_array(mask.astype(np.float32)))
 
+    def _displacement(self, positions: mx.array, cell: Cell | None) -> mx.array:
+        displacement = as_mx_array(positions) - self.reference_positions
+        return displacement if cell is None else cell.minimum_image(displacement)
+
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
         """Return the positional-restraint energy ``0.5 * k * sum(mask * |x - x_ref|**2)``.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused; restraints act on
-                absolute positions. Defaults to ``None``.
+            cell: Optional periodic cell. When given, displacements from the
+                reference use the minimum-image convention. Defaults to ``None``.
 
         Returns:
             Total restraint energy as a scalar array.
         """
 
-        del cell
-        positions = as_mx_array(positions)
-        displacement = positions - self.reference_positions
+        displacement = self._displacement(positions, cell)
         squared = mx.sum(displacement * displacement, axis=-1)
         return 0.5 * self.k * mx.sum(squared * self.mask)
 
@@ -539,8 +545,8 @@ class PositionalRestraintPotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused; restraints act on
-                absolute positions. Defaults to ``None``.
+            cell: Optional periodic cell. When given, displacements from the
+                reference use the minimum-image convention. Defaults to ``None``.
             pairs: Accepted for interface uniformity and ignored; the term uses its
                 stored index list. Defaults to ``None``.
 
@@ -550,10 +556,10 @@ class PositionalRestraintPotential:
         """
 
         del pairs
-        positions = as_mx_array(positions)
-        energy = self.potential_energy(positions, cell)
-        forces = -self.k * self.mask[:, None] * (positions - self.reference_positions)
-        return energy, forces
+        displacement = self._displacement(positions, cell)
+        squared = mx.sum(displacement * displacement, axis=-1)
+        energy = 0.5 * self.k * mx.sum(squared * self.mask)
+        return energy, -self.k * self.mask[:, None] * displacement
 
 
 @dataclass(frozen=True)

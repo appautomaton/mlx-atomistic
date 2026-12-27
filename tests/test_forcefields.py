@@ -20,6 +20,7 @@ from mlx_atomistic.forcefields import (
     NonbondedPotential,
     PairRestrictedNonbondedPotential,
     PeriodicDihedralPotential,
+    PositionalRestraintPotential,
     RBDihedralPotential,
 )
 from mlx_atomistic.md import LennardJonesPotential
@@ -1575,3 +1576,26 @@ def test_nonbonded_switch_matches_the_quintic_polynomial(distance):
     slope = (reference(distance + 1.0e-5) - reference(distance - 1.0e-5)) / 2.0e-5
     assert float(np.array(energy)) == pytest.approx(reference(distance), abs=1.0e-6)
     np.testing.assert_allclose(np.array(forces)[:, 0], [slope, -slope], atol=1.0e-5)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [np.diag([10.0, 11.0, 12.0]), [[10.0, 0.0, 0.0], [3.0, 11.0, 0.0], [2.0, -2.0, 12.0]]],
+    ids=["orthorhombic", "triclinic"],
+)
+def test_positional_restraint_uses_the_nearest_image_of_its_reference(matrix):
+    cell = Cell(np.asarray(matrix, dtype=np.float32))
+    reference = np.array([[0.1, 5.0, 6.0], [9.8, 0.2, 11.9]], dtype=np.float32)
+    offset = np.array([[-0.3, 0.2, 0.1], [0.4, -0.5, 0.3]], dtype=np.float32)
+    images = np.array([[1.0, 0.0, 0.0], [-1.0, 1.0, -1.0]], dtype=np.float32) @ matrix
+    term = PositionalRestraintPotential(reference, [True, True], k=7.0)
+
+    for positions in (reference + offset, reference + offset + images):
+        energy, forces = term.energy_forces(mx.array(positions, dtype=mx.float32), cell)
+        assert float(energy) == pytest.approx(3.5 * np.sum(offset**2), rel=1e-4)
+        np.testing.assert_allclose(forces, -7.0 * offset, atol=3e-5)
+        np.testing.assert_allclose(term.potential_energy(positions, cell), energy, rtol=1e-6)
+
+    # Open boundaries keep the direct displacement.
+    direct, _ = term.energy_forces(mx.array(reference + offset + images, dtype=mx.float32))
+    assert float(direct) == pytest.approx(3.5 * np.sum((offset + images) ** 2), rel=1e-5)
