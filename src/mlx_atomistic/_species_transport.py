@@ -41,8 +41,9 @@ class SpeciesChargeDisplacement:
             diagonal of ``moment_products`` for the correlation between different
             sites of one species.
         drift_correction: Kind of the subtracted mean motion and number of particles
-            in the reference group, or ``None`` if it is not known. It does not say
-            which particles these are or how they were weighted.
+            in the reference group (``"none"``, ``"mean of N particles"``, or
+            ``"weighted mean of N particles"``), or ``None`` if not known. An equal
+            count cannot verify equal reference particles or weights.
     """
 
     labels: np.ndarray
@@ -249,13 +250,47 @@ def inspect_species(
         raise ValueError(f"replica {idx} has other species charges than replica 0")
 
 
-def check_common_frame(replicas: Sequence[SpeciesChargeDisplacement]) -> None:
+def _validate_drift_correction(value: str | None, *, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{label} drift_correction must be a string or None")
+    if not value.strip():
+        raise ValueError(f"{label} drift_correction must be a non-empty string")
+    return value
+
+
+def resolve_drift_correction(
+    drift_correction: str | None,
+    species: SpeciesChargeDisplacement | None,
+    *,
+    idx: int,
+) -> str | None:
+    """Validate and reconcile aggregate and species drift metadata on one replica."""
+
+    aggregate = _validate_drift_correction(drift_correction, label=f"replica {idx}")
+    part = (
+        None
+        if species is None
+        else _validate_drift_correction(
+            species.drift_correction,
+            label=f"replica {idx} species",
+        )
+    )
+    if aggregate is not None and part is not None and aggregate != part:
+        raise ValueError(
+            f"replica {idx} has conflicting drift corrections: {aggregate!r} and {part!r}"
+        )
+    return aggregate if aggregate is not None else part
+
+
+def check_common_frame(corrections: Sequence[str | None]) -> None:
     """Refuse replicas whose recorded drift corrections differ, wherever a record is missing."""
 
     known = [
-        (idx, species.drift_correction)
-        for idx, species in enumerate(replicas)
-        if species.drift_correction is not None
+        (idx, correction)
+        for idx, correction in enumerate(corrections)
+        if correction is not None
     ]
     for idx, correction in known[1:]:
         if correction != known[0][1]:
