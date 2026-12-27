@@ -248,12 +248,14 @@ is under `results/md-suite/current-matched-openmm-97ea8d2-2026-08-17/`.
 The bounded mode cache in `0066b58` removes the remaining repeated ordinary
 membership traversal for systems whose packed cache is at most 64 MiB. Larger
 systems retain the exact sparse two-pass builder, so this promotion does not
-turn the general runtime into a quadratic-memory design. Interaction32 remains
-bounded to the measured Metal fixed-cell PME envelope. A six-system release
+turn the general runtime into a quadratic-memory design. A six-system release
 gate, cross-system force parity, and isolated low-power comparisons on 30k/90k
-water and ApoA1 completed the default-promotion evidence. The unstable 47k JAC
-midpoint remains on production tiles, while eligible 23k--31k and 90k--100k
-runs now default to Interaction32. See
+water and ApoA1 completed the default-promotion evidence. The promotion of
+2026-08-15 (`historical-frozen` at `9ccd616`) was bounded to the measured Metal
+fixed-cell PME envelope. The unstable 47k JAC midpoint stayed on production
+tiles, while eligible 23k--31k and 90k--100k runs defaulted to Interaction32.
+The [current conditions](../metal-interaction-engine.md#when-a-run-uses-this-engine)
+replaced these windows on 2026-12-23. See
 [`metal-interaction-engine.md`](../metal-interaction-engine.md) for the builder
 contract and promotion evidence.
 
