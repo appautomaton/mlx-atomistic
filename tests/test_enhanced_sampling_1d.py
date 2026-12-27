@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 import warnings
 from dataclasses import replace
 
@@ -11,6 +12,7 @@ import pytest
 from scipy.integrate import quad
 from scipy.special import logsumexp
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling import (
     CollectiveVariable,
@@ -1865,7 +1867,7 @@ def test_pmf_1d_covariance_and_binding_free_energy_correlated_se_invariance():
         with pytest.raises(ValueError, match="overlap"):
             binding_free_energy_from_1d_pmf(pmf_40, bound_range=b_rng, unbound_range=u_rng)
 
-    # Touching ranges that share an exact bin center are rejected.
+    # Touching ranges may cut one bin. Each takes its own side of it.
     odd_edges = np.linspace(0.0, 10.0, 20, dtype=np.float64)
     odd_centers = 0.5 * (odd_edges[:-1] + odd_edges[1:])
     assert np.any(np.isclose(odd_centers, 5.0))
@@ -1879,10 +1881,14 @@ def test_pmf_1d_covariance_and_binding_free_energy_correlated_se_invariance():
         ref_bin=0,
         kbt=kbt,
     )
-    with pytest.raises(ValueError, match="share any bins"):
-        binding_free_energy_from_1d_pmf(
-            pmf_odd, bound_range=(0.0, 5.0), unbound_range=(5.0, 10.0)
-        )
+    dg_odd, _ = binding_free_energy_from_1d_pmf(
+        pmf_odd, bound_range=(0.0, 5.0), unbound_range=(5.0, 10.0)
+    )
+    weights = np.diff(odd_edges) / np.diff(odd_edges**3)
+    inside = float(np.sum(weights * np.diff(np.minimum(odd_edges, 5.0) ** 3)))
+    outside = float(np.sum(weights * np.diff(np.maximum(odd_edges, 5.0) ** 3)))
+    k_odd = inside / outside * 4.0 * np.pi / 3.0 * (10.0**3 - 5.0**3)
+    assert dg_odd == pytest.approx(-kbt * np.log(k_odd / 1660.539067), abs=1e-12)
 
     # Mismatched pmf.centers is rejected.
     pmf_bad_centers = PMF1DResult(
@@ -1943,6 +1949,173 @@ def test_pmf_1d_covariance_and_binding_free_energy_correlated_se_invariance():
                 unbound_range=(6.0, 10.0),
                 covariance=bad_cov,
             )
+
+
+def _profile(edges, free_energy, *, kbt=2.5, uncertainty=None, covariance=None) -> PMF1DResult:
+    edges = np.asarray(edges, dtype=np.float64)
+    size = edges.size - 1
+    return PMF1DResult(
+        edges=edges,
+        centers=0.5 * (edges[:-1] + edges[1:]),
+        free_energy=free_energy,
+        uncertainty=np.full(size, 0.1) if uncertainty is None else uncertainty,
+        counts=np.ones(size, dtype=np.int64),
+        neff=np.ones(size),
+        ref_bin=0,
+        kbt=kbt,
+        free_energy_covariance=covariance,
+    )
+
+
+@pytest.mark.parametrize("geometry", ["radial", "cylindrical"])
+def test_a_cutoff_inside_a_bin_changes_an_ideal_bulk_smoothly(geometry):
+    # Two free windows see a uniform density. The answer is the volume of the bound range.
+    kbt = 2.5
+    radial = geometry == "radial"
+    per_bin = np.array([1, 7, 19, 37, 61, 91]) if radial else np.full(6, 36)
+    samples = np.tile(np.repeat(np.arange(6) + 0.5, per_bin), 2)
+    n_k = np.array([216, 216])
+    u_kn = np.zeros((2, 432))
+    mbar = solve_mbar(u_kn, n_k)
+    pmf = pmf_1d_from_mbar(samples, mbar, u_kn, n_k, bins=6, range_bounds=(0.0, 6.0), kbt=kbt)
+    options = {} if radial else {"cylinder_area_angstrom2": 16.0}
+    for cutoff in (1.0, 1.49, 1.5, 1.51, 2.0, 3.3):
+        found, error = binding_free_energy_from_1d_pmf(
+            pmf, bound_range=(0.0, cutoff), unbound_range=(3.8, 5.9), geometry=geometry, **options
+        )
+        volume = 4.0 * np.pi / 3.0 * cutoff**3 if radial else 16.0 * cutoff
+        assert found == pytest.approx(-kbt * np.log(volume / 1660.539067), abs=1e-12)
+        assert error > 0.0
+
+
+@pytest.mark.parametrize("geometry", ["radial", "cylindrical"])
+def test_cut_bins_equal_a_split_profile_and_carry_one_correlated_error(geometry):
+    kbt = 2.5
+    radial = geometry == "radial"
+    options = {"geometry": geometry} | ({} if radial else {"cylinder_area_angstrom2": 9.0})
+    edges = np.array([0.2, 0.5, 1.4, 2.0, 3.1, 4.5, 5.0])
+    free_energy = np.array([1.3, -2.0, 0.4, 3.1, 1.7, -0.6])
+    # Both ranges cut the bin from 2.0 to 3.1, and each cuts one more.
+    ranges = {"bound_range": (0.7, 2.3), "unbound_range": (2.6, 4.8)}
+
+    # Splitting the bins at the range ends gives a profile with aligned, whole bins.
+    fine = np.union1d(edges, [0.7, 2.3, 2.6, 4.8])
+    parent = np.searchsorted(edges, fine[:-1], side="right") - 1
+    split = free_energy[parent].copy()
+    if radial:
+        jacobian = np.log(np.diff(edges**3) / np.diff(edges))
+        split += kbt * (jacobian[parent] - np.log(np.diff(fine**3) / np.diff(fine)))
+    coarse = _profile(edges, free_energy)
+    found, error = binding_free_energy_from_1d_pmf(coarse, **ranges, **options)
+    whole, _ = binding_free_energy_from_1d_pmf(_profile(fine, split), **ranges, **options)
+    assert found == pytest.approx(whole, abs=1e-12)
+
+    def shifted(index: int, step: float) -> float:
+        moved = free_energy.copy()
+        moved[index] += step
+        return binding_free_energy_from_1d_pmf(_profile(edges, moved), **ranges, **options)[0]
+
+    slope = np.array([(shifted(i, 1e-5) - shifted(i, -1e-5)) / 2e-5 for i in range(6)])
+    # Bin 0 is outside, and a common shift of the profile changes nothing.
+    assert slope[0] == 0.0 and abs(np.sum(slope)) < 1e-9
+    assert error == pytest.approx(0.1 * np.linalg.norm(slope), abs=1e-9)
+    root = np.random.default_rng(5).normal(size=(6, 6))
+    covariance = root @ root.T
+    expected = np.sqrt(slope @ covariance @ slope)
+    for given in (covariance, covariance.tolist()):
+        _, correlated = binding_free_energy_from_1d_pmf(
+            coarse, **ranges, **options, covariance=given
+        )
+        assert correlated == pytest.approx(expected, abs=1e-8)
+
+
+def test_binding_ranges_stay_on_the_profile_and_skip_empty_bins():
+    edges = [0.0, 1.0, 2.0, 3.0, 4.0]
+    flat = _profile(edges, np.zeros(4))
+    for ranges, name in (
+        ({"bound_range": (-0.1, 1.0), "unbound_range": (2.0, 4.0)}, "bound_range"),
+        ({"bound_range": (0.0, 1.0), "unbound_range": (2.0, 4.1)}, "unbound_range"),
+    ):
+        with pytest.raises(ValueError, match=f"^{name} .* exceeds the PMF edges"):
+            binding_free_energy_from_1d_pmf(flat, **ranges)
+
+    # An empty bin below zero does not make a negative radius valid.
+    signed = _profile([-1.0, 0.0, 1.0, 2.0, 3.0], [np.nan, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="non-negative bin edges and ranges"):
+        binding_free_energy_from_1d_pmf(
+            signed, bound_range=(-0.5, 1.0), unbound_range=(2.0, 3.0)
+        )
+    ranges = {"bound_range": (0.0, 1.0), "unbound_range": (2.0, 3.0)}
+    assert np.isfinite(binding_free_energy_from_1d_pmf(signed, **ranges)).all()
+
+    # The volume of an empty bin leaves the bulk average, also when a range cuts it.
+    gap = _profile(edges, [0.0, 0.0, np.nan, 0.0])
+    area = {"geometry": "cylindrical", "cylinder_area_angstrom2": 1.0}
+    bound = {"bound_range": (0.0, 1.0)}
+    found = binding_free_energy_from_1d_pmf(gap, **bound, unbound_range=(2.5, 4.0), **area)
+    assert found == binding_free_energy_from_1d_pmf(gap, **bound, unbound_range=(3.0, 4.0), **area)
+    with pytest.raises(ValueError, match="unbound_range contains no finite PMF bins"):
+        binding_free_energy_from_1d_pmf(gap, **bound, unbound_range=(2.2, 2.9), **area)
+
+
+def test_binding_reads_only_the_selected_covariance_within_one_request(monkeypatch):
+    size = 300
+    edges = np.linspace(0.0, 30.0, size + 1)
+    few = {"bound_range": (1.0, 1.95), "unbound_range": (28.05, 29.0)}
+    most = {"bound_range": (0.05, 15.0), "unbound_range": (15.0, 29.95)}
+    diagonal = np.diag(np.full(size, 0.01))
+    requests: list[int] = []
+
+    def record(*, additional_bytes: int) -> None:
+        requests.append(additional_bytes)
+
+    monkeypatch.setattr(_admission, "admit", record)
+    profile = _profile(edges, np.zeros(size))
+    for ranges, covariance in (
+        (few, None),
+        (few, diagonal),
+        (few, diagonal.astype(np.float32)),
+        (most, diagonal),
+        (most, diagonal.astype(np.float32)),
+        (few, diagonal.tolist()),
+        (most, diagonal.tolist()),
+    ):
+        requests.clear()
+        expected = binding_free_energy_from_1d_pmf(profile, **ranges)
+        tracemalloc.start()
+        try:
+            found = binding_free_energy_from_1d_pmf(profile, **ranges, covariance=covariance)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert found == pytest.approx(expected, rel=1e-6)
+        assert len(requests) == 2 and peak <= requests[1]
+        if ranges is few:
+            assert requests[1] < diagonal.nbytes
+
+    class Rows(list):
+        def __getitem__(self, index):
+            if index >= 6:
+                pytest.fail("read the covariance row of a bin outside both ranges")
+            return super().__getitem__(index)
+
+    small = _profile(np.arange(9.0), np.zeros(8))
+    ranges = {"bound_range": (0.5, 2.5), "unbound_range": (3.5, 5.5)}
+    binding_free_energy_from_1d_pmf(small, **ranges, covariance=Rows(np.eye(8).tolist()))
+    for wrong in (np.eye(7), np.eye(8)[:, :7], np.eye(7).tolist(), np.eye(8)[:, :7].tolist(), 1.0):
+        with pytest.raises(ValueError, match="covariance must have shape"):
+            binding_free_energy_from_1d_pmf(small, **ranges, covariance=wrong)
+
+    def refuse(*, additional_bytes: int) -> None:
+        raise MemoryError("no room")
+
+    class Untouched(list):
+        def __getitem__(self, index):
+            pytest.fail("read the covariance after a refusal")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    with pytest.raises(MemoryError, match="no room"):
+        binding_free_energy_from_1d_pmf(small, **ranges, covariance=Untouched(np.eye(8).tolist()))
 
 
 def _fd_unwrapped_molecular_virial_fp64(
