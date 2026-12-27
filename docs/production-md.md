@@ -240,6 +240,10 @@ its own source tree. Keep that checkout intact while the session is active.
   `CRescaleBarostat(...)`), and steered MD (`Simulation.steered(...)`) with
   explicit invalidation on `set_temperature`, `set_cell`, `set_force_terms`,
   and `minimize`.
+- Steering without `reference_indices` pulls toward an absolute position.
+  Coordinates then stay continuous and can leave the cell, because wrapping the
+  ligand would change its projection by a cell vector and add false work.
+  Steering relative to a reference group wraps coordinates as usual.
 
 For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
 or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the

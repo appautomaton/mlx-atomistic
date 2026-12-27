@@ -115,6 +115,10 @@ class SteeredCOMBiasPotential:
     each group to lie within half the shortest periodic box length
     (``< L / 2``) of its anchor atom.
 
+    Without ``reference_indices`` the projection depends on the periodic image of
+    the first ligand atom. `simulate_steered_nvt` therefore keeps coordinates
+    continuous in this mode. With another integrator, set ``wrap_positions=False``.
+
     Args:
         ligand_indices: Non-empty 1D integer atom indices of the steered group.
         direction: Non-zero 3D steering axis vector (normalized internally).
@@ -469,7 +473,12 @@ def simulate_steered_nvt(
     thermostat: LangevinThermostat | None = None,
     constraints: DistanceConstraints | None = None,
 ) -> SteeredNVTResult:
-    """Run Langevin NVT while steering a ligand COM projection."""
+    """Run Langevin NVT while steering a ligand COM projection.
+
+    Without ``reference_indices`` the target is an absolute position, so coordinates
+    stay continuous and can leave the cell even when ``config.wrap_positions`` is
+    ``True``. With a reference group they are wrapped as configured.
+    """
 
     return _simulate_steered_nvt(
         positions,
@@ -534,6 +543,10 @@ def _simulate_steered_nvt(
     if config.virtual_sites is not None and config.virtual_sites.n_virtual_sites > 0:
         msg = "steered NVT does not support virtual sites"
         raise ValueError(msg)
+    # Wrapping the first ligand atom would shift an absolute projection by a cell vector.
+    wrap_positions = (
+        cell is not None and config.wrap_positions and reference_indices is not None
+    )
     base_terms = _as_force_terms(force_terms)
     named_base_terms = _named_force_terms(base_terms)
     reporters_tuple = _normalize_reporters(reporters)
@@ -771,7 +784,7 @@ def _simulate_steered_nvt(
         acceleration = config.force_to_acceleration_scale * state.forces / masses[:, None]
         velocities_half = state.velocities + 0.5 * config.dt * acceleration
         next_positions = state.positions + 0.5 * config.dt * velocities_half
-        if cell is not None and config.wrap_positions:
+        if wrap_positions:
             next_positions = cell.wrap(next_positions)
 
         keys = mx.random.split(key, 2)
@@ -781,7 +794,7 @@ def _simulate_steered_nvt(
         thermostatted_velocities = velocity_decay * velocities_half + thermal_scale * noise
 
         next_positions = next_positions + 0.5 * config.dt * thermostatted_velocities
-        if cell is not None and config.wrap_positions:
+        if wrap_positions:
             next_positions = cell.wrap(next_positions)
         constraint_error = _zero_constraint_error(next_positions)
         if constraints is not None:

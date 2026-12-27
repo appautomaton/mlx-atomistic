@@ -427,7 +427,9 @@ class Simulation:
                 ``25``.
             pressure_diagnostics: Must be ``False``. Steered NVT cannot measure pressure.
             wrap_positions: Wrap coordinates into the periodic cell when
-                ``True``. Defaults to ``True``.
+                ``True``. Without ``reference_indices`` the target is an absolute
+                position, so coordinates stay continuous instead. Defaults to
+                ``True``.
             compile_force_evaluator: Compile force evaluation when eligible.
                 Defaults to ``False``.
             unit_system: Optional `MDUnitSystem`. Defaults to ``None``.
@@ -935,6 +937,10 @@ class Simulation:
             virtual_sites=self._carry.virtual_sites,
         )
         new_pos = result.positions
+        if isinstance(self._carry, SteeredHotCarry) and self._carry.cell is not None:
+            # The minimizer wraps atoms, but an absolute steering target needs their images.
+            start = self._carry.state.positions
+            new_pos = start + self._carry.cell.minimum_image(new_pos - start)
         new_vel = self._carry.state.velocities
         if self._carry.constraints is not None:
             new_pos, _ = self._carry.constraints.apply_positions(
