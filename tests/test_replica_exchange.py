@@ -601,13 +601,43 @@ def test_simulate_replica_exchange_validates_initial_step_and_time():
     assert all(state.time == pytest.approx(0.007, abs=1e-12) for state in res.replica_states)
 
 
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
-@pytest.mark.parametrize("arg_index", [0, 1, 2, 3])
-def test_metropolis_acceptance_probability_rejects_nonfinite_energies(bad_value, arg_index):
+@pytest.mark.parametrize(
+    ("arg_index", "bad_value"),
+    [
+        (0, float("nan")),
+        (0, float("inf")),
+        (0, float("-inf")),
+        (1, float("nan")),
+        (1, float("inf")),
+        (1, float("-inf")),
+        (2, float("nan")),
+        (2, float("-inf")),
+        (3, float("nan")),
+        (3, float("-inf")),
+    ],
+)
+def test_metropolis_acceptance_probability_rejects_nonfinite_energies(arg_index, bad_value):
     args = [1.0, 2.0, 1.5, 1.2]
     args[arg_index] = bad_value
     with pytest.raises(ValueError, match="must be finite"):
         metropolis_acceptance_probability(*args, 0.8, 0.4)
+
+
+@pytest.mark.parametrize(
+    "cross_pair",
+    [(float("inf"), 1.2), (1.5, float("inf")), (float("inf"), float("inf"))],
+)
+def test_metropolis_acceptance_probability_rejects_swap_on_pos_inf_cross_energy(cross_pair):
+    prob, log_acc = metropolis_acceptance_probability(
+        1.0,
+        2.0,
+        cross_pair[0],
+        cross_pair[1],
+        0.8,
+        0.4,
+    )
+    assert prob == 0.0
+    assert log_acc == float("-inf")
 
 
 @pytest.mark.parametrize("bad_beta", [float("nan"), float("inf"), float("-inf"), 0.0, -0.5])
@@ -771,3 +801,66 @@ def test_simulate_replica_exchange_fails_closed_on_diverged_replica_chunk():
         assert np.isfinite(np.asarray(state.positions)).all()
         assert np.isfinite(np.asarray(state.velocities)).all()
         assert np.isfinite(np.asarray(state.forces)).all()
+
+
+def test_hamiltonian_exchange_rejects_swap_cleanly_on_pos_inf_cross_energy():
+    """+inf cross energy (e.g. hard wall in neighbor Hamiltonian) yields prob=0 without aborting."""
+
+    class HardWallOutsideOrigin:
+        name = "hard_wall"
+        supports_virial = True
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            pos = mx.array(positions)
+            x0 = float(np.asarray(pos[0, 0]))
+            if abs(x0) > 1.0:
+                return mx.array(float("inf"), dtype=pos.dtype), mx.full(
+                    pos.shape, float("nan"), dtype=pos.dtype
+                )
+            return 0.5 * mx.sum(pos * pos), -pos
+
+    class NegativeInfCrossEnergy:
+        name = "neg_inf_cross"
+        supports_virial = True
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            pos = mx.array(positions)
+            x0 = float(np.asarray(pos[0, 0]))
+            if abs(x0) > 1.0:
+                return mx.array(float("-inf"), dtype=pos.dtype), mx.zeros_like(pos)
+            return 0.5 * mx.sum(pos * pos), -pos
+
+    # Replica 0 stays inside the hard wall (|x| <= 1), while replica 1 moves outside on a soft
+    # well. Cross-evaluation under replica 0's hard wall gives +inf, rejecting the swap cleanly.
+    res = simulate_replica_exchange(
+        [_state(0.2), _state(2.0)],
+        [(HardWallOutsideOrigin(),), (HarmonicWell(k=1.0),)],
+        temperatures=[1.0, 2.0],
+        config=SimulationConfig(dt=0.001, steps=6, compile_force_evaluator=False),
+        swap_interval=2,
+        thermostat_friction=0.0,
+        seed=7,
+    )
+    assert len(res.swap_attempts) == 2
+    assert res.accepted_swaps == 0
+    assert all(
+        attempt.probability == 0.0
+        and attempt.log_acceptance == float("-inf")
+        and not attempt.accepted
+        for attempt in res.swap_attempts
+    )
+    assert np.isfinite(np.asarray(res.energy_history)).all()
+
+    # -inf on a cross-Hamiltonian energy must still fail closed.
+    with pytest.raises(ValueError, match="non-finite cross-Hamiltonian"):
+        simulate_replica_exchange(
+            [_state(0.2), _state(2.0)],
+            [(NegativeInfCrossEnergy(),), (HarmonicWell(k=1.0),)],
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=2, compile_force_evaluator=False),
+            swap_interval=2,
+            thermostat_friction=0.0,
+            seed=7,
+        )

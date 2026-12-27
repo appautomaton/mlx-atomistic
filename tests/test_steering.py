@@ -506,7 +506,8 @@ def test_steered_work_accumulates_in_float64_without_fp32_swallowing(monkeypatch
         carry.accumulated_work_f64, rel=0.0, abs=1e-10
     )
 
-    # Work accumulation must not introduce per-step mx.eval synchronizations.
+    # Work accumulation must not introduce per-step mx.eval synchronizations,
+    # even when diagnostic_interval=1 with evaluation_interval=50.
     eval_calls = 0
     original_eval = mx.eval
 
@@ -516,7 +517,7 @@ def test_steered_work_accumulates_in_float64_without_fp32_swallowing(monkeypatch
         return original_eval(*args, **kwargs)
 
     monkeypatch.setattr(mx, "eval", _counting_eval)
-    simulate_steered_nvt(
+    diag_res = simulate_steered_nvt(
         positions,
         velocities,
         masses=masses,
@@ -530,9 +531,16 @@ def test_steered_work_accumulates_in_float64_without_fp32_swallowing(monkeypatch
             dt=dt,
             steps=200,
             sample_interval=200,
-            diagnostic_interval=200,
+            diagnostic_interval=1,
             evaluation_interval=50,
         ),
         thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
     )
-    assert eval_calls <= 10
+    assert eval_calls <= 6
+    assert diag_res.diagnostic_work.shape == (201,)
+    expected_200 = sum(
+        (-k * (0.0 - (target_start + target_velocity * s * dt))) * (target_velocity * dt)
+        for s in range(1, 201)
+    )
+    assert float(diag_res.diagnostic_work[-1]) == pytest.approx(expected_200, rel=1e-3)
+    assert float(diag_res.sampled_work[-1]) == pytest.approx(expected_200, rel=1e-3)

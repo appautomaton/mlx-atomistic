@@ -718,6 +718,8 @@ def _simulate_steered_nvt(
     pending_work_cvs: list[mx.array] = []
     pending_work_targets: list[float] = []
     pending_work_deltas: list[float] = []
+    pending_sampled_slots: list[tuple[int, int]] = []
+    pending_diagnostic_slots: list[tuple[int, int]] = []
 
     def _flush_pending_work(*extra_eval: mx.array) -> None:
         nonlocal accumulated_work_f64
@@ -733,6 +735,7 @@ def _simulate_steered_nvt(
             batch = mx.stack(pending_work_cvs)
             mx.eval(*extra_eval, batch)
             cv_values = np.asarray(batch, dtype=np.float64).tolist()
+        cumulative_after: list[float] = []
         for cv_val, step_target, step_delta in zip(
             cv_values,
             pending_work_targets,
@@ -740,9 +743,16 @@ def _simulate_steered_nvt(
             strict=True,
         ):
             accumulated_work_f64 += (-k * (float(cv_val) - step_target)) * step_delta
+            cumulative_after.append(accumulated_work_f64)
+        for slot_idx, step_offset in pending_sampled_slots:
+            sampled_work[slot_idx] = cumulative_after[step_offset]
+        for slot_idx, step_offset in pending_diagnostic_slots:
+            diagnostic_work[slot_idx] = cumulative_after[step_offset]
         pending_work_cvs.clear()
         pending_work_targets.clear()
         pending_work_deltas.clear()
+        pending_sampled_slots.clear()
+        pending_diagnostic_slots.clear()
     potential_energies: list[mx.array] = []
     potential_energy_by_term: dict[str, list[mx.array]] = {}
     kinetic_energies: list[mx.array] = []
@@ -947,10 +957,10 @@ def _simulate_steered_nvt(
             else None
         )
         eval_step = current_step % config.evaluation_interval == 0 or local_step == config.steps
-        step_evaluated = False
         if sample_step:
+            if keep_samples or reporters_tuple or is_final_local:
+                mx.eval(state.positions, state.velocities, frame.positions)
             if keep_samples:
-                _flush_pending_work(state.positions, state.velocities, frame.positions)
                 assert target_arr is not None
                 sampled_positions.append(frame.positions)
                 sampled_velocities.append(state.velocities)
@@ -959,9 +969,8 @@ def _simulate_steered_nvt(
                 sampled_cv.append(cv)
                 sampled_target.append(target_arr)
                 sampled_bias_energy.append(bias_energy)
-                sampled_work.append(accumulated_work_f64)
-            elif reporters_tuple or is_final_local:
-                mx.eval(state.positions, state.velocities, frame.positions)
+                pending_sampled_slots.append((len(sampled_work), len(pending_work_cvs) - 1))
+                sampled_work.append(0.0)
             if reporters_tuple:
                 _notify_reporters(
                     reporters_tuple,
@@ -989,27 +998,14 @@ def _simulate_steered_nvt(
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
             )
-            if pending_work_cvs:
-                if eval_step:
-                    _flush_pending_work(
-                        state.positions,
-                        state.velocities,
-                        state.forces,
-                        potential_energy,
-                        ke,
-                        temp,
-                        cv,
-                        key,
-                    )
-                    step_evaluated = True
-                else:
-                    _flush_pending_work(potential_energy, ke, temp)
             _record_diagnostic_value(diagnostic_steps, current_step, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_times, state.time, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_target, target_arr, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
-            _record_diagnostic_value(diagnostic_work, accumulated_work_f64, retain=keep_diagnostics)
+            if keep_diagnostics:
+                pending_diagnostic_slots.append((len(diagnostic_work), len(pending_work_cvs) - 1))
+                diagnostic_work.append(0.0)
             _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
             if keep_diagnostics and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
@@ -1048,7 +1044,7 @@ def _simulate_steered_nvt(
                         cell=cell,
                     ),
                 )
-        if eval_step and not step_evaluated:
+        if eval_step:
             _flush_pending_work(
                 state.positions,
                 state.velocities,

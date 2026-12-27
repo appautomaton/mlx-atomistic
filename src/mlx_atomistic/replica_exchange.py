@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import exp, isclose, isfinite, sqrt
+from math import exp, isclose, isfinite, isinf, isnan, sqrt
 from typing import Any
 
 import mlx.core as mx
@@ -77,16 +77,24 @@ def metropolis_acceptance_probability(
     for name, value in (
         ("energy_left_at_left", e_left_at_left),
         ("energy_right_at_right", e_right_at_right),
-        ("energy_left_at_right", e_left_at_right),
-        ("energy_right_at_left", e_right_at_left),
     ):
         if not isfinite(value):
             msg = f"{name} must be finite, got {value!r}"
+            raise ValueError(msg)
+    for name, value in (
+        ("energy_left_at_right", e_left_at_right),
+        ("energy_right_at_left", e_right_at_left),
+    ):
+        if isnan(value) or (isinf(value) and value < 0.0):
+            msg = f"{name} must be finite or +inf, got {value!r}"
             raise ValueError(msg)
     for name, value in (("beta_left", b_left), ("beta_right", b_right)):
         if not isfinite(value) or value <= 0.0:
             msg = f"{name} must be finite and positive, got {value!r}"
             raise ValueError(msg)
+
+    if isinf(e_left_at_right) or isinf(e_right_at_left):
+        return 0.0, float("-inf")
 
     log_acceptance = (
         b_left * e_left_at_left
@@ -459,7 +467,12 @@ def _attempt_adjacent_swaps(
             cross_forces_finite = (left_forces_finite, right_forces_finite)
             energy_left_at_right = float(np.asarray(energy_left_at_right_arr))
             energy_right_at_left = float(np.asarray(energy_right_at_left_arr))
-            if not isfinite(energy_left_at_right) or not isfinite(energy_right_at_left):
+            if (
+                isnan(energy_left_at_right)
+                or (isinf(energy_left_at_right) and energy_left_at_right < 0.0)
+                or isnan(energy_right_at_left)
+                or (isinf(energy_right_at_left) and energy_right_at_left < 0.0)
+            ):
                 msg = (
                     f"replica pair ({left}, {right}) diverged at exchange step {step}: "
                     "non-finite cross-Hamiltonian potential_energy"
