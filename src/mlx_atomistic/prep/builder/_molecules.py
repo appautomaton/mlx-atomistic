@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +49,38 @@ _MOL2_BOND_ORDER: dict[str, float] = {
 }
 
 
+def _require_integer(value: object, name: str) -> int:
+    """Return an integer that was given as one, by the rule of `MolecularSystem`."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be an integer, got {value!r}"
+        raise ValueError(msg)
+    return int(value)
+
+
+def _bond_array(bonds: object) -> np.ndarray:
+    """Return bond indices as int32, or raise if that would change what the caller wrote."""
+
+    try:
+        # NumPy turns a truth value next to integers into 0 or 1, so look at the items first.
+        # An array with a numeric type cannot hide one.
+        raw = bonds if isinstance(bonds, np.ndarray) else np.asarray(bonds, dtype=object)
+        if raw.size == 0:
+            return np.empty((0, 2), dtype=np.int32)
+        has_truth_value = raw.dtype == np.bool_ or (
+            raw.dtype == object and any(isinstance(item, (bool, np.bool_)) for item in raw.flat)
+        )
+        with np.errstate(invalid="ignore"):
+            indices = raw.astype(np.int32)
+        is_exact = not has_truth_value and np.array_equal(indices, raw)
+    except (OverflowError, TypeError, ValueError):
+        is_exact = False
+    if not is_exact:
+        msg = "bonds must contain pairs of integer atom indices"
+        raise ValueError(msg)
+    return indices
+
+
 @dataclass(frozen=True)
 class MoleculeInput:
     """Lightweight molecular geometry container for MLIP, QC, and MD workflows.
@@ -57,13 +90,20 @@ class MoleculeInput:
         atomic_numbers: Integer atomic numbers with shape ``(n_atoms,)``.
         positions: Cartesian coordinates in Angstrom with shape ``(n_atoms, 3)``.
         masses: Atomic masses in Dalton with shape ``(n_atoms,)``.
-        bonds: Optional covalent bond index pairs with shape ``(n_bonds, 2)``.
-        bond_orders: Optional floating-point bond orders with shape ``(n_bonds,)``.
+        bonds: Optional covalent bond index pairs with shape ``(n_bonds, 2)``, counted from
+            zero. Whole numbers stored as floats are accepted here, fractions and booleans
+            are not.
+        bond_orders: Optional floating-point bond orders with shape ``(n_bonds,)``. Every
+            order is 1 if they are omitted.
         total_charge: Net integer molecular charge in elementary charge units.
-        spin: Spin multiplicity offset ``2S`` (number of unpaired electrons).
+        spin: Spin multiplicity offset ``2S`` (number of unpaired electrons), an integer.
         atom_names: Optional per-atom label strings.
         name: Human-readable molecule title.
         source_path: Optional path to the originating structure file.
+
+    Raises:
+        ValueError: If an array has the wrong shape, if the charge or spin is not an integer,
+            or if a bond index is a fraction or a boolean. None of them is ever rounded.
     """
 
     symbols: tuple[str, ...]
@@ -86,9 +126,7 @@ class MoleculeInput:
         z = np.asarray(self.atomic_numbers, dtype=np.int32)
         pos = np.asarray(self.positions, dtype=np.float64)
         masses = np.asarray(self.masses, dtype=np.float64)
-        bonds = np.asarray(self.bonds, dtype=np.int32)
-        if bonds.size == 0:
-            bonds = np.empty((0, 2), dtype=np.int32)
+        bonds = _bond_array(self.bonds)
         orders = np.asarray(self.bond_orders, dtype=np.float32)
         if orders.size == 0 and bonds.shape[0] > 0:
             orders = np.ones((bonds.shape[0],), dtype=np.float32)
@@ -112,6 +150,8 @@ class MoleculeInput:
         names = self.atom_names
         if not names:
             names = tuple(f"{sym}{idx + 1}" for idx, sym in enumerate(self.symbols))
+        for name in ("total_charge", "spin"):
+            object.__setattr__(self, name, _require_integer(getattr(self, name), name))
         object.__setattr__(self, "atomic_numbers", z)
         object.__setattr__(self, "positions", pos)
         object.__setattr__(self, "masses", masses)
@@ -148,6 +188,10 @@ class MoleculeInput:
 
         Returns:
             ``MolecularSystem`` with coordinates converted to Bohr.
+
+        Raises:
+            ValueError: If the charge or spin is not an integer, or if they do not fit the
+                number of electrons.
         """
 
         from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
@@ -156,9 +200,78 @@ class MoleculeInput:
             symbols=self.symbols,
             atomic_numbers=tuple(int(z) for z in self.atomic_numbers.tolist()),
             positions_bohr=self.positions / BOHR_TO_ANGSTROM,
-            charge=self.total_charge if charge is None else int(charge),
-            spin=self.spin if spin is None else int(spin),
+            charge=self.total_charge if charge is None else charge,
+            spin=self.spin if spin is None else spin,
         )
+
+    def moving_atoms(self, dihedral: Sequence[int]) -> tuple[int, ...]:
+        """Return the atoms that have to turn together when a dihedral angle changes.
+
+        For the atoms ``(a, b, c, d)``, this cuts the bond between ``b`` and ``c`` and follows
+        ``bonds`` from ``c``. Every atom reached moves with ``d``, including side branches and
+        hydrogen atoms. The axis atom ``c`` itself is left out, and so are atoms without a
+        connection to it. Pass the result and the same four indices to `rotate_to_dihedral`,
+        which then keeps every bond length.
+
+        The result follows the bonds as given. They must be complete and use the atom order of
+        ``positions``. XYZ files have no bonds, and those of PDB and mmCIF files are inferred.
+        A bond of order 1 does not have to be rotatable, because 1 is also the default of a
+        bond without a stated order. Whether the rotation makes sense for this charge, spin
+        and stereochemistry is up to the caller.
+
+        Args:
+            dihedral: Indices of the four different atoms ``(a, b, c, d)``, counted from zero.
+                Each must be bonded to the next.
+
+        Returns:
+            Atom indices in ascending order. ``d`` is always one of them.
+
+        Raises:
+            ValueError: If the four indices are invalid, one of the three bonds is missing, the
+                central bond is not single or belongs to a ring, or ``bonds`` contains an
+                impossible or repeated bond.
+        """
+
+        n_atoms = self.atom_count
+        # Five items are enough to see that there are too many.
+        atoms = tuple(_require_integer(index, "dihedral") for index in islice(dihedral, 5))
+        if len(atoms) != 4 or len(set(atoms)) != 4 or not all(0 <= i < n_atoms for i in atoms):
+            msg = f"dihedral must name four different atoms from 0 to {n_atoms - 1}, got {atoms}"
+            raise ValueError(msg)
+        neighbors: list[set[int]] = [set() for _ in range(n_atoms)]
+        central_order = None
+        for (i, j), order in zip(self.bonds.tolist(), self.bond_orders.tolist(), strict=True):
+            if not (0 <= i < n_atoms and 0 <= j < n_atoms) or i == j:
+                msg = f"bond ({i}, {j}) does not join two of the {n_atoms} atoms"
+                raise ValueError(msg)
+            if j in neighbors[i]:
+                msg = f"bond ({i}, {j}) is listed more than once"
+                raise ValueError(msg)
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+            if {i, j} == {atoms[1], atoms[2]}:
+                central_order = order
+        for i, j in pairwise(atoms):
+            if j not in neighbors[i]:
+                msg = f"atoms {i} and {j} of the dihedral {atoms} are not bonded"
+                raise ValueError(msg)
+        if central_order != 1.0:
+            msg = f"the central bond {atoms[1:3]} has order {central_order}, not 1"
+            raise ValueError(msg)
+
+        _, fixed_axis, turning_axis, _ = atoms
+        neighbors[turning_axis].remove(fixed_axis)
+        reached = {turning_axis}
+        pending = [turning_axis]
+        while pending:
+            found = neighbors[pending.pop()] - reached
+            reached |= found
+            pending.extend(found)
+        if fixed_axis in reached:
+            msg = f"the central bond {atoms[1:3]} belongs to a ring, so its sides cannot turn"
+            raise ValueError(msg)
+        reached.remove(turning_axis)
+        return tuple(index for index in range(n_atoms) if index in reached)
 
     def to_mlip_inputs(
         self,
@@ -328,8 +441,8 @@ def _build_molecule(
         masses=masses,
         bonds=bond_arr,
         bond_orders=order_arr,
-        total_charge=int(total_charge),
-        spin=int(spin),
+        total_charge=total_charge,
+        spin=spin,
         atom_names=tuple(atom_names),
         name=name,
         source_path=source_path,
@@ -379,7 +492,7 @@ def _parse_xyz(path: Path, *, total_charge: int | None, spin: int) -> MoleculeIn
     return _build_molecule(
         symbols=symbols,
         positions=np.asarray(coords, dtype=np.float64),
-        total_charge=0 if total_charge is None else int(total_charge),
+        total_charge=0 if total_charge is None else total_charge,
         spin=spin,
         name=comment or path.stem,
         source_path=str(path),
@@ -486,7 +599,7 @@ def _parse_sdf_v2000(
         positions=np.asarray(coords, dtype=np.float64),
         bonds=bonds,
         bond_orders=orders,
-        total_charge=parsed_charge if total_charge is None else int(total_charge),
+        total_charge=parsed_charge if total_charge is None else total_charge,
         spin=spin,
         name=mol_name,
         source_path=None if path is None else source,
@@ -580,7 +693,7 @@ def _parse_sdf_v3000(
         positions=np.asarray(coords, dtype=np.float64),
         bonds=bonds,
         bond_orders=orders,
-        total_charge=parsed_charge if total_charge is None else int(total_charge),
+        total_charge=parsed_charge if total_charge is None else total_charge,
         spin=spin,
         name=mol_name,
         source_path=str(path),
@@ -659,7 +772,7 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
         positions=np.asarray(coords, dtype=np.float64),
         bonds=bonds,
         bond_orders=orders,
-        total_charge=inferred_charge if total_charge is None else int(total_charge),
+        total_charge=inferred_charge if total_charge is None else total_charge,
         spin=spin,
         atom_names=atom_names,
         name=mol_name,
@@ -685,7 +798,7 @@ def _parse_pdb_or_cif_molecule(
         symbols=[a.element for a in atoms],
         positions=structure.positions(),
         bonds=structure.bonds,
-        total_charge=inferred_charge if total_charge is None else int(total_charge),
+        total_charge=inferred_charge if total_charge is None else total_charge,
         spin=spin,
         atom_names=[a.name for a in atoms],
         name=path.stem,
@@ -712,11 +825,16 @@ def prepare_molecule_from_file(
         total_charge: Optional explicit integer net charge. When ``None``, the
             importer uses parsed formal or partial charges when present and
             defaults to ``0``.
-        spin: Spin excess ``N_alpha - N_beta`` for downstream QC conversion.
+        spin: Integer spin excess ``N_alpha - N_beta`` for downstream QC conversion.
 
     Returns:
         ``MoleculeInput`` containing canonical elements, atomic numbers, Angstrom
         coordinates, masses, bonds, and charge.
+
+    Raises:
+        FileNotFoundError: If the file does not exist.
+        ValueError: If the file is malformed or has an unsupported type, or if the charge or
+            spin is not an integer.
     """
 
     file_path = Path(path)
@@ -753,16 +871,19 @@ def prepare_molecule_from_smiles(
         seed: Deterministic random seed for 3D conformer embedding.
         optimize: If ``True``, relax the embedded 3D conformer with MMFF94 (or
             UFF fallback).
-        spin: Spin excess ``N_alpha - N_beta`` for downstream QC conversion.
+        spin: Integer spin excess ``N_alpha - N_beta`` for downstream QC conversion.
 
     Returns:
         3D all-atom ``MoleculeInput`` in Angstrom.
 
     Raises:
         MissingPrepDependencyError: If ``rdkit`` is not installed.
-        ValueError: If ``smiles`` cannot be parsed or embedded in 3D.
+        ValueError: If ``spin`` is not an integer, or if ``smiles`` cannot be parsed or
+            embedded in 3D.
     """
 
+    # Embedding can take long, so a wrong spin is refused first.
+    spin = _require_integer(spin, "spin")
     if importlib.util.find_spec("rdkit") is None:
         msg = (
             "prepare_molecule_from_smiles requires optional dependency 'rdkit'. "
