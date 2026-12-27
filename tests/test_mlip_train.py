@@ -30,6 +30,7 @@ from mlx_atomistic.mlip_train import (
     train_mlip,
 )
 from mlx_atomistic.neighbors import build_neighbor_list
+from tests.helpers.metal import metal_device
 
 
 def _zundel_geometry() -> tuple[np.ndarray, np.ndarray]:
@@ -810,10 +811,7 @@ def test_contract_validation_unsupported_species_and_corrupt_safetensors(tmp_pat
 
 
 @pytest.mark.gpu
-def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances():
-    if not mx.metal.is_available():
-        pytest.skip("Metal GPU unavailable")
-
+def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances(monkeypatch):
     z, pos = _zundel_geometry()
     cfg = BehlerParrinelloConfig(
         species=(1, 8),
@@ -826,7 +824,6 @@ def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances():
     cfg_w = BehlerParrinelloConfig(species=(1, 8), cutoff=5.0, hidden_dims=(16, 16))
 
     # CPU reference.
-    mx.set_default_device(mx.Device(mx.cpu, 0))
     m_cpu = BehlerParrinelloMLP(cfg, seed=3)
     e_cpu, f_cpu = MLIPForceTerm(m_cpu, z, cutoff=6.0, periodic=False).energy_forces(pos)
     mx.eval(e_cpu, f_cpu)
@@ -835,8 +832,7 @@ def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances():
     mt_cpu = BehlerParrinelloMLP(cfg_w, seed=5)
     r_cpu = train_mlip(mt_cpu, ds, epochs=3, batch_size=8, learning_rate=5e-3, seed=2)
 
-    try:
-        mx.set_default_device(mx.Device(mx.gpu, 0))
+    with metal_device(monkeypatch):
         m_gpu = BehlerParrinelloMLP(cfg, seed=3)
         e_gpu, f_gpu = MLIPForceTerm(m_gpu, z, cutoff=6.0, periodic=False).energy_forces(pos)
         mx.eval(e_gpu, f_gpu)
@@ -869,8 +865,6 @@ def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances():
         np.testing.assert_allclose(
             r_gpu.train_force_rmse, r_cpu.train_force_rmse, rtol=1e-4, atol=1e-3
         )
-    finally:
-        mx.set_default_device(mx.Device(mx.cpu, 0))
 
 
 def test_bp_total_energy_f64_preserves_interaction_precision_under_large_offsets():

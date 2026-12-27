@@ -20,6 +20,7 @@ from mlx_atomistic.pme import (
     pme_coulomb_reciprocal_grids,
     pme_coulomb_reciprocal_space_energy_forces,
 )
+from tests.helpers.metal import metal_device
 
 
 def _neutral_fixture(atom_count: int, cell_length: float, *, seed: int = 23):
@@ -637,10 +638,7 @@ def test_ewald_reference_validates_numeric_and_mesh_inputs():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("atom_count", [64, 128])
-def test_scalable_ewald_matches_reference_on_metal_gpu(atom_count):
-    if not mx.metal.is_available():
-        pytest.skip("Metal GPU is unavailable")
-
+def test_scalable_ewald_matches_reference_on_metal_gpu(atom_count, monkeypatch):
     density = 0.04
     cell_length = float((atom_count / density) ** (1.0 / 3.0))
     cell = Cell.cubic(cell_length)
@@ -651,7 +649,7 @@ def test_scalable_ewald_matches_reference_on_metal_gpu(atom_count):
         reciprocal_cutoff=4,
     )
 
-    with mx.stream(mx.gpu):
+    with metal_device(monkeypatch):
         ref_energy, ref_forces, ref_components = ewald_reference_coulomb_energy_forces(
             positions,
             charges,
