@@ -22,7 +22,7 @@ from mlx_atomistic.enhanced_sampling._restraints_helpers import (
     _validate_positive_float,
     _validate_real_float,
 )
-from mlx_atomistic.enhanced_sampling.mbar import MBARResult
+from mlx_atomistic.enhanced_sampling.mbar import MBARResult, _require_identified_mbar
 from mlx_atomistic.enhanced_sampling.restraints import (
     BoreschRestraintPotential,
     COMRestraintPotential,
@@ -191,6 +191,7 @@ def _summarize_mbar_leg(
     if f.shape[0] < 2:
         msg = f"{leg_name} leg requires at least 2 alchemical states, got {f.shape[0]}"
         raise ValueError(msg)
+    _require_identified_mbar(mbar, context=f"{leg_name} leg")
     delta_g = float(kbt * (f[-1] - f[0]))
     var_total = float(cov[-1, -1] + cov[0, 0] - 2.0 * cov[-1, 0])
     se_total = float(kbt * math.sqrt(max(var_total, 0.0)))

@@ -13,6 +13,7 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _as_real_float64_array,
     _bin_axis,
     _bin_axis_explicit,
+    _count_woodbury_null_modes,
     _freeze_array,
     _geyer_ips_1d,
     _mbar_objective_grad_hessian,
@@ -26,15 +27,31 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _validate_mbar_inputs,
     _validate_positive_scalar,
     _validate_range_pair,
+    _validate_target_u_n,
     _weights_from_free_energies,
     _woodbury_mbar_covariance,
+    _woodbury_mbar_covariance_from_factor,
+    _woodbury_null_tol,
+    _woodbury_spectral_decomposition,
     _woodbury_spectral_factor,
 )
 
 
 @dataclass(frozen=True)
 class MBARResult:
-    """Result of solving the MBAR estimating equations in FP64."""
+    """Result of solving the MBAR estimating equations in FP64.
+
+    Raw outputs remain populated even when iterations fail to converge or when
+    the sampled overlap graph has an additional numerically null mode so the
+    caller can diagnose disconnected windows. Use ``supports_estimate``,
+    ``converged``, ``overlap_connected``, and ``overlap_null_modes`` to
+    distinguish iteration failure from unresolved sampled overlap. Passing
+    these numerical checks cannot prove physical sampling convergence.
+
+    Normalized ``log_weights`` target zero reduced potential in the supplied
+    convention by default, or the explicit per-sample ``target_u_n`` when
+    provided to `solve_mbar`.
+    """
 
     free_energies: np.ndarray
     covariance: np.ndarray
@@ -44,6 +61,95 @@ class MBARResult:
     max_gradient: float
     converged: bool
     n_iterations: int
+    n_sampled_states: int | None = None
+
+    def _effective_n_sampled(self) -> int:
+        if self.n_sampled_states is not None:
+            return int(self.n_sampled_states)
+        overlap = np.asarray(self.overlap_matrix, dtype=np.float64)
+        if overlap.ndim == 2 and overlap.shape[0] == overlap.shape[1] and overlap.shape[0] >= 1:
+            diag_pos = int(np.count_nonzero(np.diag(overlap) > 0.0))
+            if diag_pos >= 1:
+                return diag_pos
+        return max(1, int(np.asarray(self.overlap_eigenvalues).size))
+
+    @property
+    def overlap_null_modes(self) -> int:
+        """Return the number of sampled-state overlap modes in the Woodbury null cutoff."""
+
+        return _count_woodbury_null_modes(
+            self.overlap_eigenvalues,
+            n_sampled=self._effective_n_sampled(),
+        )
+
+    @property
+    def overlap_connected(self) -> bool:
+        """Return whether the sampled overlap graph has only the single gauge null mode."""
+
+        return self.overlap_null_modes == 1
+
+    @property
+    def supports_estimate(self) -> bool:
+        """Return whether the solve converged with a numerically identified overlap graph."""
+
+        return bool(self.converged) and self.overlap_connected
+
+
+def _require_identified_mbar(
+    mbar: MBARResult,
+    *,
+    n_sampled: int | None = None,
+    context: str | None = None,
+) -> None:
+    """Reject unconverged or numerically unidentified MBAR results before reporting."""
+
+    if not isinstance(mbar, MBARResult):
+        msg = "mbar must be an MBARResult instance"
+        raise TypeError(msg)
+    prefix = "" if context is None else f"{context}: "
+    if n_sampled is not None:
+        sampled_count = int(n_sampled)
+        if mbar.n_sampled_states is not None and int(mbar.n_sampled_states) != sampled_count:
+            msg = (
+                f"{prefix}mbar.n_sampled_states ({mbar.n_sampled_states}) does not match "
+                f"sampled state count ({sampled_count})"
+            )
+            raise ValueError(msg)
+    else:
+        sampled_count = mbar._effective_n_sampled()
+
+    null_modes = _count_woodbury_null_modes(
+        mbar.overlap_eigenvalues,
+        n_sampled=sampled_count,
+    )
+    converged = bool(mbar.converged)
+    connected = null_modes == 1
+    if converged and connected:
+        return
+
+    reasons: list[str] = []
+    if not converged:
+        reasons.append(
+            f"MBAR solver did not converge (max_gradient={float(mbar.max_gradient):.3e})"
+        )
+    if not connected:
+        eigs = np.sort(_as_real_float64_array(mbar.overlap_eigenvalues, name="overlap_eigenvalues"))
+        sampled_eigs = eigs[-sampled_count:]
+        null_tol = _woodbury_null_tol(sampled_count)
+        if sampled_count >= 2:
+            gap = float(1.0 - sampled_eigs[-2])
+            reasons.append(
+                f"MBAR sampled overlap is disconnected or numerically unresolved "
+                f"(1 - lambda_2 = {gap:.3e} <= Woodbury null tolerance {null_tol:.3e} "
+                f"for {sampled_count} sampled states, {null_modes} null modes)"
+            )
+        else:
+            reasons.append(
+                f"MBAR overlap spectrum has {null_modes} null modes for "
+                f"{sampled_count} sampled state"
+            )
+    detail = " and ".join(reasons)
+    raise ValueError(f"{prefix}{detail}, refusing to report an unidentified quantitative estimate")
 
 
 @dataclass(frozen=True)
@@ -138,6 +244,7 @@ def solve_mbar(
     max_lbfgs_iter: int = 500,
     max_newton_iter: int = 50,
     statistical_inefficiencies: float | np.ndarray | None = None,
+    target_u_n: np.ndarray | None = None,
 ) -> MBARResult:
     """Solve the MBAR equations by damped self-consistency, L-BFGS-B, and Newton.
 
@@ -145,6 +252,21 @@ def solve_mbar(
     When ``statistical_inefficiencies`` is supplied, columns of ``u_kn`` must
     be grouped contiguously by state ``0..K-1`` matching ``n_k`` so per-window
     correlation factors scale the asymptotic covariance accurately.
+
+    Target distribution convention:
+        When ``target_u_n`` is ``None`` (the default), ``log_weights`` target
+        zero reduced potential in the supplied convention
+        (``w_n proportional to 1 / sum_k N_k exp(f_k - u_kn)``). That is the
+        physical unbiased ensemble for a bias-only umbrella matrix where
+        ``u_kn`` stores only the biasing potential. When ``u_kn`` stores
+        absolute reduced potentials or per-frame energy differences, pass an
+        explicit ``target_u_n`` with the same per-frame energy zero so
+        ``w_n proportional to exp(-target_u_n[n]) / sum_k N_k exp(f_k - u_kn)``.
+        The target is never inferred from the first sampled row.
+
+    Raw diagnostics remain available even if convergence fails or the sampled
+    overlap graph is disconnected. Check ``result.supports_estimate`` before
+    reporting quantitative contrasts.
 
     Args:
         u_kn: Reduced potential energies ``u_k(x_n)``, shape ``(K, N)``.
@@ -160,23 +282,28 @@ def solve_mbar(
         statistical_inefficiencies: Optional scalar or per-window array ``g_k``
             (values ``>= 1.0``) scaling ``MBARResult.covariance`` for
             correlated samples. Defaults to ``None`` (i.i.d. samples).
+        target_u_n: Optional finite per-sample target reduced potential of
+            shape ``(N,)`` sharing the per-frame energy zero of ``u_kn``.
+            Defaults to ``None`` (zero reduced potential target).
 
     Returns:
         ``MBARResult`` containing free energies, gauge-projected asymptotic
-        covariance, normalized unbiased log weights, overlap matrix, descending
-        overlap eigenvalues, and convergence diagnostics.
+        covariance, normalized target log weights, overlap matrix, descending
+        overlap eigenvalues, convergence diagnostics, and sampled state count.
 
     Raises:
         ValueError: If inputs have invalid shapes, types, or non-finite values.
     """
 
     u, counts = _validate_mbar_inputs(u_kn, n_k)
-    k_states, _ = u.shape
+    k_states, n_total = u.shape
     g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
+    target_u = None if target_u_n is None else _validate_target_u_n(target_u_n, n_total=n_total)
     sampled_mask = counts > 0
     u_s = u[sampled_mask]
     n_s = counts[sampled_mask]
     log_n_s = np.log(n_s.astype(np.float64))
+    col_ref = np.min(u_s, axis=0)
 
     f_s, max_grad, converged, total_iters = _solve_mbar_sampled(
         u_s,
@@ -185,29 +312,41 @@ def solve_mbar(
         max_sc_iter=max_sc_iter,
         max_lbfgs_iter=max_lbfgs_iter,
         max_newton_iter=max_newton_iter,
+        col_ref=col_ref,
     )
 
     # Compute unsampled state free energies directly from the converged denominator.
-    log_denom = logsumexp(log_n_s[:, None] + f_s[:, None] - u_s, axis=0)
+    log_terms_s = col_ref[None, :] - u_s
+    log_terms_s += (log_n_s + f_s)[:, None]
+    log_denom_shifted = logsumexp(log_terms_s, axis=0)
     f_all = np.empty(k_states, dtype=np.float64)
     f_all[sampled_mask] = f_s
     if not np.all(sampled_mask):
-        f_all[~sampled_mask] = -logsumexp(-u[~sampled_mask] - log_denom[None, :], axis=1)
+        unsamp_terms = col_ref[None, :] - u[~sampled_mask]
+        unsamp_terms -= log_denom_shifted[None, :]
+        f_all[~sampled_mask] = -logsumexp(unsamp_terms, axis=1)
     f_all -= f_all[0]
 
-    log_denom, w_all = _weights_from_free_energies(f_all, u, counts)
-    log_weights = -log_denom - logsumexp(-log_denom)
+    log_denom_shifted, w_all = _weights_from_free_energies(f_all, u, counts, col_ref=col_ref)
+    target_diff = col_ref if target_u is None else (col_ref - target_u)
+    target_diff = target_diff - float(np.max(target_diff))
+    log_unnorm = target_diff - log_denom_shifted
+    log_weights = log_unnorm - float(logsumexp(log_unnorm))
 
     # Row-stochastic overlap matrix O_ij = sum_n W_{n,i} W_{n,j} N_j (rows sum to 1).
     w_t_w = w_all.T @ w_all
     overlap_matrix = w_t_w * counts.astype(np.float64)[None, :]
-    sqrt_counts = np.sqrt(counts.astype(np.float64))
-    sym_overlap = (sqrt_counts[:, None] * w_t_w) * sqrt_counts[None, :]
-    sym_overlap = 0.5 * (sym_overlap + sym_overlap.T)
-    overlap_eigenvalues = np.clip(np.linalg.eigvalsh(sym_overlap)[::-1], 0.0, 1.0)
+
+    # One shared spectral decomposition supplies overlap eigenvalues and Woodbury covariance.
+    q_mat, s_eigvals, eigvecs, alpha = _woodbury_spectral_decomposition(
+        w_all[:, sampled_mask],
+        n_s,
+    )
+    overlap_eigenvalues = np.zeros(k_states, dtype=np.float64)
+    overlap_eigenvalues[: n_s.shape[0]] = np.clip(s_eigvals[::-1], 0.0, 1.0)
 
     # Shirts & Chodera (2008) Eq. (8) symmetric Woodbury covariance, projected to f_0 = 0.
-    theta = _woodbury_mbar_covariance(w_all, w_all[:, sampled_mask], n_s)
+    theta = _woodbury_mbar_covariance_from_factor(w_all, q_mat, eigvecs, alpha)
     jacobian = np.eye(k_states, dtype=np.float64)
     jacobian[:, 0] -= 1.0
     covariance = jacobian @ theta @ jacobian.T
@@ -217,7 +356,13 @@ def solve_mbar(
     np.fill_diagonal(covariance, np.maximum(np.diag(covariance), 0.0))
 
     if g_k is not None:
-        covariance = _scale_mbar_covariance_g_k(covariance, w_all, counts, g_k)
+        covariance = _scale_mbar_covariance_g_k(
+            covariance,
+            w_all,
+            counts,
+            g_k,
+            spectral_factor=(q_mat, eigvecs, alpha),
+        )
 
     return MBARResult(
         free_energies=f_all,
@@ -228,6 +373,7 @@ def solve_mbar(
         max_gradient=max_grad,
         converged=converged,
         n_iterations=total_iters,
+        n_sampled_states=int(n_s.shape[0]),
     )
 
 
@@ -248,9 +394,15 @@ def pmf_1d_from_mbar(
     Empty bins are strictly ``NaN`` in ``free_energy`` and ``uncertainty``.
     The reference bin is chosen at ``argmin(free_energy)`` so
     ``free_energy[ref_bin] == 0.0`` and ``uncertainty[ref_bin] == 0.0``.
+    Histograms and Woodbury variances use ``mbar.log_weights``, which reflect
+    the target distribution configured in `solve_mbar` (zero reduced potential
+    by default, or the explicit ``target_u_n`` when provided).
 
     Samples along ``cv_samples`` and the trailing axis of ``u_kn`` must be
-    grouped contiguously by state ``0..K-1`` matching ``n_k``.
+    grouped contiguously by state ``0..K-1`` matching ``n_k``. Refuses
+    unconverged solves or disconnected sampled overlap graphs under the shared
+    Woodbury null cutoff. Passing that check cannot prove physical sampling
+    convergence.
 
     Args:
         cv_samples: One-dimensional CV samples of shape ``(N,)`` or ``(N, 1)``,
@@ -329,10 +481,10 @@ def pmf_1d_from_mbar(
     free_energies = _as_real_float64_array(mbar.free_energies, name="mbar.free_energies")
     if free_energies.shape != (k_states,) or not np.all(np.isfinite(free_energies)):
         msg = (
-            f"mbar.free_energies must be finite with shape ({k_states},), "
-            f"got {free_energies.shape}"
+            f"mbar.free_energies must be finite with shape ({k_states},), got {free_energies.shape}"
         )
         raise ValueError(msg)
+    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
 
     free_energy, uncertainty, neff, ref_bin, free_energy_covariance = (
         _pmf_profile_with_covariance_from_bins(
@@ -380,10 +532,16 @@ def pmf_2d_from_mbar(
 
     Empty bins are strictly ``NaN`` in ``free_energy`` and ``uncertainty``.
     The reference bin is chosen at ``argmin(free_energy)`` so ``F[ref] = 0``
-    and ``uncertainty[ref] = 0``.
+    and ``uncertainty[ref] = 0``. Histograms and Woodbury variances use
+    ``mbar.log_weights``, which reflect the target distribution configured in
+    `solve_mbar` (zero reduced potential by default, or the explicit
+    ``target_u_n`` when provided).
 
     Samples along the leading axis of ``cv_samples`` and the trailing axis of
     ``u_kn`` must be grouped contiguously by state ``0..K-1`` matching ``n_k``.
+    Refuses unconverged solves or disconnected sampled overlap graphs under the
+    shared Woodbury null cutoff. Passing that check cannot prove physical
+    sampling convergence.
 
     Args:
         cv_samples: Two-dimensional torsion samples in radians, shape ``(N, 2)``,
@@ -410,6 +568,9 @@ def pmf_2d_from_mbar(
         ValueError: If inputs have invalid shapes, ranges, or non-finite values.
     """
 
+    if not isinstance(mbar, MBARResult):
+        msg = "mbar must be an MBARResult instance"
+        raise TypeError(msg)
     u, counts_k = _validate_mbar_inputs(u_kn, n_k)
     k_states, n_total = u.shape
     samples = _as_real_float64_array(cv_samples, name="cv_samples")
@@ -459,6 +620,7 @@ def pmf_2d_from_mbar(
     if not np.all(np.isfinite(free_energies)):
         msg = "mbar.free_energies must be finite"
         raise ValueError(msg)
+    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
 
     free_energy_flat, uncertainty_flat, neff_flat, ref_flat = _pmf_profile_from_bins(
         flat_idx,
