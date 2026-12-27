@@ -820,8 +820,8 @@ class _PeriodicSCFController:
             active_counts = tuple(bases[index].active_count for index in owned_indices)
             density_fields = 24 if spin is None else 40
             if has_nlcc:
-                # Resident float64 + float32 frozen core plus total XC density.
-                density_fields += 4
+                # Resident float64 + float32 frozen core plus per-channel total XC density.
+                density_fields += 4 if spin is None else 6
             if scf_config.mixer == "diis":
                 density_fields += 2 * PulayDIISMixer.history_size
             if density_symmetry_plan is not None:
@@ -1114,6 +1114,9 @@ class _PeriodicSCFController:
             hpsi_precision=config.hpsi_precision,
             point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
             allow_gpu=True,
+            allow_fixed_collinear_spin_cpu=(
+                pause is None and checkpoint_callback is None and resume_state is None
+            ),
         )
         if has_nlcc and (
             checkpoint_callback is not None
@@ -1570,9 +1573,15 @@ class _PeriodicSCFController:
         if spin_densities is None or spin_xc is None:
             raise RuntimeError("spin effective potential requires two channel densities")
         hartree = hartree_potential(self.progress.density, self.setup.system.grid)
+        if self.setup.nlcc_core is None:
+            xc_up, xc_down = spin_densities
+        else:
+            half_core = (0.5 * self.setup.nlcc_core.core_density_f32).astype(mx.float32)
+            xc_up = (spin_densities[0] + half_core).astype(mx.float32)
+            xc_down = (spin_densities[1] + half_core).astype(mx.float32)
         xc_result = spin_xc.evaluate(
-            spin_densities[0],
-            spin_densities[1],
+            xc_up,
+            xc_down,
             self.setup.system.grid,
         )
         snapshots = (
@@ -2378,7 +2387,9 @@ class _PeriodicSCFController:
                 None if self.progress.converged else self.progress.final_checkpoint_state
             ),
             _xc_functional_name=(
-                None if self.setup.xc is None else self.setup.xc.name
+                self.setup.spin_xc.name
+                if self.setup.spin_xc is not None
+                else (None if self.setup.xc is None else self.setup.xc.name)
             ),
         )
         if self.progress.converged and self.setup.nlcc_core is not None:

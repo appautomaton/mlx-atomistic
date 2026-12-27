@@ -28,6 +28,9 @@ from mlx_atomistic.dft import (
     periodic_scf_forces,
     run_periodic_scf,
 )
+from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _validate_periodic_upf_nlcc_execution,
+)
 from mlx_atomistic.units import PRODUCTION_MD_UNITS, MDUnitSystem
 
 # CODATA 2018 / exact SI 2019 constants matching mlx_atomistic.units and
@@ -366,6 +369,15 @@ class PeriodicDFTForceTerm:
             positions_ang * ANGSTROM_TO_BOHR,
             electron_count=self._electron_count,
             pseudopotentials=per_ion,
+        )
+        _validate_periodic_upf_nlcc_execution(
+            system.pseudopotentials,
+            spin=self._scf_config.spin,
+            smearing=self._scf_config.smearing,
+            xc_functional=self._xc_functional,
+            hpsi_precision=self._scf_config.hpsi_precision,
+            point_group_symmetry_reduced=self._kpoint_mesh.point_group_symmetry_reduced,
+            allow_gpu=True,
         )
 
         reset_reason: str | None = None

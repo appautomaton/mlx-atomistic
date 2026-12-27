@@ -23,6 +23,7 @@ from mlx_atomistic.dft.pseudopotentials import (
     PseudopotentialData,
     PseudopotentialFormat,
 )
+from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 
 _PeriodicNonlocalOperator = PeriodicGTHNonlocalOperator | PeriodicUPFNonlocalOperator
 _PERIODIC_NONLOCAL_TYPES = (
@@ -104,6 +105,7 @@ def _validate_periodic_upf_nlcc_execution(
     hpsi_precision: str = "standard",
     point_group_symmetry_reduced: bool = False,
     allow_gpu: bool = False,
+    allow_fixed_collinear_spin_cpu: bool = False,
 ) -> bool:
     """Validate the supported scalar norm-conserving UPF NLCC route.
 
@@ -118,20 +120,33 @@ def _validate_periodic_upf_nlcc_execution(
         return False
     _periodic_pseudopotential_format(pseudopotentials, allow_nlcc=True)
     device_type = mx.default_device().type
-    if not allow_gpu and device_type != mx.DeviceType.cpu:
-        raise ValueError(
-            "periodic UPF nonlinear core correction currently supports "
-            "CPU execution only for this route"
-        )
-    if allow_gpu and device_type not in (mx.DeviceType.cpu, mx.DeviceType.gpu):
-        raise ValueError(
-            "periodic UPF nonlinear core correction supports CPU and Metal execution only"
-        )
-    if spin is not None and spin is not False:
-        raise ValueError(
-            "periodic UPF nonlinear core correction currently supports "
-            "spin-unpolarized calculations only"
-        )
+    spin_active = spin is not None and spin is not False
+    if spin_active:
+        if not allow_fixed_collinear_spin_cpu:
+            raise ValueError(
+                "periodic UPF nonlinear core correction currently supports "
+                "spin-unpolarized calculations only"
+            )
+        if hasattr(spin, "mode") and spin.mode != "fixed_magnetization":
+            raise ValueError(
+                "periodic UPF nonlinear core correction with collinear spin "
+                "supports fixed_magnetization mode only"
+            )
+        if device_type != mx.DeviceType.cpu:
+            raise ValueError(
+                "periodic UPF nonlinear core correction with collinear spin "
+                "supports CPU execution only"
+            )
+    else:
+        if not allow_gpu and device_type != mx.DeviceType.cpu:
+            raise ValueError(
+                "periodic UPF nonlinear core correction currently supports "
+                "CPU execution only for this route"
+            )
+        if allow_gpu and device_type not in (mx.DeviceType.cpu, mx.DeviceType.gpu):
+            raise ValueError(
+                "periodic UPF nonlinear core correction supports CPU and Metal execution only"
+            )
     if smearing is not None and smearing is not False:
         raise ValueError(
             "periodic UPF nonlinear core correction currently supports "
@@ -146,24 +161,26 @@ def _validate_periodic_upf_nlcc_execution(
             "periodic UPF nonlinear core correction does not support "
             "point-group-reduced k-point meshes"
         )
-    if (
-        xc_functional is not None
-        and type(xc_functional) is not ProductionPBEExchangeCorrelation
-    ):
+    expected_xc_type = (
+        ProductionSpinPBEExchangeCorrelation
+        if spin_active
+        else ProductionPBEExchangeCorrelation
+    )
+    if xc_functional is not None and type(xc_functional) is not expected_xc_type:
         raise ValueError(
             "periodic UPF nonlinear core correction currently supports "
-            "ProductionPBEExchangeCorrelation only"
+            f"{expected_xc_type.__name__} only"
         )
     if (
         (require_xc_functional_name and xc_functional_name is None)
         or (
             xc_functional_name is not None
-            and xc_functional_name != ProductionPBEExchangeCorrelation.name
+            and xc_functional_name != expected_xc_type.name
         )
     ):
         raise ValueError(
             "periodic UPF nonlinear core correction currently supports "
-            "ProductionPBEExchangeCorrelation only"
+            f"{expected_xc_type.__name__} only"
         )
     return True
 

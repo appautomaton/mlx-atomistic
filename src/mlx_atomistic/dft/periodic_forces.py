@@ -34,6 +34,7 @@ from mlx_atomistic.dft.periodic_upf import (
     _upf_core_species_groups,
     _validated_upf_nlcc_ions,
 )
+from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _FORCE_KPOINT_MATERIALIZATION_BATCH_SIZE = 8
@@ -102,10 +103,235 @@ class PeriodicForceResult:
         }
 
 
-def _validated_periodic_force_state(
+def _validate_real_density_metadata(
+    raw: object,
+    *,
+    expected_shape: tuple[int, int, int],
+    label: str,
+) -> None:
+    if isinstance(raw, mx.array):
+        if tuple(raw.shape) != expected_shape:
+            msg = f"{label} shape does not match the periodic force system"
+            raise ValueError(msg)
+        if mx.issubdtype(raw.dtype, mx.complexfloating) or raw.dtype == mx.bool_:
+            msg = f"{label} must be real-valued"
+            raise ValueError(msg)
+        return
+    if isinstance(raw, np.ndarray):
+        if tuple(raw.shape) != expected_shape:
+            msg = f"{label} shape does not match the periodic force system"
+            raise ValueError(msg)
+        if np.iscomplexobj(raw) or raw.dtype == np.bool_:
+            msg = f"{label} must be real-valued"
+            raise ValueError(msg)
+        return
+    msg = f"{label} must be a real-valued MLX or NumPy array"
+    raise ValueError(msg)
+
+
+def _validated_real_density_array(
+    raw: mx.array | np.ndarray,
+    *,
+    expected_count: float,
+    dv: float,
+    label: str,
+    count_message: str,
+) -> tuple[mx.array, float]:
+    arr = raw if isinstance(raw, mx.array) else mx.array(raw)
+    if mx.issubdtype(arr.dtype, mx.complexfloating) or arr.dtype == mx.bool_:
+        msg = f"{label} must be real-valued"
+        raise ValueError(msg)
+    density = arr.astype(mx.float32)
+    density_finite = mx.all(mx.isfinite(density))
+    mx.eval(density, density_finite)
+    if not bool(density_finite):
+        msg = f"{label} is non-finite"
+        raise ValueError(msg)
+    integrated = _float64_grid_integral(density, dv)
+    if not np.isclose(integrated, expected_count, rtol=0.0, atol=1.0e-4):
+        raise ValueError(count_message)
+    return density, integrated
+
+
+def _validated_spin_channel_metadata(
     system: PeriodicDFTSystem,
     result: PeriodicSCFResult,
-) -> tuple[mx.array, tuple[PeriodicKPointResult, ...]]:
+    *,
+    cell_matrix: np.ndarray,
+) -> tuple[PeriodicKPointResult, ...]:
+    channels = result.spin_channels
+    if len(channels) != 2 or tuple(ch.label for ch in channels) != ("up", "down"):
+        msg = "spin-polarized periodic forces require up and down spin channels"
+        raise ValueError(msg)
+    up, down = channels
+    if not up.kpoints or len(up.kpoints) != len(down.kpoints):
+        msg = "spin channels must have matching non-empty k-point inventories"
+        raise ValueError(msg)
+    for p_up, p_down in zip(up.kpoints, down.kpoints, strict=True):
+        if (
+            p_up.eigen.is_time_reversal_view != p_down.eigen.is_time_reversal_view
+            or p_up.ownership_role != p_down.ownership_role
+            or p_up.explicit_index != p_down.explicit_index
+            or not np.allclose(p_up.reduced_kpoint, p_down.reduced_kpoint, rtol=0.0, atol=1.0e-12)
+            or not np.isfinite(p_up.weight)
+            or not np.isfinite(p_down.weight)
+            or p_up.weight < 0.0
+            or not np.isclose(p_up.weight, p_down.weight, rtol=0.0, atol=1.0e-12)
+            or not np.isfinite(p_up.integration_weight)
+            or not np.isfinite(p_down.integration_weight)
+            or p_up.integration_weight < 0.0
+            or not np.isclose(
+                p_up.integration_weight,
+                p_down.integration_weight,
+                rtol=0.0,
+                atol=1.0e-12,
+            )
+            or p_up.basis.basis_fingerprint != p_down.basis.basis_fingerprint
+            or p_up.basis.order_fingerprint != p_down.basis.order_fingerprint
+            or p_up.basis.grid.shape != system.grid.shape
+            or p_down.basis.grid.shape != system.grid.shape
+            or not np.array_equal(
+                np.asarray(p_up.basis.grid.cell.matrix, dtype=np.float64),
+                cell_matrix,
+            )
+            or not np.array_equal(
+                np.asarray(p_down.basis.grid.cell.matrix, dtype=np.float64),
+                cell_matrix,
+            )
+        ):
+            msg = "spin channels must share matching k-point metadata and bases"
+            raise ValueError(msg)
+    for channel in channels:
+        _validate_real_density_metadata(
+            channel.density,
+            expected_shape=system.grid.shape,
+            label=f"spin {channel.label} density",
+        )
+        if not np.isfinite(channel.electron_count) or channel.electron_count < -1.0e-4:
+            msg = "spin channel electron count must be finite and non-negative"
+            raise ValueError(msg)
+    if not np.isclose(
+        up.electron_count + down.electron_count,
+        system.electron_count,
+        rtol=0.0,
+        atol=1.0e-4,
+    ):
+        msg = "spin channel electron counts do not sum to the periodic force system electron count"
+        raise ValueError(msg)
+    if result.integrated_magnetization is not None and not np.isclose(
+        up.electron_count - down.electron_count,
+        result.integrated_magnetization,
+        rtol=0.0,
+        atol=1.0e-4,
+    ):
+        msg = "spin channel electron counts do not match the reported integrated magnetization"
+        raise ValueError(msg)
+
+    fixed_occupations = result.smearing_width_hartree is None
+    expected_band_count: int | None = None
+    owned: list[PeriodicKPointResult] = []
+    for channel in channels:
+        target_electrons = 0
+        if fixed_occupations:
+            target_electrons = int(round(channel.electron_count))
+            if (
+                not np.isclose(
+                    channel.electron_count,
+                    target_electrons,
+                    rtol=0.0,
+                    atol=1.0e-4,
+                )
+                or target_electrons < 0
+            ):
+                msg = (
+                    "spin-polarized periodic forces require fixed integer "
+                    "channel occupations"
+                )
+                raise ValueError(msg)
+        owned_weight = 0.0
+        owned_electrons = 0.0
+        owned_count = 0
+        for point in channel.kpoints:
+            eig_shape = tuple(point.eigen.eigenvalues.shape)
+            if len(eig_shape) != 1 or eig_shape[0] <= 0:
+                msg = "periodic force eigenvalues must be non-empty 1D arrays"
+                raise ValueError(msg)
+            eig_count = int(eig_shape[0])
+            if expected_band_count is None:
+                expected_band_count = eig_count
+            elif eig_count != expected_band_count:
+                msg = "spin channels must share a consistent band count across k-points"
+                raise ValueError(msg)
+            if not point.eigen.is_time_reversal_view:
+                compact = point.eigen._compact_coefficients
+                if not isinstance(compact, _CompactLaneState):
+                    msg = "periodic forces require compact occupied k-point states"
+                    raise ValueError(msg)
+                if compact.vector_count != eig_count:
+                    msg = "periodic force compact state band count must match eigenvalues"
+                    raise ValueError(msg)
+                if point.integration_weight <= 0.0:
+                    msg = "owned k-point integration weights must be positive"
+                    raise ValueError(msg)
+                owned_weight += float(point.integration_weight)
+                owned_count += 1
+                owned.append(point)
+            if point.occupations is None:
+                msg = "spin-polarized periodic forces require resolved channel occupations"
+                raise ValueError(msg)
+            occ_raw = np.asarray(point.occupations)
+            if (
+                occ_raw.ndim != 1
+                or np.iscomplexobj(occ_raw)
+                or occ_raw.dtype == np.bool_
+            ):
+                msg = "spin channel occupations must be real 1D vectors"
+                raise ValueError(msg)
+            if occ_raw.size != eig_count:
+                msg = "periodic force occupations must match the retained band count"
+                raise ValueError(msg)
+            occ = occ_raw.astype(np.float64, copy=False)
+            if not np.all(np.isfinite(occ)):
+                msg = "spin channel occupations must be finite"
+                raise ValueError(msg)
+            if fixed_occupations:
+                if target_electrons > eig_count:
+                    msg = "spin channel electron count exceeds its band capacity"
+                    raise ValueError(msg)
+                expected_occ = np.zeros(eig_count, dtype=np.float64)
+                expected_occ[:target_electrons] = 1.0
+                if not np.allclose(occ, expected_occ, rtol=0.0, atol=1.0e-4):
+                    msg = (
+                        "spin-polarized periodic forces require fixed integer "
+                        "channel occupations"
+                    )
+                    raise ValueError(msg)
+            elif not np.all((occ >= -1.0e-6) & (occ <= 1.0 + 1.0e-6)):
+                msg = "spin channel occupations must lie in [0, 1]"
+                raise ValueError(msg)
+            if not point.eigen.is_time_reversal_view:
+                owned_electrons += float(point.integration_weight) * float(np.sum(occ))
+        if owned_count == 0:
+            msg = "periodic forces require retained occupied k-point states"
+            raise ValueError(msg)
+        if not np.isclose(owned_weight, 1.0, rtol=0.0, atol=1.0e-4):
+            msg = "spin channel k-point integration weights must sum to 1.0"
+            raise ValueError(msg)
+        if not np.isclose(
+            owned_electrons,
+            channel.electron_count,
+            rtol=0.0,
+            atol=1.0e-4,
+        ):
+            msg = "spin channel occupations do not match channel electron count"
+            raise ValueError(msg)
+    return tuple(owned)
+
+
+def _validated_periodic_force_metadata(
+    system: PeriodicDFTSystem,
+    result: PeriodicSCFResult,
+) -> tuple[PeriodicKPointResult, ...]:
     if not result.converged:
         msg = "periodic forces require a converged SCF result"
         raise ValueError(msg)
@@ -115,9 +341,11 @@ def _validated_periodic_force_state(
     if result.system_fingerprint != system.fingerprint:
         msg = "SCF result does not match the periodic force system"
         raise ValueError(msg)
-    if result.density.shape != system.grid.shape:
-        msg = "SCF density shape does not match the periodic force system"
-        raise ValueError(msg)
+    _validate_real_density_metadata(
+        result.density,
+        expected_shape=system.grid.shape,
+        label="SCF density",
+    )
     if not np.isclose(
         result.electron_count,
         system.electron_count,
@@ -126,44 +354,78 @@ def _validated_periodic_force_state(
     ):
         msg = "SCF electron count does not match the periodic force system"
         raise ValueError(msg)
+    cell_matrix = np.asarray(system.grid.cell.matrix, dtype=np.float64)
     if result.spin_channels:
-        owned = tuple(
-            point
-            for channel in result.spin_channels
-            for point in channel.kpoints
-            if not point.eigen.is_time_reversal_view
+        return _validated_spin_channel_metadata(
+            system,
+            result,
+            cell_matrix=cell_matrix,
         )
-        if any(point.occupations is None for point in owned):
-            msg = "spin-polarized periodic forces require resolved channel occupations"
-            raise ValueError(msg)
-    else:
-        owned = result.owned_kpoints
+    owned = result.owned_kpoints
     if not owned:
         msg = "periodic forces require retained occupied k-point states"
         raise ValueError(msg)
-    if any(
-        point.basis.grid.shape != system.grid.shape
-        or not np.array_equal(
+    for point in owned:
+        if point.basis.grid.shape != system.grid.shape or not np.array_equal(
             np.asarray(point.basis.grid.cell.matrix, dtype=np.float64),
-            np.asarray(system.grid.cell.matrix, dtype=np.float64),
+            cell_matrix,
+        ):
+            msg = "SCF k-point bases do not match the periodic force system"
+            raise ValueError(msg)
+        compact = point.eigen._compact_coefficients
+        if not isinstance(compact, _CompactLaneState):
+            msg = "periodic forces require compact occupied k-point states"
+            raise ValueError(msg)
+        if point.occupations is not None:
+            occ_raw = np.asarray(point.occupations)
+            if (
+                occ_raw.ndim != 1
+                or np.iscomplexobj(occ_raw)
+                or occ_raw.dtype == np.bool_
+                or occ_raw.size != compact.vector_count
+                or not np.all(np.isfinite(occ_raw.astype(np.float64, copy=False)))
+            ):
+                msg = "periodic force occupations must match the retained band count"
+                raise ValueError(msg)
+    return owned
+
+
+def _validated_periodic_spin_densities(
+    system: PeriodicDFTSystem,
+    result: PeriodicSCFResult,
+    total_density: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Validate collinear spin channel density arrays after memory preflight."""
+
+    densities: list[mx.array] = []
+    counts: list[float] = []
+    for channel in result.spin_channels:
+        channel_density, integrated = _validated_real_density_array(
+            channel.density,
+            expected_count=channel.electron_count,
+            dv=system.grid.dv,
+            label=f"spin {channel.label} density",
+            count_message="spin channel density integral does not match its electron count",
         )
-        for point in owned
-    ):
-        msg = "SCF k-point bases do not match the periodic force system"
+        densities.append(channel_density)
+        counts.append(integrated)
+    if not np.isclose(counts[0] + counts[1], system.electron_count, rtol=0.0, atol=1.0e-4):
+        msg = "spin channel electron counts do not sum to the periodic force system electron count"
         raise ValueError(msg)
-    density = mx.real(mx.array(result.density)).astype(mx.float32)
-    density_finite = mx.all(mx.isfinite(density))
-    mx.eval(density, density_finite)
-    density_count = _float64_grid_integral(density, system.grid.dv)
-    if not bool(density_finite) or not np.isclose(
-        density_count,
-        system.electron_count,
+    if result.integrated_magnetization is not None and not np.isclose(
+        counts[0] - counts[1],
+        result.integrated_magnetization,
         rtol=0.0,
-        atol=1e-4,
+        atol=1.0e-4,
     ):
-        msg = "SCF density is non-finite or has the wrong electron count"
+        msg = "spin channel densities do not match the reported integrated magnetization"
         raise ValueError(msg)
-    return density, owned
+    sum_error = mx.max(mx.abs((densities[0] + densities[1]) - total_density))
+    mx.eval(sum_error)
+    if float(sum_error) > 1.0e-4:
+        msg = "spin channel densities do not sum to the total SCF valence density"
+        raise ValueError(msg)
+    return densities[0], densities[1]
 
 
 def _periodic_nonlocal_forces(
@@ -283,8 +545,10 @@ def periodic_scf_forces(
     derivative. Scalar norm-conserving UPF systems with nonlinear core
     correction also include the analytic core-density exchange-correlation
     force on CPU or Metal for spin-unpolarized fixed-occupation production PBE
-    states, evaluating the exchange-correlation potential on the selected MLX
-    device and the core phase contraction in host float64.
+    states, and on CPU for fixed-magnetization fixed-occupation collinear
+    spin-PBE states. The exchange-correlation potential is evaluated on the
+    selected MLX device and contracted with the core phase derivative in host
+    float64.
     There is no ionic Pulay term because the fixed-cell plane-wave basis does
     not depend on ion positions. Finite-temperature results use their resolved
     occupations, yielding the stationary electronic free-energy force.
@@ -310,19 +574,24 @@ def periodic_scf_forces(
     if not isinstance(result, PeriodicSCFResult):
         msg = "result must be PeriodicSCFResult"
         raise TypeError(msg)
+    is_spin = bool(result.spin_channels)
     has_nlcc = _validate_periodic_upf_nlcc_execution(
         system.pseudopotentials,
-        spin=bool(result.spin_channels),
+        spin=is_spin,
         smearing=result.smearing_width_hartree,
         xc_functional_name=result._xc_functional_name,
         require_xc_functional_name=True,
         point_group_symmetry_reduced=result.point_group_symmetry_reduced,
         allow_gpu=True,
+        allow_fixed_collinear_spin_cpu=True,
     )
-    density, owned = _validated_periodic_force_state(system, result)
+    owned = _validated_periodic_force_metadata(system, result)
+    spin_nlcc_densities: tuple[mx.array, mx.array] | None = None
     nlcc_centers: np.ndarray | None = None
     nlcc_groups: list[tuple[object, list[int], np.ndarray]] = []
     nlcc_core = None
+    grid_size = int(system.grid.size)
+    validation_bytes = (24 if is_spin else 16) * grid_size
     if has_nlcc:
         nlcc_centers, per_ion, core_grids = _validated_upf_nlcc_ions(
             system.pseudopotentials,
@@ -330,19 +599,21 @@ def periodic_scf_forces(
         )
         nlcc_groups = _upf_core_species_groups(per_ion, core_grids, nlcc_centers)
         retained_core = result._retained_nlcc_core
-        if retained_core is not None and retained_core.matches(
-            system.pseudopotentials,
-            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
-            grid_shape=system.grid.shape,
-            positions=system.positions,
-        ):
+        if retained_core is not None:
+            if not retained_core.matches(
+                system.pseudopotentials,
+                cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+                grid_shape=system.grid.shape,
+                positions=system.positions,
+            ):
+                msg = "retained NLCC core does not match the periodic force system"
+                raise ValueError(msg)
             nlcc_core = retained_core
-        grid_size = int(system.grid.size)
         forces_bytes = _nlcc_workspace_bytes(
             n_grid=grid_size,
             groups=nlcc_groups,
             mode="forces",
-            spin_polarized=False,
+            spin_polarized=is_spin,
         )
         core_bytes = (
             _nlcc_workspace_bytes(
@@ -354,12 +625,30 @@ def periodic_scf_forces(
             if nlcc_core is None
             else 0
         )
-        # MLX PBE XC evaluation (112 B/pt) plus host float64 v_xc staging (8 B/pt).
-        xc_bytes = 120 * grid_size
+        # MLX PBE XC evaluation plus host float64 v_xc staging (spin uses two channels).
+        xc_bytes = (208 if is_spin else 120) * grid_size
         _admission.ensure_workspace(
-            max(forces_bytes, xc_bytes, core_bytes)
+            max(forces_bytes, xc_bytes, core_bytes, validation_bytes)
             + (12 * grid_size if nlcc_core is None else 0)
+            + (8 * grid_size if is_spin else 0)
         )
+    else:
+        _admission.ensure_workspace(validation_bytes)
+    density, _ = _validated_real_density_array(
+        result.density,
+        expected_count=system.electron_count,
+        dv=system.grid.dv,
+        label="SCF density",
+        count_message="SCF density is non-finite or has the wrong electron count",
+    )
+    if is_spin:
+        validated_spin = _validated_periodic_spin_densities(
+            system,
+            result,
+            density,
+        )
+        if has_nlcc:
+            spin_nlcc_densities = validated_spin
     timings = {
         "local": 0.0,
         "nonlocal": 0.0,
@@ -433,18 +722,38 @@ def periodic_scf_forces(
                     system.positions,
                     groups=nlcc_groups,
                 )
-            total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
-            xc_result = ProductionPBEExchangeCorrelation().evaluate(
-                total_density,
-                system.grid,
-            )
-            xc_finite = mx.all(mx.isfinite(xc_result.potential))
-            mx.eval(xc_result.potential, xc_finite)
-            if not bool(xc_finite):
-                msg = "periodic NLCC force XC potential is non-finite"
-                raise ValueError(msg)
-            vxc_f64 = np.asarray(xc_result.potential, dtype=np.float64)
-            del xc_result, total_density
+            if spin_nlcc_densities is not None:
+                half_core = (0.5 * nlcc_core.core_density_f32).astype(mx.float32)
+                xc_up = (spin_nlcc_densities[0] + half_core).astype(mx.float32)
+                xc_down = (spin_nlcc_densities[1] + half_core).astype(mx.float32)
+                spin_xc_result = ProductionSpinPBEExchangeCorrelation().evaluate(
+                    xc_up,
+                    xc_down,
+                    system.grid,
+                )
+                xc_finite = mx.all(mx.isfinite(spin_xc_result.potentials))
+                mx.eval(spin_xc_result.potentials, xc_finite)
+                if not bool(xc_finite):
+                    msg = "periodic NLCC force XC potential is non-finite"
+                    raise ValueError(msg)
+                vxc_f64 = 0.5 * (
+                    np.asarray(spin_xc_result.up_potential, dtype=np.float64)
+                    + np.asarray(spin_xc_result.down_potential, dtype=np.float64)
+                )
+                del spin_xc_result, xc_up, xc_down, half_core
+            else:
+                total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
+                xc_result = ProductionPBEExchangeCorrelation().evaluate(
+                    total_density,
+                    system.grid,
+                )
+                xc_finite = mx.all(mx.isfinite(xc_result.potential))
+                mx.eval(xc_result.potential, xc_finite)
+                if not bool(xc_finite):
+                    msg = "periodic NLCC force XC potential is non-finite"
+                    raise ValueError(msg)
+                vxc_f64 = np.asarray(xc_result.potential, dtype=np.float64)
+                del xc_result, total_density
             nlcc_f64 = _periodic_upf_nlcc_forces_impl(
                 vxc_f64,
                 nlcc_groups,
@@ -474,7 +783,11 @@ def periodic_scf_forces(
     if has_nlcc:
         active_device = "gpu" if mx.default_device().type == mx.DeviceType.gpu else "cpu"
         provenance["nlcc_upf"] = "analytic_xc_potential_core_phase_derivative"
-        provenance["nlcc_xc_functional"] = ProductionPBEExchangeCorrelation.name
+        provenance["nlcc_xc_functional"] = (
+            ProductionSpinPBEExchangeCorrelation.name
+            if spin_nlcc_densities is not None
+            else ProductionPBEExchangeCorrelation.name
+        )
         provenance["nlcc_device"] = (
             "gpu-xc-cpu-core" if active_device == "gpu" else "cpu"
         )

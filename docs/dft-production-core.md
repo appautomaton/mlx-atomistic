@@ -45,19 +45,25 @@ only its diagonal. The periodic scalar norm-conserving path implements the
 source-matched local transform, compact nonlocal SCF and bands, analytic
 fixed-cell forces, unpolarized analytic stress and content-bound checkpoints.
 Scalar norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction
-have one explicitly bounded route for spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation`. SCF (including same-process pause
+have two explicitly bounded routes. For spin-unpolarized fixed-occupation
+`ProductionPBEExchangeCorrelation`, SCF (including same-process pause
 continuation via `pause_after_iteration` and `continue_from`), frozen-density
 bands, analytic fixed-cell forces and analytic or finite-difference stress run
-on CPU or Metal. The frozen core density is built once per geometry and grid in
-float64 host preprocessing, enters only float32 MLX exchange-correlation
-evaluation on the selected device, and is excluded from valence electron count,
-Hartree electrostatics, double-counting subtraction and Ewald charges. Analytic
-stress retains float64 host spline and Ewald setup, float64 grid reductions on
-CPU, and double-float compensated forward and backward grid reductions on Metal.
-Geometry and cell optimization, durable checkpoints, spin polarization,
-smearing, point-group-reduced meshes and other functionals fail closed for NLCC
-inputs.
+on CPU or Metal. For collinear `fixed_magnetization` fixed-occupation
+`ProductionSpinPBEExchangeCorrelation`, ordinary CPU `run_periodic_scf` and
+`periodic_scf_forces` split the frozen core equally across both channels only
+inside exchange-correlation evaluation and contract the core force against the
+average of the two total-density potentials. The frozen core density is built
+once per geometry and grid in float64 host preprocessing, enters only float32
+MLX exchange-correlation evaluation on the selected device, and is excluded from
+valence electron count, Hartree electrostatics, double-counting subtraction and
+Ewald charges. Analytic stress retains float64 host spline and Ewald setup,
+float64 grid reductions on CPU, and double-float compensated forward and
+backward grid reductions on Metal. Geometry and cell optimization, durable
+checkpoints, smearing, point-group-reduced meshes and other functionals fail
+closed for NLCC inputs. Collinear spin with NLCC also stays closed for Metal,
+unconstrained spin, pause continuation, bands, stress, phonons and session
+adapters.
 Synthetic UPF force and stress checks do not establish external material
 accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
 The production periodic GTH path retains its separate analytic radial

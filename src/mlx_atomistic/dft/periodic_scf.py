@@ -100,8 +100,9 @@ def run_periodic_scf(
             supported on CPU or Metal for spin-unpolarized fixed-occupation
             `ProductionPBEExchangeCorrelation` calculations (including
             same-process pause continuation via ``pause_after_iteration`` and
-            ``continue_from``) without point-group-reduced k-point meshes or
-            durable checkpoints.
+            ``continue_from``) and on CPU for fixed-magnetization
+            fixed-occupation collinear spin-PBE SCF without pause continuation,
+            point-group-reduced k-point meshes, or durable checkpoints.
         cutoff_hartree: Kinetic cutoff in Hartree.
         kpoint_mesh: Weighted reduced-coordinate k-point mesh.
         n_bands: Number of computed bands. Fixed occupations default to half

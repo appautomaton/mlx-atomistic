@@ -36,10 +36,12 @@ from mlx_atomistic.dft import (
     PeriodicUPFNonlocalOperator,
     PlaneWaveBasis,
     ProductionPBEExchangeCorrelation,
+    ProductionSpinPBEExchangeCorrelation,
     PseudopotentialData,
     PseudopotentialFormat,
     _memory,
     _periodic_band,
+    evaluate_periodic_phonon_sample,
     hartree_potential,
     optimize_periodic_cell,
     optimize_periodic_geometry,
@@ -50,6 +52,7 @@ from mlx_atomistic.dft import (
     periodic_scf_calculation_contract,
     periodic_scf_forces,
     periodic_upf,
+    plan_periodic_phonon_displacements,
     read_upf,
     run_periodic_band_structure,
     run_periodic_scf,
@@ -231,16 +234,18 @@ def test_nlcc_scf_refuses_unsupported_routes_and_preallocation_denial(
     monkeypatch.setattr(periodic_upf, "_upf_core_charge_radial_transform", spy_radial)
 
     # 1. Unsupported spin.
-    with pytest.raises(ValueError, match="spin-unpolarized"):
+    with pytest.raises(ValueError, match="fixed_magnetization mode only"):
         run_periodic_scf(
             system,
             cutoff_hartree=4.0,
             kpoint_mesh=mesh,
+            n_bands=3,
             config=PeriodicSCFConfig(
                 spin=PeriodicCollinearSpinConfig(
-                    mode="fixed_magnetization",
-                    magnetization=0.0,
-                )
+                    mode="unconstrained",
+                    magnetization=None,
+                ),
+                smearing=PeriodicFermiDiracSmearing(width_hartree=0.01),
             ),
         )
 
@@ -364,16 +369,18 @@ def test_nlcc_scf_refuses_unsupported_routes_and_preallocation_denial(
         optimize_periodic_geometry(system, cutoff_hartree=4.0, kpoint_mesh=mesh)
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
         optimize_periodic_cell(system, cutoff_hartree=4.0, kpoint_mesh=mesh)
-    with pytest.raises(ValueError, match="spin-unpolarized"):
+    with pytest.raises(ValueError, match="fixed_magnetization mode only"):
         run_periodic_scf(
             system,
             cutoff_hartree=4.0,
             kpoint_mesh=mesh,
+            n_bands=3,
             config=PeriodicSCFConfig(
                 spin=PeriodicCollinearSpinConfig(
-                    mode="fixed_magnetization",
-                    magnetization=0.0,
-                )
+                    mode="unconstrained",
+                    magnetization=None,
+                ),
+                smearing=PeriodicFermiDiracSmearing(width_hartree=0.01),
             ),
         )
     with pytest.raises(ValueError, match="fixed occupations"):
@@ -2317,4 +2324,502 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
     finally:
         if previous_cache_limit is not None:
             mx.set_cache_limit(previous_cache_limit)
+        mx.set_default_device(previous_device)
+
+
+def _spin_nlcc_mixed_fixture(
+    tmp_path: Path,
+    *,
+    nlcc_amplitude: float | None = 0.35,
+    grid_shape: tuple[int, int, int] = (16, 16, 16),
+    name: str = "spin_nlcc.upf",
+) -> tuple[PeriodicDFTSystem, PseudopotentialData, PseudopotentialData, GammaCenteredGrid]:
+    base_sys, p_nlcc = _asymmetric_triclinic_case(
+        tmp_path,
+        nlcc_amplitude=nlcc_amplitude,
+        grid_shape=grid_shape,
+        name=name,
+    )
+    p_plain = _build_smooth_upf(
+        tmp_path / f"plain_{name}",
+        nlcc_amplitude=None,
+        z_valence=1.0,
+        element="H",
+    )
+    system = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_nlcc, p_plain),
+    )
+    return system, p_nlcc, p_plain, GammaCenteredGrid((1, 1, 1))
+
+
+def _spin_nlcc_scf_config(*, magnetization: float = 1.0) -> PeriodicSCFConfig:
+    return replace(
+        _tight_scf_config(),
+        max_iterations=80,
+        spin=PeriodicCollinearSpinConfig(
+            mode="fixed_magnetization",
+            magnetization=magnetization,
+            magnetization_mixing_beta=0.6,
+        ),
+    )
+
+
+def test_nlcc_collinear_spin_scf_accounting_symmetry_and_zero_core(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify CPU fixed-magnetization NLCC spin SCF, channel exchange, reuse, and zero core."""
+
+    assert mx.default_device().type == mx.DeviceType.cpu
+    system, _, _, mesh = _spin_nlcc_mixed_fixture(tmp_path)
+    cfg_pos = _spin_nlcc_scf_config(magnetization=1.0)
+    cfg_neg = _spin_nlcc_scf_config(magnetization=-1.0)
+
+    events: list[str] = []
+    orig_build = periodic_upf._upf_core_charge_density_grid_impl
+    orig_radial = periodic_upf._upf_core_charge_radial_transform
+
+    def spy_build(*args, **kwargs):
+        events.append("core_build")
+        return orig_build(*args, **kwargs)
+
+    def spy_radial(*args, **kwargs):
+        events.append("core_radial")
+        return orig_radial(*args, **kwargs)
+
+    def record_event(event: dict[str, object]) -> None:
+        if event["event"] == "scf_iteration" and event["status"] == "started":
+            events.append(f"iter:{event['iteration']}")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", spy_build)
+        scoped.setattr(periodic_upf, "_upf_core_charge_radial_transform", spy_radial)
+        res_pos = run_periodic_scf(
+            system,
+            cutoff_hartree=6.0,
+            kpoint_mesh=mesh,
+            n_bands=2,
+            config=cfg_pos,
+            observer=RuntimeObserver(callback=record_event),
+        )
+        assert res_pos.converged
+        assert res_pos._xc_functional_name == ProductionSpinPBEExchangeCorrelation.name
+        assert res_pos.electron_count == pytest.approx(system.electron_count, abs=1.0e-5)
+        assert res_pos.integrated_magnetization == pytest.approx(1.0, abs=1.0e-5)
+        assert len(res_pos.spin_channels) == 2
+        assert res_pos.spin_channels[0].electron_count == pytest.approx(2.0, abs=1.0e-5)
+        assert res_pos.spin_channels[1].electron_count == pytest.approx(1.0, abs=1.0e-5)
+        first_iter = events.index("iter:1")
+        assert events[:first_iter].count("core_build") == 1
+        assert events[:first_iter].count("core_radial") == 1
+        assert "core_build" not in events[first_iter:]
+        assert "core_radial" not in events[first_iter:]
+
+        events.clear()
+        forces_pos = periodic_scf_forces(system, res_pos)
+        assert "core_build" not in events
+        assert forces_pos.nlcc is not None
+        assert forces_pos.provenance["nlcc_xc_functional"] == (
+            ProductionSpinPBEExchangeCorrelation.name
+        )
+        assert forces_pos.provenance["nlcc_device"] == "cpu"
+        assert forces_pos.provenance["nlcc_xc_device"] == "cpu"
+        assert float(np.max(np.abs(np.asarray(forces_pos.nlcc)[0]))) > 1.0e-3
+        np.testing.assert_array_equal(
+            np.asarray(forces_pos.nlcc)[1], np.zeros(3, dtype=np.float32)
+        )
+
+    # Channel exchange (+M vs -M) leaves energy and forces invariant and swaps channels.
+    res_neg = run_periodic_scf(
+        system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=2, config=cfg_neg
+    )
+    assert res_neg.converged
+    assert res_neg.total_energy == pytest.approx(res_pos.total_energy, abs=2.0e-6)
+    assert res_neg.integrated_magnetization == pytest.approx(-1.0, abs=1.0e-5)
+    np.testing.assert_allclose(
+        np.asarray(res_neg.spin_channels[0].density),
+        np.asarray(res_pos.spin_channels[1].density),
+        atol=5.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_neg.spin_channels[1].density),
+        np.asarray(res_pos.spin_channels[0].density),
+        atol=5.0e-6,
+    )
+    forces_neg = periodic_scf_forces(system, res_neg)
+    np.testing.assert_allclose(
+        np.asarray(forces_neg.forces, dtype=np.float64),
+        np.asarray(forces_pos.forces, dtype=np.float64),
+        atol=2.0e-5,
+    )
+
+    # Zero-amplitude core reproduces plain UPF spin SCF and forces.
+    zero_sys, _, _, _ = _spin_nlcc_mixed_fixture(
+        tmp_path, nlcc_amplitude=0.0, name="spin_zero.upf"
+    )
+    plain_sys, _, _, _ = _spin_nlcc_mixed_fixture(
+        tmp_path, nlcc_amplitude=None, name="spin_plain_only.upf"
+    )
+    res_zero = run_periodic_scf(
+        zero_sys, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=2, config=cfg_pos
+    )
+    res_plain = run_periodic_scf(
+        plain_sys, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=2, config=cfg_pos
+    )
+    assert res_zero.converged and res_plain.converged
+    assert res_zero.total_energy == pytest.approx(res_plain.total_energy, abs=1.0e-6)
+    np.testing.assert_allclose(
+        np.asarray(res_zero.spin_channels[0].density),
+        np.asarray(res_plain.spin_channels[0].density),
+        atol=2.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_zero.spin_channels[1].density),
+        np.asarray(res_plain.spin_channels[1].density),
+        atol=2.0e-6,
+    )
+    f_zero = periodic_scf_forces(zero_sys, res_zero)
+    f_plain = periodic_scf_forces(plain_sys, res_plain)
+    assert f_zero.nlcc is not None and f_plain.nlcc is None
+    np.testing.assert_allclose(np.asarray(f_zero.nlcc), 0.0, atol=1.0e-7)
+    np.testing.assert_allclose(
+        np.asarray(f_zero.forces, dtype=np.float64),
+        np.asarray(f_plain.forces, dtype=np.float64),
+        atol=1.0e-6,
+    )
+
+
+def test_nlcc_collinear_spin_forces_fd_and_state_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify 3-band gap, FD force parity, discriminators, state edits, admission, and closures."""
+
+    import mlx_atomistic.ase as ase_module
+
+    assert mx.default_device().type == mx.DeviceType.cpu
+    system, p_nlcc, p_plain, mesh = _spin_nlcc_mixed_fixture(tmp_path)
+    cfg = _spin_nlcc_scf_config(magnetization=1.0)
+    res = run_periodic_scf(
+        system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg
+    )
+    assert res.converged
+
+    # Genuine HOMO-LUMO gap in both channels from the same 3-band base solve.
+    ev_up = np.asarray(res.spin_channels[0].kpoints[0].eigen.eigenvalues)
+    ev_dn = np.asarray(res.spin_channels[1].kpoints[0].eigen.eigenvalues)
+    assert float(ev_up[2] - ev_up[1]) > 0.1
+    assert float(ev_dn[1] - ev_dn[0]) > 0.1
+
+    # Analytic force matches fresh 3-band central FD along a preselected discriminating axis.
+    forces = periodic_scf_forces(system, res)
+    assert forces.nlcc is not None
+    axis = 2
+    h = 2.0e-3
+    disp = np.zeros_like(system.positions)
+    disp[0, axis] = h
+    rp = run_periodic_scf(
+        system.with_positions(system.positions + disp),
+        cutoff_hartree=6.0,
+        kpoint_mesh=mesh,
+        n_bands=3,
+        config=cfg,
+    )
+    rm = run_periodic_scf(
+        system.with_positions(system.positions - disp),
+        cutoff_hartree=6.0,
+        kpoint_mesh=mesh,
+        n_bands=3,
+        config=cfg,
+    )
+    assert rp.converged and rm.converged
+    fd_axis = -(rp.total_energy - rm.total_energy) / (2.0 * h)
+    analytic_axis = float(np.asarray(forces.forces, dtype=np.float64)[0, axis])
+    nlcc_axis = float(np.asarray(forces.nlcc, dtype=np.float64)[0, axis])
+    assert abs(analytic_axis - fd_axis) < _FORCE_ABS_TOL_HA_PER_BOHR
+    assert abs((analytic_axis - nlcc_axis) - fd_axis) > 1.0e-3
+
+    # Using only v_up instead of 0.5 * (v_up + v_down) must visibly fail on that axis.
+    core = res._retained_nlcc_core
+    assert core is not None
+    half_core = (0.5 * core.core_density_f32).astype(mx.float32)
+    xc_spin = ProductionSpinPBEExchangeCorrelation().evaluate(
+        (res.spin_channels[0].density + half_core).astype(mx.float32),
+        (res.spin_channels[1].density + half_core).astype(mx.float32),
+        system.grid,
+    )
+    centers, per_ion, core_grids = periodic_upf._validated_upf_nlcc_ions(
+        system.pseudopotentials, system.positions
+    )
+    groups = periodic_upf._upf_core_species_groups(per_ion, core_grids, centers)
+    nlcc_up_only_axis = float(
+        periodic_upf._periodic_upf_nlcc_forces_impl(
+            np.asarray(xc_spin.up_potential, dtype=np.float64),
+            groups,
+            ion_count=system.ion_count,
+            basis=res.spin_channels[0].kpoints[0].basis,
+        )[0, axis]
+    )
+    assert abs(nlcc_up_only_axis - nlcc_axis) > 5.0e-4
+    assert abs((analytic_axis - nlcc_axis + nlcc_up_only_axis) - fd_axis) > 5.0e-4
+
+    # 1. State-consistency and tampering checks reusing the converged 3-band base result.
+    up_ch, dn_ch = res.spin_channels
+    up_pt = up_ch.kpoints[0]
+    with pytest.raises(ValueError, match="converged SCF"):
+        periodic_scf_forces(system, replace(res, converged=False))
+    with pytest.raises(ValueError, match="ProductionSpinPBEExchangeCorrelation only"):
+        periodic_scf_forces(system, replace(res, _xc_functional_name=None))
+    with pytest.raises(ValueError, match="ProductionSpinPBEExchangeCorrelation only"):
+        periodic_scf_forces(
+            system, replace(res, _xc_functional_name=ProductionPBEExchangeCorrelation.name)
+        )
+    other_sys, _, _, _ = _spin_nlcc_mixed_fixture(
+        tmp_path, nlcc_amplitude=0.42, name="spin_other.upf"
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        periodic_scf_forces(other_sys, res)
+
+    with pytest.raises(ValueError, match="does not match its electron count"):
+        periodic_scf_forces(
+            system, replace(res, spin_channels=(replace(up_ch, density=up_ch.density * 1.1), dn_ch))
+        )
+    with pytest.raises(ValueError, match="electron counts do not match"):
+        periodic_scf_forces(
+            system,
+            replace(
+                res,
+                spin_channels=(
+                    replace(up_ch, electron_count=1.0),
+                    replace(dn_ch, electron_count=2.0),
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="up and down spin channels"):
+        periodic_scf_forces(
+            system,
+            replace(res, spin_channels=(replace(up_ch, label="down"), replace(dn_ch, label="up"))),
+        )
+
+    # Non-contiguous (1,0,1), zeroed (0,0,0), fractional, and length-mismatched occupations.
+    for bad_occ, pattern in (
+        ((1.0, 0.0, 1.0), "fixed integer channel occupations"),
+        ((0.0, 0.0, 0.0), "fixed integer channel occupations"),
+        ((1.0, 0.5, 0.5), "fixed integer channel occupations"),
+        ((1.0, 1.0), "retained band count"),
+    ):
+        bad_ch = (replace(up_ch, kpoints=(replace(up_pt, occupations=bad_occ),)), dn_ch)
+        with pytest.raises(ValueError, match=pattern):
+            periodic_scf_forces(system, replace(res, spin_channels=bad_ch))
+
+    # Missing channel k-points and mismatched k-point metadata across channels.
+    with pytest.raises(ValueError, match="matching non-empty k-point inventories"):
+        periodic_scf_forces(system, replace(res, spin_channels=(replace(up_ch, kpoints=()), dn_ch)))
+    with pytest.raises(ValueError, match="matching k-point metadata"):
+        periodic_scf_forces(
+            system,
+            replace(
+                res,
+                spin_channels=(
+                    replace(up_ch, kpoints=(replace(up_pt, reduced_kpoint=(0.25, 0.0, 0.0)),)),
+                    dn_ch,
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="matching k-point metadata"):
+        periodic_scf_forces(
+            system,
+            replace(
+                res,
+                spin_channels=(replace(up_ch, kpoints=(replace(up_pt, weight=0.5),)), dn_ch),
+            ),
+        )
+    import copy
+
+    no_compact_eigen = copy.copy(up_pt.eigen)
+    object.__setattr__(no_compact_eigen, "_compact_coefficients", None)
+    no_compact = replace(up_pt, eigen=no_compact_eigen)
+    with pytest.raises(ValueError, match="compact occupied k-point states"):
+        periodic_scf_forces(
+            system, replace(res, spin_channels=(replace(up_ch, kpoints=(no_compact,)), dn_ch))
+        )
+    short_eig_eigen = copy.copy(up_pt.eigen)
+    object.__setattr__(short_eig_eigen, "eigenvalues", up_pt.eigen.eigenvalues[:2])
+    short_eig = replace(up_pt, eigen=short_eig_eigen, occupations=(1.0, 1.0))
+    with pytest.raises(ValueError, match="consistent band count|compact state band count"):
+        periodic_scf_forces(
+            system, replace(res, spin_channels=(replace(up_ch, kpoints=(short_eig,)), dn_ch))
+        )
+
+    # Complex densities must be rejected before float32 casting.
+    imag_shift = mx.array(1j, dtype=mx.complex64)
+    with pytest.raises(ValueError, match="real-valued"):
+        periodic_scf_forces(system, replace(res, density=res.density + imag_shift))
+    with pytest.raises(ValueError, match="real-valued"):
+        periodic_scf_forces(
+            system,
+            replace(res, spin_channels=(replace(up_ch, density=up_ch.density + imag_shift), dn_ch)),
+        )
+
+    # 2. Denied memory admission fails before building the core or validating density grids.
+    core_calls = 0
+
+    def _forbid_core(*_args, **_kwargs):
+        nonlocal core_calls
+        core_calls += 1
+        pytest.fail("core build ran after denied allocation")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _forbid_core)
+        scoped.setattr(
+            _admission, "admit", lambda **_kw: (_ for _ in ()).throw(MemoryError("denied"))
+        )
+        with pytest.raises(MemoryError, match="denied"):
+            run_periodic_scf(system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg)
+        scoped.setattr(
+            _admission,
+            "ensure_workspace",
+            lambda _b: (_ for _ in ()).throw(MemoryError("denied")),
+        )
+        with pytest.raises(MemoryError, match="denied"):
+            periodic_scf_forces(system, res)
+    assert core_calls == 0
+
+    # 3. Excluded routes remain strictly closed for spin + NLCC.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+        with pytest.raises(ValueError, match="CPU execution only"):
+            run_periodic_scf(system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg)
+        with pytest.raises(ValueError, match="CPU execution only"):
+            periodic_scf_forces(system, res)
+
+    with pytest.raises(ValueError, match="spin-unpolarized"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=6.0,
+            kpoint_mesh=mesh,
+            n_bands=3,
+            config=cfg,
+            pause_after_iteration=1,
+        )
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        periodic_scf_calculation_contract(
+            system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg
+        )
+    with pytest.raises(ValueError, match="spin-unpolarized"):
+        run_periodic_band_structure(
+            system,
+            res,
+            BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)),
+            n_bands=3,
+        )
+    with pytest.raises(ValueError, match="collinear spin"):
+        periodic_analytic_stress(
+            system, cutoff_hartree=6.0, kpoint_mesh=mesh, scf_config=cfg, base_result=res
+        )
+    with pytest.raises(ValueError, match="collinear spin"):
+        periodic_finite_difference_stress(
+            system,
+            cutoff_hartree=6.0,
+            kpoint_mesh=mesh,
+            config=PeriodicStressConfig(strain_step=1.0e-3),
+            scf_config=cfg,
+        )
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_geometry(system, cutoff_hartree=6.0, kpoint_mesh=mesh, scf_config=cfg)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_cell(system, cutoff_hartree=6.0, kpoint_mesh=mesh, scf_config=cfg)
+    phonon_plan = plan_periodic_phonon_displacements(system)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        evaluate_periodic_phonon_sample(
+            system, phonon_plan, 0, cutoff_hartree=6.0, kpoint_mesh=mesh, scf_config=cfg
+        )
+    with pytest.raises(ValueError, match="unpolarized xc_functional"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=6.0,
+            kpoint_mesh=mesh,
+            n_bands=3,
+            config=cfg,
+            xc_functional=ProductionPBEExchangeCorrelation(),
+        )
+    reduced_mesh = reduce_kpoint_mesh_by_symmetry(
+        GammaCenteredGrid((1, 1, 1)), cubic_reciprocal_symmetry_operations()
+    )
+    with pytest.raises(ValueError, match="point-group-reduced"):
+        run_periodic_scf(
+            system, cutoff_hartree=6.0, kpoint_mesh=reduced_mesh, n_bands=3, config=cfg
+        )
+
+    # Session adapters (BOMD PeriodicDFTForceTerm and ASE MLXCalculator) stay closed for spin+NLCC.
+    bomd_term = PeriodicDFTForceTerm(
+        pseudopotentials=(p_nlcc, p_plain),
+        grid_shape=system.grid.shape,
+        cutoff_hartree=6.0,
+        cell=Cell(np.asarray(system.grid.cell.matrix) * ase_module.BOHR_TO_ANGSTROM),
+        kpoint_mesh=mesh,
+        n_bands=3,
+        scf_config=cfg,
+    )
+    with pytest.raises(ValueError, match="spin-unpolarized"):
+        bomd_term.energy_forces(mx.array(system.positions * ase_module.BOHR_TO_ANGSTROM))
+    if ase_module._ASE_AVAILABLE:
+        import ase
+
+        bohr_to_ang = ase_module.BOHR_TO_ANGSTROM
+        ase_atoms = ase.Atoms(
+            symbols=["He", "H"],
+            positions=np.asarray(system.positions, dtype=np.float64) * bohr_to_ang,
+            cell=np.asarray(system.grid.cell.matrix, dtype=np.float64) * bohr_to_ang,
+            pbc=True,
+        )
+        ase_atoms.calc = ase_module.MLXCalculator.from_periodic_dft(
+            pseudopotentials=(p_nlcc, p_plain),
+            grid_shape=system.grid.shape,
+            cutoff_hartree=6.0,
+            kpoints=mesh,
+            n_bands=3,
+            scf_config=cfg,
+        )
+        with pytest.raises(ValueError, match="spin-unpolarized"):
+            ase_atoms.get_potential_energy()
+
+
+@pytest.mark.gpu
+def test_nlcc_collinear_spin_refuses_real_metal_without_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify real Metal fails closed for spin+NLCC SCF and forces with no CPU fallback."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    previous_device = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        system, _, _, mesh = _spin_nlcc_mixed_fixture(
+            tmp_path, grid_shape=(12, 12, 12), name="spin_metal_refuse.upf"
+        )
+        cfg = _spin_nlcc_scf_config(magnetization=1.0)
+        cpu_res = run_periodic_scf(
+            system, cutoff_hartree=5.0, kpoint_mesh=mesh, n_bands=2, config=cfg
+        )
+        assert cpu_res.converged
+
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        monkeypatch.setattr(
+            periodic_upf,
+            "_upf_core_charge_density_grid_impl",
+            lambda *_a, **_kw: pytest.fail("core build ran on refused Metal spin+NLCC route"),
+        )
+        with pytest.raises(ValueError, match="CPU execution only"):
+            run_periodic_scf(system, cutoff_hartree=5.0, kpoint_mesh=mesh, n_bands=2, config=cfg)
+        with pytest.raises(ValueError, match="CPU execution only"):
+            periodic_scf_forces(system, cpu_res)
+    finally:
         mx.set_default_device(previous_device)

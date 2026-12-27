@@ -33,6 +33,9 @@ from mlx_atomistic.dft import (
     periodic_scf_forces,
     run_periodic_scf,
 )
+from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _validate_periodic_upf_nlcc_execution,
+)
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.units import (
@@ -962,6 +965,15 @@ class MLXCalculator(_ASECalculatorBase):
                 ):
                     initial_coefficients = self._last_scf.continuation_coefficients
 
+            _validate_periodic_upf_nlcc_execution(
+                system.pseudopotentials,
+                spin=scf_config.spin,
+                smearing=scf_config.smearing,
+                xc_functional=xc,
+                hpsi_precision=scf_config.hpsi_precision,
+                point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
+                allow_gpu=True,
+            )
             scf_result = run_periodic_scf(
                 system,
                 cutoff_hartree=cutoff_hartree,
