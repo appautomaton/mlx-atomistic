@@ -921,6 +921,13 @@ def test_window_fit_weights_do_not_change_a_line_and_are_checked(monkeypatch):
                 time_window=(5e-201, 2e-199),
                 weighting=weighting,
             )
+    # The last point sets the slope here although its weight is the smallest one.
+    wide = np.array([1e-150, 1.0, 1e50, 1e100, 1e180])
+    steep = [_msd_curve(wide, wide * [1.0, 1.0, 1.0, 1.0, 9.0])]
+    with pytest.raises(ValueError, match="too wide for inverse_time"):
+        fit_tracer_msd_window(steep, time_window=(1e-150, 1e180), weighting="inverse_time")
+    narrow = fit_tracer_msd_window(steep, time_window=(1.0, 1e180), weighting="inverse_time")
+    assert 6.0 * narrow.mean_apparent_diffusivity == pytest.approx(9.0, rel=1e-12)
     for weighting, error in (("1/t", ValueError), ("", ValueError), (None, TypeError)):
         with pytest.raises(error, match="weighting"):
             fit_tracer_msd_window(line, time_window=(0.5, 20.0), weighting=weighting)

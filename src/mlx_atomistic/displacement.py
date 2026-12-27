@@ -783,8 +783,8 @@ def fit_tracer_msd_window(
             invalid type.
         ValueError: If ``replicas`` is empty, grids are invalid, negative, or
             mismatched, ``time_window`` is invalid or selects fewer than 4
-            distinct times, ``weighting`` is not supported, or the fit overflows
-            float64.
+            distinct times, ``weighting`` is not supported, the lag times span
+            too wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -1002,8 +1002,8 @@ def fit_collective_conductivity_window(
             finite and positive, a recorded volume differs from
             ``volume_angstrom3``, ``reference_frame`` is empty or omitted for a charged
             subgroup or for species, the species of the replicas do not match or do
-            not add up, ``weighting`` is not supported, or the fit overflows
-            float64.
+            not add up, ``weighting`` is not supported, the lag times span too
+            wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -1863,6 +1863,12 @@ def _line_basis(t: np.ndarray, weighting: str) -> _LineBasis:
             # The first time is the smallest, so these ratios to it cannot overflow.
             shares = t[0] / t
             shares /= np.sum(shares)
+            if shares[-1] < np.finfo(np.float64).tiny:
+                # A late time has leverage even with a tiny weight, so it may not vanish.
+                raise ValueError(
+                    "lag-time range too wide for inverse_time in float64, use a narrower "
+                    "time_window"
+                )
             center = float(np.dot(shares, t))
             offsets = t - center
             arms = shares * offsets
