@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import struct
 from collections.abc import Sequence
 from typing import Any
 
@@ -11,6 +13,7 @@ from scipy.optimize import minimize
 from scipy.special import logsumexp
 
 _EIG_TOL = 1e-12
+_DIGEST_CHUNK_COLS = 8_192
 
 
 def _contains_bool(value: object) -> bool:
@@ -54,9 +57,11 @@ def _validate_positive_scalar(value: object, *, name: str) -> float:
     return scalar
 
 
-def _as_real_float64_array(value: object, *, name: str) -> np.ndarray:
+def _inspect_real_array(value: object, *, name: str) -> tuple[np.ndarray, int]:
+    """Validate non-boolean real numeric array without casting to float64."""
+
     if _contains_bool(value):
-        msg = f"{name} must contain non-boolean real numbers"
+        msg = f"{name} must be a non-boolean real numeric array"
         raise ValueError(msg)
     raw = np.asarray(value)
     if (
@@ -64,8 +69,14 @@ def _as_real_float64_array(value: object, *, name: str) -> np.ndarray:
         or not np.issubdtype(raw.dtype, np.number)
         or np.issubdtype(raw.dtype, np.complexfloating)
     ):
-        msg = f"{name} must contain real numbers"
+        msg = f"{name} must be a real numeric array"
         raise ValueError(msg)
+    cast_bytes = 0 if raw.dtype == np.float64 else 8 * int(raw.size)
+    return raw, cast_bytes
+
+
+def _as_real_float64_array(value: object, *, name: str) -> np.ndarray:
+    raw, _ = _inspect_real_array(value, name=name)
     return np.asarray(raw, dtype=np.float64)
 
 
@@ -75,17 +86,7 @@ def _inspect_mbar_inputs(
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Validate shapes, types, and counts without casting ``u_kn`` to float64."""
 
-    if _contains_bool(u_kn):
-        msg = "u_kn must contain non-boolean real numbers"
-        raise ValueError(msg)
-    raw_u = np.asarray(u_kn)
-    if (
-        raw_u.dtype == np.bool_
-        or not np.issubdtype(raw_u.dtype, np.number)
-        or np.issubdtype(raw_u.dtype, np.complexfloating)
-    ):
-        msg = "u_kn must contain real numbers"
-        raise ValueError(msg)
+    raw_u, cast_bytes = _inspect_real_array(u_kn, name="u_kn")
     if raw_u.ndim != 2:
         msg = f"u_kn must be 2D with shape (K, N), got {raw_u.shape}"
         raise ValueError(msg)
@@ -112,7 +113,6 @@ def _inspect_mbar_inputs(
         msg = f"sum(n_k) = {int(np.sum(counts))} must equal u_kn.shape[1] = {n_total}"
         raise ValueError(msg)
 
-    cast_bytes = 0 if raw_u.dtype == np.float64 else 8 * k_states * n_total
     return raw_u, counts, cast_bytes
 
 
@@ -123,21 +123,10 @@ def _inspect_target_u_n(
 ) -> tuple[np.ndarray, int]:
     """Validate shape and dtype of ``target_u_n`` without casting to float64."""
 
-    if _contains_bool(target_u_n):
-        msg = "target_u_n must contain non-boolean real numbers"
-        raise ValueError(msg)
-    raw_t = np.asarray(target_u_n)
-    if (
-        raw_t.dtype == np.bool_
-        or not np.issubdtype(raw_t.dtype, np.number)
-        or np.issubdtype(raw_t.dtype, np.complexfloating)
-    ):
-        msg = "target_u_n must contain real numbers"
-        raise ValueError(msg)
+    raw_t, cast_bytes = _inspect_real_array(target_u_n, name="target_u_n")
     if raw_t.ndim != 1 or raw_t.shape != (n_total,):
         msg = f"target_u_n must have shape ({n_total},), got {raw_t.shape}"
         raise ValueError(msg)
-    cast_bytes = 0 if raw_t.dtype == np.float64 else 8 * n_total
     return raw_t, cast_bytes
 
 
@@ -148,6 +137,209 @@ def _check_rows_finite(u: np.ndarray) -> None:
         if not np.all(np.isfinite(u[row])):
             msg = "u_kn values must be finite"
             raise ValueError(msg)
+
+
+def _mbar_problem_digest(u_kn: np.ndarray, counts_k: np.ndarray) -> str:
+    """Return a streaming SHA-256 digest of canonical FP64 ``u_kn`` and ``counts_k``."""
+
+    k_states, n_total = int(u_kn.shape[0]), int(u_kn.shape[1])
+    hasher = hashlib.sha256()
+    hasher.update(b"mlx_atomistic.mbar_problem.v1\0")
+    hasher.update(struct.pack("<QQ", k_states, n_total))
+    hasher.update(np.ascontiguousarray(counts_k, dtype="<i8").tobytes())
+    buf = np.empty(min(n_total, _DIGEST_CHUNK_COLS), dtype="<f8")
+    for row in range(k_states):
+        u_row = u_kn[row]
+        for start in range(0, n_total, _DIGEST_CHUNK_COLS):
+            stop = min(start + _DIGEST_CHUNK_COLS, n_total)
+            chunk = buf[: stop - start]
+            chunk[:] = u_row[start:stop]
+            # Normalize -0.0 to +0.0 without changing any nonzero finite value.
+            chunk += 0.0
+            hasher.update(chunk.tobytes())
+    return hasher.hexdigest()
+
+
+def _is_heterogeneous_g_k(g_k: np.ndarray | None, counts_k: np.ndarray) -> bool:
+    if g_k is None:
+        return False
+    sampled_g = g_k[counts_k > 0]
+    if sampled_g.size <= 1:
+        return False
+    return not bool(np.allclose(sampled_g, sampled_g[0]))
+
+
+def _reporting_woodbury_stage_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    u_cast_bytes: int,
+) -> int:
+    all_sampled = k_sampled == k_states
+    w_all_bytes = 8 * n_total * k_states
+    w_s_bytes = 0 if all_sampled else 8 * n_total * k_sampled
+    q_bytes = 8 * n_total * k_sampled
+    return (
+        u_cast_bytes
+        + w_all_bytes
+        + w_s_bytes
+        + q_bytes
+        + 32 * n_total
+        + 32 * k_sampled * k_sampled
+    )
+
+
+def _pmf_1d_workspace_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    n_bins: int,
+    max_window_n: int,
+    u_cast_bytes: int,
+    cv_cast_bytes: int,
+    heterogeneous_g_k: bool,
+) -> int:
+    """Forecast peak scratch and final read-only output bytes for ``pmf_1d_from_mbar``."""
+
+    m_occ_max = min(n_bins, n_total)
+    woodbury_stage = (
+        _reporting_woodbury_stage_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            u_cast_bytes=u_cast_bytes,
+        )
+        + cv_cast_bytes
+        + 56 * n_total
+        + 8 * k_states * n_bins
+        + 40 * n_bins
+    )
+    cov_occ_factor = 176 if heterogeneous_g_k else 40
+    gk_win_bytes = 16 * max_window_n * m_occ_max if heterogeneous_g_k else 0
+    cov_stage = (
+        u_cast_bytes
+        + cv_cast_bytes
+        + 8 * n_total * k_sampled
+        + 56 * n_total
+        + 16 * k_states * n_bins
+        + 96 * n_bins
+        + 16 * n_bins * n_bins
+        + cov_occ_factor * m_occ_max * m_occ_max
+        + gk_win_bytes
+        + 16 * k_sampled * k_sampled
+    )
+    return max(woodbury_stage, cov_stage) + 65_536
+
+
+def _pmf_2d_workspace_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    n_phi: int,
+    n_psi: int,
+    u_cast_bytes: int,
+    cv_cast_bytes: int,
+    heterogeneous_g_k: bool,
+) -> int:
+    """Forecast peak scratch and output bytes for ``pmf_2d_from_mbar``."""
+
+    n_bins = n_phi * n_psi
+    output_bytes = 8 * k_states * n_bins + 64 * n_bins + 32 * (n_phi + n_psi)
+    woodbury_stage = (
+        _reporting_woodbury_stage_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            u_cast_bytes=u_cast_bytes,
+        )
+        + cv_cast_bytes
+        + 64 * n_total
+        + output_bytes
+    )
+    loop_stage = (
+        u_cast_bytes
+        + cv_cast_bytes
+        + 8 * n_total * k_sampled
+        + (80 if heterogeneous_g_k else 64) * n_total
+        + output_bytes
+        + 16 * k_sampled * k_sampled
+    )
+    return max(woodbury_stage, loop_stage) + 65_536
+
+
+def _bin_expectation_2d_workspace_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    n_x: int,
+    n_y: int,
+    u_cast_bytes: int,
+    cv_cast_bytes: int,
+    obs_cast_bytes: int,
+    has_pmf: bool,
+    heterogeneous_g_k: bool,
+) -> int:
+    """Forecast peak scratch and frozen output bytes for ``bin_expectation_2d_from_mbar``."""
+
+    n_bins = n_x * n_y
+    output_bytes = (128 if has_pmf else 72) * n_bins + 48 * (n_x + n_y)
+    woodbury_stage = (
+        _reporting_woodbury_stage_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            u_cast_bytes=u_cast_bytes,
+        )
+        + cv_cast_bytes
+        + obs_cast_bytes
+        + 64 * n_total
+        + output_bytes
+    )
+    loop_stage = (
+        u_cast_bytes
+        + cv_cast_bytes
+        + obs_cast_bytes
+        + 8 * n_total * k_sampled
+        + (96 if heterogeneous_g_k else 64) * n_total
+        + output_bytes
+        + 16 * k_sampled * k_sampled
+    )
+    return max(woodbury_stage, loop_stage) + 65_536
+
+
+def _basin_diff_workspace_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    u_cast_bytes: int,
+    mask_cast_bytes: int,
+    heterogeneous_g_k: bool,
+) -> int:
+    """Forecast peak scratch bytes for ``basin_free_energy_difference``."""
+
+    woodbury_stage = (
+        _reporting_woodbury_stage_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            u_cast_bytes=u_cast_bytes,
+        )
+        + mask_cast_bytes
+        + 48 * n_total
+    )
+    eval_stage = (
+        u_cast_bytes
+        + mask_cast_bytes
+        + 8 * n_total * k_sampled
+        + (64 if heterogeneous_g_k else 48) * n_total
+        + 16 * k_sampled * k_sampled
+    )
+    return max(woodbury_stage, eval_stage) + 65_536
 
 
 def _solve_mbar_workspace_bytes(
@@ -289,6 +481,37 @@ def _woodbury_spectral_factor(
     """Return ``(Q, V, alpha)`` for the symmetric Woodbury covariance form."""
 
     q_mat, _, eigvecs, alpha = _woodbury_spectral_decomposition(w_s, n_s, eig_tol=eig_tol)
+    return q_mat, eigvecs, alpha
+
+
+def _woodbury_identified_spectral_factor(
+    free_energies: np.ndarray,
+    u: np.ndarray,
+    counts_k: np.ndarray,
+    *,
+    eig_tol: float = _EIG_TOL,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build the Woodbury spectral factor and reject disconnected ``(u, counts_k)``."""
+
+    sampled_mask = counts_k > 0
+    n_s = counts_k[sampled_mask]
+    k_sampled = int(n_s.shape[0])
+    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
+    w_s = w_all if k_sampled == int(u.shape[0]) else w_all[:, sampled_mask]
+    q_mat, eigvals, eigvecs, alpha = _woodbury_spectral_decomposition(
+        w_s, n_s, eig_tol=eig_tol
+    )
+    del w_s, w_all
+    null_modes = _count_woodbury_null_modes(eigvals, n_sampled=k_sampled, eig_tol=eig_tol)
+    if null_modes != 1:
+        null_tol = _woodbury_null_tol(k_sampled, eig_tol=eig_tol)
+        msg = (
+            f"supplied u_kn and n_k have a disconnected or numerically unresolved "
+            f"sampled overlap graph ({null_modes} null modes within Woodbury null "
+            f"tolerance {null_tol:.3e} for {k_sampled} sampled states), refusing "
+            f"to report an unidentified quantitative estimate"
+        )
+        raise ValueError(msg)
     return q_mat, eigvecs, alpha
 
 
@@ -990,10 +1213,7 @@ def _pmf_profile_from_bins(
         kbt=kbt,
     )
 
-    sampled_mask = counts_k > 0
-    n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
+    q_mat, eigvecs, alpha = _woodbury_identified_spectral_factor(free_energies, u, counts_k)
 
     ref_pos = int(np.searchsorted(occupied, ref_flat))
     ref_samples = sorted_samples[split_points[ref_pos] : split_ends[ref_pos]]
@@ -1069,10 +1289,7 @@ def _pmf_profile_with_covariance_from_bins(
         kbt=kbt,
     )
 
-    sampled_mask = counts_k > 0
-    n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
+    q_mat, eigvecs, alpha = _woodbury_identified_spectral_factor(free_energies, u, counts_k)
 
     m_occ = int(occupied.size)
     ref_pos = int(np.searchsorted(occupied, ref_flat))

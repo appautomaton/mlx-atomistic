@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -19,12 +20,17 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _freeze_array,
     _geyer_ips_1d,
     _inspect_mbar_inputs,
+    _inspect_real_array,
     _inspect_target_u_n,
+    _is_heterogeneous_g_k,
     _log_denom_shifted_from_u,
     _mbar_objective_grad_hessian,
+    _mbar_problem_digest,
     _normalize_bins_1d,
     _normalize_bins_2d,
     _normalize_statistical_inefficiencies,
+    _pmf_1d_workspace_bytes,
+    _pmf_2d_workspace_bytes,
     _pmf_profile_from_bins,
     _pmf_profile_with_covariance_from_bins,
     _scale_mbar_covariance_g_k,
@@ -56,6 +62,14 @@ class MBARResult:
     Normalized ``log_weights`` target zero reduced potential in the supplied
     convention by default, or the explicit per-sample ``target_u_n`` when
     provided to `solve_mbar`.
+
+    Solver-produced results carry a canonical ``problem_digest`` binding the
+    result to the exact ``(u_kn, n_k)`` values solved and store read-only
+    arrays without modifying the caller's inputs. Manually constructed results
+    keep ``problem_digest=None`` (unknown provenance) while downstream
+    reporting still checks the supplied overlap spectrum before emitting
+    quantitative estimates. Re-solve with ``solve_mbar(u_kn, n_k,
+    target_u_n=...)`` whenever shifting potentials or changing the target.
     """
 
     free_energies: np.ndarray
@@ -67,6 +81,39 @@ class MBARResult:
     converged: bool
     n_iterations: int
     n_sampled_states: int | None = None
+    problem_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "free_energies",
+            "covariance",
+            "log_weights",
+            "overlap_matrix",
+            "overlap_eigenvalues",
+        ):
+            val = getattr(self, attr)
+            if isinstance(val, np.ndarray) and val.flags.writeable:
+                frozen = val.copy()
+                frozen.setflags(write=False)
+                object.__setattr__(self, attr, frozen)
+        if self.problem_digest is not None:
+            if not isinstance(self.problem_digest, str) or len(self.problem_digest) != 64:
+                msg = "problem_digest must be a 64-character lowercase hex digest or None"
+                raise ValueError(msg)
+            try:
+                int(self.problem_digest, 16)
+            except ValueError as exc:
+                msg = "problem_digest must be a 64-character lowercase hex digest or None"
+                raise ValueError(msg) from exc
+            if self.problem_digest != self.problem_digest.lower():
+                msg = "problem_digest must be a 64-character lowercase hex digest or None"
+                raise ValueError(msg)
+
+    @property
+    def has_problem_binding(self) -> bool:
+        """Return whether this result carries a solver-verified ``(u_kn, n_k)`` digest."""
+
+        return self.problem_digest is not None
 
     def _effective_n_sampled(self) -> int:
         if self.n_sampled_states is not None:
@@ -155,6 +202,73 @@ def _require_identified_mbar(
             )
     detail = " and ".join(reasons)
     raise ValueError(f"{prefix}{detail}, refusing to report an unidentified quantitative estimate")
+
+
+def _inspect_mbar_reporting_problem(
+    mbar: MBARResult,
+    u_kn: object,
+    n_k: object,
+    statistical_inefficiencies: float | np.ndarray | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    int,
+    np.ndarray | None,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Validate MBAR reporting inputs in O(1) without casting ``u_kn`` to float64."""
+
+    if not isinstance(mbar, MBARResult):
+        msg = "mbar must be an MBARResult instance"
+        raise TypeError(msg)
+    raw_u, counts_k, u_cast_bytes = _inspect_mbar_inputs(u_kn, n_k)
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
+
+    raw_lw, _ = _inspect_real_array(mbar.log_weights, name="mbar.log_weights")
+    if raw_lw.shape != (n_total,):
+        msg = f"mbar.log_weights must have shape ({n_total},), got {raw_lw.shape}"
+        raise ValueError(msg)
+    raw_fe, _ = _inspect_real_array(mbar.free_energies, name="mbar.free_energies")
+    if raw_fe.shape != (k_states,):
+        msg = f"mbar.free_energies must have shape ({k_states},), got {raw_fe.shape}"
+        raise ValueError(msg)
+
+    g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
+    return raw_u, counts_k, u_cast_bytes, g_k, raw_lw, raw_fe
+
+
+def _finalize_mbar_reporting_problem(
+    mbar: MBARResult,
+    raw_u: np.ndarray,
+    counts_k: np.ndarray,
+    raw_lw: np.ndarray,
+    raw_fe: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Materialize float64 MBAR arrays after admission and verify solved-problem binding."""
+
+    u = raw_u if raw_u.dtype == np.float64 else np.asarray(raw_u, dtype=np.float64)
+    _check_rows_finite(u)
+
+    log_w = raw_lw if raw_lw.dtype == np.float64 else np.asarray(raw_lw, dtype=np.float64)
+    if not np.all(np.isfinite(log_w)):
+        msg = "mbar.log_weights must be finite"
+        raise ValueError(msg)
+    free_energies = raw_fe if raw_fe.dtype == np.float64 else np.asarray(raw_fe, dtype=np.float64)
+    if not np.all(np.isfinite(free_energies)):
+        msg = "mbar.free_energies must be finite"
+        raise ValueError(msg)
+
+    if mbar.problem_digest is not None:
+        actual_digest = _mbar_problem_digest(u, counts_k)
+        if actual_digest != mbar.problem_digest:
+            msg = (
+                "supplied u_kn and n_k do not match the solved MBARResult. "
+                "Re-solve with solve_mbar(u_kn, n_k, target_u_n=...) when using "
+                "shifted potentials, reordered samples, or a different target"
+            )
+            raise ValueError(msg)
+    return u, log_w, free_energies
 
 
 @dataclass(frozen=True)
@@ -370,6 +484,7 @@ def solve_mbar(
     f_all -= f_all[0]
 
     log_denom_shifted, w_all = _weights_from_free_energies(f_all, u, counts, col_ref=col_ref)
+    problem_digest = _mbar_problem_digest(u, counts)
     del u
 
     target_diff = col_ref if target_u is None else (col_ref - target_u)
@@ -407,6 +522,9 @@ def solve_mbar(
             spectral_factor=(q_mat, eigvecs, alpha),
         )
 
+    for arr in (f_all, covariance, log_weights, overlap_matrix, overlap_eigenvalues):
+        arr.setflags(write=False)
+
     return MBARResult(
         free_energies=f_all,
         covariance=covariance,
@@ -417,6 +535,7 @@ def solve_mbar(
         converged=converged,
         n_iterations=total_iters,
         n_sampled_states=int(n_s.shape[0]),
+        problem_digest=problem_digest,
     )
 
 
@@ -442,10 +561,12 @@ def pmf_1d_from_mbar(
     by default, or the explicit ``target_u_n`` when provided).
 
     Samples along ``cv_samples`` and the trailing axis of ``u_kn`` must be
-    grouped contiguously by state ``0..K-1`` matching ``n_k``. Refuses
-    unconverged solves or disconnected sampled overlap graphs under the shared
-    Woodbury null cutoff. Passing that check cannot prove physical sampling
-    convergence.
+    grouped contiguously by state ``0..K-1`` matching ``n_k``. For solver-produced
+    results, ``u_kn`` and ``n_k`` must match the solved problem. Re-solve with
+    ``solve_mbar(u_kn, n_k, target_u_n=...)`` when using shifted potentials or a
+    different target. Refuses unconverged solves or disconnected sampled overlap
+    graphs under the shared Woodbury null cutoff. Passing that check cannot
+    prove physical sampling convergence.
 
     Args:
         cv_samples: One-dimensional CV samples of shape ``(N,)`` or ``(N, 1)``,
@@ -471,25 +592,27 @@ def pmf_1d_from_mbar(
 
     Raises:
         TypeError: If ``mbar`` is not an ``MBARResult``.
-        ValueError: If inputs have invalid shapes, ranges, or non-finite values.
+        ValueError: If inputs have invalid shapes, ranges, mismatched solved
+            potentials or counts, or non-finite values.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget.
     """
 
-    if not isinstance(mbar, MBARResult):
-        msg = "mbar must be an MBARResult instance"
-        raise TypeError(msg)
-    u, counts_k = _validate_mbar_inputs(u_kn, n_k)
-    k_states, n_total = u.shape
+    raw_u, counts_k, u_cast_bytes, g_k, raw_lw, raw_fe = _inspect_mbar_reporting_problem(
+        mbar,
+        u_kn,
+        n_k,
+        statistical_inefficiencies,
+    )
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
 
-    raw_samples = _as_real_float64_array(cv_samples, name="cv_samples")
+    raw_samples, cv_cast_bytes = _inspect_real_array(cv_samples, name="cv_samples")
     if raw_samples.ndim == 2 and raw_samples.shape == (n_total, 1):
-        samples = raw_samples[:, 0]
+        raw_cv_1d = raw_samples[:, 0]
     elif raw_samples.ndim == 1 and raw_samples.shape == (n_total,):
-        samples = raw_samples
+        raw_cv_1d = raw_samples
     else:
         msg = f"cv_samples must have shape ({n_total},) or ({n_total}, 1), got {raw_samples.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(samples)):
-        msg = "cv_samples must be finite"
         raise ValueError(msg)
 
     if not isinstance(periodic, (bool, np.bool_)):
@@ -499,7 +622,34 @@ def pmf_1d_from_mbar(
     kbt_val = _validate_positive_scalar(kbt, name="kbt")
     n_bins = _normalize_bins_1d(bins)
     lo, hi = _validate_range_pair(range_bounds, name="range_bounds")
-    g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
+
+    k_sampled = int(np.count_nonzero(counts_k > 0))
+    _require_identified_mbar(mbar, n_sampled=k_sampled)
+    _admission.admit(
+        additional_bytes=_pmf_1d_workspace_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            n_bins=n_bins,
+            max_window_n=int(np.max(counts_k)),
+            u_cast_bytes=u_cast_bytes,
+            cv_cast_bytes=cv_cast_bytes,
+            heterogeneous_g_k=_is_heterogeneous_g_k(g_k, counts_k),
+        )
+    )
+
+    u, log_w, free_energies = _finalize_mbar_reporting_problem(
+        mbar, raw_u, counts_k, raw_lw, raw_fe
+    )
+    del raw_u, raw_lw, raw_fe
+
+    samples = (
+        raw_cv_1d if raw_cv_1d.dtype == np.float64 else np.asarray(raw_cv_1d, dtype=np.float64)
+    )
+    del raw_samples, raw_cv_1d
+    if not np.all(np.isfinite(samples)):
+        msg = "cv_samples must be finite"
+        raise ValueError(msg)
 
     edges, bin_idx = _bin_axis_explicit(samples, lo, hi, n_bins, periodic=periodic_bool)
     centers = 0.5 * (edges[:-1] + edges[1:])
@@ -516,18 +666,6 @@ def pmf_1d_from_mbar(
             valid_sl = in_bounds[sl]
             np.add.at(window_histograms[k_idx], bin_idx[sl][valid_sl], 1)
             offset += n_val
-
-    log_w = _as_real_float64_array(mbar.log_weights, name="mbar.log_weights")
-    if log_w.shape != (n_total,) or not np.all(np.isfinite(log_w)):
-        msg = f"mbar.log_weights must be finite with shape ({n_total},), got {log_w.shape}"
-        raise ValueError(msg)
-    free_energies = _as_real_float64_array(mbar.free_energies, name="mbar.free_energies")
-    if free_energies.shape != (k_states,) or not np.all(np.isfinite(free_energies)):
-        msg = (
-            f"mbar.free_energies must be finite with shape ({k_states},), got {free_energies.shape}"
-        )
-        raise ValueError(msg)
-    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
 
     free_energy, uncertainty, neff, ref_bin, free_energy_covariance = (
         _pmf_profile_with_covariance_from_bins(
@@ -582,9 +720,11 @@ def pmf_2d_from_mbar(
 
     Samples along the leading axis of ``cv_samples`` and the trailing axis of
     ``u_kn`` must be grouped contiguously by state ``0..K-1`` matching ``n_k``.
-    Refuses unconverged solves or disconnected sampled overlap graphs under the
-    shared Woodbury null cutoff. Passing that check cannot prove physical
-    sampling convergence.
+    For solver-produced results, ``u_kn`` and ``n_k`` must match the solved
+    problem. Re-solve with ``solve_mbar(u_kn, n_k, target_u_n=...)`` when using
+    shifted potentials or a different target. Refuses unconverged solves or
+    disconnected sampled overlap graphs under the shared Woodbury null cutoff.
+    Passing that check cannot prove physical sampling convergence.
 
     Args:
         cv_samples: Two-dimensional torsion samples in radians, shape ``(N, 2)``,
@@ -608,27 +748,65 @@ def pmf_2d_from_mbar(
         per-window histograms.
 
     Raises:
-        ValueError: If inputs have invalid shapes, ranges, or non-finite values.
+        TypeError: If ``mbar`` is not an ``MBARResult``.
+        ValueError: If inputs have invalid shapes, ranges, mismatched solved
+            potentials or counts, or non-finite values.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget.
     """
 
-    if not isinstance(mbar, MBARResult):
-        msg = "mbar must be an MBARResult instance"
-        raise TypeError(msg)
-    u, counts_k = _validate_mbar_inputs(u_kn, n_k)
-    k_states, n_total = u.shape
-    samples = _as_real_float64_array(cv_samples, name="cv_samples")
-    if samples.shape != (n_total, 2):
-        msg = f"cv_samples must have shape ({n_total}, 2), got {samples.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(samples)):
-        msg = "cv_samples must be finite"
+    raw_u, counts_k, u_cast_bytes, g_k, raw_lw, raw_fe = _inspect_mbar_reporting_problem(
+        mbar,
+        u_kn,
+        n_k,
+        statistical_inefficiencies,
+    )
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
+
+    raw_samples, cv_cast_bytes = _inspect_real_array(cv_samples, name="cv_samples")
+    if raw_samples.shape != (n_total, 2):
+        msg = f"cv_samples must have shape ({n_total}, 2), got {raw_samples.shape}"
         raise ValueError(msg)
     kbt_val = _validate_positive_scalar(kbt, name="kbt")
     n_phi, n_psi = _normalize_bins_2d(bins)
-    g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
+    if isinstance(ranges, (str, bytes)) or not isinstance(ranges, Sequence) or len(ranges) != 2:
+        msg = "ranges must contain two (low, high) pairs"
+        raise ValueError(msg)
+    phi_lo, phi_hi = _validate_range_pair(ranges[0], name="ranges[0]")
+    psi_lo, psi_hi = _validate_range_pair(ranges[1], name="ranges[1]")
 
-    phi_edges, phi_idx = _bin_axis(samples[:, 0], float(ranges[0][0]), float(ranges[0][1]), n_phi)
-    psi_edges, psi_idx = _bin_axis(samples[:, 1], float(ranges[1][0]), float(ranges[1][1]), n_psi)
+    k_sampled = int(np.count_nonzero(counts_k > 0))
+    _require_identified_mbar(mbar, n_sampled=k_sampled)
+    _admission.admit(
+        additional_bytes=_pmf_2d_workspace_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            n_phi=n_phi,
+            n_psi=n_psi,
+            u_cast_bytes=u_cast_bytes,
+            cv_cast_bytes=cv_cast_bytes,
+            heterogeneous_g_k=_is_heterogeneous_g_k(g_k, counts_k),
+        )
+    )
+
+    u, log_w, free_energies = _finalize_mbar_reporting_problem(
+        mbar, raw_u, counts_k, raw_lw, raw_fe
+    )
+    del raw_u, raw_lw, raw_fe
+
+    samples = (
+        raw_samples
+        if raw_samples.dtype == np.float64
+        else np.asarray(raw_samples, dtype=np.float64)
+    )
+    del raw_samples
+    if not np.all(np.isfinite(samples)):
+        msg = "cv_samples must be finite"
+        raise ValueError(msg)
+
+    phi_edges, phi_idx = _bin_axis(samples[:, 0], phi_lo, phi_hi, n_phi)
+    psi_edges, psi_idx = _bin_axis(samples[:, 1], psi_lo, psi_hi, n_psi)
     phi_centers = 0.5 * (phi_edges[:-1] + phi_edges[1:])
     psi_centers = 0.5 * (psi_edges[:-1] + psi_edges[1:])
 
@@ -651,19 +829,6 @@ def pmf_2d_from_mbar(
                 1,
             )
             offset += n_val
-
-    log_w = np.asarray(mbar.log_weights, dtype=np.float64)
-    if log_w.shape != (n_total,):
-        msg = f"mbar.log_weights must have shape ({n_total},), got {log_w.shape}"
-        raise ValueError(msg)
-    free_energies = np.asarray(mbar.free_energies, dtype=np.float64)
-    if free_energies.shape != (k_states,):
-        msg = f"mbar.free_energies must have shape ({k_states},), got {free_energies.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(free_energies)):
-        msg = "mbar.free_energies must be finite"
-        raise ValueError(msg)
-    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
 
     free_energy_flat, uncertainty_flat, neff_flat, ref_flat = _pmf_profile_from_bins(
         flat_idx,
