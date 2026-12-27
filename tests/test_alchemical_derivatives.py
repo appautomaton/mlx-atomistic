@@ -15,6 +15,7 @@ from mlx_atomistic.enhanced_sampling import (
     COMRestraintPotential,
     evaluate_alchemical_derivatives,
     evaluate_alchemical_u_kn,
+    integrate_mean_derivatives,
 )
 from mlx_atomistic.enhanced_sampling import _alchemical_ukn as module
 from mlx_atomistic.forcefields import NonbondedPotential
@@ -78,9 +79,9 @@ def _beutler(distance, coupling: float) -> tuple[np.ndarray, np.ndarray]:
 def test_mean_slopes_integrate_to_the_exact_free_energy():
     distances = np.array([0.875, 1.0, 1.25, 1.75])
     inputs = _pair(distances, epsilon=0.25)
-    nodes, weights = np.polynomial.legendre.leggauss(12)
-    integral = 0.0
-    for node, weight in zip(0.5 * (nodes + 1.0), 0.5 * weights, strict=True):
+    nodes = 0.5 * (1.0 + np.polynomial.legendre.leggauss(12)[0])
+    means = []
+    for node in nodes:
         state = AlchemicalState(0.0, node)
         energy, slope = _beutler(distances, node)
         np.testing.assert_allclose(
@@ -90,11 +91,12 @@ def test_mean_slopes_integrate_to_the_exact_free_energy():
         assert found.shape == (1, 4)
         np.testing.assert_allclose(found[0], slope, rtol=1e-12)
         populations = np.exp(-energy) / np.sum(np.exp(-energy))
-        integral += weight * (populations @ found[0])
+        means.append(populations @ found[0])
     # Four equally likely configurations have an exact partition function.
     exact = -math.log(np.sum(np.exp(-_beutler(distances, 1.0)[0])) / 4.0)
     assert exact == pytest.approx(0.18863333708714, abs=1e-13)
-    assert integral == pytest.approx(exact, abs=1e-8)
+    integral = integrate_mean_derivatives(nodes, means, start=0.0, end=1.0)
+    assert integral.free_energy_difference == pytest.approx(exact, abs=1e-8)
 
 
 def test_shift_and_switch_enter_the_slope_like_the_energy():
