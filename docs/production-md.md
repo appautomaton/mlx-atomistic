@@ -219,6 +219,12 @@ its own source tree. Keep that checkout intact while the session is active.
 - `release()` discards the state. A lost owner raises `SessionLostError`.
   Attaching never recreates a calculation. The worker does not persist
   checkpoints or recover automatically after a crash.
+- Cleanup after a crash needs Python's resource tracker, a helper process of the
+  worker. If both are killed, for example with their process group, the private
+  names stay registered. Status then times out and a new start reports an active
+  worker, although the calculation is lost. No client removes these names,
+  because a timeout does not prove that the owner is gone. Restarting the
+  computer clears them.
 
 ### Choose what to retain before running
 
