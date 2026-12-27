@@ -16,8 +16,10 @@ from scipy import constants
 from mlx_atomistic.benchmarks import dft_silicon_oncv as oncv
 from mlx_atomistic.benchmarks._reference_inputs import ReferenceInputIntegrityError
 from mlx_atomistic.dft import (
+    GammaCenteredGrid,
     LDAExchangeCorrelation,
     NonlocalProjectorData,
+    PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicForceResult,
     PeriodicSCFConfig,
@@ -28,9 +30,12 @@ from mlx_atomistic.dft import (
     PseudopotentialData,
     PseudopotentialFormat,
     RadialGrid,
+    periodic_analytic_stress,
     periodic_scf_calculation_contract,
+    periodic_scf_forces,
     read_upf,
     recommend_fft_grid,
+    run_periodic_scf,
 )
 from mlx_atomistic.dft._periodic_artifact_contracts import _calculation_fingerprint
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
@@ -1166,3 +1171,240 @@ def test_oncv_comparison_fails_on_relative_energy_net_force_and_stress_sign_or_s
     assert strained_row["maximum_diagonal_error_gpa"] == pytest.approx(0.0, abs=1e-12)
     assert strained_row["signed_pressure_error_gpa"] == pytest.approx(0.0, abs=1e-12)
     assert strained_row["maximum_shear_error_gpa"] > 2.0
+
+
+# Pinned QE 7.5 fixed-cell relaxation fixture from aiidateam/aiida-quantumespresso
+# commit 22f978c1008b1b1e25c84f154d3130c60da020ff:
+# tests/parsers/fixtures/pw/relax_v75/data-file-schema.xml (lines 137 to 210),
+# SHA-256 ebe36156442ebcc2c82b0f01f14f2626073505c38f8e70f8863e65c914e71ac7.
+# XML Units="Hartree atomic units": cell and Cartesian positions in bohr,
+# energies in Hartree, forces in Hartree/bohr, and compression-positive stress
+# in Hartree/bohr^3. Uses the first two converged SCF steps only.
+_DISPLACED_SILICON_CELL_BOHR = np.array(
+    (
+        (0.0, 5.130606428358965, 5.130606428358965),
+        (5.130606428358965, 0.0, 5.130606428358965),
+        (5.130606428358965, 5.130606428358965, 0.0),
+    ),
+    dtype=np.float64,
+)
+# Expanded from the six XML k-point representatives (weights sum to 2.0 on the 2^3 mesh).
+_DISPLACED_SILICON_WEIGHTED_NPW = (410, 410, 410, 410, 411, 412, 412, 412)
+_DISPLACED_SILICON_STEPS = (
+    {
+        "step": 1,
+        "positions_bohr": np.array(
+            (
+                (0.0, 0.0, 0.0),
+                (2.462691085612303, 2.565303214179483, 2.667915342746662),
+            ),
+            dtype=np.float64,
+        ),
+        "total_energy_ha": -7.784527607233387,
+        "forces_ha_bohr": np.array(
+            (
+                (-1.865617972945712e-2, 2.170081069001012e-3, 1.865617972945712e-2),
+                (1.865617972945712e-2, -2.170081069001012e-3, -1.865617972945712e-2),
+            ),
+            dtype=np.float64,
+        ),
+        "stress_ha_bohr3": np.array(
+            (
+                (3.511330534655229e-4, -8.392030932688020e-5, -8.125741736637122e-6),
+                (-8.392030932688063e-5, 3.591028127398131e-4, 8.392030932688061e-5),
+                (-8.125741736637122e-6, 8.392030932688017e-5, 3.511330534655229e-4),
+            ),
+            dtype=np.float64,
+        ),
+    },
+    {
+        "step": 2,
+        "positions_bohr": np.array(
+            (
+                (-3.731235945891424e-2, 4.340162138002025e-3, 3.731235945891424e-2),
+                (2.500003445071218, 2.560963052041482, 2.630602983287748),
+            ),
+            dtype=np.float64,
+        ),
+        "total_energy_ha": -7.786293113779472,
+        "forces_ha_bohr": np.array(
+            (
+                (-5.029278436434188e-3, -1.414350311479170e-3, 5.029278436434188e-3),
+                (5.029278436434188e-3, 1.414350311479170e-3, -5.029278436434188e-3),
+            ),
+            dtype=np.float64,
+        ),
+        "stress_ha_bohr3": np.array(
+            (
+                (3.466659418804915e-4, -2.252849392497402e-5, 6.403367564283097e-6),
+                (-2.252849392497622e-5, 3.471983199032880e-4, 2.252849392497616e-5),
+                (6.403367564283070e-6, 2.252849392497402e-5, 3.466659418804916e-4),
+            ),
+            dtype=np.float64,
+        ),
+    },
+)
+_DISPLACED_SILICON_ATOL_ENERGY_HA = 5.0e-5
+_DISPLACED_SILICON_ATOL_DELTA_ENERGY_HA = 1.0e-5
+_DISPLACED_SILICON_ATOL_FORCE_HA_BOHR = 1.0e-4
+_DISPLACED_SILICON_ATOL_STRESS_HA_BOHR3 = 5.0e-6
+
+
+def _assert_displaced_silicon_parity(
+    measured_steps: tuple[dict[str, object], dict[str, object]],
+) -> None:
+    """Grade two displaced silicon SCF steps with absolute tolerances only."""
+
+    for measured, reference in zip(measured_steps, _DISPLACED_SILICON_STEPS, strict=True):
+        energy = float(measured["total_energy_ha"])
+        forces = np.asarray(measured["forces_ha_bohr"], dtype=np.float64)
+        stress = np.asarray(measured["stress_ha_bohr3"], dtype=np.float64)
+        assert forces.shape == (2, 3)
+        assert stress.shape == (3, 3)
+        assert abs(energy - reference["total_energy_ha"]) <= _DISPLACED_SILICON_ATOL_ENERGY_HA
+        np.testing.assert_allclose(
+            forces,
+            reference["forces_ha_bohr"],
+            rtol=0.0,
+            atol=_DISPLACED_SILICON_ATOL_FORCE_HA_BOHR,
+        )
+        np.testing.assert_allclose(
+            stress,
+            reference["stress_ha_bohr3"],
+            rtol=0.0,
+            atol=_DISPLACED_SILICON_ATOL_STRESS_HA_BOHR3,
+        )
+
+    measured_delta = float(measured_steps[1]["total_energy_ha"]) - float(
+        measured_steps[0]["total_energy_ha"]
+    )
+    reference_delta = (
+        _DISPLACED_SILICON_STEPS[1]["total_energy_ha"]
+        - _DISPLACED_SILICON_STEPS[0]["total_energy_ha"]
+    )
+    assert abs(measured_delta - reference_delta) <= _DISPLACED_SILICON_ATOL_DELTA_ENERGY_HA
+
+    step1_stress = np.asarray(measured_steps[0]["stress_ha_bohr3"], dtype=np.float64)
+    step2_stress = np.asarray(measured_steps[1]["stress_ha_bohr3"], dtype=np.float64)
+    assert step1_stress[0, 1] < 0.0 < step1_stress[1, 2]
+    assert step2_stress[0, 1] < 0.0 < step2_stress[1, 2]
+    assert step1_stress[0, 2] < 0.0 < step2_stress[0, 2]
+
+
+def test_displaced_silicon_parity_screen_rejects_dropped_shear_and_reversed_force():
+    recorded = tuple(
+        {
+            "total_energy_ha": step["total_energy_ha"],
+            "forces_ha_bohr": step["forces_ha_bohr"].copy(),
+            "stress_ha_bohr3": step["stress_ha_bohr3"].copy(),
+        }
+        for step in _DISPLACED_SILICON_STEPS
+    )
+    assert np.any(_DISPLACED_SILICON_STEPS[1]["positions_bohr"][0] != 0.0)
+    _assert_displaced_silicon_parity(recorded)
+
+    # Dropping off-diagonal shear fails even with exact diagonal stress and pressure.
+    dropped_shear = (
+        {**recorded[0], "stress_ha_bohr3": np.diag(np.diag(recorded[0]["stress_ha_bohr3"]))},
+        recorded[1],
+    )
+    with pytest.raises(AssertionError):
+        _assert_displaced_silicon_parity(dropped_shear)
+
+    # Reversing atomic force sign fails on the recorded arrays.
+    reversed_force = (
+        {**recorded[0], "forces_ha_bohr": -recorded[0]["forces_ha_bohr"]},
+        recorded[1],
+    )
+    with pytest.raises(AssertionError):
+        _assert_displaced_silicon_parity(reversed_force)
+
+
+@pytest.mark.data
+def test_displaced_silicon_qe_relax_steps_match_forces_and_shear_stress():
+    upf_path = oncv.silicon_oncv_upf_path()
+    upf_bytes = upf_path.read_bytes()
+    assert sha256(upf_bytes).hexdigest() == UPF_SHA256
+    assert md5(upf_bytes).hexdigest() == oncv.UPF_MD5
+
+    pseudopotential = read_upf(upf_path)
+    assert _pseudopotential_fingerprint(pseudopotential) == oncv.UPF_FINGERPRINT
+
+    kpoint_mesh = GammaCenteredGrid((2, 2, 2))
+    xc_functional = ProductionPBEExchangeCorrelation()
+    scf_config = PeriodicSCFConfig(
+        max_iterations=20,
+        density_tolerance=1.0e-5,
+        energy_tolerance=1.0e-6,
+        orbital_tolerance=1.0e-5,
+        mixing_beta=0.65,
+        mixer="diis",
+        adaptive_eigensolver_tolerance=True,
+        davidson=PeriodicDavidsonConfig(tolerance=1.0e-5, max_iterations=38),
+    )
+
+    measured_steps = []
+    for reference in _DISPLACED_SILICON_STEPS:
+        system = PeriodicDFTSystem(
+            _DISPLACED_SILICON_CELL_BOHR,
+            (24, 24, 24),
+            reference["positions_bohr"],
+            pseudopotential,
+            electron_count=8,
+        )
+        scf = run_periodic_scf(
+            system,
+            cutoff_hartree=10.0,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=4,
+            config=scf_config,
+            xc_functional=xc_functional,
+        )
+
+        # Verify weighted plane-wave basis counts match the expanded 2^3 QE mesh.
+        total_weight = sum(kp.integration_weight for kp in scf.kpoints)
+        assert total_weight == pytest.approx(1.0, abs=1.0e-12)
+        weighted_npw: list[int] = []
+        for kp in scf.kpoints:
+            multiplicity = round(kp.integration_weight * 8.0)
+            assert abs(kp.integration_weight * 8.0 - multiplicity) <= 1.0e-12
+            assert multiplicity >= 1
+            weighted_npw.extend([kp.basis.active_count] * multiplicity)
+        assert tuple(sorted(weighted_npw)) == _DISPLACED_SILICON_WEIGHTED_NPW
+
+        # Check SCF and per-k-point convergence with the same residual limits as NLCC Si.
+        assert scf.converged is True
+        assert scf.status == "converged"
+        assert all(kp.eigen.converged for kp in scf.kpoints)
+        max_orbital_residual = max(
+            float(np.max(np.asarray(kp.eigen.residuals, dtype=np.float64))) for kp in scf.kpoints
+        )
+        assert scf.density_residual < 1.0e-5
+        assert max_orbital_residual < 1.0e-5
+        assert scf.energy_delta is not None and abs(scf.energy_delta) < 1.0e-6
+        assert abs(scf.electron_count - 8.0) < 1.0e-4
+
+        force_result = periodic_scf_forces(system, scf)
+        stress_result = periodic_analytic_stress(
+            system,
+            cutoff_hartree=10.0,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=4,
+            config=PeriodicStressConfig(mode="symmetric"),
+            scf_config=scf_config,
+            xc_functional=xc_functional,
+            base_result=scf,
+        )
+        assert stress_result.method == "analytic"
+        assert stress_result.config.mode == "symmetric"
+        assert stress_result.scf_evaluations == 0
+
+        measured_steps.append(
+            {
+                "total_energy_ha": float(scf.total_energy),
+                "forces_ha_bohr": np.asarray(force_result.forces, dtype=np.float64),
+                "stress_ha_bohr3": np.asarray(stress_result.stress, dtype=np.float64),
+            }
+        )
+
+    _assert_displaced_silicon_parity((measured_steps[0], measured_steps[1]))
