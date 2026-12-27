@@ -19,6 +19,7 @@ from mlx_atomistic.displacement import (
     TracerWindowFit,
     collective_charge_mean_squared_displacement,
     fit_tracer_msd_window,
+    msd_log_slope,
     multi_origin_tracer_mean_squared_displacement,
     tracer_mean_squared_displacement,
 )
@@ -946,6 +947,84 @@ def test_window_fit_weights_do_not_change_a_line_and_are_checked(monkeypatch):
         assert peak <= requests[-1] + 8_192
     # The weights of the window and of its halves.
     assert len(requests) == 2 and requests[1] - requests[0] == 16 * grid.size
+
+
+def test_log_slope_is_the_exponent_of_a_power_law():
+    times = np.array([0.0, 0.5, 1.0, 2.0, 5.0, 9.0, 20.0])
+    for exponent in (0.0, 1.0, 2.0, 0.6):
+        values = np.where(times > 0.0, 3.7 * times**exponent, 0.0)
+        found = msd_log_slope(times, values, time_window=(0.5, 9.0))
+        assert found == pytest.approx(exponent, abs=1e-14)
+    assert msd_log_slope(times, np.full(7, 0.3), time_window=(1.0, 20.0)) == 0.0
+    # An offset lowers the exponent of a diffusive curve, most of all at short times.
+    offset = 4.0 + 2.0 * times
+    early, late = (
+        msd_log_slope(times, offset, time_window=window) for window in ((0.5, 2.0), (5.0, 20.0))
+    )
+    assert 0.2 < early < 0.5 < 0.7 < late < 0.9
+
+
+def test_log_slope_matches_a_regression_in_any_order_and_unit():
+    times = np.array([0.0, 0.4, 1.0, 1.7, 3.0, 8.0, 12.0, 30.0])
+    values = np.array([0.0, 0.9, 1.2, 2.5, 2.4, 9.0, 11.0, 80.0])
+    inside = slice(2, 7)
+    rows = np.column_stack([np.ones(5), np.log(times[inside])])
+    expected = np.linalg.lstsq(rows, np.log(values[inside]), rcond=None)[0][1]
+    found = msd_log_slope(times, values, time_window=(1.0, 12.0))
+    assert isinstance(found, float)
+    assert found == pytest.approx(expected, rel=1e-13)
+    order = np.array([6, 0, 3, 7, 1, 5, 2, 4])
+    assert msd_log_slope(times[order], values[order], time_window=(1.0, 12.0)) == found
+    assert msd_log_slope(times.tolist(), values.tolist(), time_window=(1.0, 12.0)) == found
+    for time_unit, area_unit in ((1e-12, 1e-16), (1e9, 1e200)):
+        converted = msd_log_slope(
+            time_unit * times, area_unit * values, time_window=(0.9 * time_unit, 13.0 * time_unit)
+        )
+        assert converted == pytest.approx(found, rel=1e-12)
+    # Close times keep the digits of their differences.
+    close = 1.0 + np.arange(4.0) * 2.0**-40
+    assert msd_log_slope(close, close**2, time_window=(1.0, 2.0)) == pytest.approx(2.0, rel=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("times", "values", "error", "message"),
+    [
+        ([1.0, 2.0], [1.0, 2.0], ValueError, "at least 3"),
+        ([1.0, 2.0, 2.0, 3.0], [1.0, 2.0, 2.0, 3.0], ValueError, "distinct"),
+        ([1.0, 2.0, 3.0], [1.0, 0.0, 3.0], ValueError, "positive throughout"),
+        ([0.5, 1.0, 2.0, 3.0], [-0.1, 1.0, 2.0, 3.0], ValueError, "nonnegative"),
+        ([-1.0, 1.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0], ValueError, "nonnegative"),
+        ([1.0, 2.0, np.inf], [1.0, 2.0, 3.0], ValueError, "finite"),
+        ([1.0, 2.0, 3.0], [1.0, np.nan, 3.0], ValueError, "finite"),
+        ([1.0, 2.0, 3.0], [1.0, 2.0], ValueError, "same length"),
+        ([[1.0, 2.0, 3.0]], [[1.0, 2.0, 3.0]], ValueError, "one-dimensional"),
+        ([1.0, 2.0, 3.0], [True, 2.0, 3.0], TypeError, "real numbers"),
+        ([1.0, 2.0, 3.0], [1e-320, 1.0, 1e300], ValueError, "float64"),
+    ],
+)
+def test_log_slope_refuses_unsuitable_curves(times, values, error, message):
+    with pytest.raises(error, match=message):
+        msd_log_slope(times, values, time_window=(1.0, 3.0))
+
+
+def test_log_slope_requests_memory_once_and_first(monkeypatch):
+    requests: list[int] = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    grid = np.arange(4000.0)[::-1]
+    tracemalloc.start()
+    msd_log_slope(grid, grid, time_window=(1.0, 4000.0))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(requests) == 1
+    assert 48 * grid.size < peak <= requests[0]
+    requests = _deny_memory(monkeypatch)
+    for size in (_LONG, 2 * _LONG):
+        curve = np.broadcast_to(np.float32(1.0), (size,))
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            msd_log_slope(curve, curve, time_window=(1.0, 4.0))
+    assert requests[1] - requests[0] == 80 * _LONG
 
 
 def _direct_collective_charge_msd(

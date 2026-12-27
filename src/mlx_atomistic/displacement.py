@@ -905,6 +905,78 @@ def fit_tracer_msd_window(
     )
 
 
+def msd_log_slope(
+    lag_times: Sequence[float] | np.ndarray,
+    mean_squared: Sequence[float] | np.ndarray,
+    *,
+    time_window: tuple[float, float],
+) -> float:
+    """Return the slope of ``log(mean_squared)`` against ``log(lag_time)`` in one interval.
+
+    The slope is the exponent of a power law. It is 0 for a plateau, 1 for a curve
+    proportional to the time and 2 for ballistic motion. Points in the interval
+    count equally on both logarithmic axes, and the units do not matter.
+
+    Use a tracer curve or the total or self curve of a charge displacement. The
+    distinct part can be negative and has no such exponent.
+
+    A constant offset lowers the slope. For ``6 D t + b`` with a vibrational part
+    ``b`` it is about ``6 D t / (6 D t + b)``, which approaches 1 only slowly. The
+    value describes this interval alone. A slope near 1 does not establish
+    diffusion at other times, and it is not a diffusion coefficient. Compare
+    several intervals.
+
+    Args:
+        lag_times: Distinct nonnegative lag times in any order.
+        mean_squared: Mean squared displacement at each lag time. It must be
+            positive inside the interval and may be zero outside, as at lag zero.
+        time_window: Finite positive ``(start_time, end_time)`` with
+            ``start_time < end_time``, which holds at least 3 of the lag times.
+
+    Returns:
+        Dimensionless slope of an unweighted straight-line fit.
+
+    Raises:
+        TypeError: If an input does not contain real numbers.
+        ValueError: If the shapes differ or are not one-dimensional, a value is not
+            finite, a lag time is negative or repeated, a mean squared displacement
+            is negative or is zero inside the interval, the interval holds fewer
+            than 3 lag times, or the fit exceeds the range of float64.
+        MemoryError: If shared compute admission refuses the scratch workspace.
+    """
+
+    start, end = _parse_time_window(time_window)
+    n_lags = _inspect_real_sequence(lag_times, name="lag_times")
+    if _inspect_real_sequence(mean_squared, name="mean_squared") != n_lags:
+        raise ValueError("lag_times and mean_squared must have the same length")
+    # Both inputs, the order and the sorted times, then the logarithms and their fit.
+    _admission.admit(additional_bytes=80 * n_lags + 65_536)
+    times = _materialize_real_sequence(lag_times, name="lag_times")
+    order = np.argsort(times, kind="mergesort")
+    times = times[order]
+    if times[0] < 0.0:
+        raise ValueError("lag_times must be nonnegative")
+    if np.any(times[1:] == times[:-1]):
+        raise ValueError("lag_times must be distinct")
+    first = int(np.searchsorted(times, start, side="left"))
+    stop = int(np.searchsorted(times, end, side="right"))
+    if stop - first < 3:
+        raise ValueError("time_window must select at least 3 distinct lag times")
+    times = times[first:stop]
+    values = _materialize_real_sequence(mean_squared, name="mean_squared")
+    if np.min(values) < 0.0:
+        raise ValueError("mean_squared must be nonnegative")
+    values = values[order[first:stop]]
+    if np.min(values) <= 0.0:
+        raise ValueError("mean_squared must be positive throughout time_window")
+    # Logarithms of the ratio to the smallest value, which stay exact for close values.
+    with np.errstate(over="ignore"):
+        log_times = np.log1p((times - times[0]) / times[0])
+        lowest = np.min(values)
+        log_values = np.log1p((values - lowest) / lowest)
+    return _fit_line(log_values, _line_basis(log_times, "uniform"))[1]
+
+
 def fit_collective_conductivity_window(
     replicas: Sequence[CollectiveChargeDisplacement],
     *,
@@ -1851,7 +1923,7 @@ def _weight_bytes(n_lags: int, weighting: str) -> int:
 
 
 def _line_basis(t: np.ndarray, weighting: str) -> _LineBasis:
-    """Prepare fits on ascending positive times ``t`` for any number of curves."""
+    """Prepare fits at ascending points ``t``, which are positive for inverse weights."""
 
     shares = None
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -1972,6 +2044,7 @@ __all__ = [
     "collective_charge_mean_squared_displacement",
     "fit_collective_conductivity_window",
     "fit_tracer_msd_window",
+    "msd_log_slope",
     "multi_origin_tracer_mean_squared_displacement",
     "tracer_mean_squared_displacement",
 ]
