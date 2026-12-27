@@ -20,8 +20,8 @@ _PW92_UNPOLARIZED = (0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
 _PW92_POLARIZED = (0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
 _PW92_SPIN_STIFFNESS = (0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 _SPIN_INTERPOLATION_SECOND_DERIVATIVE = (8.0 / 9.0) / (2.0 ** (4.0 / 3.0) - 2.0)
-_POLARIZATION_EDGE = 1.0e-5
 _FLOAT32_SPIN_DENSITY_FLOOR = 1.0e-7
+_PRODUCTION_SPIN_PBE_CONTRACT_ID = "production-spin-pbe-v2"
 
 
 @dataclass(frozen=True)
@@ -77,23 +77,27 @@ def _pw92_energy(
 
 def _pw92_spin_correlation_per_particle(
     density: mx.array,
+    up_fraction: mx.array,
+    down_fraction: mx.array,
     polarization: mx.array,
 ) -> mx.array:
     rs = (3.0 / (4.0 * pi * density)) ** (1.0 / 3.0)
     unpolarized = _pw92_energy(rs, _PW92_UNPOLARIZED)
     polarized = _pw92_energy(rs, _PW92_POLARIZED)
     stiffness = -_pw92_energy(rs, _PW92_SPIN_STIFFNESS)
-    zeta4 = polarization**4
+    zeta2 = polarization * polarization
+    zeta4 = zeta2 * zeta2
+    one_minus_zeta4 = up_fraction * down_fraction * (1.0 + zeta2)
     interpolation = (
-        (1.0 + polarization) ** (4.0 / 3.0)
-        + (1.0 - polarization) ** (4.0 / 3.0)
+        up_fraction ** (4.0 / 3.0)
+        + down_fraction ** (4.0 / 3.0)
         - 2.0
     ) / (2.0 ** (4.0 / 3.0) - 2.0)
     return (
         unpolarized
         + stiffness
         * interpolation
-        * (1.0 - zeta4)
+        * one_minus_zeta4
         / _SPIN_INTERPOLATION_SECOND_DERIVATIVE
         + (polarized - unpolarized) * interpolation * zeta4
     )
@@ -135,21 +139,21 @@ def _spin_pbe_energy_density(
     )
 
     density = up + down
-    # Keep the float32 automatic-differentiation graph away from the singular
-    # derivative of (1 - |zeta|) ** (2 / 3) at complete polarization. This
-    # affects only numerically empty minority channels, not their total charge.
-    polarization = mx.clip(
-        (up - down) / density,
-        -1.0 + _POLARIZATION_EDGE,
-        1.0 - _POLARIZATION_EDGE,
-    )
+    # Evaluate 1 + zeta = 2 n_up / n and 1 - zeta = 2 n_down / n directly from
+    # the floored channels so a positive dilute minority channel retains its
+    # full precision and derivative without a second polarization clip.
+    up_fraction = 2.0 * up / density
+    down_fraction = 2.0 * down / density
+    polarization = (up - down) / density
     phi = 0.5 * (
-        (1.0 + polarization) ** (2.0 / 3.0)
-        + (1.0 - polarization) ** (2.0 / 3.0)
+        up_fraction ** (2.0 / 3.0)
+        + down_fraction ** (2.0 / 3.0)
     )
     phi3 = phi**3
     uniform_correlation = _pw92_spin_correlation_per_particle(
         density,
+        up_fraction,
+        down_fraction,
         polarization,
     )
     total_gradient = up_gradient + down_gradient

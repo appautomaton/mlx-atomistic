@@ -534,6 +534,7 @@ def _periodic_scf_calculation_contract(
 ) -> dict[str, object]:
     from mlx_atomistic.dft._periodic_scf_engine import _default_periodic_band_count
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+    from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 
     scf_config = PeriodicSCFConfig() if config is None else config
     if allow_in_process_nlcc:
@@ -561,7 +562,7 @@ def _periodic_scf_calculation_contract(
         raise ValueError(msg)
     mesh_payload = kpoint_mesh.to_dict()
     xc_identifier = (
-        "production-spin-pbe-v1"
+        _PRODUCTION_SPIN_PBE_CONTRACT_ID
         if scf_config.spin is not None
         else "production-pbe-v1"
     )
