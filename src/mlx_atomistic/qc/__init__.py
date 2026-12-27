@@ -367,6 +367,7 @@ if TYPE_CHECKING:
         project_cis_amplitudes_across_geometries,
         resolve_tracked_root,
     )
+    from mlx_atomistic.qc.torsion import rotate_to_dihedral
     from mlx_atomistic.qc.uhf import UHFBackend, UHFConfig, UHFResult, run_ri_uhf, run_uhf
     from mlx_atomistic.qc.ump2 import (
         RIUMP2Backend,
@@ -837,6 +838,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ri_uks_gradient": ("mlx_atomistic.qc.mol_ks_grad", "ri_uks_gradient"),
     "ri_ump2_gradient": ("mlx_atomistic.qc.grad", "ri_ump2_gradient"),
     "rotate_rohf_orbitals": ("mlx_atomistic.qc.stability", "rotate_rohf_orbitals"),
+    "rotate_to_dihedral": ("mlx_atomistic.qc.torsion", "rotate_to_dihedral"),
     "rotate_uhf_orbitals": ("mlx_atomistic.qc.stability", "rotate_uhf_orbitals"),
     "run_polarizable_ri_rhf": (
         "mlx_atomistic.qc.polarizable_embedding",
@@ -1186,6 +1188,7 @@ __all__ = [
     "ri_uks_gradient",
     "ri_ump2_gradient",
     "rotate_rohf_orbitals",
+    "rotate_to_dihedral",
     "rotate_uhf_orbitals",
     "run_polarizable_ri_rhf",
     "run_rhf",
