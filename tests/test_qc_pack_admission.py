@@ -23,7 +23,9 @@ class _Buf:
 
 
 def _ri(n_ao: int = 5, n_aux: int = 8, n_electrons: int = 4) -> qc.RIIntegrals:
-    raw = 0.05 * np.random.default_rng(7).standard_normal((n_aux, n_ao, n_ao))
+    # Keep the repulsion small next to the orbital gap for any n_aux, so that SCF converges.
+    scale = 0.05 * np.sqrt(8 / n_aux)
+    raw = scale * np.random.default_rng(7).standard_normal((n_aux, n_ao, n_ao))
     b_sym = np.ascontiguousarray(0.5 * (raw + raw.transpose(0, 2, 1)), dtype=np.float64)
     return qc.RIIntegrals(
         np.eye(n_ao), np.diag(np.linspace(-1.5, 1.2, n_ao)), np.zeros((n_ao, n_ao)),
@@ -188,6 +190,7 @@ def test_auto_ozaki_refuses_without_silent_cpu_shift(monkeypatch):
 def test_multislab_ozaki_fallback_charges_workspace_once(monkeypatch, calls):
     ri_ms = _ri(n_ao=2, n_aux=SLAB_K + 64, n_electrons=2)
     rhf_ms = qc.run_rhf(ri_ms, config=qc.RHFConfig(backend="cpu"))
+    assert rhf_ms.converged
     calls.clear()
     patch = monkeypatch.setattr
     patch(mp2, "ensure_ozaki_available", lambda workspace: _HOST)
