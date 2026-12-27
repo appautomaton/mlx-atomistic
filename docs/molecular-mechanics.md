@@ -136,6 +136,12 @@ convention, such as `HN` and `H`, is accepted with a warning, and the topology
 name is kept. Two residues with identical atom names cannot be told apart this
 way, so check their order in the source files.
 
+Force-field files may list types that the system does not use, such as GROMACS
+virtual sites and massless types. The import fails only when an atom uses one.
+A type with zero LJ well depth may have zero size, as for polar hydrogens in
+AMBER. A PSF with the `CHEQ` flag is read as a fixed-charge topology when its
+electronegativity column is zero. Drude PSF files are refused.
+
 A CHARMM improper is supported in its harmonic form, with multiplicity 0. The
 import fails when the topology uses an improper with another multiplicity.
 

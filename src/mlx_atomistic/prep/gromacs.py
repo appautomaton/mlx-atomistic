@@ -59,6 +59,8 @@ GROMACS_VIRTUAL_SITE_MARKERS = frozenset(
     {"DUM", "DUMMY", "EP", "LP", "LP1", "LP2", "M", "MW", "VS"}
 )
 _DIRECTIVE_HEADER_RE = re.compile(r"\[\s*([A-Za-z0-9_]+)\s*\]")
+# Atom, shell, and the two spellings of a virtual site. Only atoms can be imported.
+_GROMACS_PARTICLE_TYPES = frozenset({"A", "S", "V", "D"})
 _INTEGER_TOKEN_RE = re.compile(r"[+-]?\d+")
 _GROMACS_CPP_DIRECTIVES = frozenset(
     {"include", "define", "undef", "ifdef", "ifndef", "if", "elif", "else", "endif"}
@@ -82,6 +84,7 @@ class GromacsAtomType:
     sigma: float
     epsilon: float
     atomic_number: int | None = None
+    particle_type: str = "A"
 
 
 @dataclass(frozen=True)
@@ -845,12 +848,12 @@ def _parse_gromacs_atomtypes(
                 section=section.name,
             )
         atom_type = fields[0]
-        ptype = fields[-3].upper()
-        if ptype != "A":
+        particle_type = fields[-3].upper()
+        if particle_type not in _GROMACS_PARTICLE_TYPES:
             raise _gromacs_top_error(
-                code=f"gromacs_particle_type_{ptype.lower()}",
-                legacy_blocker=f"unsupported_terms:gromacs_particle_type_{ptype.lower()}",
-                detail=f"unsupported particle type {ptype!r} for atomtype {atom_type!r}",
+                code="gromacs_malformed_atomtypes",
+                legacy_blocker="unsupported_terms:gromacs_malformed_atomtypes",
+                detail=f"unknown particle type {particle_type!r} for atomtype {atom_type!r}",
                 path=path,
                 line_number=line_number,
                 section=section.name,
@@ -932,9 +935,11 @@ def _parse_gromacs_atomtypes(
             name=atom_type,
             mass=mass,
             charge=charge,
-            sigma=sigma,
+            # A type without a well has no LJ interaction, so its zero size is stored as 1 A.
+            sigma=sigma if sigma > 0.0 else 1.0,
             epsilon=epsilon,
             atomic_number=atomic_number,
+            particle_type=particle_type,
         )
     return atomtypes
 
@@ -1025,6 +1030,16 @@ def _parse_gromacs_atoms(
                 section=section.name,
             )
         type_record = atomtypes[atom_type]
+        if type_record.particle_type != "A":
+            particle_type = type_record.particle_type
+            raise _gromacs_top_error(
+                code=f"gromacs_particle_type_{particle_type.lower()}",
+                legacy_blocker=f"unsupported_terms:gromacs_particle_type_{particle_type.lower()}",
+                detail=f"unsupported particle type {particle_type!r} for atomtype {atom_type!r}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         index = (
             _gromacs_int(
                 fields[0],
@@ -1639,7 +1654,7 @@ def _validate_gromacs_molecule_type(
                 line_number=atom.line_number or molecule.header_line,
                 section="atoms",
             )
-        if atom.atom_type.upper() in GROMACS_VIRTUAL_SITE_MARKERS or atomtype.mass <= 0.0:
+        if atom.atom_type.upper() in GROMACS_VIRTUAL_SITE_MARKERS:
             raise _gromacs_top_error(
                 code="gromacs_virtual_sites",
                 legacy_blocker="unsupported_terms:gromacs_virtual_sites",
@@ -2195,10 +2210,13 @@ def _validate_gromacs_nonbonded_values(
         line_number=line_number,
         section=section,
     )
-    if mass <= 0.0 or sigma <= 0.0 or epsilon < 0.0:
+    if mass < 0.0 or epsilon < 0.0 or sigma < 0.0 or (sigma == 0.0 and epsilon > 0.0):
         raise _gromacs_top_error(
             legacy_blocker=blocker,
-            detail="atomtype requires positive mass, positive sigma, and non-negative epsilon",
+            detail=(
+                "atomtype requires non-negative mass and epsilon, and positive sigma "
+                "unless epsilon is zero"
+            ),
             path=path,
             line_number=line_number,
             section=section,

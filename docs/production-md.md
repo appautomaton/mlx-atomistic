@@ -240,6 +240,15 @@ its own source tree. Keep that checkout intact while the session is active.
   `CRescaleBarostat(...)`), and steered MD (`Simulation.steered(...)`) with
   explicit invalidation on `set_temperature`, `set_cell`, `set_force_terms`,
   and `minimize`.
+- Steering without `reference_indices` pulls toward an absolute position.
+  The live state and checkpoints then keep continuous coordinates, because
+  wrapping the ligand would change its projection by a cell vector and add false
+  work. Sampled frames and exports still follow `wrap_positions`, so resume from
+  a checkpoint and not from a frame. Steering relative to a reference group wraps
+  all coordinates as usual.
+- Checkpoints of absolute steering from earlier versions hold wrapped
+  coordinates. They resume, but the crossings and false work before the save
+  cannot be reconstructed. Repeat such a run if the ligand crossed a cell face.
 
 For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
 or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the

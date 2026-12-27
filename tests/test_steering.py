@@ -4,7 +4,12 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.core import Cell
+from mlx_atomistic.lj import LennardJonesPotential
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig
+from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.simulation import Simulation
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
 from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
 
@@ -278,3 +283,123 @@ def test_steered_nvt_rejects_virtual_sites():
             force_terms=_ZeroForce(),
             config=SimulationConfig(steps=1, virtual_sites=sites),
         )
+
+
+SIDE = 12.0
+# The first two atoms are a rigid ligand. The other atoms interact with it across the x face.
+CROSSING = np.array(
+    [[11.0, 5.0, 5.0], [11.0, 6.1, 5.0], [0.9, 6.0, 6.2], [2.0, 4.2, 4.1], [9.5, 7.0, 7.0]],
+    dtype=np.float32,
+)
+
+
+def _pulled(shift, matrix=None, **kwargs):
+    """Pull the ligand 2 units along x, starting ``shift`` away from the cell face."""
+
+    cell = Cell.cubic(SIDE) if matrix is None else Cell(matrix)
+    positions = CROSSING + np.array([shift, 0.0, 0.0], dtype=np.float32)
+    return dict(
+        positions=np.asarray(cell.wrap(mx.array(positions))),
+        velocities=np.zeros_like(positions),
+        masses=np.full(5, 2.0, dtype=np.float32),
+        ligand_indices=[0, 1],
+        direction=[1.0, 0.0, 0.0],
+        target_start=11.0 + shift,
+        target_velocity=2.0,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.5),
+        constraints=DistanceConstraints([(0, 1)], distances=1.1),
+        thermostat=LangevinThermostat(temperature=0.1, friction=0.5, seed=11),
+        **kwargs,
+    )
+
+
+def _run_pulled(arguments, **settings):
+    config = SimulationConfig(
+        dt=2e-3, steps=500, sample_interval=50, diagnostic_interval=50, **settings
+    )
+    return simulate_steered_nvt(k=50.0, config=config, **arguments)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [None, np.array([[12.0, 0, 0], [3.0, 11.0, 0], [-2.0, 1.0, 12.0]], dtype=np.float32)],
+    ids=["cubic", "triclinic"],
+)
+def test_absolute_steering_does_the_same_work_across_a_cell_face(matrix):
+    crossing = _run_pulled(_pulled(0.0, matrix))
+    # The same system moved back by 5 units never crosses the face.
+    interior = _run_pulled(_pulled(-5.0, matrix))
+    assert np.asarray(crossing.sampled_cv)[-1] > 12.5
+    np.testing.assert_allclose(
+        crossing.sampled_cv, np.asarray(interior.sampled_cv) + 5.0, atol=2e-3
+    )
+    np.testing.assert_allclose(crossing.sampled_work, interior.sampled_work, atol=2e-2)
+    np.testing.assert_allclose(crossing.total_energy, interior.total_energy, atol=2e-2)
+    assert float(mx.max(crossing.constraint_max_error)) < 1e-4
+
+
+def test_absolute_steering_wraps_frames_but_not_the_state_to_continue_from():
+    wrapped = _run_pulled(_pulled(0.7))
+    continuous = _run_pulled(_pulled(0.7), wrap_positions=False)
+    # The integrated trajectory does not depend on how frames are reported.
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            getattr(wrapped.final_state, name), getattr(continuous.final_state, name)
+        )
+    np.testing.assert_array_equal(wrapped.sampled_work, continuous.sampled_work)
+    np.testing.assert_array_equal(wrapped.sampled_cv, continuous.sampled_cv)
+    assert np.asarray(wrapped.final_state.positions)[0, 0] > SIDE
+
+    frames, path = (np.asarray(run.sampled_positions) for run in (wrapped, continuous))
+    assert frames.min() >= 0.0 and frames.max() <= SIDE
+    np.testing.assert_array_equal(path[-1], continuous.final_state.positions)
+    np.testing.assert_allclose(frames - path, SIDE * np.round((frames - path) / SIDE), atol=2e-6)
+
+
+def test_relative_steering_still_wraps_and_uses_the_nearest_image():
+    arguments = _pulled(0.7, reference_indices=[4])
+    arguments["masses"][4] = 500.0
+    arguments["target_start"] = 1.5
+    result = _run_pulled(arguments)
+    positions = np.asarray(result.sampled_positions)
+    assert positions.min() >= 0.0 and positions.max() <= SIDE
+    assert np.ptp(positions[:, 0, 0]) > 10.0
+    np.testing.assert_allclose(result.sampled_cv, result.sampled_target, atol=0.6)
+
+
+def test_steered_session_keeps_its_image_through_segments_minimization_and_restart():
+    events = []
+    arguments = _pulled(0.7, bias_k=50.0, dt=2e-3, sample_interval=50, sinks=[events.append])
+    session = Simulation.steered(**arguments)
+    session.run(300)
+    assert np.asarray(session.state.positions)[0, 0] > SIDE
+    single = _run_pulled(_pulled(0.7))
+    session.run(200)
+    np.testing.assert_allclose(session.state.positions, single.final_state.positions, atol=1e-4)
+    assert session.summary()["steering"]["accumulated_work"] == pytest.approx(
+        float(single.sampled_work[-1]), abs=1e-3
+    )
+
+    # Streamed frames are wrapped like retained ones.
+    frames = [event.state.positions for event in events if event.event_type == "sample"]
+    np.testing.assert_allclose(np.stack(frames), single.sampled_positions, atol=1e-4)
+
+    checkpoint = session.checkpoint()
+    restored = Simulation.from_checkpoint(
+        checkpoint,
+        force_terms=arguments["force_terms"],
+        constraints=arguments["constraints"],
+        neighbor_manager=NeighborListManager(arguments["cell"], cutoff=3.0, skin=0.5),
+    )
+    np.testing.assert_array_equal(restored.state.positions, checkpoint.positions)
+
+    minimized = session.minimize(max_steps=3)
+    assert np.asarray(minimized.positions)[:, 0].max() <= SIDE
+    assert np.asarray(session.state.positions)[0, 0] > SIDE
+    for resumed in (session, restored):
+        work = resumed.summary()["steering"]["accumulated_work"]
+        resumed.run(10)
+        # A lost image would add about 50 * 12 * 2 * 0.02 = 24.
+        assert resumed.summary()["steering"]["accumulated_work"] == pytest.approx(work, abs=1.0)
