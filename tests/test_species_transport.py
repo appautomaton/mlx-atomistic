@@ -376,6 +376,92 @@ def test_fit_splits_the_conductivity_and_keeps_correlated_errors_together():
     assert single.distinct_standard_errors is None
 
 
+@pytest.mark.parametrize(
+    ("weighting", "power"), [("uniform", 0.0), ("inverse_time", 1.0)], ids=["uniform", "1/t"]
+)
+def test_every_part_of_a_fit_has_the_same_weights(weighting, power):
+    lags = np.array([5, 1, 9, 2, 7, 3])
+    records = [
+        collective_charge_mean_squared_displacement(
+            _walk(seed=seed),
+            charges=_CHARGES,
+            particles=_PARTICLES,
+            species=_SPECIES,
+            frame_interval=0.5,
+            lags=lags,
+            cell=None,
+        )
+        for seed in (3, 4)
+    ]
+    options = {
+        "time_window": (0.5, 4.5),
+        "volume_angstrom3": 1000.0,
+        "temperature_k": 300.0,
+        "reference_frame": "host",
+    }
+    fit = fit_collective_conductivity_window(records, weighting=weighting, **options)
+    assert fit.weighting == weighting
+    times = np.sort(0.5 * lags)
+    order = np.argsort(lags)
+
+    def line(curve: np.ndarray, points: slice = slice(None)) -> np.ndarray:
+        """Return the intercept, and the slope in S/m, with rows times ``t**(-power / 2)``."""
+
+        root = times[points] ** (-0.5 * power)
+        rows = np.column_stack([root, root * times[points]])
+        solution = np.linalg.lstsq(rows, root * curve[order][points], rcond=None)[0]
+        return solution * [1.0, _SCALE]
+
+    parts = fit.species
+    for idx, record in enumerate(records):
+        for curve, slopes, intercepts in (
+            (record.total_mean_squared, fit.apparent_conductivities, fit.total_intercepts),
+            (record.self_mean_squared, fit.self_conductivities, fit.self_intercepts),
+            (record.cross_mean_squared, fit.distinct_conductivities, fit.distinct_intercepts),
+        ):
+            np.testing.assert_allclose([intercepts[idx], slopes[idx]], line(curve), rtol=1e-10)
+        total = record.total_mean_squared
+        assert fit.early_apparent_conductivities[idx] == pytest.approx(line(total, slice(0, 3))[1])
+        assert fit.late_apparent_conductivities[idx] == pytest.approx(line(total, slice(3, 6))[1])
+        for a, b in itertools.product(range(2), repeat=2):
+            np.testing.assert_allclose(
+                [parts.total_intercepts[idx, a, b], parts.total_conductivities[idx, a, b]],
+                line(record.species.moment_products[:, a, b]),
+                rtol=1e-10,
+            )
+    # The parts still add up to the aggregate, with the sign of the unlike term.
+    np.testing.assert_allclose(
+        fit.self_conductivities + fit.distinct_conductivities,
+        fit.apparent_conductivities,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        parts.total_conductivities.sum(axis=(1, 2)), fit.apparent_conductivities, rtol=1e-11
+    )
+    np.testing.assert_allclose(
+        parts.self_conductivities.sum(axis=1), fit.self_conductivities, rtol=1e-11
+    )
+    default = fit_collective_conductivity_window(records, **options)
+    assert default.weighting == "uniform"
+    same = np.array_equal(default.apparent_conductivities, fit.apparent_conductivities)
+    assert same == (weighting == "uniform")
+
+
+def test_weights_of_a_fit_are_checked_and_requested_once(monkeypatch):
+    replica = _replica(0.1)
+    for weighting, error in (("inverse", ValueError), (2.0, TypeError)):
+        with pytest.raises(error, match="weighting"):
+            fit_collective_conductivity_window(
+                [replica], reference_frame="mass center", weighting=weighting, **_WINDOW
+            )
+    requests = _record_requests(monkeypatch)
+    for weighting in ("uniform", "inverse_time"):
+        fit_collective_conductivity_window(
+            [replica, replica], reference_frame="mass center", weighting=weighting, **_WINDOW
+        )
+    assert len(requests) == 2 and requests[1] - requests[0] == 16 * _TIMES.size
+
+
 def test_single_precision_records_without_known_frame_are_fitted():
     known = _replica(0.1, drift_correction="mean of 4 particles")
     parts = _replica(0.1).species

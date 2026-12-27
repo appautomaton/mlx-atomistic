@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 import weakref
 from collections.abc import Sequence
 
@@ -852,6 +853,92 @@ def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
     assert requests[0] >= 4 * 8 * _LONG
     assert requests[1] - requests[0] >= 4 * 8 * _LONG
     assert requests[2] > requests[0]
+
+
+def _weighted_line(times: np.ndarray, values: np.ndarray, power: float) -> np.ndarray:
+    """Solve for intercept and slope with every row multiplied by the root of ``t**-power``."""
+
+    root = times ** (-0.5 * power)
+    rows = np.column_stack([root, root * times])
+    return np.linalg.lstsq(rows, root * values, rcond=None)[0]
+
+
+def test_window_fit_weights_lag_times_as_stated():
+    # An irregular grid and two curves that are not straight lines.
+    times = np.array([1.0, 1.5, 2.5, 4.0, 7.0, 11.0, 16.0])
+    curves = [2.0 + 0.3 * times**1.6, 40.0 / (1.0 + times)]
+    order = np.array([3, 0, 6, 1, 5, 2, 4])
+    replicas = [_msd_curve(times, curves[0]), _msd_curve(times[order], curves[1][order])]
+    for weighting, power in (("uniform", 0.0), ("inverse_time", 1.0)):
+        fit = fit_tracer_msd_window(replicas, time_window=(1.0, 16.0), weighting=weighting)
+        assert fit.weighting == weighting
+        for idx, curve in enumerate(curves):
+            intercept, slope = _weighted_line(times, curve, power)
+            assert fit.apparent_diffusivities[idx] == pytest.approx(slope / 6.0, rel=1e-12)
+            assert fit.intercepts[idx] == pytest.approx(intercept, rel=1e-12)
+            for half, found in (
+                (slice(0, 3), fit.early_apparent_diffusivities),
+                (slice(3, 7), fit.late_apparent_diffusivities),
+            ):
+                slope = _weighted_line(times[half], curve[half], power)[1]
+                assert found[idx] == pytest.approx(slope / 6.0, rel=1e-12)
+            # Another power of the time would be clearly different.
+            for other in {0.0, 1.0, 2.0} - {power}:
+                changed = _weighted_line(times, curve, other)[1] / 6.0
+                assert abs(fit.apparent_diffusivities[idx] / changed - 1.0) > 0.02
+        # Replicas count equally, and one of them alone has no standard error.
+        assert fit.mean_apparent_diffusivity == pytest.approx(np.mean(fit.apparent_diffusivities))
+        single = fit_tracer_msd_window(replicas[:1], time_window=(1.0, 16.0), weighting=weighting)
+        assert single.standard_error is None
+        assert single.mean_apparent_diffusivity == fit.apparent_diffusivities[0]
+        # Units of time and length only convert the result.
+        converted = fit_tracer_msd_window(
+            [_msd_curve(1000.0 * times, 100.0 * curves[0])],
+            time_window=(1000.0, 16000.0),
+            weighting=weighting,
+        )
+        assert converted.mean_apparent_diffusivity == pytest.approx(
+            0.1 * fit.apparent_diffusivities[0], rel=1e-12
+        )
+    # Without the keyword the fit is the unweighted one.
+    default = fit_tracer_msd_window(replicas, time_window=(1.0, 16.0))
+    plain = fit_tracer_msd_window(replicas, time_window=(1.0, 16.0), weighting="uniform")
+    assert default.weighting == "uniform"
+    np.testing.assert_array_equal(default.apparent_diffusivities, plain.apparent_diffusivities)
+
+
+def test_window_fit_weights_do_not_change_a_line_and_are_checked(monkeypatch):
+    times = np.array([0.5, 1.0, 3.0, 8.0, 20.0])
+    line = [_msd_curve(times, 25.0 - 1.2 * times)]
+    fit = fit_tracer_msd_window(line, time_window=(0.5, 20.0), weighting="inverse_time")
+    np.testing.assert_allclose(fit.apparent_diffusivities, [-0.2], rtol=1e-12)
+    np.testing.assert_allclose(fit.intercepts, [25.0], rtol=1e-12)
+
+    for weighting in ("uniform", "inverse_time"):
+        with pytest.raises(ValueError, match="finite slope"):
+            fit_tracer_msd_window(
+                [_msd_curve(1e-200 * times, times)],
+                time_window=(5e-201, 2e-199),
+                weighting=weighting,
+            )
+    for weighting, error in (("1/t", ValueError), ("", ValueError), (None, TypeError)):
+        with pytest.raises(error, match="weighting"):
+            fit_tracer_msd_window(line, time_window=(0.5, 20.0), weighting=weighting)
+
+    requests: list[int] = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    grid = np.arange(1.0, 2001.0)
+    curve = [_msd_curve(grid[::-1], np.sqrt(grid[::-1]))]
+    for weighting in ("uniform", "inverse_time"):
+        tracemalloc.start()
+        fit_tracer_msd_window(curve, time_window=(1.0, 2000.0), weighting=weighting)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert peak <= requests[-1] + 8_192
+    # The weights of the window and of its halves.
+    assert len(requests) == 2 and requests[1] - requests[0] == 16 * grid.size
 
 
 def _direct_collective_charge_msd(
