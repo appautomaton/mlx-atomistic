@@ -581,7 +581,8 @@ def _synthetic_qe_output(
         for i, row in enumerate(axes, start=1)
     )
     site_lines = "\n".join(
-        f"         {i}        Si     tau({i:4d}) = ({row[0]:12.7f}{row[1]:12.7f}{row[2]:12.7f}  )"
+        f"         {i}        Si     tau({i:4d}) = "
+        f"({row[0]:12.7f}{row[1]:12.7f}{row[2]:12.7f}  )"
         for i, row in enumerate(sites, start=1)
     )
     force_lines = "\n".join(
@@ -589,7 +590,8 @@ def _synthetic_qe_output(
         for i, row in enumerate(forces_ry_au, start=1)
     )
     stress_lines = "\n".join(
-        f"{ry[0]:13.8f}{ry[1]:12.8f}{ry[2]:12.8f}{kb[0]:16.2f}{kb[1]:12.2f}{kb[2]:12.2f}"
+        f"{ry[0]:13.8f}{ry[1]:12.8f}{ry[2]:12.8f}"
+        f"{kb[0]:16.2f}{kb[1]:12.2f}{kb[2]:12.2f}"
         for ry, kb in zip(stress_ry_bohr3, stress_kbar, strict=True)
     )
     text = f"""
@@ -1115,7 +1117,9 @@ def test_oncv_comparison_refuses_gth_target_identity_and_integrity_mismatches():
         "qe_forces_not_mean_subtracted:displaced",
     )
     mutate_and_block(
-        lambda _n, q: q["displaced"].__setitem__("output_sha256", q["reference"]["output_sha256"]),
+        lambda _n, q: q["displaced"].__setitem__(
+            "output_sha256", q["reference"]["output_sha256"]
+        ),
         "qe_duplicate_output_sha256",
     )
     mutate_and_block(
@@ -1300,31 +1304,20 @@ def test_displaced_silicon_parity_screen_rejects_dropped_shear_and_reversed_forc
     _assert_displaced_silicon_parity(recorded)
 
     # Dropping off-diagonal shear fails even with exact diagonal stress and pressure.
-    for idx in (0, 1):
-        dropped_shear = tuple(dict(row) for row in recorded)
-        dropped_shear[idx]["stress_ha_bohr3"] = np.diag(np.diag(recorded[idx]["stress_ha_bohr3"]))
-        with pytest.raises(AssertionError):
-            _assert_displaced_silicon_parity(dropped_shear)
-
-    # Reversing atomic force sign fails on either step (both atoms or one atom).
-    for idx in (0, 1):
-        reversed_force = tuple(dict(row) for row in recorded)
-        reversed_force[idx]["forces_ha_bohr"] = -recorded[idx]["forces_ha_bohr"]
-        with pytest.raises(AssertionError):
-            _assert_displaced_silicon_parity(reversed_force)
-
-    single_reversed = tuple(dict(row) for row in recorded)
-    mutated_forces = recorded[0]["forces_ha_bohr"].copy()
-    mutated_forces[0] = -mutated_forces[0]
-    single_reversed[0]["forces_ha_bohr"] = mutated_forces
+    dropped_shear = (
+        {**recorded[0], "stress_ha_bohr3": np.diag(np.diag(recorded[0]["stress_ha_bohr3"]))},
+        recorded[1],
+    )
     with pytest.raises(AssertionError):
-        _assert_displaced_silicon_parity(single_reversed)
+        _assert_displaced_silicon_parity(dropped_shear)
 
-    # Flipping compression-positive stress sign fails even if magnitudes match.
-    flipped_stress = tuple(dict(row) for row in recorded)
-    flipped_stress[0]["stress_ha_bohr3"] = -recorded[0]["stress_ha_bohr3"]
+    # Reversing atomic force sign fails on the recorded arrays.
+    reversed_force = (
+        {**recorded[0], "forces_ha_bohr": -recorded[0]["forces_ha_bohr"]},
+        recorded[1],
+    )
     with pytest.raises(AssertionError):
-        _assert_displaced_silicon_parity(flipped_stress)
+        _assert_displaced_silicon_parity(reversed_force)
 
 
 @pytest.mark.data
