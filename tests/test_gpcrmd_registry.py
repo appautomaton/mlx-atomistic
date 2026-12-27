@@ -441,9 +441,10 @@ def _write_tiny_amber_restart(path: Path) -> None:
         9.0,
         0.0,
         0.0,
-        20.0,
-        20.0,
-        20.0,
+        # The default direct cutoff of 10 must be smaller than half of the box.
+        24.0,
+        24.0,
+        24.0,
     ]
     path.write_text(
         "tiny gpcrmd amber fixture\n   11\n"
@@ -1037,7 +1038,7 @@ def test_gpcrmd_import_exports_tiny_amber_fixture(tmp_path: Path):
     assert int(prepared.lipid_mask.sum()) == 2
     assert int(prepared.ligand_mask.sum()) == 2
     assert int(prepared.receptor_mask.sum()) == 2
-    assert prepared.cell_lengths.tolist() == [20.0, 20.0, 20.0]
+    assert prepared.cell_lengths.tolist() == [24.0, 24.0, 24.0]
     assert prepared.constraints.shape[0] == 5
     assert prepared.nonbonded_exception_pairs.shape[0] >= 5
     assert prepared.metadata.source["gpcrmd_target_id"] == target.target_id

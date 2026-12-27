@@ -27,6 +27,7 @@ from mlx_atomistic.artifacts import (
     PreparedMLXArtifact,
     _checkpoint_force_identity,
     _metadata_nonbonded_cutoff,
+    _require_nearest_image_cutoff,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
@@ -742,6 +743,11 @@ def _production_neighbor_manager(
 ) -> NeighborListManager | None:
     if not require_production:
         return None
+    if system.cell is not None:
+        # The current cell can be smaller than the one declared by the artifact.
+        for term in force_terms:
+            if getattr(term, "electrostatics", None) == "cutoff" and term.cutoff is not None:
+                _require_nearest_image_cutoff(float(term.cutoff), system.cell)
     lazy_terms = []
     for term in force_terms:
         topology = getattr(term, "topology", None)

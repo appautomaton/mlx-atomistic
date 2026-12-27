@@ -828,6 +828,51 @@ def test_artifact_cutoff_default_and_precedence(tmp_path, overrides, expected):
     assert terms[-1].cutoff == expected
 
 
+# The sheared cell has edges of at least 12 but a smallest height of only 10.73.
+@pytest.mark.parametrize(
+    "matrix",
+    [np.diag([12.0, 14.0, 16.0]), [[12.0, 0.0, 0.0], [6.0, 12.0, 0.0], [0.0, 0.0, 12.0]]],
+    ids=["orthorhombic", "sheared"],
+)
+@pytest.mark.parametrize(("factor", "allowed"), [(1 - 1e-6, True), (1.0, False), (1.05, False)])
+def test_production_direct_cutoff_needs_only_nearest_images(matrix, factor, allowed):
+    from mlx_atomistic.prep.runner import _production_neighbor_manager, build_mlx_simulation_bundle
+
+    cell = Cell(np.asarray(matrix, dtype=np.float32))
+    cutoff = factor * 0.5 * float(np.min(np.asarray(cell.perpendicular_heights, dtype=np.float64)))
+    assert cutoff < 6.0 or factor >= 1.0
+    fixture = _production_fixture()
+    prepared = replace(
+        fixture,
+        metadata=replace(
+            fixture.metadata, protocol_metadata={"nonbonded": {"cutoff": cutoff}}
+        ),
+        cell_lengths=np.asarray(cell.lengths),
+        cell_matrix=np.asarray(cell.matrix),
+    )
+    topology = Topology.from_sequences(n_atoms=4, eager_nonbonded_pair_limit=0)
+    term = SimpleNamespace(topology=topology, cutoff=cutoff, electrostatics="cutoff")
+
+    def current_cell_manager():
+        # A restored run can have a smaller cell than its artifact.
+        return _production_neighbor_manager(
+            SimpleNamespace(cell=cell), (term,), require_production=True, neighbor_skin=2.0
+        )
+
+    if allowed:
+        bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+        assert bundle.force_terms[-1].cutoff == cutoff
+        # Skin extends the search but not the interaction, so it does not count here.
+        assert current_cell_manager().cutoff == cutoff
+    else:
+        with pytest.raises(MLXCompatibilityError, match="half the minimum perpendicular"):
+            build_mlx_simulation_bundle(prepared, require_production=True)
+        with pytest.raises(ValueError, match="half the minimum perpendicular"):
+            current_cell_manager()
+    # Exploratory systems keep their declared cutoff.
+    assert build_mlx_simulation_bundle(prepared).force_terms[-1].cutoff == cutoff
+
+
 def test_artifact_required_pme_term_requires_config():
     metadata = _production_fixture().metadata.to_json_dict()
     metadata["compatibility_report"]["required_terms"] = [

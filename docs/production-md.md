@@ -420,6 +420,15 @@ bounds and parameter lengths. An explicit `nonbonded_cutoff` overrides
 length unit applies only when both are absent. A zero, negative, nonfinite,
 boolean or null cutoff blocks the artifact.
 
+The pair sum visits only the nearest image of each neighbor. With
+`require_production=True`, a periodic system without PME is therefore refused
+unless its cutoff is smaller than half of the smallest perpendicular cell
+height. PME production runs already use this limit. Declare a shorter cutoff,
+call `configure_prepared_pme()` or use a larger cell. The neighbor skin does not
+count. Runs check the cell they start or resume from. Later NPT volume moves
+recheck the limit for PME only, so leave a margin when a direct cutoff is used
+with a barostat.
+
 Prepared trajectories and checkpoints keep the requested
 `constraint_max_iterations` and record the solver configuration in
 `constraint_solver_report`. The report lists the constraint count and
