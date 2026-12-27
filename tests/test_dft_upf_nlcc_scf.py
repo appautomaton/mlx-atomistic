@@ -2692,13 +2692,37 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
             periodic_scf_forces(system, res)
     assert core_calls == 0
 
-    # 3. Excluded routes remain strictly closed for spin + NLCC.
+    # 3. Excluded routes remain strictly closed for spin + NLCC (including on simulated Metal).
     with monkeypatch.context() as scoped:
-        scoped.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
-        with pytest.raises(ValueError, match="CPU execution only"):
-            run_periodic_scf(system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg)
-        with pytest.raises(ValueError, match="CPU execution only"):
-            periodic_scf_forces(system, res)
+        gpu_device = mx.Device(mx.DeviceType.gpu, 0)
+        scoped.setattr(mx, "default_device", lambda: gpu_device)
+        scoped.setattr(mx.metal, "is_available", lambda: True)
+        scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _forbid_core)
+        with pytest.raises(ValueError, match="standard Hpsi precision"):
+            run_periodic_scf(
+                system,
+                cutoff_hartree=6.0,
+                kpoint_mesh=mesh,
+                n_bands=3,
+                config=replace(cfg, hpsi_precision="compensated"),
+            )
+        with pytest.raises(ValueError, match="spin-unpolarized"):
+            run_periodic_scf(
+                system,
+                cutoff_hartree=6.0,
+                kpoint_mesh=mesh,
+                n_bands=3,
+                config=cfg,
+                pause_after_iteration=1,
+            )
+        with pytest.raises(ValueError, match="spin-unpolarized"):
+            run_periodic_band_structure(
+                system,
+                res,
+                BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)),
+                n_bands=3,
+            )
+    assert core_calls == 0
 
     with pytest.raises(ValueError, match="spin-unpolarized"):
         run_periodic_scf(
@@ -2793,37 +2817,196 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
 
 
 @pytest.mark.gpu
-def test_nlcc_collinear_spin_refuses_real_metal_without_fallback(
+def test_nlcc_collinear_spin_metal_matches_cpu_and_verifies_device(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verify real Metal fails closed for spin+NLCC SCF and forces with no CPU fallback."""
+    """Verify real Metal spin+NLCC SCF and forces match CPU and run GPU Hpsi and spin XC."""
 
     if not mx.metal.is_available():
         pytest.skip("Metal backend unavailable")
 
     previous_device = mx.default_device()
+    strict_cache_limit = 32 * 1024 * 1024
+    previous_cache_limit: int | None = None
     try:
         mx.set_default_device(mx.cpu)
-        system, _, _, mesh = _spin_nlcc_mixed_fixture(
-            tmp_path, grid_shape=(12, 12, 12), name="spin_metal_refuse.upf"
-        )
+        system, _, _, mesh = _spin_nlcc_mixed_fixture(tmp_path, name="spin_metal.upf")
         cfg = _spin_nlcc_scf_config(magnetization=1.0)
-        cpu_res = run_periodic_scf(
-            system, cutoff_hartree=5.0, kpoint_mesh=mesh, n_bands=2, config=cfg
+        scf_cpu = run_periodic_scf(
+            system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg
         )
-        assert cpu_res.converged
+        assert scf_cpu.converged
+        forces_cpu = periodic_scf_forces(system, scf_cpu)
+        assert forces_cpu.nlcc is not None
 
         monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
         mx.set_default_device(mx.gpu)
-        monkeypatch.setattr(
-            periodic_upf,
-            "_upf_core_charge_density_grid_impl",
-            lambda *_a, **_kw: pytest.fail("core build ran on refused Metal spin+NLCC route"),
-        )
-        with pytest.raises(ValueError, match="CPU execution only"):
-            run_periodic_scf(system, cutoff_hartree=5.0, kpoint_mesh=mesh, n_bands=2, config=cfg)
-        with pytest.raises(ValueError, match="CPU execution only"):
-            periodic_scf_forces(system, cpu_res)
+        previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+
+        xc_devices: list[mx.DeviceType] = []
+        xc_cache_limits: list[int] = []
+        hpsi_devices: list[mx.DeviceType] = []
+        events: list[str] = []
+
+        orig_xc_eval = ProductionSpinPBEExchangeCorrelation.evaluate
+        orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
+        orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
+        orig_radial = periodic_upf._upf_core_charge_radial_transform
+        orig_admit = _admission.admit
+        orig_clear_cache = mx.clear_cache
+
+        def spy_xc(self, up, down, grid, *args, **kwargs):
+            active_dev = mx.default_device().type
+            stream_dev = mx.default_stream(mx.default_device()).device.type
+            assert active_dev == mx.DeviceType.gpu
+            assert stream_dev == mx.DeviceType.gpu
+            xc_devices.append(active_dev)
+            current_cache = mx.set_cache_limit(strict_cache_limit)
+            mx.set_cache_limit(current_cache)
+            xc_cache_limits.append(current_cache)
+            return orig_xc_eval(self, up, down, grid, *args, **kwargs)
+
+        def spy_hpsi(*args, **kwargs):
+            active_dev = mx.default_device().type
+            stream_dev = mx.default_stream(mx.default_device()).device.type
+            assert active_dev == mx.DeviceType.gpu
+            assert stream_dev == mx.DeviceType.gpu
+            hpsi_devices.append(active_dev)
+            return orig_hpsi(*args, **kwargs)
+
+        def spy_density(*args, **kwargs):
+            events.append("core_density_build")
+            return orig_density_impl(*args, **kwargs)
+
+        def spy_radial(*args, **kwargs):
+            events.append("core_radial_transform")
+            return orig_radial(*args, **kwargs)
+
+        def spy_admit(*args, **kwargs):
+            events.append("admit")
+            return orig_admit(*args, **kwargs)
+
+        def spy_clear_cache():
+            events.append("clear_cache")
+            return orig_clear_cache()
+
+        class _IterObserver(RuntimeObserver):
+            def emit(self, event: str, **fields):
+                if event == "scf_iteration" and fields.get("status") == "started":
+                    events.append(f"iter:{fields['iteration']}")
+                return super().emit(event, **fields)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ProductionSpinPBEExchangeCorrelation, "evaluate", spy_xc)
+            scoped.setattr(
+                PeriodicKohnShamOperator,
+                "_apply_compact_batch",
+                staticmethod(spy_hpsi),
+            )
+            scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", spy_density)
+            scoped.setattr(periodic_upf, "_upf_core_charge_radial_transform", spy_radial)
+            scoped.setattr(_admission, "admit", spy_admit)
+            scoped.setattr(mx, "clear_cache", spy_clear_cache)
+
+            # 1. A disallowed spin+NLCC route must refuse before GPU Hpsi or core build.
+            with pytest.raises(ValueError, match="standard Hpsi precision"):
+                run_periodic_scf(
+                    system,
+                    cutoff_hartree=6.0,
+                    kpoint_mesh=mesh,
+                    n_bands=3,
+                    config=replace(cfg, hpsi_precision="compensated"),
+                )
+            with pytest.raises(ValueError, match="spin-unpolarized"):
+                run_periodic_scf(
+                    system,
+                    cutoff_hartree=6.0,
+                    kpoint_mesh=mesh,
+                    n_bands=3,
+                    config=cfg,
+                    pause_after_iteration=1,
+                )
+            assert len(hpsi_devices) == 0 and len(xc_devices) == 0 and not events
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            # 2. Converged Metal spin+NLCC SCF executes GPU Hpsi for both channels and GPU spin XC.
+            mx.reset_peak_memory()
+            scf_gpu = run_periodic_scf(
+                system,
+                cutoff_hartree=6.0,
+                kpoint_mesh=mesh,
+                n_bands=3,
+                config=cfg,
+                observer=_IterObserver(detail_events=False),
+            )
+            assert scf_gpu.converged and scf_gpu.iterations >= 3
+            assert mx.get_peak_memory() > 0
+            assert scf_gpu.integrated_magnetization is not None
+            assert scf_gpu.integrated_magnetization > 0.0
+            assert scf_gpu.spin_channels[0].kpoints[0].occupations == (1.0, 1.0, 0.0)
+            assert scf_gpu.spin_channels[1].kpoints[0].occupations == (1.0, 0.0, 0.0)
+            ev_up = np.asarray(scf_gpu.spin_channels[0].kpoints[0].eigen.eigenvalues)
+            ev_dn = np.asarray(scf_gpu.spin_channels[1].kpoints[0].eigen.eigenvalues)
+            assert float(ev_up[2] - ev_up[1]) > 0.1
+            assert float(ev_dn[1] - ev_dn[0]) > 0.1
+
+            first_iter = events.index("iter:1")
+            assert events[:first_iter].count("core_density_build") == 1
+            assert events[:first_iter].count("core_radial_transform") == 1
+            assert "core_density_build" not in events[first_iter:]
+            assert "core_radial_transform" not in events[first_iter:]
+            assert "admit" not in events[first_iter:]
+            assert "clear_cache" not in events
+            assert len(xc_devices) >= scf_gpu.iterations
+            assert len(hpsi_devices) >= 2 * scf_gpu.iterations
+
+            # 3. Direct Metal force call reuses retained core and runs GPU spin XC.
+            events.clear()
+            xc_before_forces = len(xc_devices)
+            forces_gpu = periodic_scf_forces(system, scf_gpu)
+            assert "core_density_build" not in events
+            assert events.count("core_radial_transform") == 1
+            assert "clear_cache" not in events
+            assert len(xc_devices) == xc_before_forces + 1
+            assert all(limit <= strict_cache_limit for limit in xc_cache_limits)
+            assert forces_gpu.nlcc is not None
+            assert forces_gpu.provenance["nlcc_device"] == "gpu-xc-cpu-core"
+            assert forces_gpu.provenance["nlcc_xc_device"] == "gpu"
+            assert forces_gpu.provenance["nlcc_xc_functional"] == (
+                ProductionSpinPBEExchangeCorrelation.name
+            )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            # Outer cache limit is also restored after an error inside GPU force XC.
+            def fail_xc(self, up, down, grid, *args, **kwargs):
+                raise RuntimeError("injected GPU spin force XC failure")
+
+            scoped.setattr(ProductionSpinPBEExchangeCorrelation, "evaluate", fail_xc)
+            with pytest.raises(RuntimeError, match="injected GPU spin force XC failure"):
+                periodic_scf_forces(system, scf_gpu)
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+        # 4. Predeclared parity bounds against CPU on the same converged state.
+        assert abs(scf_gpu.total_energy - scf_cpu.total_energy) <= 1.0e-5
+        assert abs(scf_gpu.electron_count - scf_cpu.electron_count) <= 1.0e-4
+        assert abs(
+            float(scf_gpu.integrated_magnetization) - float(scf_cpu.integrated_magnetization)
+        ) <= 1.0e-4
+        for idx in range(2):
+            assert abs(
+                scf_gpu.spin_channels[idx].electron_count
+                - scf_cpu.spin_channels[idx].electron_count
+            ) <= 1.0e-4
+        f_cpu = np.asarray(forces_cpu.forces, dtype=np.float64)
+        f_gpu = np.asarray(forces_gpu.forces, dtype=np.float64)
+        fnlcc_cpu = np.asarray(forces_cpu.nlcc, dtype=np.float64)
+        fnlcc_gpu = np.asarray(forces_gpu.nlcc, dtype=np.float64)
+        assert float(np.max(np.abs(f_gpu - f_cpu))) <= 1.0e-5
+        assert float(np.max(np.abs(fnlcc_gpu - fnlcc_cpu))) <= 1.0e-5
+        assert float(np.max(np.abs(fnlcc_gpu[0]))) > 1.0e-3
+        np.testing.assert_array_equal(fnlcc_gpu[1], np.zeros(3, dtype=np.float64))
     finally:
+        if previous_cache_limit is not None:
+            mx.set_cache_limit(previous_cache_limit)
         mx.set_default_device(previous_device)

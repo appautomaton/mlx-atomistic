@@ -56,9 +56,10 @@ finite-difference stress run on CPU or Metal (with host float64 core
 preprocessing, radial splines, Ewald terms and force contractions, plus
 double-float compensated stress grid reductions on Metal). Collinear
 `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
-runs CPU `run_periodic_scf` and `periodic_scf_forces` only, keeping Metal,
-unconstrained spin, pause continuation, durable checkpoints, bands, stress,
-optimization, phonons and session adapters closed. Geometry and cell
+runs `run_periodic_scf` and `periodic_scf_forces` on CPU or Metal (with host
+float64 core preprocessing, radial transforms, Ewald terms and force
+contractions), keeping unconstrained spin, pause continuation, durable
+checkpoints, bands, stress, optimization, phonons and session adapters closed. Geometry and cell
 optimization, point-group-reduced meshes, and durable checkpoints remain closed
 for all NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics

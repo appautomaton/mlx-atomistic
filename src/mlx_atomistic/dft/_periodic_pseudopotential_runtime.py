@@ -105,7 +105,7 @@ def _validate_periodic_upf_nlcc_execution(
     hpsi_precision: str = "standard",
     point_group_symmetry_reduced: bool = False,
     allow_gpu: bool = False,
-    allow_fixed_collinear_spin_cpu: bool = False,
+    allow_fixed_collinear_spin: bool = False,
 ) -> bool:
     """Validate the supported scalar norm-conserving UPF NLCC route.
 
@@ -122,7 +122,7 @@ def _validate_periodic_upf_nlcc_execution(
     device_type = mx.default_device().type
     spin_active = spin is not None and spin is not False
     if spin_active:
-        if not allow_fixed_collinear_spin_cpu:
+        if not allow_fixed_collinear_spin:
             raise ValueError(
                 "periodic UPF nonlinear core correction currently supports "
                 "spin-unpolarized calculations only"
@@ -132,21 +132,15 @@ def _validate_periodic_upf_nlcc_execution(
                 "periodic UPF nonlinear core correction with collinear spin "
                 "supports fixed_magnetization mode only"
             )
-        if device_type != mx.DeviceType.cpu:
-            raise ValueError(
-                "periodic UPF nonlinear core correction with collinear spin "
-                "supports CPU execution only"
-            )
-    else:
-        if not allow_gpu and device_type != mx.DeviceType.cpu:
-            raise ValueError(
-                "periodic UPF nonlinear core correction currently supports "
-                "CPU execution only for this route"
-            )
-        if allow_gpu and device_type not in (mx.DeviceType.cpu, mx.DeviceType.gpu):
-            raise ValueError(
-                "periodic UPF nonlinear core correction supports CPU and Metal execution only"
-            )
+    if not allow_gpu and device_type != mx.DeviceType.cpu:
+        raise ValueError(
+            "periodic UPF nonlinear core correction currently supports "
+            "CPU execution only for this route"
+        )
+    if allow_gpu and device_type not in (mx.DeviceType.cpu, mx.DeviceType.gpu):
+        raise ValueError(
+            "periodic UPF nonlinear core correction supports CPU and Metal execution only"
+        )
     if smearing is not None and smearing is not False:
         raise ValueError(
             "periodic UPF nonlinear core correction currently supports "
