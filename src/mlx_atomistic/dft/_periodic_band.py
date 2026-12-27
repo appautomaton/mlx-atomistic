@@ -304,12 +304,13 @@ def _warm_start_trial_state(
 ) -> _CompactLaneState:
     if previous_states:
         vector = np.asarray(point.vector, dtype=np.float64)
+        # Compare distances only. A tie keeps the first state in path order.
         nearest_distance, nearest_state = min(
             (
-                float(np.linalg.norm(vector - prev_vector)),
-                prev_state,
-            )
-            for prev_vector, prev_state in previous_states
+                (float(np.linalg.norm(vector - prev_vector)), prev_state)
+                for prev_vector, prev_state in previous_states
+            ),
+            key=lambda candidate: candidate[0],
         )
         if nearest_distance <= _BAND_WARM_START_MAX_DISTANCE:
             remapped = _remap_initial_coefficients(nearest_state, basis._layout)
