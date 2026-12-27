@@ -249,7 +249,9 @@ class UHFResult:
     Attributes:
         converged: Whether all SCF convergence criteria were satisfied. The
             occupied orbitals are then the lowest ones of the stored Fock
-            matrices, which carry no level shift.
+            matrices, which carry no level shift. A converged state can be a
+            saddle point. This result records no stability check. Call
+            `analyze_uhf_stability` to test it.
         iterations: Number of SCF iterations executed.
         total_energy: Total UHF energy including nuclear repulsion in Hartree.
         electronic_energy: Electronic UHF energy in Hartree.
@@ -1640,6 +1642,13 @@ def run_uhf(
     the final SCF density while ``mo_energies_*``, ``mo_coefficients_*``,
     ``density_matrix_*``, and ``s_squared`` come from one canonical
     diagonalization of those final Fock matrices (matching `run_rhf`).
+
+    Convergence means that the energy is stationary, not that it is a minimum.
+    The default start can end at a saddle point far above another UHF state. Test
+    the result with `analyze_uhf_stability`, or with `summarize_scf` and its
+    ``check_stability_with`` argument. Compare the energy with runs started with
+    ``config.mix_homo_lumo=True`` and from ROHF orbitals through
+    ``initial_density``. None of these checks proves the lowest energy.
 
     Args:
         system_or_integrals: Either a `MolecularSystem` or a validated

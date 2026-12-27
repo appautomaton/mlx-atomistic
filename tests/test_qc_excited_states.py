@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 import math
+import warnings
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -25,6 +26,7 @@ from mlx_atomistic.qc import (
     compute_overlap,
     load_basis,
     run_rhf,
+    run_rohf,
     run_uhf,
 )
 from mlx_atomistic.qc.excited import (
@@ -1255,6 +1257,88 @@ def test_ri_cis_gradient_verifies_supplied_results() -> None:
                 initial_reference_rhf=rhf,
                 initial_reference_positions=h2o.positions_bohr,
             )
+
+
+def _lithium_states():
+    """Return the default UHF state of Li, which is a 2p saddle here, and the 2s state."""
+
+    lithium = MolecularSystem.from_positions(["Li"], [[0.0, 0.0, 0.0]], spin=1)
+    integrals = build_ri_integrals(lithium, "def2-svp", eri_backend="cpu")
+    rohf = run_rohf(integrals, spin=1)
+    start = tuple(
+        rohf.mo_coefficients[:, :n] @ rohf.mo_coefficients[:, :n].T
+        for n in (rohf.n_alpha, rohf.n_beta)
+    )
+    config = UHFConfig(backend="cpu")
+    saddle = run_uhf(integrals, spin=1, config=config)
+    return integrals, saddle, run_uhf(integrals, spin=1, config=config, initial_density=start)
+
+
+def test_ucis_reports_a_state_below_the_uhf_reference() -> None:
+    """A negative root warns once and stays in the result with its sign."""
+
+    integrals, saddle, ground = _lithium_states()
+    assert saddle.converged and ground.converged
+    assert ground.total_energy < saddle.total_energy - 0.05
+
+    with pytest.warns(RuntimeWarning, match="below zero by more than") as caught:
+        result = run_ri_ucis(saddle, integrals, n_roots=3, backend="cpu")
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    message = str(caught[0].message)
+    for hint in ("intentionally excited", "analyze_uhf_stability", "mix_homo_lumo", "ROHF"):
+        assert hint in message
+    assert "minimum" not in message
+    assert result.converged
+    assert result.excitation_energies[0] == pytest.approx(-0.0833024, abs=1e-6)
+    # Turning the open p shell costs nothing. These roots are zero within rounding.
+    np.testing.assert_allclose(result.excitation_energies[1:], 0.0, atol=1e-10)
+    assert result.excited_total_energies[0] < saddle.total_energy
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        positive = run_ri_ucis(ground, integrals, n_roots=3, backend="cpu")
+    assert positive.excitation_energies[0] > 0.05
+
+
+@pytest.mark.parametrize(
+    ("root", "converged", "backend", "warns"),
+    [
+        (-2e-8, True, "cpu", True),
+        (-1e-8, True, "cpu", False),
+        (-1e-12, True, "cpu", False),
+        (0.0, True, "cpu", False),
+        (2e-8, True, "cpu", False),
+        (-0.05, False, "cpu", False),
+        (-0.05, True, "metal", False),
+    ],
+)
+def test_ucis_notice_needs_a_converged_root_beyond_the_residual_tolerance(
+    monkeypatch: pytest.MonkeyPatch, root: float, converged: bool, backend: str, warns: bool
+) -> None:
+    """The notice uses the solver tolerance and only the float64 error bound."""
+
+    excited = importlib.import_module("mlx_atomistic.qc.excited")
+    integrals, _, ground = _lithium_states()
+    solve = excited._solve_open_shell_ucis_from_blocks
+
+    def solved(*args, **kwargs):
+        evals, amps_a, amps_b, _, iterations = solve(*args, **(kwargs | {"backend": "cpu"}))
+        evals[0] = root
+        return evals, amps_a, amps_b, converged, iterations
+
+    blocks = excited._open_shell_cis_blocks
+    monkeypatch.setattr(excited, "_solve_open_shell_ucis_from_blocks", solved)
+    monkeypatch.setattr(excited, "resolve_excited_backend", lambda *args, **kwargs: backend)
+    monkeypatch.setattr(
+        excited, "_open_shell_cis_blocks", lambda *args, **kwargs: blocks(*args, backend="cpu")
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = run_ri_ucis(ground, integrals, n_roots=1, tol=1e-8)
+    assert [entry.category for entry in caught] == ([RuntimeWarning] if warns else [])
+    assert result.excitation_energies[0] == root
+    assert result.converged is converged
 
 
 @pytest.mark.gpu
