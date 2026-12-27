@@ -4,14 +4,21 @@ Periodic PBE/GTH calculations use separate spin-up and spin-down densities
 in a shared self-consistent field (SCF) solver. The calculation can constrain
 the total magnetic moment or use a common Fermi level.
 
-The solver provides collinear forces. Scalar norm-conserving UPF inputs with
-`PP_NLCC` nonlinear core correction are also supported on CPU or Metal for
-`fixed_magnetization` fixed-occupation SCF (including same-process pause
-continuation via `pause_after_iteration` and `continue_from`) and analytic
-fixed-cell forces, keeping unconstrained spin, smearing, durable checkpoints,
-bands, stress, optimization, phonons and session adapters closed. Non-collinear
-magnetism, spin-orbit coupling, constrained local moments, DFT+U and magnetic
-stress are outside the scope of this calculation.
+The solver provides collinear forces and fixed-density spin-resolved band
+energies through `run_periodic_spin_band_energies` for converged
+`fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
+calculations with standard `Hpsi` precision on CPU or Metal. Scalar
+norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction are also
+supported on CPU or Metal for `fixed_magnetization` fixed-occupation SCF
+(including same-process pause continuation via `pause_after_iteration` and
+`continue_from`), fixed-density spin band energies, and analytic fixed-cell
+forces, keeping unconstrained spin, smearing, durable checkpoints, stress,
+optimization, phonons and session adapters closed. `run_periodic_spin_band_energies`
+retains band energies and direct residuals only without keeping eigenspaces or
+inferring a Fermi level or band gap, and rejects `PeriodicFrozenDensity`,
+smearing, unconstrained spin, point-group-reduced meshes and compensated `Hpsi`
+precision. Non-collinear magnetism, spin-orbit coupling, constrained local
+moments, DFT+U and magnetic stress are outside the scope of this calculation.
 
 ## Public Contract
 

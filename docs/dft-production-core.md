@@ -52,7 +52,8 @@ bands, analytic fixed-cell forces and analytic or finite-difference stress run
 on CPU or Metal. For collinear `fixed_magnetization` fixed-occupation
 `ProductionSpinPBEExchangeCorrelation`, `run_periodic_scf` (including
 same-process pause continuation via `pause_after_iteration` and
-`continue_from`) and `periodic_scf_forces` run on CPU or Metal, splitting the
+`continue_from`), `run_periodic_spin_band_energies` and `periodic_scf_forces`
+run on CPU or Metal, splitting the
 frozen core equally across both channels only inside exchange-correlation
 evaluation and contracting the core force against the average of the two
 total-density potentials in host float64. The frozen core density is built once
@@ -64,7 +65,7 @@ float64 grid reductions on CPU, and double-float compensated forward and
 backward grid reductions on Metal. Geometry and cell optimization, durable
 checkpoints, smearing, point-group-reduced meshes and other functionals fail
 closed for NLCC inputs. Collinear spin with NLCC also stays closed for
-unconstrained spin, bands, stress, phonons and session adapters.
+unconstrained spin, stress, phonons and session adapters.
 Synthetic UPF force and stress checks do not establish external material
 accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
 The production periodic GTH path retains its separate analytic radial
@@ -127,8 +128,13 @@ force.
 
 Both paths use reduced-coordinate Monkhorst-Pack meshes and `0.5|G + k|²`,
 including Bloch-phase local and nonlocal pseudopotential evaluation.
-`run_periodic_band_structure` reuses a converged SCF density and solves
-non-self-consistently along a high-symmetry path.
+`run_periodic_band_structure` reuses a converged unpolarized SCF or portable
+frozen density and solves non-self-consistently along a high-symmetry path.
+`run_periodic_spin_band_energies` takes a converged `fixed_magnetization`
+fixed-occupation collinear spin `PeriodicSCFResult` using
+`ProductionSpinPBEExchangeCorrelation` and standard `Hpsi` precision, evaluates
+both spin potentials once, and returns energies and direct residuals for both
+channels without retaining eigenspaces or inferring a Fermi level or band gap.
 
 ## Stress, Relaxation, And Restart
 

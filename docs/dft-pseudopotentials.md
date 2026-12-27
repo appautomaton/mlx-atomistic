@@ -57,9 +57,10 @@ preprocessing, radial splines, Ewald terms and force contractions, plus
 double-float compensated stress grid reductions on Metal). Collinear `fixed_magnetization` fixed-occupation
 `ProductionSpinPBEExchangeCorrelation` runs `run_periodic_scf` (including
 same-process pause continuation via `pause_after_iteration` and
-`continue_from`) and `periodic_scf_forces` on CPU or Metal (with host float64
+`continue_from`), `run_periodic_spin_band_energies` and `periodic_scf_forces`
+on CPU or Metal (with host float64
 core preprocessing, radial transforms, Ewald terms and force contractions),
-keeping unconstrained spin, durable checkpoints, bands, stress, optimization,
+keeping unconstrained spin, durable checkpoints, stress, optimization,
 phonons and session adapters closed. Geometry and cell
 optimization, point-group-reduced meshes, and durable checkpoints remain closed
 for all NLCC inputs. Parsing an unsupported
@@ -133,9 +134,11 @@ consistency gates do not by themselves establish broad material accuracy.
 - Ultrasoft, PAW and spin-orbit UPF inputs remain unsupported. Scalar
   norm-conserving UPF nonlinear core correction is supported on fixed-occupation
   spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF,
-  frozen-density band, analytic fixed-cell force and stress routes. Geometry
-  and cell optimization, spin polarization, smearing, point-group-reduced
-  meshes and checkpoints remain closed.
+  frozen-density band, analytic fixed-cell force and stress routes, and on
+  `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
+  CPU and Metal SCF, spin band-energy and analytic fixed-cell force routes.
+  Geometry and cell optimization, unconstrained spin, smearing,
+  point-group-reduced meshes and durable checkpoints remain closed.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon
   relaxation and one bounded analytic-stress/variable-cell 2H-Silicon path;
