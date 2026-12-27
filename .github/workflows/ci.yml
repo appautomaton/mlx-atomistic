@@ -34,8 +34,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # Reviewed test-selection switch: report-only (default), enforce, or broad.
-      CI_TEST_SELECTION_MODE: "report-only"
+      # Reviewed test-selection switch: report-only (CLI default), enforce, or broad.
+      CI_TEST_SELECTION_MODE: "enforce"
     steps:
       - name: Check out repository
         uses: actions/checkout@v7

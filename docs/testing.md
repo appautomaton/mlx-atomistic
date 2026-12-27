@@ -62,27 +62,26 @@ The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
 Before running the CPU suite, the pull-request lane runs `scripts/select_ci_tests.py --ci`
-to record a proposed test-selection plan and a bounded runner and cache summary. The
-workflow checks in `CI_TEST_SELECTION_MODE: "report-only"` as its default setting, so
-every pull request and branch push still executes all non-slow tests while logging the
-proposed candidate set. Setting `CI_TEST_SELECTION_MODE: "enforce"` in
-`.github/workflows/ci.yml` activates narrowed file selection for qualifying pull
-requests only, and restoring `"report-only"` or `"broad"` switches back in one line.
-Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs. A
-pull request qualifies for narrowed selection only when its verified two-parent merge
-diff stays within one reviewed allowlist (molecular quantum chemistry modules under
-`src/mlx_atomistic/qc/` with `tests/test_qc_*.py`, or periodic plane-wave DFT modules
-under `src/mlx_atomistic/dft/` with `tests/test_dft.py`, `tests/test_dft_*.py`,
-`tests/test_mgo_*.py`, or `tests/test_pbe_*.py`) using regular `100644` file modes and
-zero static consumer drift.
+to record a test-selection plan and a bounded runner and cache summary. The workflow sets
+`CI_TEST_SELECTION_MODE: "enforce"` in `.github/workflows/ci.yml` to run narrowed file
+selection for qualifying pull requests only, while the selector CLI retains
+`"report-only"` as its conservative default. Restoring `"report-only"` or `"broad"` in
+that workflow line returns all pull requests to the broad run in one edit.
+Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs, so
+every push to `main` runs all non-slow tests. A pull request qualifies for narrowed
+selection only when its verified two-parent merge diff stays within one reviewed
+allowlist (molecular quantum chemistry modules under `src/mlx_atomistic/qc/` with
+`tests/test_qc_*.py`, or periodic plane-wave DFT modules under `src/mlx_atomistic/dft/`
+with `tests/test_dft.py`, `tests/test_dft_*.py`, `tests/test_mgo_*.py`, or
+`tests/test_pbe_*.py`) using regular `100644` file modes and zero static consumer drift.
+Both narrow sets always include `tests/test_runtime_boundaries.py`, which runs the
+package-wide external-engine and source boundary assertions.
 Mixed-domain changes and all other edits, including deletions, renames, non-regular
 files, shared helpers, workflow edits, missing planner outputs, and unexpected event or
 history shapes, fall back to the broad all-non-slow run before `pytest` starts, and a
 failing `pytest` command never retries.
 When a run executes in narrowed mode, it restores compatible MLX CPU kernel caches
-without saving a partial broad cache. Do not switch `CI_TEST_SELECTION_MODE` to
-`"enforce"` until hosted `report-only` summaries on both qualifying and broad pull
-requests confirm expected candidate coverage, runner counts, and cache behavior.
+without saving a partial broad cache.
 Preview the selector decision locally against `main`:
 
 ```bash

@@ -145,6 +145,13 @@ def test_core_runtime_does_not_import_reference_engines():
     assert offenders == {}
 
 
+def test_core_source_does_not_import_external_md_engines():
+    source = "\n".join(path.read_text() for path in _python_files(ROOT / "src/mlx_atomistic"))
+
+    assert "import openmm" not in source.lower()
+    assert "pdbfixer" not in source.lower()
+
+
 def test_core_runtime_does_not_import_torch_or_jax():
     offenders = {
         path.relative_to(ROOT): sorted(_import_roots(path) & FORBIDDEN_ML_FRAMEWORK_ROOTS)
@@ -966,7 +973,7 @@ def test_pull_request_test_selector_workflow_and_consumer_boundaries():
     fast = _workflow_jobs("ci.yml")["fast"]
     step_names = list(fast)
 
-    assert 'CI_TEST_SELECTION_MODE: "report-only"\n' in fast[""]
+    assert 'CI_TEST_SELECTION_MODE: "enforce"\n' in fast[""]
     assert "fetch-depth: 2\n" in fast["Check out repository"]
     assert "id: mlx-cache\n" in fast["Cache MLX CPU kernels"]
     assert "uses: actions/cache/restore@v6\n" in fast["Cache MLX CPU kernels"]
@@ -998,33 +1005,49 @@ def test_pull_request_test_selector_workflow_and_consumer_boundaries():
         < step_names.index("Save MLX CPU kernels")
     )
     assert "scripts/select_ci_tests.py --base main --target HEAD" in testing_doc
-    assert 'CI_TEST_SELECTION_MODE: "report-only"' in testing_doc
+    assert 'CI_TEST_SELECTION_MODE: "enforce"' in testing_doc
+    assert '"report-only"' in testing_doc
 
     tracked = select_ci_tests.read_worktree_tracked(ROOT)
     assert tracked is not None
     modes, loader = tracked
-    plan = select_ci_tests.decide_selection(
-        (select_ci_tests.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),),
-        modes,
-        loader,
+    qc_change = (
+        select_ci_tests.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),
     )
+    plan = select_ci_tests.decide_selection(qc_change, modes, loader)
+    assert plan.mode == "report-only"
     assert plan.proposed_scope == "narrow", plan.reason
+    assert plan.actual_scope == "broad"
     assert plan.consumer_drift == ()
+    assert "tests/test_runtime_boundaries.py" in plan.selected_tests
 
-    dft_plan = select_ci_tests.decide_selection(
-        (
-            select_ci_tests.ChangedRecord(
-                "100644",
-                "100644",
-                "M",
-                "src/mlx_atomistic/dft/periodic_scf.py",
-            ),
+    qc_enforced = select_ci_tests.decide_selection(
+        qc_change, modes, loader, mode="enforce", event_name="pull_request"
+    )
+    assert qc_enforced.actual_scope == "narrow"
+    assert "tests/test_runtime_boundaries.py" in qc_enforced.selected_tests
+
+    dft_change = (
+        select_ci_tests.ChangedRecord(
+            "100644",
+            "100644",
+            "M",
+            "src/mlx_atomistic/dft/periodic_scf.py",
         ),
-        modes,
-        loader,
+    )
+    dft_plan = select_ci_tests.decide_selection(
+        dft_change, modes, loader, mode="enforce", event_name="pull_request"
     )
     assert dft_plan.proposed_scope == "narrow", dft_plan.reason
+    assert dft_plan.actual_scope == "narrow"
     assert dft_plan.consumer_drift == ()
+    assert "tests/test_runtime_boundaries.py" in dft_plan.selected_tests
+
+    crossing_plan = select_ci_tests.decide_selection(
+        qc_change + dft_change, modes, loader, mode="enforce", event_name="pull_request"
+    )
+    assert crossing_plan.proposed_scope == "broad"
+    assert crossing_plan.actual_scope == "broad"
 
 
 def test_pull_request_and_release_jobs_run_the_same_package_checks():
