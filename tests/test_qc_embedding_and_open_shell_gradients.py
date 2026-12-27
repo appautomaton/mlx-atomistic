@@ -14,12 +14,12 @@ import scipy.linalg
 from mlx_atomistic.core import Cell
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.qc import (
-    BasisSet,
     MolecularSystem,
     PointChargeField,
     QCForceTerm,
     RHFConfig,
     RHFGradientResult,
+    RIIntegrals,
     RIMP2Config,
     RIMP2GradientResult,
     RIUMP2Config,
@@ -157,30 +157,16 @@ def _load_pyscf_modules():
     )
 
 
-def _eval_energy(
+def _solve_energy(
+    ri: RIIntegrals,
     system: MolecularSystem,
-    basis_name: str,
     *,
     method: str,
-    aux_basis: str | BasisSet | None = None,
-    aux_basis_mp2: str | BasisSet | None = None,
-    point_charges: PointChargeField | None = None,
-    spherical: bool | None = None,
     mp2_config: RIMP2Config | None = None,
     ump2_config: RIUMP2Config | None = None,
     rhf_config: RHFConfig | None = None,
     uhf_config: UHFConfig | None = None,
-    lindep: float = 1e-12,
 ) -> float:
-    ri = build_ri_integrals(
-        system,
-        basis_name,
-        aux_basis=aux_basis,
-        aux_basis_mp2=aux_basis_mp2,
-        spherical=spherical,
-        lindep=lindep,
-        point_charges=point_charges,
-    )
     if method in ("rhf", "rimp2"):
         rhf = run_rhf(ri, config=_TIGHT_RHF_CFG if rhf_config is None else rhf_config)
         assert rhf.converged
@@ -216,6 +202,19 @@ def _central_fd_qm_and_mm(
     qm_mask: list[tuple[int, int]] | None = None,
     mm_mask: list[tuple[int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
+    integrals = {
+        "aux_basis": aux_basis,
+        "aux_basis_mp2": aux_basis_mp2,
+        "spherical": spherical,
+        "lindep": lindep,
+    }
+    solver = {
+        "method": method,
+        "mp2_config": mp2_config,
+        "ump2_config": ump2_config,
+        "rhf_config": rhf_config,
+        "uhf_config": uhf_config,
+    }
     coords0 = system.positions_bohr.copy()
     grad_qm = np.zeros_like(coords0)
     targets_qm = (
@@ -235,22 +234,8 @@ def _central_fd_qm_and_mm(
                 spin=system.spin,
                 unit="bohr",
             )
-            vals.append(
-                _eval_energy(
-                    disp_sys,
-                    basis_name,
-                    method=method,
-                    aux_basis=aux_basis,
-                    aux_basis_mp2=aux_basis_mp2,
-                    point_charges=point_charges,
-                    spherical=spherical,
-                    mp2_config=mp2_config,
-                    ump2_config=ump2_config,
-                    rhf_config=rhf_config,
-                    uhf_config=uhf_config,
-                    lindep=lindep,
-                )
-            )
+            ri = build_ri_integrals(disp_sys, basis_name, point_charges=point_charges, **integrals)
+            vals.append(_solve_energy(ri, disp_sys, **solver))
         grad_qm[atom_idx, axis] = (vals[1] - vals[0]) / (2.0 * step)
 
     if point_charges is None:
@@ -263,6 +248,10 @@ def _central_fd_qm_and_mm(
         if mm_mask is not None
         else [(m, ax) for m in range(point_charges.n_charges) for ax in range(3)]
     )
+    if targets_mm:
+        # The nuclei stay in place, so every displaced field shares the vacuum integrals.
+        basis = load_basis(system, basis_name, spherical=spherical)
+        vacuum = build_ri_integrals(system, basis_name, **integrals)
     for mm_idx, axis in targets_mm:
         vals = []
         for sign in (-1.0, 1.0):
@@ -273,22 +262,8 @@ def _central_fd_qm_and_mm(
                 charges=point_charges.charges,
                 include_nuc_mm=point_charges.include_nuc_mm,
             )
-            vals.append(
-                _eval_energy(
-                    system,
-                    basis_name,
-                    method=method,
-                    aux_basis=aux_basis,
-                    aux_basis_mp2=aux_basis_mp2,
-                    point_charges=disp_pc,
-                    spherical=spherical,
-                    mp2_config=mp2_config,
-                    ump2_config=ump2_config,
-                    rhf_config=rhf_config,
-                    uhf_config=uhf_config,
-                    lindep=lindep,
-                )
-            )
+            ri = vacuum.with_point_charges(system, basis, disp_pc)
+            vals.append(_solve_energy(ri, system, **solver))
         grad_mm[mm_idx, axis] = (vals[1] - vals[0]) / (2.0 * step)
     return grad_qm, grad_mm
 
