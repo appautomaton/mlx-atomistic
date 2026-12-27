@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import NoReturn
 
 import mlx.core as mx
 import numpy as np
@@ -636,6 +637,30 @@ def _reciprocal_ewald_le_ll_fp64(
     return u_le, u_ll
 
 
+def _refuse_contact(frame: int, atom_i: int, atom_j: int, interaction: str) -> NoReturn:
+    msg = (
+        f"atoms {atom_i} and {atom_j} coincide in frame {frame}, "
+        f"where their {interaction} energy is infinite in at least one state"
+    )
+    raise ValueError(msg)
+
+
+def _refuse_charge_contacts(contacts: dict[tuple[int, int], float], frame: int) -> None:
+    """Refuse coinciding pairs whose terms in ``1/r`` do not cancel.
+
+    ``contacts`` holds the sum of these coefficients for each pair. A direct term and the
+    correction of a 1-4 pair with a scale of zero cancel and leave a finite energy.
+    """
+
+    for (atom_i, atom_j), coefficient in contacts.items():
+        if coefficient != 0.0:
+            _refuse_contact(frame, atom_i, atom_j, "Coulomb")
+
+
+def _softcore_offset(lambda_lj: float, softcore_alpha: float) -> float:
+    return softcore_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
+
+
 def _beutler_lj_energy_fp64(
     r2: np.ndarray,
     pair_mask: np.ndarray,
@@ -652,7 +677,7 @@ def _beutler_lj_energy_fp64(
 
     if lambda_lj == 0.0:
         return 0.0
-    offset = softcore_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
+    offset = _softcore_offset(lambda_lj, softcore_alpha)
     active = pair_mask & (r2 >= 0.0 if offset > 0.0 else r2 > 0.0)
     if cutoff is not None:
         active = active & (r2 < cutoff * cutoff)
@@ -685,6 +710,12 @@ def _beutler_lj_energy_fp64(
     return float(np.sum(u_raw, dtype=np.float64))
 
 
+def _erf_limit(alpha: float) -> float:
+    """Return the limit of ``erf(alpha * r) / r`` at zero distance."""
+
+    return 2.0 * alpha / math.sqrt(math.pi)
+
+
 def _eval_sparse_coul_fp64(
     pos: np.ndarray,
     cell_matrix: np.ndarray,
@@ -692,30 +723,46 @@ def _eval_sparse_coul_fp64(
     *,
     coulomb_constant: float,
     mode: str,
+    contacts: dict[tuple[int, int], float],
     alpha: float = 0.0,
     cutoff: float | None = None,
 ) -> float:
-    """Evaluate a sparse Coulomb pair table (bare, erf-exclusion, or erfc-direct)."""
+    """Evaluate a sparse Coulomb pair table (bare, erf-exclusion, or erfc-direct).
+
+    Coinciding pairs add the coefficient of their term in ``1/r`` to ``contacts``. The energy
+    holds the finite rest, because ``erf(alpha r) / r`` tends to ``2 alpha / sqrt(pi)``.
+    """
 
     if table is None:
         return 0.0
     disp = _minimum_image_fp64(pos[table.atom_i] - pos[table.atom_j], cell_matrix)
     r2 = np.sum(disp * disp, axis=-1)
+    at_contact = 0.0
+    for index in np.flatnonzero(r2 == 0.0):
+        qprod = float(table.qprod[index])
+        if mode != "erf_neg":
+            pair = int(table.atom_i[index]), int(table.atom_j[index])
+            pair = min(pair), max(pair)
+            contacts[pair] = contacts.get(pair, 0.0) + qprod
+        if mode != "bare":
+            at_contact -= coulomb_constant * qprod * _erf_limit(alpha)
     mask = r2 > 0.0
     if cutoff is not None:
         mask = mask & (r2 < cutoff * cutoff)
     if not np.any(mask):
-        return 0.0
+        return at_contact
     dist = np.sqrt(r2[mask])
     q_a = table.qprod[mask]
     if mode == "bare":
-        return float(coulomb_constant * np.sum(q_a / dist, dtype=np.float64))
-    if mode == "erfc":
-        return float(coulomb_constant * np.sum(q_a * erfc(alpha * dist) / dist, dtype=np.float64))
-    if mode == "erf_neg":
-        return float(-coulomb_constant * np.sum(q_a * erf(alpha * dist) / dist, dtype=np.float64))
-    msg = f"unsupported sparse Coulomb mode {mode!r}"
-    raise ValueError(msg)
+        pair_sum = np.sum(q_a / dist, dtype=np.float64)
+    elif mode == "erfc":
+        pair_sum = np.sum(q_a * erfc(alpha * dist) / dist, dtype=np.float64)
+    elif mode == "erf_neg":
+        pair_sum = -np.sum(q_a * erf(alpha * dist) / dist, dtype=np.float64)
+    else:
+        msg = f"unsupported sparse Coulomb mode {mode!r}"
+        raise ValueError(msg)
+    return at_contact + float(coulomb_constant * pair_sum)
 
 
 def _eval_sparse_lj_fp64(
@@ -723,6 +770,7 @@ def _eval_sparse_lj_fp64(
     cell_matrix: np.ndarray,
     table: _PairLJFP64 | None,
     *,
+    frame: int,
     lambda_lj: float,
     softcore_alpha: float,
     cutoff: float | None,
@@ -733,6 +781,11 @@ def _eval_sparse_lj_fp64(
         return 0.0
     disp = _minimum_image_fp64(pos[table.atom_i] - pos[table.atom_j], cell_matrix)
     r2 = np.sum(disp * disp, axis=-1)
+    if _softcore_offset(lambda_lj, softcore_alpha) == 0.0 and not np.all(r2):
+        index = int(np.argmin(r2))
+        _refuse_contact(
+            frame, int(table.atom_i[index]), int(table.atom_j[index]), "Lennard-Jones"
+        )
     all_true = np.ones_like(r2, dtype=bool)
     return _beutler_lj_energy_fp64(
         r2,
@@ -811,6 +864,9 @@ def _evaluate_alchemical_u_kn_impl(
         dtype=np.int64,
     )
     any_nonzero_lam_e = bool(np.any(lam_e_arr > 0.0))
+    has_hard_core = any(
+        val > 0.0 and _softcore_offset(val, alpha_sc) == 0.0 for val in unique_lam_lj
+    )
 
     # Precompute FP64 unscaled restraint energies across all frames once.
     if restraint is not None:
@@ -868,6 +924,7 @@ def _evaluate_alchemical_u_kn_impl(
         coords_env = pos[tables.env_atoms]
 
         # 1. Chunked L-E direct-space electrostatics + regular L-E LJ.
+        charge_contacts: dict[tuple[int, int], float] = {}
         u_dir_le = 0.0
         u_lj_le_by_lam = np.zeros((len(unique_lam_lj),), dtype=np.float64)
         need_le_coul = tables.has_ligand_charges and any_nonzero_lam_e
@@ -888,9 +945,22 @@ def _evaluate_alchemical_u_kn_impl(
                     excluded_ligs = tables.le_corr_pairs_by_env.get(local_e)
                     if excluded_ligs is not None:
                         active_mask[excluded_ligs, local_e - e_start] = False
+                contact_mask = active_mask & (r2 == 0.0)
+                has_contact = bool(np.any(contact_mask))
 
                 if need_le_coul:
                     q_chunk = tables.q_lig[:, None] * tables.q_env[e_start:e_end][None, :]
+                    if has_contact:
+                        for row, column in np.argwhere(contact_mask & (q_chunk != 0.0)):
+                            pair = (
+                                int(tables.lig_atoms[row]),
+                                int(tables.env_atoms[e_start + column]),
+                            )
+                            q_pair = float(q_chunk[row, column])
+                            charge_contacts[min(pair), max(pair)] = q_pair
+                            u_dir_le -= (
+                                tables.coulomb_constant * q_pair * _erf_limit(tables.alpha)
+                            )
                     coul_mask = active_mask & (r2 > 0.0) & (r2 < elec_cutoff2) & (q_chunk != 0.0)
                     if np.any(coul_mask):
                         dist_c = np.sqrt(r2[coul_mask])
@@ -911,6 +981,14 @@ def _evaluate_alchemical_u_kn_impl(
                                 eps_chunk[of_ligs, local_e - e_start] *= tables.lj_one_four_scale
                     sig_chunk = 0.5 * (sig_lig[:, None] + sig_env[e_start:e_end][None, :])
                     lj_mask = active_mask & (eps_chunk > 0.0) & (sig_chunk > 0.0)
+                    if has_contact and has_hard_core and np.any(contact_mask & lj_mask):
+                        row, column = np.argwhere(contact_mask & lj_mask)[0]
+                        _refuse_contact(
+                            frame_idx,
+                            int(tables.lig_atoms[row]),
+                            int(tables.env_atoms[e_start + column]),
+                            "Lennard-Jones",
+                        )
                     if np.any(lj_mask):
                         safe_sig2 = np.where(lj_mask, sig_chunk * sig_chunk, 1.0)
                         inv_s2_chunk = np.where(lj_mask, 1.0 / safe_sig2, 0.0)
@@ -940,6 +1018,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_corr_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="erf_neg",
                     alpha=tables.alpha,
                 )
@@ -948,6 +1027,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_exc_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="bare",
                 )
                 u_14_le = _eval_sparse_coul_fp64(
@@ -955,6 +1035,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_14_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="bare",
                 )
                 u_dir_ll = _eval_sparse_coul_fp64(
@@ -962,6 +1043,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_direct_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="erfc",
                     alpha=tables.alpha,
                     cutoff=elec_cutoff,
@@ -971,6 +1053,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_corr_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="erf_neg",
                     alpha=tables.alpha,
                 )
@@ -979,6 +1062,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_exc_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="bare",
                 )
                 u_14_ll = _eval_sparse_coul_fp64(
@@ -986,6 +1070,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_14_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="bare",
                 )
                 u_recip_le, u_recip_ll = _reciprocal_ewald_le_ll_fp64(
@@ -1020,8 +1105,11 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_vac_coul,
                     coulomb_constant=tables.coulomb_constant,
+                    contacts=charge_contacts,
                     mode="bare",
                 )
+
+        _refuse_charge_contacts(charge_contacts, frame_idx)
 
         # 3. Remaining LJ: L-L regular, L-E exceptions, L-L exceptions, dispersion tail.
         u_lj_total_by_lam = u_lj_le_by_lam.copy()
@@ -1030,6 +1118,7 @@ def _evaluate_alchemical_u_kn_impl(
                 pos,
                 cmat,
                 tables.ll_regular_lj,
+                frame=frame_idx,
                 lambda_lj=1.0,
                 softcore_alpha=0.0,
                 cutoff=tables.lj_cutoff,
@@ -1039,6 +1128,7 @@ def _evaluate_alchemical_u_kn_impl(
                 pos,
                 cmat,
                 tables.ll_exc_lj,
+                frame=frame_idx,
                 lambda_lj=1.0,
                 softcore_alpha=0.0,
                 cutoff=None,
@@ -1053,6 +1143,7 @@ def _evaluate_alchemical_u_kn_impl(
                     pos,
                     cmat,
                     tables.le_exc_lj,
+                    frame=frame_idx,
                     lambda_lj=lam_lj_val,
                     softcore_alpha=alpha_sc,
                     cutoff=None,
@@ -1064,6 +1155,7 @@ def _evaluate_alchemical_u_kn_impl(
                         pos,
                         cmat,
                         tables.ll_regular_lj,
+                        frame=frame_idx,
                         lambda_lj=lam_lj_val,
                         softcore_alpha=alpha_sc,
                         cutoff=tables.lj_cutoff,
@@ -1073,6 +1165,7 @@ def _evaluate_alchemical_u_kn_impl(
                         pos,
                         cmat,
                         tables.ll_exc_lj,
+                        frame=frame_idx,
                         lambda_lj=lam_lj_val,
                         softcore_alpha=alpha_sc,
                         cutoff=None,
@@ -1100,5 +1193,8 @@ def _evaluate_alchemical_u_kn_impl(
         if u_rest_frames is not None:
             u_total_states = u_total_states + lam_rest_arr * float(u_rest_frames[frame_idx])
         u_kn[:, frame_idx] = u_total_states / kbt_val
+        if not np.all(np.isfinite(u_kn[:, frame_idx])):
+            msg = f"frame {frame_idx} has a reduced energy that float64 cannot represent"
+            raise ValueError(msg)
 
     return u_kn

@@ -544,6 +544,13 @@ def evaluate_alchemical_u_kn(
     well-converged PME mesh (for example ``assignment_order >= 4``) when
     reweighting PME MD trajectories.
 
+    Coinciding atoms: two atoms at the same place, also through a periodic copy,
+    are refused if their energy is infinite in any of the ``states``. This
+    concerns charges and Lennard-Jones spheres without a soft core, also inside
+    a ligand that keeps its internal interactions. Energies that stay finite are
+    returned, such as soft-core overlaps, inactive interactions and pairs whose
+    Coulomb interaction is excluded.
+
     Args:
         frames_positions: Coordinate trajectory of shape
             ``(n_frames, n_atoms, 3)``.
@@ -585,7 +592,8 @@ def evaluate_alchemical_u_kn(
         TypeError: If ``states``, ``restraint``, or boolean flags have invalid
             types.
         ValueError: If any input shape, cell matrix, atom index, force term, or
-            scalar parameter is invalid.
+            scalar parameter is invalid, or if a frame has an infinite energy
+            in one of the states or one that float64 cannot represent.
     """
 
     _, _, base_nonbonded = _locate_base_nonbonded(base_force_terms)

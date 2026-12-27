@@ -2304,12 +2304,15 @@ def test_fixed_pair_energies_do_not_depend_on_the_cell_vectors(multiple, monkeyp
     spheres = _PairLJFP64(*pair, np.array([1.0 / 9.0]), np.array([0.5]))
     x = (9.0 / r2) ** 3
     for points in frames:
-        coulomb = _eval_sparse_coul_fp64(points, cell, charges, coulomb_constant=2.0, mode="bare")
+        coulomb = _eval_sparse_coul_fp64(
+            points, cell, charges, coulomb_constant=2.0, mode="bare", contacts={}
+        )
         assert coulomb == pytest.approx(-0.6 / math.sqrt(r2), rel=1e-13)
         lennard_jones = _eval_sparse_lj_fp64(
             points,
             cell,
             spheres,
+            frame=0,
             lambda_lj=1.0,
             softcore_alpha=0.5,
             cutoff=None,
@@ -2317,6 +2320,205 @@ def test_fixed_pair_energies_do_not_depend_on_the_cell_vectors(multiple, monkeyp
             switch_distance=None,
         )
         assert lennard_jones == pytest.approx(2.0 * (x * x - x), rel=1e-12)
+
+
+_CONTACT_ALPHA = 0.35
+
+
+def _contact_energies(
+    distance: float,
+    states: list[AlchemicalState],
+    *,
+    charges: tuple[float, float] = (0.0, 0.0),
+    epsilon: float = 0.0,
+    ligand: tuple[int, ...] = (0,),
+    pair: str = "regular",
+    coulomb_one_four_scale: float = 1.0,
+    exception: tuple[float, float] | None = None,
+    copy: tuple[float, float, float] = (-8.0, 16.0, 0.0),
+    **options: object,
+) -> np.ndarray:
+    """Return reduced energies of a separated pair and of one ``distance`` apart.
+
+    The second frame places atom 1 in the periodic copy of the cubic cell at ``copy``.
+    """
+
+    pairs = {"exclusions": [(0, 1)]} if pair == "excluded" else {}
+    if pair == "one-four":
+        pairs = {"one_four_pairs": [(0, 1)]}
+    exceptions = {}
+    if exception is not None:
+        exceptions = {
+            "exception_pairs": [(0, 1)],
+            "exception_charge_products": [exception[0]],
+            "exception_sigma": [1.0],
+            "exception_epsilon": [exception[1]],
+        }
+    nonbonded = NonbondedPotential(
+        sigma=[1.0, 1.0],
+        epsilon=[epsilon, epsilon],
+        charges=list(charges),
+        coulomb_constant=1.0,
+        cutoff=3.0,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(12, 12, 12),
+            alpha=_CONTACT_ALPHA,
+            real_cutoff=3.0,
+            background_policy="uniform_neutralizing_plasma",
+        ),
+        topology=Topology.from_sequences(n_atoms=2, **pairs),
+        coulomb_one_four_scale=coulomb_one_four_scale,
+        **exceptions,
+    )
+    first = np.array([[0.0, 0.0, 0.0], [2.0, 0.5, 0.5]])
+    second = np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]])
+    second[1] += copy
+    return evaluate_alchemical_u_kn(
+        np.stack([first, second]),
+        Cell.cubic(8.0),
+        base_force_terms=[nonbonded],
+        alchemical_atoms=list(ligand),
+        states=states,
+        kbt=1.0,
+        **options,
+    )
+
+
+_COUPLED = AlchemicalState(1.0, 1.0)
+_DECOUPLED = AlchemicalState(0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("states", "options", "interaction"),
+    [
+        pytest.param([_COUPLED], {"epsilon": 1.0}, "Lennard-Jones", id="spheres"),
+        pytest.param([_COUPLED], {"charges": (1.0, -1.0)}, "Coulomb", id="charges"),
+        pytest.param(
+            [_DECOUPLED, _COUPLED], {"epsilon": 1.0}, "Lennard-Jones", id="spheres-at-one-end"
+        ),
+        pytest.param(
+            [_DECOUPLED, AlchemicalState(0.2, 0.0)],
+            {"charges": (1.0, -1.0)},
+            "Coulomb",
+            id="charges-at-one-end",
+        ),
+        pytest.param(
+            [AlchemicalState(0.0, 0.5)],
+            {"epsilon": 1.0, "softcore_alpha": 0.0},
+            "Lennard-Jones",
+            id="no-soft-core",
+        ),
+        pytest.param(
+            [_COUPLED],
+            {"charges": (1.0, -1.0), "pair": "one-four", "coulomb_one_four_scale": 0.5},
+            "Coulomb",
+            id="scaled-one-four",
+        ),
+        pytest.param([_COUPLED], {"exception": (0.3, 0.0)}, "Coulomb", id="exception-charge"),
+        pytest.param([_COUPLED], {"exception": (0.0, 0.4)}, "Lennard-Jones", id="exception-sphere"),
+        # Interactions inside a decoupled ligand stay active in every state.
+        pytest.param(
+            [_DECOUPLED], {"ligand": (0, 1), "epsilon": 1.0}, "Lennard-Jones", id="kept-spheres"
+        ),
+        pytest.param(
+            [_DECOUPLED], {"ligand": (0, 1), "charges": (1.0, 1.0)}, "Coulomb", id="kept-charges"
+        ),
+        pytest.param(
+            [_DECOUPLED],
+            {"ligand": (0, 1), "exception": (0.3, 0.0)},
+            "Coulomb",
+            id="kept-exception",
+        ),
+        pytest.param(
+            [_COUPLED],
+            {"ligand": (0, 1), "charges": (1.0, 1.0), "annihilate_electrostatics": True},
+            "Coulomb",
+            id="annihilated-charges",
+        ),
+        pytest.param(
+            [_COUPLED],
+            {"ligand": (0, 1), "epsilon": 1.0, "annihilate_sterics": True},
+            "Lennard-Jones",
+            id="annihilated-spheres",
+        ),
+    ],
+)
+def test_coinciding_atoms_with_an_infinite_energy_are_refused(states, options, interaction):
+    with pytest.raises(ValueError, match=f"atoms 0 and 1 coincide in frame 1.*{interaction}"):
+        _contact_energies(0.0, states, **options)
+    assert np.all(np.isfinite(_contact_energies(0.5, states, **options)))
+
+
+def _excluded_contact_energy(q_ligand: float, q_environment: float, edge: float = 8.0) -> float:
+    """Sum the ligand terms of a periodic excluded pair at zero distance, one wave at a time."""
+
+    alpha, volume = _CONTACT_ALPHA, edge**3
+    # Both charges have the same phase, so only their products remain.
+    products = q_ligand * q_ligand + 2.0 * q_ligand * q_environment
+    waves = 0.0
+    for n_x in range(-6, 7):
+        for n_y in range(-6, 7):
+            for n_z in range(-6, 7):
+                k2 = (2.0 * math.pi / edge) ** 2 * (n_x * n_x + n_y * n_y + n_z * n_z)
+                if k2 > 0.0:
+                    waves += math.exp(-k2 / (4.0 * alpha * alpha)) / k2
+    return (
+        products * (2.0 * math.pi / volume) * waves
+        - products * math.pi / (2.0 * alpha * alpha * volume)
+        - q_ligand * q_ligand * alpha / math.sqrt(math.pi)
+        - q_ligand * q_environment * 2.0 * alpha / math.sqrt(math.pi)
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"pair": "excluded"}, id="excluded"),
+        pytest.param({"pair": "one-four", "coulomb_one_four_scale": 0.0}, id="one-four-of-zero"),
+        pytest.param({"exception": (0.0, 0.0)}, id="exception-of-zero"),
+    ],
+)
+def test_pairs_without_a_charge_interaction_have_a_finite_energy_at_contact(options):
+    states = [_DECOUPLED, AlchemicalState(0.5, 0.0), AlchemicalState(1.0, 0.0)]
+    options = {"charges": (1.0, -1.0), **options, "ewald_reciprocal_tolerance": 1e-15}
+    contact = _contact_energies(0.0, states, **options)[:, 1]
+    assert contact[2] == pytest.approx(_excluded_contact_energy(1.0, -1.0), abs=1e-11)
+    assert contact[1] == pytest.approx(_excluded_contact_energy(0.5, -1.0), abs=1e-11)
+    assert contact[0] == 0.0
+    # The energy is continuous, so a tiny distance gives the same value.
+    np.testing.assert_allclose(
+        contact, _contact_energies(1e-6, states, **options)[:, 1], rtol=0.0, atol=1e-9
+    )
+    # Inside a ligand two opposite charges at one place cancel everywhere.
+    for annihilate in (False, True):
+        inside = _contact_energies(
+            0.0, states, ligand=(0, 1), annihilate_electrostatics=annihilate, **options
+        )
+        np.testing.assert_allclose(inside[:, 1], 0.0, atol=1e-13)
+
+
+def test_soft_and_inactive_contacts_keep_their_finite_energy():
+    states = [_DECOUPLED, AlchemicalState(0.0, 0.5)]
+    # A soft core of 0.5 at half coupling has an offset of 1/8, so x = 8.
+    soft = 4.0 * 0.5 * (8.0**2 - 8.0)
+    spheres = _contact_energies(0.0, states, epsilon=1.0)
+    np.testing.assert_allclose(spheres[:, 1], [0.0, soft], rtol=1e-13)
+    exception = _contact_energies(0.0, states, exception=(0.0, 1.0))
+    np.testing.assert_allclose(exception[:, 1], [0.0, soft], rtol=1e-13)
+    inside = _contact_energies(0.0, states, epsilon=1.0, ligand=(0, 1), annihilate_sterics=True)
+    np.testing.assert_allclose(inside[:, 1], [0.0, soft], rtol=1e-13)
+    # Nothing acts between the atoms in these states.
+    for options in ({"charges": (1.0, -1.0), "epsilon": 1.0}, {"charges": (1.0, 0.0)}):
+        np.testing.assert_array_equal(_contact_energies(0.0, [_DECOUPLED], **options), 0.0)
+    charged = _contact_energies(0.0, [AlchemicalState(1.0, 1.0)], charges=(1.0, 0.0))
+    assert charged[0, 1] == pytest.approx(charged[0, 0], abs=1e-12)
+
+
+def test_energies_beyond_float64_are_refused():
+    with np.errstate(all="ignore"), pytest.raises(ValueError, match="frame 1 .* float64"):
+        _contact_energies(1e-60, [_COUPLED], epsilon=1.0, copy=(0.0, 0.0, 0.0))
 
 
 def test_evaluate_alchemical_u_kn_env_chunk_boundary_crossing():
