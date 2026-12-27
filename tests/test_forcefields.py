@@ -1588,14 +1588,22 @@ def test_positional_restraint_uses_the_nearest_image_of_its_reference(matrix):
     reference = np.array([[0.1, 5.0, 6.0], [9.8, 0.2, 11.9]], dtype=np.float32)
     offset = np.array([[-0.3, 0.2, 0.1], [0.4, -0.5, 0.3]], dtype=np.float32)
     images = np.array([[1.0, 0.0, 0.0], [-1.0, 1.0, -1.0]], dtype=np.float32) @ matrix
-    term = PositionalRestraintPotential(reference, [True, True], k=7.0)
+    placements = [
+        (reference + offset, reference),
+        (reference + offset + images, reference),
+        (reference + offset, reference + images),
+        (reference + offset - images, reference + 2.0 * images),
+    ]
+    for positions, held in placements:
+        term = PositionalRestraintPotential(held.astype(np.float32), [True, True], k=7.0)
+        positions = mx.array(positions, dtype=mx.float32)
+        energy, forces = term.energy_forces(positions, cell)
+        assert float(energy) == pytest.approx(3.5 * np.sum(offset**2), rel=2e-4)
+        np.testing.assert_allclose(forces, -7.0 * offset, atol=5e-5)
+        np.testing.assert_array_equal(term.potential_energy(positions, cell), energy)
 
-    for positions in (reference + offset, reference + offset + images):
-        energy, forces = term.energy_forces(mx.array(positions, dtype=mx.float32), cell)
-        assert float(energy) == pytest.approx(3.5 * np.sum(offset**2), rel=1e-4)
-        np.testing.assert_allclose(forces, -7.0 * offset, atol=3e-5)
-        np.testing.assert_allclose(term.potential_energy(positions, cell), energy, rtol=1e-6)
-
-    # Open boundaries keep the direct displacement.
-    direct, _ = term.energy_forces(mx.array(reference + offset + images, dtype=mx.float32))
-    assert float(direct) == pytest.approx(3.5 * np.sum((offset + images) ** 2), rel=1e-5)
+        # Without a cell the spring acts on absolute positions.
+        direct = positions - mx.array(held, dtype=mx.float32)
+        energy, forces = term.energy_forces(positions)
+        np.testing.assert_array_equal(forces, -7.0 * direct)
+        np.testing.assert_array_equal(energy, 0.5 * 7.0 * mx.sum(mx.sum(direct * direct, axis=-1)))

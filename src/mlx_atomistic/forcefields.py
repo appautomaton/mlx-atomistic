@@ -489,6 +489,7 @@ class PositionalRestraintPotential:
 
     With a periodic cell, each atom is held to the nearest image of its
     reference, so wrapping its coordinates does not change energy or force.
+    Without a cell, the spring acts on absolute positions.
     """
 
     _neighbor_tile_diagnostic_policy = "ignore"
