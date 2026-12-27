@@ -263,34 +263,23 @@ class LithiumInsertionProfile:
 class InsertionCapacitySummary:
     """Active-electrode gravimetric capacity and specific energy summary.
 
-    Values assume one electron per inserted Li atom, exact 2019 SI constants,
-    and one fixed denominator mass across all selected plateaus. These are
-    active-electrode quantities only, excluding counter-electrode, electrolyte,
-    inactive cell mass, volume work, kinetics, and cycling losses.
+    Uses one electron per Li atom, exact 2019 SI constants, and one fixed molar
+    mass denominator across selected plateaus. Excludes counter-electrode,
+    electrolyte, inactive cell mass, volume work, kinetics, and cycling losses.
 
     Attributes:
-        mass_convention: Caller-chosen denominator mass convention:
-            ``"bare_host"``, ``"max_sampled_loading"``, or
-            ``"selected_end_loading"``.
-        molar_mass_g_per_mol: Denominator molar mass in ``g/mol`` per reduced
-            non-Li host formula unit under ``mass_convention``.
-        start_loading: Lithium loading per reduced host formula unit at the
-            start of the first selected plateau.
-        end_loading: Lithium loading per reduced host formula unit at the end
-            of the last selected plateau.
-        delta_loading: Total transferred lithium per reduced host formula unit
-            across the selected plateaus.
-        mean_voltage_v: Signed charge-weighted mean voltage in volts across the
-            selected plateaus. Negative values are preserved.
-        capacity_mah_per_g: Gravimetric capacity in ``mAh/g`` using one
-            electron per Li atom and ``molar_mass_g_per_mol``.
-        specific_energy_wh_per_kg: Signed specific energy in ``Wh/kg`` equal to
-            the charge-weighted sum of plateau voltages divided by
-            ``molar_mass_g_per_mol``. Negative values are preserved.
-        plateau_count: Number of whole plateaus included in the reduction.
-        voltage_window_v: Applied closed voltage interval
-            ``(min_voltage_v, max_voltage_v)`` in volts, with ``None`` for any
-            unbounded side.
+        mass_convention: Denominator convention (``"bare_host"``,
+            ``"max_sampled_loading"``, or ``"selected_end_loading"``).
+        molar_mass_g_per_mol: Denominator mass in ``g/mol`` per reduced host.
+        start_loading: Start lithium loading of the selected interval.
+        end_loading: End lithium loading of the selected interval.
+        delta_loading: Transferred lithium per reduced host across selected
+            plateaus.
+        mean_voltage_v: Signed charge-weighted mean voltage in volts.
+        capacity_mah_per_g: Gravimetric capacity in ``mAh/g``.
+        specific_energy_wh_per_kg: Signed specific energy in ``Wh/kg``.
+        plateau_count: Number of whole plateaus included.
+        voltage_window_v: Applied closed voltage window ``(min_v, max_v)``.
     """
 
     mass_convention: MassConvention
@@ -545,90 +534,6 @@ def compute_lithium_insertion_profile(
     )
 
 
-def _validate_positive_finite_mass(value: object, symbol: str) -> float:
-    mass = _validate_finite_energy(value, f"molar mass for {symbol!r}")
-    if mass <= 0.0:
-        raise ValueError(f"molar mass for {symbol!r} must be positive")
-    return mass
-
-
-def _validate_voltage_window(
-    voltage_window_v: tuple[float | None, float | None] | None,
-) -> tuple[float | None, float | None]:
-    if voltage_window_v is None:
-        return (None, None)
-    if not isinstance(voltage_window_v, tuple):
-        raise TypeError("voltage_window_v must be a 2-tuple of (min_v, max_v) or None")
-    if len(voltage_window_v) != 2:
-        raise ValueError("voltage_window_v must contain exactly two bounds (min_v, max_v)")
-    raw_low, raw_high = voltage_window_v
-    low = None if raw_low is None else _validate_finite_energy(raw_low, "voltage_window_v[0]")
-    high = None if raw_high is None else _validate_finite_energy(raw_high, "voltage_window_v[1]")
-    if low is not None and high is not None and low > high:
-        raise ValueError("voltage_window_v lower bound must not exceed upper bound")
-    return (low, high)
-
-
-def _validate_mass_convention(mass_convention: object) -> MassConvention:
-    if not isinstance(mass_convention, str):
-        raise TypeError("mass_convention must be a string")
-    if mass_convention not in _MASS_CONVENTIONS:
-        choices = ", ".join(repr(item) for item in _MASS_CONVENTIONS)
-        raise ValueError(f"mass_convention must be one of {choices}, got {mass_convention!r}")
-    return mass_convention  # type: ignore[return-value]
-
-
-def _validate_profile_for_capacity(
-    profile: object,
-) -> tuple[LithiumInsertionProfile, Mapping[str, int], float]:
-    if not isinstance(profile, LithiumInsertionProfile):
-        raise TypeError("profile must be a LithiumInsertionProfile")
-    host_formula = _validate_counts(profile.host_formula, "profile.host_formula")
-    if "Li" in host_formula:
-        raise ValueError("profile.host_formula must contain only non-Li host elements")
-    if not isinstance(profile.hull, tuple) or len(profile.hull) < 2:
-        raise ValueError("profile.hull must contain at least two HullVertex entries")
-    if not isinstance(profile.plateaus, tuple) or not profile.plateaus:
-        raise ValueError("profile.plateaus must contain at least one VoltagePlateau")
-    max_vertex = profile.hull[-1]
-    if not isinstance(max_vertex, HullVertex):
-        raise TypeError("profile.hull entries must be HullVertex instances")
-    max_loading = _validate_finite_energy(max_vertex.loading, "profile.max_loading")
-    if max_loading < 0.0:
-        raise ValueError("profile.max_loading must be nonnegative")
-    return profile, host_formula, max_loading
-
-
-def _resolve_molar_mass(
-    host_formula: Mapping[str, int],
-    *,
-    molar_masses_g_per_mol: object,
-    mass_convention: MassConvention,
-    mass_loading: float,
-) -> float:
-    if not isinstance(molar_masses_g_per_mol, Mapping):
-        raise TypeError("molar_masses_g_per_mol must be a mapping from element symbol to g/mol")
-    host_mass = 0.0
-    for symbol, count in host_formula.items():
-        if symbol not in molar_masses_g_per_mol:
-            raise ValueError(f"missing molar mass for host element {symbol!r}")
-        mass = _validate_positive_finite_mass(molar_masses_g_per_mol[symbol], symbol)
-        host_mass += count * mass
-        if not math.isfinite(host_mass):
-            raise ValueError("host molar mass overflowed float64")
-    li_mass = 0.0
-    if mass_convention != "bare_host" or "Li" in molar_masses_g_per_mol:
-        if "Li" not in molar_masses_g_per_mol:
-            raise ValueError(
-                f"missing molar mass for 'Li' required by mass_convention={mass_convention!r}"
-            )
-        li_mass = _validate_positive_finite_mass(molar_masses_g_per_mol["Li"], "Li")
-    total_mass = host_mass if mass_convention == "bare_host" else host_mass + mass_loading * li_mass
-    if not math.isfinite(total_mass) or total_mass <= 0.0:
-        raise ValueError("resolved molar mass is non-positive or overflowed float64")
-    return total_mass
-
-
 def compute_lithium_insertion_capacity(
     profile: LithiumInsertionProfile,
     *,
@@ -638,86 +543,95 @@ def compute_lithium_insertion_capacity(
 ) -> InsertionCapacitySummary:
     """Reduce a `LithiumInsertionProfile` to active-electrode capacity and specific energy.
 
-    Selects whole plateaus whose signed voltage lies within the optional closed
-    interval ``voltage_window_v`` (all plateaus by default) in a single O(1)
-    extra-space pass without copying plateaus or rebuilding the convex hull.
-    Transferred charge uses one electron per inserted Li atom with exact 2019
-    SI constants (``e * N_A / 3.6`` in ``mAh/mol``). All selected steps share
-    one denominator molar mass determined by ``mass_convention`` and the
-    caller-provided elemental molar masses in ``g/mol``. Signed voltages are
-    preserved, so negative plateaus reduce or invert ``mean_voltage_v`` and
-    ``specific_energy_wh_per_kg``.
-
-    The highest sampled loading in ``profile`` need not represent the physical
-    limit of lithium insertion. Results describe active-electrode gravimetric
-    quantities only and omit counter-electrode, electrolyte, inactive cell
-    mass, volume estimates, kinetics, and cycling losses.
+    Selects whole plateaus in the optional closed ``voltage_window_v`` in one
+    O(1)-space pass without copying plateaus or rebuilding the hull. Uses one
+    electron per Li atom, exact 2019 SI constants (``e * N_A / 3.6`` in
+    ``mAh/mol``), and one fixed denominator mass under ``mass_convention``.
+    Negative voltages stay signed. The highest sampled loading need not be the
+    physical limit of insertion, and cell-level inactive mass is excluded.
 
     Args:
-        profile: Existing `LithiumInsertionProfile` produced on a consistent
-            energy convention.
+        profile: Existing `LithiumInsertionProfile` with consistent hull and
+            plateau endpoints.
         molar_masses_g_per_mol: Mapping from canonical element symbol to
-            positive finite molar mass in ``g/mol`` (making isotope choices
-            explicit). Must cover all elements in ``profile.host_formula``, and
-            ``"Li"`` whenever ``mass_convention`` is not ``"bare_host"``.
-        mass_convention: Denominator mass convention: ``"bare_host"`` (reduced
-            non-Li host alone), ``"max_sampled_loading"`` (host plus
-            ``profile.max_loading`` Li), or ``"selected_end_loading"`` (host
-            plus the final loading of the selected voltage window).
-        voltage_window_v: Optional closed voltage interval
-            ``(min_voltage_v, max_voltage_v)`` in volts. Either endpoint may be
-            ``None`` for a one-sided bound, and ``None`` selects all plateaus.
+            positive finite molar mass in ``g/mol`` (making isotopes explicit).
+        mass_convention: Denominator convention: ``"bare_host"``,
+            ``"max_sampled_loading"``, or ``"selected_end_loading"``.
+        voltage_window_v: Optional closed ``(min_v, max_v)`` interval in volts
+            with ``None`` for an unbounded side, or ``None`` for all plateaus.
 
     Returns:
-        An immutable `InsertionCapacitySummary` with transferred lithium,
-        gravimetric capacity in ``mAh/g``, signed specific energy in ``Wh/kg``,
-        charge-weighted mean voltage, loading span, and denominator mass.
+        Immutable `InsertionCapacitySummary` for the selected plateaus.
 
     Raises:
-        TypeError: If ``profile``, ``molar_masses_g_per_mol``,
-            ``mass_convention``, ``voltage_window_v``, or any mass/bound has an
-            unsupported type.
-        ValueError: If ``mass_convention`` or ``voltage_window_v`` is invalid,
-            if no plateau falls inside ``voltage_window_v``, if required molar
-            masses are missing or non-positive, if ``profile`` plateaus are
-            malformed or non-monotone, or if any output overflows float64.
+        TypeError: If arguments or nested profile fields have invalid types.
+        ValueError: If ``mass_convention``, ``voltage_window_v``, masses, or
+            hull/plateau consistency fail, no plateau is selected, or float64
+            cannot represent the answer.
     """
-    validated_profile, host_formula, max_loading = _validate_profile_for_capacity(profile)
-    convention = _validate_mass_convention(mass_convention)
-    low_v, high_v = _validate_voltage_window(voltage_window_v)
+    if not isinstance(profile, LithiumInsertionProfile):
+        raise TypeError("profile must be a LithiumInsertionProfile")
+    host_formula = _validate_counts(profile.host_formula, "profile.host_formula")
+    if "Li" in host_formula:
+        raise ValueError("profile.host_formula must contain only non-Li host elements")
+    if not isinstance(mass_convention, str):
+        raise TypeError("mass_convention must be a string")
+    if mass_convention not in _MASS_CONVENTIONS:
+        choices = ", ".join(repr(item) for item in _MASS_CONVENTIONS)
+        raise ValueError(f"mass_convention must be one of {choices}, got {mass_convention!r}")
+    if not isinstance(molar_masses_g_per_mol, Mapping):
+        raise TypeError("molar_masses_g_per_mol must be a mapping from element symbol to g/mol")
+
+    low_v: float | None = None
+    high_v: float | None = None
+    if voltage_window_v is not None:
+        if not isinstance(voltage_window_v, tuple):
+            raise TypeError("voltage_window_v must be a 2-tuple of (min_v, max_v) or None")
+        if len(voltage_window_v) != 2:
+            raise ValueError("voltage_window_v must contain exactly two bounds (min_v, max_v)")
+        raw_low, raw_high = voltage_window_v
+        low_v = None if raw_low is None else _validate_finite_energy(raw_low, "voltage_window_v[0]")
+        high_v = (
+            None if raw_high is None else _validate_finite_energy(raw_high, "voltage_window_v[1]")
+        )
+        if low_v is not None and high_v is not None and low_v > high_v:
+            raise ValueError("voltage_window_v lower bound must not exceed upper bound")
+
+    hull, plateaus = profile.hull, profile.plateaus
+    if (
+        not isinstance(hull, tuple)
+        or not isinstance(plateaus, tuple)
+        or not plateaus
+        or len(plateaus) + 1 != len(hull)
+    ):
+        raise ValueError("profile.plateaus must span all adjacent vertices of profile.hull")
 
     selected_count = 0
-    start_loading = 0.0
-    end_loading = 0.0
-    delta_loading = 0.0
-    charge_voltage_sum = 0.0
-    prev_end_loading: float | None = None
+    start_loading = end_loading = delta_loading = charge_voltage_sum = 0.0
     prev_voltage: float | None = None
+    max_loading = 0.0
 
-    for index, plateau in enumerate(validated_profile.plateaus):
+    for index, plateau in enumerate(plateaus):
         if not isinstance(plateau, VoltagePlateau):
             raise TypeError(f"profile.plateaus[{index}] must be a VoltagePlateau")
-        if not isinstance(plateau.start, HullVertex) or not isinstance(plateau.end, HullVertex):
-            raise TypeError(f"profile.plateaus[{index}] endpoints must be HullVertex instances")
-        p_start = _validate_finite_energy(
-            plateau.start.loading, f"profile.plateaus[{index}].start.loading"
-        )
-        p_end = _validate_finite_energy(
-            plateau.end.loading, f"profile.plateaus[{index}].end.loading"
-        )
-        p_volt = _validate_finite_energy(
-            plateau.voltage_v, f"profile.plateaus[{index}].voltage_v"
-        )
+        h_start, h_end = hull[index], hull[index + 1]
+        if not isinstance(h_start, HullVertex) or not isinstance(h_end, HullVertex):
+            raise TypeError("profile.hull entries must be HullVertex instances")
+        if plateau.start != h_start or plateau.end != h_end:
+            raise ValueError(
+                f"profile.plateaus[{index}] endpoints must match adjacent profile.hull vertices"
+            )
+        p_start = _validate_finite_energy(h_start.loading, f"profile.hull[{index}].loading")
+        p_end = _validate_finite_energy(h_end.loading, f"profile.hull[{index + 1}].loading")
+        p_volt = _validate_finite_energy(plateau.voltage_v, f"profile.plateaus[{index}].voltage_v")
         if p_start < 0.0 or p_end <= p_start:
             raise ValueError(
                 f"profile.plateaus[{index}] must have 0 <= start.loading < end.loading"
             )
-        if prev_end_loading is not None and p_start != prev_end_loading:
-            raise ValueError("profile.plateaus must be contiguous in increasing loading order")
         if prev_voltage is not None and p_volt > prev_voltage:
             raise ValueError("profile.plateaus must be in non-increasing voltage order")
-        prev_end_loading = p_end
         prev_voltage = p_volt
+        max_loading = p_end
 
         if (low_v is not None and p_volt < low_v) or (high_v is not None and p_volt > high_v):
             continue
@@ -735,22 +649,38 @@ def compute_lithium_insertion_capacity(
 
     if selected_count == 0:
         raise ValueError("voltage_window_v selected no plateau")
-    if prev_end_loading is not None and prev_end_loading > max_loading:
-        raise ValueError("profile plateau loading exceeds profile.max_loading")
+
+    host_mass = 0.0
+    for symbol, count in host_formula.items():
+        if symbol not in molar_masses_g_per_mol:
+            raise ValueError(f"missing molar mass for host element {symbol!r}")
+        mass = _validate_finite_energy(molar_masses_g_per_mol[symbol], f"molar mass for {symbol!r}")
+        if mass <= 0.0:
+            raise ValueError(f"molar mass for {symbol!r} must be positive")
+        host_mass += count * mass
+        if not math.isfinite(host_mass):
+            raise ValueError("host molar mass overflowed float64")
+
+    li_mass = 0.0
+    if mass_convention != "bare_host" or "Li" in molar_masses_g_per_mol:
+        if "Li" not in molar_masses_g_per_mol:
+            raise ValueError(
+                f"missing molar mass for 'Li' required by mass_convention={mass_convention!r}"
+            )
+        li_mass = _validate_finite_energy(molar_masses_g_per_mol["Li"], "molar mass for 'Li'")
+        if li_mass <= 0.0:
+            raise ValueError("molar mass for 'Li' must be positive")
 
     mass_loading = (
         0.0
-        if convention == "bare_host"
+        if mass_convention == "bare_host"
         else max_loading
-        if convention == "max_sampled_loading"
+        if mass_convention == "max_sampled_loading"
         else end_loading
     )
-    molar_mass = _resolve_molar_mass(
-        host_formula,
-        molar_masses_g_per_mol=molar_masses_g_per_mol,
-        mass_convention=convention,
-        mass_loading=mass_loading,
-    )
+    molar_mass = host_mass if mass_convention == "bare_host" else host_mass + mass_loading * li_mass
+    if not math.isfinite(molar_mass) or molar_mass <= 0.0:
+        raise ValueError("resolved molar mass cannot be represented in float64")
 
     mean_voltage_v = charge_voltage_sum / delta_loading
     capacity_mah_per_g = (delta_loading / molar_mass) * _MAH_PER_MOL_ELECTRON
@@ -764,7 +694,7 @@ def compute_lithium_insertion_capacity(
         raise ValueError("insertion capacity or specific energy cannot be represented in float64")
 
     return InsertionCapacitySummary(
-        mass_convention=convention,
+        mass_convention=mass_convention,  # type: ignore[arg-type]
         molar_mass_g_per_mol=molar_mass,
         start_loading=start_loading,
         end_loading=end_loading,
