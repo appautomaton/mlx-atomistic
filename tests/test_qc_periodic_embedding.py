@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 import tracemalloc
 import warnings
+from collections.abc import Sequence
 from dataclasses import FrozenInstanceError
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic._nearest_image import prepare_cell
 from mlx_atomistic.qc import periodic_embedding as module
 from mlx_atomistic.qc.basis import load_basis
@@ -464,6 +466,203 @@ def test_distances_equal_a_search_of_all_images(monkeypatch: pytest.MonkeyPatch)
     np.testing.assert_allclose(
         _min_distance_to_mm(points[:1], none, shell, basis, inverse), 0.3, rtol=1e-12
     )
+
+
+class _Unread:
+    """A small input with a shape that fails when its values are read."""
+
+    def __init__(self, *shape: int) -> None:
+        self.shape = shape
+
+    def __array__(self, *args: object, **kwargs: object) -> np.ndarray:
+        raise AssertionError("values were read before the memory request")
+
+
+class _UnreadRows(Sequence):
+    """The same for a sequence, which has only a length."""
+
+    def __init__(self, length: int) -> None:
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: object) -> object:
+        raise AssertionError("values were read before the memory request")
+
+
+def _record_requests(monkeypatch: pytest.MonkeyPatch, *, refuse: bool = False) -> list[int]:
+    requests: list[int] = []
+
+    def admit(*, additional_bytes: int) -> None:
+        requests.append(additional_bytes)
+        if refuse:
+            raise MemoryError("refused")
+
+    monkeypatch.setattr(_admission, "admit", admit)
+    return requests
+
+
+_CUTS = {"alpha": 0.65, "r_cut": 8.0, "g_cut": 6.0}
+
+
+def _solve_unread(**changes: float) -> None:
+    compute_periodic_ewald_potential(
+        np.diag([8.0, 8.0, 8.0]), _Unread(2, 3), _Unread(2), _UnreadRows(3), **{**_CUTS, **changes}
+    )
+
+
+def _embed_unread(**changes: object) -> None:
+    build_periodic_compensated_embedding(
+        _Unread(1, 3),
+        _NO_SHELL,
+        np.diag([8.0, 8.0, 8.0]),
+        _UnreadRows(2),
+        _Unread(2),
+        **{**_CUTS, "n_surface_charges": 32, **changes},
+    )
+
+
+@pytest.mark.parametrize("call", [_solve_unread, _embed_unread], ids=["ewald", "embedding"])
+def test_refused_memory_comes_before_inputs_grids_and_fit(monkeypatch, call) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("allocated before the memory request")
+
+    monkeypatch.setattr(np, "meshgrid", fail)
+    monkeypatch.setattr(module.scipy.linalg, "svd", fail)
+    monkeypatch.setattr(module, "_zero_sum_orthonormal_basis", fail)
+    requests = _record_requests(monkeypatch, refuse=True)
+    sizes = {}
+    for changes in ({}, {"g_cut": 12.0}, {"r_cut": 40.0}):
+        with pytest.raises(MemoryError, match="refused"):
+            call(**changes)
+        sizes[next(iter(changes), "base")] = requests[-1]
+    assert len(requests) == 3
+    # Three index arrays in 8 bytes hold every candidate before the cutoff removes any. The
+    # cube has edge 8, so the indices reach 7 or 15 for waves and 6 for images within 40 bohr.
+    assert sizes["base"] > 24 * 15**3
+    assert sizes["g_cut"] - sizes["base"] > 24 * (31**3 - 15**3)
+    assert sizes["r_cut"] > 24 * 13**3
+    # The request and the grid use the same limits.
+    assert math.prod(2 * n + 1 for n in module._recip_index_limits(np.diag([8.0] * 3), 6.0)) == 3375
+    assert module._real_index_limits(np.diag([0.125] * 3), 40.0) == [6, 6, 6]
+    with pytest.raises(ValueError, match="r_cut is too large"):
+        module._real_index_limits(np.diag([1e10] * 3), 1e300)
+
+
+def test_wrong_shapes_are_refused_before_a_copy_or_a_request(monkeypatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("copied an input of the wrong shape")
+
+    monkeypatch.setattr(module, "_as_real_f64_copy", fail)
+    requests = _record_requests(monkeypatch)
+    wide = np.zeros((1, 16), dtype=np.float32)
+    cube = np.diag([8.0, 8.0, 8.0])
+    points = np.zeros((2, 3))
+    with pytest.raises(ValueError, match=r"\(3, 3\) matrix, got shape \(2, 16\)"):
+        _validate_cell_bohr(np.zeros((2, 16), dtype=np.float32))
+    with pytest.raises(ValueError, match=r"\(3, 3\) matrix"):
+        _validate_cell_bohr([np.zeros(16), np.zeros(3), np.zeros(3)])
+    # The cell is copied before the request. Its nine numbers do not matter here.
+    monkeypatch.setattr(module, "_validate_cell_bohr", lambda cell: (cell, cube / 64.0, 512.0))
+    charges = np.zeros(2)
+    for mm, q, probes, name in (
+        (wide, charges, points, "mm_positions_bohr"),
+        (points, np.zeros(16), points, "mm_charges"),
+        (points, np.zeros((2, 16)), points, "mm_charges"),
+        (points, [0.0] * 16, points, "mm_charges"),
+        (points, charges, wide, "probe_positions_bohr"),
+        (points, charges, np.zeros(3), "probe_positions_bohr"),
+    ):
+        with pytest.raises(ValueError, match=f"{name} must have shape"):
+            compute_periodic_ewald_potential(cube, mm, q, probes, **_CUTS)
+    for qm, mm, q, name in (
+        (wide, points, charges, "qm_positions_bohr"),
+        (points, wide, charges, "box_mm_positions_bohr"),
+        (points, points, np.zeros(16), "box_mm_charges"),
+    ):
+        with pytest.raises(ValueError, match=f"{name} must have shape"):
+            build_periodic_compensated_embedding(qm, _NO_SHELL, cube, mm, q, **_CUTS)
+    assert not requests
+    # A sequence shows only its length, so its rows are checked after the request.
+    with pytest.raises(ValueError, match="must have shape"):
+        module._validate_coords_2d([[0.0] * 3, np.zeros(16)], "mm_positions_bohr")
+    with pytest.raises(ValueError, match="must have shape"):
+        module._validate_charges_1d([0.0, np.zeros(16)], 2, "mm_charges")
+
+
+def test_every_accepted_form_of_the_inputs_gives_the_same_field() -> None:
+    cube = np.diag([8.0, 8.0, 8.0])
+    probes = np.array([[0.5, -0.8, 0.2]])
+    expected = compute_periodic_ewald_potential(cube, _PAIR, np.array([1.0, -1.0]), probes, **_CUTS)
+    for convert in (np.ndarray.tolist, list, tuple, mx.array):
+        result = compute_periodic_ewald_potential(
+            convert(cube), convert(_PAIR), convert(np.array([1.0, -1.0])), convert(probes), **_CUTS
+        )
+        # Arrays of MLX hold these positions and charges exactly, and the probe in float32.
+        np.testing.assert_allclose(
+            result.potential_ha_per_e, expected.potential_ha_per_e, atol=1e-7
+        )
+    for empty in ([], (), np.empty(0), np.empty((0, 3))):
+        assert compute_periodic_ewald_potential(cube, empty, [], probes).n_real_shifts == 0
+        assert compute_periodic_ewald_potential(cube, _PAIR, [1, -1], empty).n_real_shifts == 0
+
+
+@pytest.mark.parametrize("preserve", [True, False], ids=["keep-charge", "free-charge"])
+def test_embedding_request_grows_with_the_surface(monkeypatch, preserve: bool) -> None:
+    requests = _record_requests(monkeypatch, refuse=True)
+    monkeypatch.setattr(module, "_EWALD_SCRATCH_CAP_BYTES", 1 << 18)
+    for n_surface in (64, 256):
+        with pytest.raises(MemoryError, match="refused"):
+            _embed_unread(
+                n_surface_charges=n_surface, preserve_shell_net_charge=preserve, g_cut=0.5
+            )
+    # Distances, their inverse, the copy and the left vectors of the decomposition have one row
+    # for each of the 3 * n_surface probes.
+    assert requests[1] - requests[0] > 4 * 8 * 3 * (256**2 - 64**2)
+
+
+@pytest.mark.parametrize("preserve", [True, False], ids=["keep-charge", "free-charge"])
+def test_one_request_covers_the_measured_peak(monkeypatch, preserve: bool) -> None:
+    requests = _record_requests(monkeypatch)
+    # Small blocks let the grids and the fit dominate in small examples.
+    monkeypatch.setattr(module, "_EWALD_SCRATCH_CAP_BYTES", 1 << 18)
+    cell = np.diag([8.0, 8.0, 8.0])
+    none = np.empty((0, 3))
+
+    def embed(n_surface: int, positions: np.ndarray = _PAIR, **changes: float) -> object:
+        return build_periodic_compensated_embedding(
+            [[0.0, 0.0, 0.0]],
+            _NO_SHELL,
+            cell,
+            positions,
+            np.array([1.0, -1.0])[: len(positions)],
+            n_surface_charges=n_surface,
+            preserve_shell_net_charge=preserve,
+            **{**_CUTS, **changes},
+        )
+
+    cases = [
+        lambda: embed(128),
+        lambda: embed(32, g_cut=12.0),
+        lambda: embed(32, none),
+        lambda: compute_periodic_ewald_potential(cell, _PAIR, [1.0, -1.0], [[0.0] * 3], **_CUTS),
+        lambda: compute_periodic_ewald_potential(cell, none, [], [[0.0] * 3], **_CUTS),
+    ]
+    for run in cases:
+        run()
+        requests.clear()
+        tracemalloc.start()
+        run()
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        # The lattice sums inside a fit belong to the request of the fit.
+        assert len(requests) == 1
+        assert peak < requests[0]
+    # Without atoms there are no grids.
+    assert requests[0] < 24 * 15**3
+    empty = embed(32, none)
+    np.testing.assert_allclose(empty.surface_charges, 0.0, atol=1e-15)
 
 
 def test_periodic_embedding_edge_cases_and_validation_guards() -> None:
