@@ -420,7 +420,7 @@ def _single_pseudopotential_payload(
         "valence_charge": pseudo.valence_charge,
     }
     if pseudo.format == PseudopotentialFormat.GTH:
-        return {
+        payload: dict[str, object] = {
             **common,
             "gth_rloc": pseudo.gth_rloc,
             "gth_coefficients": list(pseudo.gth_coefficients),
@@ -433,6 +433,9 @@ def _single_pseudopotential_payload(
                 for channel in pseudo.gth_channels
             ],
         }
+        if pseudo.gth_local_only:
+            payload["gth_local_only"] = True
+        return payload
     compatible = pseudo.periodic_upf_compatible or (
         allow_nlcc and pseudo.periodic_upf_nlcc_compatible
     )

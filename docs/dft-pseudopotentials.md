@@ -91,7 +91,13 @@ V_local(r) = -Z_ion erf(r / √2 r_loc) / r
 
 The derivative of this local form is used for fixed-density ion-force checks.
 GTH nonlocal channel metadata is parsed and applied by the same separable
-operator path when projector metadata is present.
+operator path when projector metadata is present. GTH inputs that explicitly
+declare zero nonlocal channels (`nnonloc = 0` in standalone files or CP2K
+databases, recorded immutably as `gth_local_only=True`) execute through the
+same periodic operator interface with exact zero nonlocal action, energy, and
+forces, skipping projector setup and cache allocations, and mix cleanly with
+projecting GTH species while keeping unmarked empty GTH inputs and GTH plus UPF
+mixtures rejected.
 
 The periodic plane-wave GTH path implements normalized real spherical
 harmonics including the five d-channel projectors in Quantum ESPRESSO

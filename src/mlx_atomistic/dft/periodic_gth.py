@@ -44,8 +44,18 @@ def _validated_gth(pseudopotential: PseudopotentialData) -> None:
     if str(pseudopotential.format) != "gth":
         msg = "periodic GTH operators require a GTH pseudopotential"
         raise ValueError(msg)
-    if pseudopotential.gth_rloc is None:
-        msg = "GTH local radius is missing"
+    if (
+        pseudopotential.gth_rloc is None
+        or not np.isfinite(float(pseudopotential.gth_rloc))
+        or float(pseudopotential.gth_rloc) <= 0.0
+    ):
+        msg = "GTH local radius must be positive and finite"
+        raise ValueError(msg)
+    if len(pseudopotential.gth_coefficients) > 4:
+        msg = "GTH supports at most 4 local coefficients"
+        raise ValueError(msg)
+    if any(not np.isfinite(float(value)) for value in pseudopotential.gth_coefficients):
+        msg = "GTH local coefficients must be finite"
         raise ValueError(msg)
 
 
@@ -557,11 +567,26 @@ def _projector_context_identity(
     return digest.hexdigest()
 
 
+def _validated_gth_nonlocal_declaration(
+    pseudopotentials: Sequence[PseudopotentialData],
+) -> None:
+    if any(
+        not value.gth_channels and not value.gth_local_only
+        for value in pseudopotentials
+    ):
+        msg = (
+            "every GTH pseudopotential must have complete nonlocal channels "
+            "or explicitly declare zero nonlocal channels"
+        )
+        raise ValueError(msg)
+
+
 def _flattened_gth_coupling(
     pseudopotentials: Sequence[PseudopotentialData],
 ) -> tuple[mx.array, int]:
     """Return the block coupling for the canonical flattened projector order."""
 
+    _validated_gth_nonlocal_declaration(pseudopotentials)
     blocks = [
         np.asarray(channel.coupling_matrix, dtype=np.float32)
         for pseudopotential in pseudopotentials
@@ -641,9 +666,14 @@ def _nonlocal_forces_from_flattened_projectors(
     ion_forces = []
     offset = 0
     for count in per_ion_counts:
-        ion_forces.append(
-            mx.sum(per_projector_force[offset : offset + count], axis=0)
-        )
+        if count == 0:
+            ion_forces.append(mx.zeros((3,), dtype=mx.float32))
+        else:
+            ion_forces.append(
+                mx.sum(per_projector_force[offset : offset + count], axis=0).astype(
+                    mx.float32
+                )
+            )
         offset += count
     return mx.stack(ion_forces, axis=0).astype(mx.float32)
 
@@ -676,9 +706,7 @@ class PeriodicGTHNonlocalOperator:
     ):
         centers = _positions(positions)
         per_ion = _per_ion_pseudopotentials(pseudopotential, int(centers.shape[0]))
-        if any(not value.gth_channels for value in per_ion):
-            msg = "every GTH pseudopotential must have complete nonlocal channels"
-            raise ValueError(msg)
+        _validated_gth_nonlocal_declaration(per_ion)
         projector_cache = _ProjectorCache(cache_budget_bytes) if cache is None else cache
         context_identity = _projector_context_identity(
             per_ion,
@@ -888,6 +916,8 @@ class PeriodicGTHNonlocalOperator:
         bucket_size = batch.bucket_size
         output_bytes = lane_count * vector_count * bucket_size * 8
         reference = operators[0]
+        if reference._projector_count == 0:
+            return output_bytes
         harmonic_width = reference._harmonic_width
         estimate = lane_count * bucket_size * (1 + harmonic_width) * 4
         projector_bytes = lane_count * reference._projector_count * bucket_size * 8
@@ -999,6 +1029,13 @@ class PeriodicGTHNonlocalOperator:
         self,
         vectors: mx.array,
     ) -> mx.array:
+        projecting_ions = [
+            (ion_index, pseudopotential)
+            for ion_index, pseudopotential in enumerate(self.pseudopotentials)
+            if pseudopotential.gth_channels
+        ]
+        if not projecting_ions:
+            return mx.zeros((0, int(vectors.shape[0])), dtype=mx.complex64)
         base_cache: dict[str, mx.array] = (
             {}
             if self._species_base_projectors is None
@@ -1006,7 +1043,7 @@ class PeriodicGTHNonlocalOperator:
         )
         missing_species = [
             (fingerprint, pseudopotential)
-            for pseudopotential in self.pseudopotentials
+            for _ion_index, pseudopotential in projecting_ions
             for fingerprint in (_pseudopotential_fingerprint(pseudopotential),)
             if fingerprint not in base_cache
         ]
@@ -1036,16 +1073,23 @@ class PeriodicGTHNonlocalOperator:
                 newly_cached.append(base_matrix)
             if self._species_base_projectors is not None and newly_cached:
                 mx.eval(*newly_cached)
-        centers = mx.array(np.asarray(self.positions, dtype=np.float32))
+        projecting_centers = mx.array(
+            np.asarray(
+                [self.positions[ion_index] for ion_index, _pseudo in projecting_ions],
+                dtype=np.float32,
+            )
+        )
         phases = mx.exp(
             mx.array(-1j, dtype=mx.complex64)
-            * mx.sum(vectors[None, :, :] * centers[:, None, :], axis=-1)
+            * mx.sum(vectors[None, :, :] * projecting_centers[:, None, :], axis=-1)
         )
         rows = []
-        for ion_index, pseudopotential in enumerate(self.pseudopotentials):
+        for phase_index, (_ion_index, pseudopotential) in enumerate(projecting_ions):
             fingerprint = _pseudopotential_fingerprint(pseudopotential)
             base_beta = base_cache[fingerprint]
-            rows.append((base_beta * phases[ion_index : ion_index + 1, :]).astype(mx.complex64))
+            rows.append(
+                (base_beta * phases[phase_index : phase_index + 1, :]).astype(mx.complex64)
+            )
         return mx.concatenate(rows, axis=0)
 
     @staticmethod
@@ -1189,6 +1233,12 @@ class PeriodicGTHNonlocalOperator:
             coefficients,
             batch,
         )
+        if reference._projector_count == 0:
+            output = mx.zeros(batch.values.shape, dtype=mx.complex64)
+            if evaluate:
+                mx.eval(output)
+            PeriodicGTHNonlocalOperator._finalize_batch_metrics(lane_data, metrics)
+            return output, tuple(metrics)
         group_count = reference._projector_group_count
         flattened_projectors = [
             PeriodicGTHNonlocalOperator._projectors_for_batch_lane(
@@ -1314,6 +1364,11 @@ class PeriodicGTHNonlocalOperator:
         if not np.all(np.isfinite(occupation_values)):
             msg = "occupations must contain only finite values"
             raise ValueError(msg)
+        if self._projector_count == 0:
+            result = mx.zeros((int(self.positions.shape[0]), 3), dtype=mx.float32)
+            if evaluate:
+                mx.eval(result)
+            return result
 
         vectors = self.basis._layout._active_shifted_vectors
         beta = self._projectors_compact()
@@ -1400,6 +1455,7 @@ class PeriodicGTHNonlocalOperator:
                 angular_by_ion[0] if homogeneous else angular_by_ion
             ),
             "angular_projector_count_total": sum(angular_by_ion),
+            "local_only": self._projector_count == 0,
             "kpoint_cartesian_bohr_inverse": list(self.basis.kpoint_cartesian),
         }
 

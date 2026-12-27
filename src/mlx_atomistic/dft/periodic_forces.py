@@ -771,14 +771,18 @@ def periodic_scf_forces(
 
     forces = _validated_force_sum(local, nonlocal_force, ion_ewald_f64, nlcc_f64)
     timings["total"] = (perf_counter() - total_start) * 1000.0
+    nonlocal_provenance = (
+        "zero_declared_local_only"
+        if pseudopotential_format == "gth"
+        and all(pseudo.gth_local_only for pseudo in system.pseudopotentials)
+        else "analytic_projector_phase_derivative"
+    )
     provenance = {
         "pseudopotential_format": pseudopotential_format,
         f"local_{pseudopotential_format}": (
             "analytic_reciprocal_density_phase_derivative"
         ),
-        f"nonlocal_{pseudopotential_format}": (
-            "analytic_projector_phase_derivative"
-        ),
+        f"nonlocal_{pseudopotential_format}": nonlocal_provenance,
         "ion_ewald": "analytic_ewald_derivative",
         "pulay": "zero_for_fixed_cell_plane_wave_basis",
         "stationarity": "converged_scf_required",
