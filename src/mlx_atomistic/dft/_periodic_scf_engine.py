@@ -62,6 +62,7 @@ from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_nonlocal_operator,
     _periodic_pseudopotential_format,
     _PeriodicNonlocalOperator,
+    _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._periodic_spin_occupations import (
     _PeriodicSpinOccupationResult,
@@ -93,6 +94,9 @@ from mlx_atomistic.dft.periodic_gth import (
 )
 from mlx_atomistic.dft.periodic_upf import (
     PeriodicUPFNonlocalOperator,
+    _build_frozen_nlcc_core_admitted,
+    _FrozenNLCCCore,
+    _nlcc_core_density_plan,
     _upf_local_potential_grid_cached,
 )
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
@@ -551,6 +555,7 @@ class _PeriodicSCFSetup:
     nonlocal_operators: dict[int, _PeriodicNonlocalOperator]
     spin_nonlocal_operators: tuple[dict[int, _PeriodicNonlocalOperator], ...]
     local_potential: mx.array
+    nlcc_core: _FrozenNLCCCore | None
     mixer: LinearMixer | PulayDIISMixer
     magnetization_mixer: LinearMixer | None
     ewald_energy: float
@@ -684,7 +689,7 @@ class _PeriodicSCFController:
             if n_bands is None
             else n_bands
         )
-        cls._validate_request(
+        has_nlcc = cls._validate_request(
             system,
             kpoint_mesh=kpoint_mesh,
             band_count=band_count,
@@ -693,17 +698,28 @@ class _PeriodicSCFController:
             basis_integer_g=basis_integer_g,
             resume_state=resume_state,
             config=scf_config,
+            xc_functional=xc,
+            pause=pause,
+            checkpoint_callback=checkpoint_callback,
         )
         if not np.isfinite(cutoff_hartree) or cutoff_hartree <= 0.0:
             raise ValueError("cutoff_hartree must be finite and positive")
         grid_size = system.grid.size
+        nlcc_groups: list[tuple[object, list[int], np.ndarray]] = []
+        nlcc_build_bytes = 0
+        if has_nlcc:
+            nlcc_groups, nlcc_build_bytes = _nlcc_core_density_plan(
+                system.pseudopotentials,
+                system.positions,
+                grid_size=grid_size,
+            )
         active_bound = _active_plane_wave_bound(system.grid, cutoff_hartree)
         channels = 1 if spin is None else 2
         layout_elements = active_bound * len(kpoint_mesh.points)
         if basis_integer_g is not None:
             layout_elements = sum(len(values) for values in basis_integer_g)
         reduction = kpoint_mesh._symmetry_reduction
-        setup_grid_bytes = 64 * grid_size
+        setup_grid_bytes = 64 * grid_size + nlcc_build_bytes
         if reduction is not None:
             operations = {
                 member.reciprocal_operation
@@ -801,6 +817,9 @@ class _PeriodicSCFController:
             gamma_basis = fixed_plan.gamma_basis
             active_counts = tuple(bases[index].active_count for index in owned_indices)
             density_fields = 24 if spin is None else 40
+            if has_nlcc:
+                # Resident float64 + float32 frozen core plus total XC density.
+                density_fields += 4
             if scf_config.mixer == "diis":
                 density_fields += 2 * PulayDIISMixer.history_size
             if density_symmetry_plan is not None:
@@ -812,7 +831,7 @@ class _PeriodicSCFController:
             if pause is not None or checkpoint_callback is not None:
                 orbital_bytes *= 2
             workspace_bytes = (
-                4 * density_fields * grid_size + orbital_bytes
+                4 * density_fields * grid_size + nlcc_build_bytes + orbital_bytes
                 + _compact_davidson_bytes(
                     grid_size,
                     active_counts,
@@ -827,7 +846,8 @@ class _PeriodicSCFController:
             )
             _admission.admit(additional_bytes=workspace_bytes)
             pseudopotential_format = _periodic_pseudopotential_format(
-                system.pseudopotentials
+                system.pseudopotentials,
+                allow_nlcc=has_nlcc,
             )
 
             def build_nonlocal(
@@ -835,6 +855,14 @@ class _PeriodicSCFController:
                 basis: PlaneWaveBasis,
             ) -> _PeriodicNonlocalOperator:
                 if _periodic_nonlocal_operator is not _ORIGINAL_NONLOCAL_BUILDER:
+                    if has_nlcc:
+                        return _periodic_nonlocal_operator(
+                            system.pseudopotentials,
+                            basis,
+                            system.positions,
+                            cache=projector_cache,
+                            allow_nlcc=True,
+                        )
                     return _periodic_nonlocal_operator(
                         system.pseudopotentials,
                         basis,
@@ -893,11 +921,19 @@ class _PeriodicSCFController:
                     down_nonlocal_operators,
                 )
             if _periodic_local_potential_grid is not _ORIGINAL_LOCAL_POTENTIAL_BUILDER:
-                local_potential = _periodic_local_potential_grid(
-                    system.pseudopotentials,
-                    gamma_basis,
-                    system.positions,
-                )
+                if has_nlcc:
+                    local_potential = _periodic_local_potential_grid(
+                        system.pseudopotentials,
+                        gamma_basis,
+                        system.positions,
+                        allow_nlcc=True,
+                    )
+                else:
+                    local_potential = _periodic_local_potential_grid(
+                        system.pseudopotentials,
+                        gamma_basis,
+                        system.positions,
+                    )
             elif pseudopotential_format == PseudopotentialFormat.GTH:
                 local_potential = _gth_local_potential_grid_cached(
                     system.pseudopotentials,
@@ -912,6 +948,16 @@ class _PeriodicSCFController:
                     system.positions,
                     species_local_cache=fixed_plan.species_local_cache,
                 )
+            nlcc_core = (
+                _build_frozen_nlcc_core_admitted(
+                    system.pseudopotentials,
+                    gamma_basis,
+                    system.positions,
+                    groups=nlcc_groups,
+                )
+                if has_nlcc
+                else None
+            )
             mixer = (
                 PulayDIISMixer(beta=scf_config.mixing_beta)
                 if scf_config.mixer == "diis"
@@ -1013,6 +1059,7 @@ class _PeriodicSCFController:
             nonlocal_operators=nonlocal_operators,
             spin_nonlocal_operators=spin_nonlocal_operators,
             local_potential=local_potential,
+            nlcc_core=nlcc_core,
             mixer=mixer,
             magnetization_mixer=magnetization_mixer,
             ewald_energy=ewald,
@@ -1052,8 +1099,28 @@ class _PeriodicSCFController:
         basis_integer_g: Sequence[np.ndarray] | None,
         resume_state: _PeriodicSCFContinuationState | None,
         config: PeriodicSCFConfig,
-    ) -> None:
-        _periodic_pseudopotential_format(system.pseudopotentials)
+        xc_functional: ExchangeCorrelationFunctional | None = None,
+        pause: _PeriodicSCFPause | None = None,
+        checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
+    ) -> bool:
+        has_nlcc = _validate_periodic_upf_nlcc_execution(
+            system.pseudopotentials,
+            spin=config.spin,
+            smearing=config.smearing,
+            xc_functional=xc_functional,
+            hpsi_precision=config.hpsi_precision,
+            point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
+        )
+        if has_nlcc and (
+            resume_state is not None
+            or pause is not None
+            or checkpoint_callback is not None
+        ):
+            msg = (
+                "periodic UPF nonlinear core correction does not support "
+                "pause continuation or durable checkpoints"
+            )
+            raise ValueError(msg)
         if type(band_count) is not int or band_count <= 0:
             msg = "n_bands must be a positive non-bool integer"
             raise ValueError(msg)
@@ -1117,6 +1184,7 @@ class _PeriodicSCFController:
         if resume_state is not None and resume_state.completed_iteration >= config.max_iterations:
             msg = "periodic resume state has no remaining SCF iteration"
             raise ValueError(msg)
+        return has_nlcc
 
     @staticmethod
     def _initial_density(
@@ -1170,9 +1238,10 @@ class _PeriodicSCFController:
             if setup.density_symmetry_plan is None
             else setup.density_symmetry_plan.persistent_bytes
         )
+        core_bytes = 0 if setup.nlcc_core is None else setup.system.grid.size * 12
         observer.record_memory(
             "shared_full_grid_bytes",
-            setup.system.grid.size * 4 * 4 + symmetry_bytes,
+            setup.system.grid.size * 4 * 4 + symmetry_bytes + core_bytes,
         )
         observer.record_memory("persistent_projector_bytes", 0)
         observer.emit(
@@ -1535,8 +1604,15 @@ class _PeriodicSCFController:
         hartree = hartree_potential(self.progress.density, self.setup.system.grid)
         if self.setup.xc is None:
             raise RuntimeError("unpolarized effective potential requires an XC functional")
+        xc_density = (
+            self.progress.density
+            if self.setup.nlcc_core is None
+            else (
+                self.progress.density + self.setup.nlcc_core.core_density_f32
+            ).astype(mx.float32)
+        )
         xc_result = self.setup.xc.evaluate(
-            self.progress.density,
+            xc_density,
             self.setup.system.grid,
         )
         effective_snapshot = mx.array(self.setup.local_potential + hartree + xc_result.potential)
@@ -2298,7 +2374,12 @@ class _PeriodicSCFController:
             _checkpoint_state=(
                 None if self.progress.converged else self.progress.final_checkpoint_state
             ),
+            _xc_functional_name=(
+                None if self.setup.xc is None else self.setup.xc.name
+            ),
         )
+        if self.progress.converged and self.setup.nlcc_core is not None:
+            object.__setattr__(result, "_retained_nlcc_core", self.setup.nlcc_core)
         if (
             self.progress.converged
             and self.setup.density_symmetry_plan is None

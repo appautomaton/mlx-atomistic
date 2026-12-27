@@ -116,6 +116,10 @@ class _UPFRadialSplineTable:
     proj_c1_mx: mx.array | None = None
     proj_c2_mx: mx.array | None = None
     proj_c3_mx: mx.array | None = None
+    core_c0_mx: mx.array | None = None
+    core_c1_mx: mx.array | None = None
+    core_c2_mx: mx.array | None = None
+    core_c3_mx: mx.array | None = None
 
     @property
     def has_local(self) -> bool:
@@ -128,6 +132,12 @@ class _UPFRadialSplineTable:
         """Whether nonlocal projector spline coefficients are populated."""
 
         return self.proj_c0_np is not None
+
+    @property
+    def has_core(self) -> bool:
+        """Whether nonlinear core-charge spline coefficients are populated."""
+
+        return self.core_c0_mx is not None
 
     def evaluate_local_np(self, q: np.ndarray, *, volume: float) -> np.ndarray:
         """Evaluate local reciprocal coefficients in float64 using Horner's rule."""
@@ -259,6 +269,34 @@ class _UPFRadialSplineTable:
         )
         return values / mx.sqrt(volume)
 
+    def evaluate_core_mx(self, g2: mx.array, volume: mx.array) -> mx.array:
+        """Evaluate differentiable MLX core-density coefficients from |G|^2."""
+
+        if (
+            self.core_c0_mx is None
+            or self.core_c1_mx is None
+            or self.core_c2_mx is None
+            or self.core_c3_mx is None
+        ):
+            raise RuntimeError("UPF core spline table is not initialized")
+        nonzero = g2 > 1.0e-14
+        safe_g2 = mx.where(nonzero, g2, mx.ones_like(g2))
+        safe_q = mx.sqrt(safe_g2)
+        q = mx.where(nonzero, safe_q, mx.zeros_like(safe_q))
+        idx = mx.stop_gradient(
+            mx.clip(
+                mx.floor(q * self.inv_dq).astype(mx.int32),
+                0,
+                self.n_intervals - 1,
+            )
+        )
+        t = q - idx.astype(mx.float32) * self.dq
+        values = mx.take(self.core_c0_mx, idx) + t * (
+            mx.take(self.core_c1_mx, idx)
+            + t * (mx.take(self.core_c2_mx, idx) + t * mx.take(self.core_c3_mx, idx))
+        )
+        return values / volume
+
 
 _UPF_SPLINE_CACHE: OrderedDict[str, _UPFRadialSplineTable] = OrderedDict()
 
@@ -355,12 +393,34 @@ def _fit_projector_spline_coefficients(
     return c0_np, c1_np, c2_np, c3_np, c0_mx, c1_mx, c2_mx, c3_mx
 
 
+def _fit_core_spline_coefficients(
+    pseudopotential: PseudopotentialData,
+    q_nodes: np.ndarray,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    core_grid = pseudopotential.core_charge_grid
+    if core_grid is None:
+        raise ValueError("UPF core spline requires a PP_NLCC radial grid")
+    transformed = _upf_core_charge_radial_transform(
+        core_grid,
+        q_nodes,
+        volume=1.0,
+    )
+    spline = CubicSpline(q_nodes, transformed, bc_type=((1, 0.0), "not-a-knot"))
+    c0_mx = mx.array(np.ascontiguousarray(spline.c[3], dtype=np.float32))
+    c1_mx = mx.array(np.ascontiguousarray(spline.c[2], dtype=np.float32))
+    c2_mx = mx.array(np.ascontiguousarray(spline.c[1], dtype=np.float32))
+    c3_mx = mx.array(np.ascontiguousarray(spline.c[0], dtype=np.float32))
+    mx.eval(c0_mx, c1_mx, c2_mx, c3_mx)
+    return c0_mx, c1_mx, c2_mx, c3_mx
+
+
 def _get_upf_radial_spline_table(
     pseudopotential: PseudopotentialData,
     q_max: float,
     *,
     need_local: bool = False,
     need_nonlocal: bool = False,
+    need_core: bool = False,
 ) -> _UPFRadialSplineTable:
     """Return a cached 1D cubic spline table covering at least ``q_max``."""
 
@@ -371,6 +431,7 @@ def _get_upf_radial_spline_table(
         and cached.q_max >= float(q_max)
         and (not need_local or cached.has_local)
         and (not need_nonlocal or cached.has_nonlocal)
+        and (not need_core or cached.has_core)
     ):
         _UPF_SPLINE_CACHE.move_to_end(fingerprint)
         return cached
@@ -383,6 +444,7 @@ def _get_upf_radial_spline_table(
     grew = cached is None or target_q_max > cached.q_max
     build_local = need_local or (cached is not None and cached.has_local)
     build_nonlocal = need_nonlocal or (cached is not None and cached.has_nonlocal)
+    build_core = need_core or (cached is not None and cached.has_core)
     if build_local and (grew or cached is None or not cached.has_local):
         (
             local_zero,
@@ -434,6 +496,18 @@ def _get_upf_radial_spline_table(
         proj_c0_np = proj_c1_np = proj_c2_np = proj_c3_np = None
         proj_c0_mx = proj_c1_mx = proj_c2_mx = proj_c3_mx = None
 
+    if build_core and (grew or cached is None or not cached.has_core):
+        core_c0_mx, core_c1_mx, core_c2_mx, core_c3_mx = (
+            _fit_core_spline_coefficients(pseudopotential, q_nodes)
+        )
+    elif cached is not None and cached.has_core:
+        core_c0_mx = cached.core_c0_mx
+        core_c1_mx = cached.core_c1_mx
+        core_c2_mx = cached.core_c2_mx
+        core_c3_mx = cached.core_c3_mx
+    else:
+        core_c0_mx = core_c1_mx = core_c2_mx = core_c3_mx = None
+
     table = _UPFRadialSplineTable(
         fingerprint=fingerprint,
         q_max=target_q_max,
@@ -458,6 +532,10 @@ def _get_upf_radial_spline_table(
         proj_c1_mx=proj_c1_mx,
         proj_c2_mx=proj_c2_mx,
         proj_c3_mx=proj_c3_mx,
+        core_c0_mx=core_c0_mx,
+        core_c1_mx=core_c1_mx,
+        core_c2_mx=core_c2_mx,
+        core_c3_mx=core_c3_mx,
     )
     _UPF_SPLINE_CACHE[fingerprint] = table
     _UPF_SPLINE_CACHE.move_to_end(fingerprint)
@@ -924,10 +1002,23 @@ class PeriodicUPFNonlocalOperator:
             int(centers.shape[0]),
             expected_format=PseudopotentialFormat.UPF,
         )
-        if any(not pseudo.periodic_upf_compatible for pseudo in per_ion):
+        has_nlcc = any(
+            (pseudo.metadata or {}).get("core_correction") is True
+            or pseudo.core_charge_grid is not None
+            for pseudo in per_ion
+        )
+        if any(
+            not (pseudo.periodic_upf_compatible or pseudo.periodic_upf_nlcc_compatible)
+            for pseudo in per_ion
+        ):
             raise ValueError(
                 "periodic UPF nonlocal execution requires scalar norm-conserving "
-                "input without augmentation, SOC, or nonlinear core correction"
+                "input without augmentation or SOC and a matching PP_NLCC grid "
+                "when core_correction is enabled"
+            )
+        if has_nlcc and mx.default_device().type != mx.DeviceType.cpu:
+            raise ValueError(
+                "periodic UPF nonlinear core correction currently supports CPU execution only"
             )
         flattened_coupling, projector_count, group_count = (
             _flattened_upf_coupling(per_ion)
@@ -1766,6 +1857,132 @@ def _upf_core_charge_density_grid_impl(
     return np.real(np.fft.ifftn(coefficients) * basis.grid.size).astype(np.float64)
 
 
+def _nlcc_core_binding_key(
+    pseudopotentials: Sequence[PseudopotentialData],
+    *,
+    cell_matrix: np.ndarray,
+    grid_shape: tuple[int, int, int],
+    positions: np.ndarray,
+) -> tuple[object, ...]:
+    """Return an exact identity key binding core content, cell, grid, and ions."""
+
+    return (
+        tuple(_pseudopotential_fingerprint(pseudo) for pseudo in pseudopotentials),
+        np.ascontiguousarray(cell_matrix, dtype=np.float64).tobytes(),
+        tuple(int(dim) for dim in grid_shape),
+        np.ascontiguousarray(positions, dtype=np.float64).tobytes(),
+    )
+
+
+@dataclass(frozen=True)
+class _FrozenNLCCCore:
+    """Immutable frozen UPF core density bound to content, positions, cell, and grid.
+
+    Host preprocessing builds ``core_density_f64`` in float64 via Simpson radial
+    quadrature and complex128 FFTs. ``core_density_f32`` carries the float32
+    view consumed by MLX exchange-correlation evaluation without re-transforming
+    ionic cores per SCF iteration.
+    """
+
+    binding_key: tuple[object, ...]
+    core_density_f64: np.ndarray
+    core_density_f32: mx.array
+    core_electron_count: float
+
+    def matches(
+        self,
+        pseudopotentials: Sequence[PseudopotentialData],
+        *,
+        cell_matrix: np.ndarray,
+        grid_shape: tuple[int, int, int],
+        positions: np.ndarray,
+    ) -> bool:
+        """Return whether this frozen core matches exact content and geometry."""
+
+        return self.binding_key == _nlcc_core_binding_key(
+            pseudopotentials,
+            cell_matrix=cell_matrix,
+            grid_shape=grid_shape,
+            positions=positions,
+        )
+
+
+def _nlcc_core_density_plan(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    positions: Sequence[Sequence[float]],
+    *,
+    grid_size: int,
+) -> tuple[list[tuple[RadialGrid, list[int], np.ndarray]], int]:
+    """Return validated NLCC species groups and resident-plus-scratch bytes."""
+
+    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    scratch_bytes = _nlcc_workspace_bytes(
+        n_grid=int(grid_size),
+        groups=groups,
+        mode="density",
+    )
+    # Resident float64 core (8 B) + float32 MLX core (4 B) per grid point.
+    return groups, scratch_bytes + 12 * int(grid_size)
+
+
+def _build_frozen_nlcc_core_admitted(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]] | None = None,
+) -> _FrozenNLCCCore:
+    """Build one immutable frozen core density after admission has been reserved."""
+
+    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    resolved_groups = (
+        _upf_core_species_groups(per_ion, core_grids, centers)
+        if groups is None
+        else groups
+    )
+    core_f64 = _upf_core_charge_density_grid_impl(resolved_groups, basis)
+    if not np.isfinite(core_f64).all():
+        raise ValueError("periodic UPF NLCC core density contains non-finite values")
+    core_f64.setflags(write=False)
+    core_count = float(np.sum(core_f64, dtype=np.float64) * float(basis.grid.dv))
+    core_f32 = mx.array(core_f64.astype(np.float32), dtype=mx.float32)
+    mx.eval(core_f32)
+    binding_key = _nlcc_core_binding_key(
+        per_ion,
+        cell_matrix=np.asarray(basis.grid.cell.matrix, dtype=np.float64),
+        grid_shape=basis.grid.shape,
+        positions=centers,
+    )
+    return _FrozenNLCCCore(
+        binding_key=binding_key,
+        core_density_f64=core_f64,
+        core_density_f32=core_f32,
+        core_electron_count=core_count,
+    )
+
+
+def _build_frozen_nlcc_core(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+) -> _FrozenNLCCCore:
+    """Validate, reserve admission, and build one frozen NLCC core density."""
+
+    groups, needed_bytes = _nlcc_core_density_plan(
+        pseudopotential,
+        positions,
+        grid_size=int(basis.grid.size),
+    )
+    _admission.ensure_workspace(needed_bytes)
+    return _build_frozen_nlcc_core_admitted(
+        pseudopotential,
+        basis,
+        positions,
+        groups=groups,
+    )
+
+
 def upf_core_charge_reciprocal_coefficients(
     pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
     basis: PlaneWaveBasis,
@@ -2004,6 +2221,49 @@ def periodic_upf_nlcc_xc(
     )
 
 
+def _periodic_upf_nlcc_forces_impl(
+    vxc_avg: np.ndarray,
+    groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]],
+    *,
+    ion_count: int,
+    basis: PlaneWaveBasis,
+) -> np.ndarray:
+    forces = np.zeros((ion_count, 3), dtype=np.float64)
+    if not groups:
+        return forces
+
+    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    vectors_flat = vectors.reshape(-1, 3)
+    n_grid = int(vectors_flat.shape[0])
+    q_flat = np.sqrt(np.sum(vectors_flat * vectors_flat, axis=-1))
+    q_unique, inverse = np.unique(q_flat, return_inverse=True)
+    vxc_conj_g = np.conjugate(np.fft.fftn(vxc_avg))
+    vxc_vec = (vxc_conj_g * (1j * float(basis.grid.dv)))[..., None] * vectors
+    max_species_ions = max(len(indices) for _, indices, _ in groups)
+    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
+    phase_real = np.empty((ion_chunk, n_grid), dtype=np.float64)
+    phase_complex = np.empty((ion_chunk, n_grid), dtype=np.complex128)
+
+    for core_grid, ion_indices, species_centers in groups:
+        radial = _upf_core_charge_radial_transform(
+            core_grid,
+            q_unique,
+            volume=basis.volume,
+        )[inverse].reshape(basis.grid.shape)
+        species_kernel = (vxc_vec * radial[..., None]).reshape(-1, 3)
+        for start in range(0, len(ion_indices), ion_chunk):
+            chunk_indices = ion_indices[start : start + ion_chunk]
+            chunk_centers = species_centers[start : start + ion_chunk]
+            slab = _fill_nlcc_ion_phases(
+                chunk_centers,
+                vectors_flat,
+                phase_real,
+                phase_complex,
+            )
+            forces[chunk_indices] = np.real(slab @ species_kernel)
+    return forces
+
+
 def periodic_upf_nlcc_forces(
     xc_potential: mx.array | np.ndarray | tuple[mx.array | np.ndarray, mx.array | np.ndarray],
     pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
@@ -2040,41 +2300,12 @@ def periodic_upf_nlcc_forces(
         )
     )
     vxc_avg = _averaged_nlcc_xc_potential(xc_potential, basis.grid.shape)
-    ion_count = int(centers.shape[0])
-    forces = np.zeros((ion_count, 3), dtype=np.float64)
-    if not groups:
-        return forces
-
-    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    vectors_flat = vectors.reshape(-1, 3)
-    n_grid = int(vectors_flat.shape[0])
-    q_flat = np.sqrt(np.sum(vectors_flat * vectors_flat, axis=-1))
-    q_unique, inverse = np.unique(q_flat, return_inverse=True)
-    vxc_conj_g = np.conjugate(np.fft.fftn(vxc_avg))
-    vxc_vec = (vxc_conj_g * (1j * float(basis.grid.dv)))[..., None] * vectors
-    max_species_ions = max(len(indices) for _, indices, _ in groups)
-    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
-    phase_real = np.empty((ion_chunk, n_grid), dtype=np.float64)
-    phase_complex = np.empty((ion_chunk, n_grid), dtype=np.complex128)
-
-    for core_grid, ion_indices, species_centers in groups:
-        radial = _upf_core_charge_radial_transform(
-            core_grid,
-            q_unique,
-            volume=basis.volume,
-        )[inverse].reshape(basis.grid.shape)
-        species_kernel = (vxc_vec * radial[..., None]).reshape(-1, 3)
-        for start in range(0, len(ion_indices), ion_chunk):
-            chunk_indices = ion_indices[start : start + ion_chunk]
-            chunk_centers = species_centers[start : start + ion_chunk]
-            slab = _fill_nlcc_ion_phases(
-                chunk_centers,
-                vectors_flat,
-                phase_real,
-                phase_complex,
-            )
-            forces[chunk_indices] = np.real(slab @ species_kernel)
-    return forces
+    return _periodic_upf_nlcc_forces_impl(
+        vxc_avg,
+        groups,
+        ion_count=int(centers.shape[0]),
+        basis=basis,
+    )
 
 
 def periodic_upf_nlcc_stress(

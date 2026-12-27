@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import _CompactLaneState
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
 from mlx_atomistic.dft._periodic_models import (
@@ -19,6 +20,7 @@ from mlx_atomistic.dft._periodic_models import (
 from mlx_atomistic.dft._periodic_pseudopotential import _periodic_pseudopotentials
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_pseudopotential_format,
+    _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.gga import (
@@ -422,9 +424,28 @@ class _PeriodicAnalyticStressGraph:
         self.functional = xc_functional
         self.base_volume = float(system.grid.volume)
         self.grid_size = int(system.grid.size)
-        self.pseudopotential_format = _periodic_pseudopotential_format(
-            system.pseudopotentials
+        self.has_nlcc = _validate_periodic_upf_nlcc_execution(
+            system.pseudopotentials,
+            spin=bool(result.spin_channels),
+            smearing=result.smearing_width_hartree,
+            xc_functional=xc_functional,
+            xc_functional_name=result._xc_functional_name,
+            point_group_symmetry_reduced=result.point_group_symmetry_reduced,
         )
+        self.pseudopotential_format = _periodic_pseudopotential_format(
+            system.pseudopotentials,
+            allow_nlcc=self.has_nlcc,
+        )
+        if self.has_nlcc:
+            max_radial = max(
+                (
+                    pseudo.core_charge_grid.size
+                    for pseudo in system.pseudopotentials
+                    if pseudo.core_charge_grid is not None
+                ),
+                default=0,
+            )
+            _admission.ensure_workspace(384 * self.grid_size + 64 * 1024 * max_radial)
         # Only the zero-strain orbital density and Ewald scalar are constant.
         # The graph still differentiates density scaling and reconstructs
         # strain-dependent projectors. The Ewald derivative is analytic.
@@ -549,6 +570,7 @@ class _PeriodicAnalyticStressGraph:
                     spline_q_max,
                     need_local=True,
                     need_nonlocal=True,
+                    need_core=pseudo.core_charge_grid is not None,
                 )
                 for pseudo in self.species_pseudopotentials
             )
@@ -659,10 +681,29 @@ class _PeriodicAnalyticStressGraph:
             volume,
             self.grid_size,
         )
+        if self.has_nlcc:
+            core_coeff = mx.zeros(g2.shape, dtype=mx.complex64)
+            for table, phase in zip(
+                self.species_upf_tables,
+                self.species_phases,
+                strict=True,
+            ):
+                if table.has_core:
+                    core_coeff = (
+                        core_coeff + table.evaluate_core_mx(g2, volume) * phase
+                    )
+            core_density = mx.real(
+                mx.fft.ifftn(core_coeff * float(self.grid_size))
+            )
+            xc_density = density + core_density
+            xc_density_g = mx.fft.fftn(xc_density)
+        else:
+            xc_density = density
+            xc_density_g = density_g
         xc = _xc_energy_from_density_g(
             self.functional,
-            density,
-            density_g,
+            xc_density,
+            xc_density_g,
             reciprocal_vectors,
             volume,
             self.grid_size,

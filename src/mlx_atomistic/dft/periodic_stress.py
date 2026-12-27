@@ -21,7 +21,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSCFResult,
 )
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
-    _periodic_pseudopotential_format,
+    _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
@@ -334,7 +334,11 @@ def periodic_analytic_stress(
 
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system at the
-            current cell.
+            current cell. Scalar norm-conserving UPF inputs with nonlinear
+            core correction are supported on CPU for spin-unpolarized
+            fixed-occupation `ProductionPBEExchangeCorrelation` states and
+            differentiate core volume normalization, core radial response,
+            and the total-density PBE gradient with respect to cell strain.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
         n_bands: Fixed computed band count.
@@ -357,7 +361,6 @@ def periodic_analytic_stress(
         raise TypeError("system must be PeriodicDFTSystem")
     if not isinstance(kpoint_mesh, KPointMesh):
         raise TypeError("kpoint_mesh must be KPointMesh")
-    _periodic_pseudopotential_format(system.pseudopotentials)
     if kpoint_mesh.point_group_symmetry_reduced:
         raise ValueError("analytic stress does not support point-group-reduced k-point meshes")
     if (
@@ -378,6 +381,37 @@ def periodic_analytic_stress(
         ProductionPBEExchangeCorrelation()
         if xc_functional is None
         else xc_functional
+    )
+    _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=(
+            resolved_scf.spin is not None
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and bool(base_result.spin_channels)
+            )
+        ),
+        smearing=(
+            resolved_scf.smearing is not None
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and base_result.smearing_width_hartree is not None
+            )
+        ),
+        xc_functional=functional,
+        xc_functional_name=(
+            base_result._xc_functional_name
+            if isinstance(base_result, PeriodicSCFResult)
+            else None
+        ),
+        hpsi_precision=resolved_scf.hpsi_precision,
+        point_group_symmetry_reduced=(
+            kpoint_mesh.point_group_symmetry_reduced
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and base_result.point_group_symmetry_reduced
+            )
+        ),
     )
     started = perf_counter()
     scf_evaluations = 0
@@ -471,7 +505,6 @@ def periodic_finite_difference_stress(
         raise TypeError("system must be PeriodicDFTSystem")
     if not isinstance(kpoint_mesh, KPointMesh):
         raise TypeError("kpoint_mesh must be KPointMesh")
-    _periodic_pseudopotential_format(system.pseudopotentials)
     if kpoint_mesh.point_group_symmetry_reduced:
         raise ValueError(
             "finite-difference stress does not support point-group-reduced k-point meshes"
@@ -492,6 +525,37 @@ def periodic_finite_difference_stress(
         raise ValueError(
             "finite-difference stress does not support collinear spin calculations"
         )
+    _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=(
+            resolved_scf.spin is not None
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and bool(base_result.spin_channels)
+            )
+        ),
+        smearing=(
+            resolved_scf.smearing is not None
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and base_result.smearing_width_hartree is not None
+            )
+        ),
+        xc_functional=xc_functional,
+        xc_functional_name=(
+            base_result._xc_functional_name
+            if isinstance(base_result, PeriodicSCFResult)
+            else None
+        ),
+        hpsi_precision=resolved_scf.hpsi_precision,
+        point_group_symmetry_reduced=(
+            kpoint_mesh.point_group_symmetry_reduced
+            or (
+                isinstance(base_result, PeriodicSCFResult)
+                and base_result.point_group_symmetry_reduced
+            )
+        ),
+    )
     started = perf_counter()
     scf_evaluations = 0
     continuation_uses = 0

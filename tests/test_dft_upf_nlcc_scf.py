@@ -1,0 +1,1093 @@
+"""End-to-end CPU periodic SCF, force, stress, and consumer tests for UPF NLCC."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from math import pi
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from scipy.special import erf
+
+from mlx_atomistic import _admission
+from mlx_atomistic.bomd import (
+    HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM,
+    HARTREE_TO_KJ_PER_MOL,
+    PeriodicDFTForceTerm,
+)
+from mlx_atomistic.core import Cell
+from mlx_atomistic.dft import (
+    BandPath,
+    GammaCenteredGrid,
+    KPoint,
+    LDAExchangeCorrelation,
+    PBEExchangeCorrelation,
+    PeriodicCollinearSpinConfig,
+    PeriodicDavidsonConfig,
+    PeriodicDFTSystem,
+    PeriodicFermiDiracSmearing,
+    PeriodicFrozenDensity,
+    PeriodicSCFConfig,
+    PeriodicStressConfig,
+    PeriodicUPFNonlocalOperator,
+    PlaneWaveBasis,
+    ProductionPBEExchangeCorrelation,
+    PseudopotentialData,
+    PseudopotentialFormat,
+    hartree_potential,
+    optimize_periodic_cell,
+    optimize_periodic_geometry,
+    periodic_analytic_stress,
+    periodic_density_volume,
+    periodic_ewald_energy,
+    periodic_finite_difference_stress,
+    periodic_scf_calculation_contract,
+    periodic_scf_forces,
+    periodic_upf,
+    read_upf,
+    run_periodic_band_structure,
+    run_periodic_scf,
+)
+from mlx_atomistic.dft._periodic_analytic_stress import (
+    _apply_3x3,
+    _PeriodicAnalyticStressGraph,
+    _xc_energy_from_density_g,
+)
+from mlx_atomistic.dft._periodic_frozen_energy import _evaluate_periodic_frozen_energy
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
+from mlx_atomistic.dft._runtime_observer import RuntimeObserver
+from mlx_atomistic.dft.kpoints import (
+    cubic_reciprocal_symmetry_operations,
+    reduce_kpoint_mesh_by_symmetry,
+)
+from mlx_atomistic.dft.xc import _float64_grid_dot
+
+# Predeclared physical verification tolerances for the small CPU asymmetric case.
+_FORCE_ABS_TOL_HA_PER_BOHR = 1.0e-4
+_STRESS_DIAG_TOL_HA_PER_BOHR3 = 5.0e-6
+_STRESS_SHEAR_TOL_HA_PER_BOHR3 = 5.0e-6
+_BASE_ENERGY_RECONCILIATION_TOL_HA = 5.0e-6
+
+_BOHR_TO_ANGSTROM = 0.529177210903
+
+
+def _fmt(values: np.ndarray) -> str:
+    return " ".join(f"{v:.16e}" for v in values)
+
+
+def _build_smooth_upf(
+    path: Path,
+    *,
+    nlcc_amplitude: float | None,
+    nlcc_alpha: float = 0.55,
+    element: str = "X",
+    z_valence: float = 2.0,
+    n_points: int = 401,
+    r_max: float = 8.0,
+    pseudo_type: str = "NC",
+    relativistic: str = "scalar",
+    is_ultrasoft: str = "F",
+    is_paw: str = "F",
+    has_so: str = "F",
+    core_correction_override: str | None = None,
+) -> PseudopotentialData:
+    """Write and parse a smooth scalar NC UPF with optional Gaussian PP_NLCC."""
+
+    radii = np.linspace(0.0, r_max, n_points, dtype=np.float64)
+    rab = np.full_like(radii, radii[1] - radii[0])
+    rloc = 0.70
+    safe_r = np.where(radii > 1.0e-12, radii, 1.0)
+    vloc_ha = np.where(
+        radii > 1.0e-12,
+        -z_valence * erf(safe_r / (np.sqrt(2.0) * rloc)) / safe_r,
+        -z_valence * np.sqrt(2.0 / pi) / rloc,
+    ) - 1.2 * np.exp(-0.5 * (radii / rloc) ** 2)
+    vloc_ry = 2.0 * vloc_ha
+    beta0 = radii * np.exp(-0.8 * radii * radii)
+    beta1 = (radii * radii) * np.exp(-0.7 * radii * radii)
+
+    nlcc_block = ""
+    if nlcc_amplitude is not None:
+        rho_c = nlcc_amplitude * np.exp(-nlcc_alpha * radii * radii)
+        nlcc_block = (
+            f'  <PP_NLCC type="real" size="{rho_c.size}">\n'
+            f"    {_fmt(rho_c)}\n"
+            "  </PP_NLCC>\n"
+        )
+    flag = (
+        ("T" if nlcc_amplitude is not None else "F")
+        if core_correction_override is None
+        else core_correction_override
+    )
+    xml = (
+        '<UPF version="2.0.1">\n'
+        "  <PP_INFO>synthetic-nlcc-scf-test</PP_INFO>\n"
+        "  <PP_HEADER\n"
+        f'    element="{element}"\n'
+        f'    pseudo_type="{pseudo_type}"\n'
+        f'    relativistic="{relativistic}"\n'
+        f'    is_ultrasoft="{is_ultrasoft}"\n'
+        f'    is_paw="{is_paw}"\n'
+        f'    has_so="{has_so}"\n'
+        f'    core_correction="{flag}"\n'
+        '    functional="PBE"\n'
+        f'    z_valence="{z_valence}"\n'
+        f'    mesh_size="{radii.size}"\n'
+        '    number_of_proj="2"\n'
+        "  />\n"
+        "  <PP_MESH>\n"
+        f'    <PP_R type="real" size="{radii.size}">{_fmt(radii)}</PP_R>\n'
+        f'    <PP_RAB type="real" size="{rab.size}">{_fmt(rab)}</PP_RAB>\n'
+        "  </PP_MESH>\n"
+        f"{nlcc_block}"
+        f'  <PP_LOCAL type="real" size="{radii.size}">{_fmt(vloc_ry)}</PP_LOCAL>\n'
+        "  <PP_NONLOCAL>\n"
+        f'    <PP_BETA.1 index="1" angular_momentum="0" size="{radii.size}">'
+        f"{_fmt(beta0)}</PP_BETA.1>\n"
+        f'    <PP_BETA.2 index="2" angular_momentum="1" size="{radii.size}">'
+        f"{_fmt(beta1)}</PP_BETA.2>\n"
+        '    <PP_DIJ type="real" size="4">1.0 0.0 0.0 0.6</PP_DIJ>\n'
+        "  </PP_NONLOCAL>\n"
+        "</UPF>\n"
+    )
+    path.write_text(xml, encoding="utf-8")
+    return read_upf(path)
+
+
+def _asymmetric_triclinic_case(
+    tmp_path: Path,
+    *,
+    nlcc_amplitude: float | None = 0.25,
+    grid_shape: tuple[int, int, int] = (16, 16, 16),
+    name: str = "x_nlcc.upf",
+) -> tuple[PeriodicDFTSystem, PseudopotentialData]:
+    pseudo = _build_smooth_upf(tmp_path / name, nlcc_amplitude=nlcc_amplitude)
+    cell = np.array(
+        [[6.8, 0.7, 0.2], [0.3, 7.1, 0.6], [0.1, 0.4, 7.4]],
+        dtype=np.float64,
+    )
+    fractional = np.array(
+        [[0.18, 0.21, 0.16], [0.47, 0.49, 0.41]],
+        dtype=np.float64,
+    )
+    system = PeriodicDFTSystem.from_fractional(cell, grid_shape, fractional, pseudo)
+    return system, pseudo
+
+
+def _tight_scf_config() -> PeriodicSCFConfig:
+    return PeriodicSCFConfig(
+        max_iterations=50,
+        density_tolerance=1.0e-6,
+        energy_tolerance=5.0e-7,
+        orbital_tolerance=1.0e-6,
+        davidson=PeriodicDavidsonConfig(tolerance=1.0e-6, max_iterations=40),
+    )
+
+
+def _make_gth_pseudo() -> PseudopotentialData:
+    return PseudopotentialData(
+        element="X",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=2.0,
+        gth_rloc=0.70,
+        gth_coefficients=(-1.2,),
+    )
+
+
+def _point_group_reduced_gamma_mesh():
+    return reduce_kpoint_mesh_by_symmetry(
+        GammaCenteredGrid((2, 2, 2)),
+        cubic_reciprocal_symmetry_operations(),
+    )
+
+
+def test_nlcc_scf_refuses_unsupported_routes_and_preallocation_denial(
+    tmp_path: Path, monkeypatch
+):
+    system, pseudo = _asymmetric_triclinic_case(tmp_path, grid_shape=(10, 10, 10))
+    mesh = GammaCenteredGrid((1, 1, 1))
+    basis = PlaneWaveBasis(system.grid, 4.0)
+
+    # Guard against accidental large allocations during route refusal.
+    orig_radial = periodic_upf._upf_core_charge_radial_transform
+    radial_calls = 0
+
+    def spy_radial(*args, **kwargs):
+        nonlocal radial_calls
+        radial_calls += 1
+        return orig_radial(*args, **kwargs)
+
+    monkeypatch.setattr(periodic_upf, "_upf_core_charge_radial_transform", spy_radial)
+
+    # 1. Unsupported spin.
+    with pytest.raises(ValueError, match="spin-unpolarized"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            config=PeriodicSCFConfig(
+                spin=PeriodicCollinearSpinConfig(
+                    mode="fixed_magnetization",
+                    magnetization=0.0,
+                )
+            ),
+        )
+
+    # 2. Unsupported smearing.
+    with pytest.raises(ValueError, match="fixed occupations"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=3,
+            config=PeriodicSCFConfig(
+                smearing=PeriodicFermiDiracSmearing(width_hartree=0.01)
+            ),
+        )
+
+    # 3. Unsupported functionals (LDA, alpha PZ81 PBE, custom subclass).
+    class _CustomPBE(ProductionPBEExchangeCorrelation):
+        pass
+
+    for bad_xc in (
+        LDAExchangeCorrelation(),
+        PBEExchangeCorrelation(),
+        _CustomPBE(),
+    ):
+        with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+            run_periodic_scf(
+                system,
+                cutoff_hartree=4.0,
+                kpoint_mesh=mesh,
+                xc_functional=bad_xc,
+            )
+        with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+            periodic_analytic_stress(
+                system,
+                cutoff_hartree=4.0,
+                kpoint_mesh=mesh,
+                xc_functional=bad_xc,
+            )
+        with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+            periodic_finite_difference_stress(
+                system,
+                cutoff_hartree=4.0,
+                kpoint_mesh=mesh,
+                xc_functional=bad_xc,
+            )
+
+    # 4. Point-group-reduced k-point mesh.
+    with pytest.raises(ValueError, match="point-group-reduced"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=_point_group_reduced_gamma_mesh(),
+        )
+
+    # 5. Mixed GTH + UPF preserves the single-format rejection error.
+    mixed_format = PeriodicDFTSystem(
+        system.grid.cell,
+        system.grid.shape,
+        system.positions,
+        pseudopotentials=(pseudo, _make_gth_pseudo()),
+    )
+    with pytest.raises(ValueError, match="one pseudopotential format per system"):
+        run_periodic_scf(mixed_format, cutoff_hartree=4.0, kpoint_mesh=mesh)
+
+    # 6. Unsupported UPF physics (US, PAW, SOC, full-rel, missing PP_NLCC).
+    bad_variants = (
+        {"is_ultrasoft": "T", "pseudo_type": "US"},
+        {"is_paw": "T", "pseudo_type": "PAW"},
+        {"has_so": "T"},
+        {"relativistic": "full", "has_so": "T"},
+        {"nlcc_amplitude": None, "core_correction_override": "T"},
+    )
+    for index, overrides in enumerate(bad_variants):
+        params = {"nlcc_amplitude": 0.2}
+        params.update(overrides)
+        bad_pseudo = _build_smooth_upf(tmp_path / f"bad_{index}.upf", **params)
+        bad_sys = PeriodicDFTSystem(
+            system.grid.cell,
+            system.grid.shape,
+            system.positions,
+            bad_pseudo,
+        )
+        with pytest.raises(ValueError, match="scalar norm-conserving"):
+            run_periodic_scf(bad_sys, cutoff_hartree=4.0, kpoint_mesh=mesh)
+        with pytest.raises(ValueError, match="scalar norm-conserving"):
+            PeriodicUPFNonlocalOperator(bad_pseudo, basis, system.positions)
+
+    # 7. Non-CPU default device is refused with no silent fallback.
+    gpu_device = mx.Device(mx.DeviceType.gpu, 0)
+    monkeypatch.setattr(mx, "default_device", lambda: gpu_device)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        run_periodic_scf(system, cutoff_hartree=4.0, kpoint_mesh=mesh)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        PeriodicUPFNonlocalOperator(pseudo, basis, system.positions)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        periodic_analytic_stress(system, cutoff_hartree=4.0, kpoint_mesh=mesh)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        periodic_finite_difference_stress(system, cutoff_hartree=4.0, kpoint_mesh=mesh)
+
+    assert radial_calls == 0
+
+    # 8. Pre-allocation admission refusal happens before building large grids or cores.
+    monkeypatch.setattr(mx, "default_device", lambda: mx.Device(mx.DeviceType.cpu, 0))
+    huge_sys = PeriodicDFTSystem(
+        system.grid.cell,
+        (256, 256, 256),
+        system.positions,
+        pseudo,
+    )
+    admit_requests: list[int] = []
+
+    def deny(*, additional_bytes: int) -> int:
+        admit_requests.append(additional_bytes)
+        raise MemoryError("budget exhausted")
+
+    orig_zeros = np.zeros
+    orig_empty = np.empty
+
+    def forbid_large_zeros(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 4096:
+            pytest.fail(f"allocated large zeros {shape} before admission")
+        return orig_zeros(shape, *args, **kwargs)
+
+    def forbid_large_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 4096:
+            pytest.fail(f"allocated large empty {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "zeros", forbid_large_zeros)
+    monkeypatch.setattr(np, "empty", forbid_large_empty)
+
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        run_periodic_scf(huge_sys, cutoff_hartree=4.0, kpoint_mesh=mesh)
+    assert len(admit_requests) == 1
+    assert admit_requests[0] > 1 << 30
+    assert radial_calls == 0
+
+
+def test_nlcc_scf_zero_core_regression_and_valence_only_accounting(tmp_path: Path):
+    assert mx.default_device().type == mx.DeviceType.cpu
+    sys_plain, _ = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=None, grid_shape=(12, 12, 12), name="plain.upf"
+    )
+    sys_zero, p_zero = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.0, grid_shape=(12, 12, 12), name="zero.upf"
+    )
+    sys_nlcc, p_nlcc = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.25, grid_shape=(12, 12, 12), name="nlcc.upf"
+    )
+    assert p_zero.periodic_upf_nlcc_compatible is True
+    assert p_zero.periodic_upf_compatible is False
+    assert p_nlcc.periodic_upf_nlcc_compatible is True
+
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+
+    res_plain = run_periodic_scf(sys_plain, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    res_zero = run_periodic_scf(sys_zero, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    res_nlcc = run_periodic_scf(sys_nlcc, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    assert res_plain.converged and res_zero.converged and res_nlcc.converged
+
+    # Zero-core NLCC matches plain UPF across SCF, forces, stress, and bands.
+    assert res_zero.total_energy == pytest.approx(res_plain.total_energy, abs=1.0e-12)
+    for key in ("band", "hartree", "xc", "density_xc_potential", "ion_ewald", "total"):
+        assert res_zero.energy_by_term[key] == pytest.approx(
+            res_plain.energy_by_term[key], abs=1.0e-12
+        )
+    np.testing.assert_allclose(
+        np.asarray(res_zero.density), np.asarray(res_plain.density), atol=1.0e-7
+    )
+
+    f_plain = periodic_scf_forces(sys_plain, res_plain)
+    f_zero = periodic_scf_forces(sys_zero, res_zero)
+    assert f_plain.nlcc is None
+    assert "nlcc_upf" not in f_plain.to_dict()["force_by_term_hartree_per_bohr"]
+    assert f_zero.nlcc is not None
+    np.testing.assert_array_equal(np.asarray(f_zero.nlcc), np.zeros((2, 3), dtype=np.float32))
+    np.testing.assert_allclose(
+        np.asarray(f_zero.forces), np.asarray(f_plain.forces), atol=1.0e-7
+    )
+
+    s_plain = periodic_analytic_stress(
+        sys_plain,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=cfg,
+        base_result=res_plain,
+    )
+    s_zero = periodic_analytic_stress(
+        sys_zero,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=cfg,
+        base_result=res_zero,
+    )
+    np.testing.assert_allclose(s_zero.stress, s_plain.stress, atol=1.0e-7)
+
+    # Nonzero core: valence alone supplies electron count, Hartree, Ewald, and v_xc subtraction.
+    core = res_nlcc._retained_nlcc_core
+    assert core is not None
+    assert core.core_electron_count > 1.0
+    dv = float(sys_nlcc.grid.dv)
+    rho_v = res_nlcc.density
+    rho_tot = (rho_v + core.core_density_f32).astype(mx.float32)
+
+    assert res_nlcc.electron_count == pytest.approx(sys_nlcc.electron_count, abs=1.0e-5)
+    assert float(np.sum(np.asarray(rho_v, dtype=np.float64)) * dv) == pytest.approx(
+        sys_nlcc.electron_count, abs=1.0e-5
+    )
+
+    ewald_val = periodic_ewald_energy(
+        sys_nlcc.charges, sys_nlcc.positions, sys_nlcc.grid.cell
+    )
+    assert res_nlcc.energy_by_term["ion_ewald"] == pytest.approx(ewald_val, abs=1.0e-12)
+    assert res_nlcc.energy_by_term["ion_ewald"] == pytest.approx(
+        res_plain.energy_by_term["ion_ewald"], abs=1.0e-12
+    )
+
+    vh_val = hartree_potential(rho_v, sys_nlcc.grid)
+    vh_tot = hartree_potential(rho_tot, sys_nlcc.grid)
+    e_h_val = 0.5 * _float64_grid_dot(rho_v, vh_val, dv)
+    e_h_tot = 0.5 * _float64_grid_dot(rho_tot, vh_tot, dv)
+    assert res_nlcc.energy_by_term["hartree"] == pytest.approx(e_h_val, abs=2.0e-5)
+    assert abs(e_h_tot - e_h_val) > 0.1
+
+    xc = ProductionPBEExchangeCorrelation()
+    xc_tot = xc.evaluate(rho_tot, sys_nlcc.grid)
+    xc_val_only = xc.evaluate(rho_v, sys_nlcc.grid)
+    e_xc_tot = xc_tot.total_energy_float64(dv)
+    e_xc_val_only = xc_val_only.total_energy_float64(dv)
+    vxc_sub_val = _float64_grid_dot(rho_v, xc_tot.potential, dv)
+    vxc_sub_tot = _float64_grid_dot(rho_tot, xc_tot.potential, dv)
+    assert res_nlcc.energy_by_term["xc"] == pytest.approx(e_xc_tot, abs=2.0e-5)
+    assert abs(e_xc_tot - e_xc_val_only) > 0.5
+    assert res_nlcc.energy_by_term["density_xc_potential"] == pytest.approx(
+        vxc_sub_val, abs=2.0e-5
+    )
+    assert abs(vxc_sub_tot - vxc_sub_val) > 0.5
+
+    rebuilt_total = (
+        res_nlcc.energy_by_term["band"]
+        - res_nlcc.energy_by_term["hartree"]
+        + res_nlcc.energy_by_term["xc"]
+        - res_nlcc.energy_by_term["density_xc_potential"]
+        + res_nlcc.energy_by_term["ion_ewald"]
+    )
+    assert res_nlcc.energy_by_term["total"] == pytest.approx(rebuilt_total, abs=1.0e-12)
+
+
+def test_nlcc_core_reuse_no_per_iteration_transforms_and_identity_binding(
+    tmp_path: Path, monkeypatch
+):
+    system, pseudo = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.25, grid_shape=(12, 12, 12), name="core_a.upf"
+    )
+    # Identical path, labels, element, local, and nonlocal data, changed core density only.
+    pseudo_b = _build_smooth_upf(
+        tmp_path / "core_a.upf", nlcc_amplitude=0.33, element=pseudo.element
+    )
+    assert pseudo_b.element == pseudo.element
+    assert pseudo_b.metadata == pseudo.metadata
+    assert _pseudopotential_fingerprint(pseudo_b) != _pseudopotential_fingerprint(pseudo)
+    sys_b = PeriodicDFTSystem(
+        system.grid.cell, system.grid.shape, system.positions, pseudo_b
+    )
+    assert sys_b.fingerprint != system.fingerprint
+
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+
+    events: list[str] = []
+    orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
+    orig_radial = periodic_upf._upf_core_charge_radial_transform
+    orig_admit = _admission.admit
+    orig_clear_cache = mx.clear_cache
+
+    def record_density(*args, **kwargs):
+        events.append("core_density_build")
+        return orig_density_impl(*args, **kwargs)
+
+    def record_radial(*args, **kwargs):
+        events.append("core_radial_transform")
+        return orig_radial(*args, **kwargs)
+
+    def record_admit(*args, **kwargs):
+        events.append("admit")
+        return orig_admit(*args, **kwargs)
+
+    def forbid_clear_cache():
+        events.append("clear_cache")
+        return orig_clear_cache()
+
+    class _IterationTracker(RuntimeObserver):
+        def emit(self, event: str, **fields):
+            if event == "scf_iteration" and fields.get("status") == "started":
+                events.append(f"iter:{fields['iteration']}")
+            return super().emit(event, **fields)
+
+    monkeypatch.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", record_density)
+    monkeypatch.setattr(periodic_upf, "_upf_core_charge_radial_transform", record_radial)
+    monkeypatch.setattr(_admission, "admit", record_admit)
+    monkeypatch.setattr(mx, "clear_cache", forbid_clear_cache)
+
+    res = run_periodic_scf(
+        system,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=cfg,
+        observer=_IterationTracker(detail_events=False),
+    )
+    assert res.converged and res.iterations >= 4
+    first_iter_idx = events.index("iter:1")
+    setup_events = events[:first_iter_idx]
+    loop_events = events[first_iter_idx:]
+    assert setup_events.count("core_density_build") == 1
+    assert setup_events.count("core_radial_transform") == 1
+    assert "core_density_build" not in loop_events
+    assert "core_radial_transform" not in loop_events
+    assert "admit" not in loop_events
+    assert "clear_cache" not in events
+
+    # Downstream consumers on the identical system reuse the retained frozen core.
+    events.clear()
+    f_reused = periodic_scf_forces(system, res)
+    assert "core_density_build" not in events
+    assert events.count("admit") <= 1
+
+    events.clear()
+    frozen = _evaluate_periodic_frozen_energy(
+        system,
+        res,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=cfg,
+        xc_functional=ProductionPBEExchangeCorrelation(),
+        observer=None,
+    )
+    assert abs(frozen.total_energy - res.total_energy) < _BASE_ENERGY_RECONCILIATION_TOL_HA
+    assert "core_density_build" not in events
+
+    events.clear()
+    path = BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+    bands = run_periodic_band_structure(system, res, path, n_bands=2)
+    assert "core_density_build" not in events
+    np.testing.assert_allclose(
+        np.asarray(bands.eigenvalues[0]),
+        np.asarray(res.kpoints[0].eigen.eigenvalues),
+        atol=2.0e-5,
+    )
+
+    # Identity binding rejects changed core content, positions, cell, and grid shape.
+    core = res._retained_nlcc_core
+    assert core is not None
+    base_cell = np.asarray(system.grid.cell.matrix, dtype=np.float64)
+    assert core.matches(
+        system.pseudopotentials,
+        cell_matrix=base_cell,
+        grid_shape=system.grid.shape,
+        positions=system.positions,
+    )
+    assert not core.matches(
+        sys_b.pseudopotentials,
+        cell_matrix=base_cell,
+        grid_shape=system.grid.shape,
+        positions=system.positions,
+    )
+    assert not core.matches(
+        system.pseudopotentials,
+        cell_matrix=base_cell,
+        grid_shape=system.grid.shape,
+        positions=system.positions + np.array([[0.05, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+    )
+    assert not core.matches(
+        system.pseudopotentials,
+        cell_matrix=base_cell * 1.01,
+        grid_shape=system.grid.shape,
+        positions=system.positions,
+    )
+    assert not core.matches(
+        system.pseudopotentials,
+        cell_matrix=base_cell,
+        grid_shape=(14, 12, 12),
+        positions=system.positions,
+    )
+
+    # Releasing caches drops the retained core, and forces rebuild cleanly with identical values.
+    res.release_runtime_caches()
+    assert res._retained_nlcc_core is None
+    events.clear()
+    f_rebuilt = periodic_scf_forces(system, res)
+    assert events.count("core_density_build") == 1
+    np.testing.assert_allclose(
+        np.asarray(f_rebuilt.forces), np.asarray(f_reused.forces), atol=1.0e-7
+    )
+
+    # Changed core with identical labels produces a distinct SCF energy and rejects old state.
+    with pytest.raises(ValueError, match="does not match"):
+        periodic_scf_forces(sys_b, res)
+    res_b = run_periodic_scf(sys_b, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    assert res_b.converged
+    assert abs(res_b.total_energy - res.total_energy) > 0.1
+
+
+def test_nlcc_scf_analytic_forces_match_fresh_total_energy_fd_and_discriminate(
+    tmp_path: Path,
+):
+    assert mx.default_device().type == mx.DeviceType.cpu
+    system, p_nlcc = _asymmetric_triclinic_case(tmp_path, nlcc_amplitude=0.25)
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+    cutoff = 6.0
+
+    base = run_periodic_scf(system, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg)
+    assert base.converged
+    force_res = periodic_scf_forces(system, base)
+    assert force_res.nlcc is not None
+    assert force_res.provenance["nlcc_device"] == "cpu"
+    assert force_res.provenance["nlcc_xc_functional"] == ProductionPBEExchangeCorrelation.name
+    assert "nlcc_upf" in force_res.to_dict()["force_by_term_hartree_per_bohr"]
+
+    f_analytic = np.asarray(force_res.forces, dtype=np.float64)
+    f_nlcc = np.asarray(force_res.nlcc, dtype=np.float64)
+    assert float(np.linalg.norm(np.sum(f_analytic, axis=0))) < _FORCE_ABS_TOL_HA_PER_BOHR
+
+    # Fresh converged SCF total-energy central differences on both ions, all 3 axes.
+    h = 5.0e-3
+    f_fd = np.zeros_like(system.positions)
+    for ion_index in range(system.ion_count):
+        for axis in range(3):
+            delta = np.zeros_like(system.positions)
+            delta[ion_index, axis] = h
+            plus = run_periodic_scf(
+                system.with_positions(system.positions + delta),
+                cutoff_hartree=cutoff,
+                kpoint_mesh=mesh,
+                config=cfg,
+            )
+            minus = run_periodic_scf(
+                system.with_positions(system.positions - delta),
+                cutoff_hartree=cutoff,
+                kpoint_mesh=mesh,
+                config=cfg,
+            )
+            assert plus.converged and minus.converged
+            f_fd[ion_index, axis] = -(plus.total_energy - minus.total_energy) / (2.0 * h)
+
+    max_err = float(np.max(np.abs(f_analytic - f_fd)))
+    err_missing_core = float(np.max(np.abs((f_analytic - f_nlcc) - f_fd)))
+    err_wrong_sign = float(np.max(np.abs((f_analytic - 2.0 * f_nlcc) - f_fd)))
+    assert max_err < _FORCE_ABS_TOL_HA_PER_BOHR
+    assert float(np.max(np.abs(f_nlcc))) > 1.0e-2
+    assert err_missing_core > 100.0 * _FORCE_ABS_TOL_HA_PER_BOHR
+    assert err_wrong_sign > 200.0 * _FORCE_ABS_TOL_HA_PER_BOHR
+
+    # Same-format mixed species: ion 0 carries NLCC, ion 1 is a plain scalar NC UPF.
+    p_plain = _build_smooth_upf(tmp_path / "plain_partner.upf", nlcc_amplitude=None)
+    mixed_sys = PeriodicDFTSystem(
+        system.grid.cell,
+        (12, 12, 12),
+        system.positions,
+        pseudopotentials=(p_nlcc, p_plain),
+    )
+    mixed_res = run_periodic_scf(mixed_sys, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    assert mixed_res.converged
+    mixed_f = periodic_scf_forces(mixed_sys, mixed_res)
+    assert mixed_f.nlcc is not None
+    mixed_nlcc_np = np.asarray(mixed_f.nlcc, dtype=np.float64)
+    mixed_an_np = np.asarray(mixed_f.forces, dtype=np.float64)
+    np.testing.assert_array_equal(mixed_nlcc_np[1], np.zeros(3, dtype=np.float64))
+    assert float(np.max(np.abs(mixed_nlcc_np[0]))) > 1.0e-3
+    # Verify both ions (NLCC ion 0 and non-NLCC ion 1) against fresh SCF FD along x.
+    for ion_index in (0, 1):
+        delta = np.zeros_like(mixed_sys.positions)
+        delta[ion_index, 0] = h
+        plus = run_periodic_scf(
+            mixed_sys.with_positions(mixed_sys.positions + delta),
+            cutoff_hartree=5.0,
+            kpoint_mesh=mesh,
+            config=cfg,
+        )
+        minus = run_periodic_scf(
+            mixed_sys.with_positions(mixed_sys.positions - delta),
+            cutoff_hartree=5.0,
+            kpoint_mesh=mesh,
+            config=cfg,
+        )
+        assert plus.converged and minus.converged
+        fd_x = -(plus.total_energy - minus.total_energy) / (2.0 * h)
+        assert abs(mixed_an_np[ion_index, 0] - fd_x) < _FORCE_ABS_TOL_HA_PER_BOHR
+
+    # Same-format mixed species analytic stress matches frozen-variational FD.
+    mixed_s_an = periodic_analytic_stress(
+        mixed_sys,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=cfg,
+        base_result=mixed_res,
+    )
+    mixed_s_fv = periodic_finite_difference_stress(
+        mixed_sys,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(
+            mode="symmetric",
+            strain_step=1.0e-3,
+            electronic_response="frozen_variational",
+        ),
+        scf_config=cfg,
+        base_result=mixed_res,
+    )
+    assert (
+        float(np.max(np.abs(mixed_s_an.stress - mixed_s_fv.stress)))
+        < _STRESS_DIAG_TOL_HA_PER_BOHR3
+    )
+
+
+def test_nlcc_scf_analytic_stress_diagonal_shear_reconciliation_and_discriminators(
+    tmp_path: Path,
+):
+    assert mx.default_device().type == mx.DeviceType.cpu
+    system, _ = _asymmetric_triclinic_case(tmp_path, nlcc_amplitude=0.25)
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+    cutoff = 6.0
+
+    base = run_periodic_scf(system, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg)
+    assert base.converged
+
+    analytic = periodic_analytic_stress(
+        system,
+        cutoff_hartree=cutoff,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=cfg,
+        base_result=base,
+    )
+    frozen_fd = periodic_finite_difference_stress(
+        system,
+        cutoff_hartree=cutoff,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(
+            mode="symmetric",
+            strain_step=1.0e-3,
+            electronic_response="frozen_variational",
+        ),
+        scf_config=cfg,
+        base_result=base,
+    )
+    reconverged_fd = periodic_finite_difference_stress(
+        system,
+        cutoff_hartree=cutoff,
+        kpoint_mesh=mesh,
+        config=PeriodicStressConfig(
+            mode="symmetric",
+            strain_step=1.0e-3,
+            electronic_response="reconverged",
+            reuse_scf_state=False,
+        ),
+        scf_config=cfg,
+        base_result=base,
+    )
+
+    assert analytic.base_variational_energy_error is not None
+    assert frozen_fd.base_variational_energy_error is not None
+    assert analytic.base_variational_energy_error < _BASE_ENERGY_RECONCILIATION_TOL_HA
+    assert frozen_fd.base_variational_energy_error < _BASE_ENERGY_RECONCILIATION_TOL_HA
+
+    shear_mask = ~np.eye(3, dtype=bool)
+    for reference in (frozen_fd.stress, reconverged_fd.stress):
+        diag_err = float(np.max(np.abs(np.diag(analytic.stress - reference))))
+        shear_err = float(np.max(np.abs((analytic.stress - reference)[shear_mask])))
+        assert diag_err < _STRESS_DIAG_TOL_HA_PER_BOHR3
+        assert shear_err < _STRESS_SHEAR_TOL_HA_PER_BOHR3
+
+    # Discriminators: missing core, wrong sign, missing volume normalization,
+    # missing radial response, and frozen core GGA gradient strain all fail loudly.
+    graph = _PeriodicAnalyticStressGraph(
+        system, base, ProductionPBEExchangeCorrelation()
+    )
+    zero = mx.zeros((3, 3), dtype=mx.float32)
+    _, full_grid_grad = mx.value_and_grad(graph._grid_terms)(zero)
+    graph.has_nlcc = False
+    _, no_core_grid_grad = mx.value_and_grad(graph._grid_terms)(zero)
+    graph.has_nlcc = True
+    mx.eval(full_grid_grad, no_core_grid_grad)
+
+    core_stress = -(
+        np.asarray(full_grid_grad, dtype=np.float64)
+        - np.asarray(no_core_grid_grad, dtype=np.float64)
+    ) / graph.base_volume
+    core_stress = 0.5 * (core_stress + core_stress.T)
+
+    missing_core_stress = analytic.stress - core_stress
+    wrong_sign_stress = analytic.stress - 2.0 * core_stress
+    assert (
+        float(np.max(np.abs(np.diag(missing_core_stress - reconverged_fd.stress))))
+        > 50.0 * _STRESS_DIAG_TOL_HA_PER_BOHR3
+    )
+    assert (
+        float(np.max(np.abs((missing_core_stress - reconverged_fd.stress)[shear_mask])))
+        > 20.0 * _STRESS_SHEAR_TOL_HA_PER_BOHR3
+    )
+    assert (
+        float(np.max(np.abs(np.diag(wrong_sign_stress - reconverged_fd.stress))))
+        > 100.0 * _STRESS_DIAG_TOL_HA_PER_BOHR3
+    )
+    assert (
+        float(np.max(np.abs((wrong_sign_stress - reconverged_fd.stress)[shear_mask])))
+        > 40.0 * _STRESS_SHEAR_TOL_HA_PER_BOHR3
+    )
+
+    def xc_stress_ablation(mode: str) -> np.ndarray:
+        def energy(strain: mx.array) -> mx.array:
+            volume_scale, volume, reciprocal_deformation = graph._strain_geometry(strain)
+            rv = _apply_3x3(graph.base_reciprocal_vectors, reciprocal_deformation)
+            g2 = mx.sum(rv * rv, axis=-1)
+            density = graph.base_density / volume_scale
+            density_g = graph.base_density_g / volume_scale
+            vol_arg = mx.stop_gradient(volume) if mode == "no_vol" else volume
+            g2_arg = mx.stop_gradient(g2) if mode == "no_radial" else g2
+            core_coeff = mx.zeros(g2.shape, dtype=mx.complex64)
+            for table, phase in zip(
+                graph.species_upf_tables, graph.species_phases, strict=True
+            ):
+                if table.has_core:
+                    core_coeff = core_coeff + table.evaluate_core_mx(g2_arg, vol_arg) * phase
+            core_density = mx.real(mx.fft.ifftn(core_coeff * float(graph.grid_size)))
+            xc_density = density + core_density
+            if mode == "freeze_core_gga_grad":
+                grad_v = mx.stack(
+                    [mx.real(mx.fft.ifftn(1j * rv[..., a] * density_g)) for a in range(3)],
+                    axis=0,
+                )
+                core_g_frozen = mx.stop_gradient(mx.fft.fftn(core_density))
+                grad_c = mx.stack(
+                    [
+                        mx.real(
+                            mx.fft.ifftn(
+                                1j * graph.base_reciprocal_vectors[..., a] * core_g_frozen
+                            )
+                        )
+                        for a in range(3)
+                    ],
+                    axis=0,
+                )
+                ed = graph.functional._energy_density_from_gradient(
+                    xc_density, grad_v + grad_c, 1.0e-12
+                )
+                return mx.sum(ed) * volume / graph.grid_size
+            xc_density_g = mx.fft.fftn(xc_density)
+            return _xc_energy_from_density_g(
+                graph.functional, xc_density, xc_density_g, rv, volume, graph.grid_size
+            )
+
+        _, grad = mx.value_and_grad(energy)(zero)
+        mx.eval(grad)
+        tensor = -np.asarray(grad, dtype=np.float64) / graph.base_volume
+        return 0.5 * (tensor + tensor.T)
+
+    full_xc = xc_stress_ablation("full")
+    no_vol_diff = full_xc - xc_stress_ablation("no_vol")
+    no_radial_diff = full_xc - xc_stress_ablation("no_radial")
+    frozen_grad_diff = full_xc - xc_stress_ablation("freeze_core_gga_grad")
+    assert float(np.max(np.abs(np.diag(no_vol_diff)))) > 1.0e-3
+    assert float(np.max(np.abs(np.diag(no_radial_diff)))) > 1.0e-3
+    assert float(np.max(np.abs(no_radial_diff[shear_mask]))) > 5.0e-5
+    assert float(np.max(np.abs(np.diag(frozen_grad_diff)))) > 1.0e-4
+    assert float(np.max(np.abs(frozen_grad_diff[shear_mask]))) > 1.0e-5
+
+    # Multi-k-point mesh (with time-reversal reduction) matches frozen-variational FD.
+    sys_k, _ = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.25, grid_shape=(12, 12, 12), name="k_nlcc.upf"
+    )
+    kmesh = GammaCenteredGrid((2, 1, 1))
+    res_k = run_periodic_scf(sys_k, cutoff_hartree=5.0, kpoint_mesh=kmesh, config=cfg)
+    assert res_k.converged
+    s_k_an = periodic_analytic_stress(
+        sys_k,
+        cutoff_hartree=5.0,
+        kpoint_mesh=kmesh,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=cfg,
+        base_result=res_k,
+    )
+    s_k_fv = periodic_finite_difference_stress(
+        sys_k,
+        cutoff_hartree=5.0,
+        kpoint_mesh=kmesh,
+        config=PeriodicStressConfig(
+            mode="symmetric",
+            strain_step=1.0e-3,
+            electronic_response="frozen_variational",
+        ),
+        scf_config=cfg,
+        base_result=res_k,
+    )
+    assert float(np.max(np.abs(s_k_an.stress - s_k_fv.stress))) < _STRESS_DIAG_TOL_HA_PER_BOHR3
+
+
+def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
+    tmp_path: Path, monkeypatch
+):
+    assert mx.default_device().type == mx.DeviceType.cpu
+    system, pseudo = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.25, grid_shape=(12, 12, 12), name="cons_a.upf"
+    )
+    pseudo_b = _build_smooth_upf(
+        tmp_path / "cons_b.upf", nlcc_amplitude=0.33, element=pseudo.element
+    )
+    sys_b = PeriodicDFTSystem(
+        system.grid.cell, system.grid.shape, system.positions, pseudo_b
+    )
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+
+    res = run_periodic_scf(system, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    assert res.converged
+    path = BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+
+    # 1. Bands: pinned frozen density matches SCF, unpinned or mismatched fails.
+    pinned = PeriodicFrozenDensity(
+        density=res.density,
+        cutoff_hartree=5.0,
+        electron_count=res.electron_count,
+        system_fingerprint=system.fingerprint,
+    )
+    bands_pinned = run_periodic_band_structure(system, pinned, path, n_bands=2)
+    np.testing.assert_allclose(
+        np.asarray(bands_pinned.eigenvalues[0]),
+        np.asarray(res.kpoints[0].eigen.eigenvalues),
+        atol=2.0e-5,
+    )
+
+    unpinned = PeriodicFrozenDensity(
+        density=res.density,
+        cutoff_hartree=5.0,
+        electron_count=res.electron_count,
+        system_fingerprint=None,
+    )
+    with pytest.raises(ValueError, match="exact system_fingerprint"):
+        run_periodic_band_structure(system, unpinned, path, n_bands=2)
+    with pytest.raises(ValueError, match="must match the periodic system"):
+        run_periodic_band_structure(sys_b, pinned, path, n_bands=2)
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+        run_periodic_band_structure(
+            system, res, path, n_bands=2, xc_functional=LDAExchangeCorrelation()
+        )
+
+    # 2. Warm-start continuation across a geometry move shares the validated path.
+    displaced = system.with_positions(
+        system.positions + np.array([[0.03, -0.02, 0.01], [0.0, 0.0, 0.0]])
+    )
+    cold_disp = run_periodic_scf(displaced, cutoff_hartree=5.0, kpoint_mesh=mesh, config=cfg)
+    warm_disp = run_periodic_scf(
+        displaced,
+        cutoff_hartree=5.0,
+        kpoint_mesh=mesh,
+        config=cfg,
+        initial_density=res.density,
+        initial_coefficients=res.continuation_coefficients,
+    )
+    assert cold_disp.converged and warm_disp.converged
+    assert warm_disp.total_energy == pytest.approx(cold_disp.total_energy, abs=5.0e-6)
+    np.testing.assert_allclose(
+        np.asarray(warm_disp.density), np.asarray(cold_disp.density), atol=1.0e-5
+    )
+    assert float(warm_disp.history[0]["density_residual"]) < float(
+        cold_disp.history[0]["density_residual"]
+    )
+
+    # 3. Checkpoints and pause continuation stay explicitly closed (not broadened).
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        periodic_scf_calculation_contract(system, cutoff_hartree=5.0, kpoint_mesh=mesh)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=5.0,
+            kpoint_mesh=mesh,
+            config=cfg,
+            pause_after_iteration=1,
+        )
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_geometry(system, cutoff_hartree=5.0, kpoint_mesh=mesh)
+    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+        optimize_periodic_cell(system, cutoff_hartree=5.0, kpoint_mesh=mesh)
+
+    # 4. Portable density volume binds the core-inclusive fingerprint and valence count.
+    volume = periodic_density_volume(system, res)
+    assert volume.system_fingerprint == system.fingerprint
+    assert volume.electron_count == pytest.approx(system.electron_count, abs=1.0e-5)
+    with pytest.raises(ValueError, match="fingerprint differs"):
+        periodic_density_volume(sys_b, res)
+
+    # 5. PeriodicDFTForceTerm shares the validated NLCC path and rejects unsupported routes.
+    cell_ang = Cell(np.asarray(system.grid.cell.matrix, dtype=np.float64) * _BOHR_TO_ANGSTROM)
+    pos_ang = mx.array((system.positions * _BOHR_TO_ANGSTROM).astype(np.float32))
+    term = PeriodicDFTForceTerm(
+        pseudopotentials=pseudo,
+        grid_shape=system.grid.shape,
+        cutoff_hartree=5.0,
+        cell=cell_ang,
+        kpoint_mesh=mesh,
+        scf_config=cfg,
+    )
+    energy_md, forces_md = term.energy_forces(pos_ang, cell=cell_ang)
+    direct_forces = periodic_scf_forces(system, res)
+    assert float(energy_md) == pytest.approx(
+        res.total_energy * HARTREE_TO_KJ_PER_MOL, rel=1.0e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(forces_md, dtype=np.float64),
+        np.asarray(direct_forces.forces, dtype=np.float64)
+        * HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM,
+        rtol=2.0e-3,
+        atol=5.0e-2,
+    )
+    bad_term = PeriodicDFTForceTerm(
+        pseudopotentials=pseudo,
+        grid_shape=system.grid.shape,
+        cutoff_hartree=5.0,
+        cell=cell_ang,
+        kpoint_mesh=mesh,
+        scf_config=cfg,
+        xc_functional=LDAExchangeCorrelation(),
+    )
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+        bad_term.energy_forces(pos_ang, cell=cell_ang)
+
+    # 6. Forces reject unverified XC metadata and refuse admission before local/nonlocal work.
+    unverified_xc = replace(res, _xc_functional_name=None)
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+        periodic_scf_forces(system, unverified_xc)
+    wrong_xc = replace(res, _xc_functional_name="lda-xc-pz81")
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+        periodic_scf_forces(system, wrong_xc)
+
+    def forbid_local_forces(*args, **kwargs):
+        pytest.fail("ran local forces before NLCC admission")
+
+    def deny_admission(*, additional_bytes: int) -> int:
+        raise MemoryError("denied")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", deny_admission)
+        scoped.setattr(periodic_upf, "periodic_upf_local_forces", forbid_local_forces)
+        with pytest.raises(MemoryError, match="denied"):
+            periodic_scf_forces(system, res)
+
+    # 7. Forces and bands also refuse non-CPU device on an already-converged result.
+    gpu_device = mx.Device(mx.DeviceType.gpu, 0)
+    monkeypatch.setattr(mx, "default_device", lambda: gpu_device)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        periodic_scf_forces(system, res)
+    with pytest.raises(ValueError, match="CPU execution only"):
+        run_periodic_band_structure(system, res, path, n_bands=2)

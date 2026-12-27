@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         _PeriodicSCFContinuationState,
     )
     from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+    from mlx_atomistic.dft.periodic_upf import _FrozenNLCCCore
 
 
 _ANGSTROM_TO_BOHR = 1.8897261254578281
@@ -922,6 +923,11 @@ class PeriodicSCFResult:
         repr=False,
         compare=False,
     )
+    _xc_functional_name: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     # These optional accelerators belong to this result only. A dataclass
     # replacement must not inherit another result's live runtime resources.
@@ -931,18 +937,23 @@ class PeriodicSCFResult:
     _retained_nonlocal_operators: dict[tuple[str, str], _PeriodicNonlocalOperator] | None = field(
         init=False, default=None, repr=False, compare=False,
     )
+    _retained_nlcc_core: _FrozenNLCCCore | None = field(
+        init=False, default=None, repr=False, compare=False,
+    )
 
     def release_runtime_caches(self) -> None:
-        """Drop reusable projectors and operators without changing the SCF state.
+        """Drop reusable projectors, operators, and frozen core without changing SCF state.
 
         Call after computing forces and stress when retaining results from a
-        sweep. Later evaluations can rebuild the projectors. Repeated calls
-        are safe.
+        sweep. Later evaluations can rebuild the projectors or frozen core.
+        Repeated calls are safe.
         """
         if self._retained_projector_cache is not None:
             self._retained_projector_cache.close()
             object.__setattr__(self, "_retained_projector_cache", None)
             object.__setattr__(self, "_retained_nonlocal_operators", None)
+        if self._retained_nlcc_core is not None:
+            object.__setattr__(self, "_retained_nlcc_core", None)
 
     @property
     def owned_kpoints(self) -> tuple[PeriodicKPointResult, ...]:

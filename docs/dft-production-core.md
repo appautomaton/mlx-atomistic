@@ -44,9 +44,18 @@ after Ry-to-Hartree conversion, while the legacy proof operator still consumes
 only its diagonal. The periodic scalar norm-conserving path implements the
 source-matched local transform, compact nonlocal SCF and bands, analytic
 fixed-cell forces, unpolarized analytic stress and content-bound checkpoints.
-Synthetic UPF stress checks do not establish material accuracy. Ultrasoft
-augmentation, PAW, spin-orbit terms and nonlinear core correction fail
-closed. The production periodic GTH path retains its separate analytic radial
+Scalar norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction
+have one explicitly bounded CPU path for spin-unpolarized fixed-occupation
+`ProductionPBEExchangeCorrelation` SCF, bands, analytic fixed-cell forces and
+analytic symmetric stress. The frozen core density is built once per geometry
+and grid in float64 host preprocessing, enters only float32 MLX
+exchange-correlation evaluation, and is excluded from valence electron count,
+Hartree electrostatics, double-counting subtraction and Ewald charges.
+Checkpoints, pause continuation, spin polarization, smearing, Metal execution,
+point-group-reduced meshes and other functionals fail closed for NLCC inputs.
+Synthetic UPF force and stress checks do not establish external material
+accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
+The production periodic GTH path retains its separate analytic radial
 operators.
 
 SCF applies nonlocal projectors by default when available. `SCFConfig(apply_nonlocal=False)` keeps the old local-only path available for debugging and comparison.

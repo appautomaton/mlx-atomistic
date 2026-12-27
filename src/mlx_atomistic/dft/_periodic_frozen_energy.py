@@ -21,6 +21,7 @@ from mlx_atomistic.dft._periodic_models import (
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_local_potential_grid,
     _periodic_nonlocal_operator,
+    _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
@@ -28,6 +29,7 @@ from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.kpoints import KPointMesh
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.periodic_upf import _build_frozen_nlcc_core
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.xc import (
@@ -117,6 +119,7 @@ def _frozen_band_energy(
     config: PeriodicSCFConfig,
     observer: RuntimeObserver | None,
     source: PeriodicSCFResult,
+    allow_nlcc: bool = False,
 ) -> float:
     policy = config._compact_batch_policy()
     total = 0.0
@@ -138,6 +141,7 @@ def _frozen_band_energy(
                     point.basis,
                     system.positions,
                     cache=cache,
+                    allow_nlcc=allow_nlcc,
                 ),
                 observer,
             )
@@ -183,6 +187,19 @@ def _evaluate_periodic_frozen_energy(
 ) -> _PeriodicFrozenEnergyResult:
     """Evaluate the source variational state on a replacement periodic cell."""
 
+    xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
+    has_nlcc = _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=config.spin or bool(source.spin_channels),
+        smearing=config.smearing or source.smearing_width_hartree,
+        xc_functional=xc,
+        xc_functional_name=source._xc_functional_name,
+        hpsi_precision=config.hpsi_precision,
+        point_group_symmetry_reduced=(
+            kpoint_mesh.point_group_symmetry_reduced
+            or source.point_group_symmetry_reduced
+        ),
+    )
     bases = _transported_bases(
         system,
         source,
@@ -202,18 +219,36 @@ def _evaluate_periodic_frozen_energy(
         raise ValueError("frozen orbital density is non-finite or empty")
     density = density * (system.electron_count / electron_count)
     electron_count = _float64_grid_integral(density, dv)
-    xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
-    hartree = hartree_potential(density, system.grid)
-    xc_result = xc.evaluate(density, system.grid)
     gamma_basis = PlaneWaveBasis(
         system.grid,
         cutoff_hartree,
+        reciprocal_grid=bases[0].reciprocal_grid,
         lane_label="gamma-local-potential",
     )
+    hartree = hartree_potential(density, system.grid)
+    xc_density = density
+    if has_nlcc:
+        retained_core = source._retained_nlcc_core
+        if retained_core is not None and retained_core.matches(
+            system.pseudopotentials,
+            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+            grid_shape=system.grid.shape,
+            positions=system.positions,
+        ):
+            core = retained_core
+        else:
+            core = _build_frozen_nlcc_core(
+                system.pseudopotentials,
+                gamma_basis,
+                system.positions,
+            )
+        xc_density = (density + core.core_density_f32).astype(mx.float32)
+    xc_result = xc.evaluate(xc_density, system.grid)
     local = _periodic_local_potential_grid(
         system.pseudopotentials,
         gamma_basis,
         system.positions,
+        allow_nlcc=has_nlcc,
     )
     effective = mx.array(local + hartree + xc_result.potential)
     band_energy = _frozen_band_energy(
@@ -223,6 +258,7 @@ def _evaluate_periodic_frozen_energy(
         config=config,
         observer=observer,
         source=source,
+        allow_nlcc=has_nlcc,
     )
     hartree_energy = 0.5 * _float64_grid_dot(density, hartree, dv)
     xc_energy = (
