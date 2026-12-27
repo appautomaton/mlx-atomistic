@@ -195,9 +195,11 @@ Compare nested quantum regions on identical frames.
 Check boundary charges, protonation and force projection for each region.
 For a finite field, apply imaging and boundary charge shifts and exclude
 quantum atoms before calling `select_embedding_shell`. Record the imaging
-convention, distance rule, selected atom indices and net charge. A nearest-atom
-cutoff and a molecular centroid cutoff can select different waters even at
-the same radius.
+convention, distance rule, selected atom indices and net charge. By default,
+any atom within the cutoff brings in its complete group. Pass `contact_mask`
+to let only the marked atoms do so, such as the water oxygens. The complete
+group is kept in both cases. These two rules and a molecular centroid cutoff
+can select different waters even at the same radius.
 Vary environment size and polarization separately. A finite box of point
 charges does not reproduce periodic electrostatics by construction. Compare
 spectra, state ordering and mutant shifts against a larger quantum region
