@@ -9,6 +9,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.displacement as displacement_module
 from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.displacement import (
@@ -23,6 +24,34 @@ from mlx_atomistic.displacement import (
 
 CUBIC = np.diag([10.0, 10.0, 10.0])
 SKEWED = np.array([[10.0, 0.0, 0.0], [4.0, 9.0, 0.0], [-2.0, 3.0, 8.0]])
+# Larger than any buffer that is allowed before the memory request, and harmless if one is made.
+_LONG = 2_000
+
+
+def _deny_memory(monkeypatch) -> list[int]:
+    """Refuse every request, fail on earlier large arrays, and return the requested bytes."""
+
+    requests: list[int] = []
+
+    def deny(*, additional_bytes: int) -> int:
+        requests.append(additional_bytes)
+        raise MemoryError("budget exhausted")
+
+    def guard(name: str, size_of) -> None:
+        original = getattr(np, name)
+
+        def guarded(value, *args, **kwargs):
+            if size_of(value) > _LONG // 2:
+                pytest.fail(f"np.{name} made a large array before the memory request")
+            return original(value, *args, **kwargs)
+
+        monkeypatch.setattr(np, name, guarded)
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    guard("empty", np.prod)
+    guard("array", np.size)
+    guard("arange", int)
+    return requests
 
 
 def _wrap(positions: np.ndarray, matrix: np.ndarray) -> np.ndarray:
@@ -438,45 +467,20 @@ def test_multi_origin_checks_admission_once_and_refuses_before_large_allocation(
     assert len(calls) == 3
     assert calls[2] > calls[0]
 
-    def deny(*, additional_bytes: int) -> int:
-        assert additional_bytes > 1 << 30
-        raise MemoryError("budget exhausted")
-
-    orig_empty = np.empty
-    orig_array = np.array
-    orig_arange = np.arange
-
-    def guarded_empty(shape, *args, **kwargs):
-        if int(np.prod(shape)) > 1024:
-            pytest.fail(f"allocated large buffer {shape} before admission")
-        return orig_empty(shape, *args, **kwargs)
-
-    def guarded_array(obj, *args, **kwargs):
-        if np.size(obj) > 1024:
-            pytest.fail(f"copied large array of size {np.size(obj)} before admission")
-        return orig_array(obj, *args, **kwargs)
-
-    def guarded_arange(*args, **kwargs):
-        if len(args) >= 1 and isinstance(args[0], (int, np.integer)) and int(args[0]) > 1024:
-            pytest.fail(f"materialized large arange {args} before admission")
-        return orig_arange(*args, **kwargs)
-
-    huge_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (100_000_000, 3))
+    long_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (_LONG, 3))
     small_frame = np.zeros((2, 3), dtype=np.float64)
-    monkeypatch.setattr(_admission, "admit", deny)
-    monkeypatch.setattr(np, "empty", guarded_empty)
-    monkeypatch.setattr(np, "array", guarded_array)
-    monkeypatch.setattr(np, "arange", guarded_arange)
+    requests = _deny_memory(monkeypatch)
 
     def stream(first: np.ndarray, counter: list[int]):
         for _ in range(3):
             counter[0] += 1
             yield first
 
-    for frame0, lags, particles in (
-        (small_frame, [0, 100_000_000], [0, 1]),
-        (small_frame, range(10**9), [0, 1]),
-        (huge_frame, [0, 1], None),
+    # Bytes that the retained displacements and the arrays over the lags need at the very least.
+    for frame0, lags, particles, least in (
+        (small_frame, [0, _LONG], [0, 1], 24 * 2 * (_LONG + 1)),
+        (small_frame, range(_LONG), [0, 1], (24 * 2 + 5 * 8) * _LONG),
+        (long_frame, [0, 1], None, 24 * (2 + 3) * _LONG),
     ):
         consumed = [0]
         with pytest.raises(MemoryError, match="budget exhausted"):
@@ -488,6 +492,18 @@ def test_multi_origin_checks_admission_once_and_refuses_before_large_allocation(
                 particles=particles,
             )
         assert consumed == [1]
+        assert least < requests[-1] < 3 * least
+
+
+def test_multi_origin_estimate_grows_with_each_dimension_at_any_size():
+    # Integers alone, so a size of a billion costs nothing.
+    sizes = {"window": 5, "n_tracers": 7, "n_tracked": 7, "n_ref": 0, "n_lags": 3}
+    flags = {"periodic": False, "triclinic": False}
+    estimate = displacement_module._multi_origin_workspace_bytes
+    small = estimate(**sizes, **flags)
+    for name, bytes_each in (("window", 24 * 7), ("n_tracers", 24 * 5), ("n_lags", 5 * 8)):
+        large = estimate(**(sizes | {name: 10**9}), **flags)
+        assert large - small >= bytes_each * (10**9 - sizes[name])
 
 
 def test_multi_origin_invalid_inputs_and_insufficient_sampling():
@@ -742,31 +758,24 @@ def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
     assert len(calls) == 1 and calls[0] > 0
     assert fit.mean_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
 
-    def deny(*, additional_bytes: int) -> int:
-        assert additional_bytes > 1 << 30
-        raise MemoryError("budget exhausted")
-
-    orig_empty = np.empty
-
-    def guarded_empty(shape, *args, **kwargs):
-        if int(np.prod(shape)) > 1024:
-            pytest.fail(f"allocated large buffer {shape} before admission")
-        return orig_empty(shape, *args, **kwargs)
-
     def forbid_sort(*args, **kwargs):
         pytest.fail("sorted curve before admission")
 
-    huge = MultiOriginTracerDisplacement(
-        lag_times=np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        origin_counts=np.broadcast_to(np.int64(1), (100_000_000,)),
-        mean_squared=np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        largest_step=0.1,
-    )
-    monkeypatch.setattr(_admission, "admit", deny)
-    monkeypatch.setattr(np, "empty", guarded_empty)
     monkeypatch.setattr(np, "argsort", forbid_sort)
-    with pytest.raises(MemoryError, match="budget exhausted"):
-        fit_tracer_msd_window([huge], time_window=(1.0, 4.0))
+    requests = _deny_memory(monkeypatch)
+    for n_times, n_replicas in ((_LONG, 1), (2 * _LONG, 1), (_LONG, 3)):
+        curve = MultiOriginTracerDisplacement(
+            lag_times=np.broadcast_to(np.float32(1.0), (n_times,)),
+            origin_counts=np.broadcast_to(np.int64(1), (n_times,)),
+            mean_squared=np.broadcast_to(np.float32(1.0), (n_times,)),
+            largest_step=0.1,
+        )
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            fit_tracer_msd_window([curve] * n_replicas, time_window=(1.0, 4.0))
+    # One curve needs at least its times, values, order and the common grid in float64.
+    assert requests[0] >= 4 * 8 * _LONG
+    assert requests[1] - requests[0] >= 4 * 8 * _LONG
+    assert requests[2] > requests[0]
 
 
 def _direct_collective_charge_msd(
@@ -1102,74 +1111,50 @@ def test_collective_charge_msd_admits_once_and_refuses_before_large_allocation(m
     )
     assert calls[0] > calls[2]
 
-    class _HugeLazyCharges(Sequence):
-        def __init__(self, size: int) -> None:
-            self._size = size
-
+    class _UnreadCharges(Sequence):
         def __len__(self) -> int:
-            return self._size
+            return _LONG
 
         def __getitem__(self, index):
-            pytest.fail(f"materialized huge lazy charge sequence at index {index}")
+            pytest.fail(f"read charge {index} before the memory request")
 
-    def deny(*, additional_bytes: int) -> int:
-        assert additional_bytes > 1 << 30
-        raise MemoryError("budget exhausted")
-
-    orig_empty = np.empty
-    orig_array = np.array
-    orig_arange = np.arange
-
-    def guarded_empty(shape, *args, **kwargs):
-        if int(np.prod(shape)) > 1024:
-            pytest.fail(f"allocated large buffer {shape} before admission")
-        return orig_empty(shape, *args, **kwargs)
-
-    def guarded_array(obj, *args, **kwargs):
-        if np.size(obj) > 1024:
-            pytest.fail(f"copied large array of size {np.size(obj)} before admission")
-        return orig_array(obj, *args, **kwargs)
-
-    def guarded_arange(*args, **kwargs):
-        if len(args) >= 1 and isinstance(args[0], (int, np.integer)) and int(args[0]) > 1024:
-            pytest.fail(f"materialized large arange {args} before admission")
-        return orig_arange(*args, **kwargs)
-
-    huge_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (100_000_000, 3))
+    long_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (_LONG, 3))
     small_frame = np.zeros((2, 3), dtype=np.float64)
-    monkeypatch.setattr(_admission, "admit", deny)
-    monkeypatch.setattr(np, "empty", guarded_empty)
-    monkeypatch.setattr(np, "array", guarded_array)
-    monkeypatch.setattr(np, "arange", guarded_arange)
+    requests = _deny_memory(monkeypatch)
 
     def stream(first: np.ndarray, counter: list[int]):
         for _ in range(3):
             counter[0] += 1
             yield first
 
-    # Huge lazy charge sequences with wrong length fail BEFORE admission without materializing.
-    for bad_huge in (
-        range(10**9),
-        np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        _HugeLazyCharges(10**9),
-    ):
+    # Charges with a wrong length fail before the memory request and are not read.
+    lazy_charges = (
+        range(_LONG),
+        np.broadcast_to(np.float32(1.0), (_LONG,)),
+        _UnreadCharges(),
+    )
+    for wrong_length in lazy_charges:
         for particles in (None, [0, 1]):
             with pytest.raises(ValueError, match="charges"):
                 collective_charge_mean_squared_displacement(
                     [small_frame],
-                    charges=bad_huge,
+                    charges=wrong_length,
                     frame_interval=1.0,
                     lags=[0],
                     cell=None,
                     particles=particles,
                 )
 
-    for frame0, charges, lags, particles in (
-        (small_frame, [1.0, -1.0], [0, 100_000_000], [0, 1]),
-        (small_frame, [1.0, -1.0], range(10**9), [0, 1]),
-        (huge_frame, range(100_000_000), [0, 1], None),
-        (huge_frame, np.broadcast_to(np.float32(1.0), (100_000_000,)), [0, 1], None),
-        (huge_frame, _HugeLazyCharges(100_000_000), [0, 1], None),
+    assert not requests
+
+    # Beyond the retained displacements, charges and their squares are kept for each particle.
+    for frame0, charges, lags, particles, least in (
+        (small_frame, [1.0, -1.0], [0, _LONG], [0, 1], 24 * 2 * (_LONG + 1)),
+        (small_frame, [1.0, -1.0], range(_LONG), [0, 1], (24 * 2 + 7 * 8) * _LONG),
+        *(
+            (long_frame, charges, [0, 1], None, (24 * (2 + 3) + 2 * 8) * _LONG)
+            for charges in lazy_charges
+        ),
     ):
         consumed = [0]
         with pytest.raises(MemoryError, match="budget exhausted"):
@@ -1182,6 +1167,7 @@ def test_collective_charge_msd_admits_once_and_refuses_before_large_allocation(m
                 particles=particles,
             )
         assert consumed == [1]
+        assert least < requests[-1] < 3 * least
 
 
 def test_collective_charge_msd_invalid_inputs_and_overflow():

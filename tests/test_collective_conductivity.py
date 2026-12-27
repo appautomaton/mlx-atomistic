@@ -425,16 +425,13 @@ def test_weighted_reference_validation_and_pre_admission_refusal(monkeypatch):
     np.testing.assert_allclose(res_range.mean_squared, [0.0, 0.0], atol=1e-14)
     np.testing.assert_allclose(res_mx.mean_squared, [0.0, 0.0], atol=1e-14)
 
-    # Huge lazy mismatched weights fail BEFORE admission without materializing.
-    class _HugeLazyWeights(Sequence):
-        def __init__(self, size: int) -> None:
-            self._size = size
-
+    # Weights with a wrong length fail before the memory request. Only short ones are read first.
+    class _UnreadWeights(Sequence):
         def __len__(self) -> int:
-            return self._size
+            return 2_000
 
         def __getitem__(self, index):
-            pytest.fail(f"materialized huge lazy weights at {index}")
+            pytest.fail(f"read weight {index} before the memory request")
 
     def deny(*, additional_bytes: int) -> int:
         raise MemoryError("budget exhausted")
@@ -448,7 +445,7 @@ def test_weighted_reference_validation_and_pre_admission_refusal(monkeypatch):
             cell=None,
             particles=[0],
             drift_reference=[2, 3],
-            drift_reference_weights=_HugeLazyWeights(10**9),
+            drift_reference_weights=_UnreadWeights(),
         )
 
 
@@ -827,8 +824,10 @@ def test_conductivity_validation_decomposition_tolerance_and_refusal_before_work
     )
     assert len(calls) == 1 and calls[0] > 0
 
+    requests: list[int] = []
+
     def deny(*, additional_bytes: int) -> int:
-        assert additional_bytes > 1 << 30
+        requests.append(additional_bytes)
         raise MemoryError("budget exhausted")
 
     orig_empty = np.empty
@@ -841,19 +840,29 @@ def test_conductivity_validation_decomposition_tolerance_and_refusal_before_work
     def forbid_sort(*args, **kwargs):
         pytest.fail("sorted curve before admission")
 
-    huge = CollectiveChargeDisplacement(
-        lag_times=np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        origin_counts=np.broadcast_to(np.int64(1), (100_000_000,)),
-        total_mean_squared=np.broadcast_to(np.float32(2.0), (100_000_000,)),
-        self_mean_squared=np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        cross_mean_squared=np.broadcast_to(np.float32(1.0), (100_000_000,)),
-        net_charge=0.0,
-        largest_step=0.1,
-    )
     monkeypatch.setattr(_admission, "admit", deny)
     monkeypatch.setattr(np, "empty", guarded_empty)
     monkeypatch.setattr(np, "argsort", forbid_sort)
-    with pytest.raises(MemoryError, match="budget exhausted"):
-        fit_collective_conductivity_window(
-            [huge], time_window=(1.0, 4.0), volume_angstrom3=1000.0, temperature_k=300.0
+    # Long enough to exceed the guard above, and harmless if the request came too late.
+    n_long = 2_000
+    for n_times, n_replicas in ((n_long, 1), (2 * n_long, 1), (n_long, 3)):
+        curve = CollectiveChargeDisplacement(
+            lag_times=np.broadcast_to(np.float32(1.0), (n_times,)),
+            origin_counts=np.broadcast_to(np.int64(1), (n_times,)),
+            total_mean_squared=np.broadcast_to(np.float32(2.0), (n_times,)),
+            self_mean_squared=np.broadcast_to(np.float32(1.0), (n_times,)),
+            cross_mean_squared=np.broadcast_to(np.float32(1.0), (n_times,)),
+            net_charge=0.0,
+            largest_step=0.1,
         )
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            fit_collective_conductivity_window(
+                [curve] * n_replicas,
+                time_window=(1.0, 4.0),
+                volume_angstrom3=1000.0,
+                temperature_k=300.0,
+            )
+    # One curve needs at least its times, three displacements and their order in float64.
+    assert requests[0] >= 5 * 8 * n_long
+    assert requests[1] - requests[0] >= 5 * 8 * n_long
+    assert requests[2] > requests[0]
