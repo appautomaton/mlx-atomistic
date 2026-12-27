@@ -10,17 +10,23 @@ import numpy as np
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model
 from mlx_atomistic.qc._supplied_results import validate_supplied_density, validate_supplied_fock
-from mlx_atomistic.qc._validation import validate_scf_integrals_pair
+from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.integrals import RIIntegrals, _scf_eri_precision
 from mlx_atomistic.qc.mol_grids import (
+    _AO_CACHE_BUDGET_BYTES,
     _GRID_SCRATCH_CAP_BYTES,
     GridAOCache,
     MolecularGrid,
     build_molecular_grid,
     prepare_grid_ao_cache,
 )
-from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
+from mlx_atomistic.qc.mol_ks import (
+    RKSResult,
+    UKSResult,
+    _resolve_bases_for_driver,
+    build_ri_b_lr_tensor,
+)
 from mlx_atomistic.qc.mol_ks_grad import _build_rks_fock, _build_uks_focks
 from mlx_atomistic.qc.mol_tddft import (
     _KERNEL_CACHE_CAP_BYTES,
@@ -33,7 +39,12 @@ from mlx_atomistic.qc.mol_tddft import (
     _transform_b_mo_block,
     _UKSGridKernel,
 )
-from mlx_atomistic.qc.mol_xc import FunctionalSpec, _require_xc_support, _XCRequest
+from mlx_atomistic.qc.mol_xc import (
+    FunctionalSpec,
+    _require_xc_support,
+    _XCRequest,
+    resolve_functional,
+)
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.stability import (
     OrbitalStabilityResult,
@@ -49,6 +60,8 @@ __all__ = ["analyze_rks_stability", "analyze_uks_stability"]
 # Largest element of the rebuilt Fock matrix that may disagree with the orbitals, in Hartree.
 # It stays well below the default stability thresholds, so it cannot decide a verdict.
 _MAX_FOCK_RESIDUAL_HA = 1e-6
+# The only range-separated functional whose curvature was checked against rotated energies.
+_RANGE_SEPARATED = resolve_functional("cam-b3lyp")
 _IDENTITY_FIELDS = (
     "geometry_fingerprint",
     "basis_fingerprint",
@@ -71,6 +84,28 @@ class _Reference:
 
 
 @dataclass(frozen=True)
+class _ExchangeBlocks:
+    """RI factors of the full or the long-range exact exchange, with its share of the energy."""
+
+    weight: float
+    b_ov: np.ndarray
+    b_oo: np.ndarray
+    b_vv: np.ndarray
+
+    def apply(self, x_mat: np.ndarray) -> np.ndarray:
+        """Return ``sum_jb ((ij|ab) + (ib|aj)) X_jb`` times the weight."""
+
+        direct = _ri_exchange_k1_action(self.b_oo, self.b_vv, x_mat, backend="cpu")
+        return self.weight * (direct + _ri_exchange_k2_action(self.b_ov, x_mat, backend="cpu"))
+
+    def diagonal(self) -> np.ndarray:
+        """Return the diagonal of `apply`."""
+
+        j_diag, k1_diag = _ri_diag_j_and_k1(self.b_oo, self.b_ov, self.b_vv)
+        return self.weight * (j_diag + k1_diag)
+
+
+@dataclass(frozen=True)
 class _SpinBlocks:
     """Canonical orbitals of one spin with the RI factors that its rotations need."""
 
@@ -78,8 +113,7 @@ class _SpinBlocks:
     c_virt: np.ndarray
     eps_diff: np.ndarray
     b_ov: np.ndarray
-    b_oo: np.ndarray | None
-    b_vv: np.ndarray | None
+    exchange: tuple[_ExchangeBlocks, ...]
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -93,24 +127,14 @@ class _SpinBlocks:
         half = self.c_occ @ x_mat @ self.c_virt.T
         return half + half.T
 
-    def exchange(self, x_mat: np.ndarray) -> np.ndarray:
-        """Return ``sum_jb ((ij|ab) + (ib|aj)) X_jb``."""
-
-        assert self.b_oo is not None and self.b_vv is not None
-        direct = _ri_exchange_k1_action(self.b_oo, self.b_vv, x_mat, backend="cpu")
-        return direct + _ri_exchange_k2_action(self.b_ov, x_mat, backend="cpu")
-
-    def diagonal(self, coulomb: float, exchange: float) -> np.ndarray:
+    def diagonal(self, coulomb: float) -> np.ndarray:
         """Return the operator diagonal without its semilocal part, as a preconditioner."""
 
         diag = self.eps_diff.copy()
-        if self.b_oo is not None and self.b_vv is not None:
-            j_diag, k1_diag = _ri_diag_j_and_k1(self.b_oo, self.b_ov, self.b_vv)
-            diag -= exchange * (j_diag + k1_diag)
-        elif coulomb:
-            j_diag = np.einsum("pia,pia->ia", self.b_ov, self.b_ov)
+        for exchange in self.exchange:
+            diag -= exchange.diagonal()
         if coulomb:
-            diag += coulomb * j_diag
+            diag += coulomb * np.einsum("pia,pia->ia", self.b_ov, self.b_ov)
         return diag.ravel()
 
 
@@ -129,9 +153,11 @@ def _require_supported_reference(
         )
         raise ValueError(msg)
     spec = model.functional
-    if spec.lr_exchange_beta != 0.0 or spec.sr_b88_x_weight != 0.0:
+    is_range_separated = spec.lr_exchange_beta != 0.0 or spec.sr_b88_x_weight != 0.0
+    if is_range_separated and spec != _RANGE_SEPARATED:
         msg = (
-            f"orbital stability of the range-separated functional {spec.name!r} is not implemented"
+            f"orbital stability of the range-separated functional {spec.name!r} is not "
+            f"implemented with its parameters. Only the canonical {_RANGE_SEPARATED.name!r} is"
         )
         raise ValueError(msg)
     _require_xc_support(spec, request)
@@ -158,10 +184,17 @@ def _require_same_problem(
     integrals: RIIntegrals,
     system: MolecularSystem,
     basis: str | BasisSet,
+    aux_basis: str | BasisSet | None,
+    spec: FunctionalSpec,
     n_electrons: int,
     name: str,
-) -> BasisSet:
-    """Require result, integrals, molecule and basis to agree, and return the basis."""
+) -> tuple[BasisSet, BasisSet | None]:
+    """Require result, integrals, molecule and bases to agree.
+
+    Returns the orbital basis and, for a functional with long-range exchange, the auxiliary
+    basis of the SCF. If the caller omits that one, the default of the orbital basis is used,
+    but only if the SCF recorded the same.
+    """
 
     if not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
@@ -189,11 +222,23 @@ def _require_same_problem(
             f"electrons of {name}"
         )
         raise ValueError(msg)
-    orb_basis = load_basis(system, basis) if isinstance(basis, str) else basis
+    has_long_range = spec.lr_exchange_beta != 0.0
+    scf_aux = None
+    if has_long_range or aux_basis is not None:
+        orb_basis, scf_aux = _resolve_bases_for_driver(system, basis, aux_basis, None)
+    else:
+        orb_basis = load_basis(system, basis) if isinstance(basis, str) else basis
     validate_scf_integrals_pair(
         result, integrals, system=system, basis=orb_basis, check_aux_basis=True, context=name
     )
-    return orb_basis
+    if scf_aux is not None and compute_basis_fingerprint(scf_aux) != result.aux_basis_fingerprint:
+        msg = (
+            f"the {'default' if aux_basis is None else 'given'} auxiliary basis "
+            f"{scf_aux.name!r} is not the one that {name} was solved with. Pass the auxiliary "
+            "basis of the SCF as aux_basis"
+        )
+        raise ValueError(msg)
+    return orb_basis, scf_aux if has_long_range else None
 
 
 def _resolve_scf_grid(
@@ -225,13 +270,18 @@ def _admit_stability(
     model: KSModel,
     channels: tuple[tuple[int, int], ...],
     n_roots: int,
+    lr_aux: BasisSet | None,
 ) -> None:
     """Forecast the held factors, response arrays, search space and scratch of one analysis.
 
-    The AO values on the grid are requested separately, where they are allocated.
+    The rank of the long-range factor is known only once it is built, so the size of its
+    auxiliary basis bounds it. Its AO form coexists with the transformed blocks. The builder
+    of that factor requests its own larger workspace before it starts.
     """
 
-    n_aux, n_ao = integrals.n_aux, integrals.n_ao
+    n_ao = integrals.n_ao
+    n_aux_lr = 0 if lr_aux is None else lr_aux.n_ao
+    n_aux = max(integrals.n_aux, n_aux_lr)
     has_exchange = model.functional.hf_exchange_alpha != 0.0
     is_restricted = len(channels) == 1
     channels = tuple(channel for channel in channels if min(channel) > 0)
@@ -242,19 +292,21 @@ def _admit_stability(
     slab = max(slab, 2 * min(n_aux * row, max(row, _RI_CHUNK_CAP_BYTES)))
     n_dim = sum(occ * virt for occ, virt in channels)
     width = min(n_dim, max(8 * n_roots, n_roots + 32, 48))
-    # Response coefficients on the grid, and the AO panels of one batch of points.
+    # Response coefficients on the grid, the AO panels of one batch of points and the AO cache.
     kernel = 0
     if model.grid_points is not None:
         per_point = (7 if is_restricted else 24) if model.functional.is_gga else 3
         kernel = min(8 * per_point * model.grid_points, _KERNEL_CACHE_CAP_BYTES)
         components = 6 if model.functional.is_gga else 3
         kernel += min(8 * components * n_ao * model.grid_points, _GRID_SCRATCH_CAP_BYTES)
+        values = 4 if model.functional.is_gga else 1
+        kernel += min(8 * values * n_ao * model.grid_points, _AO_CACHE_BUDGET_BYTES)
     scratch = slab + kernel + 8 * (4 * width * n_dim + 16 * n_ao**2)
     _memory.admit_mo_blocks(
         channels,
-        exchange_aux=n_aux if has_exchange else 0,
-        transition_aux=n_aux,
-        extra_bytes=scratch,
+        exchange_aux=(integrals.n_aux if has_exchange else 0) + n_aux_lr,
+        transition_aux=integrals.n_aux + n_aux_lr,
+        extra_bytes=scratch + 8 * n_aux_lr * n_ao**2,
     )
 
 
@@ -265,21 +317,36 @@ def _core_hamiltonian(integrals: RIIntegrals) -> np.ndarray:
 
 def _spin_blocks(
     b_tensor: np.ndarray,
+    b_lr: np.ndarray | None,
     mo_coefficients: np.ndarray,
     energies: np.ndarray,
     n_occ: int,
-    *,
-    has_exchange: bool,
+    spec: FunctionalSpec,
 ) -> _SpinBlocks:
     c_occ = np.ascontiguousarray(mo_coefficients[:, :n_occ])
     c_virt = np.ascontiguousarray(mo_coefficients[:, n_occ:])
+
+    def exchange(weight: float, factor: np.ndarray, factor_ov: np.ndarray) -> _ExchangeBlocks:
+        return _ExchangeBlocks(
+            weight=weight,
+            b_ov=factor_ov,
+            b_oo=_transform_b_mo_block(factor, c_occ, c_occ),
+            b_vv=_transform_b_mo_block(factor, c_virt, c_virt),
+        )
+
+    b_ov = _transform_b_mo_block(b_tensor, c_occ, c_virt)
+    terms = []
+    if spec.hf_exchange_alpha != 0.0:
+        terms.append(exchange(spec.hf_exchange_alpha, b_tensor, b_ov))
+    if b_lr is not None:
+        b_lr_ov = _transform_b_mo_block(b_lr, c_occ, c_virt)
+        terms.append(exchange(spec.lr_exchange_beta, b_lr, b_lr_ov))
     return _SpinBlocks(
         c_occ=c_occ,
         c_virt=c_virt,
         eps_diff=energies[None, n_occ:] - energies[:n_occ, None],
-        b_ov=_transform_b_mo_block(b_tensor, c_occ, c_virt),
-        b_oo=_transform_b_mo_block(b_tensor, c_occ, c_occ) if has_exchange else None,
-        b_vv=_transform_b_mo_block(b_tensor, c_virt, c_virt) if has_exchange else None,
+        b_ov=b_ov,
+        exchange=tuple(terms),
     )
 
 
@@ -296,7 +363,6 @@ def _build_rks_operator(
     rotation for both spins in the singlet channel and opposite ones in the triplet channel.
     """
 
-    alpha = reference.spec.hf_exchange_alpha
     coulomb = 4.0 if is_singlet else 0.0
     kernel = None
     if reference.grid is not None:
@@ -315,14 +381,14 @@ def _build_rks_operator(
         out = blocks.eps_diff * x_mat
         if coulomb:
             out += coulomb * _ri_coulomb_action(blocks.b_ov, x_mat, backend="cpu")
-        if alpha:
-            out -= alpha * blocks.exchange(x_mat)
+        for exchange in blocks.exchange:
+            out -= exchange.apply(x_mat)
         if kernel is not None:
             response = kernel.contract(blocks.ao_perturbation(x_mat))
             out += 2.0 * (blocks.c_occ.T @ response @ blocks.c_virt)
         return out.ravel()
 
-    return matvec, blocks.diagonal(coulomb, alpha)
+    return matvec, blocks.diagonal(coulomb)
 
 
 def _build_uks_operator(
@@ -336,7 +402,6 @@ def _build_uks_operator(
     concatenated alpha and beta rotations.
     """
 
-    alpha = reference.spec.hf_exchange_alpha
     active = [(spin, blocks) for spin, blocks in enumerate(spins) if blocks is not None]
     ends = np.cumsum([blocks.eps_diff.size for _, blocks in active])
     kernel = None
@@ -367,14 +432,24 @@ def _build_uks_operator(
         for x_mat, (spin, blocks) in zip(rotations, active, strict=True):
             out = blocks.eps_diff * x_mat
             out += 2.0 * np.tensordot(potential, blocks.b_ov, axes=1)
-            if alpha:
-                out -= alpha * blocks.exchange(x_mat)
+            for exchange in blocks.exchange:
+                out -= exchange.apply(x_mat)
             if kernel is not None:
                 out += blocks.c_occ.T @ response[spin] @ blocks.c_virt
             images.append(out.ravel())
         return np.concatenate(images)
 
-    return matvec, np.concatenate([blocks.diagonal(2.0, alpha) for _, blocks in active])
+    return matvec, np.concatenate([blocks.diagonal(2.0) for _, blocks in active])
+
+
+def _build_long_range_factor(
+    spec: FunctionalSpec, basis: BasisSet, lr_aux: BasisSet | None
+) -> np.ndarray | None:
+    """Return the AO factor of the long-range exchange, or ``None`` without such exchange."""
+
+    if lr_aux is None:
+        return None
+    return build_ri_b_lr_tensor(basis, lr_aux, spec.range_sep_omega_bohr_inv)
 
 
 def _prepare_reference(model: KSModel, basis: BasisSet, grid: MolecularGrid | None) -> _Reference:
@@ -396,6 +471,7 @@ def analyze_rks_stability(
     *,
     system: MolecularSystem,
     basis: str | BasisSet,
+    aux_basis: str | BasisSet | None = None,
     grid: MolecularGrid | None = None,
     n_roots: int = 3,
     tol: float = 1e-7,
@@ -407,13 +483,17 @@ def analyze_rks_stability(
     The singlet channel rotates both spins together. The triplet channel rotates them in
     opposite directions and so finds broken-symmetry `run_uks` solutions of lower energy.
     Both use the second derivative of the energy that the SCF minimized, with its semilocal
-    exchange-correlation response and its fraction of exact exchange. They are not excitation
-    energies of TDA or TDDFT.
+    exchange-correlation response and its exact exchange. They are not excitation energies of
+    TDA or TDDFT. LDA, GGA and global hybrids are supported. CAM-B3LYP is the only supported
+    range-separated functional, with its canonical parameters. Its full-range and long-range
+    exchange both respond, each with its own strength.
 
     The state is checked before the search. Geometry, basis sets, core Hamiltonian,
     functional parameters, grid and density floor must be the recorded ones. A Fock matrix
     rebuilt from the occupied orbitals must reproduce all orbital energies and leave no
-    occupied-virtual coupling above 1e-6 Ha. This costs about one SCF iteration.
+    occupied-virtual coupling above 1e-6 Ha. This costs about one SCF iteration. For
+    CAM-B3LYP the long-range factor is built once from the recorded bases, so no factor of
+    the caller is trusted.
 
     For ``C(t) = C @ expm(t K)`` with ``K_ia = -K_ai = x_ia``, the energy curvature is
     ``d^2E/dt^2 = 4 x^T M x``. The returned eigenvalues are those of ``M``. The search is
@@ -432,6 +512,8 @@ def analyze_rks_stability(
         integrals: `RIIntegrals` of that SCF, including any fixed point charges.
         system: Molecule in bohr.
         basis: Orbital basis of the SCF.
+        aux_basis: Auxiliary basis of the SCF. Needed only for CAM-B3LYP, if it is not the
+            default of ``basis``. It is checked whenever it is given.
         grid: Grid of the SCF. Needed only if the SCF was given a custom grid and the
             result no longer refers to it.
         n_roots: Number of lowest eigenvalues per channel. Defaults to ``3``.
@@ -447,7 +529,7 @@ def analyze_rks_stability(
 
     Raises:
         ValueError: If the result is unconverged, is not a float64 result, does not record
-            its model or identity, or does not match the other inputs. Also for
+            its model or identity, or does not match the other inputs. Also for other
             range-separated functionals, which are not implemented.
         MemoryError: If the forecast exceeds the shared compute budget.
     """
@@ -465,10 +547,13 @@ def analyze_rks_stability(
     model = _require_supported_reference(rks_result, name, "singlet")
     _require_xc_support(model.functional, "triplet")
     n_occ = int(rks_result.n_occ)
-    orb_basis = _require_same_problem(rks_result, integrals, system, basis, 2 * n_occ, name)
+    orb_basis, lr_aux = _require_same_problem(
+        rks_result, integrals, system, basis, aux_basis, model.functional, 2 * n_occ, name
+    )
     scf_grid = _resolve_scf_grid(model, system, grid, name)
     n_virt = int(rks_result.n_mo) - n_occ
-    _admit_stability(integrals, model, ((n_occ, n_virt),), options["n_roots"])
+    _admit_stability(integrals, model, ((n_occ, n_virt),), options["n_roots"], lr_aux)
+    b_lr = _build_long_range_factor(model.functional, orb_basis, lr_aux)
     reference = _prepare_reference(model, orb_basis, scf_grid)
 
     c_occ = rks_result.mo_coefficients[:, :n_occ]
@@ -484,7 +569,7 @@ def analyze_rks_stability(
             scf_grid,
             reference.spec,
             integrals.b_tensor,
-            None,
+            b_lr,
             ao_cache=reference.ao_cache,
             density_floor=reference.density_floor,
         ),
@@ -495,11 +580,14 @@ def analyze_rks_stability(
     )
     blocks = _spin_blocks(
         integrals.b_tensor,
+        b_lr,
         rks_result.mo_coefficients,
         rks_result.orbital_energies,
         n_occ,
-        has_exchange=reference.spec.hf_exchange_alpha != 0.0,
+        reference.spec,
     )
+    # The search needs only the transformed blocks.
+    del b_lr
     results: dict[StabilityChannel, OrbitalStabilityResult] = {}
     channels: tuple[tuple[StabilityChannel, bool], ...] = (
         ("rks_internal_singlet", True),
@@ -521,6 +609,7 @@ def analyze_uks_stability(
     *,
     system: MolecularSystem,
     basis: str | BasisSet,
+    aux_basis: str | BasisSet | None = None,
     grid: MolecularGrid | None = None,
     n_roots: int = 3,
     tol: float = 1e-7,
@@ -542,6 +631,8 @@ def analyze_uks_stability(
         integrals: `RIIntegrals` of that SCF, including any fixed point charges.
         system: Molecule in bohr.
         basis: Orbital basis of the SCF.
+        aux_basis: Auxiliary basis of the SCF. Needed only for CAM-B3LYP, if it is not the
+            default of ``basis``. It is checked whenever it is given.
         grid: Grid of the SCF. Needed only if the SCF was given a custom grid and the
             result no longer refers to it.
         n_roots: Number of lowest eigenvalues. Defaults to ``3``.
@@ -577,10 +668,14 @@ def analyze_uks_stability(
     name = "uks_result"
     model = _require_supported_reference(uks_result, name, "collinear")
     n_occ = (int(uks_result.n_alpha), int(uks_result.n_beta))
-    orb_basis = _require_same_problem(uks_result, integrals, system, basis, sum(n_occ), name)
+    orb_basis, lr_aux = _require_same_problem(
+        uks_result, integrals, system, basis, aux_basis, model.functional, sum(n_occ), name
+    )
     scf_grid = _resolve_scf_grid(model, system, grid, name)
     n_mo = int(uks_result.n_mo)
-    _admit_stability(integrals, model, tuple((n, n_mo - n) for n in n_occ), options["n_roots"])
+    channels = tuple((n, n_mo - n) for n in n_occ)
+    _admit_stability(integrals, model, channels, options["n_roots"], lr_aux)
+    b_lr = _build_long_range_factor(model.functional, orb_basis, lr_aux)
     reference = _prepare_reference(model, orb_basis, scf_grid)
 
     orbitals = (uks_result.mo_coefficients_alpha, uks_result.mo_coefficients_beta)
@@ -594,7 +689,7 @@ def analyze_uks_stability(
         scf_grid,
         reference.spec,
         integrals.b_tensor,
-        None,
+        b_lr,
         ao_cache=reference.ao_cache,
         density_floor=reference.density_floor,
     )
@@ -613,13 +708,12 @@ def analyze_uks_stability(
             is_fp32=False,
             tol=_MAX_FOCK_RESIDUAL_HA,
         )
-    has_exchange = reference.spec.hf_exchange_alpha != 0.0
     spins = tuple(
-        _spin_blocks(integrals.b_tensor, c, eps, n, has_exchange=has_exchange)
-        if 0 < n < n_mo
-        else None
+        _spin_blocks(integrals.b_tensor, b_lr, c, eps, n, reference.spec) if 0 < n < n_mo else None
         for c, eps, n in zip(orbitals, energies, n_occ, strict=True)
     )
+    # The search needs only the transformed blocks.
+    del b_lr
     if spins == (None, None):
         operator: _Operator = (np.copy, np.empty(0))
     else:

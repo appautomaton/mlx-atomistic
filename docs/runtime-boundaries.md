@@ -76,12 +76,15 @@ A Kohn–Sham state also needs its molecule and basis, because the search
 integrates the exchange-correlation response on the SCF grid. Call
 [`qc.analyze_rks_stability`](../src/mlx_atomistic/qc/ks_stability.py) or
 `qc.analyze_uks_stability` with the unchanged result and its integrals.
-They cover LDA, GGA and global hybrids in float64 on the CPU and refuse
-range-separated functionals, FP32 results and results that do not record
-or reproduce their own model. The curvature is that of the SCF energy,
-so its eigenvalues are not excitation energies. Use the medium grid or a
-finer one for open-shell atoms and linear molecules. Their free rotations
-of a partly filled shell can look unstable on a coarse grid.
+They cover LDA, GGA, global hybrids and CAM-B3LYP in float64 on the CPU.
+They refuse other range-separated functionals, FP32 results and results
+that do not record or reproduce their own model. For CAM-B3LYP they
+rebuild the long-range exchange factor once, so pass the `aux_basis` of
+the SCF if it is not the default of the orbital basis. The curvature is
+that of the SCF energy, so its eigenvalues are not excitation energies.
+Use the medium grid or a finer one for open-shell atoms and linear
+molecules. Their free rotations of a partly filled shell can look
+unstable on a coarse grid.
 
 ```python
 state = qc.run_rks(integrals, basis, grid, functional="b3lyp")
