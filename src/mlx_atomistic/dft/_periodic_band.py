@@ -111,6 +111,12 @@ def _source_from_scf(
     )
 
 
+def _is_complex_density(value: object) -> bool:
+    if isinstance(value, mx.array):
+        return bool(mx.issubdtype(value.dtype, mx.complexfloating))
+    return bool(np.iscomplexobj(value))
+
+
 def _is_real_float32_mx(value: object) -> bool:
     return isinstance(value, mx.array) and value.dtype == mx.float32
 
@@ -152,6 +158,9 @@ def _validated_band_source_metadata(
     elif source.system_fingerprint != system.fingerprint:
         msg = "frozen density pseudopotential assignment must match the periodic system"
         raise ValueError(msg)
+    if _is_complex_density(source.density):
+        msg = "frozen density must be real-valued"
+        raise ValueError(msg)
     if tuple(source.density.shape) != system.grid.shape:
         msg = "frozen density shape must match system.grid.shape"
         raise ValueError(msg)
@@ -170,10 +179,13 @@ def _validated_band_density_array(
     system: PeriodicDFTSystem,
     source: _PeriodicBandSource,
 ) -> mx.array:
+    if _is_complex_density(source.density):
+        msg = "frozen density must be real-valued"
+        raise ValueError(msg)
     density = (
         source.density
         if _is_real_float32_mx(source.density)
-        else mx.real(mx.array(source.density)).astype(mx.float32)
+        else mx.array(source.density, dtype=mx.float32)
     )
     finite = mx.all(mx.isfinite(density))
     minimum = mx.min(density)

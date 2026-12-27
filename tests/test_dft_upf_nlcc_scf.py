@@ -1148,9 +1148,81 @@ def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
             periodic_scf_forces(system, res)
 
     # 7. Unverified derivative routes stay CPU-only on Metal while forces and
-    #    bands enforce XC metadata, identity, shape, and admission guards before
-    #    density copies, core builds, or local/nonlocal work.
-    assert pinned.density is res.density
+    #    bands enforce XC metadata, identity, shape, snapshot isolation, real
+    #    dtype, and admission guards before density copies, core builds, or work.
+    assert pinned.density is not res.density
+    snap_src = mx.array([[[0.5, 0.5]]], dtype=mx.float32)
+    mx.eval(snap_src)
+    snap_frozen = PeriodicFrozenDensity(
+        density=snap_src,
+        cutoff_hartree=5.0,
+        electron_count=1.0,
+        system_fingerprint=system.fingerprint,
+    )
+    mx.eval(snap_frozen.density)
+    snap_src[0, 0, 0] = 0.25
+    snap_src[0, 0, 1] = 0.75
+    mx.eval(snap_src, snap_frozen.density)
+    np.testing.assert_allclose(
+        np.asarray(snap_frozen.density, dtype=np.float32),
+        np.array([[[0.5, 0.5]]], dtype=np.float32),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    mutable_density = mx.array(np.asarray(res.density, dtype=np.float32))
+    mx.eval(mutable_density)
+    isolated_frozen = PeriodicFrozenDensity(
+        density=mutable_density,
+        cutoff_hartree=5.0,
+        electron_count=res.electron_count,
+        system_fingerprint=system.fingerprint,
+    )
+    mx.eval(isolated_frozen.density)
+    mutable_density[0, 0, 0] = float(mutable_density[0, 0, 0]) + 1.0
+    mutable_density[0, 0, 1] = max(0.0, float(mutable_density[0, 0, 1]) - 1.0)
+    mx.eval(mutable_density, isolated_frozen.density)
+    np.testing.assert_allclose(
+        np.asarray(isolated_frozen.density, dtype=np.float32),
+        np.asarray(res.density, dtype=np.float32),
+        atol=0.0,
+        rtol=0.0,
+    )
+    bands_isolated = run_periodic_band_structure(system, isolated_frozen, path, n_bands=2)
+    np.testing.assert_allclose(
+        np.asarray(bands_isolated.eigenvalues, dtype=np.float64),
+        np.asarray(bands_pinned.eigenvalues, dtype=np.float64),
+        atol=1.0e-6,
+        rtol=0.0,
+    )
+
+    for bad_complex in (
+        mx.array([[[0.5 + 4.0j, 0.5 - 4.0j]]], dtype=mx.complex64),
+        mx.array([[[0.5 + float("nan") * 1j, 0.5]]], dtype=mx.complex64),
+        np.array([[[0.5 + 4.0j, 0.5 - 4.0j]]], dtype=np.complex128),
+        [[[0.5 + 4.0j, 0.5 - 4.0j]]],
+    ):
+        with pytest.raises(ValueError, match="real-valued"):
+            PeriodicFrozenDensity(
+                density=bad_complex,
+                cutoff_hartree=5.0,
+                electron_count=1.0,
+                system_fingerprint=system.fingerprint,
+            )
+
+    complex_scf = replace(
+        res,
+        density=res.density.astype(mx.complex64) + mx.array(1j, dtype=mx.complex64),
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            _admission,
+            "admit",
+            lambda **kwargs: pytest.fail("admit ran on complex density"),
+        )
+        with pytest.raises(ValueError, match="real-valued"):
+            run_periodic_band_structure(system, complex_scf, path, n_bands=2)
+
     gpu_device = mx.Device(mx.DeviceType.gpu, 0)
     monkeypatch.setattr(mx, "default_device", lambda: gpu_device)
     with pytest.raises(ValueError, match="CPU execution only"):
@@ -1763,7 +1835,7 @@ def test_nlcc_metal_mixed_bands_parity_against_cpu(
                 electron_count=scf_gpu.electron_count,
                 system_fingerprint=mixed_sys.fingerprint,
             )
-            assert pinned.density is scf_gpu.density
+            assert pinned.density is not scf_gpu.density
             bands_pinned_gpu = run_periodic_band_structure(
                 mixed_sys,
                 pinned,

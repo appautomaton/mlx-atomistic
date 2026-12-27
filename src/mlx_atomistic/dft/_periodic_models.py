@@ -1057,9 +1057,20 @@ class PeriodicFrozenDensity:
             msg = "electron_count must be finite and positive"
             raise ValueError(msg)
         raw_density = self.density
-        if not (isinstance(raw_density, mx.array) and raw_density.dtype == mx.float32):
-            raw_density = mx.real(mx.array(raw_density))
-        object.__setattr__(self, "density", raw_density)
+        if isinstance(raw_density, mx.array):
+            if mx.issubdtype(raw_density.dtype, mx.complexfloating):
+                msg = "frozen density must be real-valued"
+                raise ValueError(msg)
+            snapshot = raw_density[...]
+        else:
+            if np.iscomplexobj(raw_density):
+                msg = "frozen density must be real-valued"
+                raise ValueError(msg)
+            snapshot = mx.array(raw_density)
+            if mx.issubdtype(snapshot.dtype, mx.complexfloating):
+                msg = "frozen density must be real-valued"
+                raise ValueError(msg)
+        object.__setattr__(self, "density", snapshot)
         object.__setattr__(self, "cutoff_hartree", float(self.cutoff_hartree))
         object.__setattr__(self, "electron_count", float(self.electron_count))
         if self.system_fingerprint is not None and (
