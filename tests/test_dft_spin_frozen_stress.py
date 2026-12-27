@@ -426,7 +426,7 @@ def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
 
     # Analytic spin stress on the same TR empty-minority mesh evaluates projectors and
     # overlaps only for the 2 owned points of the occupied channel (never partner or down),
-    # keeps density lanes <= 2 owners (never padded to 8), and makes one admission.
+    # sizes each density batch by its own capacity group, and makes one admission.
     proj_calls = 0
     overlap_calls = 0
     tr_admit_calls = 0
@@ -466,9 +466,9 @@ def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
     assert an_tr.scf_evaluations == 0
     assert proj_calls == 2
     assert overlap_calls == 2
-    # Two capacity groups (11 vs 19 active waves) keep density lanes <= 2 owners (never 8)
-    # and Hpsi batches at exact 1 logical lane per group.
-    assert tr_density_lanes == [(2, 2), (2, 2)]
+    # Two capacity groups (11 vs 19 active waves) hold one k-point each, so the density
+    # and Hpsi batches both use exactly one lane per group.
+    assert tr_density_lanes == [(1, 1), (1, 1)]
     assert tr_hpsi_lanes == [(1, 1), (1, 1)]
     assert tr_admit_calls == 1
     np.testing.assert_allclose(an_tr.stress, res_tr.stress, atol=3.0e-6)

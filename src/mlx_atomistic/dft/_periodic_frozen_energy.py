@@ -10,11 +10,7 @@ from math import ceil
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.dft._compact import (
-    _CompactBatchPolicy,
-    _CompactLaneState,
-    _remap_initial_coefficients,
-)
+from mlx_atomistic.dft._compact import _CompactLaneState, _remap_initial_coefficients
 from mlx_atomistic.dft._memory import (
     _bounded_dft_allocator,
     _compact_projector_bytes,
@@ -392,16 +388,6 @@ def _evaluate_periodic_frozen_energy(
     )
 
 
-def _spin_density_batch_policy(
-    config: PeriodicSCFConfig,
-    owned_count: int,
-) -> _CompactBatchPolicy:
-    # Bound frozen spin density lanes to the actual owner count so small meshes
-    # (such as Gamma or Gamma +/- Q) do not pad to batch_cap and run extra FFTs.
-    policy = config._compact_batch_policy()
-    return replace(policy, batch_cap=min(policy.batch_cap, owned_count))
-
-
 def _spin_frozen_energy_workspace_bytes(
     system: PeriodicDFTSystem,
     source: PeriodicSCFResult,
@@ -417,8 +403,8 @@ def _spin_frozen_energy_workspace_bytes(
     owned_active_total = sum(owned_active_counts)
     max_active = max(owned_active_counts)
     padded_active = min(grid_size, ceil(4 * max_active / 3))
-    policy = _spin_density_batch_policy(config, len(owned_active_counts))
-    batch_lanes = policy.batch_cap
+    policy = config._compact_batch_policy()
+    batch_lanes = min(policy.batch_cap, len(owned_active_counts))
 
     # ReciprocalGrid: float32 vectors (3), g2 (1), bool zero_mask (1 B), int32 integer_g (3).
     reciprocal_bytes = (3 * 4 + 4 + 1 + 3 * 4) * grid_size
@@ -499,7 +485,7 @@ def _evaluate_periodic_spin_frozen_energy(
             "ProductionSpinPBEExchangeCorrelation"
         )
 
-    density_policy = _spin_density_batch_policy(config, len(owned_by_channel[0]))
+    policy = config._compact_batch_policy()
     dv = system.grid.dv
     with _bounded_dft_allocator():
         # Build transported layouts for owned k-points only because fixed-G transport
@@ -525,7 +511,7 @@ def _evaluate_periodic_spin_frozen_energy(
             density_c = _density_from_kpoints(
                 channel_owned,
                 occupation=None,
-                policy=density_policy,
+                policy=policy,
                 observer=observer,
             )
             count_c = _float64_grid_integral(density_c, dv)
