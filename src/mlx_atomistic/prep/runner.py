@@ -66,6 +66,7 @@ from mlx_atomistic.md import (
     _resolve_pressure_diagnostics,
     _simulate_npt,
     _simulate_nvt,
+    _stored_restraint_force_is_unverifiable,
     missing_analytic_virial_support,
 )
 from mlx_atomistic.mm import MMSystem
@@ -1985,7 +1986,8 @@ def run_mlx(
             )
             if observed != checkpoint.metadata[boundary_key]:
                 raise ValueError(f"{ensemble.upper()} resume checkpoint boundary checksum mismatch")
-            resume_forces = checkpoint.forces
+            if not _stored_restraint_force_is_unverifiable(force_terms, run_positions, run_cell):
+                resume_forces = checkpoint.forces
     else:
         # An explicit stage boundary can legitimately have zero velocities.
         velocities = (

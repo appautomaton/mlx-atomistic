@@ -35,11 +35,11 @@ class StabilityBenchmarkResult:
     steps: int
     dt: float
     ms_per_step: float
-    max_energy_drift: float
-    relative_energy_drift: float
-    initial_temperature: float
-    mean_temperature: float
-    final_temperature: float
+    max_energy_drift: float | None
+    relative_energy_drift: float | None
+    initial_temperature: float | None
+    mean_temperature: float | None
+    final_temperature: float | None
     target_temperature: float | None
     final_pair_count: int | None
     final_rebuild_count: int | None
@@ -72,20 +72,18 @@ def parse_int_list(value: str) -> list[int]:
     return values
 
 
-def _finite_result(result) -> bool:
-    arrays = [
-        np.asarray(result.potential_energy),
-        np.asarray(result.kinetic_energy),
-        np.asarray(result.total_energy),
-        np.asarray(result.temperature),
-    ]
-    return bool(all(np.all(np.isfinite(array)) for array in arrays))
+def _finite_result(result, *, summary: dict | None = None) -> bool:
+    resolved = summarize_md_result(result) if summary is None else summary
+    return bool(resolved["finite"])
 
 
-def _relative_energy_drift(result) -> float:
-    total_energy = np.asarray(result.total_energy, dtype=np.float64)
-    drift = np.max(np.abs(total_energy - total_energy[0]))
-    return float(drift / max(abs(float(total_energy[0])), 1e-12))
+def _relative_energy_drift(result, *, summary: dict | None = None) -> float | None:
+    resolved = summarize_md_result(result) if summary is None else summary
+    drift = resolved["max_energy_drift"]
+    initial = resolved["initial_total_energy"]
+    if drift is None or initial is None:
+        return None
+    return float(drift / max(abs(float(initial)), 1e-12))
 
 
 def _result_row(
@@ -99,7 +97,7 @@ def _result_row(
     result,
 ) -> StabilityBenchmarkResult:
     summary = summarize_md_result(result, ensemble=ensemble)
-    finite = _finite_result(result)
+    finite = _finite_result(result, summary=summary)
     return StabilityBenchmarkResult(
         case=case,
         ensemble=ensemble,
@@ -107,11 +105,11 @@ def _result_row(
         steps=steps,
         dt=dt,
         ms_per_step=elapsed * 1000.0 / max(steps, 1),
-        max_energy_drift=float(summary["max_energy_drift"]),
-        relative_energy_drift=_relative_energy_drift(result),
-        initial_temperature=float(summary["initial_temperature"]),
-        mean_temperature=float(summary["mean_temperature"]),
-        final_temperature=float(summary["final_temperature"]),
+        max_energy_drift=summary["max_energy_drift"],
+        relative_energy_drift=_relative_energy_drift(result, summary=summary),
+        initial_temperature=summary["initial_temperature"],
+        mean_temperature=summary["mean_temperature"],
+        final_temperature=summary["final_temperature"],
         target_temperature=summary.get("target_temperature"),
         final_pair_count=summary.get("final_pair_count"),
         final_rebuild_count=summary.get("final_rebuild_count"),
@@ -270,15 +268,18 @@ def build_payload(
         seed=seed,
     )
     cases = [result.to_dict() for result in results]
+    valid_drifts = [
+        case["relative_energy_drift"]
+        for case in cases
+        if case["relative_energy_drift"] is not None
+    ]
     return {
         "runtime": asdict(get_runtime_info()),
         "summary": {
             "case_count": len(cases),
             "finite_cases": sum(1 for case in cases if case["finite"]),
             "nonfinite_cases": sum(1 for case in cases if case["has_nonfinite"]),
-            "max_relative_energy_drift": max(
-                case["relative_energy_drift"] for case in cases
-            ),
+            "max_relative_energy_drift": max(valid_drifts) if valid_drifts else None,
         },
         "cases": cases,
     }
@@ -334,11 +335,19 @@ def main(argv: list[str] | None = None) -> None:
     for case in payload["cases"]:
         finite = "finite" if case["finite"] else "NONFINITE"
         target = "-" if case["target_temperature"] is None else f"{case['target_temperature']:.4g}"
+        rel_drift = (
+            "-"
+            if case["relative_energy_drift"] is None
+            else f"{case['relative_energy_drift']:.6g}"
+        )
+        mean_temp = (
+            "-" if case["mean_temperature"] is None else f"{case['mean_temperature']:.4g}"
+        )
         print(
             f"{case['case']:13s} {case['ensemble']:3s} N={case['particles']:5d} "
             f"steps={case['steps']:5d} dt={case['dt']:.4g} "
-            f"ms/step={case['ms_per_step']:.3f} rel_drift={case['relative_energy_drift']:.6g} "
-            f"Tmean={case['mean_temperature']:.4g} Ttarget={target} {finite}"
+            f"ms/step={case['ms_per_step']:.3f} rel_drift={rel_drift} "
+            f"Tmean={mean_temp} Ttarget={target} {finite}"
         )
 
 
