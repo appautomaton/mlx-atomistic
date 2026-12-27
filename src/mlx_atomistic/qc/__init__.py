@@ -96,6 +96,7 @@ if TYPE_CHECKING:
         ri_cis_gradient,
         run_ri_cis_gradient,
     )
+    from mlx_atomistic.qc.fixed_torsion import FixedTorsionResult, relax_at_dihedral
     from mlx_atomistic.qc.grad import (
         QCForceTerm,
         RHFGradientConfig,
@@ -441,6 +442,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "FSSHState": ("mlx_atomistic.qc.nonadiabatic", "FSSHState"),
     "FSSHStepResult": ("mlx_atomistic.qc.nonadiabatic", "FSSHStepResult"),
     "FallbackDecision": ("mlx_atomistic.qc.model_eval", "FallbackDecision"),
+    "FixedTorsionResult": ("mlx_atomistic.qc.fixed_torsion", "FixedTorsionResult"),
     "FrozenHoldoutReport": ("mlx_atomistic.qc.prediction_protocol", "FrozenHoldoutReport"),
     "FrozenPredictionProtocol": (
         "mlx_atomistic.qc.prediction_protocol",
@@ -822,6 +824,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.prediction_protocol",
         "rate_entry_from_isc_channels",
     ),
+    "relax_at_dihedral": ("mlx_atomistic.qc.fixed_torsion", "relax_at_dihedral"),
     "resolve_d3bj_params": ("mlx_atomistic.qc.dispersion", "resolve_d3bj_params"),
     "resolve_functional": ("mlx_atomistic.qc.mol_xc", "resolve_functional"),
     "resolve_grid_backend": ("mlx_atomistic.qc.mol_xc", "resolve_grid_backend"),
@@ -953,6 +956,7 @@ __all__ = [
     "FSSHState",
     "FSSHStepResult",
     "FallbackDecision",
+    "FixedTorsionResult",
     "FrozenHoldoutReport",
     "FrozenPredictionProtocol",
     "FunctionalSpec",
@@ -1172,6 +1176,7 @@ __all__ = [
     "project_cis_amplitudes_across_geometries",
     "project_scf_guess",
     "rate_entry_from_isc_channels",
+    "relax_at_dihedral",
     "resolve_d3bj_params",
     "resolve_functional",
     "resolve_grid_backend",
