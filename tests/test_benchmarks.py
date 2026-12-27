@@ -3424,13 +3424,13 @@ def test_m5max_reference_opt_in_output_and_unchanged_json_skip(
     assert (explicit_root / "openmm" / "manifest.json").is_file()
 
 
-def test_md_performance_rss_platform_units_and_pre_timer_eval(monkeypatch):
+def test_md_performance_rss_platform_units(monkeypatch):
     monkeypatch.setattr(
         md_performance.resource,
         "getrusage",
         lambda _who: SimpleNamespace(ru_maxrss=2 * 1024 * 1024),
     )
-    monkeypatch.setattr(md_performance.sys, "platform", "darwin")
+    monkeypatch.setattr(md_performance, "sys", SimpleNamespace(platform="darwin"))
     assert md_performance._max_rss_mb() == pytest.approx(2.0)
 
     monkeypatch.setattr(
@@ -3438,9 +3438,11 @@ def test_md_performance_rss_platform_units_and_pre_timer_eval(monkeypatch):
         "getrusage",
         lambda _who: SimpleNamespace(ru_maxrss=12_000_000),
     )
-    monkeypatch.setattr(md_performance.sys, "platform", "linux")
+    monkeypatch.setattr(md_performance, "sys", SimpleNamespace(platform="linux"))
     assert md_performance._max_rss_mb() == pytest.approx(12_000_000 / 1024.0)
 
+
+def test_md_performance_pre_timer_eval(monkeypatch):
     events: list[str] = []
     real_eval = md_performance.mx.eval
     real_clock = md_performance.perf_counter
