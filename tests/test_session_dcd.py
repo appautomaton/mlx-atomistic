@@ -28,11 +28,15 @@ def test_retained_dcd_only_publishes_complete_trajectory(monkeypatch):
         yield stream
         published[target] = stream.getvalue()
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("retained DCD export opened the final path directly")
+    real_open = Path.open
+
+    def guard_destination(target, *args, **kwargs):
+        if target == path:
+            pytest.fail("retained DCD export opened the final path directly")
+        return real_open(target, *args, **kwargs)
 
     monkeypatch.setattr(sinks, "_atomic_binary_writer", atomic)
-    monkeypatch.setattr(Path, "open", forbidden)
+    monkeypatch.setattr(Path, "open", guard_destination)
     positions = next(frames.iter_chunk_views())[0]
     positions[-1, 0, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):
