@@ -1462,6 +1462,12 @@ class NonbondedPotential:
         object.__setattr__(self, "_prepared_lj_invariants_cache", None)
         object.__setattr__(self, "_prepared_box_cache", None)
 
+    @property
+    def supports_compile(self) -> bool:
+        """Whether changing positions can be traced. Ewald and PME validate them on the host."""
+
+        return self.electrostatics == "cutoff"
+
     def _compact_participating_nbfix_tables(self) -> None:
         """Remap NBFIX type IDs to only the K types appearing in NBFIX pairs."""
 
