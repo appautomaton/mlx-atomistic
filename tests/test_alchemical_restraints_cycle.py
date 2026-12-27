@@ -2307,7 +2307,13 @@ def test_fixed_pair_energies_do_not_depend_on_the_cell_vectors(multiple, monkeyp
     x = (9.0 / r2) ** 3
     for points in frames:
         coulomb = _eval_sparse_coul_fp64(
-            points, cell, charges, coulomb_constant=2.0, mode="bare", contacts={}
+            points,
+            cell,
+            charges,
+            coulomb_constant=2.0,
+            mode="bare",
+            frame=0,
+            cancelled_pairs=frozenset(),
         )
         assert coulomb == pytest.approx(-0.6 / math.sqrt(r2), rel=1e-13)
         lennard_jones = _eval_sparse_lj_fp64(
@@ -2420,6 +2426,13 @@ _DECOUPLED = AlchemicalState(0.0, 0.0)
         ),
         pytest.param([_COUPLED], {"exception": (0.3, 0.0)}, "Coulomb", id="exception-charge"),
         pytest.param([_COUPLED], {"exception": (0.0, 0.4)}, "Lennard-Jones", id="exception-sphere"),
+        # The exception replaces the 1-4 pair, so a scale of zero cancels nothing.
+        pytest.param(
+            [_COUPLED],
+            {"pair": "one-four", "coulomb_one_four_scale": 0.0, "exception": (0.3, 0.0)},
+            "Coulomb",
+            id="exception-over-one-four",
+        ),
         # Interactions inside a decoupled ligand stay active in every state.
         pytest.param(
             [_DECOUPLED], {"ligand": (0, 1), "epsilon": 1.0}, "Lennard-Jones", id="kept-spheres"
@@ -2516,6 +2529,57 @@ def test_soft_and_inactive_contacts_keep_their_finite_energy():
         np.testing.assert_array_equal(_contact_energies(0.0, [_DECOUPLED], **options), 0.0)
     charged = _contact_energies(0.0, [AlchemicalState(1.0, 1.0)], charges=(1.0, 0.0))
     assert charged[0, 1] == pytest.approx(charged[0, 0], abs=1e-12)
+
+
+def test_the_first_slab_with_an_infinite_charge_energy_ends_the_search(monkeypatch):
+    slabs = []
+    original = alchemical_ukn._minimum_image_fp64
+
+    def record(displacements, cell):
+        if displacements.ndim == 3:
+            slabs.append(displacements.shape[:2])
+        return original(displacements, cell)
+
+    monkeypatch.setattr(alchemical_ukn, "_minimum_image_fp64", record)
+    monkeypatch.setattr(alchemical_ukn, "_ENV_CHUNK_SIZE", 2)
+
+    def energy(n_one_four: int) -> np.ndarray:
+        slabs.clear()
+        nonbonded = NonbondedPotential(
+            sigma=[1.0] * 7,
+            epsilon=[0.0] * 7,
+            charges=[1.0, *[-1.0, 1.0] * 3],
+            coulomb_constant=1.0,
+            cutoff=3.0,
+            electrostatics="pme",
+            pme_config=PMEConfig(
+                mesh_shape=(12, 12, 12),
+                alpha=_CONTACT_ALPHA,
+                background_policy="uniform_neutralizing_plasma",
+            ),
+            topology=Topology.from_sequences(
+                n_atoms=7, one_four_pairs=[(0, atom) for atom in range(1, n_one_four + 1)]
+            ),
+            coulomb_one_four_scale=0.0,
+        )
+        return evaluate_alchemical_u_kn(
+            np.zeros((1, 7, 3)),
+            Cell.cubic(8.0),
+            base_force_terms=[nonbonded],
+            alchemical_atoms=[0],
+            states=[AlchemicalState(1.0, 0.0)],
+            kbt=1.0,
+        )
+
+    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in frame 0.*Coulomb"):
+        energy(n_one_four=0)
+    assert slabs == [(1, 2)]
+    # The terms of a 1-4 pair with a scale of zero cancel, so the search goes on.
+    with pytest.raises(ValueError, match="atoms 0 and 4 coincide in frame 0.*Coulomb"):
+        energy(n_one_four=3)
+    assert slabs == [(1, 2)] * 2
+    assert np.all(np.isfinite(energy(n_one_four=6)))
+    assert slabs == [(1, 2)] * 3
 
 
 def test_energies_beyond_float64_are_refused():
