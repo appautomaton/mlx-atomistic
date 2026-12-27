@@ -1304,3 +1304,205 @@ def test_pme_electric_field_metal_matches_cpu(monkeypatch) -> None:
             pme_order=5,
         )
     np.testing.assert_allclose(gpu_res.field_mv_cm, cpu_res.field_mv_cm, rtol=1e-4, atol=1e-4)
+
+
+def test_geometry_selector_validation_and_empty_shapes() -> None:
+    """Reject non-integer/bool selectors while preserving valid ints, arrays, and empty shapes."""
+
+    coords = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    traj = np.stack([coords, coords + 0.25], axis=0)
+
+    # Reject floats, booleans (including mixed bool/int lists before array inference), and strings.
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_distances(coords, [[0, 1.9]])
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_angles(coords, [[0, True, 2]])
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_angles(coords, [[0, np.bool_(True), 2]])
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_dihedrals(coords, [[0, 1, 2, 3.9]])
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_dihedrals(coords, [[0, 1, 2, "3"]])
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_distances(coords, np.array([[0.0, 1.9]]))
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_angles(coords, np.array([[False, True, False]]))
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_dihedrals(coords, np.array([[0, 1, 2, 3]], dtype=object))
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_distances(coords, as_mx_array([[0.0, 1.0]]))
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_distances(coords, "01")
+    with pytest.raises(ValueError, match="integer atom indices"):
+        compute_distances(coords, ["01"])
+    with pytest.raises(ValueError, match="must lie in"):
+        compute_distances(coords, np.array([[0, 2**63]], dtype=np.uint64))
+
+    # Unsized iterators/generators are rejected without consuming any elements.
+    consumed = 0
+
+    def _sentinel_iter():
+        nonlocal consumed
+        for row in ([0, 1], [1, 2], [2, 3], [0, 3]):
+            consumed += 1
+            yield row
+
+    with pytest.raises(ValueError, match="sequence or array"):
+        compute_distances(coords, _sentinel_iter())
+    assert consumed == 0
+
+    # Numeric numpy arrays must not be scanned elementwise in Python.
+    class _NoPythonIterArray(np.ndarray):
+        def __iter__(self):
+            raise AssertionError("numeric selector array was iterated in Python")
+
+    no_iter_pairs = np.array([[0, 1], [1, 2]], dtype=np.int32).view(_NoPythonIterArray)
+    np.testing.assert_allclose(compute_distances(coords, no_iter_pairs), [1.0, 1.0], atol=1e-12)
+
+    # Valid Python/NumPy integer mixes, nested tuples, list of 1D int arrays, and MLX int arrays.
+    np.testing.assert_allclose(
+        compute_distances(coords, [(np.int32(0), np.uint8(1)), np.array([1, 2], dtype=np.int16)]),
+        [1.0, 1.0],
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        compute_angles(
+            coords,
+            as_mx_array([[0, 1, 2]]).astype(__import__("mlx.core").core.int32),
+            degrees=True,
+        ),
+        [90.0],
+        atol=1e-12,
+    )
+
+    # Empty selections preserve exact single-frame and multi-frame output shapes.
+    for fn, width in ((compute_distances, 2), (compute_angles, 3), (compute_dihedrals, 4)):
+        for empty_sel in ([], (), np.empty((0, width), dtype=np.int64), np.array([])):
+            single_out = fn(coords, empty_sel)
+            multi_out = fn(traj, empty_sel)
+            assert single_out.shape == (0,) and single_out.dtype == np.float64
+            assert multi_out.shape == (2, 0) and multi_out.dtype == np.float64
+
+
+def test_geometry_refuses_undefined_angles_and_preserves_valid_boundaries() -> None:
+    """Refuse collapsed bonds and collinear torsions while preserving valid boundary angles."""
+
+    coords = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [-1.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [8.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    cube8 = Cell.cubic(8.0)
+
+    # Genuine zero distance is preserved.
+    np.testing.assert_allclose(compute_distances(coords, [[1, 6]], cell=cube8), [0.0], atol=1e-15)
+
+    # 0 and pi bond angles made of nonzero bonds are preserved.
+    np.testing.assert_allclose(
+        compute_angles(coords, [[5, 1, 2], [1, 2, 5]]),
+        [np.pi, 0.0],
+        atol=1e-12,
+    )
+
+    # Collapsed minimum-image bond in angle and dihedral is refused.
+    with pytest.raises(ValueError, match=r"bond angle.*\(0, 1, 6\).*zero-length bond"):
+        compute_angles(coords, [[0, 1, 6]], cell=cube8)
+    with pytest.raises(ValueError, match=r"dihedral angle.*\(6, 1, 2, 3\).*zero-length bond"):
+        compute_dihedrals(coords, [[6, 1, 2, 3]], cell=cube8)
+
+    # Collinear torsion is refused rather than silently returning 0.
+    with pytest.raises(ValueError, match=r"dihedral angle.*\(5, 1, 2, 4\).*collinear"):
+        compute_dihedrals(coords, [[5, 1, 2, 4]])
+
+    # Tilted triclinic periodic-image bond collapse is also refused.
+    tilted = np.array([[8.0, 0.0, 0.0], [2.5, 7.5, 0.0], [-1.0, 1.5, 7.0]], dtype=np.float64)
+    tilted_coords = coords.copy()
+    tilted_coords[6] = tilted_coords[1] + tilted[0] - tilted[1] + tilted[2]
+    with pytest.raises(ValueError, match="zero-length bond"):
+        compute_angles(tilted_coords, [[0, 1, 6]], cell=tilted)
+
+    # Multi-frame inputs report the failing frame and selection index.
+    good = coords.copy()
+    good[6] = [2.0, 0.0, 0.0]
+    traj_angle = np.stack([good, good, coords], axis=0)
+    with pytest.raises(ValueError, match=r"frame 2, index 1.*\(0, 1, 6\)"):
+        compute_angles(traj_angle, [[0, 1, 2], [0, 1, 6]], cell=cube8)
+    bad_dih_frame = good.copy()
+    bad_dih_frame[0] = [0.0, 0.0, -1.0]
+    traj_dih = np.stack([good, bad_dih_frame], axis=0)
+    with pytest.raises(ValueError, match=r"frame 1, index 1.*\(0, 1, 2, 4\)"):
+        compute_dihedrals(traj_dih, [[3, 2, 1, 6], [0, 1, 2, 4]])
+
+    # Small well-defined departure from collinearity preserves exact signed torsion.
+    perturbed = coords.copy()
+    perturbed[5] = [0.0, 1.0e-8, -1.0]
+    np.testing.assert_allclose(
+        compute_dihedrals(perturbed, [[5, 1, 2, 4]]),
+        [0.5 * np.pi],
+        atol=1e-7,
+    )
+
+    # Cis, trans (+pi), and +-pi/2 stay in (-pi, pi] and are invariant across length scales.
+    for scale in (1.0e-9, 1.0, 1.0e9):
+        scaled = coords * scale
+        cis_coords = scaled.copy()
+        cis_coords[6] = np.array([1.0, 0.0, 1.0]) * scale
+        neg_coords = scaled.copy()
+        neg_coords[6] = np.array([0.0, -1.0, 1.0]) * scale
+        np.testing.assert_allclose(
+            compute_dihedrals(cis_coords, [[0, 1, 2, 6], [0, 1, 2, 3], [0, 1, 2, 4]]),
+            [0.0, 0.5 * np.pi, np.pi],
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            compute_dihedrals(neg_coords, [[0, 1, 2, 6]]),
+            [-0.5 * np.pi],
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            compute_angles(scaled, [[0, 1, 2]]),
+            [0.5 * np.pi],
+            atol=1e-12,
+        )
+
+    # Exact translation invariance under large common offset (2**47) and elongated slab cells.
+    shifted_coords = coords + float(2**47)
+    np.testing.assert_allclose(
+        compute_angles(shifted_coords, [[0, 1, 2]]), [0.5 * np.pi], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        compute_dihedrals(shifted_coords, [[0, 1, 2, 3]]), [0.5 * np.pi], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        compute_angles(shifted_coords, [[0, 1, 2]], cell=cube8), [0.5 * np.pi], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        compute_dihedrals(shifted_coords, [[0, 1, 2, 3]], cell=cube8), [0.5 * np.pi], atol=1e-12
+    )
+    slab = np.array([1.0e8, 1.0e8, 8.0], dtype=np.float64)
+    slab_coords = np.array(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0e-5], [0.0, 1.0e-5, 1.0e-5], [1.0e-5, 1.0e-5, 1.0e-5]],
+        dtype=np.float64,
+    )
+    slab_coords[0, 2] += 8.0
+    np.testing.assert_allclose(
+        compute_angles(slab_coords, [[0, 1, 2]], cell=slab), [0.5 * np.pi], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        compute_dihedrals(slab_coords, [[0, 1, 2, 3]], cell=slab), [-0.5 * np.pi], atol=1e-12
+    )

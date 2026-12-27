@@ -32,6 +32,8 @@ _HBOND_SCRATCH_CAP_BYTES = 16 << 20
 _EWALD_SCRATCH_CAP_BYTES = 16 << 20
 _HBOND_DIST_REFINE_MARGIN = 1e-3
 _HBOND_ANGLE_REFINE_MARGIN_DEG = 5e-2
+_GEOMETRY_BOND_REL_TOL = 64.0 * float(np.finfo(np.float64).eps)
+_DIHEDRAL_COLLINEAR_SIN_TOL = 1.0e-12
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1065,131 @@ def compute_rg(
     return float(rg[0]) if is_single else rg
 
 
+def _validate_int_selector_array(
+    arr: np.ndarray,
+    *,
+    ndim: int,
+    width: int,
+    n_atoms: int,
+    name: str,
+    shape_label: str,
+    item_label: str,
+) -> np.ndarray:
+    """Validate dtype, shape, and bounds of an integer NumPy selector array."""
+
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"{name} must contain integer atom indices")
+    if arr.ndim != ndim or arr.shape[-1] != width:
+        raise ValueError(f"{name} must have shape ({shape_label}, {width})")
+    if (np.issubdtype(arr.dtype, np.signedinteger) and np.any(arr < 0)) or np.any(arr >= n_atoms):
+        raise ValueError(f"{item_label} atom indices must lie in [0, {n_atoms})")
+    return arr.astype(np.int64, copy=False)
+
+
+def _normalize_atom_selectors(
+    selectors: Any,
+    *,
+    width: int,
+    n_atoms: int,
+    name: str,
+    shape_label: str,
+    item_label: str,
+) -> np.ndarray:
+    """Validate integer atom selectors without silent truncation or bool coercion."""
+
+    if isinstance(selectors, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must contain integer atom indices")
+
+    if isinstance(selectors, (np.ndarray, mx.array)):
+        arr = np.asarray(selectors)
+        if arr.size == 0:
+            if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u", "f"}:
+                raise ValueError(f"{name} must contain integer atom indices")
+            if arr.shape != (0,) and not (arr.ndim == 2 and arr.shape == (0, width)):
+                raise ValueError(f"{name} must have shape ({shape_label}, {width})")
+            return np.empty((0, width), dtype=np.int64)
+        return _validate_int_selector_array(
+            arr,
+            ndim=2,
+            width=width,
+            n_atoms=n_atoms,
+            name=name,
+            shape_label=shape_label,
+            item_label=item_label,
+        )
+
+    if not isinstance(selectors, Sequence):
+        raise ValueError(
+            f"{name} must be an integer sequence or array with shape ({shape_label}, {width})"
+        )
+    if len(selectors) == 0:
+        return np.empty((0, width), dtype=np.int64)
+
+    normalized = np.empty((len(selectors), width), dtype=np.int64)
+    for row_idx, row in enumerate(selectors):
+        if isinstance(row, (str, bytes, bytearray)):
+            raise ValueError(f"{name} must contain integer atom indices")
+        if isinstance(row, (np.ndarray, mx.array)):
+            normalized[row_idx] = _validate_int_selector_array(
+                np.asarray(row),
+                ndim=1,
+                width=width,
+                n_atoms=n_atoms,
+                name=name,
+                shape_label=shape_label,
+                item_label=item_label,
+            )
+            continue
+        if not isinstance(row, Sequence) or len(row) != width:
+            raise ValueError(f"{name} must have shape ({shape_label}, {width})")
+        for col_idx, item in enumerate(row):
+            if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+                raise ValueError(f"{name} must contain integer atom indices")
+            val = int(item)
+            if val < 0 or val >= n_atoms:
+                raise ValueError(f"{item_label} atom indices must lie in [0, {n_atoms})")
+            normalized[row_idx, col_idx] = val
+    return normalized
+
+
+def _collapsed_bond_mask(
+    raw_disp: np.ndarray,
+    mic_disp: np.ndarray,
+    mic_norm: np.ndarray,
+    *,
+    periodic: bool,
+) -> np.ndarray:
+    """Identify zero or image-collapsed bonds using translation-invariant wrap scale."""
+
+    if not periodic:
+        return mic_norm == 0.0
+    wrap_norm = np.linalg.norm(raw_disp - mic_disp, axis=-1)
+    return mic_norm <= _GEOMETRY_BOND_REL_TOL * wrap_norm
+
+
+def _raise_undefined_geometry(
+    bad_mask: np.ndarray,
+    selectors: np.ndarray,
+    *,
+    is_single: bool,
+    kind: str,
+    reason: str,
+) -> None:
+    """Raise ValueError locating the first undefined angle or dihedral."""
+
+    flat_idx = int(np.flatnonzero(bad_mask)[0])
+    frame_idx, item_idx = divmod(flat_idx, selectors.shape[0])
+    atoms = tuple(int(value) for value in selectors[item_idx])
+    if is_single:
+        msg = f"{kind} at index {item_idx} (atoms {atoms}) is undefined due to {reason}"
+    else:
+        msg = (
+            f"{kind} at frame {frame_idx}, index {item_idx} "
+            f"(atoms {atoms}) is undefined due to {reason}"
+        )
+    raise ValueError(msg)
+
+
 def compute_distances(
     positions: Any,
     pairs: Any,
@@ -1074,7 +1201,7 @@ def compute_distances(
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
             ``(n_frames, n_atoms, 3)``.
-        pairs: Atom index pairs with shape ``(n_pairs, 2)``.
+        pairs: Integer atom index pairs with shape ``(n_pairs, 2)``.
         cell: Optional periodic cell (orthorhombic or triclinic, static or
             per-frame). Defaults to ``None``.
 
@@ -1083,21 +1210,22 @@ def compute_distances(
         single-frame input or ``(n_frames, n_pairs)`` for multi-frame input.
 
     Raises:
-        ValueError: If coordinate, pair, or cell shapes are invalid.
+        ValueError: If coordinate, pair, or cell shapes or indices are invalid.
     """
 
     pos_3d, is_single = _normalize_positions(positions)
     n_frames, n_atoms, _ = pos_3d.shape
-    pairs_arr = np.asarray(pairs, dtype=np.int64)
-    if pairs_arr.size == 0:
+    pairs_arr = _normalize_atom_selectors(
+        pairs,
+        width=2,
+        n_atoms=n_atoms,
+        name="pairs",
+        shape_label="n_pairs",
+        item_label="pair",
+    )
+    if pairs_arr.shape[0] == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
-    if pairs_arr.ndim != 2 or pairs_arr.shape[1] != 2:
-        msg = "pairs must have shape (n_pairs, 2)"
-        raise ValueError(msg)
-    if np.any(pairs_arr < 0) or np.any(pairs_arr >= n_atoms):
-        msg = f"pair atom indices must lie in [0, {n_atoms})"
-        raise ValueError(msg)
 
     cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     disp = pos_3d[:, pairs_arr[:, 1], :] - pos_3d[:, pairs_arr[:, 0], :]
@@ -1118,7 +1246,7 @@ def compute_angles(
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
             ``(n_frames, n_atoms, 3)``.
-        triplets: Atom index triplets ``(i, j, k)`` with shape
+        triplets: Integer atom index triplets ``(i, j, k)`` with shape
             ``(n_angles, 3)``.
         cell: Optional periodic cell (orthorhombic or triclinic, static or
             per-frame). Defaults to ``None``.
@@ -1131,33 +1259,47 @@ def compute_angles(
         ``(n_frames, n_angles)`` for multi-frame input.
 
     Raises:
-        ValueError: If coordinate, triplet, or cell shapes are invalid.
+        ValueError: If coordinates, triplets, cells, or bond lengths are invalid
+            or leave an angle undefined.
     """
 
     pos_3d, is_single = _normalize_positions(positions)
     n_frames, n_atoms, _ = pos_3d.shape
-    triplets_arr = np.asarray(triplets, dtype=np.int64)
-    if triplets_arr.size == 0:
+    triplets_arr = _normalize_atom_selectors(
+        triplets,
+        width=3,
+        n_atoms=n_atoms,
+        name="triplets",
+        shape_label="n_angles",
+        item_label="triplet",
+    )
+    if triplets_arr.shape[0] == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
-    if triplets_arr.ndim != 2 or triplets_arr.shape[1] != 3:
-        msg = "triplets must have shape (n_angles, 3)"
-        raise ValueError(msg)
-    if np.any(triplets_arr < 0) or np.any(triplets_arr >= n_atoms):
-        msg = f"triplet atom indices must lie in [0, {n_atoms})"
-        raise ValueError(msg)
 
     cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
-    vec_ji = _minimum_image_frames(
-        pos_3d[:, triplets_arr[:, 0], :] - pos_3d[:, triplets_arr[:, 1], :],
-        cells,
-    )
-    vec_jk = _minimum_image_frames(
-        pos_3d[:, triplets_arr[:, 2], :] - pos_3d[:, triplets_arr[:, 1], :],
-        cells,
-    )
-    cross_norm = np.linalg.norm(np.cross(vec_ji, vec_jk), axis=-1)
-    dot_val = np.sum(vec_ji * vec_jk, axis=-1)
+    periodic = cells is not None
+    raw_ji = pos_3d[:, triplets_arr[:, 0], :] - pos_3d[:, triplets_arr[:, 1], :]
+    raw_jk = pos_3d[:, triplets_arr[:, 2], :] - pos_3d[:, triplets_arr[:, 1], :]
+    vec_ji = _minimum_image_frames(raw_ji, cells)
+    vec_jk = _minimum_image_frames(raw_jk, cells)
+    norm_ji = np.linalg.norm(vec_ji, axis=-1)
+    norm_jk = np.linalg.norm(vec_jk, axis=-1)
+    bad_bond = _collapsed_bond_mask(
+        raw_ji, vec_ji, norm_ji, periodic=periodic
+    ) | _collapsed_bond_mask(raw_jk, vec_jk, norm_jk, periodic=periodic)
+    if np.any(bad_bond):
+        _raise_undefined_geometry(
+            bad_bond,
+            triplets_arr,
+            is_single=is_single,
+            kind="bond angle",
+            reason="a zero-length bond",
+        )
+    unit_ji = vec_ji / norm_ji[..., None]
+    unit_jk = vec_jk / norm_jk[..., None]
+    cross_norm = np.linalg.norm(np.cross(unit_ji, unit_jk), axis=-1)
+    dot_val = np.sum(unit_ji * unit_jk, axis=-1)
     angles = np.arctan2(cross_norm, dot_val)
     if degrees:
         angles = np.degrees(angles)
@@ -1181,7 +1323,7 @@ def compute_dihedrals(
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
             ``(n_frames, n_atoms, 3)``.
-        quadruplets: Atom index quadruplets ``(i, j, k, l)`` with shape
+        quadruplets: Integer atom index quadruplets ``(i, j, k, l)`` with shape
             ``(n_dihedrals, 4)``.
         cell: Optional periodic cell (orthorhombic or triclinic, static or
             per-frame). Defaults to ``None``.
@@ -1194,38 +1336,65 @@ def compute_dihedrals(
         ``(n_frames, n_dihedrals)`` for multi-frame input.
 
     Raises:
-        ValueError: If coordinate, quadruplet, or cell shapes are invalid.
+        ValueError: If coordinates, quadruplets, cells, or bond vectors are
+            invalid or leave a torsion undefined.
     """
 
     pos_3d, is_single = _normalize_positions(positions)
     n_frames, n_atoms, _ = pos_3d.shape
-    quads_arr = np.asarray(quadruplets, dtype=np.int64)
-    if quads_arr.size == 0:
+    quads_arr = _normalize_atom_selectors(
+        quadruplets,
+        width=4,
+        n_atoms=n_atoms,
+        name="quadruplets",
+        shape_label="n_dihedrals",
+        item_label="quadruplet",
+    )
+    if quads_arr.shape[0] == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
-    if quads_arr.ndim != 2 or quads_arr.shape[1] != 4:
-        msg = "quadruplets must have shape (n_dihedrals, 4)"
-        raise ValueError(msg)
-    if np.any(quads_arr < 0) or np.any(quads_arr >= n_atoms):
-        msg = f"quadruplet atom indices must lie in [0, {n_atoms})"
-        raise ValueError(msg)
 
     cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
-    b1 = _minimum_image_frames(
-        pos_3d[:, quads_arr[:, 1], :] - pos_3d[:, quads_arr[:, 0], :],
-        cells,
+    periodic = cells is not None
+    raw_b1 = pos_3d[:, quads_arr[:, 1], :] - pos_3d[:, quads_arr[:, 0], :]
+    raw_b2 = pos_3d[:, quads_arr[:, 2], :] - pos_3d[:, quads_arr[:, 1], :]
+    raw_b3 = pos_3d[:, quads_arr[:, 3], :] - pos_3d[:, quads_arr[:, 2], :]
+    b1 = _minimum_image_frames(raw_b1, cells)
+    b2 = _minimum_image_frames(raw_b2, cells)
+    b3 = _minimum_image_frames(raw_b3, cells)
+    norm_b1 = np.linalg.norm(b1, axis=-1)
+    norm_b2 = np.linalg.norm(b2, axis=-1)
+    norm_b3 = np.linalg.norm(b3, axis=-1)
+    bad_bond = (
+        _collapsed_bond_mask(raw_b1, b1, norm_b1, periodic=periodic)
+        | _collapsed_bond_mask(raw_b2, b2, norm_b2, periodic=periodic)
+        | _collapsed_bond_mask(raw_b3, b3, norm_b3, periodic=periodic)
     )
-    b2 = _minimum_image_frames(
-        pos_3d[:, quads_arr[:, 2], :] - pos_3d[:, quads_arr[:, 1], :],
-        cells,
+    if np.any(bad_bond):
+        _raise_undefined_geometry(
+            bad_bond,
+            quads_arr,
+            is_single=is_single,
+            kind="dihedral angle",
+            reason="a zero-length bond",
+        )
+    u1 = b1 / norm_b1[..., None]
+    u2 = b2 / norm_b2[..., None]
+    u3 = b3 / norm_b3[..., None]
+    c1 = np.cross(u1, u2)
+    c2 = np.cross(u2, u3)
+    bad_collinear = (np.linalg.norm(c1, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL) | (
+        np.linalg.norm(c2, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL
     )
-    b3 = _minimum_image_frames(
-        pos_3d[:, quads_arr[:, 3], :] - pos_3d[:, quads_arr[:, 2], :],
-        cells,
-    )
-    c1 = np.cross(b1, b2)
-    c2 = np.cross(b2, b3)
-    sin_term = np.linalg.norm(b2, axis=-1) * np.sum(b1 * c2, axis=-1)
+    if np.any(bad_collinear):
+        _raise_undefined_geometry(
+            bad_collinear,
+            quads_arr,
+            is_single=is_single,
+            kind="dihedral angle",
+            reason="collinear bond vectors",
+        )
+    sin_term = np.sum(u1 * c2, axis=-1)
     cos_term = np.sum(c1 * c2, axis=-1)
     # Normalize -0.0 to +0.0 so planar trans geometries consistently map to +pi.
     sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
