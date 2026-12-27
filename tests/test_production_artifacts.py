@@ -930,6 +930,7 @@ def test_production_volume_moves_keep_only_nearest_images(route):
     side = float(np.min(np.asarray(result.final_cell.lengths)))
     history = result.barostat_metadata["proposal_history"]
     assert len(history) == result.barostat_attempts == 12
+    assert result.barostat_accepted == sum(bool(move["accepted"]) for move in history)
     # The cell contracts up to the limit. Moves past it are rejected without an energy.
     assert 0.5 * side > cutoff and side < 12.0
     outside = [move for move in history if move["delta_energy"] is None]
@@ -959,6 +960,12 @@ def test_production_volume_moves_away_from_the_limit_are_unchanged(route):
 def test_production_cell_rescaling_stops_at_the_direct_cutoff_limit():
     from mlx_atomistic.md import CRescaleBarostat, LangevinThermostat, simulate_npt
     from mlx_atomistic.prep.runner import build_mlx_simulation_bundle
+    from mlx_atomistic.simulation import Simulation
+
+    barostat = CRescaleBarostat(
+        pressure=1e4, temperature=300.0, tau_p=0.01, compressibility=1e-4, interval=1, seed=3
+    )
+    thermostat = LangevinThermostat(temperature=300.0, friction=1.0, seed=3)
 
     def run(production):
         bundle = build_mlx_simulation_bundle(
@@ -974,21 +981,37 @@ def test_production_cell_rescaling_stops_at_the_direct_cutoff_limit():
             constraints=bundle.constraints,
             molecule_ids=system.molecule_ids,
             config=bundle.simulation_config(dt=1e-4, steps=40, pressure_diagnostics=False),
-            thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=3),
-            barostat=CRescaleBarostat(
-                pressure=1e4,
-                temperature=300.0,
-                tau_p=0.01,
-                compressibility=1e-4,
-                interval=1,
-                seed=3,
-            ),
+            thermostat=thermostat,
+            barostat=barostat,
         )
 
     # A continuous update has no rejection, so the run stops instead.
     with pytest.raises(ValueError, match="production direct cutoff"):
         run(True)
     assert 0.5 * float(np.min(np.asarray(run(False).final_cell.lengths))) < 5.95
+
+    # A session cannot expose or save the unfinished segment.
+    bundle = build_mlx_simulation_bundle(
+        _compressible_production_system(5.95), require_production=True
+    )
+    session = Simulation(
+        bundle.system.positions,
+        np.zeros((2, 3), dtype=np.float32),
+        masses=bundle.system.masses,
+        cell=bundle.system.cell,
+        force_terms=bundle.force_terms,
+        constraints=bundle.constraints,
+        molecule_ids=bundle.system.molecule_ids,
+        unit_system=bundle.unit_system,
+        dt=1e-4,
+        thermostat=thermostat,
+        barostat=barostat,
+    )
+    with pytest.raises(ValueError, match="production direct cutoff"):
+        session.run(40)
+    for publish in (session.checkpoint, lambda: session.state, lambda: session.run(1)):
+        with pytest.raises(RuntimeError):
+            publish()
 
 
 def test_artifact_required_pme_term_requires_config():
