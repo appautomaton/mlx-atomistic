@@ -23,9 +23,14 @@ from mlx_atomistic.qc import (
     resolve_functional,
     run_ri_rhf,
 )
+from mlx_atomistic.qc._gto_kernels import compute_eri_2c_matrix
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._validation import compute_core_hamiltonian_fingerprint
 from mlx_atomistic.qc.counterpoise import compute_counterpoise_interaction
+from mlx_atomistic.qc.grad import _factorize_metric_2c
+from mlx_atomistic.qc.integrals import build_ri_integrals
+from mlx_atomistic.qc.mol_ks import run_rks
+from mlx_atomistic.qc.mol_ks_grad import _RIGradientModel
 
 _AUX_BASIS = "def2-svp-jkfit"
 _COARSE = RKSConfig(functional="b3lyp", grid_level="coarse")
@@ -394,3 +399,57 @@ def test_water_lithium_ion_matches_pyscf_ghost_atoms(monkeypatch):
     assert result.fragment_a_energy == pytest.approx(part_a, abs=1e-9)
     assert result.fragment_b_energy == pytest.approx(part_b, abs=1e-9)
     assert result.interaction_energy == pytest.approx(whole - part_a - part_b, abs=3e-9)
+
+
+_TIGHT = RKSConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+
+
+def _component(fragments, which, functional, *, gradient=False):
+    """Solve the dimer (0) or a fragment (1, 2) in the dimer basis and on a new dimer grid."""
+    dimer = _joined(*fragments)
+    basis = load_basis(dimer, "def2-svp")
+    aux = load_basis(dimer, _AUX_BASIS)
+    grid = build_molecular_grid(dimer, level="coarse", n_radial=14, angular_degree=9)
+    integrals = build_ri_integrals(dimer, basis, aux_basis=aux, eri_backend="cpu")
+    parts = (dimer, 0), (fragments[0], 0), (fragments[1], fragments[0].n_atoms)
+    nuclei, first_site = parts[which]
+    if which:
+        integrals = counterpoise._fragment_integrals(integrals, nuclei, basis)
+    result = run_rks(integrals, basis, grid, functional=functional, config=_TIGHT)
+    assert result.converged
+    if not gradient:
+        return result.total_energy
+    metric = _factorize_metric_2c(compute_eri_2c_matrix(aux), lindep=1e-12)
+    ri = _RIGradientModel(basis, aux, integrals.overlap, integrals.b_tensor, metric)
+    return counterpoise._component_gradient(dimer, nuclei, first_site, ri, grid, result)
+
+
+def _displaced(fragments, step):
+    """Move the sites of both fragments by ``step``, which has one row for each dimer site."""
+    first = fragments[0].n_atoms
+    return tuple(
+        MolecularSystem.from_positions(
+            part.symbols, part.positions_bohr + rows, charge=part.charge, unit="bohr"
+        )
+        for part, rows in zip(fragments, (step[:first], step[first:]), strict=True)
+    )
+
+
+@pytest.mark.parametrize("functional", ["hf", "b3lyp"])
+@pytest.mark.parametrize("which", [0, 1, 2])
+def test_component_gradient_moves_real_and_ghost_sites(functional, which):
+    # Site 0 belongs to the first fragment, sites 1 and 2 to the second.
+    fragments = _helium(), _helium_hydride(2.0)
+    gradient = _component(fragments, which, functional, gradient=True)
+    np.testing.assert_allclose(gradient.sum(axis=0), 0.0, atol=1e-10)
+    for site in (0, 2):
+        direction = np.zeros((3, 3))
+        direction[site] = [0.36, -0.48, 0.8]
+        ahead, behind = (
+            _component(_displaced(fragments, h * direction), which, functional)
+            for h in (3e-4, -3e-4)
+        )
+        slope = float(np.sum(gradient * direction))
+        assert slope == pytest.approx((ahead - behind) / 6e-4, abs=2e-8)
+        # A ghost has no nucleus, but the energy follows its functions.
+        assert abs(slope) > 2e-5

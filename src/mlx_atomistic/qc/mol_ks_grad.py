@@ -27,6 +27,7 @@ from mlx_atomistic.qc._gto_grad_kernels import (
     _aux_grad_screening_log_scale,
     _build_pair_e3d_and_grad_small,
     _collect_ao_pair_batch_grad,
+    _contract_1e_gradients,
     _expand_basis_grad,
     _group_aux_by_l_grad,
     _group_shell_pairs_by_l_grad,
@@ -75,6 +76,7 @@ from mlx_atomistic.qc.grad import (
     _build_dropped_ao_subspace,
     _contract_eri_3c_gradient_with_schwarz,
     _core_hamiltonian,
+    _DroppedAOSubspace,
     _expected_nuclear_repulsion,
     _factorize_metric_2c,
     _freeze_grad_array,
@@ -1989,6 +1991,105 @@ def _prepare_lr_factor_and_b(
     return factor_lr, b_arr, eri_3c_lr_raw
 
 
+@dataclass(frozen=True)
+class _RIGradientModel:
+    """Basis, overlap, RI factors and screening that all states of one RI model share.
+
+    ``eri_3c_raw`` is used only if the metric dropped modes.
+    """
+
+    orb_basis: BasisSet
+    aux_basis: BasisSet
+    overlap: np.ndarray
+    b_tensor: np.ndarray
+    metric: _MetricFactor
+    eri_3c_raw: np.ndarray | None = None
+    pair_screen_tol: float = 1e-15
+    schwarz_tol: float = 0.0
+    backend: GradBackend = "cpu"
+
+
+@dataclass(frozen=True)
+class _ClosedShellDensity:
+    """Occupied orbitals of a closed-shell state with its two AO density matrices."""
+
+    c_occ: np.ndarray
+    density: np.ndarray
+    energy_weighted_density: np.ndarray
+
+
+def _closed_shell_density(
+    c_mo: np.ndarray,
+    eps_mo: np.ndarray,
+    n_occ: int,
+    fock_ao: np.ndarray,
+    dropped_ao: _DroppedAOSubspace | None,
+) -> _ClosedShellDensity:
+    """Return the densities, including the response of a dropped part of the AO space."""
+
+    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
+    eps_occ = eps_mo[:n_occ]
+    d_mat = 2.0 * (c_occ @ c_occ.T)
+    d_mat = 0.5 * d_mat + 0.5 * d_mat.T
+    w_mat = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
+    w_mat = 0.5 * w_mat + 0.5 * w_mat.T
+    if dropped_ao is not None:
+        w_mat = w_mat + dropped_ao.rhf_delta_w(fock_ao, d_mat)
+        w_mat = 0.5 * w_mat + 0.5 * w_mat.T
+    return _ClosedShellDensity(c_occ, d_mat, w_mat)
+
+
+def _contract_closed_shell_gradient(
+    sites: MolecularSystem,
+    nuclear_charges: np.ndarray,
+    ri: _RIGradientModel,
+    grid: MolecularGrid,
+    spec: FunctionalSpec,
+    state: _ClosedShellDensity,
+    *,
+    density_floor: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the one-electron, full-range RI, XC orbital and XC weight gradients of a state.
+
+    ``sites`` gives the centers of the basis functions and of the grid, with the elements
+    that set the Becke radii. Only ``nuclear_charges``, one for each site, attract
+    electrons. The caller adds nuclear repulsion and has requested the memory for
+    ``gamma_3c``, which is gone on return.
+    """
+
+    gamma_3c, gamma_2c = _build_rks_2e_densities(
+        ri.b_tensor,
+        ri.metric,
+        state.c_occ,
+        state.density,
+        hf_exchange_alpha=spec.hf_exchange_alpha,
+        eri_3c_scf_raw=ri.eri_3c_raw,
+    )
+    g_1e = _contract_1e_gradients(
+        sites.positions_bohr,
+        nuclear_charges,
+        ri.orb_basis,
+        state.density,
+        state.energy_weighted_density,
+    )
+    g_2e = _contract_eri_3c_gradient_with_schwarz(
+        ri.orb_basis,
+        ri.aux_basis,
+        gamma_3c,
+        pair_screen_tol=ri.pair_screen_tol,
+        schwarz_tol=ri.schwarz_tol,
+        apply_schwarz=ri.schwarz_tol > 0.0,
+        n_atoms=sites.n_atoms,
+        backend=ri.backend,
+        in_place=True,
+    ) - contract_eri_2c_gradient(ri.aux_basis, gamma_2c, n_atoms=sites.n_atoms)
+    del gamma_3c, gamma_2c
+    g_xc_ao, g_xc_wt = contract_xc_gradient_rks(
+        sites, ri.orb_basis, grid, state.density, spec, density_floor=density_floor
+    )
+    return g_1e, g_2e, g_xc_ao, g_xc_wt
+
+
 def _build_rks_2e_densities(
     b_scf: np.ndarray,
     factor_scf: _MetricFactor,
@@ -2370,17 +2471,46 @@ def _validate_rks_result_for_gradient(
         )
         raise ValueError(msg)
     _validate_result_grid_labels(rks_result, spec, mol_grid, "rks_result")
+    orbitals = _validate_rks_orbitals(
+        rks_result, system.n_electrons, expected_e_nuc, overlap_ref
+    )
+    validate_scf_identity(
+        rks_result,  # type: ignore[arg-type]
+        system=system,
+        basis=orb_basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        check_embedding=True,
+        integrals=integrals,
+        check_aux_basis=aux_basis is not None,
+        expected_schwarz_tol=expected_schwarz_tol,
+        context="rks_result",
+    )
+    return orbitals
 
-    n_ao = orb_basis.n_ao
+
+def _validate_rks_orbitals(
+    rks_result: RKSResult,
+    n_electrons: int,
+    expected_e_nuc: float,
+    overlap_ref: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Check orbital counts, nuclear repulsion, shapes and S-orthonormality.
+
+    Returns the coefficients, orbital energies and symmetric Fock matrix. It does not
+    bind the result to a molecule or a basis.
+    """
+
+    n_ao = int(overlap_ref.shape[0])
     n_occ = _require_nonneg_int(rks_result.n_occ, "rks_result.n_occ")
     n_mo = _require_nonneg_int(rks_result.n_mo, "rks_result.n_mo")
     if n_occ < 1 or n_occ > n_mo or n_mo > n_ao:
         msg = f"invalid orbital counts in rks_result: n_occ={n_occ}, n_mo={n_mo}, n_ao={n_ao}"
         raise ValueError(msg)
-    if 2 * n_occ != system.n_electrons:
+    if 2 * n_occ != n_electrons:
         msg = (
             f"2 * rks_result.n_occ ({2 * n_occ}) does not match "
-            f"system.n_electrons ({system.n_electrons})"
+            f"system.n_electrons ({n_electrons})"
         )
         raise ValueError(msg)
 
@@ -2421,19 +2551,6 @@ def _validate_rks_result_for_gradient(
     if not np.isfinite(ortho_err) or ortho_err > 1e-6:
         msg = f"rks_result.mo_coefficients are not S-orthonormal (max error {ortho_err:.3e})"
         raise ValueError(msg)
-
-    validate_scf_identity(
-        rks_result,  # type: ignore[arg-type]
-        system=system,
-        basis=orb_basis,
-        aux_basis=aux_basis,
-        point_charges=point_charges,
-        check_embedding=True,
-        integrals=integrals,
-        check_aux_basis=aux_basis is not None,
-        expected_schwarz_tol=expected_schwarz_tol,
-        context="rks_result",
-    )
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rks)
 
 
@@ -3019,10 +3136,8 @@ def run_rks_gradient(
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
     n_occ = rks.n_occ
-    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
-    eps_occ = eps_mo[:n_occ]
-    d_mat = 2.0 * (c_occ @ c_occ.T)
-    d_mat = 0.5 * d_mat + 0.5 * d_mat.T
+    state = _closed_shell_density(c_mo, eps_mo, n_occ, fock_ao, dropped_ao)
+    c_occ, d_mat = state.c_occ, state.density
     if rks_result is not None:
         fock_rebuilt = _build_rks_fock(
             d_mat,
@@ -3046,11 +3161,6 @@ def run_rks_gradient(
         )
         if not is_scf_grid:
             warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=2)
-    w_mat = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
-    w_mat = 0.5 * w_mat + 0.5 * w_mat.T
-    if dropped_ao is not None:
-        w_mat = w_mat + dropped_ao.rhf_delta_w(fock_ao, d_mat)
-        w_mat = 0.5 * w_mat + 0.5 * w_mat.T
 
     n_ao = orb_basis.n_ao
     occupied = (n_occ,)
@@ -3059,23 +3169,30 @@ def run_rks_gradient(
     )
     has_lr_density = need_lr and factor_lr is not None and b_lr is not None and b_lr.shape[0] > 0
     if has_lr_density:
-        # The full-range gamma_3c stays live while the long-range densities are built.
-        density_bytes = max(
-            density_bytes,
-            8 * factor_scf.n_aux * n_ao**2 + _scf_density_bytes(n_ao, factor_lr, *occupied),
-        )
+        # The full-range gamma_3c is gone before the long-range densities are built.
+        density_bytes = max(density_bytes, _scf_density_bytes(n_ao, factor_lr, *occupied))
     _admission.admit(additional_bytes=density_bytes)
-    gamma_3c, gamma_2c = _build_rks_2e_densities(
-        b_scf,
-        factor_scf,
-        c_occ,
-        d_mat,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        eri_3c_scf_raw=eri_3c_scf_raw,
-    )
 
     g_nuc = nuclear_repulsion_gradient(system)
-    g_1e = contract_1e_gradients(system, orb_basis, d_mat, w_mat)
+    g_1e, g_2e, g_xc_ao, g_xc_wt = _contract_closed_shell_gradient(
+        system,
+        np.asarray(system.atomic_numbers, dtype=np.float64),
+        _RIGradientModel(
+            orb_basis,
+            scf_aux,
+            overlap_exact,
+            b_scf,
+            factor_scf,
+            eri_3c_raw=eri_3c_scf_raw,
+            pair_screen_tol=screen_tol,
+            schwarz_tol=scf_schwarz_tol,
+            backend=resolved_backend,
+        ),
+        mol_grid,
+        spec,
+        state,
+        density_floor=eff_rks_cfg.density_floor,
+    )
     mm_grad: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
     if pc_field is not None:
@@ -3091,18 +3208,6 @@ def run_rks_gradient(
         g_1e = g_1e + g_el_mm_qm
         mm_grad = g_nuc_mm_mm + g_el_mm_mm
         mm_forces = -mm_grad
-
-    g_2e = _contract_eri_3c_gradient_with_schwarz(
-        orb_basis,
-        scf_aux,
-        gamma_3c,
-        pair_screen_tol=screen_tol,
-        schwarz_tol=scf_schwarz_tol,
-        apply_schwarz=scf_schwarz_active,
-        n_atoms=system.n_atoms,
-        backend=resolved_backend,
-        in_place=True,
-    ) - contract_eri_2c_gradient(scf_aux, gamma_2c, n_atoms=system.n_atoms)
 
     if has_lr_density:
         gamma_3c_lr, gamma_2c_lr = _build_rks_lr_exchange_densities(
@@ -3127,14 +3232,6 @@ def run_rks_gradient(
         )
         g_2e = g_2e + g_2e_lr
 
-    g_xc_ao, g_xc_wt = contract_xc_gradient_rks(
-        system,
-        orb_basis,
-        mol_grid,
-        d_mat,
-        spec,
-        density_floor=eff_rks_cfg.density_floor,
-    )
     g_xc = g_xc_ao + g_xc_wt
     total_grad = g_nuc + g_1e + g_2e + g_xc
 
