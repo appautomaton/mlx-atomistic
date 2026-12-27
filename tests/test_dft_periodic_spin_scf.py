@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -15,6 +16,7 @@ from mlx_atomistic.dft import (
     PseudopotentialData,
     PseudopotentialFormat,
     RuntimeObserver,
+    reduce_kpoint_mesh_by_symmetry,
     run_periodic_scf,
 )
 
@@ -401,7 +403,7 @@ def test_spin_scf_paired_mesh_initial_coefficients_time_reversal_admission(monke
         )
 
 
-def _solve_four_hydrogens(*, n_bands: int, **options):
+def _solve_four_hydrogens(*, n_bands: int, symmetry: bool = False, **options):
     """Run three SCF cycles of a small cell and return the result with its observation."""
 
     # Time reversal leaves one owned k-point.
@@ -411,6 +413,9 @@ def _solve_four_hydrogens(*, n_bands: int, **options):
             KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
         )
     )
+    if symmetry:
+        # The identity alone selects the symmetry route and needs no symmetric cell.
+        mesh = reduce_kpoint_mesh_by_symmetry(mesh, (((1, 0, 0), (0, 1, 0), (0, 0, 1)),))
     observer = RuntimeObserver(detail_events=False)
     result = run_periodic_scf(
         PeriodicDFTSystem(
@@ -490,8 +495,8 @@ def test_filled_spin_channels_reuse_the_validated_orbital_density(
 def test_density_reuse_never_needs_a_larger_byte_limit(monkeypatch, spin, channels):
     """A limit that just fits the separate FFT must still run, without the optional reuse."""
 
-    # With one lane per batch, the density step leaves no spare room for the capture.
-    options = {"n_bands": 2, "spin": spin, "kpoint_batch_size": 1}
+    # One owned k-point needs one lane, which leaves no spare room for the capture.
+    options = {"n_bands": 2, "spin": spin}
     with monkeypatch.context() as patch:
         _use_separate_density_fft(patch)
         separate, observation = _solve_four_hydrogens(**options)
@@ -519,8 +524,8 @@ def test_density_reuse_stays_if_only_the_separate_fft_exceeds_the_byte_limit(mon
 
     from mlx_atomistic.dft._periodic_davidson_scheduler import _DavidsonScheduler
 
-    # Eight lanes make the separate density step the largest one.
-    options = {"n_bands": 2, "kpoint_batch_size": 8}
+    # The symmetry grids make the separate density step the largest one.
+    options = {"n_bands": 2, "symmetry": True}
     with monkeypatch.context() as patch:
         _use_separate_density_fft(patch)
         _, observation = _solve_four_hydrogens(**options)
@@ -531,3 +536,55 @@ def test_density_reuse_stays_if_only_the_separate_fft_exceeds_the_byte_limit(mon
     result, observation = _solve_four_hydrogens(max_batch_transient_bytes=too_small, **options)
     assert observation["work_counters"]["fft_vector_equivalents"] == separate_ffts - 3 * 2
     assert result.electron_count == pytest.approx(4.0, abs=1.0e-5)
+
+
+@pytest.mark.gpu
+def test_separate_density_fft_uses_one_lane_on_metal(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+
+    # One of three down bands is occupied, so that channel needs its own inverse FFT.
+    options = {"n_bands": 3, "spin": PeriodicCollinearSpinConfig(magnetization=2.0)}
+    cpu, _ = _solve_four_hydrogens(**options)
+    previous_device, previous_limit = mx.default_device(), None
+    limit = 32 * 1024 * 1024
+    build_density, inverse_fft = scf_engine._density_from_kpoints, mx.fft.ifft
+    shapes = None
+
+    def spy_density(*args, **kwargs):
+        nonlocal shapes
+        shapes = []
+        density = build_density(*args, **kwargs)
+        transforms.append(shapes)
+        shapes = None
+        return density
+
+    def spy_fft(values, *args, **kwargs):
+        if shapes is not None:
+            assert mx.default_device().type == mx.DeviceType.gpu
+            assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+            shapes.append(values.shape[:2])
+        return inverse_fft(values, *args, **kwargs)
+
+    transforms = []
+    try:
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        previous_limit = mx.set_cache_limit(limit)
+        with monkeypatch.context() as patch:
+            patch.setattr(scf_engine, "_density_from_kpoints", spy_density)
+            patch.setattr(mx.fft, "ifft", spy_fft)
+            metal, _ = _solve_four_hydrogens(**options)
+        assert mx.set_cache_limit(limit) == limit
+    finally:
+        if previous_limit is not None:
+            mx.set_cache_limit(previous_limit)
+        mx.set_default_device(previous_device)
+    # The full up channel reuses its orbitals. The down channel transforms three axes.
+    assert transforms == 3 * [[], 3 * [(1, 3)]]
+    assert metal.total_energy == pytest.approx(cpu.total_energy, abs=2.0e-6)
+    for channel, reference in zip(metal.spin_channels, cpu.spin_channels, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(channel.density), np.asarray(reference.density), rtol=0.0, atol=1.0e-5
+        )

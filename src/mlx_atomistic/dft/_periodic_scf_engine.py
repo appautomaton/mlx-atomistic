@@ -13,6 +13,7 @@ import numpy as np
 import mlx_atomistic.dft._periodic_resume as _periodic_resume
 from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import (
+    _compact_batch_plan,
     _CompactBatch,
     _CompactBatchPolicy,
     _CompactLaneState,
@@ -34,7 +35,11 @@ from mlx_atomistic.dft._periodic_davidson_scheduler import (
     _DavidsonApplicationTicket,
     _DavidsonScheduler,
 )
-from mlx_atomistic.dft._periodic_density import _density_batch_bytes, _density_from_kpoints
+from mlx_atomistic.dft._periodic_density import (
+    _density_batch_bytes,
+    _density_capacity_groups,
+    _density_from_kpoints,
+)
 from mlx_atomistic.dft._periodic_density_symmetry import (
     _build_density_symmetry_plan,
     _DensitySymmetryPlan,
@@ -1726,20 +1731,27 @@ class _PeriodicSCFController:
         """Return whether the density step may run its own inverse FFT under the byte limit."""
 
         policy = self.setup.compact_policy
-        widest = max(states, key=lambda state: state.layout.active_count)
-        try:
-            # The density step always reserves the full lane capacity.
-            batch = _CompactBatch.from_states(
-                (widest,),
-                policy=policy,
-                lane_capacity=policy.batch_cap,
-                vector_capacity=self.setup.band_count,
-            )
-        except ValueError:
-            return False
-        # Symmetry adds at least one bucket and one result grid of float32 values.
-        symmetry_bytes = 0 if self.setup.density_symmetry_plan is None else 8 * batch.grid_size
-        return _density_batch_bytes(batch) + symmetry_bytes <= policy.max_transient_bytes
+        for members, capacity in _density_capacity_groups(states, policy):
+            # The last member has the largest active count of its group.
+            widest = states[members[-1]]
+            grid_size = widest.layout.grid_size
+            try:
+                plan = _compact_batch_plan(
+                    (widest,),
+                    policy=policy,
+                    lane_capacity=capacity.lanes,
+                    vector_capacity=self.setup.band_count,
+                    active_capacity=capacity.active,
+                )
+            except ValueError:
+                return False
+            required = _density_batch_bytes(plan, grid_size=grid_size)
+            if self.setup.density_symmetry_plan is not None:
+                # Symmetry adds at least one bucket and one result grid of float32 values.
+                required += 8 * grid_size
+            if required > policy.max_transient_bytes:
+                return False
+        return True
 
     def _solve_owned_kpoints(
         self,
