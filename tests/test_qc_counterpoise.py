@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import tracemalloc
 from dataclasses import fields, replace
 from types import SimpleNamespace
 
@@ -13,9 +14,12 @@ from mlx_atomistic.qc import (
     MolecularSystem,
     RKSConfig,
     build_molecular_grid,
+    compute_d3bj_dispersion,
     compute_nuclear_attraction,
     counterpoise,
     load_basis,
+    molecule,
+    resolve_d3bj_params,
     resolve_functional,
     run_ri_rhf,
 )
@@ -42,6 +46,29 @@ def _joined(a, b):
     return MolecularSystem.from_positions(
         a.symbols + b.symbols, positions, charge=a.charge + b.charge
     )
+
+
+def _water_and_hydrogen_fluoride():
+    water = MolecularSystem.from_positions(
+        ["O", "H", "H"], [[0.0, 0.0, 0.0], [-1.107, 1.430, 0.0], [-1.107, -1.430, 0.0]]
+    )
+    return water, MolecularSystem.from_positions(["F", "H"], [[4.1, 0.0, 0.0], [2.367, 0.0, 0.0]])
+
+
+def _replace_scf(monkeypatch, energies):
+    """Replace each SCF by the next energy and return the list of functionals it received."""
+    functionals = []
+
+    def solve(*args, functional, **kwargs):
+        functionals.append(functional)
+        return SimpleNamespace(
+            converged=True,
+            total_energy=energies[(len(functionals) - 1) % len(energies)],
+            ks_model=KSModel(functional),
+        )
+
+    monkeypatch.setattr(counterpoise, "run_rks", solve)
+    return functionals
 
 
 def _record_calls(monkeypatch, name):
@@ -141,6 +168,117 @@ def test_distant_fragments_keep_their_isolated_energies():
 
 
 @pytest.mark.parametrize(
+    ("name", "between", "within"),
+    [
+        ("b3lyp", -0.00100950533704, 2.74093331e-6),
+        ("pbe", -0.00063414832452, 1.71384461e-6),
+        ("blyp", -0.00125753786969, 3.43491522e-6),
+        ("pbe0", -0.00050861671902, 1.32041866e-6),
+    ],
+)
+def test_dispersion_includes_the_changes_within_each_fragment(monkeypatch, name, between, within):
+    # A scalar evaluation outside the package, with the same C6 table, gives the energy of the
+    # pairs between the molecules and the change of the pairs within them. Leaving out the
+    # second part is wrong by more than 1e-6 hartree here.
+    fragments = _water_and_hydrogen_fluoride()
+    grid, exchanged_grid = (
+        build_molecular_grid(_joined(*pair), n_radial=2, angular_degree=3)
+        for pair in (fragments, fragments[::-1])
+    )
+    builds = _record_calls(monkeypatch, "build_ri_integrals")
+    functionals = _replace_scf(monkeypatch, [-176.0, -76.0, -99.75])
+    # The name of a functional is free. Its weights select the damping.
+    spec = replace(resolve_functional(name), name="unnamed")
+    result = compute_counterpoise_interaction(
+        *fragments, "sto-3g", functional=spec, grid=grid, dispersion="d3bj"
+    )
+    assert len(builds) == 1 and functionals == [spec] * 3
+    assert result.interaction_energy == -0.25
+    dispersion = result.dispersion_interaction_energy
+    assert dispersion == pytest.approx(between + within, rel=0, abs=1e-11)
+    assert abs(dispersion - between) > 1e-6
+    assert result.dispersion_corrected_interaction_energy == -0.25 + dispersion
+    assert result.dispersion_params == resolve_d3bj_params(name)
+    assert result.dispersion_c6_table_sha256 == (
+        "ddda8742dfce2e129cc92d3a912428a2d35bcc491786092ee7f693714d8cfd78"
+    )
+
+    monkeypatch.setattr(counterpoise, "build_ri_integrals", lambda *_, **__: builds[0][-1])
+    monkeypatch.setattr(counterpoise, "_fragment_integrals", lambda *_: None)
+    exchanged = compute_counterpoise_interaction(
+        *fragments[::-1], "sto-3g", functional=spec, grid=exchanged_grid, dispersion="d3bj"
+    )
+    assert exchanged.dispersion_interaction_energy == pytest.approx(dispersion, rel=0, abs=1e-16)
+
+
+def test_dispersion_is_off_by_default_and_never_changes_the_electronic_energies(monkeypatch):
+    # Both calls run the actual SCF calculations.
+    fragments = _helium(), _helium_hydride(4.0)
+    grid = build_molecular_grid(_joined(*fragments), n_radial=12, angular_degree=7)
+    inputs = {"basis": "sto-3g", "grid": grid, "config": _COARSE}
+    corrected = compute_counterpoise_interaction(*fragments, **inputs, dispersion="d3bj")
+    for name in ("compute_d3bj_dispersion", "resolve_d3bj_params"):
+        monkeypatch.setattr(counterpoise, name, lambda *_, **__: pytest.fail("D3 was used"))
+    monkeypatch.setattr(counterpoise, "_admission", None)
+    default = compute_counterpoise_interaction(*fragments, **inputs)
+
+    assert default.dispersion_interaction_energy is default.dispersion_params is None
+    assert default.dispersion_c6_table_sha256 is None
+    assert default.dispersion_corrected_interaction_energy is None
+    for name in ("dimer_energy", "fragment_a_energy", "fragment_b_energy", "interaction_energy"):
+        assert getattr(corrected, name) == pytest.approx(getattr(default, name), rel=0, abs=1e-12)
+    assert corrected.ks_model == default.ks_model
+    assert corrected.dispersion_interaction_energy < 0.0
+
+
+def _traced_peak(function):
+    tracemalloc.start()
+    try:
+        function()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_dispersion_forecast_covers_the_dimer_and_the_pair_arrays():
+    # 300 atoms fill one whole D3 tile and start a second one. Larger sizes use the count only.
+    count, symbols = 300, ["H", "C", "N", "O", "S", "H"] * 50
+    positions = np.stack(np.unravel_index(np.arange(count), (7, 7, 7)), axis=1) * 3.0
+    system = MolecularSystem.from_positions(symbols, positions)
+    forecast = counterpoise._d3bj_workspace_bytes
+    evaluation = _traced_peak(lambda: compute_d3bj_dispersion(system, compute_gradient=False))
+    assert 4 << 20 < evaluation < forecast(count, 5)
+
+    construction = _traced_peak(lambda: MolecularSystem.from_positions(symbols, positions))
+    pair_bytes = construction / (count * (count - 1) / 2)
+    assert 80 < pair_bytes < 128
+    for atoms in (1_000, 100_000):
+        assert forecast(atoms, 5) > pair_bytes * atoms * (atoms - 1) / 2
+    assert forecast(count, 36) - forecast(count, 1) == 8 * count * 5 * 35
+
+
+def test_dispersion_memory_refusal_comes_before_the_dimer(monkeypatch):
+    fragments, requests = _water_and_hydrogen_fluoride(), []
+
+    def refuse(**kwargs):
+        requests.append(kwargs)
+        raise MemoryError("refused")
+
+    def fail(*_, **__):
+        pytest.fail("work was started")
+
+    monkeypatch.setattr(counterpoise, "_admission", SimpleNamespace(admit=refuse))
+    monkeypatch.setattr(molecule, "_pairwise_nuclear_repulsion", fail)
+    for name in ("compute_d3bj_dispersion", "build_ri_integrals"):
+        monkeypatch.setattr(counterpoise, name, fail)
+    with pytest.raises(MemoryError, match="refused"):
+        compute_counterpoise_interaction(
+            *fragments, "sto-3g", functional="b3lyp", dispersion="d3bj"
+        )
+    assert requests == [{"additional_bytes": counterpoise._d3bj_workspace_bytes(5, 3)}]
+
+
+@pytest.mark.parametrize(
     ("changes", "message"),
     [
         ({"fragment_a": "He"}, "fragment_a must be a MolecularSystem"),
@@ -151,6 +289,26 @@ def test_distant_fragments_keep_their_isolated_energies():
         ({"config": RKSConfig(backend="ozaki")}, "only on the CPU"),
         ({"config": RKSConfig(backend="mlx_fp32")}, "only on the CPU"),
         ({"config": RKSConfig(grid_backend="mlx_fp32")}, "only on the CPU"),
+        ({"dispersion": "d3"}, "dispersion must be 'd3bj' or None"),
+        ({"dispersion": resolve_d3bj_params("b3lyp")}, "dispersion must be 'd3bj' or None"),
+        ({"dispersion": "d3bj", "functional": "hf"}, "no D3.BJ. parameters match"),
+        ({"dispersion": "d3bj", "functional": "lda"}, "no D3.BJ. parameters match"),
+        ({"dispersion": "d3bj", "functional": "cam-b3lyp"}, "range-separated"),
+        (
+            {
+                "dispersion": "d3bj",
+                "functional": replace(resolve_functional("b3lyp"), hf_exchange_alpha=0.15),
+            },
+            "no D3.BJ. parameters match the weights of functional 'b3lyp'",
+        ),
+        (
+            {
+                "dispersion": "d3bj",
+                "functional": "b3lyp",
+                "fragment_b": MolecularSystem.from_positions(["Rb"], [[0, 0, 6]], charge=1),
+            },
+            "atomic numbers 1..36, got Z=37",
+        ),
         ({"basis": load_basis(_helium(), "sto-3g")}, "does not cover all atoms"),
         ({"grid": "coarse"}, "grid must be a MolecularGrid"),
         ({"grid": build_molecular_grid(_helium(), n_radial=2, angular_degree=3)}, "grid was built"),
