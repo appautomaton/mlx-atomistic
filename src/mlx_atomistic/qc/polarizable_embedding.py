@@ -161,6 +161,19 @@ _THOLE_FT_OVER_V2_COEFFS_F64: tuple[float, ...] = (
 )
 
 
+def _require_input_shape(value: object, shape: tuple[int, ...], name: str) -> None:
+    """Refuse an array of another shape, or a sequence of another length, before a conversion."""
+
+    if hasattr(value, "shape"):
+        known, needed = tuple(value.shape), shape
+    elif isinstance(value, Sequence):
+        known, needed = (len(value),), shape[:1]
+    else:
+        return
+    if known != needed and not (known == (0,) and shape[0] == 0):
+        raise ValueError(f"{name} must have shape {shape}, got {known}")
+
+
 def _horner_f64(v: np.ndarray, coeffs: tuple[float, ...]) -> np.ndarray:
     """Evaluate a float64 power series via Horner's method."""
 
@@ -506,6 +519,55 @@ def _site_model_fingerprint(field: PolarizableSiteField) -> str:
     return hasher.hexdigest()
 
 
+def _solves_directly(n_pol: int, backend: DipoleBackend) -> bool:
+    """Return whether the response matrix is factored instead of applied in tiles."""
+
+    return backend == "cpu" and n_pol <= _DIRECT_SOLVE_MAX_SITES
+
+
+def _pair_tile_bytes(n_sites: int) -> int:
+    """Return the size of one tile, whose arrays hold at most 256 bytes for each pair of sites."""
+
+    return 256 * min(n_sites, int(math.sqrt(_MATVEC_SCRATCH_CAP_BYTES / 256.0))) ** 2
+
+
+def _dipole_response_bytes(n_sites: int, n_pol: int, backend: DipoleBackend) -> int:
+    """Forecast one dipole solve, from the conversion of its field to the returned dipoles.
+
+    The direct route holds the 3 x 3 blocks, the matrix and its factor together,
+    at most 512 bytes for each pair of polarizable sites. The iterative routes hold
+    one tile and the vectors of the stability check, which count even if the row
+    sums already prove stability. The vectors of all other steps stay below 512
+    bytes for each site, and the cast buffers of NumPy below 128 KiB. Metal adds its
+    buffer cache.
+
+    Existing inputs, Python objects and the internal buffers of BLAS, LAPACK and
+    the Metal driver are not included.
+    """
+
+    vectors = 512 * n_sites + (128 << 10)
+    if _solves_directly(n_pol, backend):
+        return vectors + 512 * n_pol**2
+    stability = 24 * n_pol * min(3 * n_pol, _LANCZOS_MAX_STEPS)
+    cache = _POL_METAL_CACHE_LIMIT_BYTES if backend == "mlx_fp32" and n_pol else 0
+    return vectors + stability + _pair_tile_bytes(n_pol) + cache
+
+
+def _coupled_response_bytes(n_sites: int, n_pol: int, n_ao: int, backend: DipoleBackend) -> int:
+    """Forecast what a coupled SCF holds in addition to an ordinary one.
+
+    The field integrals and the site vectors live through the SCF. The setup of the
+    fields ends before the dipole solver starts.
+    """
+
+    reaction_field = 40 * n_ao**2
+    if n_sites == 0:
+        return reaction_field
+    setup = max(_FIELD_INT_SCRATCH_CAP_BYTES, _pair_tile_bytes(n_sites))
+    held = 24 * n_sites * (n_ao**2 + 12)
+    return reaction_field + held + max(setup, _dipole_response_bytes(n_sites, n_pol, backend))
+
+
 def _check_field_integral_budget(n_sites: int, n_ao: int, max_bytes: int) -> None:
     """Admit the full site-resolved tensor before building RI factors or allocating it."""
 
@@ -694,11 +756,21 @@ def compute_permanent_mm_field(field: PolarizableSiteField) -> np.ndarray:
         ValueError: If ``field`` is not a `PolarizableSiteField`, any
             interacting distinct MM sites coincide, or computed fields are
             non-finite.
+        MemoryError: If the shared memory budget has no room for one tile and
+            the fields. The check precedes the first tile.
     """
 
     if not isinstance(field, PolarizableSiteField):
         msg = f"field must be a PolarizableSiteField, got {type(field).__name__}"
         raise ValueError(msg)
+    if field.n_sites > 1:
+        _admission.admit(additional_bytes=32 * field.n_sites + _pair_tile_bytes(field.n_sites))
+    return _permanent_mm_field(field)
+
+
+def _permanent_mm_field(field: PolarizableSiteField) -> np.ndarray:
+    """Sum the permanent fields within memory that the caller already requested."""
+
     n_sites = field.n_sites
     out = np.zeros((n_sites, 3), dtype=np.float64)
     if n_sites <= 1:
@@ -1267,7 +1339,7 @@ class _PolarizableDipoleSolver:
         if self.n_pol == 0:
             return
 
-        if backend == "cpu" and not force_pcg and self.n_pol <= _DIRECT_SOLVE_MAX_SITES:
+        if not force_pcg and _solves_directly(self.n_pol, backend):
             a_mat = _build_dipole_response_matrix(self.pos_pol, self.alpha_pol, self.thole_a)
             try:
                 cho = scipy.linalg.cho_factor(a_mat, lower=True, check_finite=False)
@@ -1530,7 +1602,10 @@ def _solve_induced_dipoles_with_energy(
     max_iter: int = 300,
     backend: DipoleBackend = "cpu",
 ) -> tuple[np.ndarray, float]:
-    """Solve for induced dipoles and variational polarization energy together."""
+    """Solve for induced dipoles and variational polarization energy together.
+
+    The caller already requested ``_dipole_response_bytes``.
+    """
 
     if not isinstance(field, PolarizableSiteField):
         msg = f"field must be a PolarizableSiteField, got {type(field).__name__}"
@@ -1621,8 +1696,20 @@ def solve_induced_dipoles(
             catastrophe).
         RuntimeError: If ``backend="mlx_fp32"`` is requested without Metal GPU
             support, or if iterative CG does not converge within ``max_iter``.
+        MemoryError: If the shared memory budget has no room for the chosen
+            solver. The one check precedes the conversion of the field.
     """
 
+    if not isinstance(field, PolarizableSiteField):
+        msg = f"field must be a PolarizableSiteField, got {type(field).__name__}"
+        raise ValueError(msg)
+    n_sites = field.n_sites
+    _require_input_shape(external_field_at_sites, (n_sites, 3), "external_field_at_sites")
+    chosen = _validate_dipole_backend(backend)
+    if n_sites:
+        _admission.admit(
+            additional_bytes=_dipole_response_bytes(n_sites, field.n_polarizable, chosen)
+        )
     mu_full, _ = _solve_induced_dipoles_with_energy(
         field,
         external_field_at_sites,
@@ -1837,7 +1924,9 @@ def run_polarizable_ri_rhf(
         RuntimeError: If a requested Metal backend is unavailable or iterative
             dipole solves fail to converge.
         MemoryError: If the field tensor exceeds ``max_field_integral_bytes``.
-            The check precedes the RI integral build.
+            This check precedes the RI integral build. Also if the shared memory
+            budget has no room for the RI integrals, or afterwards for the SCF
+            arrays together with the field tensor and the dipole solver.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -1871,6 +1960,7 @@ def run_polarizable_ri_rhf(
     if external_field_at_sites is None:
         e_ext = np.zeros((n_sites, 3), dtype=np.float64)
     else:
+        _require_input_shape(external_field_at_sites, (n_sites, 3), "external_field_at_sites")
         e_ext = _as_real_f64_copy(external_field_at_sites, "external_field_at_sites")
         if e_ext.shape != (n_sites, 3) or not np.all(np.isfinite(e_ext)):
             msg = (
@@ -1899,6 +1989,9 @@ def run_polarizable_ri_rhf(
     _memory.admit_scf(
         integrals, channels=1, history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=n_occ if initial_density is None else n_ao,
+        response_bytes=_coupled_response_bytes(
+            n_sites, polarizable_field.n_polarizable, n_ao, dip_backend
+        ),
     )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
@@ -1945,7 +2038,7 @@ def run_polarizable_ri_rhf(
     )
     field_ints_flat = field_ints.reshape(n_sites * 3, n_ao * n_ao)
     e_nuc_sites = _compute_nuclear_field_at_sites(system, polarizable_field.positions_bohr)
-    e_perm_sites = compute_permanent_mm_field(polarizable_field)
+    e_perm_sites = _permanent_mm_field(polarizable_field)
     e_non_elec = e_perm_sites + e_nuc_sites + e_ext
 
     pol_idx = np.flatnonzero(polarizable_field.polarizabilities_bohr3 > 0.0)
@@ -2263,6 +2356,9 @@ def compute_state_specific_polarization_shift(
             occurs.
         RuntimeError: If a requested Metal backend is unavailable or iterative
             CG fails to converge.
+        MemoryError: If the shared memory budget has no room for the density
+            and the dipole solve. The one check precedes the conversion of the
+            density.
     """
 
     if not isinstance(polarizable_rhf_result, PolarizableRHFResult):
@@ -2279,7 +2375,13 @@ def compute_state_specific_polarization_shift(
         else _validate_dipole_backend(backend)
     )
 
+    field = polarizable_rhf_result.polarizable_field
     n_ao = int(polarizable_rhf_result.rhf.overlap_matrix.shape[0])
+    _require_input_shape(delta_density_ao, (n_ao, n_ao), "delta_density_ao")
+    _admission.admit(
+        additional_bytes=40 * n_ao**2
+        + _dipole_response_bytes(field.n_sites, field.n_polarizable, dip_backend)
+    )
     d_raw = _as_real_f64_contiguous(delta_density_ao, "delta_density_ao")
     if d_raw.shape != (n_ao, n_ao):
         msg = f"delta_density_ao must have shape {(n_ao, n_ao)}, got {d_raw.shape}"
@@ -2296,7 +2398,6 @@ def compute_state_specific_polarization_shift(
         raise ValueError(msg)
     d_sym = 0.5 * d_raw + 0.5 * d_raw.T
 
-    field = polarizable_rhf_result.polarizable_field
     if field.n_sites == 0 or field.n_polarizable == 0:
         return 0.0
 
