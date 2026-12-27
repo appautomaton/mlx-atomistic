@@ -14,6 +14,7 @@ from mlx_atomistic.qc._ccsd_triples import (
     _triples_workspace_bytes,
     compute_triples_from_mo,
 )
+from mlx_atomistic.qc._validation import validate_scf_identity, validate_scf_integrals_pair
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
@@ -539,6 +540,24 @@ def _validate_rhf_and_resolve_b(
     )
 
 
+def _require_same_reference(
+    rhf: RHFResult, integrals: RIIntegrals | None, system: MolecularSystem | None
+) -> None:
+    """Require the RHF state, integrals and system to describe one molecule, as in RI-MP2."""
+
+    if integrals is not None:
+        validate_scf_integrals_pair(
+            rhf,
+            integrals,
+            system=system,
+            check_embedding=False,
+            check_aux_basis=False,
+            context="rhf",
+        )
+    elif system is not None:
+        validate_scf_identity(rhf, system=system, check_embedding=False, context="rhf")
+
+
 def _half_transform_block_size(n_aux: int, n_ao: int, n_act: int) -> int:
     bytes_per_p = max(1, 8 * (n_ao * n_act + n_act**2))
     return max(1, min(n_aux, _CCSD_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
@@ -964,14 +983,18 @@ def run_riccsd(
     both canonical and non-canonical or split-auxiliary references are handled
     exactly without ever allocating a four-index ``(vv|vv)`` tensor.
 
+    The ``rhf`` of a `PolarizableRHFResult` is accepted. Its induced dipoles then
+    stay as the RHF density made them, so their response to correlation is left out.
+
     Args:
         rhf: Converged closed-shell `RHFResult`.
         integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
-            or ``b_tensor``.
+            or ``b_tensor``. They must belong to the same molecule, basis, and point
+            charges as ``rhf``.
         b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
             overriding ``integrals``.
         system: Optional `MolecularSystem` required when
-            ``config.frozen_core=True``.
+            ``config.frozen_core=True``. It must be the molecule of ``rhf``.
         config: Optional `RICCSDConfig`. Uses default tolerances and
             ``include_triples=False`` when omitted.
 
@@ -980,9 +1003,10 @@ def run_riccsd(
         T1 diagnostic, and optional perturbative triples correction.
 
     Raises:
-        ValueError: If RHF is unconverged, orbital counts or matrices are
-            invalid, frozen-core settings are inconsistent, HOMO-LUMO gaps are
-            non-positive, or amplitudes diverge to non-finite values.
+        ValueError: If RHF is unconverged or does not match ``integrals`` or
+            ``system``, orbital counts or matrices are invalid, frozen-core settings
+            are inconsistent, HOMO-LUMO gaps are non-positive, or amplitudes diverge
+            to non-finite values.
     """
 
     cfg = RICCSDConfig() if config is None else config
@@ -1015,6 +1039,7 @@ def run_riccsd(
                 f"2 * rhf.n_occ ({2 * n_occ})"
             )
             raise ValueError(msg)
+    _require_same_reference(rhf, integrals, system)
 
     if cfg.frozen_core:
         if system is None:
@@ -1252,8 +1277,8 @@ def compute_riccsd_triples(
             or ``b_tensor``.
         b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
             overriding ``integrals``.
-        system: Optional `MolecularSystem` validated for closed-shell spin and
-            electron count when provided.
+        system: Optional `MolecularSystem` that must be the closed-shell molecule
+            of ``rhf_result``.
         allow_unconverged: If ``True``, permit evaluating ``E_(T)`` on an
             unconverged `RICCSDResult` for diagnostics. Defaults to ``False``.
 
@@ -1261,9 +1286,10 @@ def compute_riccsd_triples(
         Perturbative triples correction ``E_(T)`` in Hartree.
 
     Raises:
-        ValueError: If inputs have mismatched orbital dimensions, unconverged
-            RHF or CCSD (unless ``allow_unconverged=True``), open-shell
-            ``system.spin != 0``, asymmetric ``t2``, or non-positive orbital gaps.
+        ValueError: If ``integrals`` or ``system`` do not match ``rhf_result``, or
+            if inputs have mismatched orbital dimensions, unconverged RHF or CCSD
+            (unless ``allow_unconverged=True``), open-shell ``system.spin != 0``,
+            asymmetric ``t2``, or non-positive orbital gaps.
     """
 
     if not isinstance(ccsd_result, RICCSDResult):
@@ -1299,6 +1325,7 @@ def compute_riccsd_triples(
                 f"2 * rhf_result.n_occ ({2 * n_occ})"
             )
             raise ValueError(msg)
+    _require_same_reference(rhf_result, integrals, system)
 
     n_frozen = ccsd_result.n_frozen
     n_occ_active = ccsd_result.n_occ_active

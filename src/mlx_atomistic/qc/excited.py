@@ -36,6 +36,10 @@ from mlx_atomistic.qc._gto_kernels import (
     _transform_2d_block,
 )
 from mlx_atomistic.qc._spherical import cart_exponents
+from mlx_atomistic.qc._supplied_results import (
+    _AMPLITUDE_ORTHONORMALITY_TOL,
+    _SUPPLIED_ROOT_RESIDUAL_RANGE,
+)
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
@@ -2414,6 +2418,62 @@ def _solve_closed_shell_cis_from_blocks(
     return evals, amplitudes, converged, iters
 
 
+def _require_supplied_cis_roots(
+    amplitudes: np.ndarray,
+    energies: np.ndarray,
+    scf_blocks: tuple[
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    ],
+    *,
+    is_singlet: bool,
+    is_fp32: bool,
+) -> None:
+    """Require supplied CIS roots to be eigenpairs for the current orbitals and integrals.
+
+    Amplitudes refer to the signs and the order of the orbitals they were solved with. Another
+    SCF run can return the same energy with other orbital signs, so the ground energy, the
+    shapes and the orthonormality do not show the mismatch. The residual does.
+
+    Every root is checked on its own. Degenerate roots are valid, and a rotation among them
+    leaves their residuals unchanged.
+    """
+
+    _, _, eps_act, eps_vir, b_oo, b_ov, b_vv = scf_blocks
+    n_roots = int(energies.shape[0])
+    vecs = amplitudes.reshape(n_roots, -1)
+    ortho_err = float(np.max(np.abs(vecs @ vecs.T - np.eye(n_roots))))
+    if not ortho_err <= _AMPLITUDE_ORTHONORMALITY_TOL:
+        msg = (
+            f"cis_result.amplitudes must be orthonormal (max error {ortho_err:.3e}). Pass the "
+            "result as returned by run_ri_cis, or omit cis_result"
+        )
+        raise ValueError(msg)
+
+    # One exchange intermediate and its product with the virtual block.
+    _admission.admit(additional_bytes=2 * b_ov.nbytes)
+    eps_diff = eps_vir[None, :] - eps_act[:, None]
+    tol = _SUPPLIED_ROOT_RESIDUAL_RANGE[is_fp32][0]
+    for root, omega in enumerate(energies):
+        # Metal returns FP32 blocks. A float64 vector would copy all of them to float64.
+        sigma = _cis_matvec_closed_shell(
+            vecs[root].astype(b_vv.dtype, copy=False),
+            eps_diff,
+            b_oo,
+            b_ov,
+            b_vv,
+            is_singlet=is_singlet,
+        )
+        residual = float(np.linalg.norm(sigma - float(omega) * vecs[root]))
+        if not residual <= tol:
+            msg = (
+                f"cis_result root {root + 1} is not an eigenpair for the supplied RHF orbitals "
+                f"and integrals (residual {residual:.3e} Ha > {tol:.1e} Ha). Its orbitals can "
+                "have other signs or another order. Omit cis_result, or solve run_ri_cis again "
+                "with this RHF result, these integrals and a tight tol"
+            )
+            raise ValueError(msg)
+
+
 def run_ri_cis(
     rhf: RHFResult | MolecularSystem | None = None,
     integrals: RIIntegrals | str | BasisSet | None = None,
@@ -3147,7 +3207,10 @@ def run_ri_cis_d(
             ``"singlet"``.
         n_frozen: Number of frozen occupied spatial orbitals. Defaults to ``0``.
         cis_result: Optional precomputed `CISResult` matching ``spin_state`` and
-            ``n_frozen``. Computed automatically when omitted.
+            ``n_frozen``. It must come from the same RHF result and integrals. The
+            requested roots are refused if they are not eigenpairs for these, for
+            example after another SCF run with other orbital signs. Computed
+            automatically when omitted.
         basis: Optional orbital `BasisSet` (or basis name with ``system``) for
             electric dipole moments and oscillator strengths.
         dipole_ao: Optional AO electric dipole tensor ``(3, n_ao, n_ao)``.
@@ -3287,6 +3350,24 @@ def run_ri_cis_d(
             raise ValueError(msg)
         e_cis = np.ascontiguousarray(cis_result.excitation_energies[:n_req], dtype=np.float64)
         amps = np.ascontiguousarray(cis_result.amplitudes[:n_req], dtype=np.float64)
+        # The doubles context below uses the same blocks, so this adds no transformation.
+        precomputed_scf_blocks = _closed_shell_cis_blocks(
+            rhf_res,
+            ri_ints.b_tensor,
+            n_frz,
+            backend=resolved_backend,
+        )
+        _require_supplied_cis_roots(
+            amps,
+            e_cis,
+            precomputed_scf_blocks,
+            is_singlet=spin_norm == "singlet",
+            is_fp32=(
+                cis_result.backend_used != "cpu"
+                or cis_result.eri_precision == "fp32"
+                or resolved_backend == "metal"
+            ),
+        )
         cis_converged = cis_result.converged
         cis_iters = cis_result.iterations
         cis_tdips = cis_result.transition_dipoles
