@@ -6,6 +6,7 @@ import hashlib
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
+from math import isfinite
 from typing import Any
 
 import mlx.core as mx
@@ -141,6 +142,17 @@ def _digest_value(digest: Any, value: Any) -> None:
     digest.update(canonical_json_bytes(["obj", type(value).__qualname__]))
 
 
+def _session_masses(masses: Any | None, n_atoms: int) -> mx.array:
+    """Return the masses of a session. They never change, so one check at setup is enough."""
+
+    if masses is None:
+        return as_mx_array([1.0] * n_atoms)
+    values = as_mx_array(masses)
+    if not bool(mx.all(mx.isfinite(values))):
+        raise ValueError("masses must be finite")
+    return values
+
+
 def _session_boundary_identity(checkpoint: SimulationCheckpoint) -> str:
     """Bind restart arrays, control state and physical identities to one boundary."""
     digest = hashlib.sha256(b"mlx-atomistic.session-boundary.v1")
@@ -151,6 +163,16 @@ def _session_boundary_identity(checkpoint: SimulationCheckpoint) -> str:
             if fld.name == "metadata"
             else getattr(checkpoint, fld.name)
         )
+        if fld.name == "barostat" and value.get("proposal_history"):
+            # A rejected proposal can record an infinite energy, which strict JSON cannot hold.
+            history = [
+                {
+                    key: repr(item) if isinstance(item, float) and not isfinite(item) else item
+                    for key, item in record.items()
+                }
+                for record in value["proposal_history"]
+            ]
+            value = {**value, "proposal_history": history}
         _digest_value(digest, value)
     return digest.hexdigest()
 
@@ -309,11 +331,7 @@ class NVTHotCarry:
 
         pos_mx = as_mx_array(positions)
         vel_mx = as_mx_array(velocities)
-        mass_mx = (
-            as_mx_array([1.0] * int(pos_mx.shape[0]))
-            if masses is None
-            else as_mx_array(masses)
-        )
+        mass_mx = _session_masses(masses, int(pos_mx.shape[0]))
         active_thermostat = LangevinThermostat() if thermostat is None else thermostat
         terms = _normalize_force_terms(force_terms)
         if cell is not None:
@@ -601,7 +619,7 @@ class NVTHotCarry:
             segment_carry=self.segment_carry,
         )
 
-        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state)
         self.state = result.final_state
         if isinstance(self.thermostat, LangevinThermostat):
             offset = result.thermostat_metadata.get("rng_step_offset")
@@ -1328,11 +1346,7 @@ class NPTHotCarry:
             raise ValueError(msg)
         pos_mx = as_mx_array(positions)
         vel_mx = as_mx_array(velocities)
-        mass_mx = (
-            as_mx_array([1.0] * int(pos_mx.shape[0]))
-            if masses is None
-            else as_mx_array(masses)
-        )
+        mass_mx = _session_masses(masses, int(pos_mx.shape[0]))
         active_thermostat = LangevinThermostat() if thermostat is None else thermostat
         active_barostat = (
             MonteCarloBarostat(temperature=active_thermostat.temperature)
@@ -1893,7 +1907,7 @@ class NPTHotCarry:
             segment_carry=self.segment_carry,
         )
 
-        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state)
         self.state = result.final_state
         self.cell = result.final_cell
         self.force_terms = result.final_force_terms
@@ -2118,11 +2132,7 @@ class SteeredHotCarry:
             raise ValueError(msg)
         pos_mx = as_mx_array(positions)
         vel_mx = as_mx_array(velocities)
-        mass_mx = (
-            as_mx_array([1.0] * int(pos_mx.shape[0]))
-            if masses is None
-            else as_mx_array(masses)
-        )
+        mass_mx = _session_masses(masses, int(pos_mx.shape[0]))
         active_thermostat = LangevinThermostat() if thermostat is None else thermostat
         if not isinstance(active_thermostat, LangevinThermostat):
             msg = "steered NVT requires a LangevinThermostat"
@@ -2550,7 +2560,7 @@ class SteeredHotCarry:
             segment_carry=self.segment_carry,
         )
 
-        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state.step)
+        _require_finite_boundary(self.segment_carry.boundary_finite, result.final_state)
         self.state = result.final_state
         if self.segment_carry.rng_step_offset is not None:
             self.thermostat = replace(

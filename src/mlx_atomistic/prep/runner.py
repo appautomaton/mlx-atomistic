@@ -2228,8 +2228,8 @@ def run_mlx(
             )
         final_state = getattr(result, "final_state", None)
         if final_state is not None:
-            carried = (result.final_cell.matrix,) if use_npt else ()
-            _require_finite_boundary(_finite_boundary(final_state, *carried), final_state.step)
+            carried = (final_state.masses, *((result.final_cell.matrix,) if use_npt else ()))
+            _require_finite_boundary(_finite_boundary(final_state, *carried), final_state)
     elapsed_wall_seconds = time.perf_counter() - run_started
     if use_npt:
         force_terms = result.final_force_terms

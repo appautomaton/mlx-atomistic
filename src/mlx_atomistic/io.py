@@ -155,8 +155,13 @@ class SimulationCheckpoint:
 
         Returns:
             A `SimulationState` with MLX-backed arrays.
+
+        Raises:
+            ValueError: If a restart value is not finite. The checkpoint fields
+                stay readable for inspection.
         """
 
+        _require_finite_checkpoint(self)
         return SimulationState(
             positions=as_mx_array(self.positions),
             velocities=as_mx_array(self.velocities),
@@ -176,17 +181,29 @@ class SimulationCheckpoint:
 def _require_finite_checkpoint(
     checkpoint: SimulationCheckpoint, *, label: str = "checkpoint"
 ) -> None:
-    """Refuse nonfinite arrays and control values, which cannot continue a run."""
+    """Refuse nonfinite arrays and control values, which cannot continue a run.
 
-    names = ("positions", "velocities", "forces", "masses", "cell", "neighbor_reference_positions")
-    for name in names:
+    The history of volume proposals is an observation. A rejected proposal can hold an
+    infinite energy there.
+    """
+
+    names = ("positions", "velocities", "forces", "masses", "time", "cell")
+    for name in (*names, "neighbor_reference_positions"):
         values = getattr(checkpoint, name)
         if values is not None and not np.isfinite(values).all():
             raise ValueError(f"{label} {name} must be finite")
-    for section in ("thermostat", "steering"):
+    for section in ("thermostat", "barostat", "steering"):
         for name, value in getattr(checkpoint, section).items():
-            if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+            if name != "proposal_history" and not _control_is_finite(value):
                 raise ValueError(f"{label} {section} {name} must be finite")
+
+
+def _control_is_finite(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(map(_control_is_finite, value.values()))
+    if isinstance(value, (list, tuple)):
+        return all(map(_control_is_finite, value))
+    return not isinstance(value, (float, np.floating)) or math.isfinite(value)
 
 
 def _hmr_state_from_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -621,8 +638,8 @@ def save_simulation_checkpoint(
             previous target, protocol time). Defaults to ``None``.
 
     Raises:
-        ValueError: If the state, cell or a thermostat or steering value is not
-            finite. Nothing is written.
+        ValueError: If the state, cell or a thermostat, barostat or steering
+            control value is not finite. Nothing is written.
     """
 
     materialization_start = perf_counter()

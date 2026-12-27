@@ -2248,12 +2248,12 @@ def _finite_boundary(state: SimulationState, *carried: mx.array) -> mx.array:
     return finite
 
 
-def _require_finite_boundary(finite: mx.array, step: int) -> None:
+def _require_finite_boundary(finite: mx.array, state: SimulationState) -> None:
     """Refuse to commit a state that has diverged. Nonfinite energies alone are allowed."""
 
-    if not bool(finite):
+    if not (bool(finite) and np.isfinite(state.time)):
         msg = (
-            f"the simulation state is not finite at step {step}, so this advance is not "
+            f"the simulation state is not finite at step {state.step}, so this advance is not "
             "committed. Restore a checkpoint taken before it, then minimize the structure "
             "or reduce the time step"
         )
@@ -5539,7 +5539,8 @@ def _simulate_nvt(
     if segment_carry is not None:
         # Nonempty runs already evaluate these at the final step or compiled block.
         if config.steps == 0:
-            segment_carry.boundary_finite = _finite_boundary(state)
+            chain = () if nh_chain_position is None else (nh_chain_position, nh_chain_velocity)
+            segment_carry.boundary_finite = _finite_boundary(state, *chain)
             mx.eval(segment_carry.boundary_finite, *(() if key is None else (key,)))
         segment_carry.prng_key = key
         segment_carry.rng_step_offset = (
