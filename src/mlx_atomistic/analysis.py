@@ -5,12 +5,16 @@ too skewed to find them in float64 raise a ``ValueError``.
 
 With three frames, an all-positive right-handed 3×3 matrix is ambiguous.
 Pass a `Cell` for a static box or three `Cell` objects for changing lengths.
+
+Alignment, RMSD, RMSF and radius of gyration use float64 on the CPU.
+They validate all coordinates and gather selected NumPy coordinates in
+bounded frame blocks. Only `kabsch_align` returns a full aligned trajectory.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil, sqrt
@@ -767,7 +771,7 @@ def wrap_molecules_to_box(
 def _resolve_atom_indices(atom_indices: Any, n_atoms: int) -> np.ndarray:
     if atom_indices is None:
         return np.arange(n_atoms, dtype=np.int64)
-    idx = _normalize_atom_selectors(
+    return _normalize_atom_selectors(
         atom_indices,
         width=1,
         n_atoms=n_atoms,
@@ -775,25 +779,34 @@ def _resolve_atom_indices(atom_indices: Any, n_atoms: int) -> np.ndarray:
         shape_label="n_selected",
         item_label="selected",
     )[:, 0]
-    if not idx.size:
-        raise ValueError("atom_indices must be a non-empty 1D sequence of atom indices")
-    return idx
 
 
 def _resolve_weights(weights: Any, *, n_atoms: int, selected_indices: np.ndarray) -> np.ndarray:
     """Normalize in the selected order without overflowing a sum of large masses."""
-    n_selected = selected_indices.size
     if weights is None:
-        return np.full(n_selected, 1.0 / n_selected)
-    if _is_plain_sequence(weights) and any(
-        isinstance(item, (bool, np.bool_)) for item in weights
-    ):
+        return np.full(selected_indices.size, 1.0 / selected_indices.size)
+    if _is_plain_sequence(weights):
+        arr = np.empty(len(weights), dtype=np.float64)
+        for i in range(len(weights)):
+            value = weights[i]
+            if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError("weights must be real numbers")
+            try:
+                arr[i] = value
+            except OverflowError:
+                raise ValueError("weights must fit in float64") from None
+    else:
+        if isinstance(weights, mx.array) and weights.dtype == mx.bfloat16:
+            weights = weights.astype(mx.float32)
+        arr = np.asarray(weights)
+    if arr.dtype.kind not in "iuf":
         raise ValueError("weights must be real numbers")
-    arr = np.asarray(weights)
-    if arr.ndim != 1 or arr.size not in (n_atoms, n_selected):
-        raise ValueError(f"weights must be a 1D array of length {n_selected} or {n_atoms}")
-    if arr.dtype.kind not in "iuf" or not np.isfinite(arr).all() or np.any(arr < 0):
-        raise ValueError("weights must be finite and non-negative")
+    for start in range(0, len(arr), _GEOMETRY_FINITE_BLOCK_ELEMS):
+        piece = arr[start : start + _GEOMETRY_FINITE_BLOCK_ELEMS]
+        if not np.isfinite(piece).all() or np.any(piece < 0):
+            raise ValueError("weights must be finite and non-negative")
     selected = arr[selected_indices] if arr.size == n_atoms else arr
     values = np.array(selected, dtype=np.float64, copy=True)
     largest = float(np.max(values))
@@ -804,15 +817,96 @@ def _resolve_weights(weights: Any, *, n_atoms: int, selected_indices: np.ndarray
     return values
 
 
-def _select_reference(reference: Any, n_atoms: int, idx: np.ndarray) -> np.ndarray:
-    ref = np.asarray(reference, dtype=np.float64)
-    if ref.ndim != 2 or ref.shape[1] != 3 or not np.isfinite(ref).all():
-        raise ValueError("reference must be a finite 2D array with shape (n_ref, 3)")
-    if len(ref) == n_atoms:
-        return ref[idx]
-    if len(ref) != idx.size:
-        raise ValueError(f"reference atom count {len(ref)} does not match positions ({n_atoms})")
-    return ref
+@dataclass(frozen=True, slots=True)
+class _StructureInputs:
+    positions: np.ndarray
+    indices: np.ndarray
+    weights: np.ndarray
+    reference: np.ndarray | None
+    single: bool
+    block_size: int
+
+    def blocks(self) -> Iterator[tuple[slice, np.ndarray]]:
+        for start in range(0, len(self.positions), self.block_size):
+            span = slice(start, start + self.block_size)
+            yield span, np.asarray(self.positions[span, self.indices], dtype=np.float64)
+
+
+def _prepare_structures(
+    positions: Any,
+    atom_indices: Any,
+    *,
+    operation: Literal["kabsch", "rmsd", "rmsf", "rg"],
+    align: bool,
+    reference: Any = None,
+    weights: Any = None,
+) -> _StructureInputs:
+    """Inspect shapes and admit all retained arrays and one block of working storage."""
+    frames, atoms, single, staging, integer = _inspect_geometry_positions(positions)
+    if not atoms:
+        raise ValueError("positions must contain at least one atom")
+    if operation == "rmsf" and (single or not frames):
+        raise ValueError("compute_rmsf requires nonempty positions of shape (n_frames, n_atoms, 3)")
+    count = atoms
+    if atom_indices is not None:
+        count = _peek_selector_count(
+            atom_indices, width=1, name="atom_indices", shape_label="n_selected"
+        )
+    if not count:
+        raise ValueError("atom_indices must be non-empty")
+    staging += _geometry_validation_bytes(frames, atoms, integer, None)
+    if reference is None and operation in ("kabsch", "rmsd"):
+        raise ValueError("reference must be a 2D array of coordinates")
+    if reference is not None:
+        _, n_ref, ref_single, ref_bytes, ref_integer = _inspect_geometry_positions(reference)
+        if not ref_single or n_ref not in (atoms, count):
+            raise ValueError("reference must have one row per atom or per selected atom")
+        staging += ref_bytes + _geometry_validation_bytes(1, n_ref, ref_integer, None)
+    if weights is not None:
+        if isinstance(weights, (np.ndarray, mx.array)):
+            shape = weights.shape
+        elif _is_plain_sequence(weights):
+            shape = (len(weights),)
+        else:
+            raise ValueError("weights must be a 1D array or sequence")
+        if shape not in ((atoms,), (count,)):
+            raise ValueError(f"weights must be a 1D array of length {count} or {atoms}")
+        if not isinstance(weights, np.ndarray):
+            staging += 8 * shape[0]
+
+    # Retain indices, weights, selected reference and RMSF means. Frame scratch
+    # includes selected coordinates, centered copies, residuals and batched 3x3 SVD.
+    retained = (192 if operation == "rmsf" else 96) * count
+    per_frame = 144 * count + 1024 if align else 96 * count + 128
+    outputs = 8 * (count if operation == "rmsf" else frames)
+    if operation == "kabsch":
+        outputs += frames * (24 * atoms + 96)
+        per_frame += 24 * atoms
+    block_size = max(1, min(frames, _GEOMETRY_SCRATCH_CAP_BYTES // per_frame))
+    # Allow fixed space for NumPy's strided buffers and LAPACK scratch.
+    scratch = min(frames, block_size) * per_frame + (128 << 10)
+    _admission.admit(additional_bytes=staging + retained + outputs + scratch)
+
+    raw, _ = _materialize_geometry_positions(
+        positions, n_frames=frames, n_atoms=atoms, is_single=single
+    )
+    _validate_positions_finite_bounded(raw)
+    idx = _resolve_atom_indices(atom_indices, atoms)
+    norm_w = _resolve_weights(weights, n_atoms=atoms, selected_indices=idx)
+    target = None
+    if reference is not None:
+        ref, _ = _materialize_geometry_positions(
+            reference, n_frames=1, n_atoms=n_ref, is_single=True
+        )
+        _validate_positions_finite_bounded(ref)
+        target = np.asarray(ref[0, idx] if n_ref == atoms else ref[0], dtype=np.float64)
+    # Zero-weight sites must not set the scale of either centered structure.
+    if weights is not None and np.any(norm_w == 0):
+        keep = norm_w > 0
+        idx, norm_w = idx[keep], norm_w[keep]
+        if target is not None:
+            target = target[keep]
+    return _StructureInputs(raw, idx, norm_w, target, single, block_size)
 
 
 def _centered(
@@ -823,8 +917,6 @@ def _centered(
     local = points - origin[..., None, :]
     offset = np.einsum("...ki,k->...i", local, weights)
     local -= offset[..., None, :]
-    # Ignored sites must not set the covariance scale.
-    local[..., weights == 0, :] = 0.0
     return local, origin, offset
 
 
@@ -858,6 +950,25 @@ def _weighted_rms(vectors: np.ndarray, weights: np.ndarray) -> np.ndarray:
     return np.hypot.reduce(lengths * np.sqrt(weights), axis=-1)
 
 
+def _fit_block(
+    points: np.ndarray, target: np.ndarray, weights: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return centered residuals and the transform onto a centered target."""
+    centered, origin, offset = _centered(points, weights)
+    rotation = _kabsch_rotation(centered, target, weights)
+    residual = centered @ rotation.swapaxes(-1, -2)
+    residual -= target
+    return residual, rotation, origin, offset
+
+
+def _residual_blocks(
+    inputs: _StructureInputs, target: np.ndarray, align: bool
+) -> Iterator[tuple[slice, np.ndarray]]:
+    for span, points in inputs.blocks():
+        residuals = _fit_block(points, target, inputs.weights)[0] if align else points - target
+        yield span, residuals
+
+
 def kabsch_align(
     mobile: Any,
     reference: Any,
@@ -884,7 +995,7 @@ def kabsch_align(
             ``(len(atom_indices), 3)`` when ``atom_indices`` is provided.
         weights: Optional non-negative alignment weights with length
             ``len(atom_indices)`` or ``n_atoms``. Defaults to uniform weights.
-        atom_indices: Optional 1D sequence of atom indices used to fit the
+        atom_indices: Optional nonempty 1D sequence of integer indices used to fit the
             rigid-body transform and evaluate the RMSD. The fitted transform is
             still applied to all ``n_atoms`` atoms in ``mobile``. Defaults to
             ``None`` (all atoms).
@@ -900,32 +1011,33 @@ def kabsch_align(
 
     Raises:
         ValueError: If coordinate shapes, indices, or weights are invalid.
+        MemoryError: If the shared budget refuses the output or fit workspace.
     """
 
-    mob_3d, is_single = _normalize_positions(mobile)
-    n_frames, n_atoms, _ = mob_3d.shape
-    if n_atoms == 0:
-        msg = "kabsch_align requires at least one atom"
-        raise ValueError(msg)
-    idx = _resolve_atom_indices(atom_indices, n_atoms)
-
-    ref_sel = _select_reference(reference, n_atoms, idx)
-    norm_w = _resolve_weights(weights, n_atoms=n_atoms, selected_indices=idx)
-    target, ref_origin, ref_offset = _centered(ref_sel, norm_w)
-    centered, origin, offset = _centered(mob_3d[:, idx], norm_w)
-    rotations = _kabsch_rotation(centered, target, norm_w)
-    residual = centered @ rotations.swapaxes(-1, -2) - target
-    rmsds = _weighted_rms(residual, norm_w)
-
-    translations = ref_origin - np.einsum("ti,tji->tj", origin, rotations)
-    translations += ref_offset - np.einsum("ti,tji->tj", offset, rotations)
-    local = mob_3d - origin[:, None, :]
-    local -= offset[:, None, :]
-    aligned = local @ rotations.swapaxes(-1, -2)
-    aligned += ref_offset
-    aligned += ref_origin
-
-    if is_single:
+    data = _prepare_structures(
+        mobile, atom_indices, operation="kabsch", align=True, reference=reference, weights=weights
+    )
+    assert data.reference is not None
+    target, ref_origin, ref_offset = _centered(data.reference, data.weights)
+    n_frames = len(data.positions)
+    aligned = np.empty(data.positions.shape, dtype=np.float64)
+    rmsds = np.empty(n_frames)
+    rotations = np.empty((n_frames, 3, 3))
+    translations = np.empty((n_frames, 3))
+    for span, selected in data.blocks():
+        residual, rotation, origin, offset = _fit_block(selected, target, data.weights)
+        rmsds[span] = _weighted_rms(residual, data.weights)
+        rotations[span] = rotation
+        translations[span] = ref_origin - np.einsum("ti,tji->tj", origin, rotation)
+        translations[span] += ref_offset - np.einsum("ti,tji->tj", offset, rotation)
+        local = np.array(data.positions[span], dtype=np.float64, copy=True)
+        local -= origin[:, None, :]
+        local -= offset[:, None, :]
+        np.matmul(local, rotation.swapaxes(-1, -2), out=aligned[span])
+        aligned[span] += ref_offset
+        aligned[span] += ref_origin
+        del local
+    if data.single:
         return aligned[0], float(rmsds[0]), rotations[0], translations[0]
     return aligned, rmsds, rotations, translations
 
@@ -945,7 +1057,7 @@ def compute_rmsd(
             ``(n_frames, n_atoms, 3)``.
         reference: Reference coordinates with shape ``(n_atoms, 3)``, or
             ``(len(atom_indices), 3)`` when ``atom_indices`` is provided.
-        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+        atom_indices: Optional nonempty 1D sequence of integer indices. Defaults to ``None``.
         align: When ``True``, perform optimal Kabsch rigid-body alignment before
             computing RMSD. When ``False``, compute RMSD directly without
             superposition. Defaults to ``True``.
@@ -958,28 +1070,18 @@ def compute_rmsd(
 
     Raises:
         ValueError: If coordinate shapes, indices, or weights are invalid.
+        MemoryError: If the shared budget refuses the output or fit workspace.
     """
 
-    if align:
-        _, rmsd, _, _ = kabsch_align(
-            positions,
-            reference,
-            weights=weights,
-            atom_indices=atom_indices,
-        )
-        return rmsd
-
-    pos_3d, is_single = _normalize_positions(positions)
-    n_atoms = pos_3d.shape[1]
-    if n_atoms == 0:
-        msg = "compute_rmsd requires at least one atom"
-        raise ValueError(msg)
-    idx = _resolve_atom_indices(atom_indices, n_atoms)
-
-    ref_sel = _select_reference(reference, n_atoms, idx)
-    norm_w = _resolve_weights(weights, n_atoms=n_atoms, selected_indices=idx)
-    rmsds = _weighted_rms(pos_3d[:, idx] - ref_sel, norm_w)
-    return float(rmsds[0]) if is_single else rmsds
+    data = _prepare_structures(
+        positions, atom_indices, operation="rmsd", align=align, reference=reference, weights=weights
+    )
+    assert data.reference is not None
+    target = _centered(data.reference, data.weights)[0] if align else data.reference
+    rmsds = np.empty(len(data.positions))
+    for span, diff in _residual_blocks(data, target, align):
+        rmsds[span] = _weighted_rms(diff, data.weights)
+    return float(rmsds[0]) if data.single else rmsds
 
 
 def compute_rmsf(
@@ -1001,7 +1103,7 @@ def compute_rmsf(
         positions: Multi-frame coordinates with shape ``(n_frames, n_atoms, 3)``.
         reference: Optional reference coordinates with shape ``(n_atoms, 3)`` or
             ``(len(atom_indices), 3)``. Defaults to ``None``.
-        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+        atom_indices: Optional nonempty 1D sequence of integer indices. Defaults to ``None``.
         align: When ``True``, Kabsch-align frames before computing fluctuations.
             Defaults to ``True``.
 
@@ -1009,36 +1111,46 @@ def compute_rmsf(
         Per-atom RMSF array with shape ``(n_selected,)`` and dtype ``float64``.
 
     Raises:
-        ValueError: If ``positions`` is not 3D or has zero frames or atoms.
+        ValueError: If the trajectory is empty or the coordinates or selection are invalid.
+        MemoryError: If the shared budget refuses the output or fit workspace.
     """
 
-    arr = np.asarray(positions, dtype=np.float64)
-    if arr.ndim != 3 or arr.shape[2] != 3 or not np.all(np.isfinite(arr)):
-        msg = "compute_rmsf requires finite multi-frame positions with shape (n_frames, n_atoms, 3)"
-        raise ValueError(msg)
-    n_frames, n_atoms, _ = arr.shape
-    if n_frames == 0 or n_atoms == 0:
-        msg = "compute_rmsf requires at least one frame and one atom"
-        raise ValueError(msg)
-    idx = _resolve_atom_indices(atom_indices, n_atoms)
-    selected = arr[:, idx, :]
-    weights = np.full(idx.size, 1.0 / idx.size)
-    if reference is not None:
-        target = _select_reference(reference, n_atoms, idx)
-        if align:
-            target = _centered(target, weights)[0]
-            local = _centered(selected, weights)[0]
-            selected = local @ _kabsch_rotation(local, target, weights).swapaxes(-1, -2)
-        diff = selected - target
-    else:
-        if align and n_frames > 1:
-            local = _centered(selected, weights)[0]
-            initial = local @ _kabsch_rotation(local, local[0], weights).swapaxes(-1, -2)
-            target = _centered(initial.mean(axis=0), weights)[0]
-            selected = local @ _kabsch_rotation(local, target, weights).swapaxes(-1, -2)
-        relative = selected - selected[0]
-        diff = relative - np.mean(relative, axis=0)
-    return np.hypot.reduce(np.hypot.reduce(diff, axis=-1), axis=0) / np.sqrt(n_frames)
+    data = _prepare_structures(
+        positions, atom_indices, operation="rmsf", align=align, reference=reference
+    )
+    n_frames = len(data.positions)
+    target = data.reference
+    if target is None:
+        if n_frames == 1:
+            return np.zeros(data.indices.size)
+        target = np.asarray(data.positions[0, data.indices], dtype=np.float64)
+    if align:
+        target = _centered(target, data.weights)[0]
+        if reference is None:
+            # First fit to frame zero. Refine against the mean in that local frame.
+            shift = np.zeros_like(target)
+            for _, residual in _residual_blocks(data, target, True):
+                shift += residual.sum(axis=0)
+            target = _centered(target + shift / n_frames, data.weights)[0]
+
+    # Combine within-block and between-block sums of squares about the running
+    # mean. Keep their square roots to avoid overflow when the length unit changes.
+    lengths = np.zeros(data.indices.size)
+    mean = np.zeros_like(target)
+    seen = 0
+    for _, residual in _residual_blocks(data, target, align):
+        if reference is None:
+            count = len(residual)
+            block_mean = residual.mean(axis=0)
+            residual -= block_mean
+            delta = block_mean - mean
+            mean += delta * (count / (seen + count))
+            between = np.hypot.reduce(delta, axis=1) * sqrt(seen * count / (seen + count))
+            np.hypot(lengths, between, out=lengths)
+            seen += count
+        within = np.hypot.reduce(np.hypot.reduce(residual, axis=-1), axis=0)
+        np.hypot(lengths, within, out=lengths)
+    return lengths / sqrt(n_frames)
 
 
 def compute_rg(
@@ -1054,7 +1166,7 @@ def compute_rg(
             ``(n_frames, n_atoms, 3)``.
         masses: Optional non-negative atomic masses with length
             ``len(atom_indices)`` or ``n_atoms``. Defaults to equal weights.
-        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+        atom_indices: Optional nonempty 1D sequence of integer indices. Defaults to ``None``.
 
     Returns:
         Scalar ``float`` radius of gyration for single-frame input, or a
@@ -1062,19 +1174,15 @@ def compute_rg(
 
     Raises:
         ValueError: If coordinate shapes, indices, or masses are invalid.
+        MemoryError: If the shared budget refuses the output or centering workspace.
     """
 
-    pos_3d, is_single = _normalize_positions(positions)
-    n_atoms = pos_3d.shape[1]
-    if n_atoms == 0:
-        msg = "compute_rg requires at least one atom"
-        raise ValueError(msg)
-    idx = _resolve_atom_indices(atom_indices, n_atoms)
-    norm_w = _resolve_weights(masses, n_atoms=n_atoms, selected_indices=idx)
-
-    centered = _centered(pos_3d[:, idx], norm_w)[0]
-    rg = _weighted_rms(centered, norm_w)
-    return float(rg[0]) if is_single else rg
+    data = _prepare_structures(positions, atom_indices, operation="rg", align=False, weights=masses)
+    rg = np.empty(len(data.positions))
+    for span, selected in data.blocks():
+        centered = _centered(selected, data.weights)[0]
+        rg[span] = _weighted_rms(centered, data.weights)
+    return float(rg[0]) if data.single else rg
 
 
 def _validate_int_selector_array(
