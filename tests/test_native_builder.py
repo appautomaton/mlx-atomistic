@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import tracemalloc
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.transform import Rotation
 
 from mlx_atomistic.artifacts import load_prepared_mlx_artifact, validate_mlx_compatibility
 from mlx_atomistic.constraints import CompositeConstraints, SettleWaterConstraints
@@ -28,6 +32,7 @@ from mlx_atomistic.prep.builder import (
     prepare_molecule_from_file,
     prepare_molecule_from_smiles,
     prepare_pdb,
+    read_molfile_record,
     solvate_and_ionize,
 )
 from mlx_atomistic.prep.builder._chemistry import nerf_place
@@ -39,6 +44,7 @@ from mlx_atomistic.prep.runner import (
     run_mlx,
 )
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+from mlx_atomistic.qc.torsion import rotate_to_dihedral
 
 use_cpu_device()
 
@@ -1002,6 +1008,350 @@ def test_prepare_molecule_from_smiles_optional_rdkit() -> None:
     assert mol.atom_count == 9
     assert mol.total_charge == 0
     assert mol.bonds.shape[0] == 8
+
+
+def _molecule(symbols, bonds=(), **options) -> MoleculeInput:
+    """Return a molecule with arbitrary different positions."""
+
+    numbers = {"H": 1, "C": 6, "N": 7}
+    count = len(symbols)
+    return MoleculeInput(
+        symbols=tuple(symbols),
+        atomic_numbers=[numbers[symbol] for symbol in symbols],
+        positions=np.random.default_rng(count).normal(size=(count, 3)),
+        masses=np.ones(count),
+        bonds=bonds,
+        **options,
+    )
+
+
+# Dihydrogen in every file format that the importer reads.
+_H2_FILES = {
+    "h2.xyz": "2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n",
+    "h2.sdf": "\n".join(
+        [
+            "hydrogen", "", "", "  2  1  0  0  0  0  0  0  0  0999 V2000",
+            "    0.0000    0.0000    0.0000 H   0  0  0  0  0  0",
+            "    0.0000    0.0000    0.7400 H   0  0  0  0  0  0",
+            "  1  2  1  0", "M  END", "",
+        ]
+    ),
+    "h2.mol": "\n".join(
+        [
+            "hydrogen", "", "", "  0  0  0     0  0            999 V3000",
+            "M  V30 BEGIN CTAB", "M  V30 COUNTS 2 1 0 0 0", "M  V30 BEGIN ATOM",
+            "M  V30 1 H 0 0 0 0", "M  V30 2 H 0 0 0.74 0", "M  V30 END ATOM",
+            "M  V30 BEGIN BOND", "M  V30 1 1 1 2", "M  V30 END BOND", "M  V30 END CTAB",
+            "M  END", "",
+        ]
+    ),
+    "h2.mol2": "\n".join(
+        [
+            "@<TRIPOS>MOLECULE", "hydrogen", "2 1", "SMALL", "USER_CHARGES", "@<TRIPOS>ATOM",
+            "1 H1 0 0 0 H 1 H2 0.0", "2 H2 0 0 0.74 H 1 H2 0.0", "@<TRIPOS>BOND", "1 1 2 1", "",
+        ]
+    ),
+    "h2.pdb": "\n".join(
+        [
+            "HETATM    1  H1  HYD A   1       0.000   0.000   0.000  1.00  0.00           H",
+            "HETATM    2  H2  HYD A   1       0.000   0.000   0.740  1.00  0.00           H",
+            "END", "",
+        ]
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _H2_FILES)
+def test_an_explicit_charge_and_spin_reach_the_calculation_unchanged(tmp_path, name) -> None:
+    path = tmp_path / name
+    path.write_text(_H2_FILES[name], encoding="utf-8")
+    neutral = prepare_molecule_from_file(path)
+    assert (neutral.total_charge, neutral.spin) == (0, 0)
+    assert neutral.to_molecular_system().n_electrons == 2
+
+    # A cation with one unpaired electron, requested by the importer or by the conversion.
+    for one in (1, np.int64(1), np.uint8(1)):
+        imported = prepare_molecule_from_file(path, total_charge=one, spin=one)
+        assert type(imported.total_charge) is int and type(imported.spin) is int
+        for system in (
+            imported.to_molecular_system(),
+            neutral.to_molecular_system(charge=one, spin=one),
+        ):
+            assert (system.charge, system.spin, system.n_electrons) == (1, 1, 1)
+        restored = imported.to_molecular_system(charge=0, spin=0)
+        assert restored == neutral.to_molecular_system()
+
+    # Rounding -0.99 to 0 would select the neutral molecule.
+    for wrong in (-0.99, 1.0, np.float64(1.0), True, np.True_, "1", float("nan")):
+        with pytest.raises(ValueError, match="total_charge must be an integer"):
+            prepare_molecule_from_file(path, total_charge=wrong)
+        with pytest.raises(ValueError, match="spin must be an integer"):
+            prepare_molecule_from_file(path, total_charge=1, spin=wrong)
+        with pytest.raises(ValueError, match="charge must be an integer"):
+            neutral.to_molecular_system(charge=wrong)
+        with pytest.raises(ValueError, match="spin must be an integer"):
+            neutral.to_molecular_system(charge=1, spin=wrong)
+        with pytest.raises(ValueError, match="total_charge must be an integer"):
+            _molecule("HH", total_charge=wrong)
+        with pytest.raises(ValueError, match="spin must be an integer"):
+            _molecule("HH", spin=wrong)
+
+    # Whether the numbers fit the electrons is still decided by the QC input.
+    with pytest.raises(ValueError, match="parity"):
+        neutral.to_molecular_system(charge=1)
+    with pytest.raises(ValueError, match="nonnegative"):
+        neutral.to_molecular_system(spin=-2)
+
+
+def test_charges_stated_by_a_file_are_kept_unless_an_integer_replaces_them(tmp_path) -> None:
+    sdf = tmp_path / "anion.sdf"
+    sdf.write_text(_H2_FILES["h2.sdf"].replace("M  END", "M  CHG  1   2  -1\nM  END"))
+    mol2 = tmp_path / "anion.mol2"
+    mol2.write_text(_H2_FILES["h2.mol2"].replace("0.0\n", "-0.49\n"))
+    for path in (sdf, mol2):
+        assert prepare_molecule_from_file(path).total_charge == -1
+        assert prepare_molecule_from_file(path, total_charge=0).total_charge == 0
+
+
+def test_a_wrong_spin_is_refused_before_a_conformer_is_generated() -> None:
+    with (
+        patch.object(importlib.util, "find_spec", side_effect=AssertionError("too late")),
+        pytest.raises(ValueError, match="spin must be an integer"),
+    ):
+        prepare_molecule_from_smiles("CCO", spin=0.8)
+
+
+# 1-Chloropropan-2-aminium with a separate chloride. The dihedral runs along Cl1-C1-C2-N1.
+_AMMONIUM = (
+    "Cl1", "C1", "C2", "N1", "H1a", "H1b", "H2", "C3", "H3a", "H3b", "H3c", "HNa", "HNb", "HNc",
+    "Cl2",
+)
+_AMMONIUM_BONDS = (
+    ("C1", "Cl1"), ("C1", "C2"), ("C2", "N1"), ("C1", "H1a"), ("C1", "H1b"), ("C2", "H2"),
+    ("C2", "C3"), ("C3", "H3a"), ("C3", "H3b"), ("C3", "H3c"), ("N1", "HNa"), ("N1", "HNb"),
+    ("N1", "HNc"),
+)  # fmt: skip
+_AMMONIUM_SIDE = {"N1", "HNa", "HNb", "HNc", "C3", "H3a", "H3b", "H3c", "H2"}
+
+
+def _ammonium_positions(angle_deg: float) -> dict[str, np.ndarray]:
+    """Place every atom from bond lengths and angles, so no atom is ever rotated."""
+
+    at = {
+        "Cl1": np.array([1.2, 1.3, -0.4]),
+        "C1": np.array([0.1, -0.1, 0.0]),
+        "Cl2": np.array([-4.0, 3.0, 2.0]),
+    }
+    at["C2"] = nerf_place(np.array([3.0, 0.0, 1.0]), at["Cl1"], at["C1"], 1.53, 110.0, 70.0)
+    for name, turn in (("N1", 0.0), ("C3", 122.0), ("H2", -118.0)):
+        length = {"N1": 1.50, "C3": 1.52, "H2": 1.09}[name]
+        at[name] = nerf_place(at["Cl1"], at["C1"], at["C2"], length, 109.0, angle_deg + turn)
+    for index, turn in enumerate((60.0, 180.0, 300.0)):
+        at[f"HN{'abc'[index]}"] = nerf_place(at["C1"], at["C2"], at["N1"], 1.02, 109.5, turn)
+        at[f"H3{'abc'[index]}"] = nerf_place(at["C1"], at["C2"], at["C3"], 1.09, 110.5, turn)
+    for name, turn in (("H1a", 120.0), ("H1b", -120.0)):
+        # Fixed relative to the chlorine, whatever the dihedral angle is.
+        at[name] = nerf_place(at["Cl1"], at["C2"], at["C1"], 1.09, 109.0, turn)
+    return at
+
+
+def _ammonium_record(order, *, angle_deg=55.0, swapped=False):
+    """Write a V2000 record with a wedge from C2 to N1 and read it back."""
+
+    at = _ammonium_positions(angle_deg)
+    number = {name: index for index, name in enumerate(order, 1)}
+    lines = ["title", "", "", f"{len(order):3}{len(_AMMONIUM_BONDS):3}" + "  0" * 8 + "999 V2000"]
+    for name in order:
+        symbol = "Cl" if name.startswith("Cl") else name[0]
+        x, y, z = at[name]
+        lines.append(f"{x:10.4f}{y:10.4f}{z:10.4f} {symbol:3} 0  0  0  0  0  0")
+    for first, second in _AMMONIUM_BONDS[:: -1 if swapped else 1]:
+        wedge = int((first, second) == ("C2", "N1"))
+        ends = (second, first) if swapped and not wedge else (first, second)
+        lines.append(f"{number[ends[0]]:3}{number[ends[1]]:3}  1{wedge:3}")
+    lines += [f"M  CHG  2{number['N1']:4}   1{number['Cl2']:4}  -1", "M  END", ""]
+    return read_molfile_record("\n".join(lines))
+
+
+@pytest.mark.parametrize("target_deg", [-170.0, 20.0, 55.0])
+@pytest.mark.parametrize("is_shuffled", [False, True], ids=["listed", "shuffled"])
+def test_a_record_turns_as_whole_bonded_groups(is_shuffled, target_deg) -> None:
+    order = list(_AMMONIUM)
+    if is_shuffled:
+        np.random.default_rng(5).shuffle(order)
+        assert order != list(_AMMONIUM)
+    record = _ammonium_record(order, swapped=is_shuffled)
+    dihedral = [order.index(name) for name in ("Cl1", "C1", "C2", "N1")]
+    moving = record.molecule.moving_atoms(dihedral)
+    assert {order[index] for index in moving} == _AMMONIUM_SIDE
+    assert list(moving) == sorted(moving)
+
+    system = record.molecule.to_molecular_system()
+    rotated, _ = rotate_to_dihedral(system, dihedral, moving, np.deg2rad(target_deg))
+    after = rotated.positions_bohr * BOHR_TO_ANGSTROM
+    # The file keeps four decimals.
+    expected = _ammonium_positions(target_deg)
+    np.testing.assert_allclose(after, [expected[name] for name in order], rtol=0.0, atol=5e-4)
+
+    # Atoms, charges, spin and the wedge still belong to the same rows.
+    assert (rotated.symbols, rotated.charge, rotated.spin) == (record.molecule.symbols, 0, 0)
+    assert {order[i]: q for i, q in enumerate(record.formal_charges) if q} == {"N1": 1, "Cl2": -1}
+    (wedge,) = [bond for bond in record.bonds if bond.stereo == "up"]
+    assert (order[wedge.begin], order[wedge.end]) == ("C2", "N1")
+
+    before = system.positions_bohr * BOHR_TO_ANGSTROM
+    fixed = [index for index in range(len(order)) if index not in moving]
+    np.testing.assert_array_equal(rotated.positions_bohr[fixed], system.positions_bohr[fixed])
+    first, second = record.molecule.bonds.T
+    lengths = np.linalg.norm(before[first] - before[second], axis=1)
+    np.testing.assert_allclose(
+        np.linalg.norm(after[first] - after[second], axis=1), lengths, rtol=0.0, atol=1e-13
+    )
+
+    # The other side of the same bond is the smaller group. Both turn the molecule equally.
+    other = record.molecule.moving_atoms(dihedral[::-1])
+    assert {order[index] for index in other} == {"Cl1", "H1a", "H1b"}
+    mirrored, _ = rotate_to_dihedral(system, dihedral[::-1], other, np.deg2rad(target_deg))
+    bonded = [index for index, name in enumerate(order) if name != "Cl2"]
+    shapes = [
+        np.linalg.norm(x[bonded][:, None] - x[bonded][None], axis=-1)
+        for x in (rotated.positions_bohr, mirrored.positions_bohr)
+    ]
+    np.testing.assert_allclose(*shapes, rtol=0.0, atol=1e-12)
+
+
+def test_turning_only_the_fourth_atom_breaks_its_bonds() -> None:
+    molecule = _ammonium_record(_AMMONIUM).molecule
+    system = molecule.to_molecular_system()
+    dihedral, target = (0, 1, 2, 3), np.deg2rad(-125.0)
+    first, second = molecule.bonds.T
+
+    def worst_change(moving):
+        after = rotate_to_dihedral(system, dihedral, moving, target)[0].positions_bohr
+        lengths = [
+            np.linalg.norm(x[first] - x[second], axis=1) for x in (system.positions_bohr, after)
+        ]
+        return float(np.max(np.abs(np.subtract(*lengths)))) * BOHR_TO_ANGSTROM
+
+    assert worst_change([3]) > 1.0
+    assert worst_change(molecule.moving_atoms(dihedral)) < 1e-13
+
+    # The same turn from an independent rotation of an independently listed group.
+    group = [index for index, name in enumerate(_AMMONIUM) if name in _AMMONIUM_SIDE]
+    start = system.positions_bohr
+    axis = (start[2] - start[1]) / np.linalg.norm(start[2] - start[1])
+    normals = np.cross(start[1] - start[0], axis), np.cross(axis, start[3] - start[2])
+    angle = np.arctan2(np.cross(*normals) @ axis, normals[0] @ normals[1])
+    expected = start.copy()
+    turn = Rotation.from_rotvec((target - angle) * axis)
+    expected[group] = turn.apply(start[group] - start[2]) + start[2]
+    rotated, _ = rotate_to_dihedral(system, dihedral, molecule.moving_atoms(dihedral), target)
+    np.testing.assert_allclose(rotated.positions_bohr, expected, rtol=0.0, atol=1e-12)
+
+
+def test_the_moving_group_is_one_side_of_the_cut_bond() -> None:
+    """Compare random graphs with components that SciPy labels after the bond is removed."""
+
+    rng = np.random.default_rng(11)
+    n_open = n_rings = 0
+    for _ in range(60):
+        count = int(rng.integers(5, 30))
+        # Two random trees leave spectators. A few extra bonds close rings.
+        edges = {(int(rng.integers(0, i)), i) for i in range(1, count) if i != count - 3}
+        for _ in range(int(rng.integers(0, 4))):
+            i, j = sorted(rng.choice(count, 2, replace=False).tolist())
+            edges.add((i, j))
+        listed = [edge[:: int(rng.choice([-1, 1]))] for edge in rng.permutation(sorted(edges))]
+        molecule = _molecule("C" * count, listed)
+        for b, c in listed:
+            kept = np.array([edge for edge in edges if edge != tuple(sorted((b, c)))])
+            graph = coo_array((np.ones(len(kept)), kept.T), shape=(count, count))
+            labels = connected_components(graph, directed=False)[1]
+            ends = [
+                [int(x) for pair in kept for x in pair if axis in pair and x != axis]
+                for axis in (b, c)
+            ]
+            if not all(ends) or ends[0][0] == ends[1][0]:
+                continue
+            dihedral = [ends[0][0], b, c, ends[1][0]]
+            if labels[b] == labels[c]:
+                n_rings += 1
+                with pytest.raises(ValueError, match="belongs to a ring"):
+                    molecule.moving_atoms(dihedral)
+                continue
+            n_open += 1
+            side = [i for i in range(count) if labels[i] == labels[c] and i != c]
+            assert molecule.moving_atoms(dihedral) == tuple(side)
+    assert n_open > 100 and n_rings > 100
+
+
+# Butane without hydrogens, with a three-membered ring at its last atom and one free atom.
+_CHAIN = ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 3))
+
+
+def test_a_ring_behind_a_single_bridge_turns_as_a_whole() -> None:
+    molecule = _molecule("C" * 7, _CHAIN)
+    assert molecule.moving_atoms((0, 1, 2, 3)) == (3, 4, 5)
+    assert molecule.moving_atoms(np.array([1, 2, 3, 5])) == (4, 5)
+    assert molecule.moving_atoms((4, 3, 2, 1)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("bonds", "orders", "dihedral", "message"),
+    [
+        (_CHAIN, (), (0, 1, 2), "four different atoms"),
+        (_CHAIN, (), (0, 1, 2, 3, 4), "four different atoms"),
+        (_CHAIN, (), (0, 1, 2, 0), "four different atoms"),
+        (_CHAIN, (), (0, 1, 2, 7), "four different atoms"),
+        (_CHAIN, (), (-7, 1, 2, 3), "four different atoms"),
+        (_CHAIN, (), (0, 1, 2, 3.0), "dihedral must be an integer"),
+        (_CHAIN, (), (0, True, 2, 3), "dihedral must be an integer"),
+        ((), (), (0, 1, 2, 3), "atoms 0 and 1 .* not bonded"),
+        (_CHAIN[1:], (), (0, 1, 2, 3), "atoms 0 and 1 .* not bonded"),
+        (_CHAIN[:1] + _CHAIN[2:], (), (0, 1, 2, 3), "atoms 1 and 2 .* not bonded"),
+        (_CHAIN, (), (0, 1, 2, 4), "atoms 2 and 4 .* not bonded"),
+        (_CHAIN, (), (2, 3, 4, 5), "belongs to a ring"),
+        ((*_CHAIN, (5, 0)), (), (0, 1, 2, 3), "belongs to a ring"),
+        ((*_CHAIN, (1, 0)), (), (0, 1, 2, 3), "listed more than once"),
+        ((*_CHAIN, (4, 5)), (), (0, 1, 2, 3), "listed more than once"),
+        ((*_CHAIN, (6, 6)), (), (0, 1, 2, 3), "does not join two"),
+        ((*_CHAIN, (6, 7)), (), (0, 1, 2, 3), "does not join two"),
+        ((*_CHAIN, (-1, 0)), (), (0, 1, 2, 3), "does not join two"),
+        (_CHAIN, (1, 2, 1, 1, 1, 1), (0, 1, 2, 3), "order 2.0, not 1"),
+        (_CHAIN, (1, 1.5, 1, 1, 1, 1), (0, 1, 2, 3), "order 1.5, not 1"),
+        (_CHAIN, (1, np.nan, 1, 1, 1, 1), (0, 1, 2, 3), "order nan, not 1"),
+    ],
+)
+def test_a_group_without_a_clear_boundary_is_refused(bonds, orders, dihedral, message) -> None:
+    molecule = _molecule("C" * 7, bonds, bond_orders=orders)
+    with pytest.raises(ValueError, match=message):
+        molecule.moving_atoms(dihedral)
+
+
+def test_only_the_central_bond_has_to_be_single() -> None:
+    molecule = _molecule("C" * 7, _CHAIN, bond_orders=(2, 1, 3, 1.5, 1.5, 1.5))
+    assert molecule.moving_atoms((0, 1, 2, 3)) == (3, 4, 5)
+
+
+@pytest.mark.parametrize("bonds", [[[0, 1.5]], [[False, True]], [[0, 2**40]], [[0, np.nan]]])
+def test_bond_indices_are_not_rounded(bonds) -> None:
+    with pytest.raises(ValueError, match="integer atom indices"):
+        _molecule("CCC", bonds)
+
+
+def test_a_long_chain_needs_no_recursion_or_dense_graph() -> None:
+    count = 20_000
+    index = np.arange(count - 1)
+    molecule = _molecule("C" * count, np.stack([index, index + 1], axis=1))
+    tracemalloc.start()
+    try:
+        moving = molecule.moving_atoms((1, 2, 3, 4))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert moving == tuple(range(4, count))
+    # One byte per pair of atoms would already take 400 MB.
+    assert peak < 40e6
 
 
 def test_prepare_pdb_vacuum_mode_clears_crystal_box(tmp_path: Path) -> None:
