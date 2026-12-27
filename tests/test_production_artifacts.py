@@ -2619,3 +2619,106 @@ def test_build_mlx_system_reuses_force_topology_without_virtual_sites(tmp_path):
 
     assert system.virtual_sites is None
     assert system.topology is nonbonded.topology
+
+
+@pytest.mark.parametrize(
+    ("array_name", "bad_value"),
+    [
+        ("charmm_cmap_terms", np.asarray([[-1, 1, 2, 3, 4, 5, 6, 7]], dtype=np.int32)),
+        ("charmm_cmap_terms", np.asarray([[0, 1, 2, 3, 4, 5, 6, 8]], dtype=np.int32)),
+        ("urey_bradley_terms", np.asarray([[-1, 1, 2]], dtype=np.int32)),
+        ("urey_bradley_terms", np.asarray([[0, 1, 8]], dtype=np.int32)),
+    ],
+)
+def test_charmm_artifact_load_rejects_out_of_bounds_atom_indices(
+    tmp_path,
+    array_name,
+    bad_value,
+):
+    save_prepared_system(_charmm_artifact_fixture(), tmp_path)
+    _replace_npz_array(tmp_path, array_name, bad_value)
+
+    with pytest.raises(MLXCompatibilityError, match=f"{array_name}.*outside"):
+        load_prepared_mlx_artifact(tmp_path, require_production=True)
+
+
+@pytest.mark.parametrize("indices", [[[-1, 1]], [[0, 8]]])
+def test_custom_force_artifact_validation_rejects_out_of_bounds_atom_indices(indices):
+    from mlx_atomistic.artifacts import _validate_requested_term_arrays
+
+    metadata = {
+        "compatibility_report": {
+            "supported_terms": ["custom_force"],
+            "required_terms": ["custom_force"],
+        }
+    }
+    arrays = {
+        "positions": np.zeros((8, 3), dtype=np.float32),
+        "custom_force_indices": np.asarray(indices, dtype=np.int32),
+    }
+
+    with pytest.raises(MLXCompatibilityError, match="custom_force_indices.*outside"):
+        _validate_requested_term_arrays(metadata, arrays)
+
+    arrays["custom_force_indices"] = np.asarray([[0, 7]], dtype=np.int32)
+    _validate_requested_term_arrays(metadata, arrays)
+
+
+@pytest.mark.parametrize(
+    ("bad_indices", "match"),
+    [
+        (np.asarray([[0.0, np.nan]], dtype=np.float64), "finite integer"),
+        (np.asarray([[0.0, 1.5]], dtype=np.float64), "finite integer"),
+        (np.asarray([[True, False]], dtype=bool), "finite integer"),
+        (np.asarray([[0 + 0j, 1 + 0j]], dtype=np.complex128), "finite integer"),
+        (np.asarray([[None, 1]], dtype=object), "finite integer"),
+        (np.asarray([[0, 2**32]], dtype=np.int64), "outside"),
+    ],
+)
+def test_validate_term_atom_indices_checks_raw_array_before_int32_narrowing(
+    bad_indices,
+    match,
+):
+    import warnings
+
+    from mlx_atomistic.artifacts import _validate_term_atom_indices
+
+    arrays = {"custom_force_indices": bad_indices}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(MLXCompatibilityError, match=match):
+            _validate_term_atom_indices(
+                arrays,
+                "custom_force_indices",
+                2,
+                "custom_force",
+                n_atoms=None,
+            )
+
+
+def test_build_mlx_system_from_artifact_rejects_out_of_bounds_urey_and_custom_indices(tmp_path):
+    prepared = _charmm_artifact_fixture()
+    save_prepared_system(prepared, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+
+    bad_urey_arrays = dict(artifact.arrays)
+    bad_urey_arrays["urey_bradley_terms"] = np.asarray([[0, 1, 99]], dtype=np.int32)
+    with pytest.raises(MLXCompatibilityError, match="urey_bradley_terms.*outside"):
+        build_mlx_system_from_artifact(replace(artifact, arrays=bad_urey_arrays))
+
+    base = _production_fixture()
+    save_prepared_system(base, tmp_path / "custom")
+    custom_artifact = load_prepared_mlx_artifact(tmp_path / "custom", require_production=True)
+    custom_meta = dict(custom_artifact.metadata)
+    report = dict(custom_meta["compatibility_report"])
+    report["supported_terms"] = [*report["supported_terms"], "custom_force"]
+    report["required_terms"] = [*report["required_terms"], "custom_force"]
+    report.pop("supported_terms_normalized", None)
+    report.pop("required_terms_normalized", None)
+    custom_meta["compatibility_report"] = report
+    custom_arrays = dict(custom_artifact.arrays)
+    custom_arrays["custom_force_indices"] = np.asarray([[0, 99]], dtype=np.int32)
+    with pytest.raises(MLXCompatibilityError, match="custom_force_indices.*outside"):
+        build_mlx_system_from_artifact(
+            replace(custom_artifact, metadata=custom_meta, arrays=custom_arrays)
+        )

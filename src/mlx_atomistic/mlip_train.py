@@ -1015,16 +1015,57 @@ class BehlerParrinelloMLP(nn.Module):
         _validate_species_in_config(_parse_atomic_numbers(atomic_numbers), self._config)
         return self._interaction_energies_batch_unchecked(positions, atomic_numbers, cells=cells)
 
+    def _sum_total_energy_f64(self, atomic_int_1d: mx.array, z_graph_np: np.ndarray) -> float:
+        mx.eval(atomic_int_1d)
+        return float(
+            np.sum(np.asarray(atomic_int_1d, dtype=np.float64))
+            + np.sum(self._ref_table_f64[z_graph_np], dtype=np.float64)
+        )
+
     def atomic_energies(self, graph: MLIPGraph) -> mx.array:
-        """Compute per-atom total energies for one ``MLIPGraph``."""
+        """Compute per-atom total energies for one ``MLIPGraph``.
+
+        MLX array outputs remain ``float32``. Large atomic reference energies
+        can therefore lose small interaction-energy precision when added per
+        atom, while forces from ``mx.value_and_grad`` remain unaffected because
+        the reference baseline is wrapped in ``mx.stop_gradient``. Use
+        ``total_energy_f64`` or ``inspect`` when a ``float64`` total energy is
+        required.
+        """
         self._validate_graph_species_cached(graph)
         vec, adj, z = _graph_to_batch_geometry(graph)
         atomic_int, atomic_ref, _, _ = self._forward_batch(vec, adj, z)
         return (atomic_int + atomic_ref)[0]
 
+    def total_energy_f64(self, graph: MLIPGraph) -> float:
+        """Return scalar total energy in ``float64`` for one ``MLIPGraph``.
+
+        Interaction energies are reduced in ``float64`` and added to the
+        ``float64`` sum of ``atomic_reference_energies`` outside the
+        ``float32`` graph so large constant baselines do not swamp small
+        interaction-energy differences.
+        """
+        self._validate_graph_species_cached(graph)
+        z_graph_np = np.asarray(graph.atomic_numbers, dtype=np.int32)
+        vec, adj, z = _graph_to_batch_geometry(graph)
+        atomic_int, _, _, _ = self._forward_batch(vec, adj, z)
+        return self._sum_total_energy_f64(atomic_int[0], z_graph_np)
+
     def __call__(self, graph: MLIPGraph) -> mx.array:
-        """Return scalar total energy for one ``MLIPGraph`` with cached species checks."""
-        return mx.sum(self.atomic_energies(graph))
+        """Return scalar total energy for one ``MLIPGraph`` with cached species checks.
+
+        MLX array outputs remain ``float32`` for compatibility with Metal
+        execution and ``MLIPForceTerm``. Large atomic reference energies can
+        still lose precision in ``float32`` when summed with small interaction
+        energies, while forces from ``mx.value_and_grad`` remain unaffected
+        because the reference baseline uses ``mx.stop_gradient``. Use
+        ``total_energy_f64`` or ``inspect`` when a ``float64`` total energy is
+        required.
+        """
+        self._validate_graph_species_cached(graph)
+        vec, adj, z = _graph_to_batch_geometry(graph)
+        atomic_int, atomic_ref, _, _ = self._forward_batch(vec, adj, z)
+        return mx.sum(atomic_int[0]) + mx.sum(atomic_ref[0])
 
     def inspect(
         self,
@@ -1050,11 +1091,7 @@ class BehlerParrinelloMLP(nn.Module):
         vec, adj, z = _graph_to_batch_geometry(graph)
         atomic_int, atomic_ref, descriptors, layer_outputs = self._forward_batch(vec, adj, z)
         atomic_int_1d, atomic_ref_1d = atomic_int[0], atomic_ref[0]
-        mx.eval(atomic_int_1d)
-        total_f64 = float(
-            np.sum(np.asarray(atomic_int_1d, dtype=np.float64))
-            + np.sum(self._ref_table_f64[z_graph_np], dtype=np.float64)
-        )
+        total_f64 = self._sum_total_energy_f64(atomic_int_1d, z_graph_np)
         return AtomicInspection(
             total_energy=total_f64,
             atomic_energies=atomic_int_1d + atomic_ref_1d,

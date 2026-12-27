@@ -1099,7 +1099,9 @@ def _require_nonbool_int(value: object, *, label: str) -> int:
 def _require_positive_float(value: object, *, label: str) -> float:
     """Validate that a value is a finite positive real scalar."""
 
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
         msg = f"{label} must be a positive finite real number, got {value!r}"
         raise ValueError(msg)
     scalar = float(value)
@@ -1557,7 +1559,11 @@ def _resolve_active_term_adapter(
             term_z = np.asarray(active_term._z_mx)[0]
             if not np.array_equal(term_z, qm_atomic_numbers):
                 raise ValueError("AceFFForceTerm atomic numbers do not match active+link cluster")
-        auto_energy = EV_TO_KJ_MOL_CODATA if active_term.energy_scale == 1.0 else 1.0
+        term_energy_scale = _require_positive_float(
+            active_term.energy_scale,
+            label="AceFFForceTerm.energy_scale",
+        )
+        auto_energy = EV_TO_KJ_MOL_CODATA / term_energy_scale
         return "force_term", auto_energy, sys_to_angstrom
 
     if isinstance(active_term, MLIPForceTerm):

@@ -72,8 +72,31 @@ def _tokenize(expr: str) -> list[str]:
             continue
         if ch.isdigit() or ch == ".":
             start = i
-            while i < len(expr) and (expr[i].isdigit() or expr[i] == "."):
+            seen_digit = False
+            seen_dot = False
+            while i < len(expr):
+                c = expr[i]
+                if c.isdigit():
+                    seen_digit = True
+                    i += 1
+                elif c == "." and not seen_dot:
+                    seen_dot = True
+                    i += 1
+                else:
+                    break
+            if not seen_digit:
+                msg = f"unexpected token {expr[start:i]!r} in expression"
+                raise ValueError(msg)
+            if i < len(expr) and expr[i] in ("e", "E"):
                 i += 1
+                if i < len(expr) and expr[i] in ("+", "-"):
+                    i += 1
+                exp_digits_start = i
+                while i < len(expr) and expr[i].isdigit():
+                    i += 1
+                if i == exp_digits_start:
+                    msg = f"malformed scientific notation literal {expr[start:i]!r}"
+                    raise ValueError(msg)
             tokens.append(expr[start:i])
             continue
         msg = f"unexpected character {ch!r} in expression"
@@ -154,20 +177,12 @@ class _Parser:
         return left
 
     def _parse_multiplicative(self) -> _ExprNode:
-        left = self._parse_power()
+        left = self._parse_unary()
         while self._peek() in ("*", "/"):
             op = self._consume()
-            right = self._parse_power()
+            right = self._parse_unary()
             left = _BinaryOp(op, left, right)
         return left
-
-    def _parse_power(self) -> _ExprNode:
-        base = self._parse_unary()
-        if self._peek() == "**":
-            self._consume()
-            exp = self._parse_power()
-            return _BinaryOp("**", base, exp)
-        return base
 
     def _parse_unary(self) -> _ExprNode:
         if self._peek() == "-":
@@ -177,7 +192,15 @@ class _Parser:
         if self._peek() == "+":
             self._consume()
             return self._parse_unary()
-        return self._parse_primary()
+        return self._parse_power()
+
+    def _parse_power(self) -> _ExprNode:
+        base = self._parse_primary()
+        if self._peek() == "**":
+            self._consume()
+            exp = self._parse_unary()
+            return _BinaryOp("**", base, exp)
+        return base
 
     def _parse_primary(self) -> _ExprNode:
         tok = self._peek()
@@ -195,9 +218,13 @@ class _Parser:
             arg = self._parse_additive()
             self._consume(")")
             return _FunctionCall(name, arg)
-        if tok.replace(".", "", 1).isdigit():
+        if tok[0].isdigit() or tok[0] == ".":
             text = self._consume()
-            return _Constant(float(text))
+            try:
+                return _Constant(float(text))
+            except ValueError as err:
+                msg = f"invalid numeric literal {text!r}"
+                raise ValueError(msg) from err
         if tok[0].isalpha() or tok[0] == "_":
             text = self._consume()
             if text == "pi":
@@ -223,6 +250,20 @@ _MLX_FUNCS: dict[str, Any] = {
     "sqrt": mx.sqrt,
     "abs": mx.abs,
 }
+
+
+def _expr_uses_cartesian(node: _ExprNode, shadowed: frozenset[str]) -> bool:
+    if isinstance(node, _Variable):
+        return node.name in ("rx", "ry", "rz") and node.name not in shadowed
+    if isinstance(node, _UnaryOp):
+        return _expr_uses_cartesian(node.operand, shadowed)
+    if isinstance(node, _BinaryOp):
+        return _expr_uses_cartesian(node.left, shadowed) or _expr_uses_cartesian(
+            node.right, shadowed
+        )
+    if isinstance(node, _FunctionCall):
+        return _expr_uses_cartesian(node.arg, shadowed)
+    return False
 
 
 def _evaluate(node: _ExprNode, env: dict[str, mx.array]) -> mx.array:
@@ -383,7 +424,15 @@ class CustomForcePotential:
         for g_name, g_value in raw_globals.items():
             global_params[g_name] = float(g_value)
         object.__setattr__(self, "global_parameters", global_params)
-        object.__setattr__(self, "_expr_ast", parse_expression(self.expression))
+        expr_ast = parse_expression(self.expression)
+        shadowed = frozenset(params) | frozenset(global_params)
+        object.__setattr__(self, "_expr_ast", expr_ast)
+        object.__setattr__(self, "_shadowed_vars", shadowed)
+        object.__setattr__(
+            self,
+            "_uses_cartesian_vars",
+            self.term_type in ("bond", "pair") and _expr_uses_cartesian(expr_ast, shadowed),
+        )
 
     def _build_env(
         self,
@@ -531,15 +580,50 @@ class CustomForcePotential:
         j_idxs = geom["j_idxs"]
         r = geom["r"]
         eps = mx.array(1e-4, dtype=mx.float32)
-        env_plus = dict(env)
-        env_plus["r"] = r + eps
-        env_minus = dict(env)
-        env_minus["r"] = r - eps
-        e_plus = evaluate_expression(self._expr_ast, env_plus)
-        e_minus = evaluate_expression(self._expr_ast, env_minus)
-        dedr = (e_plus - e_minus) / (2.0 * eps)
-        safe_r = mx.maximum(r, mx.array(1e-12, dtype=mx.float32))
-        pair_forces = -(dedr / safe_r)[:, None] * displacement
+        if self._uses_cartesian_vars:
+            shadowed = self._shadowed_vars
+            update_r = "r" not in shadowed
+            update_rx = "rx" not in shadowed
+            update_ry = "ry" not in shadowed
+            update_rz = "rz" not in shadowed
+            axis_forces: list[mx.array] = []
+            for axis in range(3):
+                basis = mx.array(
+                    [1.0 if idx == axis else 0.0 for idx in range(3)],
+                    dtype=mx.float32,
+                )
+                disp_plus = displacement + eps * basis
+                disp_minus = displacement - eps * basis
+                env_plus = dict(env)
+                env_minus = dict(env)
+                if update_r:
+                    env_plus["r"] = _cf_norm(disp_plus)
+                    env_minus["r"] = _cf_norm(disp_minus)
+                if update_rx:
+                    env_plus["rx"] = disp_plus[:, 0]
+                    env_minus["rx"] = disp_minus[:, 0]
+                if update_ry:
+                    env_plus["ry"] = disp_plus[:, 1]
+                    env_minus["ry"] = disp_minus[:, 1]
+                if update_rz:
+                    env_plus["rz"] = disp_plus[:, 2]
+                    env_minus["rz"] = disp_minus[:, 2]
+                e_plus = evaluate_expression(self._expr_ast, env_plus)
+                e_minus = evaluate_expression(self._expr_ast, env_minus)
+                axis_forces.append(-(e_plus - e_minus) / (2.0 * eps))
+            pair_forces = mx.stack(axis_forces, axis=-1)
+        else:
+            if "r" in self._shadowed_vars:
+                return mx.zeros_like(positions)
+            env_plus = dict(env)
+            env_plus["r"] = r + eps
+            env_minus = dict(env)
+            env_minus["r"] = r - eps
+            e_plus = evaluate_expression(self._expr_ast, env_plus)
+            e_minus = evaluate_expression(self._expr_ast, env_minus)
+            dedr = (e_plus - e_minus) / (2.0 * eps)
+            safe_r = mx.maximum(r, mx.array(1e-12, dtype=mx.float32))
+            pair_forces = -(dedr / safe_r)[:, None] * displacement
         forces = mx.zeros_like(positions).at[i_idxs].add(pair_forces).at[j_idxs].add(
             -pair_forces
         )

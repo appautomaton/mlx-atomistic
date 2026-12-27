@@ -1227,6 +1227,80 @@ def test_covalent_mlmm_composable_with_callable_and_aceff_and_artifact(tmp_path)
         CovalentMLMMForceTerm.from_prepared(stripped, wrong_z)
 
 
+def test_covalent_mlmm_aceff_energy_scale_and_validation(tmp_path):
+    from mlx_atomistic.mlmm import _resolve_active_term_adapter
+
+    full = _build_peptide_chromophore_system(with_pme=True)
+    stripped = strip_covalent_active_region(full, CR2_ACTIVE, expected_charge=0)
+    save_prepared_system(stripped, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    cell = Cell.orthorhombic(BOX)
+    pos = mx.array(stripped.positions, dtype=mx.float32)
+
+    raw_cfg, state = make_synthetic_tensornet2_fixture(seed=7, coulomb_cutoff=None)
+    cfg = TensorNet2Config.from_mapping(raw_cfg)
+    weights = TensorNet2Weights.from_state_dict(
+        {k: mx.array(np.asarray(v, np.float32)) for k, v in state.items()}, cfg
+    )
+    z_map = {"H": 1, "C": 6, "N": 7, "O": 8}
+    qm_z = np.array([z_map[str(full.symbols[i])] for i in CR2_ACTIVE] + [1, 1], dtype=np.int32)
+
+    kcal_scale = EV_TO_KJ_MOL_CODATA / 4.184
+    aceff_ev = AceFFForceTerm(
+        weights, cfg, qm_z, coulomb_cutoff=None, remove_ref_energy=True, energy_scale=1.0
+    )
+    aceff_kcal = AceFFForceTerm(
+        weights, cfg, qm_z, coulomb_cutoff=None, remove_ref_energy=True, energy_scale=kcal_scale
+    )
+    aceff_kj = AceFFForceTerm(
+        weights,
+        cfg,
+        qm_z,
+        coulomb_cutoff=None,
+        remove_ref_energy=True,
+        energy_scale=EV_TO_KJ_MOL_CODATA,
+    )
+
+    term_ev = CovalentMLMMForceTerm.from_artifact(artifact, aceff_ev)
+    term_kcal = CovalentMLMMForceTerm.from_artifact(artifact, aceff_kcal)
+    term_kj = CovalentMLMMForceTerm.from_artifact(artifact, aceff_kj)
+    assert term_ev.energy_scale == pytest.approx(EV_TO_KJ_MOL_CODATA)
+    assert term_kcal.energy_scale == pytest.approx(4.184)
+    assert term_kj.energy_scale == pytest.approx(1.0)
+
+    e_ev, f_ev = term_ev.energy_forces(pos, cell=cell)
+    e_kcal, f_kcal = term_kcal.energy_forces(pos, cell=cell)
+    raw_kcal_e, raw_kcal_f = aceff_kcal.energy_forces(
+        term_kcal.project_positions(pos, cell=cell), cell=None
+    )
+    assert float(e_kcal.item()) == pytest.approx(
+        4.184 * float(raw_kcal_e.item()), rel=1e-6, abs=1e-4
+    )
+    assert float(e_kcal.item()) == pytest.approx(float(e_ev.item()), rel=1e-5, abs=1e-3)
+    np.testing.assert_allclose(np.asarray(f_kcal), np.asarray(f_ev), rtol=1e-4, atol=1e-3)
+    assert float(np.max(np.abs(np.asarray(raw_kcal_f)))) > 0.0
+
+    # Explicit caller energy_scale continues to override auto scaling.
+    term_override = CovalentMLMMForceTerm.from_artifact(artifact, aceff_kcal, energy_scale=2.5)
+    assert term_override.energy_scale == pytest.approx(2.5)
+    e_override, _ = term_override.energy_forces(pos, cell=cell)
+    assert float(e_override.item()) == pytest.approx(
+        2.5 * float(raw_kcal_e.item()), rel=1e-6, abs=1e-4
+    )
+
+    for bad_scale in (True, False, 0.0, -1.0, float("nan"), float("inf"), np.complex128(1.0)):
+        aceff_kcal.energy_scale = bad_scale
+        with pytest.raises(ValueError, match="AceFFForceTerm\\.energy_scale"):
+            CovalentMLMMForceTerm.from_artifact(artifact, aceff_kcal)
+        with pytest.raises(ValueError, match="AceFFForceTerm\\.energy_scale"):
+            _resolve_active_term_adapter(
+                aceff_kcal,
+                n_qm=len(qm_z),
+                qm_atomic_numbers=qm_z,
+                sys_to_angstrom=1.0,
+            )
+
+
 # ---------------------------------------------------------------------------
 # 4. End-to-end hybrid classical + CovalentMLMMForceTerm CPU MD (NVT & NVE)
 # ---------------------------------------------------------------------------

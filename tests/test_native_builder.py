@@ -2321,3 +2321,152 @@ def test_wrapped_water_resid_collision_and_charmm_formal_charges() -> None:
     assert infer_residue_net_charges(Structure(chains=[Chain("A", charmm_res)])) == pytest.approx(
         1.0
     )
+
+
+def test_charmm_xml_rejects_invalid_multiplicities_and_wraps_harmonic_impropers(
+    tmp_path: Path,
+) -> None:
+    def _write_str(name: str, dihedral_line: str, improper_line: str) -> Path:
+        path = tmp_path / name
+        path.write_text(
+            "\n".join(
+                [
+                    "* multiplicity and branch-cut test",
+                    "read rtf card append",
+                    "MASS 1 C1 12.011 C",
+                    "MASS 2 N1 14.007 N",
+                    "MASS 3 O1 15.999 O",
+                    "MASS 4 H1 1.008 H",
+                    "RESI WRP 0.0",
+                    "ATOM CA C1 0.0",
+                    "ATOM NA N1 0.0",
+                    "ATOM OA O1 0.0",
+                    "ATOM HA H1 0.0",
+                    "BOND CA NA NA OA OA HA",
+                    "END",
+                    "read para card flex append",
+                    "BONDS",
+                    "C1 N1 300.0 1.45",
+                    "N1 O1 300.0 1.40",
+                    "O1 H1 300.0 1.00",
+                    "ANGLES",
+                    "C1 N1 O1 50.0 120.0",
+                    "N1 O1 H1 50.0 110.0",
+                    "DIHEDRALS",
+                    dihedral_line,
+                    "IMPROPER",
+                    improper_line,
+                    "NONBONDED",
+                    "C1 0.0 -0.10 1.90",
+                    "N1 0.0 -0.15 1.80",
+                    "O1 0.0 -0.15 1.70",
+                    "H1 0.0 -0.02 1.20",
+                    "END",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    neg_imp = _write_str("neg_imp.str", "C1 N1 O1 H1 1.0 2 0.0", "C1 N1 O1 H1 10.0 -2 0.0")
+    with pytest.raises(ValueError, match="non-negative periodicity"):
+        charmm_residue_to_xml(neg_imp, "WRP")
+
+    zero_dih = _write_str("zero_dih.str", "C1 N1 O1 H1 1.0 0 0.0", "C1 N1 O1 H1 10.0 0 180.0")
+    with pytest.raises(ValueError, match="positive periodicity"):
+        charmm_residue_to_xml(zero_dih, "WRP")
+
+    neg_dih = _write_str("neg_dih.str", "C1 N1 O1 H1 1.0 -1 0.0", "C1 N1 O1 H1 10.0 0 180.0")
+    with pytest.raises(ValueError, match="positive periodicity"):
+        charmm_residue_to_xml(neg_dih, "WRP")
+
+    wrapped = tmp_path / "wrapped.str"
+    wrapped.write_text(
+        "\n".join(
+            [
+                "* wrapped harmonic improper across branch cut",
+                "read rtf card append",
+                "MASS 1 C1 12.011 C",
+                "MASS 2 N1 14.007 N",
+                "MASS 3 O1 15.999 O",
+                "MASS 4 H1 1.008 H",
+                "RESI WRP 0.0",
+                "ATOM CA C1 0.0",
+                "ATOM NA N1 0.0",
+                "ATOM OA O1 0.0",
+                "ATOM HA H1 0.0",
+                "BOND CA NA CA OA CA HA",
+                "END",
+                "read para card flex append",
+                "BONDS",
+                "C1 N1 300.0 1.45",
+                "C1 O1 500.0 1.23",
+                "C1 H1 340.0 1.09",
+                "ANGLES",
+                "N1 C1 O1 50.0 120.0",
+                "N1 C1 H1 40.0 120.0",
+                "O1 C1 H1 40.0 120.0",
+                "IMPROPER",
+                "C1 N1 O1 H1 10.0 0 180.0",
+                "NONBONDED",
+                "C1 0.0 -0.10 1.90",
+                "N1 0.0 -0.15 1.80",
+                "O1 0.0 -0.15 1.70",
+                "H1 0.0 -0.02 1.20",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    xml_text = charmm_residue_to_xml(wrapped, "WRP")
+    assert 'energy="k*atan2(sin(theta-theta0),cos(theta-theta0))^2"' in xml_text
+
+    ff = XMLForceField.from_xml_strings(xml_text)
+    assert len(ff.harmonic_impropers) == 1
+    assert np.isclose(ff.harmonic_impropers[0].theta0_rad, np.pi, atol=1e-6)
+
+    for angle_deg in (170.0, -170.0):
+        angle = np.deg2rad(angle_deg)
+        coords = np.array(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, np.cos(angle), -np.sin(angle)],
+            ],
+            dtype=np.float64,
+        )
+        res = Residue(
+            name="WRP",
+            resid=1,
+            chain_id="A",
+            atoms=[
+                AtomRecord("CA", "C", coords[0]),
+                AtomRecord("NA", "N", coords[1]),
+                AtomRecord("OA", "O", coords[2]),
+                AtomRecord("HA", "H", coords[3]),
+            ],
+        )
+        st = Structure(chains=[Chain("A", [res])], bonds=[(0, 1), (0, 2), (0, 3)])
+        prepared = ff.create_prepared_system(st, constraints="none")
+        bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+        imp_term = next(term for term in bundle.force_terms if term.name == "improper")
+        energy, forces = imp_term.energy_forces(bundle.system.positions, cell=None)
+        expected_e = (10.0 * 4.184) * (np.deg2rad(10.0) ** 2)
+        assert float(np.array(energy)) == pytest.approx(expected_e, rel=1e-4, abs=1e-4)
+
+        eps = 1e-3
+        pos_np = np.array(bundle.system.positions, dtype=np.float32)
+        fd = np.zeros_like(pos_np)
+        for atom in range(pos_np.shape[0]):
+            for axis in range(3):
+                plus = pos_np.copy()
+                minus = pos_np.copy()
+                plus[atom, axis] += eps
+                minus[atom, axis] -= eps
+                e_plus = float(np.array(imp_term.energy_forces(plus, cell=None)[0]))
+                e_minus = float(np.array(imp_term.energy_forces(minus, cell=None)[0]))
+                fd[atom, axis] = -(e_plus - e_minus) / (2.0 * eps)
+        np.testing.assert_allclose(np.array(forces), fd, rtol=5e-3, atol=5e-3)

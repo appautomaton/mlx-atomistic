@@ -468,3 +468,167 @@ class TestCustomForceAutograd:
 
         grad_k = mx.grad(param_loss)(mx.array([5.0], dtype=mx.float32))
         np.testing.assert_allclose(np.asarray(grad_k), [0.5 * 0.25 * 0.25], atol=1e-5)
+
+    def test_unary_minus_power_precedence_analytical(self):
+        import mlx.core as mx
+
+        env = {"r": mx.array(2.5, dtype=mx.float32)}
+        assert float(evaluate_expression(parse_expression("-r**2"), env)) == pytest.approx(
+            -6.25, abs=1e-6
+        )
+        assert float(evaluate_expression(parse_expression("+r**2"), env)) == pytest.approx(
+            6.25, abs=1e-6
+        )
+        assert float(evaluate_expression(parse_expression("(-r)**2"), env)) == pytest.approx(
+            6.25, abs=1e-6
+        )
+        assert float(evaluate_expression(parse_expression("2**-3"), {})) == pytest.approx(
+            0.125, abs=1e-7
+        )
+        assert float(evaluate_expression(parse_expression("2**+3"), {})) == pytest.approx(
+            8.0, abs=1e-6
+        )
+        assert float(evaluate_expression(parse_expression("2**-3**2"), {})) == pytest.approx(
+            2.0 ** (-9), abs=1e-7
+        )
+        assert float(evaluate_expression(parse_expression("-2**-3"), {})) == pytest.approx(
+            -0.125, abs=1e-7
+        )
+        assert float(evaluate_expression(parse_expression("2**3**2"), {})) == pytest.approx(
+            512.0, abs=1e-5
+        )
+
+        # Analytical value and derivative check for exp(-(r - 1.0)**2) at r = 1.5.
+        positions = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], dtype=np.float32)
+        expected_e = float(np.exp(-0.25))
+        term = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="exp(-(r - 1.0)**2)",
+            term_type="bond",
+        )
+        energy, forces = term.energy_forces(positions)
+        assert float(np.array(energy)) == pytest.approx(expected_e, rel=1e-6, abs=1e-6)
+        np.testing.assert_allclose(
+            np.array(forces),
+            np.array([[-expected_e, 0.0, 0.0], [expected_e, 0.0, 0.0]], dtype=np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    @pytest.mark.parametrize(
+        ("expr", "expected"),
+        [
+            ("1e-5", 1e-5),
+            ("2.5E+3", 2500.0),
+            ("1e4", 10000.0),
+            (".5e-2", 0.005),
+            ("1.e-3", 0.001),
+            ("1.5e-2 + 2.5e-2", 0.04),
+        ],
+    )
+    def test_scientific_notation_tokens(self, expr, expected):
+        value = float(evaluate_expression(parse_expression(expr), {}))
+        assert value == pytest.approx(expected, rel=1e-6, abs=1e-10)
+
+    def test_standalone_e_identifier_and_malformed_exponents(self):
+        import mlx.core as mx
+
+        env = {"e": mx.array(np.e, dtype=mx.float32)}
+        assert float(evaluate_expression(parse_expression("2*e - 1"), env)) == pytest.approx(
+            2.0 * np.e - 1.0, rel=1e-6
+        )
+        assert float(evaluate_expression(parse_expression("e + 1"), env)) == pytest.approx(
+            np.e + 1.0, rel=1e-6
+        )
+        for bad in ("1e", "1e+", "1e-", "2.5E", ".5e-", "1.e", "."):
+            with pytest.raises(ValueError):
+                parse_expression(bad)
+
+    @pytest.mark.parametrize("term_type", ["bond", "pair"])
+    @pytest.mark.parametrize(
+        ("expression", "params"),
+        [
+            (
+                "0.5 * (kx * rx ** 2 + ky * ry ** 2 + kz * rz ** 2)",
+                {"kx": [2.0], "ky": [4.0], "kz": [6.0]},
+            ),
+            (
+                "rx * exp(-r ** 2) + 0.5 * ry / r + 0.25 * kz * rz ** 2",
+                {"kz": [3.0]},
+            ),
+        ],
+    )
+    def test_cartesian_forces_without_autograd_match_autograd(
+        self, term_type, expression, params
+    ):
+        positions = np.array([[0.1, 0.2, 0.3], [1.2, 0.7, -0.25]], dtype=np.float32)
+        auto_term = CustomForcePotential(
+            indices=[(0, 1)],
+            expression=expression,
+            parameters=params,
+            term_type=term_type,
+            use_autograd=True,
+        )
+        fd_term = CustomForcePotential(
+            indices=[(0, 1)],
+            expression=expression,
+            parameters=params,
+            term_type=term_type,
+            use_autograd=False,
+        )
+        e_auto, f_auto = auto_term.energy_forces(positions)
+        e_fd, f_fd = fd_term.energy_forces(positions)
+        assert float(np.array(e_fd)) == pytest.approx(float(np.array(e_auto)), abs=1e-6)
+        np.testing.assert_allclose(np.array(f_fd), np.array(f_auto), rtol=2e-3, atol=2e-3)
+
+    def test_fd_forces_preserve_shadowed_vars_and_pbc(self):
+        from mlx_atomistic.core import Cell
+
+        positions = np.array([[0.1, 0.2, 0.3], [1.2, 0.7, -0.25]], dtype=np.float32)
+        cases = [
+            ("rx * rz", {}, {"rz": 2.0}),
+            ("r * rx", {"r": [5.0]}, {}),
+            ("2.0 * r", {}, {"r": 3.0}),
+        ]
+        for expression, params, globals_ in cases:
+            auto_term = CustomForcePotential(
+                indices=[(0, 1)],
+                expression=expression,
+                parameters=params,
+                global_parameters=globals_,
+                term_type="bond",
+                use_autograd=True,
+            )
+            fd_term = CustomForcePotential(
+                indices=[(0, 1)],
+                expression=expression,
+                parameters=params,
+                global_parameters=globals_,
+                term_type="bond",
+                use_autograd=False,
+            )
+            e_auto, f_auto = auto_term.energy_forces(positions)
+            e_fd, f_fd = fd_term.energy_forces(positions)
+            assert float(np.array(e_fd)) == pytest.approx(float(np.array(e_auto)), abs=1e-6)
+            np.testing.assert_allclose(np.array(f_fd), np.array(f_auto), rtol=2e-3, atol=2e-3)
+
+        cell = Cell.orthorhombic([6.0, 6.0, 6.0])
+        pbc_positions = np.array([[0.1, 0.2, 0.3], [5.8, 0.5, 5.9]], dtype=np.float32)
+        pbc_auto = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="0.5 * rx ** 2 + ry * r + 0.25 * rz ** 2",
+            term_type="pair",
+            use_autograd=True,
+        )
+        pbc_fd = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="0.5 * rx ** 2 + ry * r + 0.25 * rz ** 2",
+            term_type="pair",
+            use_autograd=False,
+        )
+        e_pbc_auto, f_pbc_auto = pbc_auto.energy_forces(pbc_positions, cell=cell)
+        e_pbc_fd, f_pbc_fd = pbc_fd.energy_forces(pbc_positions, cell=cell)
+        assert float(np.array(e_pbc_fd)) == pytest.approx(float(np.array(e_pbc_auto)), abs=1e-6)
+        np.testing.assert_allclose(
+            np.array(f_pbc_fd), np.array(f_pbc_auto), rtol=2e-3, atol=2e-3
+        )
