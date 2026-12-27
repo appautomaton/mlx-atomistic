@@ -106,15 +106,21 @@ class MolfileRecord:
             Nested tuple that does not depend on the order in which the bonds are listed.
 
         Raises:
-            ValueError: If the record has ``unresolved`` entries, or if ``atom_order`` does
-                not name every atom exactly once.
+            ValueError: If the record has ``unresolved`` entries, or if ``atom_order`` holds
+                anything but integers or does not name every atom exactly once.
         """
 
         if self.unresolved:
             msg = f"cannot compare an ambiguous record: {'; '.join(self.unresolved)}"
             raise ValueError(msg)
         n_atoms = len(self.formal_charges)
-        order = range(n_atoms) if atom_order is None else [int(index) for index in atom_order]
+        order = list(range(n_atoms) if atom_order is None else atom_order)
+        # A fraction, truth value or digit string is a mistake, even if it converts to an index.
+        if not all(
+            isinstance(index, (int, np.integer)) and not isinstance(index, bool) for index in order
+        ):
+            msg = "atom_order must hold integer atom indices"
+            raise ValueError(msg)
         if sorted(order) != list(range(n_atoms)):
             msg = f"atom_order must name each of the {n_atoms} atoms exactly once"
             raise ValueError(msg)

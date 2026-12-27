@@ -146,6 +146,28 @@ def test_a_known_atom_mapping_connects_files_with_another_atom_order():
 
 
 @pytest.mark.parametrize(
+    "order",
+    [
+        [0.8, 1.2, 2, 3, 4],
+        [0.0, 1, 2, 3, 4],
+        np.arange(5.0),
+        [False, True, 2, 3, 4],
+        [np.False_, np.True_, 2, 3, 4],
+        "01234",
+        ["0", "1", "2", "3", "4"],
+        [None, 1, 2, 3, 4],
+    ],
+    ids=repr,
+)
+def test_an_atom_mapping_is_never_converted_to_integers(order):
+    record = read_molfile_record(_text(HALOMETHANE, HALOMETHANE_BONDS))
+    for integers in (range(5), np.arange(5), [np.int32(0), 1, np.uint8(2), 3, 4]):
+        assert record.comparison_key(integers) == record.comparison_key()
+    with pytest.raises(ValueError, match="integer atom indices"):
+        record.comparison_key(order)
+
+
+@pytest.mark.parametrize(
     ("text", "reason"),
     [
         (_text(HALOMETHANE, _with_first_bond(1, 2, 1, 4)), "atoms 1 and 2 has unknown stereo"),
