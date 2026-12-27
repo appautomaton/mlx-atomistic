@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 
 from mlx_atomistic._ozaki import gemm
+from mlx_atomistic._ozaki.policy import Hardware
+from mlx_atomistic.qc import _backend
 from mlx_atomistic.qc._backend import max_width_for_ozaki, qc_gemm, round_rows_for_ozaki
 
 
@@ -120,11 +122,36 @@ def test_qc_rounding_strided_rows_and_extremes():
     np.testing.assert_array_equal(result.view(np.uint64), expected.view(np.uint64))
 
 
+def _products(a: np.ndarray, b: np.ndarray, expected: np.ndarray):
+    """Return the product and its transpose, so each operand holds the tails once."""
+    return (a, b, expected), (b.T, a.T, expected.T)
+
+
+@pytest.mark.parametrize("target", [16, 18])
+def test_qc_leaves_a_fully_cancelled_dot_to_float64(monkeypatch, target):
+    # The tail is the whole answer of this single column, and rounding a row to the
+    # grid can remove it. The guard must decide before the Metal product starts.
+    host = Hardware("darwin", True, True, 27, 10, 32 << 30)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", lambda **_: host)
+    monkeypatch.setattr(_backend, "ozaki_gemm", lambda *_, **__: pytest.fail("unexpected Metal"))
+    for left, right, _ in _products(*_tail_case()):
+        result, info = qc_gemm(
+            left, right, backend="ozaki", target_prefix=target, allow_cpu_fallback_for_small=False
+        )
+        assert (info.route, info.reason) == ("blas", "dynamic range exceeds ozaki headroom")
+        np.testing.assert_array_equal(result, left @ right, strict=True)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(("target", "budget"), _QC_BUDGETS)
 def test_qc_ozaki_tail_budget(ozaki_gpu, target, budget):
     a, b, expected = _tail_case()
-    for left, right, exact in ((a, b, expected), (b.T, a.T, expected.T)):
+    # A second column gives 1 - tail - 1. With two columns the guard bounds the absolute
+    # error, which stays far below its limit of 1e-13, so the product runs on Metal.
+    b = np.hstack([b, b])
+    b[1, 1] = -1.0
+    expected = np.hstack([expected, -expected])
+    for left, right, exact in _products(a, b, expected):
         result, info = qc_gemm(
             left, right, backend="ozaki", target_prefix=target, allow_cpu_fallback_for_small=False
         )
@@ -133,4 +160,5 @@ def test_qc_ozaki_tail_budget(ozaki_gpu, target, budget):
         # This tail distinguishes the requested input grids even if the raw
         # dot would fit without pre-rounding and pass both error budgets.
         tail = 2.0**-60
-        assert result[exact == tail].item() == (0.0 if target == 16 else tail)
+        assert (result[exact == tail] == (0.0 if target == 16 else tail)).all()
+        assert np.count_nonzero(exact == tail) == 2

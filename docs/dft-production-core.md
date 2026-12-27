@@ -130,6 +130,10 @@ Both paths use reduced-coordinate Monkhorst-Pack meshes and `0.5|G + k|²`,
 including Bloch-phase local and nonlocal pseudopotential evaluation.
 `run_periodic_band_structure` reuses a converged unpolarized SCF or portable
 frozen density and solves non-self-consistently along a high-symmetry path.
+A bound `PeriodicSCFResult` must carry verified exchange-correlation provenance
+matching the requested `xc_functional` (defaulting to production PBE), while an
+unbound `PeriodicFrozenDensity` allows explicit cross-functional comparisons
+without rerunning SCF.
 `run_periodic_spin_band_energies` takes a converged `fixed_magnetization`
 fixed-occupation collinear spin `PeriodicSCFResult` using
 `ProductionSpinPBEExchangeCorrelation` and standard `Hpsi` precision, evaluates
