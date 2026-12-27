@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from mlx_atomistic.prep._amber_io import AmberPrmtop
@@ -14,6 +15,7 @@ from mlx_atomistic.prep.topology_import import (
     _ELEMENT_MASSES,
     _ELEMENT_SYMBOLS,
     _amber_all_atom_type_contexts,
+    _coordinate_name_conflict,
     _infer_symbol,
     import_amber_prmtop,
     import_charmm_psf,
@@ -403,9 +405,10 @@ def test_native_charmm_psf_uses_mass_and_resolved_type(tmp_path: Path):
         "HE  0.0 -0.02 1.2\n"
         "END\n"
     )
+    names = ["CA", "CLA", "CAL", "SOD", "SOD", "NA", "CL", "HE"]
     pdb_lines = [
-        f"ATOM  {idx + 1:5d}  C   LIG A   1    {float(idx):8.3f}   0.000   0.000  1.00  0.00"
-        for idx in range(8)
+        f"ATOM  {idx + 1:5d}  {name:<3s} LIG A   1    {float(idx):8.3f}   0.000   0.000  1.00  0.00"
+        for idx, name in enumerate(names)
     ]
     pdb.write_text("\n".join([*pdb_lines, "END"]) + "\n")
 
@@ -506,3 +509,74 @@ def test_gromacs_import_uses_atomtype_atomic_number_columns(tmp_path: Path):
         match="unsupported_terms:gromacs_malformed_atomtypes",
     ):
         import_gromacs_top_gro(top_path=bad_top, gro_path=gro)
+
+
+def _name_conflict(topology: str, given: str, *, width: int = 4, bonds=(), charges=None):
+    """Compare names written as ``NAME`` or ``NAME:Element`` within one residue."""
+
+    names, _, elements = zip(*(atom.partition(":") for atom in topology.split()), strict=True)
+    symbols = [element or name[0].upper() for name, element in zip(names, elements, strict=True)]
+    return _coordinate_name_conflict(
+        np.asarray(given.replace("_", " ").split(","), dtype=f"<U{width}"),
+        atom_names=names,
+        atom_types=symbols,
+        symbols=np.asarray(symbols),
+        masses=np.asarray([_ELEMENT_MASSES[symbol] for symbol in symbols]),
+        charges=np.zeros(len(names)) if charges is None else np.asarray(charges),
+        residue_names=["RES"] * len(names),
+        residue_ids=[1] * len(names),
+        chain_ids=["A"] * len(names),
+        bonds=np.asarray(bonds, dtype=int).reshape(-1, 2),
+    )
+
+
+@pytest.mark.parametrize(
+    ("topology", "given", "renamed"),
+    [
+        ("N HN CA HB1 HB2", "N,H,CA,HB2,HB3", 3),
+        ("HA1 HA2 HH31 HH32", "1HA,2HA,1HH3,2HH3", 4),
+        ("OH2 H1 H2", "OW,HW1,HW2", 3),
+        ("SOD:Na CLA:Cl POT:K CES:Cs ZN:Zn", "Na+,Cl-,K,CS,ZN2", 5),
+        ("CD OT1 OT2", "CD1,O,OXT", 3),
+        ("C1 H1", "_,_", 0),
+        ("HO3A1 HO3A2", "HO3A,HO3A", 0),
+        ("ca cb", "CA,CB", 0),
+    ],
+)
+def test_coordinate_names_accept_other_conventions(topology: str, given: str, renamed: int):
+    assert _name_conflict(topology, given) == (renamed, None)
+
+
+@pytest.mark.parametrize(
+    ("topology", "given", "atom"),
+    [
+        ("OW HW1 HW2", "HW1,OW,HW2", 1),
+        ("SOD:Na CLA:Cl", "CLA,SOD", 1),
+        ("ZN:Zn MG:Mg", "MG,ZN", 1),
+        ("CB CAL:Ca", "CAL,C1", 2),
+        ("OH2 POT:K", "POT,OH2", 1),
+    ],
+)
+def test_coordinate_names_refuse_another_element(topology: str, given: str, atom: int):
+    _, conflict = _name_conflict(topology, given)
+    assert conflict is not None
+    assert conflict.startswith(f"atom {atom} is ")
+
+
+def test_coordinate_names_accept_only_interchangeable_atoms_in_another_order():
+    water = {"topology": "O H1 H2", "given": "O,H2,H1", "bonds": [(0, 1), (0, 2)]}
+    assert _name_conflict(**water) == (2, None)
+    _, unequal_charges = _name_conflict(**water, charges=[-0.8, 0.3, 0.5])
+    assert unequal_charges is not None
+
+    # A ring edge pair may trade places only together with its hydrogens.
+    ring = "CG CD1 CD2 HD1 HD2"
+    bonds = [(0, 1), (2, 0), (1, 3), (2, 4)]
+    assert _name_conflict(ring, "CG,CD2,CD1,HD2,HD1", bonds=bonds) == (4, None)
+    _, crossed = _name_conflict(ring, "CG,CD2,CD1,HD1,HD2", bonds=bonds)
+    assert crossed is not None
+    assert "CD2 in the coordinate file and CD1 in topology residue RES 1" in crossed
+
+    # Two branches of a chain are not interchangeable.
+    _, chain = _name_conflict("CA CB CG CD", "CA,CG,CB,CD", bonds=[(0, 1), (1, 2), (2, 3)])
+    assert chain is not None

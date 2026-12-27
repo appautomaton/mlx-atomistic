@@ -19,6 +19,7 @@ from mlx_atomistic.dft._compact import (
     _CompactLaneState,
     _remap_initial_coefficients,
     _require_layout,
+    _validate_kpoints_cutoff_grid_coverage,
 )
 from mlx_atomistic.dft._memory import (
     _active_plane_wave_bound,
@@ -715,6 +716,13 @@ class _PeriodicSCFController:
         )
         if not np.isfinite(cutoff_hartree) or cutoff_hartree <= 0.0:
             raise ValueError("cutoff_hartree must be finite and positive")
+        if basis_integer_g is None:
+            _validate_kpoints_cutoff_grid_coverage(
+                system.grid,
+                cutoff_hartree,
+                kpoint_mesh.points,
+                context="periodic SCF",
+            )
         grid_size = system.grid.size
         nlcc_groups: list[tuple[object, list[int], np.ndarray]] = []
         nlcc_build_bytes = 0

@@ -24,6 +24,7 @@ from mlx_atomistic.forcefields import (
     NonbondedPotential,
     PairRestrictedNonbondedPotential,
     PeriodicDihedralPotential,
+    PositionalRestraintPotential,
     RBDihedralPotential,
 )
 from mlx_atomistic.md import LennardJonesPotential
@@ -1717,3 +1718,34 @@ def test_nonbonded_switch_matches_the_quintic_polynomial(distance):
     slope = (reference(distance + 1.0e-5) - reference(distance - 1.0e-5)) / 2.0e-5
     assert float(np.array(energy)) == pytest.approx(reference(distance), abs=1.0e-6)
     np.testing.assert_allclose(np.array(forces)[:, 0], [slope, -slope], atol=1.0e-5)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [np.diag([10.0, 11.0, 12.0]), [[10.0, 0.0, 0.0], [3.0, 11.0, 0.0], [2.0, -2.0, 12.0]]],
+    ids=["orthorhombic", "triclinic"],
+)
+def test_positional_restraint_uses_the_nearest_image_of_its_reference(matrix):
+    cell = Cell(np.asarray(matrix, dtype=np.float32))
+    reference = np.array([[0.1, 5.0, 6.0], [9.8, 0.2, 11.9]], dtype=np.float32)
+    offset = np.array([[-0.3, 0.2, 0.1], [0.4, -0.5, 0.3]], dtype=np.float32)
+    images = np.array([[1.0, 0.0, 0.0], [-1.0, 1.0, -1.0]], dtype=np.float32) @ matrix
+    placements = [
+        (reference + offset, reference),
+        (reference + offset + images, reference),
+        (reference + offset, reference + images),
+        (reference + offset - images, reference + 2.0 * images),
+    ]
+    for positions, held in placements:
+        term = PositionalRestraintPotential(held.astype(np.float32), [True, True], k=7.0)
+        positions = mx.array(positions, dtype=mx.float32)
+        energy, forces = term.energy_forces(positions, cell)
+        assert float(energy) == pytest.approx(3.5 * np.sum(offset**2), rel=2e-4)
+        np.testing.assert_allclose(forces, -7.0 * offset, atol=5e-5)
+        np.testing.assert_array_equal(term.potential_energy(positions, cell), energy)
+
+        # Without a cell the spring acts on absolute positions.
+        direct = positions - mx.array(held, dtype=mx.float32)
+        energy, forces = term.energy_forces(positions)
+        np.testing.assert_array_equal(forces, -7.0 * direct)
+        np.testing.assert_array_equal(energy, 0.5 * 7.0 * mx.sum(mx.sum(direct * direct, axis=-1)))

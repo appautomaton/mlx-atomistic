@@ -2596,6 +2596,75 @@ def test_import_charmm_psf_maps_reversed_wildcard_harmonic_improper(tmp_path: Pa
     ]
 
 
+def test_import_charmm_psf_refuses_only_used_periodic_impropers(tmp_path: Path):
+    from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
+
+    fixture_root = Path("tests/fixtures/charmm")
+    source = fixture_root / "native-mini.psf"
+    psf = tmp_path / "improper.psf"
+    psf.write_text(
+        source.read_text().replace(
+            "       0 !NIMPHI: impropers",
+            "       1 !NIMPHI: impropers\n       5       3       1       6",
+            1,
+        )
+    )
+    prm = tmp_path / "improper.prm"
+    prm.write_text(
+        (fixture_root / "native-mini.prm").read_text().replace(
+            "CMAP\n", "IMPROPER\nO X X C 12.0 2 180.0\n\nCMAP\n", 1
+        )
+    )
+    coords = fixture_root / "native-mini.pdb"
+
+    assert import_charmm_psf(psf_path=source, params=[prm], coords_path=coords).impropers.size == 0
+    with pytest.raises(TopologyImportError, match="uses multiplicity 2") as caught:
+        import_charmm_psf(psf_path=psf, params=[prm], coords_path=coords)
+    assert caught.value.code == "charmm_unsupported_improper_multiplicity"
+
+
+def test_import_charmm_psf_refuses_coordinates_in_another_order(tmp_path: Path):
+    from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
+
+    fixture_root = Path("tests/fixtures/charmm")
+    lines = (fixture_root / "native-mini.pdb").read_text().splitlines()
+    pdb = tmp_path / "order.pdb"
+    crd = tmp_path / "order.crd"
+
+    def imported(path: Path):
+        return import_charmm_psf(
+            psf_path=fixture_root / "native-mini.psf",
+            params=[fixture_root / "native-mini.prm"],
+            coords_path=path,
+        )
+
+    def write_crd(names: list[str]) -> None:
+        records = [
+            f"{index:5d}{1:5d} ALA  {name:<4s}{index:10.5f}{0.0:10.5f}{0.0:10.5f} A    1"
+            for index, name in enumerate(names, start=1)
+        ]
+        crd.write_text("\n".join(["* order", f"{len(names):5d}", *records]) + "\n")
+
+    # Lines 3 and 7 hold CA and CB, two carbons with different bonds.
+    swapped = list(lines)
+    swapped[3], swapped[7] = swapped[7], swapped[3]
+    pdb.write_text("\n".join(swapped) + "\n")
+    with pytest.raises(TopologyImportError, match="atom 3 is CB ") as caught:
+        imported(pdb)
+    assert caught.value.code == "charmm_coordinate_atom_order_mismatch"
+
+    names = ["N", "H", "CA", "HA", "C", "O", "CB", "HB1"]
+    write_crd([*names[:4], "O", "C", *names[6:]])
+    with pytest.raises(TopologyImportError, match="does not denote C"):
+        imported(crd)
+
+    write_crd(["N", "HN", *names[2:7], "HB3"])
+    prepared = imported(crd)
+    np.testing.assert_array_equal(prepared.positions[:, 0], np.arange(1, 9))
+    assert prepared.atom_names.tolist() == names
+    assert any("names 2 atoms differently" in warning for warning in prepared.metadata.warnings)
+
+
 def test_import_charmm_psf_blocks_unsupported_virtual_site_records(tmp_path: Path):
     from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
 

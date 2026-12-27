@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlx_atomistic.benchmarks.charged_pme import prepare_payload
+from mlx_atomistic.core import Cell
+from mlx_atomistic.forcefields import HarmonicBondPotential, PositionalRestraintPotential
 from mlx_atomistic.prep.io import (
     load_prepared_system,
     save_prepared_system,
@@ -514,3 +517,70 @@ def test_replicate_prepared_system_keeps_global_nbfix_type_override_count(tmp_pa
     assert report["array_term_counts"]["nbfix_pair_overrides"] == 1
     artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
     assert artifact.arrays["nbfix_type_pairs"].tolist() == [["O", "H"]]
+
+
+def test_replication_rejoins_wrapped_molecules_and_their_references():
+    whole = _complete_prepared_fixture()
+    # Two of the four atoms cross the x face of the 10-unit cell.
+    shift = np.asarray([-0.7, 0.0, 0.0], dtype=np.float32)
+    positions = whole.positions + shift
+    wrapped = positions - np.asarray([10.0, 0.0, 0.0]) * np.floor(positions[:, :1] / 10.0)
+    offset = np.asarray([[0.05, 0.0, 0.1]], dtype=np.float32)
+    source = replace(
+        whole,
+        positions=wrapped.astype(np.float32),
+        reference_positions=(positions + offset).astype(np.float32),
+    )
+    result = replicate_prepared_system(source, (2, 1, 1))
+
+    # The virtual site joins all four atoms, so each replica is a rigid copy.
+    copies = np.asarray(result.positions).reshape((2, 4, 3))
+    expected = whole.positions - whole.positions[0]
+    np.testing.assert_allclose(copies - copies[:, :1], np.stack([expected] * 2), atol=2e-6)
+    np.testing.assert_allclose(copies[1] - copies[0], [[10.0, 0.0, 0.0]] * 4, atol=2e-6)
+    # Every atom keeps its displacement from the restraint reference.
+    held = np.asarray(result.reference_positions) - result.positions
+    np.testing.assert_allclose(held, np.tile(offset, (8, 1)), atol=2e-6)
+    np.testing.assert_array_equal(source.positions, wrapped.astype(np.float32))
+
+    # Bonds, constraints and restraints cost the same in the larger cell.
+    cells = [Cell(np.asarray(value.cell_lengths)) for value in (source, result)]
+    for term in (
+        lambda value: HarmonicBondPotential(value.bonds, value.bond_k, value.bond_length),
+        lambda value: HarmonicBondPotential(
+            value.constraints, np.full(len(value.constraints), 9.0), value.constraint_distance
+        ),
+        lambda value: PositionalRestraintPotential(
+            value.reference_positions, np.ones(len(value.symbols), dtype=bool), k=3.0
+        ),
+    ):
+        energies = [
+            float(term(value).potential_energy(mx.array(value.positions), cell))
+            for value, cell in zip((source, result), cells, strict=True)
+        ]
+        assert energies[1] == pytest.approx(2.0 * energies[0], rel=1e-4, abs=1e-6)
+        # Continuous coordinates give the same energy without the cell.
+        direct = float(term(result).potential_energy(mx.array(result.positions)))
+        assert direct == pytest.approx(energies[1], rel=1e-4, abs=1e-6)
+
+    # One replica keeps the source images exactly.
+    single = replicate_prepared_system(source, (1, 1, 1))
+    np.testing.assert_array_equal(single.positions, source.positions)
+    np.testing.assert_array_equal(single.reference_positions, source.reference_positions)
+
+
+def test_replication_refuses_a_molecule_bonded_to_its_own_image():
+    source = _complete_prepared_fixture()
+    positions = np.asarray(
+        [[0.5, 0.5, 0.5], [3.9, 0.5, 0.5], [7.2, 0.5, 0.5], [1.0, 1.0, 0.5]], dtype=np.float32
+    )
+    periodic = replace(
+        source,
+        positions=positions,
+        reference_positions=positions.copy(),
+        bonds=np.asarray([[0, 1], [1, 2], [2, 0]], dtype=np.int32),
+        bond_k=np.full(3, 100.0, dtype=np.float32),
+        bond_length=np.full(3, 3.3, dtype=np.float32),
+    )
+    with pytest.raises(PreparedSupercellError, match="bonded to its own periodic image"):
+        replicate_prepared_system(periodic, (2, 1, 1))

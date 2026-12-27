@@ -993,10 +993,9 @@ def _parse_charmm_improper_parameter(
         raise TopologyImportError(msg)
     try:
         k = parse_fortran_float(fields[4]) * KCAL_TO_KJ
-        # CHARMM impropers use a harmonic form. Seven-column parameter records
-        # retain a historical zero field before the equilibrium angle rather
-        # than a periodicity declaration.
-        periodicity = 0.0
+        # CHARMM uses the harmonic form only when the field before the angle is
+        # zero. The value is kept so that a topology using another one is refused.
+        periodicity = parse_fortran_float(fields[5]) if len(fields) >= 7 else 0.0
         phase = np.deg2rad(parse_fortran_float(fields[-1]))
         kind = "harmonic"
     except ValueError as exc:
@@ -1184,7 +1183,11 @@ def _charmm_type_key(atom_type: str) -> str:
     return str(atom_type).strip().upper()
 
 
-def _read_charmm_coordinates(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _read_charmm_coordinates(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return positions, atom names, cell lengths, and cell matrix."""
+
     path = Path(path)
     lines = read_text_lines(
         path,
@@ -1201,8 +1204,9 @@ def _read_charmm_pdb_coordinates(
     lines: Sequence[str],
     *,
     path: Path | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     positions: list[tuple[float, float, float]] = []
+    names: list[str] = []
     cell_lengths = np.asarray([], dtype=np.float32)
     cell_matrix = np.asarray([], dtype=np.float32)
     for line_number, line in enumerate(lines, start=1):
@@ -1219,11 +1223,13 @@ def _read_charmm_pdb_coordinates(
             continue
         try:
             if len(line) >= 54:
+                name = line[12:16].strip()
                 x = parse_fortran_float(line[30:38])
                 y = parse_fortran_float(line[38:46])
                 z = parse_fortran_float(line[46:54])
             else:
                 fields = line.split()
+                name = fields[2]
                 x = parse_fortran_float(fields[6])
                 y = parse_fortran_float(fields[7])
                 z = parse_fortran_float(fields[8])
@@ -1246,6 +1252,7 @@ def _read_charmm_pdb_coordinates(
                 legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
             )
         positions.append((x, y, z))
+        names.append(name)
     if not positions:
         raise TopologyImportError(
             code="charmm_malformed_coordinates",
@@ -1255,7 +1262,7 @@ def _read_charmm_pdb_coordinates(
             legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
         )
     positions_array = np.asarray(positions, dtype=np.float32)
-    return positions_array, cell_lengths, cell_matrix
+    return positions_array, np.asarray(names, dtype="<U4"), cell_lengths, cell_matrix
 
 
 def _read_charmm_pdb_cryst1(
@@ -1317,7 +1324,7 @@ def _parse_charmm_crd_atom_line(
     body: str,
     *,
     is_ext: bool,
-) -> tuple[float, float, float] | None:
+) -> tuple[str, tuple[float, float, float]] | None:
     if not is_ext and len(body) >= 50:
         if (
             _is_crd_int_or_overflow(body[0:5], 5)
@@ -1328,7 +1335,7 @@ def _parse_charmm_crd_atom_line(
             chunks = (body[20:30].strip(), body[30:40].strip(), body[40:50].strip())
             if all(chunk and " " not in chunk for chunk in chunks):
                 try:
-                    return (
+                    return body[16:20].strip(), (
                         parse_fortran_float(chunks[0]),
                         parse_fortran_float(chunks[1]),
                         parse_fortran_float(chunks[2]),
@@ -1346,7 +1353,7 @@ def _parse_charmm_crd_atom_line(
         chunks = (body[40:60].strip(), body[60:80].strip(), body[80:100].strip())
         if all(chunk and " " not in chunk for chunk in chunks):
             try:
-                return (
+                return body[32:40].strip(), (
                     parse_fortran_float(chunks[0]),
                     parse_fortran_float(chunks[1]),
                     parse_fortran_float(chunks[2]),
@@ -1366,7 +1373,7 @@ def _parse_charmm_crd_atom_line(
         tail_fields = body[10:].split()
         if len(tail_fields) >= 5:
             try:
-                return (
+                return tail_fields[1], (
                     parse_fortran_float(tail_fields[2]),
                     parse_fortran_float(tail_fields[3]),
                     parse_fortran_float(tail_fields[4]),
@@ -1388,7 +1395,7 @@ def _parse_charmm_crd_atom_line(
     if head1 not in {"*" * 5, "*" * 10} and not _is_int_token(head1):
         return None
     try:
-        return (
+        return fields[3], (
             parse_fortran_float(fields[4]),
             parse_fortran_float(fields[5]),
             parse_fortran_float(fields[6]),
@@ -1401,7 +1408,7 @@ def _read_charmm_crd_coordinates(
     lines: Sequence[str],
     *,
     path: Path | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     header_index: int | None = None
     header_line = ""
     for idx, raw_line in enumerate(lines):
@@ -1447,12 +1454,13 @@ def _read_charmm_crd_coordinates(
     is_ext = any(tok.upper() == "EXT" for tok in header_tokens[1:])
 
     positions: list[tuple[float, float, float]] = []
+    names: list[str] = []
     for line_number, raw_line in enumerate(lines[header_index + 1 :], start=header_index + 2):
         if not raw_line.strip():
             continue
         body = raw_line.rstrip("\r\n")
-        coords = _parse_charmm_crd_atom_line(body, is_ext=is_ext)
-        if coords is None:
+        record = _parse_charmm_crd_atom_line(body, is_ext=is_ext)
+        if record is None:
             raise TopologyImportError(
                 code="charmm_malformed_coordinates",
                 path=path,
@@ -1461,6 +1469,7 @@ def _read_charmm_crd_coordinates(
                 detail="malformed CHARMM .crd atom record",
                 legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
             )
+        name, coords = record
         if not all(is_finite_float32(val) for val in coords):
             raise TopologyImportError(
                 code="charmm_malformed_coordinates",
@@ -1471,6 +1480,7 @@ def _read_charmm_crd_coordinates(
                 legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
             )
         positions.append(coords)
+        names.append(name)
 
     if len(positions) != atom_count:
         raise TopologyImportError(
@@ -1481,8 +1491,13 @@ def _read_charmm_crd_coordinates(
             detail=f"header declared {atom_count} atoms, parsed {len(positions)}",
             legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
         )
-    positions_array = np.asarray(positions, dtype=np.float32)
-    return positions_array, np.asarray([], dtype=np.float32), np.asarray([], dtype=np.float32)
+    empty = np.asarray([], dtype=np.float32)
+    return (
+        np.asarray(positions, dtype=np.float32),
+        np.asarray(names, dtype="<U8" if is_ext else "<U4"),
+        empty,
+        empty,
+    )
 
 
 def _read_charmm_xsc_box(path: Path) -> tuple[np.ndarray, np.ndarray]:

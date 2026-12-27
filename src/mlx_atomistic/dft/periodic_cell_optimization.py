@@ -10,6 +10,7 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic.dft._compact import _validate_kpoints_cutoff_grid_coverage
 from mlx_atomistic.dft._periodic_artifact_contracts import (
     periodic_scf_calculation_contract,
 )
@@ -102,6 +103,12 @@ def _cutoff_basis_topology(
     cutoff_hartree: float,
     kpoint_mesh: KPointMesh,
 ) -> tuple[np.ndarray, ...]:
+    _validate_kpoints_cutoff_grid_coverage(
+        system.grid,
+        cutoff_hartree,
+        kpoint_mesh.points,
+        context="periodic cell optimization",
+    )
     return tuple(
         np.asarray(
             PlaneWaveBasis.from_reduced_kpoint(

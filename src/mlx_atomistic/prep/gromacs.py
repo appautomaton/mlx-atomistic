@@ -26,6 +26,8 @@ from mlx_atomistic.prep.schema import (
 )
 from mlx_atomistic.prep.topology_import import (
     _ELEMENT_SYMBOLS,
+    _coordinate_name_conflict,
+    _coordinate_name_warnings,
     _hydrogen_bond_constraints,
     _infer_symbol,
     _ion_mask_from_residues,
@@ -245,7 +247,9 @@ def import_gromacs_top_gro(
     resolved_top = Path(top_path)
     resolved_gro = _resolve_gromacs_gro_path(gro_path, coords_path)
     topology = _read_gromacs_topology(resolved_top)
-    positions, velocities, cell_lengths, cell_matrix = _read_gromacs_gro(resolved_gro)
+    positions, velocities, coordinate_names, cell_lengths, cell_matrix = _read_gromacs_gro(
+        resolved_gro
+    )
     expanded = _expand_gromacs_topology(topology, path=resolved_top)
     atom_count = int(expanded["positions_atom_count"])
     if positions.shape != (atom_count, 3):
@@ -292,6 +296,26 @@ def import_gromacs_top_gro(
         )
 
     residue_names = np.asarray(expanded["residue_names"], dtype=str)
+    renamed_atom_count, name_conflict = _coordinate_name_conflict(
+        coordinate_names,
+        atom_names=expanded["atom_names"],
+        atom_types=expanded["atom_types"],
+        symbols=symbols,
+        masses=expanded["masses"],
+        charges=expanded["charges"],
+        residue_names=residue_names,
+        residue_ids=expanded["residue_ids"],
+        chain_ids=expanded["chain_ids"],
+        bonds=expanded["bonds"],
+    )
+    if name_conflict is not None:
+        raise _gromacs_gro_error(
+            code="gromacs_coordinate_atom_order_mismatch",
+            category="malformed_input",
+            path=resolved_gro,
+            detail=name_conflict,
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
     ligand_mask = _ligand_mask_from_residues(residue_names)
     water_mask = _water_mask_from_residues(residue_names)
     ion_mask = _ion_mask_from_residues(residue_names)
@@ -406,6 +430,7 @@ def import_gromacs_top_gro(
         warnings=[
             "Imported with the native GROMACS parser for the declared supported subset. "
             "Preprocessing and unsupported directives are rejected.",
+            *_coordinate_name_warnings(renamed_atom_count),
         ],
     )
     prepared = PreparedSystem(
@@ -1849,7 +1874,11 @@ def _bond_graph_pairs_within(
     return pairs
 
 
-def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _read_gromacs_gro(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return positions, velocities, atom names, cell lengths, and cell matrix."""
+
     lines = read_text_lines(
         path,
         label="GROMACS coordinate file",
@@ -1895,6 +1924,7 @@ def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
 
     positions: list[tuple[float, float, float]] = []
     velocities: list[tuple[float, float, float]] = []
+    names: list[str] = []
     expected_has_velocity: bool | None = None
     for line_number, raw_line in enumerate(lines[2 : 2 + atom_count], start=3):
         try:
@@ -1932,6 +1962,7 @@ def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
                 legacy_blocker="unsupported_terms:gromacs_malformed_gro",
             )
         positions.append(position)
+        names.append(raw_line[10:15].strip())
         if vel_nm is not None:
             velocity = (
                 vel_nm[0] * NM_TO_ANGSTROM,
@@ -1960,7 +1991,13 @@ def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         path=path,
         line_number=box_line_number,
     )
-    return position_array, velocity_array, cell_lengths, cell_matrix
+    return (
+        position_array,
+        velocity_array,
+        np.asarray(names, dtype="<U5"),
+        cell_lengths,
+        cell_matrix,
+    )
 
 
 def _parse_gromacs_gro_box(

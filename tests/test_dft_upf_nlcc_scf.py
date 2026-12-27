@@ -2119,6 +2119,7 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
         )
 
         # 2. Metal cancellation probe + real mixed NLCC stress with spies.
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
         mx.set_default_device(mx.gpu)
         previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
         sv_g, sg_g, vg_g, cvg_g, mg_g = eval_cancellation_probe()
@@ -2156,12 +2157,12 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
             assert current_cache <= strict_cache_limit
             return orig_grid(self, strain)
 
-        def spy_kpt(self, strain, start, stop):
+        def spy_kpt(self, strain, start, stop, *, chunk_phases=None):
             dev = mx.default_device().type
             assert dev == mx.DeviceType.gpu
             assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
             kpt_devices.append(dev)
-            return orig_kpt(self, strain, start, stop)
+            return orig_kpt(self, strain, start, stop, chunk_phases=chunk_phases)
 
         def spy_xc(self, density, grid, *args, **kwargs):
             dev = mx.default_device().type
@@ -2250,6 +2251,7 @@ def test_nlcc_metal_stress_cancellation_and_mixed_parity(
             scf_config=cfg,
             base_result=scf_gpu,
         )
+        assert mx.default_device().type == mx.DeviceType.gpu
         assert fd_gpu.scf_evaluations == 0
         assert stress_gpu.base_variational_energy_error is not None
         assert stress_gpu.base_variational_energy_error < 5.0e-5
@@ -2912,7 +2914,7 @@ def test_nlcc_collinear_spin_metal_matches_cpu_and_verifies_device(
             scoped.setattr(_admission, "admit", spy_admit)
             scoped.setattr(mx, "clear_cache", spy_clear_cache)
 
-            # 1. A disallowed spin+NLCC route must refuse before GPU Hpsi or core build.
+            # 1. Disallowed spin+NLCC routes must refuse before GPU Hpsi or core build.
             with pytest.raises(ValueError, match="standard Hpsi precision"):
                 run_periodic_scf(
                     system,
@@ -2921,13 +2923,26 @@ def test_nlcc_collinear_spin_metal_matches_cpu_and_verifies_device(
                     n_bands=3,
                     config=replace(cfg, hpsi_precision="compensated"),
                 )
-            with pytest.raises(ValueError, match="spin-unpolarized"):
+            with pytest.raises(ValueError, match="point-group-reduced"):
+                run_periodic_scf(
+                    system,
+                    cutoff_hartree=6.0,
+                    kpoint_mesh=_point_group_reduced_gamma_mesh(),
+                    n_bands=3,
+                    config=cfg,
+                    pause_after_iteration=1,
+                )
+            with pytest.raises(ValueError, match="fixed_magnetization"):
                 run_periodic_scf(
                     system,
                     cutoff_hartree=6.0,
                     kpoint_mesh=mesh,
                     n_bands=3,
-                    config=cfg,
+                    config=replace(
+                        cfg,
+                        spin=PeriodicCollinearSpinConfig(mode="unconstrained", magnetization=None),
+                        smearing=PeriodicFermiDiracSmearing(width_hartree=0.01),
+                    ),
                     pause_after_iteration=1,
                 )
             assert len(hpsi_devices) == 0 and len(xc_devices) == 0 and not events
@@ -2963,6 +2978,29 @@ def test_nlcc_collinear_spin_metal_matches_cpu_and_verifies_device(
             assert "clear_cache" not in events
             assert len(xc_devices) >= scf_gpu.iterations
             assert len(hpsi_devices) >= 2 * scf_gpu.iterations
+
+            # 2b. Supported same-process Metal pause and continuation matches continuous SCF.
+            paused_gpu = run_periodic_scf(
+                system,
+                cutoff_hartree=6.0,
+                kpoint_mesh=mesh,
+                n_bands=3,
+                config=cfg,
+                pause_after_iteration=1,
+            )
+            assert paused_gpu.continuation is not None
+            assert not paused_gpu.converged and paused_gpu.iterations == 1
+            resumed_gpu = run_periodic_scf(
+                system,
+                cutoff_hartree=6.0,
+                kpoint_mesh=mesh,
+                n_bands=3,
+                config=cfg,
+                continue_from=paused_gpu.continuation,
+            )
+            assert resumed_gpu.converged and resumed_gpu.iterations == scf_gpu.iterations
+            assert abs(resumed_gpu.total_energy - scf_gpu.total_energy) <= 1.0e-6
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
 
             # 3. Direct Metal force call reuses retained core and runs GPU spin XC.
             events.clear()

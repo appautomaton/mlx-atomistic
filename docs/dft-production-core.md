@@ -79,6 +79,12 @@ Dense diagonalization remains the tiny-grid reference for the legacy path.
 Periodic SCF and bands use the MLX-native block-Davidson/Rayleigh-Ritz solver
 without building the full plane-wave Hamiltonian. Diagnostics expose residuals,
 orthonormality error, subspace work, and convergence metadata.
+Physical `run_periodic_scf`, `run_cutoff_convergence_ladder`, band calculations,
+and cell-optimization reference capture verify before admission that the FFT
+grid represents the full wavefunction sphere `0.5 |G + k|^2 <= cutoff_hartree`
+for every requested k-point without clipping, while preserving transported
+fixed-integer strain bases, direct `PlaneWaveBasis` construction, and explicit
+caller density-grid choices.
 
 Periodic SCF reports one device-inclusive `effective_potential` timing for the
 independent Hartree and exchange-correlation branches. They share a single MLX
