@@ -8,8 +8,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
-from mlx_atomistic.displacement import tracer_mean_squared_displacement
+from mlx_atomistic.displacement import (
+    MultiOriginTracerDisplacement,
+    multi_origin_tracer_mean_squared_displacement,
+    tracer_mean_squared_displacement,
+)
 
 CUBIC = np.diag([10.0, 10.0, 10.0])
 SKEWED = np.array([[10.0, 0.0, 0.0], [4.0, 9.0, 0.0], [-2.0, 3.0, 8.0]])
@@ -133,3 +138,421 @@ def test_invalid_inputs_are_rejected():
         run([frame], cell=[10.0, 10.0, 10.0])
     # Only selected particles must be finite.
     assert run([frame, bad], particles=[0]).mean_squared[1] == 0.0
+
+
+def _direct_multi_origin_msd(
+    unwrapped: np.ndarray,
+    lags: list[int],
+    *,
+    particles: list[int] | None = None,
+    drift_reference: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    tracers = unwrapped if particles is None else unwrapped[:, particles, :]
+    if drift_reference is not None:
+        tracers = tracers - np.mean(unwrapped[:, drift_reference, :], axis=1, keepdims=True)
+    n_frames = unwrapped.shape[0]
+    counts = np.array([n_frames - lag for lag in lags], dtype=np.int64)
+    msd = np.empty(len(lags), dtype=np.float64)
+    for idx, lag in enumerate(lags):
+        if lag == 0:
+            msd[idx] = 0.0
+        else:
+            diffs = tracers[lag:] - tracers[:-lag]
+            msd[idx] = float(np.mean(np.sum(diffs * diffs, axis=-1)))
+    return counts, msd
+
+
+@pytest.mark.parametrize("matrix", [CUBIC, SKEWED], ids=["cubic", "skewed"])
+@pytest.mark.parametrize("as_mlx", [False, True], ids=["numpy", "mlx"])
+def test_multi_origin_msd_matches_direct_sum_across_periodic_crossings(matrix, as_mlx):
+    rng = np.random.default_rng(11)
+    # Biased random walk crosses multiple boundaries while staying well inside half a cell.
+    steps = np.array([1.2, -0.7, 0.5]) + rng.uniform(-0.35, 0.35, size=(36, 4, 3))
+    path = np.concatenate([np.zeros((1, 4, 3)), np.cumsum(steps, axis=0)], axis=0)
+    path += np.array([9.2, 8.7, 7.6])
+    assert np.ptp(np.floor(path @ np.linalg.inv(matrix)), axis=0).max() >= 3
+
+    wrapped = [_wrap(frame, matrix) for frame in path]
+    if as_mlx:
+        wrapped = [mx.array(frame, dtype=mx.float32) for frame in wrapped]
+
+    lags = [0, 1, 3, 7, 12]
+    result = multi_origin_tracer_mean_squared_displacement(
+        wrapped,
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(matrix),
+        particles=[2, 0],
+    )
+    assert isinstance(result, MultiOriginTracerDisplacement)
+    expected_counts, expected_msd = _direct_multi_origin_msd(path, lags, particles=[2, 0])
+    np.testing.assert_allclose(result.lag_times, np.array(lags) * 0.25, atol=0.0, rtol=0.0)
+    np.testing.assert_array_equal(result.origin_counts, expected_counts)
+    tol = 1e-4 if as_mlx else 1e-11
+    np.testing.assert_allclose(result.mean_squared, expected_msd, rtol=tol, atol=tol)
+    assert result.mean_squared[0] == 0.0
+    expected_step = float(np.max(np.linalg.norm(steps[:, [2, 0], :], axis=-1)))
+    assert result.largest_step == pytest.approx(expected_step, abs=1e-4 if as_mlx else 1e-12)
+    assert not result.lag_times.flags.writeable
+    assert not result.origin_counts.flags.writeable
+    assert not result.mean_squared.flags.writeable
+
+    # Unwrapped input and non-monotonic lag order match the exact same direct sum.
+    unordered = [7, 0, 2]
+    unwrapped = multi_origin_tracer_mean_squared_displacement(
+        path,
+        frame_interval=2.0,
+        lags=unordered,
+        cell=None,
+        particles=[0, 2],
+    )
+    u_counts, u_msd = _direct_multi_origin_msd(path, unordered, particles=[0, 2])
+    np.testing.assert_allclose(unwrapped.lag_times, [14.0, 0.0, 4.0])
+    np.testing.assert_array_equal(unwrapped.origin_counts, u_counts)
+    np.testing.assert_allclose(unwrapped.mean_squared, u_msd, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("cell_matrix", "half_edge", "delta", "expected_lag2"),
+    [
+        (np.diag([8.0, 8.0, 8.0]), 4.0, 1e-8, (-3.0 + 1e-8) ** 2),
+        (np.diag([8.0, 8.0, 8.0]), 4.0, -1e-8, (5.0 - 1e-8) ** 2),
+        (SKEWED, 5.0, 1e-8, (-4.0 + 1e-8) ** 2),
+        (SKEWED, 5.0, -1e-8, (6.0 - 1e-8) ** 2),
+    ],
+    ids=["cubic-above-half", "cubic-below-half", "skew-above-half", "skew-below-half"],
+)
+def test_multi_origin_unwrapping_preserves_float64_precision_across_bisector(
+    cell_matrix, half_edge, delta, expected_lag2
+):
+    # FP32 collapses half_edge +/- 1e-8 onto the exact bisector and picks the wrong image.
+    xs = (0.0, half_edge + delta, half_edge + 1.0 + delta)
+    frames = [np.array([[x, 0.0, 0.0]], dtype=np.float64) for x in xs]
+    result = multi_origin_tracer_mean_squared_displacement(
+        frames,
+        frame_interval=0.5,
+        lags=[0, 1, 2],
+        cell=Cell(cell_matrix),
+    )
+    np.testing.assert_allclose(result.mean_squared[2], expected_lag2, rtol=1e-12, atol=1e-12)
+    assert result.largest_step == pytest.approx(half_edge - abs(delta), abs=1e-12)
+
+    # The drift reference group uses the exact same float64 minimum-image unwrapping.
+    ref_frames = [np.array([[0.0, 0.0, 0.0], [x, 0.0, 0.0]], dtype=np.float64) for x in xs]
+    ref_result = multi_origin_tracer_mean_squared_displacement(
+        ref_frames,
+        frame_interval=0.5,
+        lags=[0, 2],
+        cell=Cell(cell_matrix),
+        particles=[0],
+        drift_reference=[1],
+    )
+    np.testing.assert_allclose(ref_result.mean_squared[1], expected_lag2, rtol=1e-12, atol=1e-12)
+
+
+def test_multi_origin_sheared_basis_fails_closed():
+    # Legitimate sheared basis for cubic L=8 where 27-image search around round(frac) misses 0.
+    sheared_cubic = np.array([[8.0, 0.0, 0.0], [40.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    frames = [
+        np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+        np.array([[0.0, 3.2, 0.0]], dtype=np.float64),
+    ]
+    with pytest.raises(ValueError, match="cell=None"):
+        multi_origin_tracer_mean_squared_displacement(
+            frames,
+            frame_interval=1.0,
+            lags=[0, 1],
+            cell=Cell(sheared_cubic),
+        )
+    unwrapped = multi_origin_tracer_mean_squared_displacement(
+        frames, frame_interval=1.0, lags=[0, 1], cell=None
+    )
+    np.testing.assert_allclose(unwrapped.mean_squared, [0.0, 10.24], rtol=1e-12, atol=1e-12)
+    assert unwrapped.largest_step == pytest.approx(3.2, abs=1e-12)
+
+
+def test_multi_origin_drift_is_kept_by_default_and_removed_only_with_reference():
+    rng = np.random.default_rng(19)
+    n_frames = 25
+    # Two mobile tracers (0, 1), three host framework atoms (2, 3, 4), one NaN spectator (5).
+    relative_steps = np.zeros((n_frames - 1, 5, 3), dtype=np.float64)
+    relative_steps[:, :2, :] = np.array([0.35, -0.25, 0.15]) + rng.uniform(
+        -0.2, 0.2, size=(n_frames - 1, 2, 3)
+    )
+    relative_steps[:, 2:5, :] = rng.uniform(-0.08, 0.08, size=(n_frames - 1, 3, 3))
+    drift_steps = np.broadcast_to(np.array([1.2, -0.8, 0.6]), (n_frames - 1, 1, 3))
+    total_steps = relative_steps + drift_steps
+    path = np.concatenate([np.zeros((1, 5, 3)), np.cumsum(total_steps, axis=0)], axis=0)
+    path += np.array(
+        [[1.0, 2.0, 3.0], [8.5, 7.5, 6.5], [0.2, 8.8, 1.1], [9.7, 0.3, 7.8], [4.0, 4.0, 4.0]]
+    )
+    # Both tracers and reference atoms cross skewed cell boundaries multiple times.
+    assert np.ptp(np.floor(path[:, 2:5, :] @ np.linalg.inv(SKEWED)), axis=0).max() >= 2
+
+    frames = []
+    for frame in path:
+        full = np.empty((6, 3), dtype=np.float64)
+        full[:5] = _wrap(frame, SKEWED)
+        full[5] = np.nan
+        frames.append(full)
+
+    lags = [0, 1, 4, 9]
+    raw = multi_origin_tracer_mean_squared_displacement(
+        frames,
+        frame_interval=0.1,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0, 1],
+    )
+    _, raw_expected = _direct_multi_origin_msd(path, lags, particles=[0, 1])
+    np.testing.assert_allclose(raw.mean_squared, raw_expected, rtol=1e-11, atol=1e-11)
+
+    corrected = multi_origin_tracer_mean_squared_displacement(
+        frames,
+        frame_interval=0.1,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0, 1],
+        drift_reference=[2, 3, 4],
+    )
+    counts_expected, corr_expected = _direct_multi_origin_msd(
+        path, lags, particles=[0, 1], drift_reference=[2, 3, 4]
+    )
+    np.testing.assert_array_equal(corrected.origin_counts, counts_expected)
+    np.testing.assert_allclose(corrected.mean_squared, corr_expected, rtol=1e-11, atol=1e-11)
+    # Default leaves drift in, so it differs sharply from reference-subtracted MSD.
+    assert raw.mean_squared[-1] > 4.0 * corrected.mean_squared[-1]
+    assert corrected.largest_step == pytest.approx(
+        float(np.max(np.linalg.norm(total_steps, axis=-1))), abs=1e-12
+    )
+
+    # Explicit self-reference removes rigid collective motion cleanly when requested.
+    base_pair = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    rigid = [_wrap(base_pair + t * np.array([1.5, 0.5, 0.0]), CUBIC) for t in range(10)]
+    self_sub = multi_origin_tracer_mean_squared_displacement(
+        rigid,
+        frame_interval=1.0,
+        lags=[0, 1, 5],
+        cell=Cell(CUBIC),
+        particles=[0, 1],
+        drift_reference=[0, 1],
+    )
+    np.testing.assert_allclose(self_sub.mean_squared, [0.0, 0.0, 0.0], atol=1e-14)
+
+
+def test_multi_origin_streams_generators_reused_buffers_and_lag_zero_only():
+    alive: list[weakref.ref] = []
+    most_alive = 0
+
+    def separate_frames():
+        nonlocal most_alive
+        alive.clear()
+        for t in range(60):
+            most_alive = max(most_alive, sum(ref() is not None for ref in alive))
+            frame = np.full((4, 3), 0.2 * t, dtype=np.float64)
+            alive.append(weakref.ref(frame))
+            yield frame
+
+    def one_buffer():
+        buffer = np.zeros((4, 3), dtype=np.float64)
+        for t in range(60):
+            buffer[:] = 0.2 * t
+            buffer[3] = np.nan
+            yield buffer
+
+    lags = range(0, 11, 5)
+    expected = 3.0 * (0.2 * np.array(list(lags), dtype=np.float64)) ** 2
+    expected_counts = np.array([60 - lag for lag in lags], dtype=np.int64)
+    for source in (separate_frames, one_buffer):
+        result = multi_origin_tracer_mean_squared_displacement(
+            source(),
+            frame_interval=0.5,
+            lags=lags,
+            cell=None,
+            particles=[0, 2],
+        )
+        np.testing.assert_array_equal(result.origin_counts, expected_counts)
+        np.testing.assert_allclose(result.mean_squared, expected, atol=1e-12)
+    assert most_alive <= 2
+
+    # Lag 0 alone works even on a single-frame trajectory.
+    single = multi_origin_tracer_mean_squared_displacement(
+        [np.zeros((2, 3))],
+        frame_interval=0.25,
+        lags=[0],
+        cell=None,
+    )
+    np.testing.assert_array_equal(single.origin_counts, [1])
+    np.testing.assert_allclose(single.lag_times, [0.0])
+    np.testing.assert_allclose(single.mean_squared, [0.0])
+    assert single.largest_step == 0.0
+
+
+def test_multi_origin_checks_admission_once_and_refuses_before_large_allocation(monkeypatch):
+    calls: list[int] = []
+
+    def record(*, additional_bytes: int) -> int:
+        calls.append(additional_bytes)
+        return additional_bytes
+
+    monkeypatch.setattr(_admission, "admit", record)
+    for n_frames in (12, 30):
+        frames = [np.full((3, 3), 0.1 * t) for t in range(n_frames)]
+        multi_origin_tracer_mean_squared_displacement(
+            frames,
+            frame_interval=1.0,
+            lags=[0, 1, 4],
+            cell=None,
+            particles=[0, 1],
+        )
+    # Admission is checked once per call (never per frame) and depends on max_lag, not length.
+    assert len(calls) == 2
+    assert calls[0] == calls[1] > 0
+    # Triclinic unwrapping and a reference group raise the simultaneous workspace estimate.
+    multi_origin_tracer_mean_squared_displacement(
+        [np.full((3, 3), 0.1 * t) for t in range(6)],
+        frame_interval=1.0,
+        lags=[0, 1, 4],
+        cell=Cell(SKEWED),
+        particles=[0, 1],
+        drift_reference=[2],
+    )
+    assert len(calls) == 3
+    assert calls[2] > calls[0]
+
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    orig_empty = np.empty
+    orig_array = np.array
+    orig_arange = np.arange
+
+    def guarded_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 1024:
+            pytest.fail(f"allocated large buffer {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    def guarded_array(obj, *args, **kwargs):
+        if np.size(obj) > 1024:
+            pytest.fail(f"copied large array of size {np.size(obj)} before admission")
+        return orig_array(obj, *args, **kwargs)
+
+    def guarded_arange(*args, **kwargs):
+        if len(args) >= 1 and isinstance(args[0], (int, np.integer)) and int(args[0]) > 1024:
+            pytest.fail(f"materialized large arange {args} before admission")
+        return orig_arange(*args, **kwargs)
+
+    huge_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (100_000_000, 3))
+    small_frame = np.zeros((2, 3), dtype=np.float64)
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "empty", guarded_empty)
+    monkeypatch.setattr(np, "array", guarded_array)
+    monkeypatch.setattr(np, "arange", guarded_arange)
+
+    def stream(first: np.ndarray, counter: list[int]):
+        for _ in range(3):
+            counter[0] += 1
+            yield first
+
+    for frame0, lags, particles in (
+        (small_frame, [0, 100_000_000], [0, 1]),
+        (small_frame, range(10**9), [0, 1]),
+        (huge_frame, [0, 1], None),
+    ):
+        consumed = [0]
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            multi_origin_tracer_mean_squared_displacement(
+                stream(frame0, consumed),
+                frame_interval=1.0,
+                lags=lags,
+                cell=None,
+                particles=particles,
+            )
+        assert consumed == [1]
+
+
+def test_multi_origin_invalid_inputs_and_insufficient_sampling():
+    frame = np.zeros((3, 3), dtype=np.float64)
+    bad = frame.copy()
+    bad[2, 0] = np.nan
+
+    def run(
+        frames,
+        *,
+        frame_interval=0.5,
+        lags=(0, 1),
+        cell=None,
+        particles=None,
+        drift_reference=None,
+    ):
+        return multi_origin_tracer_mean_squared_displacement(
+            frames,
+            frame_interval=frame_interval,
+            lags=lags,
+            cell=cell,
+            particles=particles,
+            drift_reference=drift_reference,
+        )
+
+    for interval in (0, 0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="frame_interval"):
+            run([frame, frame], frame_interval=interval)
+    for interval in (True, False, "0.5", None):
+        with pytest.raises(TypeError, match="frame_interval"):
+            run([frame, frame], frame_interval=interval)
+    with pytest.raises(ValueError, match="overflow"):
+        run([frame, frame], frame_interval=1e308, lags=[0, 10])
+
+    for bad_lags in (
+        [],
+        range(0),
+        range(-1, 2),
+        [[0, 1]],
+        [-1, 0],
+        [1, 1],
+        np.array([0, 2**63], dtype=np.uint64),
+    ):
+        with pytest.raises(ValueError, match="lags"):
+            run([frame, frame], lags=bad_lags)
+    for bad_lags in ([0.0], [True], [0, True], "01"):
+        with pytest.raises(TypeError, match="lags"):
+            run([frame, frame], lags=bad_lags)
+
+    # Insufficient frames for the requested maximum lag.
+    with pytest.raises(ValueError, match="at least one frame"):
+        run([], lags=[0])
+    with pytest.raises(ValueError, match="requires at least 2"):
+        run([frame], lags=[0, 1])
+    with pytest.raises(ValueError, match="requires at least 5"):
+        run([frame, frame, frame, frame], lags=[0, 2, 4])
+
+    for bad_ref in ([], [-1], [0, 0], [3]):
+        with pytest.raises(ValueError, match="drift_reference"):
+            run([frame, frame], drift_reference=bad_ref)
+    for bad_ref in ([0.0], [True], [0, True]):
+        with pytest.raises(TypeError, match="drift_reference"):
+            run([frame, frame], drift_reference=bad_ref)
+    with pytest.raises(ValueError, match="non-finite"):
+        run([frame, bad], particles=[0], drift_reference=[2])
+    with pytest.raises(ValueError, match="frame 1 has a different shape"):
+        run([frame, np.zeros((4, 3))])
+    with pytest.raises(TypeError, match="real"):
+        run([frame.astype(complex)], lags=[0])
+    with pytest.raises(ValueError, match="frame 1 moved too far to unwrap in float64"):
+        run([frame, frame + 1e20], cell=Cell(CUBIC))
+    # Finite coordinates whose step norm or squared lag displacement overflows float64.
+    with pytest.raises(ValueError, match="overflowed float64"):
+        run([np.zeros((1, 3)), np.array([[1e200, 0.0, 0.0]])], lags=[0, 1], cell=None)
+    with pytest.raises(ValueError, match="overflowed float64"):
+        run(
+            [
+                np.zeros((1, 3)),
+                np.array([[1e154, 0.0, 0.0]]),
+                np.array([[2e154, 0.0, 0.0]]),
+            ],
+            lags=[0, 2],
+            cell=None,
+        )
+    with pytest.raises(TypeError, match="cell"):
+        run([frame, frame], cell=[10.0, 10.0, 10.0])

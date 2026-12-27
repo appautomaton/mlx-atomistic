@@ -8,7 +8,38 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic import _admission
+from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell, as_mx_array
+
+_TRICLINIC_OFFSETS: np.ndarray = _TRICLINIC_IMAGE_OFFSETS_NP[1:].astype(np.float64)
+_CERT_HEIGHT_FACTOR = 1.5 * (1.0 - 1e-12)
+_LAZY_SEQ_PRECHECK = 1_048_576
+
+
+@dataclass(frozen=True)
+class MultiOriginTracerDisplacement:
+    """Multi-time-origin mean squared displacement of tracer particles.
+
+    Attributes:
+        lag_times: Read-only float64 lag times with shape ``(n_lags,)``, equal
+            to each requested lag index multiplied by ``frame_interval`` in the
+            caller's time unit.
+        origin_counts: Read-only int64 number of time origins averaged at each
+            requested lag, with shape ``(n_lags,)``. Entry ``k`` equals
+            ``n_frames - lags[k]``.
+        mean_squared: Read-only float64 mean squared displacement averaged over
+            every available time origin and selected tracer at each requested
+            lag, with shape ``(n_lags,)``. The unit is the squared length unit
+            of the input, and lag 0 is exact zero.
+        largest_step: Largest unwrapped distance any tracked particle (tracers
+            and any ``drift_reference`` particles) moved between two adjacent
+            frames before drift subtraction, in the input length unit.
+    """
+
+    lag_times: np.ndarray
+    origin_counts: np.ndarray
+    mean_squared: np.ndarray
+    largest_step: float
 
 
 @dataclass(frozen=True)
@@ -119,30 +150,428 @@ def tracer_mean_squared_displacement(
     return TracerDisplacement(mean_squared=mean_squared, largest_step=largest_step)
 
 
-def _particle_indices(particles: Sequence[int] | np.ndarray) -> np.ndarray:
-    indices = np.asarray(particles)
+def multi_origin_tracer_mean_squared_displacement(
+    frames: Iterable[mx.array | np.ndarray],
+    *,
+    frame_interval: float,
+    lags: Sequence[int] | np.ndarray,
+    cell: Cell | None,
+    particles: Sequence[int] | np.ndarray | None = None,
+    drift_reference: Sequence[int] | np.ndarray | None = None,
+) -> MultiOriginTracerDisplacement:
+    """Average squared tracer displacement over every available time origin.
+
+    Frames must be uniformly spaced by ``frame_interval`` and are consumed in
+    one pass on the CPU in float64, so generators and reused frame buffers are
+    supported. Memory is bounded by ``max(lags) + 1`` and the tracked particle
+    count rather than the trajectory length. Shared compute admission is checked
+    once before copying coordinates or allocating the lag ring buffer.
+
+    In a fixed periodic cell, adjacent frames are unwrapped in float64 by
+    choosing the shortest periodic image of each single-frame step. Minimum
+    image is never applied directly across a multi-frame lag. Each triclinic
+    step is certified against ``1.5`` times the smallest perpendicular height of
+    the cell, because any periodic image outside the 27-image neighborhood of
+    the nearest fractional shift has at least one fractional offset of magnitude
+    ``>= 1.5``. If a step on a skewed basis cannot be certified as the shortest
+    periodic image, this function fails closed rather than silently returning a
+    wrong image. Unwrap the trajectory first and pass ``cell=None`` in that
+    case. A particle that truly moves half a cell or more between adjacent
+    frames aliases to a shorter step, and wrapped coordinates cannot detect it.
+    A ``largest_step`` near half the smallest entry of
+    ``cell.perpendicular_heights`` warns that frames are too sparse, while a
+    small value still does not prove dense sampling because a move near a whole
+    lattice vector also wraps to a small step.
+
+    No translational drift is subtracted by default. When ``drift_reference`` is
+    provided, each reference particle is unwrapped with the same adjacent-frame
+    convention and the arithmetic mean displacement (reference centroid) of that
+    group is subtracted at every step. Do not pass the tracers themselves unless
+    you specifically intend to remove collective tracer motion, because
+    equal-weight centroid drift of the tracers biases self-diffusion and differs
+    from mass-weighted center-of-mass drift for unequal masses.
+
+    Overlapping time origins are correlated across origins and across lags. This
+    function reports displacement only, not a fitted diffusion coefficient or
+    ionic conductivity.
+
+    Args:
+        frames: Uniformly sampled coordinates with shape ``(n_atoms, 3)`` in
+            one length unit and a fixed particle order. At least
+            ``max(lags) + 1`` frames are required.
+        frame_interval: Finite positive time spacing between adjacent frames in
+            the caller's time unit.
+        lags: Non-empty sequence of distinct nonnegative integer lag indices.
+        cell: Fixed periodic cell in the same length unit for wrapped frames, or
+            ``None`` when frames are already unwrapped. Trajectories with a
+            changing cell must be unwrapped first.
+        particles: Distinct nonnegative indices of the tracer particles to
+            average. ``None`` selects all particles.
+        drift_reference: Optional distinct nonnegative indices of a reference
+            group whose unwrapped arithmetic mean displacement is subtracted
+            from every tracer step. ``None`` leaves collective drift intact.
+
+    Returns:
+        Lag times, origin counts, mean squared displacement at each requested
+        lag, and the largest adjacent-frame step across all tracked particles.
+
+    Raises:
+        TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
+            ``frame_interval`` is not a real number, if ``lags``, ``particles``,
+            or ``drift_reference`` does not hold integers, or if a frame is not
+            real.
+        ValueError: If ``frame_interval`` is not finite and positive, if
+            ``lags``, ``particles``, or ``drift_reference`` is invalid, if
+            ``frames`` has too few frames for ``max(lags)``, if a shape or
+            index is invalid, if a tracked coordinate is not finite, if a
+            periodic step cannot be unwrapped or certified in float64, or if a
+            step, norm, or mean squared displacement overflows float64.
+        MemoryError: If shared compute admission refuses the lag workspace.
+    """
+
+    if cell is not None and not isinstance(cell, Cell):
+        raise TypeError("cell must be a Cell, or None for unwrapped frames")
+    interval = _positive_finite_float(frame_interval, "frame_interval")
+    lag_arr, n_lags, max_lag = _parse_index_input(lags, "lags")
+    if not np.isfinite(float(max_lag) * interval):
+        raise ValueError("lag times overflow float64")
+    tracer_arr: np.ndarray | None = None
+    n_tracers_sel = 0
+    max_tracer = -1
+    if particles is not None:
+        tracer_arr, n_tracers_sel, max_tracer = _parse_index_input(particles, "particles")
+    ref_arr: np.ndarray | None = None
+    n_ref = 0
+    max_ref = -1
+    if drift_reference is not None:
+        ref_arr, n_ref, max_ref = _parse_index_input(drift_reference, "drift_reference")
+
+    matrix: np.ndarray | None = None
+    inverse: np.ndarray | None = None
+    ortho_lengths: np.ndarray | None = None
+    shifts: np.ndarray | None = None
+    cert_limit_sq = 0.0
+    if cell is not None:
+        matrix = np.asarray(cell.matrix, dtype=np.float64)
+        diagonal = np.diag(matrix)
+        if np.all(matrix == np.diag(diagonal)) and np.all(diagonal > 0.0):
+            ortho_lengths = diagonal.copy()
+        else:
+            inverse = np.linalg.inv(matrix)
+            shifts = _TRICLINIC_OFFSETS @ matrix
+            h_min = float(np.min(1.0 / np.linalg.norm(inverse, axis=0)))
+            cert_limit_sq = (_CERT_HEIGHT_FACTOR * h_min) ** 2
+
+    iterator = iter(frames)
+    try:
+        first_frame = next(iterator)
+    except StopIteration:
+        raise ValueError("frames must contain at least one frame") from None
+
+    shape = tuple(np.shape(first_frame))
+    if len(shape) != 2 or shape[1] != 3 or shape[0] == 0:
+        raise ValueError("frames must have shape (n_atoms, 3) with at least one atom")
+    n_atoms = shape[0]
+    if particles is not None and max_tracer >= n_atoms:
+        raise ValueError("particles contains an index outside the frames")
+    if drift_reference is not None and max_ref >= n_atoms:
+        raise ValueError("drift_reference contains an index outside the frames")
+
+    n_tracers = n_atoms if particles is None else n_tracers_sel
+    if particles is None or drift_reference is None:
+        n_tracked = n_tracers
+    else:
+        n_tracked = min(n_atoms, n_tracers + n_ref)
+    window = max_lag + 1
+    workspace_bytes = _multi_origin_workspace_bytes(
+        window=window,
+        n_tracers=n_tracers,
+        n_tracked=n_tracked,
+        n_ref=n_ref,
+        n_lags=n_lags,
+        periodic=matrix is not None,
+        triclinic=inverse is not None,
+    )
+    _admission.admit(additional_bytes=workspace_bytes)
+
+    lag_indices = _materialize_range(lags) if lag_arr is None else lag_arr
+    lag_times = lag_indices.astype(np.float64) * interval
+    selected_tracers = (
+        None
+        if particles is None
+        else (_materialize_range(particles) if tracer_arr is None else tracer_arr)
+    )
+    selected_ref = (
+        None
+        if drift_reference is None
+        else (_materialize_range(drift_reference) if ref_arr is None else ref_arr)
+    )
+    tracked_indices, tracer_slots, ref_slots = _resolve_tracked_groups(
+        selected_tracers, selected_ref
+    )
+    previous = _selected_coordinates(first_frame, tracked_indices)
+    del first_frame
+    if not np.isfinite(previous).all():
+        raise ValueError("frame 0 has a non-finite selected coordinate")
+
+    history = np.empty((window, n_tracers, 3), dtype=np.float64)
+    displacement = np.zeros((n_tracers, 3), dtype=np.float64)
+    diff = np.empty((n_tracers, 3), dtype=np.float64)
+    diff_flat = diff.ravel()
+    history[0] = 0.0
+
+    zero_matches = np.flatnonzero(lag_indices == 0)
+    zero_slot = int(zero_matches[0]) if zero_matches.size else None
+    msd_sums = np.zeros(lag_indices.size, dtype=np.float64)
+    origin_counts = np.zeros(lag_indices.size, dtype=np.int64)
+    largest_step = 0.0
+    n_frames = 1
+
+    for number, frame in enumerate(iterator, start=1):
+        if tuple(np.shape(frame)) != shape:
+            raise ValueError(f"frame {number} has a different shape")
+        current = _selected_coordinates(frame, tracked_indices)
+        if not np.isfinite(current).all():
+            raise ValueError(f"frame {number} has a non-finite selected coordinate")
+        with np.errstate(over="ignore"):
+            step = current - previous
+            previous = current
+            del current
+            if matrix is not None:
+                step = _minimum_image_f64(
+                    step, matrix, inverse, ortho_lengths, shifts, cert_limit_sq, number
+                )
+            elif not np.isfinite(step).all():
+                raise ValueError(f"frame {number} moved too far in float64")
+            step_max = float(np.max(np.linalg.norm(step, axis=1)))
+        if not np.isfinite(step_max):
+            raise ValueError(f"frame {number} step norm overflowed float64")
+        largest_step = max(largest_step, step_max)
+        tracer_step = step if tracer_slots is None else step[tracer_slots]
+        with np.errstate(over="ignore"):
+            if ref_slots is not None:
+                displacement += tracer_step - np.mean(step[ref_slots], axis=0)
+            else:
+                displacement += tracer_step
+        if not np.isfinite(displacement).all():
+            raise ValueError(f"frame {number} displacement overflowed float64")
+
+        if max_lag > 0:
+            with np.errstate(over="ignore"):
+                for slot in range(lag_indices.size):
+                    lag = int(lag_indices[slot])
+                    if 0 < lag <= number:
+                        np.subtract(displacement, history[(number - lag) % window], out=diff)
+                        sq_sum = float(np.dot(diff_flat, diff_flat))
+                        if not np.isfinite(sq_sum):
+                            raise ValueError(
+                                f"frame {number} squared displacement overflowed float64"
+                            )
+                        msd_sums[slot] += sq_sum
+                        origin_counts[slot] += 1
+        history[number % window] = displacement
+        n_frames = number + 1
+
+    if n_frames <= max_lag:
+        raise ValueError(
+            f"frames has {n_frames} frame(s), but lag {max_lag} requires at least {max_lag + 1}"
+        )
+    if zero_slot is not None:
+        origin_counts[zero_slot] = n_frames
+    mean_squared = np.divide(
+        msd_sums, origin_counts.astype(np.float64) * n_tracers, dtype=np.float64
+    )
+    if zero_slot is not None:
+        mean_squared[zero_slot] = 0.0
+    if not np.isfinite(largest_step) or not np.isfinite(mean_squared).all():
+        raise ValueError("mean squared displacement overflowed float64")
+    lag_times.setflags(write=False)
+    origin_counts.setflags(write=False)
+    mean_squared.setflags(write=False)
+    return MultiOriginTracerDisplacement(
+        lag_times=lag_times,
+        origin_counts=origin_counts,
+        mean_squared=mean_squared,
+        largest_step=largest_step,
+    )
+
+
+def _positive_finite_float(value: float, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be a real number")
+    result = float(value)
+    if not np.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return result
+
+
+def _unique_nonnegative_ints(values: Sequence[int] | np.ndarray, name: str) -> np.ndarray:
+    if not isinstance(values, (np.ndarray, range)) and isinstance(values, Sequence):
+        if isinstance(values, (str, bytes, bytearray)):
+            raise TypeError(f"{name} must contain integer indices")
+        if any(isinstance(item, (bool, np.bool_)) for item in values):
+            raise TypeError(f"{name} must contain integer indices")
+    indices = np.asarray(values)
     if indices.ndim != 1 or indices.size == 0:
-        raise ValueError("particles must be a non-empty one-dimensional sequence")
+        raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
     if not np.issubdtype(indices.dtype, np.integer):
-        raise TypeError("particles must contain integer indices")
+        raise TypeError(f"{name} must contain integer indices")
     if int(indices.min()) < 0 or np.unique(indices).size != indices.size:
-        raise ValueError("particles must be distinct and nonnegative")
+        raise ValueError(f"{name} must be distinct and nonnegative")
+    if int(indices.max()) > np.iinfo(np.int64).max:
+        raise ValueError(f"{name} exceeds int64 range")
     return indices.astype(np.int64)
+
+
+def _validate_range(values: range, name: str) -> tuple[int, int]:
+    n = len(values)
+    if n == 0:
+        raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
+    first, last = values[0], values[-1]
+    low, high = (first, last) if first <= last else (last, first)
+    if low < 0:
+        raise ValueError(f"{name} must be distinct and nonnegative")
+    if high > np.iinfo(np.int64).max:
+        raise ValueError(f"{name} exceeds int64 range")
+    return n, high
+
+
+def _materialize_range(values: range) -> np.ndarray:
+    n = len(values)
+    if n == 1:
+        return np.array([values[0]], dtype=np.int64)
+    return np.int64(values.start) + np.arange(n, dtype=np.int64) * np.int64(values.step)
+
+
+def _parse_index_input(
+    values: Sequence[int] | np.ndarray, name: str
+) -> tuple[np.ndarray | None, int, int]:
+    if isinstance(values, range):
+        n, high = _validate_range(values, name)
+        return None, n, high
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must contain integer indices")
+    if isinstance(values, np.ndarray):
+        if values.ndim == 1 and values.size > _LAZY_SEQ_PRECHECK:
+            _admission.admit(additional_bytes=56 * values.size)
+    elif isinstance(values, Sequence) and len(values) > _LAZY_SEQ_PRECHECK:
+        _admission.admit(additional_bytes=56 * len(values))
+    indices = _unique_nonnegative_ints(values, name)
+    return indices, int(indices.size), int(indices.max())
+
+
+def _particle_indices(particles: Sequence[int] | np.ndarray) -> np.ndarray:
+    return _unique_nonnegative_ints(particles, "particles")
+
+
+def _resolve_tracked_groups(
+    tracers: np.ndarray | None,
+    reference: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    if reference is None:
+        return tracers, None, None
+    if tracers is None:
+        return None, None, reference
+    tracked = np.union1d(tracers, reference)
+    tracer_slots = np.searchsorted(tracked, tracers)
+    ref_slots = np.searchsorted(tracked, reference)
+    return tracked, tracer_slots, ref_slots
+
+
+def _multi_origin_workspace_bytes(
+    *,
+    window: int,
+    n_tracers: int,
+    n_tracked: int,
+    n_ref: int,
+    n_lags: int,
+    periodic: bool,
+    triclinic: bool,
+) -> int:
+    # Ring buffer, accumulated displacement, diff scratch, and tracer gather/drift temps.
+    tracer_buffers = window + 4
+    # Retained previous/current coordinates, adjacent step, norm scratch, and unwrapping temps.
+    if triclinic:
+        tracked_buffers = 10
+    elif periodic:
+        tracked_buffers = 5
+    else:
+        tracked_buffers = 4
+    ref_bytes = 24 * n_ref + 8 * (n_tracked + n_tracers + n_ref)
+    # Lag indices, lag times, accumulators, origin counts, output MSD, and division scratch.
+    lag_bytes = 56 * n_lags
+    return 24 * (tracer_buffers * n_tracers + tracked_buffers * n_tracked) + ref_bytes + lag_bytes
+
+
+def _minimum_image_f64(
+    step: np.ndarray,
+    matrix: np.ndarray,
+    inverse: np.ndarray | None,
+    ortho_lengths: np.ndarray | None,
+    shifts: np.ndarray | None,
+    cert_limit_sq: float,
+    frame_number: int,
+) -> np.ndarray:
+    if ortho_lengths is not None:
+        fractional = step / ortho_lengths
+        if not np.isfinite(fractional).all() or float(np.max(np.abs(fractional))) >= 2**52:
+            raise ValueError(f"frame {frame_number} moved too far to unwrap in float64")
+        result = step - np.round(fractional) * ortho_lengths
+        if not np.isfinite(result).all():
+            raise ValueError(f"frame {frame_number} moved too far to unwrap in float64")
+        return result
+
+    assert inverse is not None and shifts is not None
+    fractional = step @ inverse
+    if not np.isfinite(fractional).all() or float(np.max(np.abs(fractional))) >= 2**52:
+        raise ValueError(f"frame {frame_number} moved too far to unwrap in float64")
+    base_offset = np.round(fractional)
+    del fractional
+    reduced = step - base_offset @ matrix
+    best_sq = np.sum(reduced * reduced, axis=-1)
+    chosen = np.zeros_like(reduced)
+    for offset_vec, shift_vec in zip(_TRICLINIC_OFFSETS, shifts, strict=True):
+        cand = reduced + shift_vec
+        cand_sq = np.sum(cand * cand, axis=-1)
+        better = cand_sq < best_sq
+        if np.any(better):
+            best_sq = np.where(better, cand_sq, best_sq)
+            chosen = np.where(better[:, None], offset_vec, chosen)
+    result = step + (chosen - base_offset) @ matrix
+    result_sq = np.sum(result * result, axis=-1)
+    if not np.isfinite(result).all() or not np.isfinite(result_sq).all():
+        raise ValueError(f"frame {frame_number} moved too far to unwrap in float64")
+    if float(np.max(result_sq)) >= cert_limit_sq:
+        raise ValueError(
+            f"frame {frame_number} shortest periodic image cannot be certified for this skewed "
+            "cell. Unwrap the trajectory first and pass cell=None"
+        )
+    return result
 
 
 def _selected_coordinates(frame: mx.array | np.ndarray, selected: np.ndarray | None) -> np.ndarray:
     """Copy only the selected particles, because a source may reuse its buffer."""
 
-    if selected is not None:
-        frame = (
-            frame[mx.array(selected)]
-            if isinstance(frame, mx.array)
-            else np.asarray(frame)[selected]
-        )
-    values = np.array(frame)
-    if values.dtype.kind not in "iuf":
+    if isinstance(frame, mx.array):
+        if selected is not None:
+            frame = frame[mx.array(selected)]
+        values = np.array(frame, copy=True)
+        if values.dtype.kind not in "iuf":
+            raise TypeError("frames must contain real numbers")
+        return values.astype(np.float64, copy=False)
+    arr = np.asarray(frame)
+    if arr.dtype.kind not in "iuf":
         raise TypeError("frames must contain real numbers")
-    return values.astype(np.float64, copy=False)
+    if selected is not None:
+        return arr[selected].astype(np.float64, copy=False)
+    return np.array(arr, dtype=np.float64, copy=True)
 
 
-__all__ = ["TracerDisplacement", "tracer_mean_squared_displacement"]
+__all__ = [
+    "MultiOriginTracerDisplacement",
+    "TracerDisplacement",
+    "multi_origin_tracer_mean_squared_displacement",
+    "tracer_mean_squared_displacement",
+]
