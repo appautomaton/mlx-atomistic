@@ -14,6 +14,7 @@ import math
 import random
 import subprocess
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -21,9 +22,11 @@ import pytest
 import mlx_atomistic
 from mlx_atomistic.lithium_insertion import (
     HullVertex,
+    InsertionCapacitySummary,
     LithiumInsertionProfile,
     PhaseEnergy,
     VoltagePlateau,
+    compute_lithium_insertion_capacity,
     compute_lithium_insertion_profile,
 )
 
@@ -598,9 +601,12 @@ def test_direct_module_import_is_pure_cpu_without_runtime_or_top_level_reexport(
     # Module is imported directly like displacement, with no top-level re-exports.
     for name in (
         "HullVertex",
+        "InsertionCapacitySummary",
         "LithiumInsertionProfile",
+        "MassConvention",
         "PhaseEnergy",
         "VoltagePlateau",
+        "compute_lithium_insertion_capacity",
         "compute_lithium_insertion_profile",
     ):
         assert name not in mlx_atomistic.__all__
@@ -609,6 +615,7 @@ def test_direct_module_import_is_pure_cpu_without_runtime_or_top_level_reexport(
 import sys
 from mlx_atomistic.lithium_insertion import (
     PhaseEnergy,
+    compute_lithium_insertion_capacity,
     compute_lithium_insertion_profile,
 )
 
@@ -620,6 +627,12 @@ profile = compute_lithium_insertion_profile(
     lithium_reference=PhaseEnergy("li", -1.90753119, {"Li": 1}, "pure-cpu"),
 )
 assert abs(profile.mean_voltage_v - 1.84143141) < 1e-7
+summary = compute_lithium_insertion_capacity(
+    profile,
+    molar_masses_g_per_mol={"Li": 6.941, "Ti": 47.867, "O": 15.9994},
+    mass_convention="max_sampled_loading",
+)
+assert abs(summary.capacity_mah_per_g - 308.748637) < 1e-4
 
 unexpected_internal = sorted(
     mod
@@ -642,3 +655,187 @@ assert not unexpected_external, f"unexpected external imports: {unexpected_exter
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+LITIO2_MASSES = {"Li": 6.941, "Ti": 47.867, "O": 15.9994}
+
+
+def _litio2_profile() -> LithiumInsertionProfile:
+    return compute_lithium_insertion_profile(
+        _litio2_phases(), lithium_reference=_litio2_reference()
+    )
+
+
+def _cap(profile, *, masses=LITIO2_MASSES, convention="bare_host", window=None):
+    return compute_lithium_insertion_capacity(
+        profile,
+        molar_masses_g_per_mol=masses,
+        mass_convention=convention,
+        voltage_window_v=window,
+    )
+
+
+@pytest.mark.parametrize(
+    ("convention", "window", "mass", "dx", "cap", "energy", "count", "pymatgen_cap"),
+    [
+        ("max_sampled_loading", None, 86.8068, 1.0, 308.748637, 568.539437, 2, 308.74865045),
+        ("max_sampled_loading", (1.0, 3.0), 86.8068, 0.5, 154.374318, 430.061998, 1, 154.374325225),
+        (
+            "selected_end_loading",
+            (1.0, 3.0),
+            83.3363,
+            0.5,
+            160.803162,
+            447.971722,
+            1,
+            160.803169506,
+        ),
+        ("bare_host", (1.0, 3.0), 79.8658, 0.5, 167.790726, 467.437950, 1, None),
+    ],
+)
+def test_litio2_capacity_matches_independent_table(
+    convention, window, mass, dx, cap, energy, count, pymatgen_cap
+):
+    res = _cap(_litio2_profile(), convention=convention, window=window)
+    assert isinstance(res, InsertionCapacitySummary)
+    assert res.mass_convention == convention
+    assert res.molar_mass_g_per_mol == pytest.approx(mass, rel=1e-12)
+    assert res.delta_loading == pytest.approx(dx, abs=1e-15)
+    assert res.plateau_count == count
+    assert res.voltage_window_v == ((None, None) if window is None else window)
+    assert res.capacity_mah_per_g == pytest.approx(cap, rel=1e-7)
+    assert res.specific_energy_wh_per_kg == pytest.approx(energy, rel=1e-7)
+    assert res.specific_energy_wh_per_kg == pytest.approx(
+        res.capacity_mah_per_g * res.mean_voltage_v, rel=1e-14
+    )
+    if pymatgen_cap is not None:
+        assert res.capacity_mah_per_g == pytest.approx(pymatgen_cap, rel=1e-7)
+
+
+def test_capacity_unequal_partial_supercell_bounds_and_signed_voltage():
+    # Unequal steps (dx=0.25 @ 4 V, dx=0.75 @ 2 V -> charge-weighted 2.5 V, not 3.0 V).
+    unequal = compute_lithium_insertion_profile(
+        [
+            PhaseEnergy("x0", -20.0, {"M": 2, "O": 4}, "eq"),
+            PhaseEnergy("x025", -46.0, {"Li": 1, "M": 4, "O": 8}, "eq"),
+            PhaseEnergy("x1", -43.5, {"Li": 3, "M": 3, "O": 6}, "eq"),
+        ],
+        lithium_reference=PhaseEnergy("li", -4.0, {"Li": 2}, "eq"),
+    )
+    r_un = _cap(unequal, masses={"M": 50.0, "O": 16.0})
+    assert r_un.molar_mass_g_per_mol == pytest.approx(82.0, abs=1e-15)
+    assert r_un.mean_voltage_v == pytest.approx(2.5, abs=1e-15)
+    assert r_un.specific_energy_wh_per_kg == pytest.approx(2.5 * r_un.capacity_mah_per_g, rel=1e-14)
+    assert abs(r_un.specific_energy_wh_per_kg - 3.0 * r_un.capacity_mah_per_g) > 100.0
+
+    # Partial profile starting above zero (x in [4, 7]) across all 3 denominators.
+    lto = compute_lithium_insertion_profile(
+        [
+            PhaseEnergy("li4", -100.0, {"Li": 4, "Ti": 5, "O": 12}, "lto"),
+            PhaseEnergy("li5", -104.0, {"Li": 5, "Ti": 5, "O": 12}, "lto"),
+            PhaseEnergy("li7", -110.0, {"Li": 7, "Ti": 5, "O": 12}, "lto"),
+        ],
+        lithium_reference=PhaseEnergy("li", -2.0, {"Li": 1}, "lto"),
+    )
+    host_m = 5 * LITIO2_MASSES["Ti"] + 12 * LITIO2_MASSES["O"]
+    assert _cap(lto).molar_mass_g_per_mol == pytest.approx(host_m, rel=1e-14)
+    r_sel = _cap(lto, convention="selected_end_loading", window=(1.5, 2.5))
+    r_max = _cap(lto, convention="max_sampled_loading", window=(1.5, 2.5))
+    assert (r_sel.start_loading, r_sel.end_loading, r_sel.delta_loading) == (4.0, 5.0, 1.0)
+    assert r_sel.molar_mass_g_per_mol == pytest.approx(host_m + 5 * LITIO2_MASSES["Li"], rel=1e-14)
+    assert r_max.molar_mass_g_per_mol == pytest.approx(host_m + 7 * LITIO2_MASSES["Li"], rel=1e-14)
+
+    # Scaled supercell invariance and inclusive/one-sided bounds.
+    base = _litio2_profile()
+    scaled = compute_lithium_insertion_profile(
+        [
+            PhaseEnergy(
+                p.phase_id,
+                s * p.total_energy_ev,
+                {k: v * s for k, v in p.counts.items()},
+                p.energy_convention,
+            )
+            for p, s in zip(_litio2_phases(), (2, 3, 4), strict=True)
+        ],
+        lithium_reference=_litio2_reference(li_count=5),
+    )
+    c_base = _cap(base, convention="max_sampled_loading")
+    c_scaled = _cap(scaled, convention="max_sampled_loading")
+    assert c_scaled.capacity_mah_per_g == c_base.capacity_mah_per_g
+    assert c_scaled.specific_energy_wh_per_kg == pytest.approx(
+        c_base.specific_energy_wh_per_kg, rel=1e-13
+    )
+    v1, v2 = base.plateaus[0].voltage_v, base.plateaus[1].voltage_v
+    assert _cap(base, window=(v2, v1)).plateau_count == 2
+    assert _cap(base, window=(v1, v1)).plateau_count == 1
+    assert _cap(base, window=(None, v2)).mean_voltage_v == pytest.approx(v2)
+    assert _cap(base, window=(v1, None)).mean_voltage_v == pytest.approx(v1)
+
+    # Signed negative voltages keep capacity positive and specific energy signed.
+    neg = compute_lithium_insertion_profile(
+        [
+            PhaseEnergy("x0", -10.0, {"Ti": 1, "O": 2}, "neg"),
+            PhaseEnergy("x05", -21.8, {"Li": 1, "Ti": 2, "O": 4}, "neg"),
+            PhaseEnergy("x1", -11.4, {"Li": 1, "Ti": 1, "O": 2}, "neg"),
+        ],
+        lithium_reference=PhaseEnergy("li", -2.0, {"Li": 1}, "neg"),
+    )
+    r_neg = _cap(neg)
+    assert r_neg.capacity_mah_per_g > 0.0 and r_neg.mean_voltage_v == pytest.approx(-0.6, abs=1e-13)
+    assert r_neg.specific_energy_wh_per_kg == pytest.approx(
+        -0.6 * r_neg.capacity_mah_per_g, rel=1e-13
+    )
+
+
+def test_capacity_rejects_invalid_inputs_and_structural_mismatches():
+    profile = _litio2_profile()
+    v1 = profile.plateaus[0].voltage_v
+    tiny_step = compute_lithium_insertion_profile(
+        [
+            PhaseEnergy("x0", 0.0, {"Ti": 1, "O": 2}, "tiny"),
+            PhaseEnergy("x1", -1.0, {"Li": 1, "Ti": 10**25, "O": 2 * 10**25}, "tiny"),
+        ],
+        lithium_reference=PhaseEnergy("li", -2.0, {"Li": 1}, "tiny"),
+    )
+    edited_hull = replace(
+        profile, hull=(*profile.hull[:-1], replace(profile.hull[-1], loading=9.0))
+    )
+    drop_last = replace(profile, plateaus=profile.plateaus[:1])
+    drop_first = replace(profile, plateaus=profile.plateaus[1:])
+    bad_order = replace(
+        profile,
+        plateaus=(
+            VoltagePlateau(profile.hull[0], profile.hull[1], 1.0),
+            VoltagePlateau(profile.hull[1], profile.hull[2], 2.0),
+        ),
+    )
+    m_huge = {"Li": 1e308, "Ti": 1e308, "O": 1e308}
+    m_tiny = {"Li": 1e-308, "Ti": 1e-308, "O": 1e-308}
+    m_under = {"Li": 1.0, "Ti": 1e307, "O": 1e307}
+    above_v1 = (math.nextafter(v1, math.inf), None)
+
+    bad_cases = [
+        (None, LITIO2_MASSES, "bare_host", None, TypeError, "LithiumInsertionProfile"),
+        (profile, LITIO2_MASSES, 1, None, TypeError, "mass_convention"),
+        (profile, LITIO2_MASSES, "full_cell", None, ValueError, "mass_convention"),
+        (profile, [6.941, 47.867, 15.9994], "bare_host", None, TypeError, "mapping"),
+        (profile, {"Li": 6.941, "O": 15.9994}, "bare_host", None, ValueError, "missing molar mass"),
+        (profile, {"Ti": 47.867, "O": 15.9994}, "max_sampled_loading", None, ValueError, "'Li'"),
+        (profile, {**LITIO2_MASSES, "Ti": 0.0}, "bare_host", None, ValueError, "positive"),
+        (profile, {**LITIO2_MASSES, "Ti": math.nan}, "bare_host", None, ValueError, "finite"),
+        (profile, {**LITIO2_MASSES, "Li": True}, "bare_host", None, TypeError, "molar mass"),
+        (profile, LITIO2_MASSES, "bare_host", [1.0, 3.0], TypeError, "2-tuple"),
+        (profile, LITIO2_MASSES, "bare_host", (1.0,), ValueError, "two bounds"),
+        (profile, LITIO2_MASSES, "bare_host", (3.0, 1.0), ValueError, "lower bound"),
+        (profile, LITIO2_MASSES, "bare_host", above_v1, ValueError, "no plateau"),
+        (tiny_step, m_under, "bare_host", None, ValueError, "represented"),
+        (profile, m_huge, "bare_host", None, ValueError, "overflowed"),
+        (profile, m_tiny, "bare_host", None, ValueError, "represented"),
+        (drop_last, LITIO2_MASSES, "bare_host", None, ValueError, "adjacent"),
+        (drop_first, LITIO2_MASSES, "bare_host", None, ValueError, "adjacent"),
+        (edited_hull, LITIO2_MASSES, "max_sampled_loading", None, ValueError, "endpoints"),
+        (bad_order, LITIO2_MASSES, "bare_host", None, ValueError, "non-increasing"),
+    ]
+    for cand, masses, conv, win, exc_type, match in bad_cases:
+        with pytest.raises(exc_type, match=match):
+            _cap(cand, masses=masses, convention=conv, window=win)
