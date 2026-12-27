@@ -74,6 +74,7 @@ from mlx_atomistic.force_evaluation import (
     _is_energy_component,
     _named_force_terms,
     _neighbor_evaluation_positions,
+    _validate_neighbor_coverage,
 )
 from mlx_atomistic.force_runtime import (
     _BoundForcePipeline,
@@ -1860,17 +1861,8 @@ def _validate_compact_nonbonded_backend(
     cell: Cell | None,
     neighbor_manager: NeighborListManager | None,
 ) -> None:
+    _validate_neighbor_coverage(force_terms, cell=cell, neighbor_manager=neighbor_manager)
     for term in force_terms:
-        required = getattr(term, "required_neighbor_cutoff", None)
-        if required is not None:
-            # Skin protects a list between rebuilds and cannot extend its physical reach.
-            if neighbor_manager is None or neighbor_manager.cutoff < required:
-                name = getattr(term, "name", type(term).__name__)
-                raise ValueError(f"{name} requires a neighbor manager with cutoff >= {required}")
-            if cell is None or not np.array_equal(
-                np.asarray(neighbor_manager.cell.matrix), np.asarray(cell.matrix)
-            ):
-                raise ValueError("neighbor manager and force term must share a periodic cell")
         topology = getattr(term, "topology", None)
         if topology is None or getattr(topology, "nonbonded_pair_policy", None) != "lazy":
             continue
@@ -3161,7 +3153,8 @@ def simulate_nve(
         force_terms: One or more force terms; ``None`` uses a default
             `LennardJonesPotential`. Defaults to ``None``.
         neighbor_manager: Optional neighbor-list manager for compact nonbonded
-            backends. Defaults to ``None``.
+            backends. It must share ``cell`` and cover the interaction cutoff of
+            every term, not counting its skin. Defaults to ``None``.
         config: Run configuration (step count, sampling/diagnostic intervals,
             virtual sites); ``None`` uses defaults. Defaults to ``None``.
         constraints: Optional distance constraints applied each step.
@@ -3825,7 +3818,8 @@ def simulate_nvt(
         force_terms: One or more force terms; ``None`` uses a default
             `LennardJonesPotential`. Defaults to ``None``.
         neighbor_manager: Optional neighbor-list manager for compact nonbonded
-            backends. Defaults to ``None``.
+            backends. It must share ``cell`` and cover the interaction cutoff of
+            every term, not counting its skin. Defaults to ``None``.
         config: Run configuration; ``None`` uses defaults. Defaults to ``None``.
         thermostat: Langevin (BAOAB) or Nose-Hoover thermostat; ``None`` uses a
             default `LangevinThermostat`. Defaults to ``None``.
@@ -5512,7 +5506,9 @@ def simulate_npt(
         cell: Periodic cell (required for NPT). Defaults to ``None``.
         force_terms: One or more force terms. Passing ``None`` uses a default
             `LennardJonesPotential`. Defaults to ``None``.
-        neighbor_manager: Optional neighbor-list manager. Defaults to ``None``.
+        neighbor_manager: Optional neighbor-list manager. It must share ``cell``
+            and cover the interaction cutoff of every term, not counting its
+            skin. Defaults to ``None``.
         config: Run configuration. Passing ``None`` uses defaults. Defaults to
             ``None``.
         thermostat: Thermostat for the NVT stage. Passing ``None`` uses a
