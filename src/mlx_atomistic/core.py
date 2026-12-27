@@ -10,20 +10,12 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._nearest_image import IMAGE_OFFSETS, compact_index
+
 DEFAULT_DTYPE = mx.float32
-_TRICLINIC_IMAGE_OFFSETS_NP = np.asarray(
-    [
-        (0, 0, 0),
-        *[
-            (i, j, k)
-            for i in (-1, 0, 1)
-            for j in (-1, 0, 1)
-            for k in (-1, 0, 1)
-            if (i, j, k) != (0, 0, 0)
-        ],
-    ],
-    dtype=np.float32,
-)
+_TRICLINIC_IMAGE_OFFSETS_NP = IMAGE_OFFSETS.astype(np.float32)
+# Largest rounding error of a vector for the image search, relative to its length.
+_MAX_IMAGE_VECTOR_ERROR = 1e-4
 
 
 def _metal_working_set_bytes() -> int | None:
@@ -200,6 +192,27 @@ def _matmul_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
     )
 
 
+def _image_vectors(matrix: mx.array, values: np.ndarray) -> mx.array | None:
+    """Return vectors of the same lattice in which the 27 nearest cells hold the shortest image.
+
+    The result is ``matrix`` itself if its vectors are good enough, and ``None`` if float32
+    cannot represent such vectors. Derivatives reach ``matrix``.
+    """
+
+    try:
+        index = compact_index(values)
+    except ValueError:
+        return None
+    if index is None:
+        return matrix
+    # A long tilt cancels in the product and leaves the rounding error of its float32 values.
+    size = np.sum(np.abs(index) @ np.abs(values), axis=1)
+    error = np.finfo(np.float32).eps * size / np.linalg.norm(index @ values, axis=1)
+    if np.max(error) > _MAX_IMAGE_VECTOR_ERROR:
+        return None
+    return _matmul_3x3(as_mx_array(index, dtype=matrix.dtype), matrix)
+
+
 @dataclass(frozen=True, init=False)
 class Cell:
     """Periodic simulation cell in MD reduced units.
@@ -217,6 +230,8 @@ class Cell:
     _from_1d: bool = field(repr=False, compare=False)
     _lengths: mx.array | None = field(repr=False, compare=False)
     _inv_matrix: mx.array = field(repr=False, compare=False)
+    _image_matrix: mx.array | None = field(repr=False, compare=False)
+    _image_inverse: mx.array | None = field(repr=False, compare=False)
     _image_offsets: mx.array | None = field(repr=False, compare=False)
     _image_shifts: mx.array | None = field(repr=False, compare=False)
 
@@ -245,8 +260,7 @@ class Cell:
             from_1d = True
             lengths_vec: mx.array | None = values
             inv_matrix = mx.diag(1.0 / values)
-            image_offsets = None
-            image_shifts = None
+            image_matrix = image_inverse = image_offsets = image_shifts = None
         elif values.shape == (3, 3):
             values_np = np.asarray(values, dtype=np.float64)
             determinant = float(np.linalg.det(values_np))
@@ -261,12 +275,12 @@ class Cell:
             from_1d = False
             lengths_vec = mx.diag(matrix) if is_orthorhombic else None
             inv_matrix = _inv_3x3(matrix)
-            image_offsets = (
-                None
-                if is_orthorhombic
-                else as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype)
-            )
-            image_shifts = None if image_offsets is None else _matmul_3x3(image_offsets, matrix)
+            image_matrix = None if is_orthorhombic else _image_vectors(matrix, values_np)
+            image_inverse = image_offsets = image_shifts = None
+            if image_matrix is not None:
+                image_inverse = inv_matrix if image_matrix is matrix else _inv_3x3(image_matrix)
+                image_offsets = as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype)
+                image_shifts = _matmul_3x3(image_offsets, image_matrix)
         else:
             msg = "cell must have shape (3,) or (3, 3)"
             raise ValueError(msg)
@@ -275,6 +289,8 @@ class Cell:
         object.__setattr__(self, "_from_1d", from_1d)
         object.__setattr__(self, "_lengths", lengths_vec)
         object.__setattr__(self, "_inv_matrix", inv_matrix)
+        object.__setattr__(self, "_image_matrix", image_matrix)
+        object.__setattr__(self, "_image_inverse", image_inverse)
         object.__setattr__(self, "_image_offsets", image_offsets)
         object.__setattr__(self, "_image_shifts", image_shifts)
 
@@ -440,7 +456,8 @@ class Cell:
         """Apply the minimum-image convention to displacement vectors.
 
         Returns the shortest periodic image of each displacement, so that pair
-        distances use the nearest copy of each atom across cell boundaries.
+        distances use the nearest copy of each atom across cell boundaries. The
+        result does not depend on which vectors describe the lattice.
         Gradients are stopped only on the discrete integer lattice-image
         selection so ``mx.grad`` with respect to ``matrix`` stays exact for
         both orthorhombic and triclinic cells.
@@ -450,6 +467,10 @@ class Cell:
 
         Returns:
             Minimum-image displacements, with the same shape as the input.
+
+        Raises:
+            ValueError: If the cell vectors are too skewed to find the shortest
+                image in float32.
         """
 
         displacement = as_mx_array(displacement)
@@ -463,10 +484,13 @@ class Cell:
             off_diag = self.matrix - mx.diag(lengths)
             image = mx.stop_gradient(mx.round(displacement / lengths))
             return displacement - lengths * image - _matmul_3x3(image, off_diag)
-        fractional = self.fractional_coordinates(displacement)
+        if self._image_matrix is None:
+            msg = "the cell vectors are too skewed to find the shortest periodic image in float32"
+            raise ValueError(msg)
+        fractional = _matmul_3x3(displacement, self._image_inverse)
         base_offset = mx.stop_gradient(mx.round(fractional))
         detached_base = mx.stop_gradient(displacement) - _matmul_3x3(
-            base_offset, mx.stop_gradient(self.matrix)
+            base_offset, mx.stop_gradient(self._image_matrix)
         )
         offsets = self._image_offsets
         shifts = mx.stop_gradient(self._image_shifts)
@@ -474,7 +498,7 @@ class Cell:
         dist_sq = mx.sum(candidates * candidates, axis=-1)
         best_index = mx.argmin(dist_sq, axis=-1)
         chosen_offset = mx.stop_gradient(offsets[best_index])
-        return displacement + _matmul_3x3(chosen_offset - base_offset, self.matrix)
+        return displacement + _matmul_3x3(chosen_offset - base_offset, self._image_matrix)
 
 
 @dataclass(frozen=True)

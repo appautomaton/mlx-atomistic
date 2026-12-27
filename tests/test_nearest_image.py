@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import mlx_atomistic._nearest_image as nearest_image
+import mlx_atomistic.core as core_module
 from mlx_atomistic.analysis import (
     compute_angles,
     compute_dihedrals,
@@ -20,6 +21,8 @@ from mlx_atomistic.analysis import (
     wrap_molecules_to_box,
 )
 from mlx_atomistic.core import Cell
+from mlx_atomistic.forcefields import HarmonicBondPotential
+from mlx_atomistic.lj import LennardJonesPotential
 from mlx_atomistic.neb import NEBConfig, interpolate_neb_path, run_neb
 
 CUBIC = np.diag([8.0, 8.0, 8.0])
@@ -212,8 +215,10 @@ class _Wave:
         return -mx.sum(mx.cos(phase)), -(2.0 * np.pi / 8.0) * mx.sin(phase)
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float64], ids=["float32", "float64"])
 @pytest.mark.parametrize("matrix", SHEARED_CUBES)
-def test_float64_path_does_not_depend_on_the_cell_vectors(matrix):
+def test_path_does_not_depend_on_the_cell_vectors(matrix, dtype):
+    tolerance = 1e-10 if dtype == mx.float64 else 3e-5
     start = np.array([[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]])
     end = np.array([[0.25, 3.25, 0.0], [2.0, 2.5, 2.0]])
     moved_end = end + np.array([[2, -3, 1], [0, 1, 0]]) @ matrix
@@ -222,33 +227,170 @@ def test_float64_path_does_not_depend_on_the_cell_vectors(matrix):
         path, box_path = (
             np.asarray(
                 interpolate_neb_path(
-                    mx.array(start, dtype=mx.float64),
-                    mx.array(target, dtype=mx.float64),
+                    mx.array(start, dtype=dtype),
+                    mx.array(target, dtype=dtype),
                     5,
-                    cell=Cell.triclinic(mx.array(cell, dtype=mx.float64)),
+                    cell=Cell.triclinic(cell),
                     method=method,
                 )
             )
             for cell in (matrix, CUBIC)
         )
-        np.testing.assert_allclose(path, box_path, rtol=0.0, atol=1e-10)
+        np.testing.assert_allclose(path, box_path, rtol=0.0, atol=tolerance)
         if method == "linear":
-            np.testing.assert_allclose(path, reference, rtol=0.0, atol=1e-12)
-            np.testing.assert_allclose(path[2, 0], [0.125, 1.625, 0.0], rtol=0.0, atol=1e-12)
+            np.testing.assert_allclose(path, reference, rtol=0.0, atol=tolerance)
+            np.testing.assert_allclose(path[2, 0], [0.125, 1.625, 0.0], rtol=0.0, atol=tolerance)
 
     # Images wrapped into the declared cell keep the same springs and forces.
     band = np.array(reference)
     band[2] += np.array([[1, -2, 0], [0, 0, 3]]) @ matrix
     results = [
         run_neb(
-            mx.array(band, dtype=mx.float64),
+            mx.array(band, dtype=dtype),
             _Wave(),
-            cell=Cell.triclinic(mx.array(cell, dtype=mx.float64)),
+            cell=Cell.triclinic(cell),
             config=NEBConfig(climb=False, max_steps=3, force_tolerance=1e-12),
         )
         for cell in (matrix, CUBIC)
     ]
     # The result is wrapped into the declared cell, so it may differ by whole box edges.
     edges = (np.asarray(results[0].images) - np.asarray(results[1].images)) / 8.0
-    np.testing.assert_allclose(edges, np.round(edges), rtol=0.0, atol=1e-11)
-    assert results[0].max_neb_force == pytest.approx(results[1].max_neb_force, abs=1e-10)
+    np.testing.assert_allclose(edges, np.round(edges), rtol=0.0, atol=tolerance)
+    assert results[0].max_neb_force == pytest.approx(results[1].max_neb_force, abs=tolerance)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [CUBIC, OBLIQUE, HEXAGONAL, FLAT, STEEP],
+    ids=["cubic", "oblique", "hexagonal", "flat", "steep"],
+)
+@pytest.mark.parametrize("shear", SHEARS.values(), ids=SHEARS)
+def test_mlx_cell_finds_the_shortest_image_and_keeps_its_declared_vectors(cell, shear):
+    matrix = shear @ cell
+    mlx_cell = Cell.triclinic(matrix)
+    displacements = np.random.default_rng(11).uniform(-1.5, 1.5, (4, 50, 3)) @ matrix
+    images = mlx_cell.minimum_image(displacements)
+    assert images.dtype == mx.float32
+    expected = nearest_image.shortest_images(displacements, *nearest_image.prepare_cell(matrix))
+    np.testing.assert_allclose(
+        np.linalg.norm(images, axis=-1), np.linalg.norm(expected, axis=-1), rtol=0.0, atol=2e-4
+    )
+    cells_apart = (np.asarray(images, dtype=np.float64) - displacements) @ np.linalg.inv(matrix)
+    np.testing.assert_allclose(cells_apart, np.round(cells_apart), rtol=0.0, atol=1e-3)
+
+    declared = matrix.astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(mlx_cell.matrix), declared)
+    assert float(mlx_cell.volume) == pytest.approx(np.linalg.det(cell), rel=1e-4)
+    fractional = np.array([[0.2, 0.7, 0.4]])
+    np.testing.assert_allclose(
+        mlx_cell.wrap((fractional + [3, -2, 1]) @ matrix), fractional @ matrix, rtol=0.0, atol=2e-4
+    )
+    np.testing.assert_allclose(
+        mlx_cell.fractional_coordinates(fractional @ matrix), fractional, rtol=0.0, atol=2e-5
+    )
+
+
+@pytest.mark.parametrize("matrix", SHEARED_CUBES)
+def test_derivatives_follow_the_declared_cell_vectors(matrix):
+    direction = mx.array([0.3, -0.8, 0.5])
+    displacement = np.array([[16.25, -4.75, 0.0], [5.0, -1.0, 9.5]])
+
+    def projection(vector, cell_matrix):
+        return mx.sum(Cell.triclinic(cell_matrix).minimum_image(vector) @ direction)
+
+    images = displacement - np.round(displacement / 8.0) * 8.0
+    declared_cells = np.round((images - displacement) @ np.linalg.inv(matrix))
+    assert np.max(np.abs(declared_cells[0])) >= 2
+    by_position, by_cell = mx.grad(projection, argnums=(0, 1))(
+        mx.array(displacement, dtype=mx.float32), mx.array(matrix, dtype=mx.float32)
+    )
+    np.testing.assert_allclose(by_position, np.tile(direction, (2, 1)), rtol=0.0, atol=1e-6)
+    # Moving vector i moves each image by the number of cells it lies along that vector.
+    np.testing.assert_allclose(
+        by_cell, np.outer(declared_cells.sum(axis=0), direction), rtol=0.0, atol=2e-5
+    )
+
+
+def _pair_energies(positions, matrix):
+    """Return bond and Lennard-Jones energies, forces and the response to a uniform strain."""
+
+    terms = (
+        HarmonicBondPotential([[0, 1], [1, 2]], k=[3.0, 5.0], length=[3.0, 2.0]),
+        LennardJonesPotential(epsilon=0.5, sigma=2.5, cutoff=3.9),
+    )
+    start, vectors = mx.array(positions, dtype=mx.float32), mx.array(matrix, dtype=mx.float32)
+    results = []
+    for term in terms:
+
+        def strained(strain, term=term):
+            deformation = mx.eye(3) + strain
+            # The matrix product of MLX has less than float32 precision on some Metal devices.
+            moved, box = (core_module._matmul_3x3(rows, deformation) for rows in (start, vectors))
+            return term.energy_forces(moved, Cell.triclinic(box))[0]
+
+        energy, forces = term.energy_forces(start, Cell.triclinic(vectors))
+        results.append((energy, forces, mx.grad(strained)(mx.zeros((3, 3)))))
+    return results
+
+
+@pytest.mark.parametrize("matrix", SHEARED_CUBES)
+def test_forces_and_strain_response_do_not_depend_on_the_cell_vectors(matrix):
+    positions = np.array([[0.1, 0.2, 0.3], [0.4, 3.6, 0.5], [0.8, 6.9, 0.2], [4.0, 1.0, 4.4]])
+    for result, reference in zip(
+        _pair_energies(positions, matrix), _pair_energies(positions, CUBIC), strict=True
+    ):
+        for value, expected in zip(result, reference, strict=True):
+            np.testing.assert_allclose(value, expected, rtol=2e-5, atol=2e-5)
+
+
+def test_mlx_images_need_no_host_work_after_the_cell_is_built(monkeypatch):
+    calls = []
+    original = core_module.compact_index
+    monkeypatch.setattr(
+        core_module, "compact_index", lambda matrix: calls.append(1) or original(matrix)
+    )
+    for box in ([8.0, 8.0, 8.0], CUBIC):
+        Cell(box)
+    assert not calls
+    cell = Cell.triclinic(SHEARS["plus"] @ CUBIC)
+    displacements = mx.zeros((2, 3))
+    # Tracing fails if a function reads values on the host. Its result needs no evaluation here.
+    assert mx.compile(cell.minimum_image)(displacements).shape == (2, 3)
+    assert len(calls) == 1
+    # Cells whose own vectors are good enough do no extra MLX work.
+    oblique = Cell.triclinic(OBLIQUE)
+    assert oblique._image_matrix is oblique.matrix
+    assert oblique._image_inverse is oblique._inv_matrix
+
+
+@pytest.mark.parametrize("tilt", [8.0e4, 8.0e11], ids=["float32", "float64"])
+def test_mlx_cell_refuses_only_the_image_search_for_extreme_vectors(tilt):
+    cell = Cell.triclinic([[8.0, 0.0, 0.0], [tilt, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    assert float(cell.volume) == pytest.approx(512.0)
+    with pytest.raises(ValueError, match="too skewed"):
+        cell.minimum_image([[0.25, 3.25, 0.0]])
+    # A long slab is no reason to refuse a tilt between its short vectors.
+    slab = Cell.triclinic([[3.0, 0.0, 0.0], [12.0, 3.0, 0.0], [0.0, 0.0, 9000.0]])
+    np.testing.assert_allclose(slab.minimum_image([[0.1, 1.3, 2.0]]), [[0.1, 1.3, 2.0]], atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_metal_images_forces_and_paths_match_the_cubic_box(monkeypatch):
+    from tests.helpers.metal import metal_device
+
+    matrix = SHEARS["several"] @ CUBIC
+    positions = np.array([[0.1, 0.2, 0.3], [0.4, 3.6, 0.5], [0.8, 6.9, 0.2], [4.0, 1.0, 4.4]])
+    displacements = np.random.default_rng(13).uniform(-20.0, 20.0, (2, 40, 3))
+    expected = nearest_image.shortest_images(displacements, *nearest_image.prepare_cell(CUBIC))
+    reference = _pair_energies(positions, CUBIC)
+    with metal_device(monkeypatch):
+        assert mx.default_device() == mx.gpu
+        images = Cell.triclinic(matrix).minimum_image(displacements)
+        results = _pair_energies(positions, matrix)
+        path = interpolate_neb_path([[0.0] * 3], [[0.25, 3.25, 0.0]], 5, cell=Cell(matrix))
+        mx.eval(images, path, results)
+    np.testing.assert_allclose(images, expected, rtol=0.0, atol=2e-5)
+    np.testing.assert_allclose(path[2], [[0.125, 1.625, 0.0]], rtol=0.0, atol=1e-6)
+    for result, case in zip(results, reference, strict=True):
+        for value, wanted in zip(result, case, strict=True):
+            np.testing.assert_allclose(value, wanted, rtol=2e-5, atol=2e-5)

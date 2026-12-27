@@ -804,10 +804,8 @@ def interpolate_neb_path(
 
     When ``cell`` is provided, images follow the continuous unwrapped
     minimum-image displacement from ``reactant`` so adjacent images and bond
-    vectors remain smooth across periodic faces. In ``float64`` the path does
-    not depend on which vectors describe the lattice. In ``float32`` use a
-    reduced cell, because a tilt longer than the cell vector it follows can
-    hide the nearest image.
+    vectors remain smooth across periodic faces. The path does not depend on
+    which vectors describe the lattice.
     When ``cell`` is ``None`` and ``align=True`` with at least two atoms,
     ``product`` is rigidly aligned to ``reactant`` with a proper ``SO(3)``
     Kabsch rotation before interpolation.

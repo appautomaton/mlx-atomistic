@@ -40,6 +40,13 @@ one evaluation path. It supports:
 - orthorhombic and full-rank triclinic `Cell` minimum-image geometry (with
   exact MLX gradients through `Cell.matrix` for stress and cell optimization)
 
+`Cell.minimum_image` finds the shortest image whichever vectors describe the
+lattice. The `periodic_cell_list` neighbor backend and the `float64` QM/MM,
+restraint and PME reference paths still search only the cells next to the declared
+vectors. They always find distances below half of the smallest value in
+`Cell.perpendicular_heights`, so keep cutoffs below that or use a cell without a
+long tilt.
+
 Bonded and specialized force terms compose alongside `NonbondedPotential`:
 harmonic bonds and angles, periodic and Ryckaert-Bellemans torsions, harmonic
 impropers, CHARMM Urey-Bradley and bicubic spline CMAP terms, positional
