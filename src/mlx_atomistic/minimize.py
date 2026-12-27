@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -102,8 +102,8 @@ def _validate_real_scalar(value: object, name: str) -> float:
     return scalar
 
 
-def _validated_positions(positions) -> mx.array:
-    arr = as_mx_array(positions)
+def _validated_positions(positions, *, dtype: mx.Dtype) -> mx.array:
+    arr = as_mx_array(positions, dtype=dtype)
     if arr.ndim != 2 or arr.shape[1] != 3:
         msg = "positions must have shape (n_particles, 3)"
         raise ValueError(msg)
@@ -466,6 +466,7 @@ def _admit_minimization(
     atoms: int,
     max_steps: int,
     *,
+    dtype: mx.Dtype,
     method: str,
     periodic: bool,
     record: bool,
@@ -473,11 +474,12 @@ def _admit_minimization(
     virtual_sites: VirtualSiteManager | None,
     force_workspace: int,
 ) -> None:
-    coordinates = atoms * 3 * 4
+    coordinates = atoms * 3 * dtype.size
+    host_vector = atoms * 3 * 8
     records = max_steps + 1  # Includes the input even when no step is accepted.
-    # The optimizer holds current, trial, force and direction vectors, including
-    # FP64 host vectors for the native line-search and SciPy engines.
-    state = 24 * coordinates + force_workspace
+    # Current and trial states, forces, directions and line-search scratch.
+    # Native and SciPy host vectors already use FP64 at either MLX precision.
+    state = 8 * coordinates + 8 * host_vector + force_workspace
     if virtual_sites is not None:
         state += 24 * (atoms + virtual_sites.n_virtual_sites)
     lbfgs = method in {"l-bfgs", "l-bfgs-two-loop"}
@@ -491,9 +493,9 @@ def _admit_minimization(
         records = 1 + calls_per_step * max_steps + int(max_steps > 0)
         state += records * coordinates
         if lbfgs and max_steps:
-            state += 40 * coordinates  # SciPy's default ten FP64 curvature pairs.
+            state += 20 * host_vector  # SciPy's default ten FP64 curvature pairs.
     elif lbfgs:
-        state += 4 * coordinates * min(max_steps, history_size)
+        state += 2 * host_vector * min(max_steps, history_size)
 
     # Scalar energy and force histories are recorded for every method.
     retention = 256 * records
@@ -502,12 +504,11 @@ def _admit_minimization(
         # the three stacked arrays. Curvature pairs are retained as FP64.
         retention += (2 * records + max_steps) * (2 * coordinates + 128)
         if lbfgs:
-            retention += max_steps * (4 * coordinates + 256)
+            retention += max_steps * (2 * host_vector + 256)
     _admission.admit(additional_bytes=state + retention)
     _admission.cover_workspace(force_workspace)
 
 
-@_bounded_metal_md_cache()
 @_admission.workspace_scope()
 def minimize_energy(
     positions,
@@ -529,7 +530,14 @@ def minimize_energy(
 
     Args:
         positions: Initial particle coordinates with shape ``(n_atoms, 3)``.
+            An explicit ``mx.float64`` array keeps double precision on the CPU
+            for trial coordinates, force-term inputs, returned positions and
+            recorded positions when ``cell``, ``neighbor_manager`` and
+            ``virtual_sites`` are all ``None``. Other inputs and configurations
+            use float32 coordinates, including NumPy float64 inputs.
         force_terms: One ``ForceTerm`` or a non-empty sequence of force terms.
+            Each term controls its own arithmetic and may convert coordinates
+            to lower precision internally.
         cell: Optional periodic simulation cell. When provided for L-BFGS or
             conjugate gradient, the native engine optimizes continuous
             unwrapped coordinates and wraps coordinates cleanly for force
@@ -597,6 +605,14 @@ def minimize_energy(
     lbfgs_history = int(history_size)
     method_name = _normalize_method(method)
     terms = _as_force_terms(force_terms)
+    explicit_fp64 = (
+        isinstance(positions, mx.array)
+        and positions.dtype == mx.float64
+        and cell is None
+        and neighbor_manager is None
+        and virtual_sites is None
+    )
+    dtype = mx.float64 if explicit_fp64 else mx.float32
     shape = getattr(positions, "shape", None)
     initial_positions = None
     if shape is not None and len(shape) == 2 and shape[1] == 3 and shape[0] > 0:
@@ -609,11 +625,12 @@ def minimize_energy(
     ):
         atoms = len(positions)
     else:
-        initial_positions = _validated_positions(positions)
+        initial_positions = _validated_positions(positions, dtype=dtype)
         atoms = initial_positions.shape[0]
     _admit_minimization(
         atoms,
         resolved_max_steps,
+        dtype=dtype,
         method=method_name,
         periodic=cell is not None,
         record=record,
@@ -626,16 +643,19 @@ def minimize_energy(
         ),
     )
     if initial_positions is None:
-        initial_positions = _validated_positions(positions)
+        initial_positions = _validated_positions(positions, dtype=dtype)
 
     def energy_forces(real: mx.array) -> tuple[mx.array, mx.array]:
         # Use the same reconstructed coordinates for the pair list and force terms.
         full = _virtual_site_evaluation_positions(real, virtual_sites, cell)
         pairs = None if neighbor_manager is None else neighbor_manager.update(full).interactions
-        energy, forces = _energy_forces_from_terms(full, terms, cell=cell, pairs=pairs)
+        energy, forces = _energy_forces_from_terms(
+            full, terms, cell=cell, pairs=pairs, position_dtype=dtype
+        )
         return energy, _redistribute_virtual_site_forces(forces, full, virtual_sites, cell)
 
-    with _strict_neighbor_checks(neighbor_manager):
+    exec_stream = mx.stream(mx.cpu) if explicit_fp64 else nullcontext()
+    with exec_stream, _bounded_metal_md_cache(), _strict_neighbor_checks(neighbor_manager):
         if method_name == "l-bfgs-two-loop":
             result = _minimize_lbfgs_two_loop(
                 initial_positions,
@@ -739,7 +759,7 @@ def _normalize_method(method: str) -> str:
 
 
 def _minimize_steepest_descent(
-    positions,
+    current_positions: mx.array,
     energy_forces: _EnergyForces,
     *,
     cell: Cell | None,
@@ -750,7 +770,6 @@ def _minimize_steepest_descent(
     min_step_size: float,
     record_trajectory: bool = False,
 ) -> MinimizationResult:
-    current_positions = _validated_positions(positions)
     if not np.isfinite(np.asarray(current_positions, dtype=np.float64)).all():
         return _non_finite_initial_result(
             current_positions,
@@ -853,7 +872,7 @@ def _minimize_steepest_descent(
 
 
 def _minimize_lbfgs_two_loop(
-    positions,
+    initial_positions: mx.array,
     energy_forces: _EnergyForces,
     *,
     cell: Cell | None,
@@ -865,7 +884,6 @@ def _minimize_lbfgs_two_loop(
     record_trajectory: bool,
     history_size: int,
 ) -> MinimizationResult:
-    initial_positions = _validated_positions(positions)
     if not np.isfinite(np.asarray(initial_positions, dtype=np.float64)).all():
         return _non_finite_initial_result(
             initial_positions,
@@ -1035,7 +1053,7 @@ def _minimize_lbfgs_two_loop(
 
 
 def _minimize_conjugate_gradient(
-    positions,
+    initial_positions: mx.array,
     energy_forces: _EnergyForces,
     *,
     cell: Cell | None,
@@ -1046,7 +1064,6 @@ def _minimize_conjugate_gradient(
     method: str,
     record_trajectory: bool,
 ) -> MinimizationResult:
-    initial_positions = _validated_positions(positions)
     if not np.isfinite(np.asarray(initial_positions, dtype=np.float64)).all():
         return _non_finite_initial_result(
             initial_positions,
@@ -1229,7 +1246,7 @@ def _minimize_conjugate_gradient(
 
 
 def _minimize_with_scipy(
-    positions,
+    initial_positions: mx.array,
     energy_forces: _EnergyForces,
     *,
     cell: Cell | None,
@@ -1237,7 +1254,6 @@ def _minimize_with_scipy(
     force_tolerance: float,
     method: str,
 ) -> MinimizationResult:
-    initial_positions = _validated_positions(positions)
     if not np.isfinite(np.asarray(initial_positions, dtype=np.float64)).all():
         return _non_finite_initial_result(
             initial_positions,
@@ -1246,6 +1262,7 @@ def _minimize_with_scipy(
             include_lbfgs_pairs=False,
         )
     shape = initial_positions.shape
+    dtype = initial_positions.dtype
 
     energy_history: list[mx.array] = []
     max_force_history: list[mx.array] = []
@@ -1262,9 +1279,7 @@ def _minimize_with_scipy(
             last_flat,
         ):
             return last_result[0], last_result[1].copy()
-        trial_positions = as_mx_array(flat_f64.reshape(shape))
-        if cell is not None:
-            trial_positions = cell.wrap(trial_positions)
+        trial_positions = _eval_positions(flat_f64.reshape(shape), cell, dtype=dtype)
         energy, forces = energy_forces(trial_positions)
         max_force = mx.max(mx.abs(forces))
         energy_history.append(energy)
@@ -1327,16 +1342,16 @@ def _minimize_with_scipy(
         final_forces = last_result[4]
         final_max_force = last_result[5]
     else:
-        final_positions = as_mx_array(result_flat.reshape(shape))
+        final_positions = as_mx_array(result_flat.reshape(shape), dtype=dtype)
         if cell is not None and np.isfinite(result_flat).all():
             final_positions = cell.wrap(final_positions)
         if np.isfinite(result_flat).all():
             final_energy, final_forces = energy_forces(final_positions)
             final_max_force = mx.max(mx.abs(final_forces))
         else:
-            final_energy = mx.array(float("nan"), dtype=initial_positions.dtype)
-            final_forces = mx.full(shape, float("nan"), dtype=initial_positions.dtype)
-            final_max_force = mx.array(float("nan"), dtype=initial_positions.dtype)
+            final_energy = mx.array(float("nan"), dtype=dtype)
+            final_forces = mx.full(shape, float("nan"), dtype=dtype)
+            final_max_force = mx.array(float("nan"), dtype=dtype)
         energy_history.append(final_energy)
         max_force_history.append(final_max_force)
     final_finite = _is_finite_state(final_positions, final_energy, final_forces)
