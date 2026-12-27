@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import tracemalloc
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -374,23 +375,27 @@ def test_refused_memory_comes_before_any_work(monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("worked before the memory request")
 
+    molecule = _molecule(_BENT)
+    bound_modes = compute_harmonic_modes(molecule, masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9))
     monkeypatch.setattr(_admission, "admit", refuse)
     with pytest.raises(MemoryError, match="refused"):
-        compute_numerical_hessian(_molecule(_BENT), fail)
+        compute_numerical_hessian(molecule, fail)
     monkeypatch.setattr(module, "_asymmetry", fail)
     monkeypatch.setattr(module, "_rigid_directions", fail)
     with pytest.raises(MemoryError, match="refused"):
         compute_harmonic_modes(
-            _molecule(_BENT), masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9, dtype=np.float32)
+            molecule, masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9, dtype=np.float32)
         )
     monkeypatch.setattr(module, "_real_array", fail)
     with pytest.raises(MemoryError, match="refused"):
-        compute_torsional_inertia(_molecule(_BENT), np.eye(3), masses_u=[16.0, 1.0, 1.0])
+        compute_torsional_inertia(molecule, np.eye(3), masses_u=[16.0, 1.0, 1.0])
+    with pytest.raises(MemoryError, match="refused"):
+        bound_modes.tangent_weights(molecule, np.eye(3, dtype=np.float32))
     monkeypatch.setattr(module, "_real_masses", fail)
     monkeypatch.setattr(module, "_principal_axes", fail)
     with pytest.raises(MemoryError, match="refused"):
         compute_rigid_rotor_thermal(
-            _molecule(_BENT), masses_u=[16.0, 1.0, 1.0], symmetry_number=1, temperature_k=300.0
+            molecule, masses_u=[16.0, 1.0, 1.0], symmetry_number=1, temperature_k=300.0
         )
 
 
@@ -808,3 +813,233 @@ def test_one_small_memory_request_covers_the_rotation(monkeypatch):
     tracemalloc.stop()
     assert len(requests) == 1
     assert peak < requests[0] < 5 * peak
+
+
+def test_tangent_weights_recover_exact_mode_mixtures_and_ignore_rigid_motion():
+    constants = [0.5, 0.3, 0.6, 0.45, -0.1, 0.02]
+    hessian, _ = _spring_hessian(_TWISTED, constants)
+    molecule = _molecule(_TWISTED)
+    modes = compute_harmonic_modes(molecule, masses_u=_MASSES, hessian=hessian)
+    assert modes.wavenumbers_cm1[0] < -100.0 < modes.wavenumbers_cm1[3]
+
+    rigid = np.cross([0.7, -1.2, 0.4], _TWISTED) + [2.5, -3.0, 1.5]
+    tangent = 3.0 * modes.modes[0] + 4.0 * modes.modes[3] + rigid
+    expected = np.array([0.36, 0.0, 0.0, 0.64, 0.0, 0.0])
+
+    weights = modes.tangent_weights(molecule, tangent)
+    assert weights.dtype == np.float64
+    assert not weights.flags.writeable
+    assert weights.shape == modes.wavenumbers_cm1.shape
+    np.testing.assert_allclose(weights, expected, atol=1e-10)
+    # Value-equal MolecularSystem instances are accepted.
+    np.testing.assert_allclose(
+        modes.tangent_weights(_molecule(_TWISTED), tangent), expected, atol=1e-10
+    )
+    # Weights do not depend on sign or nonzero scale.
+    for scale in (-1.0, 7.5, -1e-200, 1e200):
+        np.testing.assert_allclose(
+            modes.tangent_weights(molecule, scale * tangent), expected, atol=1e-10
+        )
+    np.testing.assert_allclose(
+        modes.tangent_weights(molecule, tangent.astype(np.float32)), expected, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        modes.tangent_weights(molecule, np.asfortranarray(tangent)), expected, atol=1e-10
+    )
+
+    # Soft modes stay in the original frequency order without being dropped.
+    soft_hessian, _ = _spring_hessian(_BENT, [0.5, 0.4, 1e-9])
+    soft_mol = _molecule(_BENT)
+    soft_modes = compute_harmonic_modes(soft_mol, masses_u=_MASSES[:3], hessian=soft_hessian)
+    assert 0.1 < soft_modes.wavenumbers_cm1[0] < 1.0
+    np.testing.assert_allclose(
+        soft_modes.tangent_weights(soft_mol, soft_modes.modes[0] + [1.0, -2.0, 0.5]),
+        [1.0, 0.0, 0.0],
+        atol=1e-10,
+    )
+
+
+def test_tangent_weights_compose_with_rotate_to_dihedral():
+    masses = np.array([1.00782503, 15.99491462, 17.99915961, 2.01410178])
+    angle = math.radians(120.0)
+    peroxide = _molecule(_PEROXIDE)
+    turned, tangent = rotate_to_dihedral(peroxide, (0, 1, 2, 3), [3], angle)
+    hessian, _ = _spring_hessian(turned.positions_bohr, [0.5, 0.3, 0.6, 0.45, 0.15, 0.04])
+    modes = compute_harmonic_modes(turned, masses_u=masses, hessian=hessian)
+
+    weights = modes.tangent_weights(turned, tangent)
+    assert np.sum(weights) == pytest.approx(1.0, abs=1e-12)
+
+    # Independent reference from superposed finite rotations at +/- 1e-5 rad.
+    step = 1e-5
+    ends = [
+        rotate_to_dihedral(peroxide, (0, 1, 2, 3), [3], angle + turn)[0].positions_bohr
+        for turn in (step, -step)
+    ]
+    first, last = (end - masses @ end / np.sum(masses) for end in ends)
+    left, _, right = np.linalg.svd(last.T @ (masses[:, None] * first))
+    superposed = first @ (left * [1.0, 1.0, np.linalg.det(left @ right)] @ right).T
+    # Align the centered difference to the turned frame by matching the superposed center.
+    center = turned.positions_bohr - masses @ turned.positions_bohr / np.sum(masses)
+    left_c, _, right_c = np.linalg.svd(center.T @ (masses[:, None] * last))
+    rot_c = left_c * [1.0, 1.0, np.linalg.det(left_c @ right_c)] @ right_c
+    delta = ((superposed - last) @ rot_c.T) / (2.0 * step)
+    mw_delta = (np.sqrt(masses)[:, None] * delta).ravel()
+    mw_delta /= np.linalg.norm(mw_delta)
+    mw_modes = (np.sqrt(masses)[None, :, None] * modes.modes).reshape(len(weights), -1)
+    expected_fd = (mw_modes @ mw_delta) ** 2
+    np.testing.assert_allclose(weights, expected_fd, atol=1e-7)
+
+    # Reversing the moving side changes only rigid motion and leaves all weights unchanged.
+    turned_other, tangent_other = rotate_to_dihedral(peroxide, (3, 2, 1, 0), [0], angle)
+    # Match the exact frame of `turned` with the same rigid rotation used on the opposite side.
+    other_pos = turned_other.positions_bohr
+    other_center = other_pos - masses @ other_pos / np.sum(masses)
+    left_o, _, right_o = np.linalg.svd(center.T @ (masses[:, None] * other_center))
+    rot_o = left_o * [1.0, 1.0, np.linalg.det(left_o @ right_o)] @ right_o
+    np.testing.assert_allclose(
+        modes.tangent_weights(turned, tangent_other @ rot_o.T), weights, atol=1e-12
+    )
+
+
+def test_tangent_weights_on_linear_molecule_and_degenerate_bend():
+    length, stretch, bend = 2.2, 0.9, 0.12
+    masses = np.array([16.0, 12.0, 16.0])
+    along, across, turned = np.linalg.qr(np.random.default_rng(1).normal(size=(3, 3)))[0]
+    positions = np.outer([-length, 0.0, length], along)
+    hessian = _spring_hessian(positions, [stretch, 0.0, stretch])[0]
+    bends = [np.outer([1.0, -2.0, 1.0], axis).ravel() / length for axis in (across, turned)]
+    hessian += bend * sum(np.outer(row, row) for row in bends)
+    molecule = _molecule(positions)
+    modes = compute_harmonic_modes(molecule, masses_u=masses, hessian=hessian)
+    assert modes.rigid_directions == 5
+
+    # Torsional inertia still refuses a linear molecule.
+    with pytest.raises(ValueError, match="linear"):
+        compute_torsional_inertia(molecule, modes.modes[0], masses_u=masses)
+
+    # Mixing the two degenerate bends shifts individual weights while keeping their sum invariant.
+    rigid = np.cross(across, positions) + [1.5, -0.5, 2.0]
+    first_weights = []
+    for theta in (0.0, 0.6, 1.25):
+        bend_mix = math.cos(theta) * modes.modes[0] + math.sin(theta) * modes.modes[1]
+        tangent = 3.0 * bend_mix + 4.0 * modes.modes[2] + rigid
+        weights = modes.tangent_weights(molecule, tangent)
+        assert weights.shape == (4,)
+        assert weights[0] + weights[1] == pytest.approx(0.36, abs=1e-10)
+        assert weights[2] == pytest.approx(0.64, abs=1e-10)
+        assert weights[3] == pytest.approx(0.0, abs=1e-10)
+        first_weights.append(float(weights[0]))
+    assert max(first_weights) - min(first_weights) > 0.2
+
+    # Pure translation and rotation on a linear molecule are still refused.
+    for pure_rigid in (np.ones((3, 3)), np.cross(across, positions), np.zeros((3, 3))):
+        with pytest.raises(ValueError, match="as a whole"):
+            modes.tangent_weights(molecule, pure_rigid)
+
+
+def test_tangent_weights_preserve_immutable_source_and_refuse_mismatches():
+    masses = np.array([16.0, 1.0, 2.0, 12.0], dtype=np.float64)
+    hessian, _ = _spring_hessian(_TWISTED, [0.5, 0.3, 0.6, 0.45, -0.1, 0.02])
+    molecule = MolecularSystem.from_positions(
+        ["O", "H", "H", "C"], _TWISTED, unit="bohr", charge=0, spin=0
+    )
+    modes = compute_harmonic_modes(molecule, masses_u=masses, hessian=hessian)
+    tangent = 3.0 * modes.modes[0] + 4.0 * modes.modes[3]
+    expected = np.array([0.36, 0.0, 0.0, 0.64, 0.0, 0.0])
+
+    # Mutating the caller's mass array after mode construction does not affect stored masses.
+    masses[:] = [1.0, 100.0, 200.0, 1.0]
+    np.testing.assert_allclose(modes.tangent_weights(molecule, tangent), expected, atol=1e-10)
+
+    # Public constructor, equality and repr stay usable, while detached modes are refused.
+    unbound = HarmonicModes(
+        wavenumbers_cm1=modes.wavenumbers_cm1,
+        modes=modes.modes,
+        rigid_directions=modes.rigid_directions,
+        rigid_residual_cm1=modes.rigid_residual_cm1,
+        hessian_asymmetry=modes.hessian_asymmetry,
+    )
+    assert np.array_equal(unbound.wavenumbers_cm1, modes.wavenumbers_cm1)
+    assert np.array_equal(unbound.modes, modes.modes)
+    assert repr(unbound) == repr(modes)
+    for detached in (unbound, replace(modes), replace(modes, hessian_asymmetry=0.0)):
+        with pytest.raises(ValueError, match="compute_harmonic_modes"):
+            detached.tangent_weights(molecule, tangent)
+
+    # Changed coordinate, atom order, charge or spin are refused by value.
+    shifted = _TWISTED.copy()
+    shifted[0, 0] += 1e-12
+    for mismatch in (
+        MolecularSystem.from_positions(["O", "H", "H", "C"], shifted, unit="bohr"),
+        MolecularSystem.from_positions(["H", "O", "H", "C"], _TWISTED, unit="bohr"),
+        MolecularSystem.from_positions(
+            ["O", "H", "H", "C"], _TWISTED, unit="bohr", charge=2, spin=0
+        ),
+        MolecularSystem.from_positions(
+            ["O", "H", "H", "C"], _TWISTED, unit="bohr", charge=0, spin=2
+        ),
+    ):
+        with pytest.raises(ValueError, match="must match"):
+            modes.tangent_weights(mismatch, tangent)
+
+    # A single atom has no internal motion.
+    atom = _molecule(np.zeros((1, 3)))
+    atom_modes = compute_harmonic_modes(atom, masses_u=[4.0], hessian=np.zeros((3, 3)))
+    with pytest.raises(ValueError, match="at least two atoms"):
+        atom_modes.tangent_weights(atom, np.ones((1, 3)))
+
+    # Pure rigid motion on shifted coordinates is refused.
+    far_pos = _UNEVEN + 1e7
+    far_mol = _molecule(far_pos)
+    far_hess, _ = _spring_hessian(far_pos, [0.4] * 21)
+    far_modes = compute_harmonic_modes(
+        far_mol, masses_u=[1.0, 14.0, 12.0, 2.0, 1.0, 35.0, 1.0], hessian=far_hess
+    )
+    with pytest.raises(ValueError, match="as a whole"):
+        far_modes.tangent_weights(far_mol, np.cross([1.0, -2.0, 3.0], _UNEVEN) + 5.0)
+
+
+@pytest.mark.parametrize(
+    ("use_system", "tangent", "error", "message"),
+    [
+        (False, np.eye(3), TypeError, "MolecularSystem"),
+        (True, np.eye(3).tolist(), TypeError, "NumPy array"),
+        (True, np.eye(3) * 1j, TypeError, "real numbers"),
+        (True, np.ones((3, 3), dtype=bool), TypeError, "real numbers"),
+        (True, np.eye(3).ravel(), ValueError, r"shape \(3, 3\)"),
+        (True, np.ones((4, 3)), ValueError, r"shape \(3, 3\)"),
+        (True, np.diag([1.0, np.nan, 1.0]), ValueError, "finite"),
+        (True, np.diag([1.0, np.inf, 1.0]), ValueError, "finite"),
+        (True, np.zeros((3, 3)), ValueError, "as a whole"),
+        (True, np.eye(3) * 1e308, ValueError, "range of float64"),
+    ],
+)
+def test_unsuitable_tangent_weight_inputs_are_refused(use_system, tangent, error, message):
+    molecule = _molecule(_BENT)
+    modes = compute_harmonic_modes(molecule, masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9))
+    target = molecule if use_system else _BENT
+    with pytest.raises(error, match=message):
+        modes.tangent_weights(target, tangent)
+
+
+def test_one_small_memory_request_covers_tangent_weights(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    positions, tangent = 20.0 * np.random.default_rng(8).normal(size=(2, 200, 3))
+    molecule = _molecule(positions)
+    modes = compute_harmonic_modes(molecule, masses_u=np.ones(200), hessian=np.eye(600))
+    tangent = tangent.astype(np.float32)
+    modes.tangent_weights(molecule, tangent)
+    requests.clear()
+    tracemalloc.start()
+    weights = modes.tangent_weights(molecule, tangent)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(requests) == 1
+    assert peak < requests[0] < 4 * peak
+    # Extra space stays O(N + modes), well below copying the stored mode matrix.
+    assert requests[0] < modes.modes.nbytes // 10
+    assert np.sum(weights) == pytest.approx(1.0, abs=1e-10)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -53,6 +53,17 @@ _SMALL_ARRAYS = 98_304
 
 
 @dataclass(frozen=True)
+class _ModeSource:
+    """Immutable source identity and masses bound to a computed `HarmonicModes`."""
+
+    symbols: tuple[str, ...]
+    positions_bohr: np.ndarray
+    charge: int
+    spin: int
+    masses_u: np.ndarray
+
+
+@dataclass(frozen=True)
 class HarmonicModes:
     """Harmonic vibrations of a free molecule. All arrays are read-only and use float64.
 
@@ -80,6 +91,102 @@ class HarmonicModes:
     rigid_directions: int
     rigid_residual_cm1: float
     hessian_asymmetry: float
+    _source: _ModeSource | None = field(default=None, init=False, repr=False, compare=False)
+
+    def tangent_weights(self, system: MolecularSystem, tangent: np.ndarray) -> np.ndarray:
+        """Project one Cartesian tangent onto the harmonic modes at their geometry.
+
+        With ``M`` the diagonal mass matrix from `compute_harmonic_modes`, this method
+        removes whole-molecule translations and rotations from ``sqrt(M) tangent``,
+        normalizes the remaining internal direction ``q``, and returns the squared
+        projection ``(sum(sqrt(M) * mode * q))**2`` for each mode in the original
+        wavenumber order, including soft and imaginary modes.
+
+        Compose with `rotate_to_dihedral` at the returned geometry::
+
+            turned, tangent = rotate_to_dihedral(peroxide, (0, 1, 2, 3), [3], math.radians(120.0))
+            modes = compute_harmonic_modes(
+                turned,
+                masses_u=[1.00782503, 15.99491462, 15.99491462, 1.00782503],
+                hessian=hessian,
+            )
+            weights = modes.tangent_weights(turned, tangent)
+
+        **What it describes.** Projection measures the alignment of one proposed motion
+        with the harmonic eigenvectors at a single geometry. It cannot assign a hindered
+        rotor or correct vibrational entropy. Never infer a rotational barrier, a
+        mode-replacement threshold or a conformer population from these weights.
+
+        Args:
+            system: Molecule matching the geometry, atom order, charge and spin used to
+                compute these modes.
+            tangent: Real finite Cartesian derivative of shape ``(n_atoms, 3)`` in bohr
+                per unit coordinate, paired with the geometry and atom order of
+                ``system``.
+
+        Returns:
+            Read-only float64 array of shape ``(n_modes,)`` with the squared projections
+            in the original wavenumber order. Weights are not renormalized after
+            projection.
+
+        Raises:
+            TypeError: If ``system`` is not a `MolecularSystem`, ``tangent`` is not a
+                real NumPy array, or ``tangent`` contains non-numeric or boolean values.
+            ValueError: If this `HarmonicModes` was not returned by
+                `compute_harmonic_modes`, ``system`` does not match the source molecule,
+                the molecule is a single atom, ``tangent`` has the wrong shape, contains
+                non-finite values, overflows float64, or has no resolved internal motion.
+            MemoryError: If the shared memory budget refuses the workspace before
+                converting ``tangent``.
+        """
+
+        _require_molecule(system)
+        if not isinstance(tangent, np.ndarray):
+            raise TypeError("tangent must be a NumPy array")
+        source = self._source
+        if source is None:
+            raise ValueError(
+                "tangent_weights requires a HarmonicModes returned by compute_harmonic_modes"
+            )
+        if (
+            system.symbols != source.symbols
+            or system.charge != source.charge
+            or system.spin != source.spin
+            or not np.array_equal(system.positions_bohr, source.positions_bohr)
+        ):
+            raise ValueError(
+                "system must match the geometry, atom order, charge and spin used to compute "
+                "the modes"
+            )
+        n_atoms = system.n_atoms
+        if tangent.shape != (n_atoms, 3):
+            raise ValueError(f"tangent must have shape {(n_atoms, 3)}, got {tangent.shape}")
+        n_modes = self.modes.shape[0]
+        if n_atoms < 2 or n_modes == 0:
+            raise ValueError(
+                "system must have at least two atoms, because one atom has no internal motion"
+            )
+        # The rigid directions, their parts, the weighted tangent and the output weights.
+        _admission.admit(additional_bytes=640 * n_atoms + 16 * n_modes + _SMALL_ARRAYS)
+        velocity = _real_array(tangent, (n_atoms, 3), "tangent")
+
+        internal, rest, _ = _internal_tangent(
+            system.positions_bohr,
+            velocity,
+            source.masses_u,
+            allow_linear=True,
+            overflow_message="the mass-weighted tangent exceeds the range of float64",
+        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            internal /= rest
+            scaled_view = internal.reshape(n_atoms, 3)
+            scaled_view *= np.sqrt(source.masses_u)[:, None]
+            weights = self.modes.reshape(n_modes, 3 * n_atoms) @ internal
+            weights *= weights
+        if not (np.isfinite(np.min(weights)) and np.isfinite(np.max(weights))):
+            raise ValueError("the tangent weights exceed the range of float64")
+        weights.setflags(write=False)
+        return weights
 
 
 @dataclass(frozen=True)
@@ -200,6 +307,51 @@ def _rigid_directions(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
     return np.stack(directions).reshape(len(directions), -1).T
 
 
+def _internal_tangent(
+    positions: np.ndarray,
+    velocity: np.ndarray,
+    masses: np.ndarray,
+    *,
+    allow_linear: bool,
+    overflow_message: str,
+) -> tuple[np.ndarray, float, float]:
+    """Remove rigid motion from a mass-weighted tangent and check that internal motion remains.
+
+    Returns the scaled internal mass-weighted vector, its Euclidean norm and the exact
+    power-of-two scale factor dividing ``sqrt(masses)[:, None] * velocity``.
+    """
+
+    rigid = _rigid_directions(positions, masses)
+    if not allow_linear and rigid.shape[1] < 6:
+        raise ValueError("system must not be linear, because no torsion is defined on a line")
+    with np.errstate(over="ignore", invalid="ignore"):
+        weighted = (np.sqrt(masses)[:, None] * velocity).reshape(-1)
+        peak = float(np.max(np.abs(weighted)))
+    if not math.isfinite(peak):
+        raise ValueError(overflow_message)
+    if peak == 0.0:
+        raise ValueError(
+            "tangent must change the shape of the molecule, but it only moves or turns the "
+            "molecule as a whole"
+        )
+    scale = math.ldexp(1.0, max(-1022, min(1023, math.frexp(peak)[1] - 1)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        weighted /= scale
+        internal = weighted - rigid @ (rigid.T @ weighted)
+        length = float(np.linalg.norm(weighted))
+        rest = float(np.linalg.norm(internal))
+    if not (math.isfinite(length) and math.isfinite(rest)):
+        raise ValueError(overflow_message)
+    distance = np.max(np.abs(positions)) / np.max(np.abs(positions - positions[0]))
+    rounding = max(_MIN_INTERNAL, _COORDINATE_ROUNDING * distance)
+    if not (rest > 0.0 and rest > rounding * length):
+        raise ValueError(
+            "tangent must change the shape of the molecule, but it only moves or turns the "
+            "molecule as a whole"
+        )
+    return internal, rest, scale
+
+
 def compute_harmonic_modes(
     system: MolecularSystem,
     *,
@@ -220,7 +372,9 @@ def compute_harmonic_modes(
     errors in the Hessian.
 
     Args:
-        system: Molecule at the geometry of the Hessian. Only its positions are used.
+        system: Molecule at the geometry of the Hessian. Only its positions enter the
+            modes, while its geometry, atom order, charge and spin are retained for
+            `HarmonicModes.tangent_weights`.
         masses_u: Mass of each atom in unified atomic mass units, in the order of
             the atoms. Choose isotopes explicitly, there is no default.
         hessian: Second derivatives of the energy in hartree/bohr**2 as an array of
@@ -283,15 +437,28 @@ def compute_harmonic_modes(
     modes = (internal @ vectors).T
     modes /= roots
     modes = modes.reshape(-1, n_atoms, 3)
-    for array in (wavenumbers, modes):
+    stored_masses = np.array(masses, dtype=np.float64, copy=True)
+    for array in (wavenumbers, modes, stored_masses):
         array.setflags(write=False)
-    return HarmonicModes(
+    result = HarmonicModes(
         wavenumbers_cm1=wavenumbers,
         modes=modes,
         rigid_directions=n_rigid,
         rigid_residual_cm1=math.sqrt(residual) * _WAVENUMBER_CM1,
         hessian_asymmetry=asymmetry,
     )
+    object.__setattr__(
+        result,
+        "_source",
+        _ModeSource(
+            symbols=system.symbols,
+            positions_bohr=system.positions_bohr,
+            charge=system.charge,
+            spin=system.spin,
+            masses_u=stored_masses,
+        ),
+    )
+    return result
 
 
 def _evaluate(
@@ -479,20 +646,19 @@ def compute_torsional_inertia(
     masses = _real_masses(masses_u, n_atoms)
     velocity = _real_array(tangent, (n_atoms, 3), "tangent")
 
-    positions = system.positions_bohr
-    rigid = _rigid_directions(positions, masses)
-    if rigid.shape[1] < 6:
-        raise ValueError("system must not be linear, because no torsion is defined on a line")
+    _, rest, scale = _internal_tangent(
+        system.positions_bohr,
+        velocity,
+        masses,
+        allow_linear=False,
+        overflow_message="the inertia of the tangent exceeds the range of float64",
+    )
     with np.errstate(over="ignore", invalid="ignore"):
-        weighted = (np.sqrt(masses)[:, None] * velocity).reshape(-1)
-        internal = weighted - rigid @ (rigid.T @ weighted)
-        length, rest = float(np.linalg.norm(weighted)), float(np.linalg.norm(internal))
-        inertia = (BOHR_TO_ANGSTROM * rest) * (BOHR_TO_ANGSTROM * rest)
-    if not (math.isfinite(length) and math.isfinite(inertia)):
+        unscaled = BOHR_TO_ANGSTROM * (rest * scale)
+        inertia = unscaled * unscaled
+    if not math.isfinite(inertia):
         raise ValueError("the inertia of the tangent exceeds the range of float64")
-    distance = np.max(np.abs(positions)) / np.max(np.abs(positions - positions[0]))
-    rounding = max(_MIN_INTERNAL, _COORDINATE_ROUNDING * distance)
-    if not (inertia > 0.0 and rest > rounding * length):
+    if not inertia > 0.0:
         raise ValueError(
             "tangent must change the shape of the molecule, but it only moves or turns the "
             "molecule as a whole"
