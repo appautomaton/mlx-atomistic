@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._md_langevin import _LangevinBlockExecutor
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
 from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling import (
     ENHANCED_SAMPLING_BUNDLE_SCHEMA,
     DihedralCV,
+    DistanceCV,
     WellTemperedMetadynamicsBias,
     pmf_2d_from_mbar,
     simulate_metadynamics_nvt,
@@ -23,8 +27,10 @@ from mlx_atomistic.enhanced_sampling import (
     wrap_periodic_angle,
     write_enhanced_sampling_bundle,
 )
+from mlx_atomistic.enhanced_sampling import metadynamics as metadynamics_mod
 from mlx_atomistic.forcefields import HarmonicAnglePotential, HarmonicBondPotential
-from mlx_atomistic.md import LangevinThermostat, SimulationConfig
+from mlx_atomistic.lj import LennardJonesPotential
+from mlx_atomistic.md import LangevinThermostat, NoseHooverThermostat, SimulationConfig
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.runner import configure_prepared_pme
@@ -368,6 +374,716 @@ def test_simulate_metadynamics_nvt_cadences_compile_safety_and_reporters():
     # Verify forces actually reflect deposited hills (no stale compiled cache).
     _, forces_after = bias.energy_forces(mx.array(_chain(60.0, rotated=True)))
     assert float(np.max(np.abs(np.asarray(forces_after)))) > 1e-3
+
+
+@pytest.mark.parametrize("dim", [1, 2])
+@pytest.mark.parametrize("bias_factor", [6.0, math.inf])
+def test_metadynamics_bias_state_dict_zero_ulp_roundtrip_and_isolation(dim, bias_factor):
+    atoms = [0, 1, 2, 3] if dim == 1 else [[0, 1, 2, 3], [1, 2, 3, 4]]
+    cv = DihedralCV(atoms, name="phi" if dim == 1 else "phi_psi")
+    widths = 32 if dim == 1 else (24, 36)
+    sigmas = 0.35 if dim == 1 else (0.35, 0.42)
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=1.75,
+        sigmas=sigmas,
+        bias_factor=bias_factor,
+        temperature=310.0,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        grid_widths=widths,
+        name="custom_metad",
+        supports_virial=True,
+        analytic_virial_supported=True,
+    )
+
+    # Empty (zero-hill) bias roundtrip matches 0-ULP.
+    empty_state = bias.to_state_dict()
+    assert empty_state["schema"] == WellTemperedMetadynamicsBias.STATE_SCHEMA
+    assert empty_state["bias_grid"].dtype == np.float64
+    empty_restored = WellTemperedMetadynamicsBias.from_state_dict(empty_state)
+    np.testing.assert_array_equal(empty_restored._bias_grid, bias._bias_grid)
+    np.testing.assert_array_equal(empty_restored._coefficients_fp64, bias._coefficients_fp64)
+    np.testing.assert_array_equal(
+        np.asarray(empty_restored._coefficients),
+        np.asarray(bias._coefficients),
+    )
+    assert empty_restored.hill_history()["steps"].shape == (0,)
+
+    # Deposit multiple hills including a seam crossing, then roundtrip.
+    if dim == 1:
+        bias.deposit([0.25], step=4, time=0.008)
+        bias.deposit([-np.pi + 0.05], step=8, time=0.016)
+        bias.deposit([1.1], step=12, time=0.024)
+    else:
+        bias.deposit([0.25, -0.6], step=4, time=0.008)
+        bias.deposit([-np.pi + 0.05, np.pi - 0.08], step=8, time=0.016)
+        bias.deposit([1.1, -1.4], step=12, time=0.024)
+
+    state = bias.to_state_dict()
+    coords = mx.array(_chain(55.0, rotated=True, seed=31))
+    cell = Cell.cubic(20.0)
+    theta = np.asarray(cv.evaluate(coords, cell=cell), dtype=np.float64)
+
+    for restored in (
+        WellTemperedMetadynamicsBias.from_state_dict(state),
+        WellTemperedMetadynamicsBias.from_state_dict(state, cv=cv),
+    ):
+        assert restored.cv.dim == bias.cv.dim
+        assert restored.cv.name == bias.cv.name
+        assert restored.cv.periodic is True
+        np.testing.assert_array_equal(
+            np.asarray(restored.cv.atoms, dtype=np.int32),
+            np.asarray(bias.cv.atoms, dtype=np.int32),
+        )
+        assert restored.height == bias.height
+        assert restored.sigmas == bias.sigmas
+        assert restored.bias_factor == bias.bias_factor
+        assert restored.temperature == bias.temperature
+        assert restored.boltzmann_constant == bias.boltzmann_constant
+        assert restored.grid_widths == bias.grid_widths
+        assert restored.name == bias.name
+        assert restored.supports_virial is bias.supports_virial
+        assert restored.analytic_virial_supported is bias.analytic_virial_supported
+
+        # Exact 0-ULP grid, spline coefficients, energy, forces, and free energy.
+        np.testing.assert_array_equal(restored._bias_grid, bias._bias_grid)
+        np.testing.assert_array_equal(restored._coefficients_fp64, bias._coefficients_fp64)
+        np.testing.assert_array_equal(
+            np.asarray(restored._coefficients),
+            np.asarray(bias._coefficients),
+        )
+        np.testing.assert_array_equal(
+            restored.evaluate_bias_from_cv(theta),
+            bias.evaluate_bias_from_cv(theta),
+        )
+        np.testing.assert_array_equal(
+            restored.estimated_free_energy_grid(),
+            bias.estimated_free_energy_grid(),
+        )
+        e_ref, f_ref = bias.energy_forces(coords, cell=cell)
+        e_res, f_res = restored.energy_forces(coords, cell=cell)
+        assert np.asarray(e_res).tobytes() == np.asarray(e_ref).tobytes()
+        assert np.asarray(f_res).tobytes() == np.asarray(f_ref).tobytes()
+        p_ref = bias.potential_energy(coords, cell=cell)
+        p_res = restored.potential_energy(coords, cell=cell)
+        assert np.asarray(p_res).tobytes() == np.asarray(p_ref).tobytes()
+
+        hist_ref = bias.hill_history()
+        hist_res = restored.hill_history()
+        assert set(hist_res.keys()) == set(hist_ref.keys())
+        for key in hist_ref:
+            np.testing.assert_array_equal(hist_res[key], hist_ref[key])
+
+    # Mutation isolation: mutating snapshot never affects original or restored bias.
+    restored_isolated = WellTemperedMetadynamicsBias.from_state_dict(state)
+    grid_before = bias.bias_grid.copy()
+    state["bias_grid"][...] = 999.0
+    state["sigmas"][...] = 42.0
+    state["cv"]["atoms"][...] = 99
+    state["hill_history"]["heights"][...] = 777.0
+    np.testing.assert_array_equal(bias._bias_grid, grid_before)
+    np.testing.assert_array_equal(restored_isolated._bias_grid, grid_before)
+    assert bias.hill_history()["heights"][0] != 777.0
+    assert restored_isolated.hill_history()["heights"][0] != 777.0
+
+    # Continuing deposits on original never mutates prior snapshots or restored copies.
+    fresh_snapshot = bias.to_state_dict()
+    next_center = [0.6] if dim == 1 else [0.6, -0.3]
+    bias.deposit(next_center, step=16, time=0.032)
+    np.testing.assert_array_equal(fresh_snapshot["bias_grid"], grid_before)
+    assert fresh_snapshot["hill_history"]["steps"].tolist() == [4, 8, 12]
+    np.testing.assert_array_equal(restored_isolated._bias_grid, grid_before)
+    assert restored_isolated.hill_history()["steps"].tolist() == [4, 8, 12]
+
+    # Depositing the same next hill on restored matches original to 0-ULP.
+    restored_isolated.deposit(next_center, step=16, time=0.032)
+    np.testing.assert_array_equal(restored_isolated._bias_grid, bias._bias_grid)
+    np.testing.assert_array_equal(
+        restored_isolated._coefficients_fp64,
+        bias._coefficients_fp64,
+    )
+
+
+def test_metadynamics_bias_from_state_dict_refuses_malformed_inputs():
+    cv = DihedralCV([0, 1, 2, 3], name="phi")
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=1.2,
+        sigmas=0.35,
+        bias_factor=5.0,
+        temperature=300.0,
+        grid_widths=24,
+    )
+    bias.deposit([0.2], step=5, time=0.01)
+    bias.deposit([-0.4], step=10, time=0.02)
+    valid = bias.to_state_dict()
+
+    with pytest.raises(TypeError, match="mapping"):
+        WellTemperedMetadynamicsBias.from_state_dict(["not", "a", "mapping"])  # type: ignore[arg-type]
+
+    # Missing required key and unexpected extra key.
+    for key in ("schema", "cv", "bias_grid", "hill_history", "height"):
+        bad = copy.deepcopy(valid)
+        del bad[key]
+        with pytest.raises(ValueError, match="missing required keys"):
+            WellTemperedMetadynamicsBias.from_state_dict(bad)
+
+    extra = copy.deepcopy(valid)
+    extra["unexpected"] = 1
+    with pytest.raises(ValueError, match="unexpected keys"):
+        WellTemperedMetadynamicsBias.from_state_dict(extra)
+
+    # Wrong schema tag.
+    bad_schema = copy.deepcopy(valid)
+    bad_schema["schema"] = "mlx-atomistic.well-tempered-metadynamics-bias.v99"
+    with pytest.raises(ValueError, match="schema"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_schema)
+
+    # Wrong grid shape and non-finite grid values.
+    bad_shape = copy.deepcopy(valid)
+    bad_shape["bias_grid"] = np.zeros((16,), dtype=np.float64)
+    with pytest.raises(ValueError, match="bias_grid"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_shape)
+
+    for bad_val in (math.nan, math.inf, -math.inf):
+        bad_grid = copy.deepcopy(valid)
+        bad_grid["bias_grid"][0] = bad_val
+        with pytest.raises(ValueError, match="finite"):
+            WellTemperedMetadynamicsBias.from_state_dict(bad_grid)
+
+    # Boolean scalars and arrays where numbers or ints are required.
+    for key, bad_val in (
+        ("height", True),
+        ("bias_factor", True),
+        ("temperature", True),
+        ("boltzmann_constant", False),
+        ("sigmas", [True]),
+        ("grid_widths", [True]),
+        ("bias_grid", np.zeros((24,), dtype=bool)),
+        ("supports_virial", 1),
+        ("analytic_virial_supported", 0),
+    ):
+        bad = copy.deepcopy(valid)
+        bad[key] = bad_val
+        with pytest.raises(ValueError):
+            WellTemperedMetadynamicsBias.from_state_dict(bad)
+
+    # Out-of-range parameters.
+    for key, bad_val in (
+        ("height", -0.5),
+        ("bias_factor", 1.0),
+        ("bias_factor", -math.inf),
+        ("temperature", 0.0),
+        ("boltzmann_constant", -1.0),
+        ("sigmas", [0.0]),
+        ("grid_widths", [4]),
+    ):
+        bad = copy.deepcopy(valid)
+        bad[key] = bad_val
+        with pytest.raises(ValueError):
+            WellTemperedMetadynamicsBias.from_state_dict(bad)
+
+    # Mismatched explicit CV (wrong atoms, wrong dimension, wrong type).
+    with pytest.raises(ValueError, match="atom indices"):
+        WellTemperedMetadynamicsBias.from_state_dict(valid, cv=DihedralCV([1, 2, 3, 4]))
+    with pytest.raises(ValueError, match="dimension"):
+        WellTemperedMetadynamicsBias.from_state_dict(
+            valid,
+            cv=DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]]),
+        )
+    with pytest.raises(ValueError, match="DihedralCV"):
+        WellTemperedMetadynamicsBias.from_state_dict(
+            valid,
+            cv=DistanceCV([0, 1]),  # type: ignore[arg-type]
+        )
+
+    # Corrupted CV spec fields.
+    bad_cv_type = copy.deepcopy(valid)
+    bad_cv_type["cv"]["type"] = "DistanceCV"
+    with pytest.raises(ValueError, match="CV type"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_cv_type)
+
+    bad_cv_periodic = copy.deepcopy(valid)
+    bad_cv_periodic["cv"]["periodic"] = False
+    with pytest.raises(ValueError, match="periodic"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_cv_periodic)
+
+    bad_cv_dim = copy.deepcopy(valid)
+    bad_cv_dim["cv"]["dim"] = True
+    with pytest.raises(ValueError, match="cv.dim"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_cv_dim)
+
+    # Corrupted hill history (mismatched lengths, non-monotonic steps, invalid bounds, bools).
+    bad_len = copy.deepcopy(valid)
+    bad_len["hill_history"]["heights"] = np.array([1.2], dtype=np.float64)
+    with pytest.raises(ValueError, match="hill_history.heights"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_len)
+
+    bad_steps_order = copy.deepcopy(valid)
+    bad_steps_order["hill_history"]["steps"] = np.array([10, 5], dtype=np.int64)
+    with pytest.raises(ValueError, match="monotonically"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_steps_order)
+
+    bad_steps_neg = copy.deepcopy(valid)
+    bad_steps_neg["hill_history"]["steps"] = np.array([-1, 5], dtype=np.int64)
+    with pytest.raises(ValueError, match="non-negative"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_steps_neg)
+
+    bad_steps_bool = copy.deepcopy(valid)
+    bad_steps_bool["hill_history"]["steps"] = np.array([False, True], dtype=bool)
+    with pytest.raises(ValueError, match="non-boolean"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_steps_bool)
+
+    bad_center = copy.deepcopy(valid)
+    bad_center["hill_history"]["centers"] = np.array([[0.1], [np.pi]], dtype=np.float64)
+    with pytest.raises(ValueError, match="centers"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_center)
+
+    bad_height = copy.deepcopy(valid)
+    bad_height["hill_history"]["heights"] = np.array([1.0, -0.1], dtype=np.float64)
+    with pytest.raises(ValueError, match="heights"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_height)
+
+    bad_sigma = copy.deepcopy(valid)
+    bad_sigma["hill_history"]["sigmas"] = np.array([[0.35], [0.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="sigmas"):
+        WellTemperedMetadynamicsBias.from_state_dict(bad_sigma)
+
+
+def test_simulate_metadynamics_nvt_split_two_segment_continuation_parity():
+    positions = mx.array(_chain(40.0, rotated=True, seed=19))
+    velocities = mx.zeros_like(positions)
+    masses = mx.full((5,), 12.0, dtype=mx.float32)
+    bonds = HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=400.0, length=1.45)
+    angles = HarmonicAnglePotential([[0, 1, 2], [1, 2, 3], [2, 3, 4]], k=80.0, angle=1.95)
+    cv = DihedralCV([0, 1, 2, 3], name="phi")
+
+    base_cfg = SimulationConfig(
+        dt=0.001,
+        steps=24,
+        sample_interval=6,
+        diagnostic_interval=6,
+        compile_force_evaluator=True,
+        retain_sampled_frames=True,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+    thermostat = LangevinThermostat(temperature=300.0, friction=1.0, seed=41)
+
+    bias_full = WellTemperedMetadynamicsBias(
+        cv, height=2.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    out_full = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=(bonds, angles),
+        bias=bias_full,
+        pace=4,
+        masses=masses,
+        config=base_cfg,
+        thermostat=thermostat,
+        grid_snapshot_interval=8,
+    )
+
+    # Split into two 12-step segments using exact state serialization.
+    bias_seg1 = WellTemperedMetadynamicsBias(
+        cv, height=2.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    out_seg1 = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=(bonds, angles),
+        bias=bias_seg1,
+        pace=4,
+        masses=masses,
+        config=replace(base_cfg, steps=12, initial_step=0, initial_time=0.0),
+        thermostat=thermostat,
+        grid_snapshot_interval=8,
+    )
+    restored_bias = WellTemperedMetadynamicsBias.from_state_dict(out_seg1.bias.to_state_dict())
+    resumed_step = int(out_seg1.result.final_state.step)
+    resumed_time = float(out_seg1.result.final_state.time)
+    resumed_offset = int(out_seg1.result.thermostat_metadata["rng_step_offset"])
+    assert resumed_step == 12
+    assert resumed_offset == 12
+
+    out_seg2 = simulate_metadynamics_nvt(
+        out_seg1.result.final_state.positions,
+        out_seg1.result.final_state.velocities,
+        base_force_terms=(bonds, angles),
+        bias=restored_bias,
+        pace=4,
+        masses=masses,
+        config=replace(
+            base_cfg,
+            steps=12,
+            initial_step=resumed_step,
+            initial_time=resumed_time,
+        ),
+        thermostat=LangevinThermostat(
+            temperature=300.0,
+            friction=1.0,
+            seed=41,
+            rng_step_offset=resumed_offset,
+        ),
+        grid_snapshot_interval=8,
+    )
+
+    assert out_seg2.hill_steps.tolist() == out_full.hill_steps.tolist() == [4, 8, 12, 16, 20, 24]
+    np.testing.assert_array_equal(
+        np.asarray(out_seg2.result.final_state.positions),
+        np.asarray(out_full.result.final_state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_seg2.result.final_state.velocities),
+        np.asarray(out_full.result.final_state.velocities),
+    )
+    np.testing.assert_array_equal(out_seg2.hill_centers, out_full.hill_centers)
+    np.testing.assert_array_equal(out_seg2.hill_heights, out_full.hill_heights)
+    np.testing.assert_array_equal(out_seg2.final_bias_grid, out_full.final_bias_grid)
+
+    merged_cv_steps = np.concatenate([out_seg1.cv_steps[:-1], out_seg2.cv_steps])
+    merged_cv_traj = np.concatenate([out_seg1.cv_trajectory[:-1], out_seg2.cv_trajectory], axis=0)
+    np.testing.assert_array_equal(merged_cv_steps, out_full.cv_steps)
+    np.testing.assert_array_equal(merged_cv_traj, out_full.cv_trajectory)
+
+    # Also check Nose-Hoover thermostat chain continuity across deposit chunks.
+    nh_bias = WellTemperedMetadynamicsBias(
+        cv, height=1.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=32
+    )
+    nh_vel = mx.array(np.random.default_rng(7).normal(0.0, 0.5, size=(5, 3)).astype(np.float32))
+    nh_out = simulate_metadynamics_nvt(
+        positions,
+        nh_vel,
+        base_force_terms=(bonds, angles),
+        bias=nh_bias,
+        pace=4,
+        masses=masses,
+        config=replace(base_cfg, steps=12, sample_interval=4, diagnostic_interval=4),
+        thermostat=NoseHooverThermostat(temperature=300.0, relaxation_time=0.1),
+    )
+    assert nh_out.hill_steps.tolist() == [4, 8, 12]
+    assert np.all(np.isfinite(np.asarray(nh_out.result.final_state.positions)))
+    assert abs(float(nh_out.result.thermostat_metadata["chain_position"])) > 0.0
+
+
+def test_simulate_metadynamics_nvt_multistep_block_size_parity_and_fresh_splines(monkeypatch):
+    cell = Cell.cubic(20.0)
+    positions = mx.array(_chain(45.0, rotated=True, seed=23))
+    velocities = mx.zeros_like(positions)
+    masses = mx.full((5,), 12.0, dtype=mx.float32)
+    bonds = HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=400.0, length=1.45)
+    angles = HarmonicAnglePotential([[0, 1, 2], [1, 2, 3], [2, 3, 4]], k=80.0, angle=1.95)
+    lj = LennardJonesPotential(epsilon=0.2, sigma=2.5, cutoff=6.0)
+    base_terms = (bonds, angles, lj)
+    cv = DihedralCV([0, 1, 2, 3], name="phi")
+
+    base_cfg = SimulationConfig(
+        dt=0.001,
+        steps=24,
+        sample_interval=6,
+        diagnostic_interval=12,
+        retain_sampled_frames=True,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+    thermostat = LangevinThermostat(temperature=300.0, friction=1.0, seed=29)
+
+    # 1. Reference block_size=1 run.
+    step1_samples: list[int] = []
+    step1_diags: list[int] = []
+
+    def step1_reporter(event):
+        if event.event_type == "sample":
+            step1_samples.append(int(event.step))
+        elif event.event_type == "diagnostic":
+            step1_diags.append(int(event.step))
+
+    bias_step1 = WellTemperedMetadynamicsBias(
+        cv, height=12.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    nm_step1 = NeighborListManager(cell, cutoff=6.0, skin=1.5)
+    out_step1 = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_step1,
+        pace=8,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=nm_step1,
+        config=replace(base_cfg, block_size=1),
+        thermostat=thermostat,
+        reporters=(step1_reporter,),
+        grid_snapshot_interval=10,
+    )
+
+    # 2. Multi-step block_size=4 run with spies on _LangevinBlockExecutor.advance and admission.
+    recorded_substeps: list[int] = []
+    orig_advance = _LangevinBlockExecutor.advance
+
+    def spy_advance(self, state, n_substeps):
+        recorded_substeps.append(int(n_substeps))
+        return orig_advance(self, state, n_substeps)
+
+    admit_calls = 0
+    orig_admit = metadynamics_mod._admit_direct_md
+
+    def spy_admit(*args, **kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        return orig_admit(*args, **kwargs)
+
+    monkeypatch.setattr(_LangevinBlockExecutor, "advance", spy_advance)
+    monkeypatch.setattr(metadynamics_mod, "_admit_direct_md", spy_admit)
+
+    blocked_samples: list[int] = []
+    blocked_diags: list[int] = []
+
+    def blocked_reporter(event):
+        if event.event_type == "sample":
+            blocked_samples.append(int(event.step))
+        elif event.event_type == "diagnostic":
+            blocked_diags.append(int(event.step))
+
+    bias_blocked = WellTemperedMetadynamicsBias(
+        cv, height=12.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    nm_blocked = NeighborListManager(cell, cutoff=6.0, skin=1.5)
+    out_blocked = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_blocked,
+        pace=8,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=nm_blocked,
+        config=replace(base_cfg, block_size=4),
+        thermostat=thermostat,
+        reporters=(blocked_reporter,),
+        grid_snapshot_interval=10,
+    )
+
+    # Multi-step compiled blocks genuinely ran between pace/sample boundaries, and
+    # direct MD admission ran once for the whole run rather than per chunk.
+    assert admit_calls == 1
+    assert recorded_substeps == [4, 2, 2, 4, 4, 2, 4, 2]
+    assert sum(recorded_substeps) == 24
+    assert max(recorded_substeps) == 4
+    assert out_blocked.result.nonbonded_report["langevin_block_size"] == 4
+    assert out_blocked.result.nonbonded_report["langevin_block_fallback_reason"] is None
+
+    # Exact event cadences and PRNG offset match block_size=1.
+    assert blocked_samples == step1_samples == [0, 6, 12, 18, 24]
+    assert blocked_diags == step1_diags == [0, 12, 24]
+    assert out_blocked.cv_steps.tolist() == out_step1.cv_steps.tolist() == [0, 6, 12, 18, 24]
+    assert out_blocked.hill_steps.tolist() == out_step1.hill_steps.tolist() == [8, 16, 24]
+    assert (
+        out_blocked.bias_snapshot_steps.tolist()
+        == out_step1.bias_snapshot_steps.tolist()
+        == [0, 10, 20, 24]
+    )
+    assert out_blocked.result.sampled_steps.tolist() == [0, 6, 12, 18, 24]
+    assert out_blocked.result.diagnostic_steps.tolist() == [0, 12, 24]
+    assert (
+        out_blocked.result.thermostat_metadata["rng_step_offset"]
+        == out_step1.result.thermostat_metadata["rng_step_offset"]
+        == 24
+    )
+
+    # Numerical parity against block_size=1 across trajectory, hills, and snapshots.
+    np.testing.assert_allclose(
+        np.asarray(out_blocked.result.final_state.positions),
+        np.asarray(out_step1.result.final_state.positions),
+        atol=2e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_blocked.result.final_state.velocities),
+        np.asarray(out_step1.result.final_state.velocities),
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(out_blocked.cv_trajectory, out_step1.cv_trajectory, atol=2e-4)
+    np.testing.assert_allclose(out_blocked.hill_centers, out_step1.hill_centers, atol=2e-4)
+    np.testing.assert_allclose(out_blocked.hill_heights, out_step1.hill_heights, atol=1e-3)
+    np.testing.assert_allclose(out_blocked.final_bias_grid, out_step1.final_bias_grid, atol=2e-3)
+    np.testing.assert_allclose(out_blocked.bias_snapshots, out_step1.bias_snapshots, atol=2e-3)
+    np.testing.assert_allclose(
+        np.asarray(out_blocked.result.potential_energy_by_term["metadynamics_bias"]),
+        np.asarray(out_step1.result.potential_energy_by_term["metadynamics_bias"]),
+        atol=2e-3,
+    )
+
+    # 3. Unbiased control (height=0.0) with block_size=4 proves deposited hills
+    # actually changed the compiled block dynamics after step 8 (zero stale cache).
+    bias_zero = WellTemperedMetadynamicsBias(
+        cv, height=0.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    nm_zero = NeighborListManager(cell, cutoff=6.0, skin=1.5)
+    out_zero = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_zero,
+        pace=8,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=nm_zero,
+        config=replace(base_cfg, block_size=4),
+        thermostat=thermostat,
+    )
+    bias_effect = float(
+        np.max(
+            np.abs(
+                np.asarray(out_blocked.result.final_state.positions)
+                - np.asarray(out_zero.result.final_state.positions)
+            )
+        )
+    )
+    parity_diff = float(
+        np.max(
+            np.abs(
+                np.asarray(out_blocked.result.final_state.positions)
+                - np.asarray(out_step1.result.final_state.positions)
+            )
+        )
+    )
+    assert bias_effect > 1e-4
+    assert parity_diff < 0.05 * bias_effect
+
+    # 4. Split two-segment continuation with block_size=4 matches continuous block_size=4.
+    bias_p1 = WellTemperedMetadynamicsBias(
+        cv, height=12.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    nm_p1 = NeighborListManager(cell, cutoff=6.0, skin=1.5)
+    out_p1 = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_p1,
+        pace=8,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=nm_p1,
+        config=replace(base_cfg, steps=16, block_size=4),
+        thermostat=thermostat,
+    )
+    bias_p2 = WellTemperedMetadynamicsBias.from_state_dict(out_p1.bias.to_state_dict())
+    out_p2 = simulate_metadynamics_nvt(
+        out_p1.result.final_state.positions,
+        out_p1.result.final_state.velocities,
+        base_force_terms=base_terms,
+        bias=bias_p2,
+        pace=8,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=nm_p1,
+        config=replace(
+            base_cfg,
+            steps=8,
+            initial_step=int(out_p1.result.final_state.step),
+            initial_time=float(out_p1.result.final_state.time),
+            block_size=4,
+        ),
+        thermostat=LangevinThermostat(
+            temperature=300.0,
+            friction=1.0,
+            seed=29,
+            rng_step_offset=int(out_p1.result.thermostat_metadata["rng_step_offset"]),
+        ),
+    )
+    assert out_p2.result.nonbonded_report["langevin_block_size"] == 4
+    assert out_p2.hill_steps.tolist() == [8, 16, 24]
+    np.testing.assert_array_equal(
+        np.asarray(out_p2.result.final_state.positions),
+        np.asarray(out_blocked.result.final_state.positions),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_p2.result.final_state.velocities),
+        np.asarray(out_blocked.result.final_state.velocities),
+    )
+    np.testing.assert_array_equal(out_p2.final_bias_grid, out_blocked.final_bias_grid)
+
+    # 5. Streaming mode (retain_sampled_frames=False, retain_diagnostics=False) with
+    # 2D bias and block_size=4 retains only the latest diagnostic row and empty frames.
+    cv2 = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]], name="phi_psi")
+    bias_2d = WellTemperedMetadynamicsBias(
+        cv2,
+        height=4.0,
+        sigmas=(0.35, 0.35),
+        bias_factor=6.0,
+        temperature=300.0,
+        grid_widths=(24, 24),
+    )
+    recorded_substeps.clear()
+    out_2d = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_2d,
+        pace=6,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=NeighborListManager(cell, cutoff=6.0, skin=1.5),
+        config=replace(
+            base_cfg,
+            steps=12,
+            sample_interval=6,
+            diagnostic_interval=6,
+            block_size=4,
+            retain_sampled_frames=False,
+            retain_diagnostics=False,
+        ),
+        thermostat=thermostat,
+    )
+    assert recorded_substeps == [4, 2, 4, 2]
+    assert out_2d.result.nonbonded_report["langevin_block_size"] == 4
+    assert out_2d.result.sampled_positions.shape == (0, 5, 3)
+    assert out_2d.result.diagnostic_steps.tolist() == [12]
+    assert out_2d.cv_steps.tolist() == [0, 6, 12]
+    assert out_2d.hill_steps.tolist() == [6, 12]
+
+    # 6. Edge cases: pace=1 falls back to block_size=1 and steps=0 succeeds cleanly.
+    recorded_substeps.clear()
+    bias_pace1 = WellTemperedMetadynamicsBias(
+        cv, height=1.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=24
+    )
+    out_pace1 = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_pace1,
+        pace=1,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=NeighborListManager(cell, cutoff=6.0, skin=1.5),
+        config=replace(base_cfg, steps=3, sample_interval=2, diagnostic_interval=2, block_size=4),
+        thermostat=thermostat,
+    )
+    assert recorded_substeps == []
+    assert out_pace1.result.nonbonded_report["langevin_block_size"] == 1
+    assert out_pace1.hill_steps.tolist() == [1, 2, 3]
+
+    bias_zero_steps = WellTemperedMetadynamicsBias(
+        cv, height=1.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=24
+    )
+    out_zero_steps = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=base_terms,
+        bias=bias_zero_steps,
+        pace=4,
+        masses=masses,
+        cell=cell,
+        neighbor_manager=NeighborListManager(cell, cutoff=6.0, skin=1.5),
+        config=replace(base_cfg, steps=0, block_size=4),
+        thermostat=thermostat,
+    )
+    assert out_zero_steps.cv_steps.tolist() == [0]
+    assert out_zero_steps.hill_steps.tolist() == []
+    assert out_zero_steps.bias_snapshot_steps.tolist() == [0]
 
 
 @pytest.mark.parametrize(("bias_factor", "scale"), [(2.0, 2.0), (5.0, 1.25), (math.inf, 1.0)])

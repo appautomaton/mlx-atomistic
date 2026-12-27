@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import exp, isclose, isfinite, isinf, isnan, sqrt
+from math import ceil, exp, isclose, isfinite, isinf, isnan, pi, sqrt
 from typing import Any
 
 import mlx.core as mx
@@ -15,21 +15,29 @@ from mlx_atomistic._md_thermodynamics import (
     instantaneous_temperature,
     kinetic_energy,
 )
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import (
+    CompositeConstraints,
+    DistanceConstraints,
+    SettleWaterConstraints,
+)
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.force_evaluation import ForceTerm, _energy_forces_from_terms
+from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.forcefields import NonbondedPotential, SoftCoreNonbondedPotential
+from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.md import (
     LangevinThermostat,
     RuntimeReporter,
     SimulationConfig,
     SimulationState,
+    _auto_bind_pme_force_terms,
+    _evaluate_energy_forces_for_neighbor_list,
     _finite_boundary,
     _local_prng_key,
     _NVTSegmentCarry,
     _simulate_nvt,
+    _validate_compact_nonbonded_backend,
 )
-from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.neighbors import NeighborList, NeighborListManager
 
 
 @dataclass(frozen=True)
@@ -140,7 +148,7 @@ def simulate_replica_exchange(
     cell: Cell | None = None,
     config: SimulationConfig | None = None,
     neighbor_manager: NeighborListManager | None = None,
-    constraints: DistanceConstraints | None = None,
+    constraints: DistanceConstraints | SettleWaterConstraints | CompositeConstraints | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     swap_interval: int = 10,
     thermostat_friction: float = 1.0,
@@ -153,11 +161,18 @@ def simulate_replica_exchange(
     ``lambdas`` is provided with a shared lambda-scalable nonbonded term,
     per-replica soft-core nonbonded terms are created for Hamiltonian exchange.
 
+    When ``neighbor_manager`` is provided, each replica receives an isolated
+    clone configured with the same cutoff, skin, and backend settings, leaving
+    the caller's manager unmodified. When ``constraints`` is provided, initial
+    positions and velocities are projected once at setup and preserved across
+    exchange chunks and temperature rescaling.
+
     Each call starts new per-replica Langevin random streams derived from
     ``seed``. Streams persist across swaps within that call. Passing final
     states into another call does not restore the previous random streams.
-    Admission estimates the numerical state and exchange histories. Custom
-    force workspaces and Python swap records can require additional memory.
+    Admission estimates the numerical state, exchange histories, per-replica
+    neighbor caches, and constraint workspace. Custom force workspaces and
+    Python swap records can require additional memory.
     """
 
     if config is None:
@@ -201,26 +216,40 @@ def simulate_replica_exchange(
         msg = "temperatures must be finite and positive"
         raise ValueError(msg)
     lambda_values = _normalize_lambdas(lambdas, len(states))
-    # Chunks keep no trajectory. The old and new FP32 positions, velocities
-    # and forces overlap, with one mass vector and one two-word key per slot.
-    atoms = sum(len(state.positions) for state in states)
-    xyz_bytes = 3 * 4 * atoms
-    state_bytes = (6 if config.steps else 1) * xyz_bytes + 4 * atoms + 8 * len(states)
-    # Both output matrices include the initial row and a final partial round.
-    # One NumPy conversion buffer coexists with the FP32 and int32 results.
-    whole_rounds, tail = divmod(int(config.steps), swap_interval)
-    rounds = int(whole_rounds) + int(tail != 0)
-    history_bytes = 3 * 4 * len(states) * (rounds + 1)
-    _admission.admit(additional_bytes=state_bytes + history_bytes)
     term_sets = _replica_force_terms(force_terms, len(states), lambda_values)
+    _validate_replica_neighbor_manager(
+        neighbor_manager,
+        cell=cell,
+        term_sets=term_sets,
+    )
+    _validate_replica_constraints(constraints, states)
+    workspace_bytes, force_bytes = _replica_exchange_workspace_bytes(
+        states,
+        term_sets,
+        config=config,
+        swap_interval=swap_interval,
+        cell=cell,
+        neighbor_manager=neighbor_manager,
+        constraints=constraints,
+    )
+    _admission.admit(additional_bytes=workspace_bytes)
+    if force_bytes:
+        _admission.cover_workspace(force_bytes)
+    term_sets = _bind_replica_force_terms(term_sets, cell)
     rng = np.random.default_rng(seed)
     carries = _initial_replica_carries(len(states), seed=seed)
+    replica_neighbor_managers: list[NeighborListManager | None] = [
+        None if neighbor_manager is None else _clone_neighbor_manager(neighbor_manager)
+        for _ in range(len(states))
+    ]
 
     current_states, initial_energies = _evaluate_initial_states(
         states,
         term_sets,
         cell=cell,
         config=config,
+        neighbor_managers=replica_neighbor_managers,
+        constraints=constraints,
     )
     energy_history = [initial_energies]
     state_indices = list(range(len(states)))
@@ -238,6 +267,8 @@ def simulate_replica_exchange(
                 temperature=temps[index],
                 cell=cell,
                 config=config,
+                neighbor_manager=replica_neighbor_managers[index],
+                constraints=constraints,
                 steps=chunk_steps,
                 carry=carries[index],
                 thermostat_friction=thermostat_friction,
@@ -249,8 +280,15 @@ def simulate_replica_exchange(
         current_states = tuple(state for state, _ in chunk_results)
         energies = [energy for _, energy in chunk_results]
         completed += chunk_steps
-        current_states, state_indices, energies, chunk_attempts = _attempt_adjacent_swaps(
+        (
             current_states,
+            replica_neighbor_managers,
+            state_indices,
+            energies,
+            chunk_attempts,
+        ) = _attempt_adjacent_swaps(
+            current_states,
+            replica_neighbor_managers,
             state_indices,
             energies,
             term_sets,
@@ -343,6 +381,148 @@ def _require_finite_replica_state(
     raise ValueError(msg)
 
 
+def _neighbor_manager_pair_bytes_per_pair(backend: str) -> int:
+    if backend == "mlx_cell_blocks":
+        return 16
+    if backend in {"mlx_cell_tiles", "mlx_interaction32"}:
+        return 12
+    return 8
+
+
+def _replica_exchange_workspace_bytes(
+    states: tuple[SimulationState, ...],
+    term_sets: tuple[tuple[ForceTerm, ...], ...],
+    *,
+    config: SimulationConfig,
+    swap_interval: int,
+    cell: Cell | None,
+    neighbor_manager: NeighborListManager | None,
+    constraints: DistanceConstraints | SettleWaterConstraints | CompositeConstraints | None,
+) -> tuple[int, int]:
+    """Estimate peak additional memory for replica states, histories, and caches."""
+
+    # Chunks keep no trajectory. The old and new FP32 positions, velocities
+    # and forces overlap, with one mass vector and one two-word key per slot.
+    atoms = sum(len(state.positions) for state in states)
+    xyz_bytes = 3 * 4 * atoms
+    state_bytes = (6 if config.steps else 1) * xyz_bytes + 4 * atoms + 8 * len(states)
+    # Both output matrices include the initial row and a final partial round.
+    # One NumPy conversion buffer coexists with the FP32 and int32 results.
+    whole_rounds, tail = divmod(int(config.steps), swap_interval)
+    rounds = int(whole_rounds) + int(tail != 0)
+    history_bytes = 3 * 4 * len(states) * (rounds + 1)
+
+    force_bytes = max(
+        (
+            _lj_workspace_bytes(
+                len(state.positions),
+                terms,
+                neighbor_manager=neighbor_manager,
+            )
+            for state, terms in zip(states, term_sets, strict=True)
+        ),
+        default=0,
+    )
+
+    neighbor_bytes = 0
+    if neighbor_manager is not None and cell is not None:
+        search_radius = float(neighbor_manager.cutoff) + float(neighbor_manager.skin)
+        volume = float(abs(np.linalg.det(np.asarray(cell.matrix, dtype=np.float64))))
+        sphere_volume = (4.0 / 3.0) * pi * (search_radius**3)
+        volume_fraction = 1.0 if volume <= 0.0 else min(1.0, sphere_volume / volume)
+        bytes_per_pair = _neighbor_manager_pair_bytes_per_pair(neighbor_manager.backend)
+        observed_pair_bytes = (
+            0
+            if neighbor_manager.neighbor_list is None
+            else int(neighbor_manager.neighbor_list.estimated_pair_bytes)
+        )
+        max_replica_pair_bytes = 0
+        for state in states:
+            n_atoms = len(state.positions)
+            max_pairs = n_atoms * (n_atoms - 1) // 2
+            if max_pairs == 0:
+                estimated_pairs = 0
+            else:
+                uniform_pairs = ceil(2.0 * max_pairs * volume_fraction)
+                estimated_pairs = min(max_pairs, max(n_atoms, uniform_pairs))
+            replica_pair_bytes = max(
+                observed_pair_bytes,
+                estimated_pairs * bytes_per_pair,
+            )
+            max_replica_pair_bytes = max(max_replica_pair_bytes, replica_pair_bytes)
+            # Reference coordinates (12 B/atom), cell-list scratch (20 B/atom),
+            # and retained per-replica neighbor storage.
+            neighbor_bytes += replica_pair_bytes + 32 * n_atoms
+        # One replica rebuilds at a time while its old and new lists overlap.
+        neighbor_bytes += max_replica_pair_bytes
+
+    constraint_bytes = 0
+    if constraints is not None:
+        n_constraints = int(np.asarray(constraints.pairs).shape[0])
+        if n_constraints > 0:
+            # Constrained coordinate and velocity deltas plus per-pair vectors
+            # and multipliers across the replica ensemble.
+            constraint_bytes = 3 * 4 * atoms + 64 * n_constraints * len(states)
+
+    total = int(state_bytes + history_bytes + force_bytes + neighbor_bytes + constraint_bytes)
+    return total, int(force_bytes)
+
+
+def _clone_neighbor_manager(manager: NeighborListManager) -> NeighborListManager:
+    """Create an isolated per-replica NeighborListManager matching caller settings."""
+
+    return NeighborListManager(
+        manager.cell,
+        cutoff=manager.cutoff,
+        skin=manager.skin,
+        check_interval=manager.check_interval,
+        sort_pairs=manager.sort_pairs,
+        max_workers=manager.max_workers,
+        backend=manager.backend,
+        max_mlx_dense_atoms=manager.max_mlx_dense_atoms,
+        block_size=manager.block_size,
+        displacement_check_backend=manager.displacement_check_backend,
+        inner_skin=manager.inner_skin,
+        interaction32_exclusion_pairs=manager.interaction32_exclusion_pairs,
+        interaction32_one_four_pairs=manager.interaction32_one_four_pairs,
+        interaction32_ordinary_tiles_per_group=(
+            manager.interaction32_ordinary_tiles_per_group
+        ),
+    )
+
+
+def _current_neighbor_list(
+    neighbor_manager: NeighborListManager | None,
+    positions: mx.array,
+) -> NeighborList | None:
+    if neighbor_manager is None:
+        return None
+    if neighbor_manager.neighbor_list is None:
+        return neighbor_manager.update(positions)
+    return neighbor_manager.neighbor_list
+
+
+def _bind_replica_force_terms(
+    term_sets: tuple[tuple[ForceTerm, ...], ...],
+    cell: Cell | None,
+) -> tuple[tuple[ForceTerm, ...], ...]:
+    if cell is None:
+        return term_sets
+    bound_cache: dict[int, ForceTerm] = {}
+    bound_sets: list[tuple[ForceTerm, ...]] = []
+    for terms in term_sets:
+        bound_terms: list[ForceTerm] = []
+        for term in terms:
+            key = id(term)
+            bound = bound_cache.get(key)
+            if bound is None:
+                (bound,) = _auto_bind_pme_force_terms((term,), cell)
+                bound_cache[key] = bound
+            bound_terms.append(bound)
+        bound_sets.append(tuple(bound_terms))
+    return tuple(bound_sets)
+
+
 def _run_replica_chunk(
     state: SimulationState,
     terms: tuple[ForceTerm, ...],
@@ -350,6 +530,8 @@ def _run_replica_chunk(
     temperature: float,
     cell: Cell | None,
     config: SimulationConfig,
+    neighbor_manager: NeighborListManager | None,
+    constraints: DistanceConstraints | SettleWaterConstraints | CompositeConstraints | None,
     steps: int,
     carry: _NVTSegmentCarry,
     thermostat_friction: float,
@@ -364,6 +546,7 @@ def _run_replica_chunk(
         initial_time=state.time,
         sample_interval=end_interval,
         diagnostic_interval=end_interval,
+        pressure_diagnostics=False,
         retain_sampled_frames=False,
         retain_diagnostics=False,
     )
@@ -373,6 +556,7 @@ def _run_replica_chunk(
         masses=state.masses,
         cell=cell,
         force_terms=terms,
+        neighbor_manager=neighbor_manager,
         config=chunk_config,
         thermostat=LangevinThermostat(
             temperature=temperature,
@@ -380,6 +564,7 @@ def _run_replica_chunk(
             seed=None,
             rng_step_offset=0 if carry.rng_step_offset is None else carry.rng_step_offset,
         ),
+        constraints=constraints,
         initial_forces=state.forces,
         resumed_boundary=True,
         record_initial_frame=False,
@@ -416,6 +601,7 @@ def _same_term_set(
 
 def _attempt_adjacent_swaps(
     states: tuple[SimulationState, ...],
+    neighbor_managers: list[NeighborListManager | None],
     state_indices: list[int],
     energies: list[float],
     term_sets: tuple[tuple[ForceTerm, ...], ...],
@@ -426,8 +612,15 @@ def _attempt_adjacent_swaps(
     rng: np.random.Generator,
     step: int,
     parity: int,
-) -> tuple[tuple[SimulationState, ...], list[int], list[float], list[SwapAttempt]]:
+) -> tuple[
+    tuple[SimulationState, ...],
+    list[NeighborListManager | None],
+    list[int],
+    list[float],
+    list[SwapAttempt],
+]:
     mutable_states = list(states)
+    mutable_managers = list(neighbor_managers)
     mutable_indices = list(state_indices)
     mutable_energies = list(energies)
     attempts: list[SwapAttempt] = []
@@ -436,24 +629,50 @@ def _attempt_adjacent_swaps(
         beta_left = 1.0 / (boltzmann_constant * temperatures[left])
         beta_right = 1.0 / (boltzmann_constant * temperatures[right])
         cross_forces_finite: tuple[mx.array, mx.array] | None = None
+        right_neighbor_list: NeighborList | None = None
+        left_neighbor_list: NeighborList | None = None
         if _same_term_set(term_sets[left], term_sets[right]):
             energy_left_at_right = mutable_energies[right]
             energy_right_at_left = mutable_energies[left]
             forces_left_at_right = mutable_states[right].forces
             forces_right_at_left = mutable_states[left].forces
         else:
-            energy_left_at_right_arr, forces_left_at_right = _energy_forces_from_terms(
+            right_neighbor_list = _current_neighbor_list(
+                mutable_managers[right],
                 mutable_states[right].positions,
-                term_sets[left],
-                cell=cell,
-                pairs=None,
             )
-            energy_right_at_left_arr, forces_right_at_left = _energy_forces_from_terms(
+            left_neighbor_list = _current_neighbor_list(
+                mutable_managers[left],
                 mutable_states[left].positions,
-                term_sets[right],
-                cell=cell,
-                pairs=None,
             )
+            energy_left_at_right_arr, forces_left_at_right = (
+                _evaluate_energy_forces_for_neighbor_list(
+                    mutable_states[right].positions,
+                    term_sets[left],
+                    cell=cell,
+                    neighbor_list=right_neighbor_list,
+                    need_energy=True,
+                    need_forces=True,
+                )
+            )
+            energy_right_at_left_arr, forces_right_at_left = (
+                _evaluate_energy_forces_for_neighbor_list(
+                    mutable_states[left].positions,
+                    term_sets[right],
+                    cell=cell,
+                    neighbor_list=left_neighbor_list,
+                    need_energy=True,
+                    need_forces=True,
+                )
+            )
+            if (
+                energy_left_at_right_arr is None
+                or forces_left_at_right is None
+                or energy_right_at_left_arr is None
+                or forces_right_at_left is None
+            ):
+                msg = "cross-Hamiltonian evaluation did not return energy and forces"
+                raise RuntimeError(msg)
             left_forces_finite = mx.all(mx.isfinite(forces_left_at_right))
             right_forces_finite = mx.all(mx.isfinite(forces_right_at_left))
             mx.eval(
@@ -509,6 +728,7 @@ def _attempt_adjacent_swaps(
                 terms=term_sets[left],
                 cell=cell,
                 forces=forces_left_at_right,
+                neighbor_list=right_neighbor_list,
             )
             right_state = _rescale_state_temperature(
                 mutable_states[left],
@@ -517,6 +737,7 @@ def _attempt_adjacent_swaps(
                 terms=term_sets[right],
                 cell=cell,
                 forces=forces_right_at_left,
+                neighbor_list=left_neighbor_list,
             )
             left_vel_finite = mx.all(mx.isfinite(left_state.velocities))
             right_vel_finite = mx.all(mx.isfinite(right_state.velocities))
@@ -534,6 +755,15 @@ def _attempt_adjacent_swaps(
                 )
                 raise ValueError(msg)
             mutable_states[left], mutable_states[right] = left_state, right_state
+            mutable_managers[left], mutable_managers[right] = (
+                mutable_managers[right],
+                mutable_managers[left],
+            )
+            # Force a displacement check on the first step after an accepted swap
+            # when check_interval > 1 so hotter or stiffer slots stay safe.
+            for swapped_manager in (mutable_managers[left], mutable_managers[right]):
+                if swapped_manager is not None and swapped_manager.check_interval > 1:
+                    swapped_manager.updates_since_check = swapped_manager.check_interval - 1
             mutable_indices[left], mutable_indices[right] = (
                 mutable_indices[right],
                 mutable_indices[left],
@@ -553,7 +783,13 @@ def _attempt_adjacent_swaps(
                 random_value=random_value,
             )
         )
-    return tuple(mutable_states), mutable_indices, mutable_energies, attempts
+    return (
+        tuple(mutable_states),
+        mutable_managers,
+        mutable_indices,
+        mutable_energies,
+        attempts,
+    )
 
 
 def _rescale_state_temperature(
@@ -564,11 +800,22 @@ def _rescale_state_temperature(
     terms: tuple[ForceTerm, ...],
     cell: Cell | None,
     forces: mx.array | None = None,
+    neighbor_list: NeighborList | None = None,
 ) -> SimulationState:
     scale = sqrt(new_temperature / old_temperature)
     velocities = state.velocities * scale
     if forces is None:
-        _, forces = _energy_forces_from_terms(state.positions, terms, cell=cell, pairs=None)
+        _, forces = _evaluate_energy_forces_for_neighbor_list(
+            state.positions,
+            terms,
+            cell=cell,
+            neighbor_list=neighbor_list,
+            need_energy=False,
+            need_forces=True,
+        )
+        if forces is None:
+            msg = "swapped replica force evaluation did not return forces"
+            raise RuntimeError(msg)
     return replace(state, velocities=velocities, forces=forces)
 
 
@@ -578,20 +825,72 @@ def _evaluate_initial_states(
     *,
     cell: Cell | None,
     config: SimulationConfig,
+    neighbor_managers: list[NeighborListManager | None],
+    constraints: DistanceConstraints | SettleWaterConstraints | CompositeConstraints | None,
 ) -> tuple[tuple[SimulationState, ...], list[float]]:
     updated_states: list[SimulationState] = []
     energies: list[float] = []
-    for index, (state, terms) in enumerate(zip(states, term_sets, strict=True)):
+    for index, (state, terms, replica_manager) in enumerate(
+        zip(states, term_sets, neighbor_managers, strict=True)
+    ):
         positions = as_mx_array(state.positions)
         velocities = as_mx_array(state.velocities)
         masses = as_mx_array(state.masses)
-        energy, forces = _energy_forces_from_terms(positions, terms, cell=cell, pairs=None)
+        constraint_error: mx.array | None = None
+        if constraints is not None:
+            positions, constraint_error = constraints.apply_positions(
+                positions,
+                masses,
+                cell,
+            )
+            velocities = constraints.apply_velocities(
+                positions,
+                velocities,
+                masses,
+                cell,
+            )
+        if replica_manager is not None:
+            pos_finite = mx.all(mx.isfinite(positions))
+            masses_finite_pre = mx.all(mx.isfinite(masses))
+            mx.eval(pos_finite, masses_finite_pre)
+            if not bool(pos_finite):
+                failed_state = replace(
+                    state,
+                    positions=positions,
+                    velocities=velocities,
+                    masses=masses,
+                    forces=mx.zeros_like(positions),
+                )
+                _require_finite_replica_state(
+                    replica_index=index,
+                    stage="initial setup",
+                    state=failed_state,
+                    boundary_finite=pos_finite,
+                    potential_energy=0.0,
+                    kinetic_energy_value=0.0,
+                    temperature_value=0.0,
+                    masses_finite=bool(masses_finite_pre),
+                )
+            neighbor_list = replica_manager.update(positions)
+        else:
+            neighbor_list = None
+        energy, forces = _evaluate_energy_forces_for_neighbor_list(
+            positions,
+            terms,
+            cell=cell,
+            neighbor_list=neighbor_list,
+            need_energy=True,
+            need_forces=True,
+        )
+        if energy is None or forces is None:
+            msg = "initial replica force evaluation did not return energy and forces"
+            raise RuntimeError(msg)
         ke = kinetic_energy(
             velocities,
             masses,
             kinetic_energy_scale=config.kinetic_energy_scale,
         )
-        dof = _temperature_degrees_of_freedom(positions, None)
+        dof = _temperature_degrees_of_freedom(positions, constraints)
         temp = instantaneous_temperature(
             velocities,
             masses,
@@ -606,9 +905,26 @@ def _evaluate_initial_states(
             masses=masses,
             forces=forces,
         )
-        boundary_finite = _finite_boundary(updated_state)
+        boundary_finite = (
+            _finite_boundary(updated_state)
+            if constraint_error is None
+            else _finite_boundary(updated_state, constraint_error)
+        )
         masses_finite = mx.all(mx.isfinite(masses))
-        mx.eval(energy, forces, ke, temp, boundary_finite, masses_finite)
+        if constraint_error is None:
+            mx.eval(energy, forces, ke, temp, boundary_finite, masses_finite)
+        else:
+            mx.eval(
+                positions,
+                velocities,
+                energy,
+                forces,
+                ke,
+                temp,
+                constraint_error,
+                boundary_finite,
+                masses_finite,
+            )
         potential_energy = float(np.asarray(energy))
         kinetic_energy_value = float(np.asarray(ke))
         temperature_value = float(np.asarray(temp))
@@ -725,21 +1041,103 @@ def _validate_supported_runtime_inputs(
     *,
     config: SimulationConfig,
     neighbor_manager: NeighborListManager | None,
-    constraints: DistanceConstraints | None,
+    constraints: DistanceConstraints | SettleWaterConstraints | CompositeConstraints | None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None,
 ) -> None:
-    if neighbor_manager is not None:
-        msg = "replica exchange does not yet support neighbor_manager runtime inputs"
+    if neighbor_manager is not None and not isinstance(neighbor_manager, NeighborListManager):
+        msg = "neighbor_manager must be a NeighborListManager instance"
         raise ValueError(msg)
     if constraints is not None:
-        msg = "replica exchange does not yet support constrained runtime inputs"
-        raise ValueError(msg)
+        _validate_constraint_protocol(constraints)
     if reporters is not None:
         msg = "replica exchange does not yet support reporters"
         raise ValueError(msg)
     if config.virtual_sites is not None:
         msg = "simulate_replica_exchange does not support virtual_sites"
         raise ValueError(msg)
+
+
+def _validate_constraint_protocol(constraints: object) -> np.ndarray:
+    if (
+        not hasattr(constraints, "pairs")
+        or not callable(getattr(constraints, "apply_positions", None))
+        or not callable(getattr(constraints, "apply_velocities", None))
+        or not callable(getattr(constraints, "max_error", None))
+    ):
+        msg = (
+            "constraints must expose pairs, apply_positions, "
+            "apply_velocities, and max_error"
+        )
+        raise ValueError(msg)
+    pairs = np.asarray(constraints.pairs)
+    if pairs.ndim != 2 or pairs.shape[1] != 2:
+        msg = "constraints.pairs must have shape (n_constraints, 2)"
+        raise ValueError(msg)
+    if pairs.size > 0 and (
+        pairs.dtype == np.bool_ or not np.issubdtype(pairs.dtype, np.integer)
+    ):
+        msg = "constraints.pairs must contain integer atom indices"
+        raise ValueError(msg)
+    return pairs
+
+
+def _validate_replica_constraints(
+    constraints: object | None,
+    states: tuple[SimulationState, ...],
+) -> None:
+    if constraints is None:
+        return
+    pairs = _validate_constraint_protocol(constraints)
+    if pairs.size == 0:
+        return
+    min_index = int(np.min(pairs))
+    max_index = int(np.max(pairs))
+    if min_index < 0:
+        msg = "constraint pair indices must be non-negative"
+        raise ValueError(msg)
+    for index, state in enumerate(states):
+        n_particles = len(state.positions)
+        if max_index >= n_particles:
+            msg = (
+                f"constraint pair index {max_index} is outside replica {index} "
+                f"positions of length {n_particles}"
+            )
+            raise ValueError(msg)
+
+
+def _coverage_force_terms(terms: tuple[ForceTerm, ...]) -> tuple[ForceTerm, ...]:
+    return tuple(
+        term.potential if isinstance(term, SoftCoreNonbondedPotential) else term
+        for term in terms
+    )
+
+
+def _validate_replica_neighbor_manager(
+    neighbor_manager: NeighborListManager | None,
+    *,
+    cell: Cell | None,
+    term_sets: tuple[tuple[ForceTerm, ...], ...],
+) -> None:
+    if neighbor_manager is not None:
+        if cell is None:
+            msg = "neighbor_manager requires a matching periodic cell"
+            raise ValueError(msg)
+        listed = neighbor_manager.cell
+        if listed is None or not np.array_equal(
+            np.asarray(listed.matrix),
+            np.asarray(cell.matrix),
+        ):
+            msg = "neighbor_manager cell must match cell"
+            raise ValueError(msg)
+    for terms in term_sets:
+        if not terms:
+            msg = "force_terms must not be empty"
+            raise ValueError(msg)
+        _validate_compact_nonbonded_backend(
+            _coverage_force_terms(terms),
+            cell=cell,
+            neighbor_manager=neighbor_manager,
+        )
 
 
 def _validate_replica_exchange_metadata_payload(

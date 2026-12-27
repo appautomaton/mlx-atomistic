@@ -4,11 +4,25 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic.artifacts import MLXCompatibilityError, validate_mlx_compatibility
-from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.constraints import (
+    CompositeConstraints,
+    DistanceConstraints,
+    SettleWaterConstraints,
+)
+from mlx_atomistic.core import Cell
+from mlx_atomistic.enhanced_sampling.alchemical import (
+    AlchemicalState,
+    build_alchemical_force_terms,
+)
+from mlx_atomistic.forcefields import NonbondedPotential, PMEConfig
+from mlx_atomistic.lj import LennardJonesPotential
 from mlx_atomistic.md import SimulationConfig, SimulationState
+from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.replica_exchange import (
     metropolis_acceptance_probability,
+    replica_exchange_initial_state,
     simulate_replica_exchange,
     temperature_exchange_probability,
 )
@@ -864,3 +878,894 @@ def test_hamiltonian_exchange_rejects_swap_cleanly_on_pos_inf_cross_energy():
             thermostat_friction=0.0,
             seed=7,
         )
+
+
+def _periodic_lj_states() -> tuple[Cell, list[SimulationState]]:
+    cell = Cell.cubic(10.0)
+    base = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.15, 1.0, 1.0],
+            [1.0, 2.25, 1.0],
+            [5.0, 5.0, 5.0],
+            [6.2, 5.1, 5.0],
+            [5.1, 6.3, 5.0],
+        ],
+        dtype=np.float32,
+    )
+    # Replica 0 starts slightly compressed (higher energy) so cold-hot swaps accept.
+    pos_0 = base.copy()
+    pos_0[1, 0] = 2.02
+    pos_0[4, 0] = 6.02
+    vel_0 = np.array(
+        [
+            [0.2, -0.1, 0.05],
+            [-0.2, 0.1, -0.05],
+            [0.05, 0.15, -0.1],
+            [-0.1, 0.05, 0.1],
+            [0.1, -0.15, 0.0],
+            [-0.05, 0.05, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    pos_1 = base.copy()
+    pos_1[1, 0] = 2.35
+    pos_1[4, 0] = 6.35
+    vel_1 = vel_0 * 1.4
+    masses = np.ones((base.shape[0],), dtype=np.float32)
+    return cell, [
+        replica_exchange_initial_state(pos_0, vel_0, masses),
+        replica_exchange_initial_state(pos_1, vel_1, masses),
+    ]
+
+
+def _max_velocity_constraint_residual(
+    positions: mx.array,
+    velocities: mx.array,
+    pairs: mx.array,
+    cell: Cell | None = None,
+) -> float:
+    pos_mx = mx.array(positions)
+    vel_mx = mx.array(velocities)
+    i = pairs[:, 0]
+    j = pairs[:, 1]
+    disp = pos_mx[i] - pos_mx[j]
+    if cell is not None:
+        disp = cell.minimum_image(disp)
+    rel_vel = vel_mx[i] - vel_mx[j]
+    dots = mx.abs(mx.sum(disp * rel_vel, axis=-1))
+    mx.eval(dots)
+    return float(np.max(np.asarray(dots))) if dots.size else 0.0
+
+
+def test_periodic_neighbor_list_tremd_matches_all_pairs_and_isolates_managers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.replica_exchange as remd_mod
+
+    cell, states = _periodic_lj_states()
+    term = LennardJonesPotential(epsilon=1.0, sigma=1.0, cutoff=2.5, shift=True)
+    config = SimulationConfig(dt=0.002, steps=6, compile_force_evaluator=False)
+
+    reference = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[0.8, 2.0],
+        cell=cell,
+        config=config,
+        neighbor_manager=None,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=19,
+    )
+    assert reference.accepted_swaps >= 1
+
+    caller_manager = NeighborListManager(
+        cell,
+        cutoff=2.5,
+        skin=0.6,
+        check_interval=1,
+        sort_pairs=True,
+        backend="periodic_cell_list",
+    )
+
+    observed_managers_by_round: list[list[NeighborListManager]] = []
+    orig_sim_nvt = remd_mod._simulate_nvt
+
+    def _spy_sim_nvt(*args, **kwargs):
+        mgr = kwargs["neighbor_manager"]
+        assert isinstance(mgr, NeighborListManager)
+        assert mgr is not caller_manager
+        assert mgr.cutoff == caller_manager.cutoff
+        assert mgr.skin == caller_manager.skin
+        assert mgr.sort_pairs is caller_manager.sort_pairs
+        assert mgr.backend == caller_manager.backend
+        step_round = kwargs["config"].initial_step // 2
+        while len(observed_managers_by_round) <= step_round:
+            observed_managers_by_round.append([])
+        observed_managers_by_round[step_round].append(mgr)
+        return orig_sim_nvt(*args, **kwargs)
+
+    monkeypatch.setattr(remd_mod, "_simulate_nvt", _spy_sim_nvt)
+
+    with_neighbors = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[0.8, 2.0],
+        cell=cell,
+        config=config,
+        neighbor_manager=caller_manager,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=19,
+    )
+
+    # Caller's manager must remain completely untouched.
+    assert caller_manager.neighbor_list is None
+    assert caller_manager.reference_positions is None
+    assert caller_manager.rebuild_count == 0
+    assert caller_manager.updates_since_check == 0
+    assert caller_manager.last_max_displacement == 0.0
+    assert caller_manager.rebuild_wall_seconds == 0.0
+    assert caller_manager.update_wall_seconds == 0.0
+
+    # Per-replica managers are distinct and swap slots along with accepted states.
+    assert len(observed_managers_by_round) == 3
+    mgr_0, mgr_1 = observed_managers_by_round[0]
+    assert mgr_0 is not mgr_1
+    expected_pair = [mgr_0, mgr_1]
+    for round_idx, attempt in enumerate(with_neighbors.swap_attempts[:-1]):
+        if attempt.accepted:
+            expected_pair = [expected_pair[1], expected_pair[0]]
+        assert observed_managers_by_round[round_idx + 1] == expected_pair
+
+    # Tight numerical agreement with all-pairs cutoff evaluation.
+    assert with_neighbors.accepted_swaps == reference.accepted_swaps
+    np.testing.assert_array_equal(
+        np.asarray(with_neighbors.state_index_history),
+        np.asarray(reference.state_index_history),
+    )
+    np.testing.assert_allclose(
+        np.asarray(with_neighbors.energy_history),
+        np.asarray(reference.energy_history),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    for left, right in zip(
+        with_neighbors.replica_states,
+        reference.replica_states,
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            np.asarray(left.positions),
+            np.asarray(right.positions),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(left.velocities),
+            np.asarray(right.velocities),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(left.forces),
+            np.asarray(right.forces),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+
+def test_neighbor_list_never_mutates_prebuilt_caller_manager_and_supports_blocks_and_interval():
+    cell, states = _periodic_lj_states()
+    term = LennardJonesPotential(epsilon=1.0, sigma=1.0, cutoff=2.5, shift=True)
+
+    prebuilt = NeighborListManager(cell, cutoff=2.5, skin=0.6, check_interval=3)
+    prebuilt.update(states[0].positions)
+    orig_list = prebuilt.neighbor_list
+    orig_ref = prebuilt.reference_positions
+    orig_rebuilds = prebuilt.rebuild_count
+    orig_updates = prebuilt.updates_since_check
+
+    # Check check_interval > 1 and block_size > 1 both match all-pairs reference.
+    config_interval = SimulationConfig(dt=0.002, steps=6, compile_force_evaluator=False)
+    ref = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[0.8, 2.0],
+        cell=cell,
+        config=config_interval,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=23,
+    )
+    res_interval = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[0.8, 2.0],
+        cell=cell,
+        config=config_interval,
+        neighbor_manager=prebuilt,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=23,
+    )
+    assert prebuilt.neighbor_list is orig_list
+    assert prebuilt.reference_positions is orig_ref
+    assert prebuilt.rebuild_count == orig_rebuilds
+    assert prebuilt.updates_since_check == orig_updates
+    np.testing.assert_allclose(
+        np.asarray(res_interval.energy_history),
+        np.asarray(ref.energy_history),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    config_batched = SimulationConfig(
+        dt=0.002,
+        steps=6,
+        block_size=2,
+        compile_force_evaluator=False,
+    )
+    res_batched = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[0.8, 2.0],
+        cell=cell,
+        config=config_batched,
+        neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.6),
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=23,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_batched.energy_history),
+        np.asarray(ref.energy_history),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_neighbor_list_hremd_softcore_lambda_and_per_replica_cutoffs_match_all_pairs():
+    cell, states = _periodic_lj_states()
+    n_atoms = len(states[0].positions)
+    base_nb = NonbondedPotential(
+        sigma=[1.0] * n_atoms,
+        epsilon=[0.4] * n_atoms,
+        charges=[0.2, -0.2, 0.2, -0.2, 0.2, -0.2],
+        cutoff=3.0,
+        lj_shift=True,
+        coulomb_shift=True,
+    )
+    config = SimulationConfig(dt=0.002, steps=6, compile_force_evaluator=False)
+
+    # Soft-core lambda H-REMD with NeighborListManager vs all-pairs.
+    ref_lambda = simulate_replica_exchange(
+        states,
+        base_nb,
+        temperatures=[1.0, 1.0],
+        lambdas=[1.0, 0.6],
+        cell=cell,
+        config=config,
+        neighbor_manager=None,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=31,
+    )
+    nb_manager = NeighborListManager(cell, cutoff=3.0, skin=0.6)
+    res_lambda = simulate_replica_exchange(
+        states,
+        base_nb,
+        temperatures=[1.0, 1.0],
+        lambdas=[1.0, 0.6],
+        cell=cell,
+        config=config,
+        neighbor_manager=nb_manager,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=31,
+    )
+    assert nb_manager.neighbor_list is None
+    assert nb_manager.rebuild_count == 0
+    assert res_lambda.accepted_swaps >= 1
+    assert res_lambda.accepted_swaps == ref_lambda.accepted_swaps
+    np.testing.assert_array_equal(
+        np.asarray(res_lambda.state_index_history),
+        np.asarray(ref_lambda.state_index_history),
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_lambda.energy_history),
+        np.asarray(ref_lambda.energy_history),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Explicit per-replica LJ terms with distinct cutoffs and pair-list enforcement.
+    class RequirePairsLJ:
+        name = "require_pairs_lj"
+        uses_neighbor_list = True
+
+        def __init__(self, inner: LennardJonesPotential) -> None:
+            self.inner = inner
+            self.pair_calls = 0
+
+        @property
+        def required_neighbor_cutoff(self) -> float:
+            return self.inner.required_neighbor_cutoff
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            assert pairs is not None, "neighbor list must be supplied on every evaluation"
+            self.pair_calls += 1
+            return self.inner.energy_forces(positions, cell=cell, pairs=pairs)
+
+    lj_0 = LennardJonesPotential(epsilon=1.0, sigma=1.0, cutoff=2.5, shift=True)
+    lj_1 = LennardJonesPotential(epsilon=0.7, sigma=1.0, cutoff=3.0, shift=True)
+    ref_hremd = simulate_replica_exchange(
+        states,
+        [(lj_0,), (lj_1,)],
+        temperatures=[1.0, 1.2],
+        cell=cell,
+        config=config,
+        neighbor_manager=None,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=37,
+    )
+    wrapped_0 = RequirePairsLJ(lj_0)
+    wrapped_1 = RequirePairsLJ(lj_1)
+    res_hremd = simulate_replica_exchange(
+        states,
+        [(wrapped_0,), (wrapped_1,)],
+        temperatures=[1.0, 1.2],
+        cell=cell,
+        config=config,
+        neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.6),
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=37,
+    )
+    assert wrapped_0.pair_calls > 0 and wrapped_1.pair_calls > 0
+    assert res_hremd.accepted_swaps >= 1
+    assert res_hremd.accepted_swaps == ref_hremd.accepted_swaps
+    np.testing.assert_array_equal(
+        np.asarray(res_hremd.state_index_history),
+        np.asarray(ref_hremd.state_index_history),
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_hremd.energy_history),
+        np.asarray(ref_hremd.energy_history),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_neighbor_list_alchemical_pme_hremd_matches_all_pairs():
+    cell, states = _periodic_lj_states()
+    n_atoms = len(states[0].positions)
+    pme_cfg = PMEConfig(
+        real_cutoff=3.0,
+        alpha=0.5,
+        mesh_shape=(8, 8, 8),
+        assignment_order=4,
+    )
+    base_pme = NonbondedPotential(
+        sigma=[1.0] * n_atoms,
+        epsilon=[0.2] * n_atoms,
+        charges=[0.3, -0.3, 0.2, -0.2, 0.1, -0.1],
+        cutoff=3.0,
+        lj_shift=True,
+        electrostatics="pme",
+        pme_config=pme_cfg,
+    )
+    terms_0 = build_alchemical_force_terms(
+        base_pme,
+        alchemical_atoms=[0, 1],
+        state=AlchemicalState(lambda_electrostatics=1.0, lambda_lj=1.0),
+    )
+    terms_1 = build_alchemical_force_terms(
+        base_pme,
+        alchemical_atoms=[0, 1],
+        state=AlchemicalState(lambda_electrostatics=0.7, lambda_lj=0.7),
+    )
+    config = SimulationConfig(dt=0.002, steps=4, compile_force_evaluator=False)
+    ref = simulate_replica_exchange(
+        states,
+        [terms_0, terms_1],
+        temperatures=[1.0, 1.0],
+        cell=cell,
+        config=config,
+        neighbor_manager=None,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=41,
+    )
+    res = simulate_replica_exchange(
+        states,
+        [terms_0, terms_1],
+        temperatures=[1.0, 1.0],
+        cell=cell,
+        config=config,
+        neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.6),
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=41,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res.energy_history),
+        np.asarray(ref.energy_history),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(res.state_index_history),
+        np.asarray(ref.state_index_history),
+    )
+
+
+def test_constrained_rigid_bond_tremd_and_hremd_preserve_distances_velocities_and_dof(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.replica_exchange as remd_mod
+
+    cell = Cell.cubic(10.0)
+    # Start with slightly perturbed bond lengths (1.08 / 0.94 vs target 1.0) and
+    # non-zero radial velocity along each bond so setup projection is exercised.
+    pos_0 = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.08, 1.0, 1.0],
+            [4.0, 4.0, 4.0],
+            [4.0, 4.94, 4.0],
+        ],
+        dtype=np.float32,
+    )
+    vel_0 = np.array(
+        [
+            [0.4, 0.3, -0.2],
+            [-0.5, 0.1, 0.2],
+            [0.2, -0.6, 0.1],
+            [-0.1, 0.4, -0.1],
+        ],
+        dtype=np.float32,
+    )
+    pos_1 = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [1.93, 1.0, 1.0],
+            [4.5, 4.0, 4.0],
+            [4.5, 5.06, 4.0],
+        ],
+        dtype=np.float32,
+    )
+    vel_1 = vel_0 * 1.5
+    masses = np.array([1.0, 1.5, 1.0, 1.5], dtype=np.float32)
+    states = [
+        replica_exchange_initial_state(pos_0, vel_0, masses),
+        replica_exchange_initial_state(pos_1, vel_1, masses),
+    ]
+    constraints = DistanceConstraints(
+        pairs=[[0, 1], [2, 3]],
+        distances=[1.0, 1.0],
+        tolerance=1e-6,
+        max_iterations=30,
+    )
+    term_a = LennardJonesPotential(epsilon=0.8, sigma=1.0, cutoff=2.5, shift=True)
+    term_b = LennardJonesPotential(epsilon=0.5, sigma=1.0, cutoff=2.5, shift=True)
+
+    # Zero-step run projects initial positions and velocities and uses constrained DOF.
+    observed_initial_dofs: list[int] = []
+    orig_dof = remd_mod._temperature_degrees_of_freedom
+
+    def _spy_dof(positions, active_constraints, **kwargs):
+        dof = orig_dof(positions, active_constraints, **kwargs)
+        observed_initial_dofs.append(dof)
+        return dof
+
+    monkeypatch.setattr(remd_mod, "_temperature_degrees_of_freedom", _spy_dof)
+
+    zero_step = simulate_replica_exchange(
+        states,
+        term_a,
+        temperatures=[1.0, 2.5],
+        cell=cell,
+        config=SimulationConfig(dt=0.002, steps=0),
+        constraints=constraints,
+        seed=5,
+    )
+    # 4 atoms -> 3*4 - 2 constraints - 3 COM = 7 DOF per replica.
+    assert observed_initial_dofs == [7, 7]
+    for state in zero_step.replica_states:
+        err = float(np.asarray(constraints.max_error(state.positions, cell)))
+        vel_res = _max_velocity_constraint_residual(
+            state.positions,
+            state.velocities,
+            constraints.pairs,
+            cell=cell,
+        )
+        assert err < 1e-5
+        assert vel_res < 1e-5
+        _, expected_forces = term_a.energy_forces(state.positions, cell=cell)
+        np.testing.assert_allclose(
+            np.asarray(state.forces),
+            np.asarray(expected_forces),
+            atol=1e-5,
+        )
+
+    # Multi-chunk T-REMD with accepted swaps preserves bond lengths, velocity
+    # orthogonality, and constrained-DOF temperature diagnostics across chunks.
+    observed_chunk_temperatures: list[tuple[float, float]] = []
+    orig_sim_nvt = remd_mod._simulate_nvt
+
+    def _spy_constrained_nvt(*args, **kwargs):
+        assert kwargs["constraints"] is constraints
+        res = orig_sim_nvt(*args, **kwargs)
+        reported_temp = float(np.asarray(res.temperature[-1]))
+        expected_temp = float(
+            np.asarray(
+                remd_mod.instantaneous_temperature(
+                    res.final_state.velocities,
+                    res.final_state.masses,
+                    dof=7,
+                    kinetic_energy_scale=kwargs["config"].kinetic_energy_scale,
+                    boltzmann_constant=kwargs["config"].boltzmann_constant,
+                )
+            )
+        )
+        observed_chunk_temperatures.append((reported_temp, expected_temp))
+        return res
+
+    monkeypatch.setattr(remd_mod, "_simulate_nvt", _spy_constrained_nvt)
+
+    tremd = simulate_replica_exchange(
+        states,
+        term_a,
+        temperatures=[1.0, 2.5],
+        cell=cell,
+        config=SimulationConfig(dt=0.002, steps=8, compile_force_evaluator=False),
+        constraints=constraints,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=7,
+    )
+    assert tremd.accepted_swaps >= 1
+    assert len(observed_chunk_temperatures) == 8
+    for reported_temp, expected_temp in observed_chunk_temperatures:
+        assert np.isfinite(reported_temp)
+        assert reported_temp == pytest.approx(expected_temp, rel=1e-5, abs=1e-6)
+    assert np.isfinite(np.asarray(tremd.energy_history)).all()
+    for state in tremd.replica_states:
+        err = float(np.asarray(constraints.max_error(state.positions, cell)))
+        vel_res = _max_velocity_constraint_residual(
+            state.positions,
+            state.velocities,
+            constraints.pairs,
+            cell=cell,
+        )
+        assert err < 1e-5
+        assert vel_res < 1e-5
+
+    monkeypatch.setattr(remd_mod, "_simulate_nvt", orig_sim_nvt)
+
+    # Combined H-REMD + NeighborListManager + DistanceConstraints with accepted swaps.
+    hremd = simulate_replica_exchange(
+        states,
+        [(term_a,), (term_b,)],
+        temperatures=[1.0, 2.0],
+        cell=cell,
+        config=SimulationConfig(dt=0.002, steps=8, compile_force_evaluator=False),
+        neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.6),
+        constraints=constraints,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=7,
+    )
+    assert hremd.accepted_swaps >= 1
+    assert np.isfinite(np.asarray(hremd.energy_history)).all()
+    for state in hremd.replica_states:
+        err = float(np.asarray(constraints.max_error(state.positions, cell)))
+        vel_res = _max_velocity_constraint_residual(
+            state.positions,
+            state.velocities,
+            constraints.pairs,
+            cell=cell,
+        )
+        assert err < 1e-5
+        assert vel_res < 1e-5
+
+
+def test_simulate_replica_exchange_accepts_settle_and_composite_constraints():
+    cell = Cell.cubic(10.0)
+    # One water triplet (0, 1, 2) + one extra rigid dimer (3, 4).
+    oh = 1.0
+    hh = 1.6329932
+    half_hh = 0.5 * hh
+    height = float(np.sqrt(oh * oh - half_hh * half_hh))
+    pos = np.array(
+        [
+            [2.0, 2.0, 2.0],
+            [2.0 + half_hh, 2.0 + height, 2.0],
+            [2.0 - half_hh, 2.0 + height, 2.0],
+            [6.0, 6.0, 6.0],
+            [7.05, 6.0, 6.0],
+        ],
+        dtype=np.float32,
+    )
+    vel = np.array(
+        [
+            [0.1, -0.1, 0.05],
+            [-0.1, 0.2, -0.05],
+            [0.05, -0.05, 0.1],
+            [0.2, 0.0, 0.0],
+            [-0.2, 0.1, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    masses = np.array([16.0, 1.0, 1.0, 2.0, 2.0], dtype=np.float32)
+    states = [
+        replica_exchange_initial_state(pos, vel, masses),
+        replica_exchange_initial_state(pos + 0.01, vel * 1.3, masses),
+    ]
+    settle = SettleWaterConstraints(waters=[[0, 1, 2]], oh_distance=oh, hh_distance=hh)
+    dimer = DistanceConstraints(pairs=[[3, 4]], distances=[1.0], tolerance=1e-6)
+    composite = CompositeConstraints((settle, dimer))
+    term = LennardJonesPotential(epsilon=0.2, sigma=1.0, cutoff=2.5, shift=True)
+
+    result = simulate_replica_exchange(
+        states,
+        term,
+        temperatures=[1.0, 1.5],
+        cell=cell,
+        config=SimulationConfig(dt=0.002, steps=4, compile_force_evaluator=False),
+        neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.5),
+        constraints=composite,
+        swap_interval=2,
+        thermostat_friction=0.5,
+        seed=13,
+    )
+    assert np.isfinite(np.asarray(result.energy_history)).all()
+    for state in result.replica_states:
+        err = float(np.asarray(composite.max_error(state.positions, cell)))
+        vel_res = _max_velocity_constraint_residual(
+            state.positions,
+            state.velocities,
+            composite.pairs,
+            cell=cell,
+        )
+        assert err < 1e-4
+        assert vel_res < 1e-4
+
+
+def test_simulate_replica_exchange_validates_neighbor_manager_constraints_and_refusals():
+    cell, states = _periodic_lj_states()
+    other_cell = Cell.cubic(12.0)
+
+    class NeverCalledTerm:
+        name = "never_called"
+        required_neighbor_cutoff = 3.5
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            pytest.fail("force term must not run when upfront validation fails")
+
+    # Insufficient neighbor_manager.cutoff for one of the per-replica term sets.
+    with pytest.raises(ValueError, match="cutoff >= 3.5"):
+        simulate_replica_exchange(
+            states,
+            [(LennardJonesPotential(cutoff=2.5),), (NeverCalledTerm(),)],
+            temperatures=[1.0, 2.0],
+            cell=cell,
+            config=SimulationConfig(dt=0.001, steps=2),
+            neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.5),
+        )
+
+    # Insufficient neighbor_manager.cutoff for lambda-wrapped SoftCoreNonbondedPotential.
+    n_atoms = len(states[0].positions)
+    nb_3 = NonbondedPotential(
+        sigma=[1.0] * n_atoms,
+        epsilon=[0.2] * n_atoms,
+        charges=[0.0] * n_atoms,
+        cutoff=3.0,
+    )
+    with pytest.raises(ValueError, match="cutoff >= 3.0"):
+        simulate_replica_exchange(
+            states,
+            nb_3,
+            temperatures=[1.0, 1.0],
+            lambdas=[1.0, 0.5],
+            cell=cell,
+            config=SimulationConfig(dt=0.001, steps=2),
+            neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.5),
+        )
+
+    # Infinite cutoff nonbonded term with neighbor_manager is refused.
+    nb_inf = NonbondedPotential(
+        sigma=[1.0] * n_atoms,
+        epsilon=[0.2] * n_atoms,
+        charges=[0.0] * n_atoms,
+        cutoff=None,
+    )
+    with pytest.raises(ValueError, match="no finite interaction cutoff"):
+        simulate_replica_exchange(
+            states,
+            nb_inf,
+            temperatures=[1.0, 1.0],
+            lambdas=[1.0, 0.5],
+            cell=cell,
+            config=SimulationConfig(dt=0.001, steps=2),
+            neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.5),
+        )
+
+    # Mismatched cell between neighbor_manager.cell and cell.
+    with pytest.raises(ValueError, match="cell"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            cell=cell,
+            config=SimulationConfig(dt=0.001, steps=1),
+            neighbor_manager=NeighborListManager(other_cell, cutoff=3.0, skin=0.5),
+        )
+
+    # neighbor_manager with cell=None is refused.
+    with pytest.raises(ValueError, match="periodic cell"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            cell=None,
+            config=SimulationConfig(dt=0.001, steps=1),
+            neighbor_manager=NeighborListManager(cell, cutoff=3.0, skin=0.5),
+        )
+
+    # reporters and virtual_sites remain refused.
+    with pytest.raises(ValueError, match="reporters"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1),
+            reporters=lambda event: None,
+        )
+    with pytest.raises(ValueError, match="virtual_sites"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1, virtual_sites=object()),  # type: ignore[arg-type]
+        )
+
+    # Invalid constraint object and out-of-range constraint indices are refused upfront.
+    with pytest.raises(ValueError, match="constraints"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1),
+            constraints=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="outside replica"):
+        simulate_replica_exchange(
+            states,
+            HarmonicWell(),
+            temperatures=[1.0, 2.0],
+            config=SimulationConfig(dt=0.001, steps=1),
+            constraints=DistanceConstraints(pairs=[[0, n_atoms]], distances=[1.0]),
+        )
+
+    # Non-finite initial positions with neighbor_manager still report replica setup divergence.
+    bad_pos = mx.array(np.asarray(states[1].positions).copy())
+    bad_pos = bad_pos.at[0, 0].add(float("nan"))
+    bad_state = replace(states[1], positions=bad_pos)
+    with pytest.raises(ValueError, match=r"replica 1.*initial setup.*positions"):
+        simulate_replica_exchange(
+            [states[0], bad_state],
+            LennardJonesPotential(cutoff=2.5),
+            temperatures=[1.0, 2.0],
+            cell=cell,
+            config=SimulationConfig(dt=0.001, steps=1),
+            neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.5),
+        )
+
+
+def test_simulate_replica_exchange_admission_accounts_for_neighbors_and_constraints(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cell, states = _periodic_lj_states()
+    well = HarmonicWell(k=0.5)
+    lj_term = LennardJonesPotential(cutoff=2.5, shift=True)
+    constraints = DistanceConstraints(pairs=[[0, 1], [3, 4]], distances=[1.1, 1.1])
+    mgr_small = NeighborListManager(cell, cutoff=2.5, skin=0.5)
+    mgr_large = NeighborListManager(cell, cutoff=4.0, skin=0.8)
+
+    recorded: list[int] = []
+
+    def _record_admit(*, additional_bytes):
+        recorded.append(additional_bytes)
+        return additional_bytes
+
+    monkeypatch.setattr(_admission, "admit", _record_admit)
+
+    cfg = SimulationConfig(dt=0.001, steps=2, compile_force_evaluator=False)
+    simulate_replica_exchange(states, well, temperatures=[1.0, 1.5], cell=cell, config=cfg)
+    simulate_replica_exchange(
+        states,
+        well,
+        temperatures=[1.0, 1.5],
+        cell=cell,
+        config=cfg,
+        neighbor_manager=mgr_small,
+    )
+    simulate_replica_exchange(
+        states,
+        well,
+        temperatures=[1.0, 1.5],
+        cell=cell,
+        config=cfg,
+        neighbor_manager=mgr_large,
+    )
+    simulate_replica_exchange(
+        states,
+        well,
+        temperatures=[1.0, 1.5],
+        cell=cell,
+        config=cfg,
+        constraints=constraints,
+    )
+    simulate_replica_exchange(
+        states,
+        well,
+        temperatures=[1.0, 1.5],
+        cell=cell,
+        config=cfg,
+        neighbor_manager=mgr_small,
+        constraints=constraints,
+    )
+    # Dense LJ admits once upfront and covers its workspace without a second admit call.
+    simulate_replica_exchange(states, lj_term, temperatures=[1.0, 1.5], cell=cell, config=cfg)
+
+    base, with_small_nb, with_large_nb, with_constraints, with_both, dense_lj = recorded
+    assert with_small_nb > base
+    assert with_large_nb > with_small_nb
+    assert with_constraints > base
+    assert with_both == base + (with_small_nb - base) + (with_constraints - base)
+    assert dense_lj > base
+
+    # Scaling to more replicas strictly increases neighbor and constraint admission.
+    recorded.clear()
+    three_states = [states[0], states[1], states[0]]
+    simulate_replica_exchange(
+        three_states,
+        well,
+        temperatures=[1.0, 1.5, 2.0],
+        cell=cell,
+        config=cfg,
+        neighbor_manager=mgr_small,
+        constraints=constraints,
+    )
+    assert len(recorded) == 1
+    assert recorded[0] > with_both
+
+    # Denial must happen before building neighbor lists or evaluating forces.
+    def _deny_admit(*, additional_bytes):
+        assert additional_bytes > 0
+        raise MemoryError("budget denied")
+
+    class ForbidForce:
+        name = "forbid"
+        required_neighbor_cutoff = 2.5
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            pytest.fail("force evaluation ran after admission denial")
+
+    monkeypatch.setattr(_admission, "admit", _deny_admit)
+    with pytest.raises(MemoryError, match="budget denied"):
+        simulate_replica_exchange(
+            states,
+            ForbidForce(),
+            temperatures=[1.0, 1.5],
+            cell=cell,
+            config=cfg,
+            neighbor_manager=mgr_small,
+            constraints=constraints,
+        )
+    assert mgr_small.neighbor_list is None
+    assert mgr_small.rebuild_count == 0

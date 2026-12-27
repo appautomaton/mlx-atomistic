@@ -416,8 +416,13 @@ def _validate_orthorhombic_pressure_cell(cell: Cell) -> None:
 
 
 def _strained_cell_matrix(matrix: mx.array, axis: int, strain: float) -> mx.array:
-    factors = as_mx_array([1.0 + strain if item == axis else 1.0 for item in range(3)])
-    return matrix * factors[:, None]
+    """Scale Cartesian column ``axis`` of row-vector cell matrix ``H`` by ``1 + strain``."""
+
+    factors = as_mx_array(
+        [1.0 + strain if item == axis else 1.0 for item in range(3)],
+        dtype=matrix.dtype,
+    )
+    return matrix * factors[None, :]
 
 
 def _virial_neighbor_cutoff(term: ForceTerm) -> float | None:
@@ -520,9 +525,10 @@ def pressure_tensor(
     """Return virial tensor, pressure tensor, and scalar pressure diagnostics.
 
     The pressure tensor uses the reduced-unit convention
-    ``P = (kinetic tensor + configurational virial) / V``. Periodic virials
-    are diagonal-only orthorhombic cell-strain diagnostics; non-periodic runs
-    report finite zero pressure diagnostics because no volume is defined.
+    ``P = (kinetic tensor + configurational virial) / V``. Periodic analytic
+    virials return the full 3x3 tensor, the finite-difference oracle returns
+    the Cartesian diagonal strain virial, and non-periodic runs report finite
+    zero pressure diagnostics because no volume is defined.
 
     Args:
         positions: Particle coordinates, shape ``(n_particles, 3)``.

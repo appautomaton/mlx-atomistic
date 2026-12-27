@@ -1144,3 +1144,231 @@ def test_virial_oracle_preserves_supplied_pairs_for_non_finite_cutoff_terms():
     assert float(np.asarray(virial_supplied[0, 0])) == pytest.approx(2.0 / 3.0, abs=5e-5)
     np.testing.assert_allclose(np.asarray(virial_supplied), np.asarray(virial_dense), atol=1e-6)
     assert float(np.asarray(virial_empty[0, 0])) == pytest.approx(0.0, abs=1e-7)
+
+
+def test_triclinic_lj_finite_difference_virial_and_pressure_use_cartesian_strain():
+    """Skewed triclinic virial oracle and pressure diagonals must use Cartesian column strain."""
+
+    import mlx.core as mx
+
+    from mlx_atomistic.forcefields import NonbondedPotential
+    from mlx_atomistic.md import (
+        analytic_configurational_virial_tensor,
+        finite_difference_configurational_virial_oracle,
+        kinetic_pressure_tensor,
+        pressure_tensor,
+    )
+
+    # Skewed triclinic row-vector cell with large off-diagonal tilts and min height > 2 * cutoff.
+    cell_matrix = np.array(
+        [
+            [8.0, 0.0, 0.0],
+            [3.5, 7.2, 0.0],
+            [2.1, -2.8, 6.8],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.triclinic(cell_matrix)
+    cutoff = 2.5
+    assert float(np.min(np.asarray(cell.perpendicular_heights))) > 2.0 * cutoff
+
+    positions_np = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.15, 1.25, 1.1],
+            [4.2, 3.6, 3.1],
+            [4.4, 4.7, 3.3],
+            [2.0, 4.0, 4.5],
+            [2.2, 4.1, 5.65],
+        ],
+        dtype=np.float32,
+    )
+    velocities_np = np.array(
+        [
+            [0.45, -0.15, 0.25],
+            [-0.20, 0.55, -0.10],
+            [0.30, 0.10, -0.60],
+            [-0.35, -0.25, 0.40],
+            [0.15, -0.45, 0.30],
+            [-0.35, 0.20, -0.25],
+        ],
+        dtype=np.float32,
+    )
+    masses_np = np.array([1.2, 1.8, 1.5, 2.1, 1.3, 1.7], dtype=np.float32)
+
+    positions = mx.array(positions_np)
+    velocities = mx.array(velocities_np)
+    masses = mx.array(masses_np)
+
+    lj = LennardJonesPotential(epsilon=1.0, sigma=1.0, cutoff=cutoff, shift=True)
+    nb = NonbondedPotential(
+        sigma=[1.0] * len(positions_np),
+        epsilon=[1.0] * len(positions_np),
+        charges=[0.0] * len(positions_np),
+        cutoff=cutoff,
+        lj_shift=True,
+        electrostatics="cutoff",
+    )
+
+    e_lj, f_lj = lj.energy_forces(positions, cell)
+    e_nb, f_nb = nb.energy_forces(positions, cell)
+    np.testing.assert_allclose(float(np.asarray(e_lj)), float(np.asarray(e_nb)), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(f_lj), np.asarray(f_nb), atol=1e-5)
+
+    eps = 2.0e-3
+    oracle_virial = finite_difference_configurational_virial_oracle(
+        positions,
+        f_lj,
+        (lj,),
+        cell=cell,
+        pairs=None,
+        strain_epsilon=eps,
+    )
+    analytic_virial = nb.analytic_virial_tensor(
+        positions,
+        cell=cell,
+        pairs=None,
+        masses=masses,
+        molecule_ids=None,
+    )
+    analytic_via_md = analytic_configurational_virial_tensor(
+        positions,
+        f_nb,
+        (nb,),
+        cell=cell,
+        pairs=None,
+        masses=masses,
+        molecule_ids=None,
+    )
+    np.testing.assert_allclose(np.asarray(analytic_virial), np.asarray(analytic_via_md), atol=1e-6)
+
+    # Independent Cartesian-strained finite-difference derivatives without _strained_cell_matrix.
+    cell_matrix_f64 = cell_matrix.astype(np.float64)
+    positions_f64 = positions_np.astype(np.float64)
+    cartesian_fd_diag = np.zeros(3, dtype=np.float64)
+    row_scaled_fd_diag = np.zeros(3, dtype=np.float64)
+    for axis in range(3):
+        plus_factors = np.ones(3, dtype=np.float64)
+        minus_factors = np.ones(3, dtype=np.float64)
+        plus_factors[axis] = 1.0 + eps
+        minus_factors[axis] = 1.0 - eps
+
+        plus_cell = Cell.triclinic((cell_matrix_f64 @ np.diag(plus_factors)).astype(np.float32))
+        minus_cell = Cell.triclinic((cell_matrix_f64 @ np.diag(minus_factors)).astype(np.float32))
+        plus_pos = mx.array((positions_f64 @ np.diag(plus_factors)).astype(np.float32))
+        minus_pos = mx.array((positions_f64 @ np.diag(minus_factors)).astype(np.float32))
+        e_plus = float(np.asarray(lj.energy_forces(plus_pos, plus_cell)[0]))
+        e_minus = float(np.asarray(lj.energy_forces(minus_pos, minus_cell)[0]))
+        cartesian_fd_diag[axis] = -(e_plus - e_minus) / (2.0 * eps)
+
+        # Contrast with erroneous lattice-vector row scaling to prove this geometry catches it.
+        bad_plus_cell = Cell.triclinic((cell_matrix_f64 * plus_factors[:, None]).astype(np.float32))
+        bad_minus_cell = Cell.triclinic(
+            (cell_matrix_f64 * minus_factors[:, None]).astype(np.float32)
+        )
+        frac = positions_f64 @ np.linalg.inv(cell_matrix_f64)
+        bad_plus_pos = mx.array(
+            (frac @ (cell_matrix_f64 * plus_factors[:, None])).astype(np.float32)
+        )
+        bad_minus_pos = mx.array(
+            (frac @ (cell_matrix_f64 * minus_factors[:, None])).astype(np.float32)
+        )
+        bad_e_plus = float(np.asarray(lj.energy_forces(bad_plus_pos, bad_plus_cell)[0]))
+        bad_e_minus = float(np.asarray(lj.energy_forces(bad_minus_pos, bad_minus_cell)[0]))
+        row_scaled_fd_diag[axis] = -(bad_e_plus - bad_e_minus) / (2.0 * eps)
+
+    # Confirm the skewed geometry strongly separates Cartesian scaling from row scaling.
+    assert float(np.max(np.abs(row_scaled_fd_diag - cartesian_fd_diag))) > 0.25
+
+    # Exact pairwise LJ analytic virial sum_{i < j} r_ij outer f_ij.
+    pairwise_virial = np.zeros((3, 3), dtype=np.float64)
+    for i in range(len(positions_np)):
+        for j in range(i + 1, len(positions_np)):
+            disp = np.asarray(
+                cell.minimum_image(positions[i : i + 1] - positions[j : j + 1])[0],
+                dtype=np.float64,
+            )
+            r2 = float(np.dot(disp, disp))
+            if 0.0 < r2 < cutoff * cutoff:
+                inv_r2 = 1.0 / r2
+                inv_r6 = inv_r2**3
+                inv_r12 = inv_r6 * inv_r6
+                scalar = 24.0 * (2.0 * inv_r12 - inv_r6) * inv_r2
+                pairwise_virial += np.outer(disp, scalar * disp)
+
+    oracle_diag = np.diag(np.asarray(oracle_virial, dtype=np.float64))
+    analytic_diag = np.diag(np.asarray(analytic_virial, dtype=np.float64))
+    pairwise_diag = np.diag(pairwise_virial)
+    np.testing.assert_allclose(oracle_diag, cartesian_fd_diag, rtol=1e-3, atol=5e-4)
+    np.testing.assert_allclose(oracle_diag, analytic_diag, rtol=1e-3, atol=5e-4)
+    np.testing.assert_allclose(oracle_diag, pairwise_diag, rtol=1e-3, atol=5e-4)
+
+    # Verify pressure_tensor diagonals (P_xx, P_yy, P_zz) and scalar pressure match.
+    p_virial, p_tensor, p_scalar = pressure_tensor(
+        positions,
+        velocities,
+        masses,
+        f_lj,
+        (lj,),
+        cell=cell,
+        pairs=None,
+        virial_mode="finite_difference_oracle",
+    )
+    _, nb_p_tensor, nb_p_scalar = pressure_tensor(
+        positions,
+        velocities,
+        masses,
+        f_nb,
+        (nb,),
+        cell=cell,
+        pairs=None,
+        virial_mode="analytic",
+    )
+    kinetic = np.asarray(kinetic_pressure_tensor(velocities, masses), dtype=np.float64)
+    volume = float(np.asarray(cell.volume))
+    expected_p_diag = (np.diag(kinetic) + cartesian_fd_diag) / volume
+    np.testing.assert_allclose(
+        np.diag(np.asarray(p_virial, dtype=np.float64)),
+        cartesian_fd_diag,
+        rtol=2e-3,
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(
+        np.diag(np.asarray(p_tensor, dtype=np.float64)),
+        expected_p_diag,
+        rtol=2e-3,
+        atol=5e-5,
+    )
+    np.testing.assert_allclose(
+        np.diag(np.asarray(p_tensor, dtype=np.float64)),
+        np.diag(np.asarray(nb_p_tensor, dtype=np.float64)),
+        rtol=2e-3,
+        atol=5e-5,
+    )
+    assert float(np.asarray(p_scalar)) == pytest.approx(float(np.asarray(nb_p_scalar)), abs=5e-5)
+
+    # Verify molecular-center strain on the same skewed triclinic cell.
+    molecule_ids = np.array([0, 0, 1, 1, 2, 2], dtype=np.int32)
+    mol_oracle = finite_difference_configurational_virial_oracle(
+        positions,
+        f_lj,
+        (lj,),
+        cell=cell,
+        pairs=None,
+        masses=masses,
+        molecule_ids=molecule_ids,
+        strain_epsilon=eps,
+    )
+    mol_analytic = nb.analytic_virial_tensor(
+        positions,
+        cell=cell,
+        pairs=None,
+        masses=masses,
+        molecule_ids=molecule_ids,
+    )
+    np.testing.assert_allclose(
+        np.diag(np.asarray(mol_oracle, dtype=np.float64)),
+        np.diag(np.asarray(mol_analytic, dtype=np.float64)),
+        rtol=2e-3,
+        atol=5e-4,
+    )
