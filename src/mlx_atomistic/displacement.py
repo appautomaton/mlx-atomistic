@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
+from operator import length_hint
 from typing import Literal, NamedTuple
 
 import mlx.core as mx
@@ -30,6 +31,8 @@ from mlx_atomistic.core import Cell
 _TRICLINIC_OFFSETS: np.ndarray = IMAGE_OFFSETS[1:]
 _LAZY_SEQ_PRECHECK = 1_048_576
 _CHARGES_EAGER_LIMIT = 1024
+# First number of results for frames of unknown length. It doubles when they are used up.
+_STREAM_FRAMES = 1024
 _DECOMPOSITION_CHUNK = 65_536
 _ELEMENTARY_CHARGE_C = 1.602176634e-19
 _BOLTZMANN_J_PER_K = 1.380649e-23
@@ -435,7 +438,10 @@ def tracer_mean_squared_displacement(
 
     The first frame is the only time origin. Frames are consumed one at a time,
     so a generator works. Memory holds the previous coordinates and the summed
-    displacement of the selected particles plus one number per frame.
+    displacement of the selected particles plus one number per frame. It is
+    requested before coordinates are copied. If ``frames`` does not know its
+    length, or gives more frames than that, another request comes each time the
+    space for the results doubles.
 
     A periodic step is taken as the shortest one. A particle that really moves
     half a cell or more between two frames is therefore counted as a shorter
@@ -469,53 +475,48 @@ def tracer_mean_squared_displacement(
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``particles`` does not hold integers, or if a frame is not real.
         ValueError: If there is no frame, a shape or particle index is invalid,
-            a selected coordinate is not finite, or a periodic step or the cell
-            vectors are too extreme to unwrap in float64.
+            a selected coordinate is not finite, a periodic step or the cell
+            vectors are too extreme to unwrap in float64, or a step or the mean
+            squared displacement overflows float64.
+        MemoryError: If shared compute admission refuses the workspace.
     """
 
-    if cell is not None and not isinstance(cell, Cell):
-        raise TypeError("cell must be a Cell, or None for unwrapped frames")
-    selected = None if particles is None else _particle_indices(particles)
-    matrix: np.ndarray | None = None
-    inverse: np.ndarray | None = None
-    ortho_lengths: np.ndarray | None = None
-    shifts: np.ndarray | None = None
-    if cell is not None:
-        matrix, inverse, ortho_lengths, shifts = _prepare_periodic_cell(cell)
-
-    shape: tuple[int, ...] | None = None
-    previous: np.ndarray | None = None
-    values: list[float] = []
+    capacity = max(1, length_hint(frames, _STREAM_FRAMES))
+    # The first frame is the only origin. Lag 0 alone needs no history of other frames.
+    setup = _prepare_multi_origin_run(
+        frames,
+        frame_interval=1.0,
+        lags=range(1),
+        cell=cell,
+        particles=particles,
+        drift_reference=None,
+        n_results=capacity,
+    )
+    displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
+    values = np.zeros(capacity, dtype=np.float64)
+    n_frames = 1
     largest_step = 0.0
-    for number, frame in enumerate(frames):
-        if shape is None:
-            shape = tuple(np.shape(frame))
-            if len(shape) != 2 or shape[1] != 3 or shape[0] == 0:
-                raise ValueError("frames must have shape (n_atoms, 3) with at least one atom")
-            if selected is not None and int(selected.max()) >= shape[0]:
-                raise ValueError("particles contains an index outside the frames")
-        elif tuple(np.shape(frame)) != shape:
-            raise ValueError(f"frame {number} has a different shape")
-        current = _selected_coordinates(frame, selected)
-        if not np.isfinite(current).all():
-            raise ValueError(f"frame {number} has a non-finite selected coordinate")
+    for number, frame in enumerate(setup.iterator, start=1):
+        if number == values.size:
+            _admission.admit(
+                additional_bytes=setup.workspace_bytes + _result_bytes(2 * values.size)
+            )
+            grown = np.zeros(2 * values.size, dtype=np.float64)
+            grown[:number] = values
+            values = grown
+        step_max = _advance_unwrapped_displacement(
+            frame, number=number, setup=setup, displacement=displacement
+        )
+        largest_step = max(largest_step, step_max)
+        with np.errstate(over="ignore"):
+            value = float(np.mean(np.sum(displacement * displacement, axis=1)))
+        if not np.isfinite(value):
+            raise ValueError(f"frame {number} mean squared displacement overflowed float64")
+        values[number] = value
+        n_frames = number + 1
 
-        if previous is None:
-            displacement = np.zeros_like(current)
-        else:
-            step = current - previous
-            if matrix is not None:
-                step = _minimum_image_f64(step, matrix, inverse, ortho_lengths, shifts, number)
-            elif not np.isfinite(step).all():
-                raise ValueError(f"frame {number} moved too far in float64")
-            displacement += step
-            largest_step = max(largest_step, float(np.max(np.linalg.norm(step, axis=1))))
-        previous = current
-        values.append(float(np.mean(np.sum(displacement * displacement, axis=1))))
-
-    if not values:
-        raise ValueError("frames must contain at least one frame")
-    mean_squared = np.array(values, dtype=np.float64)
+    # A copy releases the space that no frame has used.
+    mean_squared = values if n_frames == values.size else values[:n_frames].copy()
     mean_squared.setflags(write=False)
     return TracerDisplacement(mean_squared=mean_squared, largest_step=largest_step)
 
@@ -1669,12 +1670,25 @@ def _positive_finite_float(value: float, name: str) -> float:
     return result
 
 
+def _check_index(item: object, name: str) -> None:
+    """Refuse a truth value and a row, which NumPy would turn into an index or a matrix."""
+
+    if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+        return
+    shape = getattr(item, "shape", None)
+    if shape == () and np.asarray(item).dtype.kind in "iu":
+        return
+    if shape != () and hasattr(item, "__len__") and not isinstance(item, (str, bytes)):
+        raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
+    raise TypeError(f"{name} must contain integer indices")
+
+
 def _unique_nonnegative_ints(values: Sequence[int] | np.ndarray, name: str) -> np.ndarray:
     if not isinstance(values, (np.ndarray, range)) and isinstance(values, Sequence):
         if isinstance(values, (str, bytes, bytearray)):
             raise TypeError(f"{name} must contain integer indices")
-        if any(isinstance(item, (bool, np.bool_)) for item in values):
-            raise TypeError(f"{name} must contain integer indices")
+        for item in values:
+            _check_index(item, name)
     indices = np.asarray(values)
     if indices.ndim != 1 or indices.size == 0:
         raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
@@ -1724,10 +1738,6 @@ def _parse_index_input(
     return indices, int(indices.size), int(indices.max())
 
 
-def _particle_indices(particles: Sequence[int] | np.ndarray) -> np.ndarray:
-    return _unique_nonnegative_ints(particles, "particles")
-
-
 def _resolve_tracked_groups(
     tracers: np.ndarray | None,
     reference: np.ndarray | None,
@@ -1755,6 +1765,7 @@ class _LineBasis(NamedTuple):
 @dataclass
 class _MultiOriginSetup:
     iterator: Iterator[mx.array | np.ndarray]
+    workspace_bytes: int
     shape: tuple[int, int]
     n_selected: int
     window: int
@@ -2019,6 +2030,7 @@ def _prepare_multi_origin_run(
     species: Sequence[int] | np.ndarray | None = None,
     displacement_tensor: bool = False,
     fourth_moment: bool = False,
+    n_results: int = 0,
 ) -> _MultiOriginSetup:
     if cell is not None and not isinstance(cell, Cell):
         raise TypeError("cell must be a Cell, or None for unwrapped frames")
@@ -2112,7 +2124,7 @@ def _prepare_multi_origin_run(
         workspace_bytes += species_workspace_bytes(
             n_sites=n_selected, n_species=species_axes[0].size, n_lags=n_lags
         )
-    _admission.admit(additional_bytes=workspace_bytes)
+    _admission.admit(additional_bytes=workspace_bytes + _result_bytes(n_results))
 
     lag_indices = _materialize_range(lags) if lag_arr is None else lag_arr
     lag_times = lag_indices.astype(np.float64) * interval
@@ -2148,6 +2160,7 @@ def _prepare_multi_origin_run(
     zero_slot = int(zero_matches[0]) if zero_matches.size else None
     return _MultiOriginSetup(
         iterator=iterator,
+        workspace_bytes=workspace_bytes,
         shape=(shape[0], shape[1]),
         n_selected=n_selected,
         window=window,
@@ -2214,6 +2227,12 @@ def _advance_unwrapped_displacement(
     if not np.isfinite(displacement).all():
         raise ValueError(f"frame {number} displacement overflowed float64")
     return step_max
+
+
+def _result_bytes(n_results: int) -> int:
+    """Return the space for one number per frame and for a shorter copy of them."""
+
+    return 16 * n_results
 
 
 def _multi_origin_workspace_bytes(
