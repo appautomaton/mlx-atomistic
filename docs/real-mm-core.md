@@ -60,9 +60,11 @@ nearest image of its reference. Wrapping an atom or its reference therefore does
 not change the energy or force. Earlier versions ignored the cell, and an atom
 that wrapped across a face was pulled by a full cell length. Results change only
 for runs in which a restrained atom and its reference were in different images.
-A checkpoint from such a run stores the old force and uses it for the first half
-step, so repeat the restrained stage instead of resuming it. Calls without a cell
-still use absolute positions, for a spring fixed in the laboratory frame.
+Such a checkpoint can store the old force. Resuming it evaluates the force once
+from the saved coordinates and then continues as usual. All other checkpoints
+reuse their stored force. The steps before the save still contain the false pull,
+so repeat the restrained stage if you need its trajectory. Calls without a cell
+use absolute positions, for a spring fixed in the laboratory frame.
 
 MD diagnostics record combined nonbonded components as:
 
