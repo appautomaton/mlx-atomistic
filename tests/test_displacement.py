@@ -12,6 +12,8 @@ from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.displacement import (
     MultiOriginTracerDisplacement,
+    TracerWindowFit,
+    fit_tracer_msd_window,
     multi_origin_tracer_mean_squared_displacement,
     tracer_mean_squared_displacement,
 )
@@ -176,7 +178,7 @@ def test_multi_origin_msd_matches_direct_sum_across_periodic_crossings(matrix, a
     if as_mlx:
         wrapped = [mx.array(frame, dtype=mx.float32) for frame in wrapped]
 
-    lags = [0, 1, 3, 7, 12]
+    lags = [0, 1, 3, 7, 12, len(wrapped) - 1]
     result = multi_origin_tracer_mean_squared_displacement(
         wrapped,
         frame_interval=0.25,
@@ -191,6 +193,11 @@ def test_multi_origin_msd_matches_direct_sum_across_periodic_crossings(matrix, a
     tol = 1e-4 if as_mlx else 1e-11
     np.testing.assert_allclose(result.mean_squared, expected_msd, rtol=tol, atol=tol)
     assert result.mean_squared[0] == 0.0
+    first_origin = tracer_mean_squared_displacement(
+        wrapped, cell=Cell(matrix), particles=[2, 0]
+    )
+    np.testing.assert_allclose(first_origin.mean_squared[-1], result.mean_squared[-1], rtol=1e-12)
+    assert first_origin.largest_step == pytest.approx(result.largest_step, abs=1e-12)
     expected_step = float(np.max(np.linalg.norm(steps[:, [2, 0], :], axis=-1)))
     assert result.largest_step == pytest.approx(expected_step, abs=1e-4 if as_mlx else 1e-12)
     assert not result.lag_times.flags.writeable
@@ -236,6 +243,10 @@ def test_multi_origin_unwrapping_preserves_float64_precision_across_bisector(
     )
     np.testing.assert_allclose(result.mean_squared[2], expected_lag2, rtol=1e-12, atol=1e-12)
     assert result.largest_step == pytest.approx(half_edge - abs(delta), abs=1e-12)
+    # First-origin MSD shares the same float64 unwrapping and matches lag N-1 exactly.
+    first_origin = tracer_mean_squared_displacement(frames, cell=Cell(cell_matrix))
+    np.testing.assert_allclose(first_origin.mean_squared[-1], result.mean_squared[2], rtol=1e-12)
+    assert first_origin.largest_step == pytest.approx(result.largest_step, abs=1e-12)
 
     # The drift reference group uses the exact same float64 minimum-image unwrapping.
     ref_frames = [np.array([[0.0, 0.0, 0.0], [x, 0.0, 0.0]], dtype=np.float64) for x in xs]
@@ -264,10 +275,14 @@ def test_multi_origin_sheared_basis_fails_closed():
             lags=[0, 1],
             cell=Cell(sheared_cubic),
         )
+    with pytest.raises(ValueError, match="cell=None"):
+        tracer_mean_squared_displacement(frames, cell=Cell(sheared_cubic))
     unwrapped = multi_origin_tracer_mean_squared_displacement(
         frames, frame_interval=1.0, lags=[0, 1], cell=None
     )
+    first_origin = tracer_mean_squared_displacement(frames, cell=None)
     np.testing.assert_allclose(unwrapped.mean_squared, [0.0, 10.24], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(first_origin.mean_squared, unwrapped.mean_squared, rtol=1e-12)
     assert unwrapped.largest_step == pytest.approx(3.2, abs=1e-12)
 
 
@@ -556,3 +571,196 @@ def test_multi_origin_invalid_inputs_and_insufficient_sampling():
         )
     with pytest.raises(TypeError, match="cell"):
         run([frame, frame], cell=[10.0, 10.0, 10.0])
+
+
+def _msd_curve(
+    lag_times: list[float] | np.ndarray,
+    mean_squared: list[float] | np.ndarray,
+    origin_counts: list[int] | np.ndarray | None = None,
+) -> MultiOriginTracerDisplacement:
+    times = np.asarray(lag_times, dtype=np.float64)
+    counts = (
+        np.full(times.shape, 10, dtype=np.int64)
+        if origin_counts is None
+        else np.asarray(origin_counts, dtype=np.int64)
+    )
+    return MultiOriginTracerDisplacement(
+        lag_times=times,
+        origin_counts=counts,
+        mean_squared=np.asarray(mean_squared, dtype=np.float64),
+        largest_step=0.1,
+    )
+
+
+def test_fit_tracer_msd_window_units_intercept_and_unequal_origin_counts():
+    # Unordered grid including t=0, with free intercept 4.5 and D=0.35 in caller units.
+    times = np.array([4.0, 0.0, 2.0, 5.0, 1.0, 3.0])
+    curve = _msd_curve(times, 4.5 + 6.0 * 0.35 * times)
+    fit = fit_tracer_msd_window([curve], time_window=(1.0, 4.0))
+    assert isinstance(fit, TracerWindowFit)
+    np.testing.assert_array_equal(fit.lag_times, [1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(fit.apparent_diffusivities, [0.35], rtol=1e-12)
+    np.testing.assert_allclose(fit.intercepts, [4.5], rtol=1e-12)
+    assert fit.mean_apparent_diffusivity == pytest.approx(0.35, rel=1e-12)
+    assert fit.standard_error is None
+    np.testing.assert_allclose(fit.early_apparent_diffusivities, [0.35], rtol=1e-12)
+    np.testing.assert_allclose(fit.late_apparent_diffusivities, [0.35], rtol=1e-12)
+    for arr in (
+        fit.lag_times,
+        fit.apparent_diffusivities,
+        fit.intercepts,
+        fit.early_apparent_diffusivities,
+        fit.late_apparent_diffusivities,
+    ):
+        assert not arr.flags.writeable
+
+    # Rescaling the caller's time unit scales apparent D inversely and leaves intercept fixed.
+    scaled = _msd_curve(times * 1000.0, 4.5 + 6.0 * 0.35 * times)
+    scaled_fit = fit_tracer_msd_window([scaled], time_window=(1000.0, 4000.0))
+    assert scaled_fit.mean_apparent_diffusivity == pytest.approx(0.35e-3, rel=1e-12)
+    np.testing.assert_allclose(scaled_fit.intercepts, [4.5], rtol=1e-12)
+
+    # Unequal origin counts never weight points inside OLS or replicas in the mean.
+    # For t=[1,2,3,4], y=[6,12,18,26], unweighted OLS slope is 6.6 (D=1.1), not ~1.0.
+    t4 = np.array([1.0, 2.0, 3.0, 4.0])
+    skewed_counts = _msd_curve(t4, [6.0, 12.0, 18.0, 26.0], [10_000, 10_000, 10_000, 1])
+    flat_counts = _msd_curve(t4, [6.0, 12.0, 18.0, 26.0], [5, 5, 5, 5])
+    for curve_i in (skewed_counts, flat_counts):
+        res = fit_tracer_msd_window([curve_i], time_window=(1.0, 4.0))
+        assert res.mean_apparent_diffusivity == pytest.approx(1.1, rel=1e-12)
+    heavy = _msd_curve(t4, 6.0 * 1.0 * t4, [10_000, 10_000, 10_000, 10_000])
+    light = _msd_curve(t4, 6.0 * 3.0 * t4, [2, 2, 2, 2])
+    pair = fit_tracer_msd_window([heavy, light], time_window=(1.0, 4.0))
+    assert pair.mean_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+
+
+def test_fit_tracer_msd_window_replicas_signed_slopes_and_ballistic_curvature():
+    t5 = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    replicas = [
+        _msd_curve(t5, 1.0 + 6.0 * 1.0 * t5),
+        _msd_curve(t5[::-1], 2.0 + 6.0 * 2.0 * t5[::-1]),
+        _msd_curve(t5, 3.0 + 6.0 * 3.0 * t5),
+    ]
+    fit = fit_tracer_msd_window(replicas, time_window=(1.0, 5.0))
+    np.testing.assert_allclose(fit.apparent_diffusivities, [1.0, 2.0, 3.0], rtol=1e-12)
+    np.testing.assert_allclose(fit.intercepts, [1.0, 2.0, 3.0], rtol=1e-12)
+    assert fit.mean_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+    assert fit.standard_error == pytest.approx(1.0 / np.sqrt(3.0), rel=1e-12)
+    assert fit.mean_early_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+    assert fit.mean_late_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+
+    # Negative slope stays signed without silent censoring.
+    neg = fit_tracer_msd_window(
+        [_msd_curve(t5, 20.0 - 1.5 * t5)], time_window=(1.0, 5.0)
+    )
+    assert neg.mean_apparent_diffusivity == pytest.approx(-0.25, rel=1e-12)
+    np.testing.assert_allclose(neg.intercepts, [20.0], rtol=1e-12)
+
+    # Ballistic motion MSD(t) = 3 t^2 produces a much steeper late-half apparent slope.
+    frames = [np.array([[float(t), float(t), float(t)]]) for t in range(10)]
+    ballistic = multi_origin_tracer_mean_squared_displacement(
+        frames, frame_interval=1.0, lags=[6, 0, 4, 2, 5, 1, 3], cell=None
+    )
+    bfit = fit_tracer_msd_window([ballistic], time_window=(1.0, 6.0))
+    assert bfit.mean_early_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+    assert bfit.mean_apparent_diffusivity == pytest.approx(3.5, rel=1e-12)
+    assert bfit.mean_late_apparent_diffusivity == pytest.approx(5.0, rel=1e-12)
+    assert bfit.mean_late_apparent_diffusivity > bfit.mean_early_apparent_diffusivity
+
+
+def test_fit_tracer_msd_window_invalid_inputs_and_windows():
+    t5 = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    good = _msd_curve(t5, 6.0 * t5)
+
+    with pytest.raises(ValueError, match="at least one"):
+        fit_tracer_msd_window([], time_window=(1.0, 4.0))
+    for bad_replicas in (good, "abc", [object()]):
+        with pytest.raises(TypeError, match="MultiOriginTracerDisplacement"):
+            fit_tracer_msd_window(bad_replicas, time_window=(1.0, 4.0))
+
+    for bad_win in ((0.0, 4.0), (-1.0, 4.0), (4.0, 4.0), (4.0, 2.0), (1.0, float("inf")), (1.0,)):
+        with pytest.raises(ValueError, match="time_window"):
+            fit_tracer_msd_window([good], time_window=bad_win)
+    for bad_win in ("14", 1.0, (True, 4.0), ("1.0", 4.0)):
+        with pytest.raises(TypeError, match="time_window"):
+            fit_tracer_msd_window([good], time_window=bad_win)
+
+    # Fewer than 4 distinct lag times inside the window are rejected (at least 2 per half).
+    for narrow in ((1.0, 3.0), (1.0, 2.0), (5.0, 9.0)):
+        with pytest.raises(ValueError, match="at least 4"):
+            fit_tracer_msd_window([good], time_window=narrow)
+
+    # Mismatched grids, duplicate times, non-finite values, non-positive counts, and overflow.
+    shifted = _msd_curve(t5 + 0.5, 6.0 * t5)
+    with pytest.raises(ValueError, match="common lag_times"):
+        fit_tracer_msd_window([good, shifted], time_window=(1.0, 4.0))
+    with pytest.raises(ValueError, match="duplicate"):
+        fit_tracer_msd_window(
+            [_msd_curve([1.0, 1.0, 2.0, 3.0], [1, 2, 3, 4])], time_window=(1.0, 3.0)
+        )
+    with pytest.raises(ValueError, match="finite"):
+        fit_tracer_msd_window(
+            [_msd_curve(t5, [0.0, 1.0, np.nan, 3.0, 4.0])], time_window=(1.0, 4.0)
+        )
+    with pytest.raises(ValueError, match="nonnegative"):
+        fit_tracer_msd_window(
+            [_msd_curve(t5, [0.0, 1.0, -0.1, 3.0, 4.0])], time_window=(1.0, 4.0)
+        )
+    with pytest.raises(ValueError, match="origin_counts"):
+        fit_tracer_msd_window(
+            [_msd_curve(t5, 6.0 * t5, [5, 0, 5, 5, 5])], time_window=(1.0, 4.0)
+        )
+    with pytest.raises(ValueError, match="matching length"):
+        fit_tracer_msd_window([_msd_curve(t5, [0.0, 1.0])], time_window=(1.0, 4.0))
+    with pytest.raises(ValueError, match="overflowed float64"):
+        fit_tracer_msd_window(
+            [_msd_curve([1.0, 2.0, 3.0, 4.0], [0.0, 1e308, 2e307, 1e308])],
+            time_window=(1.0, 4.0),
+        )
+
+
+def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
+    calls: list[int] = []
+
+    def record(*, additional_bytes: int) -> int:
+        calls.append(additional_bytes)
+        return additional_bytes
+
+    def forbid_stack(*args, **kwargs):
+        pytest.fail("fit_tracer_msd_window should not 2D-stack replica curves")
+
+    monkeypatch.setattr(_admission, "admit", record)
+    monkeypatch.setattr(np, "stack", forbid_stack)
+    t4 = np.array([1.0, 2.0, 3.0, 4.0])
+    fit = fit_tracer_msd_window(
+        [_msd_curve(t4, 6.0 * d * t4) for d in (1.0, 2.0, 3.0)],
+        time_window=(1.0, 4.0),
+    )
+    assert len(calls) == 1 and calls[0] > 0
+    assert fit.mean_apparent_diffusivity == pytest.approx(2.0, rel=1e-12)
+
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    orig_empty = np.empty
+
+    def guarded_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 1024:
+            pytest.fail(f"allocated large buffer {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    def forbid_sort(*args, **kwargs):
+        pytest.fail("sorted curve before admission")
+
+    huge = MultiOriginTracerDisplacement(
+        lag_times=np.broadcast_to(np.float32(1.0), (100_000_000,)),
+        origin_counts=np.broadcast_to(np.int64(1), (100_000_000,)),
+        mean_squared=np.broadcast_to(np.float32(1.0), (100_000_000,)),
+        largest_step=0.1,
+    )
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "empty", guarded_empty)
+    monkeypatch.setattr(np, "argsort", forbid_sort)
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        fit_tracer_msd_window([huge], time_window=(1.0, 4.0))

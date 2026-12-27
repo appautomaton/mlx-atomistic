@@ -9,7 +9,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell, as_mx_array
+from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell
 
 _TRICLINIC_OFFSETS: np.ndarray = _TRICLINIC_IMAGE_OFFSETS_NP[1:].astype(np.float64)
 _CERT_HEIGHT_FACTOR = 1.5 * (1.0 - 1e-12)
@@ -40,6 +40,42 @@ class MultiOriginTracerDisplacement:
     origin_counts: np.ndarray
     mean_squared: np.ndarray
     largest_step: float
+
+
+@dataclass(frozen=True)
+class TracerWindowFit:
+    """Linear-window fit summary of 3D multi-origin tracer MSD curves.
+
+    Attributes:
+        lag_times: Read-only float64 sorted lag times selected in the window,
+            shape ``(n_points,)``, in the caller's time unit.
+        apparent_diffusivities: Read-only float64 signed ``slope / 6`` fit per
+            replica, shape ``(n_replicas,)``, in ``length^2 / time``.
+        intercepts: Read-only float64 free OLS intercepts per replica, shape
+            ``(n_replicas,)``, in the squared length unit.
+        mean_apparent_diffusivity: Signed arithmetic mean of
+            ``apparent_diffusivities`` across replicas.
+        standard_error: Between-replica standard error of the mean
+            (``std(ddof=1) / sqrt(n_replicas)``), or ``None`` for one replica.
+        early_apparent_diffusivities: Read-only float64 signed ``slope / 6``
+            from the early half of the window per replica.
+        late_apparent_diffusivities: Read-only float64 signed ``slope / 6``
+            from the late half of the window per replica.
+        mean_early_apparent_diffusivity: Arithmetic mean of
+            ``early_apparent_diffusivities``.
+        mean_late_apparent_diffusivity: Arithmetic mean of
+            ``late_apparent_diffusivities``.
+    """
+
+    lag_times: np.ndarray
+    apparent_diffusivities: np.ndarray
+    intercepts: np.ndarray
+    mean_apparent_diffusivity: float
+    standard_error: float | None
+    early_apparent_diffusivities: np.ndarray
+    late_apparent_diffusivities: np.ndarray
+    mean_early_apparent_diffusivity: float
+    mean_late_apparent_diffusivity: float
 
 
 @dataclass(frozen=True)
@@ -101,15 +137,20 @@ def tracer_mean_squared_displacement(
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``particles`` does not hold integers, or if a frame is not real.
         ValueError: If there is no frame, a shape or particle index is invalid,
-            a selected coordinate is not finite, or a periodic step overflows.
+            a selected coordinate is not finite, or a periodic step cannot be
+            unwrapped or certified in float64.
     """
 
     if cell is not None and not isinstance(cell, Cell):
         raise TypeError("cell must be a Cell, or None for unwrapped frames")
     selected = None if particles is None else _particle_indices(particles)
+    matrix: np.ndarray | None = None
+    inverse: np.ndarray | None = None
+    ortho_lengths: np.ndarray | None = None
+    shifts: np.ndarray | None = None
+    cert_limit_sq = 0.0
     if cell is not None:
-        matrix = np.asarray(cell.matrix, dtype=np.float64)
-        inverse = np.linalg.inv(matrix)
+        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
 
     shape: tuple[int, ...] | None = None
     previous: np.ndarray | None = None
@@ -132,12 +173,12 @@ def tracer_mean_squared_displacement(
             displacement = np.zeros_like(current)
         else:
             step = current - previous
-            if cell is not None:
-                # Subtract whole lattice vectors in float64, so rounding does not accumulate.
-                nearest = np.asarray(cell.minimum_image(as_mx_array(step)), dtype=np.float64)
-                step -= np.round((step - nearest) @ inverse) @ matrix
-            if not np.isfinite(step).all():
-                raise ValueError(f"frame {number} moved too far to unwrap in float32")
+            if matrix is not None:
+                step = _minimum_image_f64(
+                    step, matrix, inverse, ortho_lengths, shifts, cert_limit_sq, number
+                )
+            elif not np.isfinite(step).all():
+                raise ValueError(f"frame {number} moved too far in float64")
             displacement += step
             largest_step = max(largest_step, float(np.max(np.linalg.norm(step, axis=1))))
         previous = current
@@ -252,15 +293,7 @@ def multi_origin_tracer_mean_squared_displacement(
     shifts: np.ndarray | None = None
     cert_limit_sq = 0.0
     if cell is not None:
-        matrix = np.asarray(cell.matrix, dtype=np.float64)
-        diagonal = np.diag(matrix)
-        if np.all(matrix == np.diag(diagonal)) and np.all(diagonal > 0.0):
-            ortho_lengths = diagonal.copy()
-        else:
-            inverse = np.linalg.inv(matrix)
-            shifts = _TRICLINIC_OFFSETS @ matrix
-            h_min = float(np.min(1.0 / np.linalg.norm(inverse, axis=0)))
-            cert_limit_sq = (_CERT_HEIGHT_FACTOR * h_min) ** 2
+        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
 
     iterator = iter(frames)
     try:
@@ -396,6 +429,163 @@ def multi_origin_tracer_mean_squared_displacement(
     )
 
 
+def fit_tracer_msd_window(
+    replicas: Sequence[MultiOriginTracerDisplacement],
+    *,
+    time_window: tuple[float, float],
+) -> TracerWindowFit:
+    """Fit ``y = intercept + slope * t`` on an explicit 3D MSD time window.
+
+    Replicas are processed one at a time on the CPU in float64, retaining only
+    the common lag-time grid and per-replica fit outputs, with shared compute
+    admission checked once before sorting or casting curves. Each replica is
+    fit separately by unweighted ordinary least squares with a free intercept
+    and without weighting by ``origin_counts``. Overlapping origins inside a
+    replica are correlated, so uncertainty is reported only as the
+    between-replica standard error of the arithmetic mean for two or more
+    replicas. Negative raw ``mean_squared`` values are rejected, while negative
+    fitted slopes on decreasing nonnegative curves stay signed.
+
+    To expose curvature, the sorted window points are split into disjoint early
+    and late halves (at least two distinct times each) and fit the same way.
+    The caller is responsible for unaliased sampling, statistical independence
+    of replicas, matching drift-reference choices, 3D coordinates in consistent
+    units (slopes are divided by 6), and verifying a linear diffusive regime
+    before claiming a physical diffusion coefficient. Conductivity needs
+    separate validation.
+
+    Args:
+        replicas: Non-empty sequence of `MultiOriginTracerDisplacement` results
+            sharing a common lag-time grid (lag order may differ).
+        time_window: Caller-chosen finite positive ``(start_time, end_time)``
+            interval with ``0 < start_time < end_time`` selecting at least 4
+            distinct lag times.
+
+    Returns:
+        Signed apparent diffusivities, free intercepts, between-replica mean
+        and standard error, and early/late half-window apparent diffusivities.
+
+    Raises:
+        TypeError: If ``replicas`` or ``time_window`` has an invalid type.
+        ValueError: If ``replicas`` is empty, grids are invalid, negative, or
+            mismatched, ``time_window`` is invalid or selects fewer than 4
+            distinct times, or the fit overflows float64.
+        MemoryError: If shared compute admission refuses the scratch workspace.
+    """
+
+    if isinstance(
+        replicas, (str, bytes, bytearray, MultiOriginTracerDisplacement)
+    ) or not isinstance(replicas, Sequence):
+        raise TypeError("replicas must be a sequence of MultiOriginTracerDisplacement objects")
+    n_replicas = len(replicas)
+    if n_replicas == 0:
+        raise ValueError("replicas must contain at least one MultiOriginTracerDisplacement")
+    start, end = _parse_time_window(time_window)
+
+    grid_len: int | None = None
+    for idx, replica in enumerate(replicas):
+        if not isinstance(replica, MultiOriginTracerDisplacement):
+            raise TypeError(f"replica {idx} must be a MultiOriginTracerDisplacement")
+        raw_times, raw_msd = np.asarray(replica.lag_times), np.asarray(replica.mean_squared)
+        counts = np.asarray(replica.origin_counts)
+        if raw_times.dtype.kind not in "iuf" or raw_msd.dtype.kind not in "iuf":
+            raise TypeError(f"replica {idx} lag_times and mean_squared must contain real numbers")
+        if (
+            raw_times.ndim != 1
+            or raw_times.size == 0
+            or raw_msd.shape != raw_times.shape
+            or counts.shape != raw_times.shape
+        ):
+            raise ValueError(f"replica {idx} arrays must be non-empty 1D arrays of matching length")
+        if not np.issubdtype(counts.dtype, np.integer):
+            raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        if grid_len is None:
+            grid_len = int(raw_times.size)
+        elif int(raw_times.size) != grid_len:
+            raise ValueError("replicas must share a common lag_times grid")
+
+    assert grid_len is not None
+    # Single-curve sorting/casting scratch, common grid, window basis, and per-replica outputs.
+    _admission.admit(additional_bytes=104 * grid_len + 48 * n_replicas)
+
+    common_times: np.ndarray | None = None
+    mask: np.ndarray | None = None
+    window_times: np.ndarray | None = None
+    full_basis: tuple[float, np.ndarray, float] | None = None
+    early_basis: tuple[float, np.ndarray, float] | None = None
+    late_basis: tuple[float, np.ndarray, float] | None = None
+    mid = 0
+    apparent = np.empty(n_replicas, dtype=np.float64)
+    intercepts = np.empty(n_replicas, dtype=np.float64)
+    early_apparent = np.empty(n_replicas, dtype=np.float64)
+    late_apparent = np.empty(n_replicas, dtype=np.float64)
+
+    for idx, replica in enumerate(replicas):
+        counts = np.asarray(replica.origin_counts)
+        if int(counts.min()) <= 0:
+            raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        times = np.asarray(replica.lag_times, dtype=np.float64)
+        msd = np.asarray(replica.mean_squared, dtype=np.float64)
+        if not np.isfinite(times).all() or float(times.min()) < 0.0:
+            raise ValueError(f"replica {idx} lag_times must be finite and nonnegative")
+        if not np.isfinite(msd).all() or float(msd.min()) < 0.0:
+            raise ValueError(f"replica {idx} mean_squared must be finite and nonnegative")
+        order = np.argsort(times, kind="mergesort")
+        ordered_times = times[order]
+        if common_times is None:
+            if ordered_times.size > 1 and np.any(np.diff(ordered_times) <= 0.0):
+                raise ValueError(f"replica {idx} has duplicate lag times")
+            common_times = ordered_times
+            mask = (common_times >= start) & (common_times <= end)
+            window_times = np.array(common_times[mask], dtype=np.float64, copy=True)
+            if window_times.size < 4:
+                raise ValueError("time_window must select at least 4 distinct lag times")
+            mid = window_times.size // 2
+            full_basis = _ols_basis(window_times)
+            early_basis = _ols_basis(window_times[:mid])
+            late_basis = _ols_basis(window_times[mid:])
+        elif not np.array_equal(ordered_times, common_times):
+            raise ValueError("replicas must share a common lag_times grid")
+
+        assert mask is not None and full_basis is not None
+        assert early_basis is not None and late_basis is not None
+        window_y = msd[order[mask]]
+        intercept, slope = _ols_1d(window_y, full_basis)
+        intercepts[idx] = intercept
+        apparent[idx] = slope / 6.0
+        early_apparent[idx] = _ols_1d(window_y[:mid], early_basis)[1] / 6.0
+        late_apparent[idx] = _ols_1d(window_y[mid:], late_basis)[1] / 6.0
+
+    assert window_times is not None
+    with np.errstate(over="ignore"):
+        mean_apparent = float(np.mean(apparent))
+        mean_early = float(np.mean(early_apparent))
+        mean_late = float(np.mean(late_apparent))
+        standard_error = (
+            float(np.std(apparent, ddof=1)) / float(np.sqrt(n_replicas))
+            if n_replicas >= 2
+            else None
+        )
+    if any(not np.isfinite(v) for v in (mean_apparent, mean_early, mean_late)) or (
+        standard_error is not None and not np.isfinite(standard_error)
+    ):
+        raise ValueError("linear window fit summary overflowed float64")
+
+    for arr in (window_times, apparent, intercepts, early_apparent, late_apparent):
+        arr.setflags(write=False)
+    return TracerWindowFit(
+        lag_times=window_times,
+        apparent_diffusivities=apparent,
+        intercepts=intercepts,
+        mean_apparent_diffusivity=mean_apparent,
+        standard_error=standard_error,
+        early_apparent_diffusivities=early_apparent,
+        late_apparent_diffusivities=late_apparent,
+        mean_early_apparent_diffusivity=mean_early,
+        mean_late_apparent_diffusivity=mean_late,
+    )
+
+
 def _positive_finite_float(value: float, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
@@ -505,6 +695,54 @@ def _multi_origin_workspace_bytes(
     return 24 * (tracer_buffers * n_tracers + tracked_buffers * n_tracked) + ref_bytes + lag_bytes
 
 
+def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
+    if isinstance(time_window, (str, bytes, bytearray)) or not isinstance(time_window, Sequence):
+        raise TypeError("time_window must be a two-element (start_time, end_time) sequence")
+    if len(time_window) != 2:
+        raise ValueError("time_window must contain exactly two endpoints")
+    start = _positive_finite_float(time_window[0], "time_window[0]")
+    end = _positive_finite_float(time_window[1], "time_window[1]")
+    if end <= start:
+        raise ValueError("time_window end must be greater than start")
+    return start, end
+
+
+def _ols_basis(t: np.ndarray) -> tuple[float, np.ndarray, float]:
+    with np.errstate(over="ignore", invalid="ignore"):
+        t_mean = float(np.mean(t))
+        dt = t - t_mean
+        denom = float(np.dot(dt, dt))
+    if not np.isfinite(denom) or denom <= 0.0:
+        raise ValueError("time_window points cannot fit a finite slope in float64")
+    return t_mean, dt, denom
+
+
+def _ols_1d(y: np.ndarray, basis: tuple[float, np.ndarray, float]) -> tuple[float, float]:
+    """Fit y = intercept + slope * t on one replica in centered float64 OLS."""
+
+    t_mean, dt, denom = basis
+    with np.errstate(over="ignore", invalid="ignore"):
+        y_mean = float(np.mean(y))
+        slope = float(np.dot(y - y_mean, dt)) / denom
+        intercept = y_mean - slope * t_mean
+    if not np.isfinite(slope) or not np.isfinite(intercept):
+        raise ValueError("linear window fit overflowed float64")
+    return intercept, slope
+
+
+def _prepare_periodic_cell(
+    cell: Cell,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, float]:
+    matrix = np.asarray(cell.matrix, dtype=np.float64)
+    diagonal = np.diag(matrix)
+    if np.all(matrix == np.diag(diagonal)) and np.all(diagonal > 0.0):
+        return matrix, None, diagonal.copy(), None, 0.0
+    inverse = np.linalg.inv(matrix)
+    shifts = _TRICLINIC_OFFSETS @ matrix
+    h_min = float(np.min(1.0 / np.linalg.norm(inverse, axis=0)))
+    return matrix, inverse, None, shifts, (_CERT_HEIGHT_FACTOR * h_min) ** 2
+
+
 def _minimum_image_f64(
     step: np.ndarray,
     matrix: np.ndarray,
@@ -572,6 +810,8 @@ def _selected_coordinates(frame: mx.array | np.ndarray, selected: np.ndarray | N
 __all__ = [
     "MultiOriginTracerDisplacement",
     "TracerDisplacement",
+    "TracerWindowFit",
+    "fit_tracer_msd_window",
     "multi_origin_tracer_mean_squared_displacement",
     "tracer_mean_squared_displacement",
 ]
