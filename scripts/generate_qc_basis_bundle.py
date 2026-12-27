@@ -1,20 +1,28 @@
 """Offline generator for the bundled quantum chemistry Gaussian basis sets.
 
-Run strictly through the external reference environment:
+The bundle has two sources. Each run rebuilds the entries of one source and copies
+the other entries through unchanged.
+
+Most entries come from the external reference environment:
 
     python3 scripts/run_ref.py scripts/generate_qc_basis_bundle.py
+
+def2-TZVPD comes from one pinned revision of the Basis Set Exchange. Download the six
+small files listed in ``_BSE_FILES`` from ``_BSE_SOURCE`` and keep their relative paths.
+This command checks their digests and does not need the reference environment:
+
+    python3 scripts/generate_qc_basis_bundle.py --bse-data DIRECTORY
 
 This script is never imported by ``mlx_atomistic`` at runtime.
 """
 
 from __future__ import annotations
 
+import argparse
 import gzip
+import hashlib
 import json
 from pathlib import Path
-
-from pyscf import gto
-from pyscf.data.elements import ELEMENTS
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_PATH = ROOT / "src" / "mlx_atomistic" / "qc" / "data" / "basis_bundle.json.gz"
@@ -30,8 +38,75 @@ _BASIS_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("def2-tzvp-ri", "rifit", True),
 )
 
+_BSE_SOURCE = (
+    "https://raw.githubusercontent.com/MolSSI-BSE/basis_set_exchange/"
+    "4adaf1372c7101620ca1a9f3130be9ae97fb8f30/basis_set_exchange/data/"
+)
+_BSE_TABLE = "def2-TZVPD.1.table.json"
+# Every file that defines def2-TZVPD for H through Kr, with its SHA-256 digest.
+_BSE_FILES: dict[str, str] = {
+    _BSE_TABLE: "4fe02a652773ead2e1dcf9422dda1f387c363353d591a58d6381871b9cd92902",
+    "ahlrichs/def2-TZVP.1.element.json": (
+        "90d2cbf2e75970ba1513d7cc94694c444b822660b49168fe853db3485f03b021"
+    ),
+    "ahlrichs/def2-TZVPD.1.element.json": (
+        "89c2eadd39a0f88833435a6668326145c4e1670a970e1f5654186d29c5f41714"
+    ),
+    "ahlrichs/TZV/def2-TZVP-base.1.json": (
+        "2e908171d59a1069951ab0378d0c6cc739630c8497a02f11c912862d96a9ebc3"
+    ),
+    "ahlrichs/TZV/def2-TZVP-add.1.json": (
+        "c3bc938c501b23058cfebcb9cec9321e43312a21c5520a66c632ef98f2f2c189"
+    ),
+    "ahlrichs/TZV/def2-TZVPD-add.1.json": (
+        "a48f9770480b85477046887be1a99fdffc95eaf5161dd838b6805ba7a4288216"
+    ),
+}
+
+
+def _read_bse_file(directory: Path, path: str) -> dict[str, dict]:
+    """Return one pinned source file, or fail when its content differs."""
+    content = (directory / path).read_bytes()
+    if hashlib.sha256(content).hexdigest() != _BSE_FILES[path]:
+        msg = f"{path} differs from the pinned file at {_BSE_SOURCE}"
+        raise RuntimeError(msg)
+    return json.loads(content)
+
+
+def _encode_bse_shell(shell: dict[str, list]) -> list[object]:
+    """Convert one source shell. Unpacking fails on shells that share exponents."""
+    (ang,) = shell["angular_momentum"]
+    (coefficients,) = shell["coefficients"]
+    if len(coefficients) == 1:
+        # Loading a shell normalizes it, so this factor sets no more than a sign. The other
+        # bundled bases use one.
+        coefficients = ["1.0"]
+    pairs = zip(shell["exponents"], coefficients, strict=True)
+    return [ang, [[float(exponent), float(weight)] for exponent, weight in pairs]]
+
+
+def _bse_bases(directory: Path) -> dict[str, dict[str, object]]:
+    """Build def2-TZVPD with its shells sorted by angular momentum on each element."""
+    sources = {path: _read_bse_file(directory, path) for path in _BSE_FILES}
+    elements: dict[str, list[list[object]]] = {}
+    for z in map(str, range(1, 37)):
+        element_file = sources[_BSE_TABLE]["elements"][z]
+        shells = []
+        for path in sources[element_file]["elements"][z]["components"]:
+            component = sources[path]["elements"][z]
+            if component.keys() != {"references", "electron_shells"}:
+                msg = f"unsupported data for Z={z} in {path}: {sorted(component)}"
+                raise RuntimeError(msg)
+            shells.extend(map(_encode_bse_shell, component["electron_shells"]))
+        # The sort is stable, so shells of equal angular momentum keep the source order.
+        elements[z] = sorted(shells, key=lambda shell: shell[0])
+    return {"def2-tzvpd": {"role": "orbital", "default_spherical": True, "elements": elements}}
+
 
 def _extract_elements(basis_name: str) -> dict[str, list[list[object]]]:
+    from pyscf import gto
+    from pyscf.data.elements import ELEMENTS
+
     elements: dict[str, list[list[object]]] = {}
     for z in range(1, 37):
         symbol = ELEMENTS[z]
@@ -45,9 +120,8 @@ def _extract_elements(basis_name: str) -> dict[str, list[list[object]]]:
     return elements
 
 
-def main() -> None:
-    """Extract curated Z=1..36 basis sets and write the compressed JSON bundle."""
-
+def _reference_bases() -> dict[str, dict[str, object]]:
+    """Extract the entries that come from the external reference environment."""
     bases_payload: dict[str, dict[str, object]] = {}
     seen_elements: dict[str, str] = {}
 
@@ -68,12 +142,23 @@ def main() -> None:
                 "default_spherical": default_spherical,
                 "elements": elements,
             }
+    return bases_payload
 
-    bundle = {
-        "schema": "mlx_atomistic.qc.basis_bundle.v1",
-        "elements_range": [1, 36],
-        "bases": bases_payload,
-    }
+
+def main() -> None:
+    """Rebuild the Z=1..36 entries of one source and write the compressed JSON bundle."""
+    parser = argparse.ArgumentParser(description="Rebuild the bundled Gaussian basis sets.")
+    parser.add_argument(
+        "--bse-data",
+        type=Path,
+        metavar="DIRECTORY",
+        help="rebuild def2-TZVPD from these Basis Set Exchange files, not the other entries",
+    )
+    directory = parser.parse_args().bse_data
+    rebuilt = _reference_bases() if directory is None else _bse_bases(directory)
+
+    bundle = json.loads(gzip.decompress(OUT_PATH.read_bytes()))
+    bundle["bases"].update(rebuilt)
     raw_json = json.dumps(bundle, separators=(",", ":"), allow_nan=False).encode("utf-8")
     lower_text = raw_json.decode("utf-8").lower()
     for forbidden in ("pyscf", "libcint", "torch", "jax", "vendors", "results"):
@@ -81,7 +166,6 @@ def main() -> None:
             msg = f"forbidden token {forbidden!r} found in generated basis bundle"
             raise RuntimeError(msg)
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with (
         OUT_PATH.open("wb") as raw_fh,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz,

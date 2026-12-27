@@ -125,6 +125,33 @@ new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
 
+### Diffuse orbital functions
+
+Anions, polarizabilities and weakly bound molecules depend on the outer
+part of the electron density. For these, load `"def2-tzvpd"`. It adds the
+[diffuse functions of Rappoport and Furche](https://doi.org/10.1063/1.3484283)
+to `def2-tzvp` for every element from H to Kr except Ca, which has none in
+the [source data](../src/mlx_atomistic/qc/data/BASIS_NOTICES.txt). Nothing
+selects this basis unless you name it.
+
+```python
+fluoride = qc.MolecularSystem.from_positions(["F"], [[0.0, 0.0, 0.0]], charge=-1)
+integrals = qc.build_ri_integrals(fluoride, "def2-tzvpd", aux_basis="def2-tzvp-jkfit")
+print(qc.run_rhf(integrals).total_energy)
+```
+
+That energy is 3.6 mHa above the
+[Hartree–Fock limit](https://arxiv.org/abs/1810.11651) of the ion. With
+`def2-tzvp` the difference is 16.3 mHa. A
+[test](../tests/test_qc_diffuse_basis.py) keeps both comparisons.
+
+Always pass `aux_basis`. None of the bundled auxiliary sets was designed for
+these diffuse functions, so the package sets no default and stops if you
+leave it out. The RI-MP2 auxiliary sets have not been tested with them.
+Diffuse functions on neighboring atoms overlap strongly. For one water dimer
+the condition number of the overlap matrix rises from about 930 to 16,600.
+That is harmless in float64, but it grows with the size of the molecule.
+
 ### Molecules at a fixed torsion angle
 
 [`qc.rotate_to_dihedral`](../src/mlx_atomistic/qc/torsion.py) turns one

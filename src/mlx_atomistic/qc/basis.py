@@ -30,6 +30,7 @@ _CANONICAL_BASES: tuple[str, ...] = (
     "def2-tzvp",
     "def2-tzvp-jkfit",
     "def2-tzvp-ri",
+    "def2-tzvpd",
     "sto-3g",
 )
 
@@ -40,6 +41,7 @@ _BASIS_ALIASES: dict[str, str] = {
     "631gstar": "6-31g*",
     "def2svp": "def2-svp",
     "def2tzvp": "def2-tzvp",
+    "def2tzvpd": "def2-tzvpd",
     "def2svpjkfit": "def2-svp-jkfit",
     "def2universaljkfit": "def2-svp-jkfit",
     "def2tzvpjkfit": "def2-tzvp-jkfit",
@@ -54,6 +56,8 @@ _DEFAULT_AUX_MAP: dict[str, dict[str, str]] = {
     "6-31g*": {"jkfit": "def2-svp-jkfit", "rifit": "def2-svp-ri"},
     "def2-svp": {"jkfit": "def2-svp-jkfit", "rifit": "def2-svp-ri"},
     "def2-tzvp": {"jkfit": "def2-tzvp-jkfit", "rifit": "def2-tzvp-ri"},
+    # No bundled auxiliary basis was designed for these diffuse functions, so the caller chooses.
+    "def2-tzvpd": {},
 }
 
 
@@ -384,6 +388,10 @@ def default_aux_basis(
 ) -> str:
     """Return the default bundled auxiliary basis for an orbital basis set.
 
+    ``"def2-tzvpd"`` has no default, because no bundled auxiliary basis was
+    designed for its diffuse functions. Pass an auxiliary basis explicitly to
+    the calculation, for example ``"def2-tzvp-jkfit"`` for SCF.
+
     Args:
         orbital_basis: Orbital basis name or alias (for example ``"def2-svp"``,
             ``"def2-tzvp"``, ``"6-31g*"``, or ``"sto-3g"``).
@@ -394,8 +402,8 @@ def default_aux_basis(
         Canonical name of the matching bundled auxiliary basis set.
 
     Raises:
-        ValueError: If ``role`` is unsupported or ``orbital_basis`` is not a
-            bundled orbital basis set.
+        ValueError: If ``role`` is unsupported, ``orbital_basis`` is not a
+            bundled orbital basis set, or that basis has no default.
     """
 
     if role not in ("jkfit", "rifit"):
@@ -405,6 +413,9 @@ def default_aux_basis(
     mapping = _DEFAULT_AUX_MAP.get(canonical)
     if mapping is None:
         msg = f"{orbital_basis!r} ({canonical!r}) is not an orbital basis set"
+        raise ValueError(msg)
+    if role not in mapping:
+        msg = f"{canonical!r} has no default {role} basis, pass an auxiliary basis explicitly"
         raise ValueError(msg)
     return mapping[role]
 
@@ -421,6 +432,9 @@ def load_basis(
     ``spherical=True`` for Karlsruhe ``def2-*`` bases and ``sto-3g``, and
     ``spherical=False`` (6d Cartesian) for Pople ``6-31g*``. Pass
     ``spherical=True`` or ``spherical=False`` to override the default.
+
+    ``def2-tzvpd`` is ``def2-tzvp`` with diffuse functions added for every
+    element except Ca. See `default_aux_basis` for its auxiliary basis.
 
     Args:
         system: Target `MolecularSystem` with elements in ``Z = 1..36``.

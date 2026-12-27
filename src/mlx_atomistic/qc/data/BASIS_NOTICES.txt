@@ -28,6 +28,10 @@ Orbital basis sets:
 - ``def2-svp`` and ``def2-tzvp``: Karlsruhe balanced split-valence and
   triple-zeta valence polarized basis sets
   (F. Weigend and R. Ahlrichs, Phys. Chem. Chem. Phys. 7, 3297, 2005).
+- ``def2-tzvpd``: ``def2-tzvp`` with diffuse functions optimized for molecular
+  response properties. Its source adds none to Ca
+  (D. Rappoport and F. Furche, J. Chem. Phys. 133, 134105, 2010, with the
+  ``def2-tzvp`` functions from F. Weigend and R. Ahlrichs, 2005).
 
 Auxiliary basis sets:
 - ``def2-svp-jkfit`` and ``def2-tzvp-jkfit``: Universal Coulomb and exchange
@@ -39,6 +43,29 @@ Auxiliary basis sets:
   143, 1998, F. Weigend, A. Kohn, and C. Hattig, J. Chem. Phys. 116, 3175,
   2002, C. Hattig, Phys. Chem. Chem. Phys. 7, 59, 2005, and A. Hellweg,
   C. Hattig, S. Hofener, and W. Klopper, Theor. Chem. Acc. 117, 587, 2007).
+
+None of these auxiliary basis sets was designed for the diffuse functions of
+``def2-tzvpd``.
+
+Source of def2-tzvpd
+--------------------
+
+Extracted from def2-TZVPD, revision 1 (data from Turbomole 7.3), in
+https://github.com/MolSSI-BSE/basis_set_exchange at commit
+4adaf1372c7101620ca1a9f3130be9ae97fb8f30. Files under basis_set_exchange/data:
+
+  def2-TZVPD.1.table.json
+  ahlrichs/def2-TZVP.1.element.json
+  ahlrichs/def2-TZVPD.1.element.json
+  ahlrichs/TZV/def2-TZVP-base.1.json
+  ahlrichs/TZV/def2-TZVP-add.1.json
+  ahlrichs/TZV/def2-TZVPD-add.1.json
+
+Changes made by mlx-atomistic: kept elements 1 through 36, sorted the shells of
+each element by angular momentum, and set the contraction coefficient of every
+shell with a single primitive to one. Normalization removes the size of that
+coefficient, so the change can only reverse the sign of an orbital. No exponent
+and no other coefficient was changed.
 
 Basis Set Exchange Provenance and License
 -----------------------------------------
@@ -53,6 +80,9 @@ BSD 3-Clause License
 
 Copyright (c) 2017-2025 The Molecular Sciences Software Institute (MolSSI)
 All rights reserved.
+
+The revision that supplies def2-tzvpd states the same terms under this notice:
+Copyright (c) 2020 The Molecular Sciences Software Institute, Virginia Tech
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
