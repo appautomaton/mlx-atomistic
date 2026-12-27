@@ -7,9 +7,10 @@ Most entries come from the external reference environment:
 
     python3 scripts/run_ref.py scripts/generate_qc_basis_bundle.py
 
-def2-TZVPD comes from one pinned revision of the Basis Set Exchange. Download the six
-small files listed in ``_BSE_FILES`` from ``_BSE_SOURCE`` and keep their relative paths.
-This command checks their digests and does not need the reference environment:
+def2-TZVPD and its correlation fitting basis come from one pinned revision of the Basis
+Set Exchange. Download the small files listed in ``_BSE_FILES`` from ``_BSE_SOURCE`` and
+keep their relative paths. This command checks their digests and does not need the
+reference environment. It rebuilds each basis whose table file is in the directory:
 
     python3 scripts/generate_qc_basis_bundle.py --bse-data DIRECTORY
 
@@ -22,6 +23,7 @@ import argparse
 import gzip
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,10 +44,14 @@ _BSE_SOURCE = (
     "https://raw.githubusercontent.com/MolSSI-BSE/basis_set_exchange/"
     "4adaf1372c7101620ca1a9f3130be9ae97fb8f30/basis_set_exchange/data/"
 )
-_BSE_TABLE = "def2-TZVPD.1.table.json"
-# Every file that defines def2-TZVPD for H through Kr, with its SHA-256 digest.
+# The table file of each basis names every other file that it needs.
+_BSE_TABLES: tuple[tuple[str, str, str], ...] = (
+    ("def2-tzvpd", "orbital", "def2-TZVPD.1.table.json"),
+    ("def2-tzvpd-ri", "rifit", "def2-TZVPD-RIFIT.1.table.json"),
+)
+# Every file that defines these bases for H through Kr, with its SHA-256 digest.
 _BSE_FILES: dict[str, str] = {
-    _BSE_TABLE: "4fe02a652773ead2e1dcf9422dda1f387c363353d591a58d6381871b9cd92902",
+    "def2-TZVPD.1.table.json": ("4fe02a652773ead2e1dcf9422dda1f387c363353d591a58d6381871b9cd92902"),
     "ahlrichs/def2-TZVP.1.element.json": (
         "90d2cbf2e75970ba1513d7cc94694c444b822660b49168fe853db3485f03b021"
     ),
@@ -60,6 +66,21 @@ _BSE_FILES: dict[str, str] = {
     ),
     "ahlrichs/TZV/def2-TZVPD-add.1.json": (
         "a48f9770480b85477046887be1a99fdffc95eaf5161dd838b6805ba7a4288216"
+    ),
+    "def2-TZVPD-RIFIT.1.table.json": (
+        "07680f13cc175614c66f60a70d3f834bd426d9462c586d39bc3dcf82f1381029"
+    ),
+    "ahlrichs_fit/def2-TZVP-RIFIT.1.element.json": (
+        "fb7bafc8f3d30475d79809259f753d1ef353455ac68df79096d6b97bb55ab390"
+    ),
+    "ahlrichs_fit/def2-TZVPD-RIFIT.1.element.json": (
+        "12164515eb22c01bcad46243cb6f4e295a096c1f2948a25123459a611fdc8a1f"
+    ),
+    "ahlrichs_fit/def2-TZVP-RIFIT.1.json": (
+        "1a4f3bb12a4c284aa88adcc668621e2ca0f582c177059c44eea7ea13d51ff55d"
+    ),
+    "ahlrichs_fit/def2-TZVPD-RIFIT-add.1.json": (
+        "2f633b31594e2d3af8e5b86154149bd2a7dea78899fa1258bad6f9cdf7da6361"
     ),
 }
 
@@ -85,22 +106,43 @@ def _encode_bse_shell(shell: dict[str, list]) -> list[object]:
     return [ang, [[float(exponent), float(weight)] for exponent, weight in pairs]]
 
 
-def _bse_bases(directory: Path) -> dict[str, dict[str, object]]:
-    """Build def2-TZVPD with its shells sorted by angular momentum on each element."""
-    sources = {path: _read_bse_file(directory, path) for path in _BSE_FILES}
+def _bse_elements(directory: Path, table: str) -> dict[str, list[list[object]]]:
+    """Follow one table file and sort the shells of each element by angular momentum."""
+
+    @cache
+    def read(path: str) -> dict[str, dict]:
+        return _read_bse_file(directory, path)["elements"]
+
     elements: dict[str, list[list[object]]] = {}
     for z in map(str, range(1, 37)):
-        element_file = sources[_BSE_TABLE]["elements"][z]
+        element_file = read(table)[z]
         shells = []
-        for path in sources[element_file]["elements"][z]["components"]:
-            component = sources[path]["elements"][z]
+        for path in read(element_file)[z]["components"]:
+            component = read(path)[z]
             if component.keys() != {"references", "electron_shells"}:
                 msg = f"unsupported data for Z={z} in {path}: {sorted(component)}"
                 raise RuntimeError(msg)
             shells.extend(map(_encode_bse_shell, component["electron_shells"]))
         # The sort is stable, so shells of equal angular momentum keep the source order.
         elements[z] = sorted(shells, key=lambda shell: shell[0])
-    return {"def2-tzvpd": {"role": "orbital", "default_spherical": True, "elements": elements}}
+    return elements
+
+
+def _bse_bases(directory: Path) -> dict[str, dict[str, object]]:
+    """Build every basis whose table file is in the directory."""
+    bases = {
+        name: {
+            "role": role,
+            "default_spherical": True,
+            "elements": _bse_elements(directory, table),
+        }
+        for name, role, table in _BSE_TABLES
+        if (directory / table).is_file()
+    }
+    if not bases:
+        msg = f"{directory} has none of {[table for *_, table in _BSE_TABLES]}"
+        raise RuntimeError(msg)
+    return bases
 
 
 def _extract_elements(basis_name: str) -> dict[str, list[list[object]]]:
@@ -152,7 +194,7 @@ def main() -> None:
         "--bse-data",
         type=Path,
         metavar="DIRECTORY",
-        help="rebuild def2-TZVPD from these Basis Set Exchange files, not the other entries",
+        help="rebuild the def2-TZVPD bases from these Basis Set Exchange files, not other entries",
     )
     directory = parser.parse_args().bse_data
     rebuilt = _reference_bases() if directory is None else _bse_bases(directory)

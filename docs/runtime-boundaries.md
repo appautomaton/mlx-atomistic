@@ -182,9 +182,25 @@ That energy is 3.6 mHa above the
 `def2-tzvp` the difference is 16.3 mHa. A
 [test](../tests/test_qc_diffuse_basis.py) keeps both comparisons.
 
-Always pass `aux_basis`. None of the bundled auxiliary sets was designed for
-these diffuse functions, so the package sets no default and stops if you
-leave it out. The RI-MP2 auxiliary sets have not been tested with them.
+Always pass `aux_basis`. The package sets no default for `def2-tzvpd` and
+stops if you leave it out, because no bundled set was designed to fit these
+functions in the Hartree–Fock step. The correlation step of MP2 has a
+[matching set](https://doi.org/10.1039/C4CP04286G). Name one set for each step.
+
+```python
+result = qc.run_ri_mp2(
+    fluoride, "def2-tzvpd",
+    aux_basis="def2-tzvp-jkfit",    # Hartree–Fock step
+    aux_basis_mp2="def2-tzvpd-ri",  # correlation step
+)
+```
+
+Without `aux_basis_mp2`, MP2 fits both steps with `aux_basis`. A separate test
+on the hydride ion keeps the same JKFIT-fitted Hartree–Fock orbitals and changes
+only the correlation step. The matching set then comes within 0.005 mHa of the
+unfitted correlation energy, and `def2-tzvp-ri` misses it by 1.8 mHa. Check the
+fitting error of your own energy differences, because one ion does not bound it.
+
 Diffuse functions on neighboring atoms overlap strongly. For one water dimer
 the condition number of the overlap matrix rises from about 930 to 16,600.
 That is harmless in float64, but it grows with the size of the molecule.

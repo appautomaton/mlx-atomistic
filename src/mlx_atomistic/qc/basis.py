@@ -31,6 +31,7 @@ _CANONICAL_BASES: tuple[str, ...] = (
     "def2-tzvp-jkfit",
     "def2-tzvp-ri",
     "def2-tzvpd",
+    "def2-tzvpd-ri",
     "sto-3g",
 )
 
@@ -49,6 +50,8 @@ _BASIS_ALIASES: dict[str, str] = {
     "def2svprifit": "def2-svp-ri",
     "def2tzvpri": "def2-tzvp-ri",
     "def2tzvprifit": "def2-tzvp-ri",
+    "def2tzvpdri": "def2-tzvpd-ri",
+    "def2tzvpdrifit": "def2-tzvpd-ri",
 }
 
 _DEFAULT_AUX_MAP: dict[str, dict[str, str]] = {
@@ -56,7 +59,7 @@ _DEFAULT_AUX_MAP: dict[str, dict[str, str]] = {
     "6-31g*": {"jkfit": "def2-svp-jkfit", "rifit": "def2-svp-ri"},
     "def2-svp": {"jkfit": "def2-svp-jkfit", "rifit": "def2-svp-ri"},
     "def2-tzvp": {"jkfit": "def2-tzvp-jkfit", "rifit": "def2-tzvp-ri"},
-    # No bundled auxiliary basis was designed for these diffuse functions, so the caller chooses.
+    # Only the correlation step has a matching basis, so the caller names both.
     "def2-tzvpd": {},
 }
 
@@ -388,9 +391,10 @@ def default_aux_basis(
 ) -> str:
     """Return the default bundled auxiliary basis for an orbital basis set.
 
-    ``"def2-tzvpd"`` has no default, because no bundled auxiliary basis was
-    designed for its diffuse functions. Pass an auxiliary basis explicitly to
-    the calculation, for example ``"def2-tzvp-jkfit"`` for SCF.
+    ``"def2-tzvpd"`` has no default. Pass an auxiliary basis explicitly to the
+    calculation, for example ``"def2-tzvp-jkfit"`` for SCF. That basis was not
+    designed for the diffuse functions. For the correlation step of MP2,
+    ``"def2-tzvpd-ri"`` was.
 
     Args:
         orbital_basis: Orbital basis name or alias (for example ``"def2-svp"``,
@@ -434,7 +438,8 @@ def load_basis(
     ``spherical=True`` or ``spherical=False`` to override the default.
 
     ``def2-tzvpd`` is ``def2-tzvp`` with diffuse functions added for every
-    element except Ca. See `default_aux_basis` for its auxiliary basis.
+    element except Ca. ``def2-tzvpd-ri`` extends ``def2-tzvp-ri`` in the same
+    way for MP2. See `default_aux_basis` for the choice of auxiliary basis.
 
     Args:
         system: Target `MolecularSystem` with elements in ``Z = 1..36``.
