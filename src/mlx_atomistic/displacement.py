@@ -22,6 +22,7 @@ from mlx_atomistic._species_transport import (
     fit_workspace_bytes,
     inspect_species,
     read_species,
+    resolve_drift_correction,
     species_workspace_bytes,
 )
 from mlx_atomistic.core import Cell
@@ -79,6 +80,13 @@ class CollectiveChargeDisplacement:
         cell_volume: Volume of the fixed ``cell`` in the input length unit cubed,
             or ``None`` when no cell was given. It has to be converted with the
             other values when a record is converted to other units.
+        drift_correction: Kind of the subtracted mean motion and number of
+            particles in the reference group (``"none"``,
+            ``"mean of N particles"``, or ``"weighted mean of N particles"``),
+            or ``None`` when provenance is not recorded. Preserves the
+            distinction between a known absence of subtraction (``"none"``) and
+            missing provenance (``None``). An equal count cannot verify equal
+            reference particles or weights.
     """
 
     lag_times: np.ndarray
@@ -90,6 +98,7 @@ class CollectiveChargeDisplacement:
     largest_step: float
     species: SpeciesChargeDisplacement | None = None
     cell_volume: float | None = None
+    drift_correction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -729,7 +738,8 @@ def collective_charge_mean_squared_displacement(
         Lag times, origin counts, total, self, and cross collective charge
         mean squared displacements, net charge of the selection, the largest
         adjacent-frame step across all tracked particles, the parts of each
-        species if ``species`` was given, and the volume of ``cell``.
+        species if ``species`` was given, the volume of ``cell``, and the
+        recorded ``drift_correction`` description.
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
@@ -855,6 +865,7 @@ def collective_charge_mean_squared_displacement(
             # The search vectors span a cell of the same lattice, so the volume is the same.
             first, second, third = setup.matrix
             cell_volume = abs(float(first @ np.cross(second, third)))
+    drift_correction = _drift_correction(setup)
     return CollectiveChargeDisplacement(
         lag_times=setup.lag_times,
         origin_counts=origin_counts,
@@ -866,9 +877,10 @@ def collective_charge_mean_squared_displacement(
         species=(
             None
             if parts is None
-            else parts.average(origin_counts, setup.zero_slot, _drift_correction(setup))
+            else parts.average(origin_counts, setup.zero_slot, drift_correction)
         ),
         cell_volume=cell_volume,
+        drift_correction=drift_correction,
     )
 
 
@@ -1156,10 +1168,16 @@ def fit_collective_conductivity_window(
     conversion. All of them must have the same species, populations, and charges, and
     the parts must add up to the total. A partial current depends on the reference
     frame even if the total charge is zero, so ``reference_frame`` is then required.
-    Recorded drift corrections that differ between replicas are refused. The record
-    holds only the kind of mean and the size of the reference group. The caller is
-    responsible for using corresponding groups and weights in all replicas, and for
-    the frame of replicas without a record.
+
+    Recorded ``drift_correction`` descriptions are checked across all replicas,
+    with or without species, including older species-only records and contradictory
+    aggregate and species descriptions on one record. Missing provenance
+    (``None``) never hides two conflicting known corrections. Setting one
+    ``reference_frame`` text label cannot establish a common physical frame, and
+    an equal reference particle count cannot verify equal reference particles or
+    weights. The caller remains responsible for using corresponding reference
+    particles and weights across replicas, and for the frame of legacy records
+    without a recorded ``drift_correction``.
 
     The fit rejects a recorded ``cell_volume`` that differs from ``volume_angstrom3``.
     It does not compare cell shape or composition, and it rescales nothing. Fit each
@@ -1211,10 +1229,12 @@ def fit_collective_conductivity_window(
             incompatible, ``time_window`` selects fewer than 4 distinct times,
             ``volume_angstrom3``, a recorded volume or ``temperature_k`` is not
             finite and positive, a recorded volume differs from
-            ``volume_angstrom3``, ``reference_frame`` is empty or omitted for a charged
-            subgroup or for species, the species of the replicas do not match or do
-            not add up, ``weighting`` is not supported, the lag times span too
-            wide a range for it, or the fit overflows float64.
+            ``volume_angstrom3``, ``reference_frame`` is empty or omitted for a
+            charged subgroup or for species, recorded ``drift_correction``
+            descriptions conflict within a record or across replicas, the species
+            of the replicas do not match or do not add up, ``weighting`` is not
+            supported, the lag times span too wide a range for it, or the fit
+            overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -1241,6 +1261,7 @@ def fit_collective_conductivity_window(
         raise ValueError("volume_angstrom3 and temperature_k conversion overflowed float64")
 
     grid_len: int | None = None
+    drift_corrections: list[str | None] = []
     for idx, replica in enumerate(replicas):
         if not isinstance(replica, CollectiveChargeDisplacement):
             raise TypeError(f"replica {idx} must be a CollectiveChargeDisplacement")
@@ -1300,10 +1321,12 @@ def fit_collective_conductivity_window(
                 n_lags=grid_len,
                 net_charge=net_q_val,
             )
+        drift_corrections.append(
+            resolve_drift_correction(replica.drift_correction, replica.species, idx=idx)
+        )
 
     assert grid_len is not None
-    if replicas[0].species is not None:
-        check_common_frame([replica.species for replica in replicas])
+    check_common_frame(drift_corrections)
     # Single-replica sort/cast scratch, common grid, window basis, chunked checks, and outputs.
     workspace_bytes = (
         96 * grid_len

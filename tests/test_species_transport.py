@@ -90,6 +90,7 @@ def test_parts_equal_the_sum_over_all_pairs(as_mlx, reference, weights, correcti
     np.testing.assert_array_equal(parts.labels, [-3, 7])
     np.testing.assert_array_equal(parts.site_counts, [3, 2])
     np.testing.assert_allclose(parts.net_charges, [-1.75, 3.0], rtol=1e-15)
+    assert result.drift_correction == correction
     assert parts.drift_correction == correction
     products, own = _pair_sums(relative)
     tolerance = 1e-4 if as_mlx else 1e-10

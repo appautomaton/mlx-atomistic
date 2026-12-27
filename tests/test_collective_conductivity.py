@@ -961,3 +961,134 @@ def test_volume_check_covers_the_parts_of_the_species():
     for records in ([small, large], [large, small], [replace(large, cell_volume=None), large]):
         with pytest.raises(ValueError, match="was recorded in a cell of 1331"):
             _marker_fit(records, 1000.0, reference_frame="cell")
+
+
+def test_drift_correction_blocks_mixed_frame_fits_with_and_without_species(monkeypatch):
+    """Refuse conflicting recorded drift frames across aggregate and species records."""
+
+    import itertools
+
+    steps = np.arange(5.0)
+    frames = np.zeros((5, 3, 3), dtype=np.float64)
+    frames[:, 0, 0] = 3.0 * steps
+    frames[:, 1, 0] = 1.0 * steps
+    frames[:, 2, 0] = 2.0 * steps
+    lags = [1, 2, 3, 4]
+    fit_kwargs = {"time_window": (1.0, 4.0), "volume_angstrom3": 1000.0, "temperature_k": 300.0}
+
+    def _run(*, drift_reference=None, drift_reference_weights=None, species=None):
+        return collective_charge_mean_squared_displacement(
+            frames,
+            charges=[1.0, -1.0],
+            frame_interval=1.0,
+            lags=lags,
+            cell=None,
+            particles=[0, 1],
+            drift_reference=drift_reference,
+            drift_reference_weights=drift_reference_weights,
+            species=species,
+        )
+
+    sub_plain = _run(drift_reference=[2])
+    raw_plain = _run(drift_reference=None)
+    wt_plain = _run(drift_reference=[2], drift_reference_weights=[10.0])
+    assert sub_plain.drift_correction == "mean of 1 particles"
+    assert raw_plain.drift_correction == "none"
+    assert wt_plain.drift_correction == "weighted mean of 1 particles"
+    np.testing.assert_allclose(
+        [
+            sub_plain.total_mean_squared[0],
+            sub_plain.self_mean_squared[0],
+            sub_plain.cross_mean_squared[0],
+        ],
+        [4.0, 2.0, 2.0],
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        [
+            raw_plain.total_mean_squared[0],
+            raw_plain.self_mean_squared[0],
+            raw_plain.cross_mean_squared[0],
+        ],
+        [4.0, 10.0, -6.0],
+        atol=1e-14,
+    )
+
+    # Consistent frames fit cleanly and preserve exact distinct/total ratios.
+    fit_sub = fit_collective_conductivity_window([sub_plain, sub_plain], **fit_kwargs)
+    fit_raw = fit_collective_conductivity_window([raw_plain, raw_plain], **fit_kwargs)
+    assert fit_sub.mean_distinct_conductivity == pytest.approx(
+        0.5 * fit_sub.mean_apparent_conductivity, rel=1e-12
+    )
+    assert fit_raw.mean_distinct_conductivity == pytest.approx(
+        -1.5 * fit_raw.mean_apparent_conductivity, rel=1e-12
+    )
+
+    # Legacy 7-argument positional records default to drift_correction=None and stay usable.
+    legacy = CollectiveChargeDisplacement(
+        sub_plain.lag_times,
+        sub_plain.origin_counts,
+        sub_plain.total_mean_squared,
+        sub_plain.self_mean_squared,
+        sub_plain.cross_mean_squared,
+        sub_plain.net_charge,
+        sub_plain.largest_step,
+    )
+    assert legacy.drift_correction is None
+    for ok_records in ([legacy], [legacy, sub_plain], [raw_plain, legacy]):
+        fit_collective_conductivity_window(ok_records, **fit_kwargs)
+
+    # Species records carry identical aggregate and species drift descriptions.
+    sub_sp = _run(drift_reference=[2], species=[0, 1])
+    raw_sp = _run(drift_reference=None, species=[0, 1])
+    assert sub_sp.drift_correction == sub_sp.species.drift_correction == "mean of 1 particles"
+    assert raw_sp.drift_correction == raw_sp.species.drift_correction == "none"
+    legacy_sp_unknown = replace(
+        sub_sp,
+        drift_correction=None,
+        species=replace(sub_sp.species, drift_correction=None),
+    )
+    legacy_sp_only = replace(sub_sp, drift_correction=None)
+    assert legacy_sp_only.drift_correction is None
+    assert legacy_sp_only.species.drift_correction == "mean of 1 particles"
+    fit_collective_conductivity_window(
+        [legacy_sp_only, sub_sp], reference_frame="site2", **fit_kwargs
+    )
+
+    # All conflicting combinations fail before _admission.admit (with or without reference_frame).
+    monkeypatch.setattr(
+        _admission, "admit", lambda **_: pytest.fail("admission ran after conflict")
+    )
+    for pair in ([sub_plain, raw_plain], [raw_plain, sub_plain], [sub_plain, wt_plain]):
+        with pytest.raises(ValueError, match="another reference frame"):
+            fit_collective_conductivity_window(pair, reference_frame="common", **fit_kwargs)
+        with pytest.raises(ValueError, match="another reference frame"):
+            fit_collective_conductivity_window(pair, **fit_kwargs)
+
+    # Missing provenance never hides two conflicting known frames in any order.
+    for order in itertools.permutations((legacy, sub_plain, raw_plain)):
+        with pytest.raises(ValueError, match="another reference frame"):
+            fit_collective_conductivity_window(list(order), reference_frame="common", **fit_kwargs)
+    for order in itertools.permutations((legacy_sp_unknown, sub_sp, raw_sp)):
+        with pytest.raises(ValueError, match="another reference frame"):
+            fit_collective_conductivity_window(list(order), reference_frame="common", **fit_kwargs)
+
+    # Older species-only metadata conflicts with a different known record in either order.
+    for pair in ([legacy_sp_only, raw_sp], [raw_sp, legacy_sp_only]):
+        with pytest.raises(ValueError, match="another reference frame"):
+            fit_collective_conductivity_window(pair, reference_frame="common", **fit_kwargs)
+
+    # Contradictory aggregate and species descriptions on one record are refused.
+    contradictory = replace(sub_sp, drift_correction="none")
+    with pytest.raises(ValueError, match="conflicting drift corrections"):
+        fit_collective_conductivity_window([contradictory], reference_frame="common", **fit_kwargs)
+
+    # Invalid drift_correction types or empty strings fail before admission.
+    with pytest.raises(TypeError, match="drift_correction must be a string or None"):
+        fit_collective_conductivity_window(
+            [replace(sub_plain, drift_correction=123)], **fit_kwargs  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="drift_correction must be a non-empty string"):
+        fit_collective_conductivity_window(
+            [replace(sub_plain, drift_correction="  ")], **fit_kwargs
+        )
