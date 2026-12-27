@@ -92,7 +92,9 @@ def summarize_scf(
         result: Result from RHF, UHF, ROHF, RKS or UKS.
         check_stability_with: Matching integrals for an explicit Hessian
             search on a converged HF result. Omit to read only diagnostics
-            already recorded by the solver.
+            already recorded by the solver. Kohn-Sham states also need their
+            molecule and basis, so call `analyze_rks_stability` or
+            `analyze_uks_stability` for them.
 
     Returns:
         A compact summary independent of the lifetime of the numerical arrays.
@@ -121,7 +123,8 @@ def summarize_scf(
         elif isinstance(result, UHFResult):
             measurements = (analyze_uhf_stability(result, check_stability_with),)
         else:
-            raise ValueError(f"orbital stability analysis is not available for {method}")
+            hint = f". Use analyze_{method}_stability" if method in ("rks", "uks") else ""
+            raise ValueError(f"orbital stability analysis is not available for {method}{hint}")
         check = "davidson"
         channels = tuple(
             (m.stability_channel, "no_instability_found" if m.status == "stable" else m.status)

@@ -2252,6 +2252,7 @@ def _build_uks_focks(
     b_scf: np.ndarray,
     b_lr: np.ndarray | None,
     *,
+    ao_cache: GridAOCache | None = None,
     density_floor: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build the float64 alpha and beta KS Fock matrices for occupied orbitals on CPU."""
@@ -2268,7 +2269,13 @@ def _build_uks_focks(
             fock -= spec.lr_exchange_beta * build_lr_exchange_matrix(b_lr, density)
     if spec.has_dft_xc:
         _, v_xc_a, v_xc_b, _ = build_vxc_matrix_uks(
-            basis, grid, densities[0], densities[1], spec, density_floor=density_floor
+            basis,
+            grid,
+            densities[0],
+            densities[1],
+            spec,
+            ao_cache=ao_cache,
+            density_floor=density_floor,
         )
         focks[0] += v_xc_a
         focks[1] += v_xc_b
