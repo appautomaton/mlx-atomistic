@@ -207,6 +207,10 @@ class _PeriodicCellController:
             scf_config=scf_config,
             xc_functional=xc_functional,
         )
+        if scf_config.spin is not None:
+            raise ValueError(
+                "periodic cell optimization does not support collinear spin calculations"
+            )
         if (checkpoint_to is None) != (checkpoint_step is None):
             raise ValueError("checkpoint_to and checkpoint_step must be supplied together")
         if checkpoint_step is not None and (

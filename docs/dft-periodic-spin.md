@@ -8,12 +8,12 @@ The solver provides collinear forces and fixed-density spin-resolved band
 energies through `run_periodic_spin_band_energies` for converged
 `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
 calculations with standard `Hpsi` precision on CPU or Metal. For GTH systems on
-CPU, `periodic_finite_difference_stress` also supports the `frozen_variational`
-response on converged `fixed_magnetization` fixed-occupation
-`ProductionSpinPBEExchangeCorrelation` states with standard `Hpsi` precision
-and unreduced k-point meshes, while analytic spin stress, reconverged spin
-stress, UPF and NLCC spin stress, smearing, cell optimization and GPU spin
-stress stay closed. Scalar
+CPU, `periodic_analytic_stress` and `periodic_finite_difference_stress` also
+support the `frozen_variational` response on converged `fixed_magnetization`
+fixed-occupation `ProductionSpinPBEExchangeCorrelation` states with standard
+`Hpsi` precision and unreduced k-point meshes, while reconverged spin stress,
+UPF and NLCC spin stress, smearing, cell optimization and GPU spin stress stay
+closed. Scalar
 norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction are also
 supported on CPU or Metal for `fixed_magnetization` fixed-occupation SCF
 (including same-process pause continuation via `pause_after_iteration` and

@@ -66,6 +66,9 @@ class _PeriodicFrozenEnergyResult:
     electron_count: float
     active_counts: tuple[int, ...]
     density: mx.array | None = field(default=None, repr=False, compare=False)
+    spin_densities: tuple[mx.array, mx.array] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _transported_basis_for_point(
@@ -462,6 +465,7 @@ def _evaluate_periodic_spin_frozen_energy(
         tuple[PeriodicKPointResult, ...],
     ],
     check_base_channel_densities: bool = False,
+    retain_densities: bool = False,
 ) -> _PeriodicFrozenEnergyResult:
     """Evaluate a fixed-moment collinear GTH spin state on a replacement cell."""
 
@@ -606,6 +610,8 @@ def _evaluate_periodic_spin_frozen_energy(
         active_counts = tuple(
             int(point.basis.active_count) for point in source.spin_channels[0].kpoints
         )
+        retained_total = total_density if retain_densities else None
+        retained_spin = (up_density, down_density) if retain_densities else None
         del (
             owned_up,
             owned_down,
@@ -637,5 +643,6 @@ def _evaluate_periodic_spin_frozen_energy(
         energy_by_term=terms,
         electron_count=electron_count,
         active_counts=active_counts,
-        density=None,
+        density=retained_total,
+        spin_densities=retained_spin,
     )

@@ -117,16 +117,12 @@ def _spin_density_gradients(
     return mx.real(mx.fft.ifftn(gradient_reciprocal, axes=(-3, -2, -1)))
 
 
-def _spin_pbe_energy_density(
-    spin_density: mx.array,
-    grid: RealSpaceGrid,
+def _spin_pbe_energy_density_from_gradients(
+    up: mx.array,
+    down: mx.array,
+    up_gradient: mx.array,
+    down_gradient: mx.array,
 ) -> mx.array:
-    up = spin_density[0]
-    down = spin_density[1]
-    gradients = _spin_density_gradients(spin_density, grid)
-    up_gradient = gradients[0]
-    down_gradient = gradients[1]
-
     exchange = 0.5 * (
         _pbe_exchange_energy_density(
             2.0 * up,
@@ -173,11 +169,38 @@ def _spin_pbe_energy_density(
     return exchange + density * (uniform_correlation + correlation_gradient)
 
 
+def _spin_pbe_energy_density(
+    spin_density: mx.array,
+    grid: RealSpaceGrid,
+) -> mx.array:
+    gradients = _spin_density_gradients(spin_density, grid)
+    return _spin_pbe_energy_density_from_gradients(
+        spin_density[0],
+        spin_density[1],
+        gradients[0],
+        gradients[1],
+    )
+
+
 @dataclass(frozen=True)
 class ProductionSpinPBEExchangeCorrelation:
     """Collinear spin-PBE with the PW92 uniform-gas baseline."""
 
     name: str = "spin-pbe-pw92-gga"
+
+    def _energy_density_from_gradients(
+        self,
+        up: mx.array,
+        down: mx.array,
+        up_gradient: mx.array,
+        down_gradient: mx.array,
+    ) -> mx.array:
+        return _spin_pbe_energy_density_from_gradients(
+            up,
+            down,
+            up_gradient,
+            down_gradient,
+        )
 
     def evaluate(
         self,

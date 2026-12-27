@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import pi, sqrt
 from typing import TYPE_CHECKING, NamedTuple
@@ -48,6 +49,10 @@ from mlx_atomistic.dft.periodic_upf import (
 from mlx_atomistic.dft.pseudopotentials import (
     PseudopotentialData,
     PseudopotentialFormat,
+)
+from mlx_atomistic.dft.spin_gga import (
+    _FLOAT32_SPIN_DENSITY_FLOOR,
+    ProductionSpinPBEExchangeCorrelation,
 )
 from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
@@ -99,13 +104,11 @@ class _EnergyTerms(NamedTuple):
 
 @dataclass(frozen=True)
 class _AnalyticKPoint:
-    """Frozen compact state and geometry-independent nonlocal metadata."""
+    """Frozen compact state metadata shared across spin channels at one k."""
 
     base_vectors: mx.array
-    coefficients: mx.array
-    occupations: mx.array
+    channel_states: tuple[tuple[mx.array, mx.array], ...]
     integration_weight: float
-    phases: tuple[mx.array, ...]
 
 
 @dataclass(frozen=True)
@@ -479,8 +482,100 @@ def _xc_energy_from_density_g(
     )
 
 
+def _spin_xc_energy(
+    functional: ExchangeCorrelationFunctional | ProductionSpinPBEExchangeCorrelation,
+    base_spin_densities: tuple[mx.array, mx.array],
+    volume_scale: mx.array,
+    vectors: mx.array,
+    volume: mx.array,
+    grid_size: int,
+) -> mx.array:
+    if type(functional) is not ProductionSpinPBEExchangeCorrelation:
+        raise ValueError(
+            "collinear spin analytic stress supports "
+            "ProductionSpinPBEExchangeCorrelation only"
+        )
+    up_scaled = _scale_real_by_inv_volume(base_spin_densities[0], volume_scale)
+    down_scaled = _scale_real_by_inv_volume(base_spin_densities[1], volume_scale)
+    # Apply the per-channel numerical floor after volume scaling and before
+    # strained-vector gradients to match ProductionSpinPBEExchangeCorrelation.evaluate.
+    up = mx.maximum(up_scaled, _FLOAT32_SPIN_DENSITY_FLOOR)
+    down = mx.maximum(down_scaled, _FLOAT32_SPIN_DENSITY_FLOOR)
+    spin_density = mx.stack((up, down), axis=0)
+    spin_g = mx.fft.fftn(spin_density, axes=(-3, -2, -1))
+    vectors_axis_first = mx.transpose(vectors, (3, 0, 1, 2))
+    gradients = mx.real(
+        mx.fft.ifftn(
+            1j * vectors_axis_first[None, ...] * spin_g[:, None, ...],
+            axes=(-3, -2, -1),
+        )
+    )
+    energy_density = functional._energy_density_from_gradients(
+        up,
+        down,
+        gradients[0],
+        gradients[1],
+    )
+    return _stable_scaled_real_sum(
+        energy_density,
+        volume,
+        factor=1.0 / float(grid_size),
+    )
+
+
+def _spin_analytic_stress_workspace_bytes(
+    system: PeriodicDFTSystem,
+    owned_up: Sequence[PeriodicKPointResult],
+    *,
+    band_count: int,
+) -> int:
+    """Estimate live arrays for fixed-spin GTH analytic stress differentiation."""
+
+    grid_size = int(system.grid.size)
+    owned_active_counts = tuple(int(point.basis.active_count) for point in owned_up)
+    owned_active_total = sum(owned_active_counts)
+    max_active = max(owned_active_counts)
+    chunk_lanes = min(_KPOINT_AD_CHUNK_SIZE, len(owned_active_counts))
+    n_ions = len(system.positions)
+    per_ion = _per_ion_pseudopotentials(system.pseudopotentials, n_ions)
+    species_count = len({_pseudopotential_fingerprint(pseudo) for pseudo in per_ion})
+    projector_rows = sum(
+        (2 * channel.angular_momentum + 1) * channel.projector_count
+        for pseudo in per_ion
+        for channel in pseudo.gth_channels
+    )
+    # Retained total/up/down densities, total FFT, reciprocal setup, and species phases.
+    graph_setup_bytes = (
+        (3 * 4 + 8 + 29 + 12 + species_count * 8) * grid_size
+        + owned_active_total * 12
+        + 2 * len(owned_active_counts) * band_count * 4
+    )
+    # Grid differentiation: strained reciprocal vectors, Parseval reductions, and spin-PBE AD.
+    reduction_bytes = 104 * grid_size if _is_cpu_device() else 144 * grid_size
+    grid_ad_bytes = reduction_bytes + (40 + 360) * grid_size
+    # One bounded k-point AD chunk: shared phases, shared GTH projectors, and overlaps.
+    chunk_phase_bytes = (
+        chunk_lanes * n_ions * max_active * 8 if projector_rows > 0 else 0
+    )
+    chunk_projector_bytes = (
+        chunk_lanes
+        * (
+            projector_rows * max_active * 16
+            + 2 * projector_rows * band_count * 16
+            + projector_rows * projector_rows * 4
+        )
+        if projector_rows > 0
+        else 0
+    )
+    chunk_kinetic_bytes = chunk_lanes * (
+        max_active * 32 + 2 * band_count * max_active * 16
+    )
+    kpoint_ad_bytes = chunk_phase_bytes + chunk_projector_bytes + chunk_kinetic_bytes
+    return graph_setup_bytes + max(grid_ad_bytes, kpoint_ad_bytes)
+
+
 def _nonlocal_gth_projectors(
-    point: _AnalyticKPoint,
+    phases: tuple[mx.array, ...],
     vectors: mx.array,
     q: mx.array,
     volume: mx.array,
@@ -521,7 +616,7 @@ def _nonlocal_gth_projectors(
                             (
                                 radial
                                 * harmonic
-                                * point.phases[ion_index]
+                                * phases[ion_index]
                                 * angular_phase
                             ).astype(mx.complex64)
                             for radial in radials
@@ -533,7 +628,7 @@ def _nonlocal_gth_projectors(
 
 
 def _nonlocal_upf_projectors(
-    point: _AnalyticKPoint,
+    phases: tuple[mx.array, ...],
     vectors: mx.array,
     q: mx.array,
     volume: mx.array,
@@ -557,7 +652,7 @@ def _nonlocal_upf_projectors(
     for ion_index, species_index in enumerate(ion_species_indices):
         radials = species_radials[species_index]
         blocks = species_upf_blocks[species_index]
-        phase = point.phases[ion_index]
+        phase = phases[ion_index]
         for l_value, indices, _matrix in blocks:
             radial_block = mx.stack([radials[index] for index in indices], axis=0)
             angular_phase = (-1j) ** l_value
@@ -605,66 +700,175 @@ class _PeriodicAnalyticStressGraph:
         self,
         system: PeriodicDFTSystem,
         result: PeriodicSCFResult,
-        xc_functional: ExchangeCorrelationFunctional,
+        xc_functional: ExchangeCorrelationFunctional | ProductionSpinPBEExchangeCorrelation,
         *,
         frozen_reference: _PeriodicFrozenEnergyResult | None = None,
+        spin_owned_by_channel: tuple[
+            tuple[PeriodicKPointResult, ...],
+            tuple[PeriodicKPointResult, ...],
+        ]
+        | None = None,
+        spin_occupied_band_counts: tuple[int, int] | None = None,
     ) -> None:
         self.functional = xc_functional
         self.base_volume = float(system.grid.volume)
         self.grid_size = int(system.grid.size)
-        self.has_nlcc = _validate_periodic_upf_nlcc_execution(
-            system.pseudopotentials,
-            spin=bool(result.spin_channels),
-            smearing=result.smearing_width_hartree,
-            xc_functional=xc_functional,
-            xc_functional_name=result._xc_functional_name,
-            require_xc_functional_name=True,
-            point_group_symmetry_reduced=result.point_group_symmetry_reduced,
-            allow_gpu=True,
-        )
-        self.pseudopotential_format = _periodic_pseudopotential_format(
-            system.pseudopotentials,
-            allow_nlcc=self.has_nlcc,
-        )
-        reduction_bytes = (
-            104 * self.grid_size if _is_cpu_device() else 144 * self.grid_size
-        )
-        if self.has_nlcc:
-            max_radial = max(
-                (
-                    pseudo.core_charge_grid.size
-                    for pseudo in system.pseudopotentials
-                    if pseudo.core_charge_grid is not None
-                ),
-                default=0,
-            )
+        self.is_spin = bool(result.spin_channels)
+        self.base_spin_densities: tuple[mx.array, mx.array] | None = None
+
+        if self.is_spin:
+            if mx.default_device().type != mx.DeviceType.cpu:
+                raise ValueError(
+                    "collinear spin analytic stress supports CPU execution only"
+                )
+            if any(
+                pseudo.format != PseudopotentialFormat.GTH
+                for pseudo in system.pseudopotentials
+            ):
+                raise ValueError(
+                    "collinear spin analytic stress supports GTH pseudopotentials only"
+                )
+            if type(xc_functional) is not ProductionSpinPBEExchangeCorrelation:
+                raise ValueError(
+                    "collinear spin analytic stress supports "
+                    "ProductionSpinPBEExchangeCorrelation only"
+                )
+            self.has_nlcc = False
+            self.pseudopotential_format = PseudopotentialFormat.GTH
+            if spin_owned_by_channel is None:
+                spin_owned_by_channel = (
+                    tuple(
+                        point
+                        for point in result.spin_channels[0].kpoints
+                        if not point.eigen.is_time_reversal_view
+                    ),
+                    tuple(
+                        point
+                        for point in result.spin_channels[1].kpoints
+                        if not point.eigen.is_time_reversal_view
+                    ),
+                )
+            if spin_occupied_band_counts is None:
+                spin_occupied_band_counts = (
+                    int(round(result.spin_channels[0].electron_count)),
+                    int(round(result.spin_channels[1].electron_count)),
+                )
+            owned_up, owned_down = spin_owned_by_channel
+            if not owned_up or len(owned_up) != len(owned_down):
+                raise ValueError("analytic spin stress requires matching owned k-points")
+            first_state = owned_up[0].eigen._compact_coefficients
+            if not isinstance(first_state, _CompactLaneState):
+                raise ValueError("analytic stress requires retained compact orbitals")
             _admission.ensure_workspace(
-                384 * self.grid_size + 64 * 1024 * max_radial + reduction_bytes
+                _spin_analytic_stress_workspace_bytes(
+                    system,
+                    owned_up,
+                    band_count=first_state.vector_count,
+                )
             )
+            if frozen_reference is not None:
+                if (
+                    frozen_reference.density is None
+                    or frozen_reference.spin_densities is None
+                ):
+                    raise ValueError(
+                        "analytic spin stress requires retained zero-strain densities"
+                    )
+                self.base_density = frozen_reference.density
+                self.base_spin_densities = frozen_reference.spin_densities
+                self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
+            else:
+                channel_densities: list[mx.array] = []
+                for channel_owned, occ_count in zip(
+                    (owned_up, owned_down),
+                    spin_occupied_band_counts,
+                    strict=True,
+                ):
+                    if occ_count == 0:
+                        channel_densities.append(
+                            mx.zeros(system.grid.shape, dtype=mx.float32)
+                        )
+                        continue
+                    density_c = _density_from_kpoints(
+                        channel_owned,
+                        occupation=None,
+                    )
+                    count_c = _float64_grid_integral(density_c, system.grid.dv)
+                    if not np.isfinite(count_c) or count_c <= 0.0:
+                        raise ValueError(
+                            "analytic spin orbital density is non-finite or empty"
+                        )
+                    channel_densities.append(
+                        (density_c * (float(occ_count) / count_c)).astype(mx.float32)
+                    )
+                self.base_spin_densities = (
+                    channel_densities[0],
+                    channel_densities[1],
+                )
+                self.base_density = (
+                    channel_densities[0] + channel_densities[1]
+                ).astype(mx.float32)
+                self.ewald_energy = periodic_ewald_energy(
+                    system.charges,
+                    system.positions,
+                    system.grid.cell,
+                )
         else:
-            _admission.ensure_workspace(reduction_bytes)
-        # Only the zero-strain orbital density and Ewald scalar are constant.
-        # The graph still differentiates density scaling and reconstructs
-        # strain-dependent projectors. The Ewald derivative is analytic.
-        if frozen_reference is not None:
-            self.base_density = frozen_reference.density
-            self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
-        else:
-            density = _density_from_kpoints(
-                result.owned_kpoints,
-                occupation=2.0 if result.smearing_width_hartree is None else None,
+            self.has_nlcc = _validate_periodic_upf_nlcc_execution(
+                system.pseudopotentials,
+                spin=False,
+                smearing=result.smearing_width_hartree,
+                xc_functional=xc_functional,
+                xc_functional_name=result._xc_functional_name,
+                require_xc_functional_name=True,
+                point_group_symmetry_reduced=result.point_group_symmetry_reduced,
+                allow_gpu=True,
             )
-            density_count = _float64_grid_integral(density, system.grid.dv)
-            if not np.isfinite(density_count) or density_count <= 0.0:
-                raise ValueError("analytic stress orbital density is non-finite or empty")
-            self.base_density = (
-                density * (system.electron_count / density_count)
-            ).astype(mx.float32)
-            self.ewald_energy = periodic_ewald_energy(
-                system.charges,
-                system.positions,
-                system.grid.cell,
+            self.pseudopotential_format = _periodic_pseudopotential_format(
+                system.pseudopotentials,
+                allow_nlcc=self.has_nlcc,
             )
+            reduction_bytes = (
+                104 * self.grid_size if _is_cpu_device() else 144 * self.grid_size
+            )
+            if self.has_nlcc:
+                max_radial = max(
+                    (
+                        pseudo.core_charge_grid.size
+                        for pseudo in system.pseudopotentials
+                        if pseudo.core_charge_grid is not None
+                    ),
+                    default=0,
+                )
+                _admission.ensure_workspace(
+                    384 * self.grid_size + 64 * 1024 * max_radial + reduction_bytes
+                )
+            else:
+                _admission.ensure_workspace(reduction_bytes)
+            # Only the zero-strain orbital density and Ewald scalar are constant.
+            # The graph still differentiates density scaling and reconstructs
+            # strain-dependent projectors. The Ewald derivative is analytic.
+            if frozen_reference is not None:
+                self.base_density = frozen_reference.density
+                self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
+            else:
+                density = _density_from_kpoints(
+                    result.owned_kpoints,
+                    occupation=2.0 if result.smearing_width_hartree is None else None,
+                )
+                density_count = _float64_grid_integral(density, system.grid.dv)
+                if not np.isfinite(density_count) or density_count <= 0.0:
+                    raise ValueError(
+                        "analytic stress orbital density is non-finite or empty"
+                    )
+                self.base_density = (
+                    density * (system.electron_count / density_count)
+                ).astype(mx.float32)
+                self.ewald_energy = periodic_ewald_energy(
+                    system.charges,
+                    system.positions,
+                    system.grid.cell,
+                )
         self.base_density_g = mx.fft.fftn(self.base_density)
         mx.eval(self.base_density, self.base_density_g)
         reciprocal = ReciprocalGrid.from_real_space(system.grid)
@@ -681,6 +885,7 @@ class _PeriodicAnalyticStressGraph:
                 expected_format=PseudopotentialFormat.UPF,
             )
         positions = np.asarray(system.positions, dtype=np.float64)
+        self._positions = positions
         full_vectors = np.asarray(reciprocal.vectors, dtype=np.float64)
 
         species_index_by_fp: dict[str, int] = {}
@@ -707,34 +912,51 @@ class _PeriodicAnalyticStressGraph:
         )
         self.ion_species_indices = tuple(ion_species_indices)
 
-        points = []
-        max_k_q = 0.0
-        for point in result.owned_kpoints:
-            state = point.eigen._compact_coefficients
-            if not isinstance(state, _CompactLaneState):
-                raise ValueError("analytic stress requires retained compact orbitals")
-            active_vectors = point.basis.active_shifted_vectors
-            base_vectors = np.asarray(
-                active_vectors,
-                dtype=np.float64,
+        if self.is_spin:
+            assert spin_owned_by_channel is not None
+            assert spin_occupied_band_counts is not None
+            point_groups: tuple[tuple[PeriodicKPointResult, ...], ...] = tuple(
+                zip(spin_owned_by_channel[0], spin_owned_by_channel[1], strict=True)
             )
-            if base_vectors.size:
-                point_q = float(
-                    np.max(np.sqrt(np.sum(base_vectors**2, axis=1)))
+            channel_active = tuple(occ > 0 for occ in spin_occupied_band_counts)
+        else:
+            point_groups = tuple((point,) for point in result.owned_kpoints)
+            channel_active = (True,)
+
+        points: list[_AnalyticKPoint] = []
+        max_k_q = 0.0
+        for group in point_groups:
+            lead = group[0]
+            active_vectors = lead.basis.active_shifted_vectors
+            base_vectors_mx = (
+                active_vectors
+                if active_vectors.dtype == mx.float32
+                else active_vectors.astype(mx.float32)
+            )
+            if not self.is_spin and self.pseudopotential_format != PseudopotentialFormat.GTH:
+                base_vectors = np.asarray(base_vectors_mx, dtype=np.float64)
+                if base_vectors.size:
+                    point_q = float(
+                        np.max(np.sqrt(np.sum(base_vectors**2, axis=1)))
+                    )
+                    max_k_q = max(max_k_q, point_q)
+            channel_states: list[tuple[mx.array, mx.array]] = []
+            for ch_point, is_active in zip(group, channel_active, strict=True):
+                if not is_active:
+                    continue
+                state = ch_point.eigen._compact_coefficients
+                if not isinstance(state, _CompactLaneState):
+                    raise ValueError(
+                        "analytic stress requires retained compact orbitals"
+                    )
+                channel_states.append(
+                    (state.values, _occupations(ch_point, state.vector_count))
                 )
-                max_k_q = max(max_k_q, point_q)
             points.append(
                 _AnalyticKPoint(
-                    base_vectors=mx.array(active_vectors, dtype=mx.float32),
-                    coefficients=state.values,
-                    occupations=_occupations(point, state.vector_count),
-                    integration_weight=float(point.integration_weight),
-                    phases=tuple(
-                        mx.array(
-                            np.exp(-1j * (base_vectors @ center)).astype(np.complex64)
-                        )
-                        for center in positions
-                    ),
+                    base_vectors=base_vectors_mx,
+                    channel_states=tuple(channel_states),
+                    integration_weight=float(lead.integration_weight),
                 )
             )
         if not points:
@@ -775,6 +997,7 @@ class _PeriodicAnalyticStressGraph:
                 _upf_angular_blocks(pseudo)
                 for pseudo in self.species_pseudopotentials
             )
+        self._has_nonlocal = int(self.nonlocal_coupling.shape[0]) > 0
         self.entropy_correction = -(
             0.0
             if result.smearing_width_hartree is None
@@ -788,6 +1011,28 @@ class _PeriodicAnalyticStressGraph:
         if self.pseudopotential_format == PseudopotentialFormat.GTH:
             return _ENERGY_TERM_NAMES_GTH
         return _ENERGY_TERM_NAMES_UPF
+
+    def _chunk_phases(
+        self,
+        start: int,
+        stop: int,
+    ) -> tuple[tuple[mx.array, ...], ...]:
+        """Build per-ion structure phases for one bounded k-point chunk."""
+
+        if not self._has_nonlocal:
+            return ()
+        chunk: list[tuple[mx.array, ...]] = []
+        for point in self.points[start:stop]:
+            base_vectors = np.asarray(point.base_vectors, dtype=np.float64)
+            chunk.append(
+                tuple(
+                    mx.array(
+                        np.exp(-1j * (base_vectors @ center)).astype(np.complex64)
+                    )
+                    for center in self._positions
+                )
+            )
+        return tuple(chunk)
 
     def _strain_geometry(
         self,
@@ -804,26 +1049,39 @@ class _PeriodicAnalyticStressGraph:
         strain: mx.array,
         start: int,
         stop: int,
+        *,
+        chunk_phases: tuple[tuple[mx.array, ...], ...] | None = None,
     ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
         _volume_scale, volume, reciprocal_deformation = self._strain_geometry(strain)
         kinetic = mx.array(0.0, dtype=mx.float32)
         nonlocal_term = mx.array(0.0, dtype=mx.float32)
-        has_nonlocal = int(self.nonlocal_coupling.shape[0]) > 0
-        for point in self.points[start:stop]:
+        phases_list = (
+            self._chunk_phases(start, stop)
+            if self._has_nonlocal and chunk_phases is None
+            else chunk_phases
+        )
+        for offset, point in enumerate(self.points[start:stop]):
+            if not point.channel_states:
+                continue
             vectors = _apply_3x3(point.base_vectors, reciprocal_deformation)
             q2, q = _safe_norm(vectors)
-            probabilities = mx.abs(point.coefficients) ** 2
-            norms = mx.sum(probabilities, axis=1)
-            kinetic = kinetic + point.integration_weight * mx.sum(
-                point.occupations
-                * mx.sum(probabilities * (0.5 * q2)[None, :], axis=1)
-                / norms
-            )
-            if not has_nonlocal:
+            channel_norms: list[mx.array] = []
+            for coefficients, occupations in point.channel_states:
+                probabilities = mx.abs(coefficients) ** 2
+                norms = mx.sum(probabilities, axis=1)
+                channel_norms.append(norms)
+                kinetic = kinetic + point.integration_weight * mx.sum(
+                    occupations
+                    * mx.sum(probabilities * (0.5 * q2)[None, :], axis=1)
+                    / norms
+                )
+            if not self._has_nonlocal:
                 continue
+            assert phases_list is not None
+            phases = phases_list[offset]
             if self.pseudopotential_format == PseudopotentialFormat.GTH:
                 beta = _nonlocal_gth_projectors(
-                    point,
+                    phases,
                     vectors,
                     q,
                     volume,
@@ -831,7 +1089,7 @@ class _PeriodicAnalyticStressGraph:
                 )
             else:
                 beta = _nonlocal_upf_projectors(
-                    point,
+                    phases,
                     vectors,
                     q,
                     volume,
@@ -839,15 +1097,20 @@ class _PeriodicAnalyticStressGraph:
                     species_upf_tables=self.species_upf_tables,
                     species_upf_blocks=self.species_upf_blocks,
                 )
-            overlaps = _compensated_projector_overlaps(
-                beta,
-                point.coefficients,
-            )
-            mixed = mx.matmul(self.nonlocal_coupling, overlaps)
-            expectations = mx.real(mx.sum(mx.conjugate(overlaps) * mixed, axis=0))
-            nonlocal_term = nonlocal_term + point.integration_weight * mx.sum(
-                point.occupations * expectations / norms
-            )
+            for (coefficients, occupations), norms in zip(
+                point.channel_states,
+                channel_norms,
+                strict=True,
+            ):
+                overlaps = _compensated_projector_overlaps(
+                    beta,
+                    coefficients,
+                )
+                mixed = mx.matmul(self.nonlocal_coupling, overlaps)
+                expectations = mx.real(mx.sum(mx.conjugate(overlaps) * mixed, axis=0))
+                nonlocal_term = nonlocal_term + point.integration_weight * mx.sum(
+                    occupations * expectations / norms
+                )
         return kinetic + nonlocal_term, (kinetic, nonlocal_term)
 
     def _grid_terms(
@@ -893,40 +1156,51 @@ class _PeriodicAnalyticStressGraph:
             volume_scale,
             self.grid_size,
         )
-        if self.has_nlcc:
-            ref_volume = mx.array(self.base_volume, dtype=mx.float32)
-            core_coeff = mx.zeros(g2.shape, dtype=mx.complex64)
-            for table, phase in zip(
-                self.species_upf_tables,
-                self.species_phases,
-                strict=True,
-            ):
-                if table.has_core:
-                    core_coeff = (
-                        core_coeff + table.evaluate_core_mx(g2, ref_volume) * phase
-                    )
-            core_density_ref = mx.real(
-                mx.fft.ifftn(core_coeff * float(self.grid_size))
-            )
-            xc_density = _scale_real_by_inv_volume(
-                self.base_density + core_density_ref,
+        if self.is_spin:
+            assert self.base_spin_densities is not None
+            xc = _spin_xc_energy(
+                self.functional,
+                self.base_spin_densities,
                 volume_scale,
+                reciprocal_vectors,
+                volume,
+                self.grid_size,
             )
-            xc_density_g = mx.fft.fftn(xc_density)
         else:
-            xc_density = _scale_real_by_inv_volume(self.base_density, volume_scale)
-            xc_density_g = _scale_complex_by_inv_volume(
-                self.base_density_g,
-                volume_scale,
+            if self.has_nlcc:
+                ref_volume = mx.array(self.base_volume, dtype=mx.float32)
+                core_coeff = mx.zeros(g2.shape, dtype=mx.complex64)
+                for table, phase in zip(
+                    self.species_upf_tables,
+                    self.species_phases,
+                    strict=True,
+                ):
+                    if table.has_core:
+                        core_coeff = (
+                            core_coeff + table.evaluate_core_mx(g2, ref_volume) * phase
+                        )
+                core_density_ref = mx.real(
+                    mx.fft.ifftn(core_coeff * float(self.grid_size))
+                )
+                xc_density = _scale_real_by_inv_volume(
+                    self.base_density + core_density_ref,
+                    volume_scale,
+                )
+                xc_density_g = mx.fft.fftn(xc_density)
+            else:
+                xc_density = _scale_real_by_inv_volume(self.base_density, volume_scale)
+                xc_density_g = _scale_complex_by_inv_volume(
+                    self.base_density_g,
+                    volume_scale,
+                )
+            xc = _xc_energy_from_density_g(
+                self.functional,
+                xc_density,
+                xc_density_g,
+                reciprocal_vectors,
+                volume,
+                self.grid_size,
             )
-        xc = _xc_energy_from_density_g(
-            self.functional,
-            xc_density,
-            xc_density_g,
-            reciprocal_vectors,
-            volume,
-            self.grid_size,
-        )
         return local_term + hartree + xc, (local_term, hartree, xc)
 
     def energy_terms(self, strain: mx.array) -> _EnergyTerms:
@@ -957,15 +1231,26 @@ def _evaluate_periodic_analytic_stress(
     system: PeriodicDFTSystem,
     result: PeriodicSCFResult,
     *,
-    xc_functional: ExchangeCorrelationFunctional,
+    xc_functional: ExchangeCorrelationFunctional | ProductionSpinPBEExchangeCorrelation,
     mode: str,
     variational_energy_tolerance: float,
     frozen_reference: _PeriodicFrozenEnergyResult,
+    spin_owned_by_channel: tuple[
+        tuple[PeriodicKPointResult, ...],
+        tuple[PeriodicKPointResult, ...],
+    ]
+    | None = None,
+    spin_occupied_band_counts: tuple[int, int] | None = None,
 ) -> _PeriodicAnalyticStressEvaluation:
     """Differentiate one converged fixed-topology periodic free energy."""
 
     graph = _PeriodicAnalyticStressGraph(
-        system, result, xc_functional, frozen_reference=frozen_reference
+        system,
+        result,
+        xc_functional,
+        frozen_reference=frozen_reference,
+        spin_owned_by_channel=spin_owned_by_channel,
+        spin_occupied_band_counts=spin_occupied_band_counts,
     )
     zero = mx.zeros((3, 3), dtype=mx.float32)
 
@@ -979,10 +1264,17 @@ def _evaluate_periodic_analytic_stress(
     nonlocal_total = 0.0
     for start in range(0, len(graph.points), _KPOINT_AD_CHUNK_SIZE):
         stop = min(len(graph.points), start + _KPOINT_AD_CHUNK_SIZE)
+        chunk_phases = graph._chunk_phases(start, stop) if graph._has_nonlocal else None
         (chunk_total, (chunk_kinetic, chunk_nonlocal)), chunk_grad = mx.value_and_grad(
-            lambda strain, s=start, e=stop: graph._kpoint_chunk_terms(strain, s, e)
+            lambda strain, s=start, e=stop, cp=chunk_phases: graph._kpoint_chunk_terms(
+                strain,
+                s,
+                e,
+                chunk_phases=cp,
+            )
         )(zero)
         mx.eval(chunk_total, chunk_kinetic, chunk_nonlocal, chunk_grad)
+        del chunk_phases
         kinetic_total += float(chunk_kinetic)
         nonlocal_total += float(chunk_nonlocal)
         derivative = derivative + np.asarray(chunk_grad, dtype=np.float64)
