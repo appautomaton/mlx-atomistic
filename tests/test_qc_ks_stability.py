@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import replace
 
 import numpy as np
@@ -23,6 +24,7 @@ from mlx_atomistic.qc import (
     analyze_uhf_stability,
     analyze_uks_stability,
     build_molecular_grid,
+    build_ri_b_lr_tensor,
     build_ri_integrals,
     build_vxc_matrix,
     build_vxc_matrix_uks,
@@ -43,14 +45,19 @@ _WATER = (["O", "H", "H"], [[0.0, 0.0, 0.0], [0.0, -1.43, 1.107], [0.0, 1.43, 1.
 class _Case:
     """One molecule with its basis, integrals and a small custom grid."""
 
-    def __init__(self, elements, positions, basis="sto-3g", *, spin=0, charge=0, field=None):
+    def __init__(
+        self, elements, positions, basis="sto-3g", *, aux_basis="def2-svp-jkfit",
+        spin=0, charge=0, field=None,
+    ):
         self.system = MolecularSystem.from_positions(
             elements, positions, charge=charge, spin=spin, unit="bohr"
         )
         self.basis = load_basis(self.system, basis)
+        self.aux_basis = load_basis(self.system, aux_basis)
         self.integrals = build_ri_integrals(
-            self.system, self.basis, aux_basis="def2-svp-jkfit", point_charges=field
+            self.system, self.basis, aux_basis=self.aux_basis, point_charges=field
         )
+        self._long_range_factors = {}
         self.grid = build_molecular_grid(
             self.system, level="coarse", n_radial=20, angular_degree=11
         )
@@ -58,13 +65,27 @@ class _Case:
     def inputs(self):
         return {"system": self.system, "basis": self.basis}
 
+    def long_range_factor(self, functional):
+        """Return the factor of the long-range exchange, or ``None`` for other functionals."""
+
+        omega = resolve_functional(functional).range_sep_omega_bohr_inv
+        if omega == 0.0:
+            return None
+        if omega not in self._long_range_factors:
+            self._long_range_factors[omega] = build_ri_b_lr_tensor(
+                self.basis, self.aux_basis, omega
+            )
+        return self._long_range_factors[omega]
+
     def rks(self, functional, **kwargs):
+        kwargs.setdefault("b_tensor_lr", self.long_range_factor(functional))
         config = RKSConfig(functional=functional, **_TIGHT)
         result = run_rks(self.integrals, self.basis, self.grid, config=config, **kwargs)
         assert result.converged
         return result
 
     def uks(self, functional, **kwargs):
+        kwargs.setdefault("b_tensor_lr", self.long_range_factor(functional))
         config = UKSConfig(functional=functional, **_TIGHT)
         result = run_uks(self.integrals, self.basis, self.grid, config=config, **kwargs)
         assert result.converged
@@ -84,9 +105,13 @@ class _Case:
         gamma = np.einsum("puv,uv->p", ints.b_tensor, total)
         energy = ints.nuclear_repulsion_energy + 0.5 * float(gamma @ gamma)
         energy += float(np.sum(total * (ints.kinetic + ints.nuclear)))
-        for c_occ in (c_a, c_b):
-            pairs = np.einsum("ui,puv,vj->pij", c_occ, ints.b_tensor, c_occ, optimize=True)
-            energy -= 0.5 * spec.hf_exchange_alpha * float(np.sum(pairs * pairs))
+        for weight, factor in (
+            (spec.hf_exchange_alpha, ints.b_tensor),
+            (spec.lr_exchange_beta, self.long_range_factor(spec)),
+        ):
+            for c_occ in (c_a, c_b) if weight else ():
+                pairs = np.einsum("ui,puv,vj->pij", c_occ, factor, c_occ, optimize=True)
+                energy -= 0.5 * weight * float(np.sum(pairs * pairs))
         if not spec.has_dft_xc:
             return energy
         if c_a is c_b:
@@ -132,7 +157,7 @@ def stretched_h2():
     return _Case(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]])
 
 
-@pytest.mark.parametrize("functional", ["lda", "pbe", "blyp", "b3lyp"])
+@pytest.mark.parametrize("functional", ["lda", "pbe", "blyp", "b3lyp", "cam-b3lyp"])
 def test_closed_shell_curvature_matches_rotated_energies(water, functional, monkeypatch):
     captured = _capture_operators(monkeypatch)
     state = water.rks(functional)
@@ -172,18 +197,19 @@ def test_closed_shell_curvature_matches_rotated_energies(water, functional, monk
     assert abs(np.subtract(*curvatures.values())) > 1e-2
 
 
-def test_closed_shell_curvature_includes_fixed_point_charges(monkeypatch):
+@pytest.mark.parametrize("functional", ["b3lyp", "cam-b3lyp"])
+def test_closed_shell_curvature_includes_fixed_point_charges(functional, monkeypatch):
     field = PointChargeField(np.array([[0.0, 0.0, -4.0]]), np.array([0.6]))
     case = _Case(*_WATER, field=field)
     captured = _capture_operators(monkeypatch)
-    state = case.rks("b3lyp")
+    state = case.rks(functional)
     analyze_rks_stability(state, case.integrals, **case.inputs())
     x_mat = np.random.default_rng(3).standard_normal((state.n_occ, state.n_mo - state.n_occ))
     x_mat /= np.linalg.norm(x_mat)
 
     def energy(angle):
         c_occ = _rotate(state.mo_coefficients, state.n_occ, x_mat, angle)
-        return case.energy("b3lyp", c_occ, c_occ)
+        return case.energy(functional, c_occ, c_occ)
 
     matvec, _ = captured["rks_internal_singlet"]
     assert 4.0 * float(x_mat.ravel() @ matvec(x_mat.ravel())) == pytest.approx(
@@ -191,7 +217,7 @@ def test_closed_shell_curvature_includes_fixed_point_charges(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("functional", ["lda", "pbe", "blyp", "b3lyp"])
+@pytest.mark.parametrize("functional", ["lda", "pbe", "blyp", "b3lyp", "cam-b3lyp"])
 @pytest.mark.parametrize("radical", ["NH2", "Li"])
 def test_open_shell_curvature_couples_both_spins(functional, radical, monkeypatch):
     case = (
@@ -200,7 +226,12 @@ def test_open_shell_curvature_couples_both_spins(functional, radical, monkeypatc
         else _Case(["Li"], [[0.0, 0.0, 0.0]], "def2-svp", spin=1)
     )
     captured = _capture_operators(monkeypatch)
-    state = case.uks(functional)
+    start = {}
+    if functional == "cam-b3lyp":
+        # Its default start for Li leads to the excited 2p configuration tested below.
+        other = case.uks("b3lyp")
+        start["initial_density"] = (other.density_matrix_alpha, other.density_matrix_beta)
+    state = case.uks(functional, **start)
     result = analyze_uks_stability(state, case.integrals, **case.inputs())
     assert (result.reference_kind, result.stability_channel) == ("uks", "uks_internal")
     matvec, _ = captured["uks_internal"]
@@ -227,6 +258,96 @@ def test_open_shell_curvature_couples_both_spins(functional, radical, monkeypatc
         )
 
 
+def test_long_range_exchange_responds_at_its_own_strength(water, monkeypatch):
+    """Rotate the highest occupied orbital of water toward the lowest virtual one."""
+
+    held = []
+    transform = ks_stability._spin_blocks
+
+    def record(*args):
+        held.append(transform(*args))
+        return held[-1]
+
+    monkeypatch.setattr(ks_stability, "_spin_blocks", record)
+    captured = _capture_operators(monkeypatch)
+    state = water.rks("cam-b3lyp")
+    analyze_rks_stability(state, water.integrals, **water.inputs())
+    assert state.total_energy == pytest.approx(-75.27981086248249, abs=1e-9)
+    (blocks,) = held
+    full, long_range = blocks.exchange
+    assert (full.weight, long_range.weight) == (0.19, 0.46)
+    # The two metrics keep different numbers of auxiliary functions.
+    assert full.b_ov is blocks.b_ov
+    for part, rank in ((full, 113), (long_range, 104)):
+        assert {part.b_ov.shape[0], part.b_oo.shape[0], part.b_vv.shape[0]} == {rank}
+
+    x_mat = np.zeros(blocks.shape)
+    x_mat[-1, 0] = 1.0
+
+    def frame(angle):
+        return _rotate(state.mo_coefficients, state.n_occ, x_mat, angle)
+
+    def paired(angle):
+        c_occ = frame(angle)
+        return water.energy("cam-b3lyp", c_occ, c_occ)
+
+    response = 4.0 * float(np.sum(x_mat * long_range.apply(x_mat)))
+    assert response > 1e-2
+    for channel, energy, expected in (
+        ("rks_internal_singlet", paired, 1.91240031),
+        (
+            "rks_to_uks_triplet",
+            lambda t: water.energy("cam-b3lyp", frame(t), frame(-t)),
+            1.33213181,
+        ),
+    ):
+        matvec, _ = captured[channel]
+        curvature = 4.0 * float(x_mat.ravel() @ matvec(x_mat.ravel()))
+        reference = _second_derivative(energy)
+        assert curvature == pytest.approx(expected, abs=_CURVATURE_TOL_HA)
+        assert curvature == pytest.approx(reference, abs=_CURVATURE_TOL_HA)
+        # Without the long-range response the same check fails by a wide margin.
+        assert abs(curvature + response - reference) > 1e4 * _CURVATURE_TOL_HA
+
+
+@pytest.mark.parametrize(("functional", "n_builds"), [("b3lyp", 0), ("cam-b3lyp", 1)])
+@pytest.mark.parametrize("spins", ["restricted", "unrestricted"])
+def test_one_long_range_factor_serves_a_whole_analysis(
+    water, functional, n_builds, spins, monkeypatch
+):
+    if spins == "restricted":
+        case, n_spins, analyze = water, 1, analyze_rks_stability
+        state = case.rks(functional)
+    else:
+        case, n_spins, analyze = _Case(*_WATER, spin=1, charge=1), 2, analyze_uks_stability
+        state = case.uks(functional)
+    built, transforms, alive = [], [], []
+    build = ks_stability.build_ri_b_lr_tensor
+    transform = ks_stability._transform_b_mo_block
+    solve = ks_stability._solve_stability_channel
+
+    def count_build(*args):
+        factor = build(*args)
+        built.append(weakref.ref(factor))
+        return factor
+
+    def count_transform(*args):
+        transforms.append(args[0].shape[0])
+        return transform(*args)
+
+    def check_release(*args, **kwargs):
+        alive.extend(ref() is not None for ref in built)
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(ks_stability, "build_ri_b_lr_tensor", count_build)
+    monkeypatch.setattr(ks_stability, "_transform_b_mo_block", count_transform)
+    monkeypatch.setattr(ks_stability, "_solve_stability_channel", check_release)
+    analyze(state, case.integrals, **case.inputs(), aux_basis=case.aux_basis)
+    assert len(built) == n_builds
+    assert len(transforms) == 3 * n_spins * (1 + n_builds)
+    assert not any(alive)
+
+
 def test_hartree_fock_limit_matches_the_existing_analysis(water):
     rhf = run_rhf(water.integrals, config=RHFConfig(**_TIGHT))
     expected = analyze_rhf_stability(rhf, water.integrals)
@@ -247,7 +368,7 @@ def test_hartree_fock_limit_matches_the_existing_analysis(water):
     )
 
 
-@pytest.mark.parametrize("functional", ["lda", "blyp", "b3lyp"])
+@pytest.mark.parametrize("functional", ["lda", "blyp", "b3lyp", "cam-b3lyp"])
 def test_stretched_h2_breaks_spin_symmetry(stretched_h2, functional):
     state = stretched_h2.rks(functional)
     results = analyze_rks_stability(state, stretched_h2.integrals, **stretched_h2.inputs())
@@ -325,9 +446,42 @@ def test_a_stationary_excited_configuration_is_internally_unstable():
     )
 
 
-def test_an_early_stop_is_inconclusive_and_needs_no_dense_hessian(monkeypatch):
+def test_a_converged_excited_lithium_atom_is_unstable():
+    """With CAM-B3LYP the valence electron stays in 2p, 2 eV above the 2s state."""
+
+    case = _Case(["Li"], [[0.0, 0.0, 0.0]], "def2-svp", spin=1)
+    model = case.uks("b3lyp")
+    c_a, c_b = model.mo_coefficients_alpha[:, [0, 2]], model.mo_coefficients_beta[:, :1]
+    excited = case.uks("cam-b3lyp", initial_density=(c_a @ c_a.T, c_b @ c_b.T))
+    ground = case.uks(
+        "cam-b3lyp", initial_density=(model.density_matrix_alpha, model.density_matrix_beta)
+    )
+    assert excited.total_energy > ground.total_energy + 0.05
+    stable = analyze_uks_stability(ground, case.integrals, **case.inputs())
+    assert stable.status == "stable" and stable.min_eigenvalue > 0.05
+
+    found = analyze_uks_stability(excited, case.integrals, **case.inputs())
+    assert found.converged and found.status == "unstable"
+    split = excited.n_alpha * (excited.n_mo - excited.n_alpha)
+    x_vec = found.unstable_rotation_vector.ravel()
+
+    def energy(angle):
+        return case.energy(
+            "cam-b3lyp",
+            _rotate(excited.mo_coefficients_alpha, 2, x_vec[:split].reshape(2, -1), angle),
+            _rotate(excited.mo_coefficients_beta, 1, x_vec[split:].reshape(1, -1), angle),
+        )
+
+    assert 2.0 * found.min_eigenvalue == pytest.approx(
+        _second_derivative(energy), abs=_CURVATURE_TOL_HA
+    )
+    assert energy(0.3) < excited.total_energy - 1e-3
+
+
+@pytest.mark.parametrize("functional", ["b3lyp", "cam-b3lyp"])
+def test_an_early_stop_is_inconclusive_and_needs_no_dense_hessian(functional, monkeypatch):
     case = _Case(*_WATER, basis="def2-svp")
-    state = case.rks("b3lyp")
+    state = case.rks(functional)
     n_dim = state.n_occ * (state.n_mo - state.n_occ)
     assert n_dim > 64
 
@@ -394,19 +548,90 @@ _EDITS = {
 }
 
 
-@pytest.mark.parametrize("edit", _EDITS)
-def test_an_unverified_reference_is_refused_before_any_large_array(water, edit, monkeypatch):
-    change, message = _EDITS[edit]
-    state = change(water.rks("b3lyp"))
+def _forbid_work(monkeypatch):
+    """Fail if an analysis requests memory or builds a large array."""
 
     def forbid(*_args, **_kwargs):
         raise AssertionError("allocated before the reference was verified")
 
-    monkeypatch.setattr(ks_stability, "prepare_grid_ao_cache", forbid)
-    monkeypatch.setattr(ks_stability, "_transform_b_mo_block", forbid)
+    for name in ("build_ri_b_lr_tensor", "prepare_grid_ao_cache", "_transform_b_mo_block"):
+        monkeypatch.setattr(ks_stability, name, forbid)
     monkeypatch.setattr(ks_stability._memory, "admit_mo_blocks", forbid)
+
+
+@pytest.mark.parametrize("edit", _EDITS)
+def test_an_unverified_reference_is_refused_before_any_large_array(water, edit, monkeypatch):
+    change, message = _EDITS[edit]
+    state = change(water.rks("b3lyp"))
+    _forbid_work(monkeypatch)
     with pytest.raises(ValueError, match=message):
         analyze_rks_stability(state, water.integrals, **water.inputs())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"range_sep_omega_bohr_inv": 0.34},
+        {"lr_exchange_beta": 0.45},
+        {"lr_exchange_beta": 0.0},
+        {"sr_b88_x_weight": 0.0},
+        {"hf_exchange_alpha": 0.2},
+        {"name": "my-functional"},
+    ],
+    ids=lambda changes: "-".join(changes),
+)
+def test_only_the_canonical_range_separated_model_is_accepted(water, changes, monkeypatch):
+    state = _with_functional(water.rks("cam-b3lyp"), **changes)
+    _forbid_work(monkeypatch)
+    with pytest.raises(ValueError, match="range-separated functional"):
+        analyze_rks_stability(state, water.integrals, **water.inputs())
+
+
+def test_the_auxiliary_basis_must_be_the_one_of_the_scf(water, monkeypatch):
+    case = _Case(*_WATER, aux_basis="def2-svp-ri")
+    state = case.rks("cam-b3lyp")
+    results = analyze_rks_stability(
+        state, case.integrals, **case.inputs(), aux_basis="def2-svp-ri"
+    )
+    assert [r.status for r in results.values()] == ["stable", "stable"]
+
+    unnamed = replace(water.basis, name="custom")
+    default, hybrid = water.rks("cam-b3lyp"), water.rks("b3lyp")
+    named = analyze_rks_stability(default, water.integrals, **water.inputs())
+    explicit = analyze_rks_stability(
+        default, water.integrals, system=water.system, basis=unnamed, aux_basis=water.aux_basis
+    )
+    for channel, result in named.items():
+        np.testing.assert_array_equal(
+            result.lowest_eigenvalues, explicit[channel].lowest_eigenvalues
+        )
+    # A global hybrid needs no auxiliary basis, so an unknown default does not matter.
+    analyze_rks_stability(hybrid, water.integrals, system=water.system, basis=unnamed)
+
+    _forbid_work(monkeypatch)
+    with pytest.raises(ValueError, match="the default auxiliary basis .* as aux_basis"):
+        analyze_rks_stability(state, case.integrals, **case.inputs())
+    with pytest.raises(ValueError, match="the given auxiliary basis .* as aux_basis"):
+        analyze_rks_stability(
+            default, water.integrals, **water.inputs(), aux_basis="def2-svp-ri"
+        )
+    with pytest.raises(ValueError, match="the given auxiliary basis"):
+        analyze_rks_stability(
+            hybrid, water.integrals, **water.inputs(), aux_basis="def2-svp-ri"
+        )
+    with pytest.raises(ValueError, match="pass aux_basis explicitly"):
+        analyze_rks_stability(default, water.integrals, system=water.system, basis=unnamed)
+
+
+def test_a_state_of_another_long_range_factor_is_refused(water):
+    other = build_ri_b_lr_tensor(water.basis, water.aux_basis, 0.32)
+    state = water.rks("cam-b3lyp", b_tensor_lr=other)
+    with pytest.raises(ValueError, match="max Fock residual"):
+        analyze_rks_stability(state, water.integrals, **water.inputs())
+    cation = _Case(*_WATER, spin=1, charge=1)
+    state = cation.uks("cam-b3lyp", b_tensor_lr=other)
+    with pytest.raises(ValueError, match="max Fock residual"):
+        analyze_uks_stability(state, cation.integrals, **cation.inputs())
 
 
 @pytest.mark.parametrize(
@@ -457,10 +682,40 @@ def test_a_refused_forecast_stops_before_the_factor_transforms(water, monkeypatc
     assert len(requested) == 1 and requested[0] > held
 
 
+def test_the_forecast_covers_both_exchange_factors(water, monkeypatch):
+    state = water.rks("cam-b3lyp")
+    requested, allowed = [], []
+
+    def grant(planned_bytes=0, *, additional_bytes=0, refresh=False):
+        requested.append(additional_bytes)
+        if len(requested) > len(allowed):
+            raise MemoryError("denied")
+
+    monkeypatch.setattr(_admission, "admit", grant)
+    monkeypatch.setattr(ks_stability, "prepare_grid_ao_cache", None)
+    monkeypatch.setattr(ks_stability, "_build_rks_fock", None)
+    # First the analysis as a whole is refused, then the construction of the factor.
+    for refused in (1, 2):
+        requested.clear()
+        with pytest.raises(MemoryError, match="denied"):
+            analyze_rks_stability(state, water.integrals, **water.inputs())
+        assert len(requested) == refused
+        allowed.append(True)
+    n_occ, n_virt, n_ao = state.n_occ, state.n_mo - state.n_occ, water.integrals.n_ao
+    per_aux = n_occ**2 + n_virt**2 + n_occ * n_virt
+    rank = water.long_range_factor("cam-b3lyp").shape[0]
+    assert requested[0] > 8 * (water.integrals.n_aux * per_aux + rank * (per_aux + n_ao**2))
+    assert requested[1] >= 8 * 3 * water.aux_basis.n_ao * n_ao**2
+
+
 def test_empty_rotation_spaces():
     helium = _Case(["He"], [[0.0, 0.0, 0.0]])
-    results = analyze_rks_stability(helium.rks("lda"), helium.integrals, **helium.inputs())
-    assert all(r.status == "stable" and r.min_eigenvalue == math.inf for r in results.values())
+    for functional in ("lda", "cam-b3lyp"):
+        state = helium.rks(functional)
+        results = analyze_rks_stability(state, helium.integrals, **helium.inputs())
+        assert all(
+            r.status == "stable" and r.min_eigenvalue == math.inf for r in results.values()
+        )
     hydrogen = _Case(["H"], [[0.0, 0.0, 0.0]], "def2-svp", spin=1)
     one_spin = analyze_uks_stability(
         hydrogen.uks("lda"), hydrogen.integrals, **hydrogen.inputs()
