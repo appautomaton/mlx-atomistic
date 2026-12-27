@@ -428,8 +428,8 @@ class Simulation:
             pressure_diagnostics: Must be ``False``. Steered NVT cannot measure pressure.
             wrap_positions: Wrap coordinates into the periodic cell when
                 ``True``. Without ``reference_indices`` the target is an absolute
-                position, so coordinates stay continuous instead. Defaults to
-                ``True``.
+                position, so only sampled frames are wrapped and the live state
+                stays continuous. Defaults to ``True``.
             compile_force_evaluator: Compile force evaluation when eligible.
                 Defaults to ``False``.
             unit_system: Optional `MDUnitSystem`. Defaults to ``None``.

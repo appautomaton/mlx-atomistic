@@ -315,8 +315,10 @@ def _pulled(shift, matrix=None, **kwargs):
     )
 
 
-def _run_pulled(arguments):
-    config = SimulationConfig(dt=2e-3, steps=500, sample_interval=50, diagnostic_interval=50)
+def _run_pulled(arguments, **settings):
+    config = SimulationConfig(
+        dt=2e-3, steps=500, sample_interval=50, diagnostic_interval=50, **settings
+    )
     return simulate_steered_nvt(k=50.0, config=config, **arguments)
 
 
@@ -338,6 +340,24 @@ def test_absolute_steering_does_the_same_work_across_a_cell_face(matrix):
     assert float(mx.max(crossing.constraint_max_error)) < 1e-4
 
 
+def test_absolute_steering_wraps_frames_but_not_the_state_to_continue_from():
+    wrapped = _run_pulled(_pulled(0.7))
+    continuous = _run_pulled(_pulled(0.7), wrap_positions=False)
+    # The integrated trajectory does not depend on how frames are reported.
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            getattr(wrapped.final_state, name), getattr(continuous.final_state, name)
+        )
+    np.testing.assert_array_equal(wrapped.sampled_work, continuous.sampled_work)
+    np.testing.assert_array_equal(wrapped.sampled_cv, continuous.sampled_cv)
+    assert np.asarray(wrapped.final_state.positions)[0, 0] > SIDE
+
+    frames, path = (np.asarray(run.sampled_positions) for run in (wrapped, continuous))
+    assert frames.min() >= 0.0 and frames.max() <= SIDE
+    np.testing.assert_array_equal(path[-1], continuous.final_state.positions)
+    np.testing.assert_allclose(frames - path, SIDE * np.round((frames - path) / SIDE), atol=2e-6)
+
+
 def test_relative_steering_still_wraps_and_uses_the_nearest_image():
     arguments = _pulled(0.7, reference_indices=[4])
     arguments["masses"][4] = 500.0
@@ -350,7 +370,8 @@ def test_relative_steering_still_wraps_and_uses_the_nearest_image():
 
 
 def test_steered_session_keeps_its_image_through_segments_minimization_and_restart():
-    arguments = _pulled(0.7, bias_k=50.0, dt=2e-3, sample_interval=50)
+    events = []
+    arguments = _pulled(0.7, bias_k=50.0, dt=2e-3, sample_interval=50, sinks=[events.append])
     session = Simulation.steered(**arguments)
     session.run(300)
     assert np.asarray(session.state.positions)[0, 0] > SIDE
@@ -360,6 +381,10 @@ def test_steered_session_keeps_its_image_through_segments_minimization_and_resta
     assert session.summary()["steering"]["accumulated_work"] == pytest.approx(
         float(single.sampled_work[-1]), abs=1e-3
     )
+
+    # Streamed frames are wrapped like retained ones.
+    frames = [event.state.positions for event in events if event.event_type == "sample"]
+    np.testing.assert_allclose(np.stack(frames), single.sampled_positions, atol=1e-4)
 
     checkpoint = session.checkpoint()
     restored = Simulation.from_checkpoint(
