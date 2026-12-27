@@ -4,12 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
 from mlx_atomistic._nearest_image import IMAGE_OFFSETS, prepare_cell
+from mlx_atomistic._species_transport import (
+    SpeciesChargeDisplacement,
+    SpeciesConductivityFit,
+    SpeciesFits,
+    SpeciesSums,
+    check_common_frame,
+    check_species_sums,
+    fit_workspace_bytes,
+    inspect_species,
+    read_species,
+    species_workspace_bytes,
+)
 from mlx_atomistic.core import Cell
 
 _TRICLINIC_OFFSETS: np.ndarray = IMAGE_OFFSETS[1:]
@@ -57,6 +70,8 @@ class CollectiveChargeDisplacement:
             charged particles and any ``drift_reference`` particles) moved
             between two adjacent frames before drift subtraction, in the input
             length unit.
+        species: The same displacements split by species as a
+            `SpeciesChargeDisplacement`, or ``None`` when no species were given.
     """
 
     lag_times: np.ndarray
@@ -66,6 +81,7 @@ class CollectiveChargeDisplacement:
     cross_mean_squared: np.ndarray
     net_charge: float
     largest_step: float
+    species: SpeciesChargeDisplacement | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +192,8 @@ class CollectiveConductivityFit:
             ``early_apparent_conductivities`` in S/m.
         mean_late_apparent_conductivity: Arithmetic mean of
             ``late_apparent_conductivities`` in S/m.
+        species: Fits of the parts as a `SpeciesConductivityFit`, or ``None`` when
+            the replicas are not split by species.
     """
 
     lag_times: np.ndarray
@@ -198,6 +216,7 @@ class CollectiveConductivityFit:
     late_apparent_conductivities: np.ndarray
     mean_early_apparent_conductivity: float
     mean_late_apparent_conductivity: float
+    species: SpeciesConductivityFit | None = None
 
 
 @dataclass(frozen=True)
@@ -482,6 +501,7 @@ def collective_charge_mean_squared_displacement(
     particles: Sequence[int] | np.ndarray | None = None,
     drift_reference: Sequence[int] | np.ndarray | None = None,
     drift_reference_weights: Sequence[float] | np.ndarray | None = None,
+    species: Sequence[int] | np.ndarray | None = None,
 ) -> CollectiveChargeDisplacement:
     """Compute multi-origin collective charge displacement with self and cross terms.
 
@@ -512,6 +532,10 @@ def collective_charge_mean_squared_displacement(
     remove their collective motion.
 
     Overlapping time origins are correlated across origins and across lags.
+    Pass ``species`` to split the result by species in the same pass. The total,
+    self, and cross terms stay the same, and the parts show which species carry
+    them. A single cross term can hide contributions of opposite sign.
+
     This function reports collective charge displacement (total, self, and
     cross terms) in the caller's ``(charge * length)^2`` units only, not ionic
     conductivity. Estimating ionic conductivity additionally requires fixed
@@ -543,20 +567,25 @@ def collective_charge_mean_squared_displacement(
             masses for a center-of-mass frame). Normalized safely once in
             float64. Requires ``drift_reference``. ``None`` uses the arithmetic
             centroid.
+        species: Optional integer label for each selected particle, in the same
+            order as ``charges``. Any distinct integers work. The meaning of the
+            labels belongs to the caller. Memory grows with the number of lags
+            times the squared number of species.
 
     Returns:
         Lag times, origin counts, total, self, and cross collective charge
-        mean squared displacements, net charge of the selection, and the
-        largest adjacent-frame step across all tracked particles.
+        mean squared displacements, net charge of the selection, the largest
+        adjacent-frame step across all tracked particles, and the parts of each
+        species if ``species`` was given.
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``frame_interval`` is not a real number, if ``charges`` or
             ``drift_reference_weights`` is not a sequence or array of real
-            numbers, if ``lags``, ``particles``, or ``drift_reference`` does
-            not hold integers, or if a frame is not real.
+            numbers, if ``lags``, ``particles``, ``drift_reference``, or
+            ``species`` does not hold integers, or if a frame is not real.
         ValueError: If ``frame_interval`` is not finite and positive, if
-            ``charges``, ``lags``, ``particles``, ``drift_reference``, or
+            ``charges``, ``lags``, ``species``, ``particles``, ``drift_reference``, or
             ``drift_reference_weights`` is invalid, if ``charges`` length does
             not match the selected particle count, if
             ``drift_reference_weights`` is passed without ``drift_reference`` or
@@ -577,6 +606,7 @@ def collective_charge_mean_squared_displacement(
         drift_reference=drift_reference,
         drift_reference_weights=drift_reference_weights,
         charges=charges,
+        species=species,
     )
     assert setup.charge_values is not None and setup.charges_sq is not None
     charge_values = setup.charge_values
@@ -591,6 +621,11 @@ def collective_charge_mean_squared_displacement(
     total_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
     self_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
     origin_counts = np.zeros(setup.lag_indices.size, dtype=np.int64)
+    parts = (
+        None
+        if setup.species is None
+        else SpeciesSums(*setup.species, charge_values, charges_sq, setup.lag_indices.size)
+    )
     largest_step = 0.0
     n_frames = 1
 
@@ -606,11 +641,15 @@ def collective_charge_mean_squared_displacement(
                     if 0 < lag <= number:
                         prev_slot = (number - lag) % setup.window
                         np.subtract(displacement, history[prev_slot], out=diff)
+                        if parts is not None:
+                            parts.add_displacements(slot, diff)
                         delta_m = charge_values @ diff
                         total_sq = float(np.dot(delta_m, delta_m))
                         np.multiply(diff, diff, out=diff)
                         np.sum(diff, axis=1, out=sq_norms)
                         self_sq = float(np.dot(charges_sq, sq_norms))
+                        if parts is not None:
+                            parts.add_squared_lengths(slot, sq_norms)
                         if (
                             not np.isfinite(delta_m).all()
                             or not np.isfinite(total_sq)
@@ -665,6 +704,11 @@ def collective_charge_mean_squared_displacement(
         cross_mean_squared=cross_mean_squared,
         net_charge=setup.net_charge,
         largest_step=largest_step,
+        species=(
+            None
+            if parts is None
+            else parts.average(origin_counts, setup.zero_slot, _drift_correction(setup))
+        ),
     )
 
 
@@ -856,6 +900,15 @@ def fit_collective_conductivity_window(
     decompositions are rejected, while negative cross terms and negative fitted
     slopes remain signed.
 
+    Replicas that are split by species are fit in parts with the same window and
+    conversion. All of them must have the same species, populations, and charges, and
+    the parts must add up to the total. A partial current depends on the reference
+    frame even if the total charge is zero, so ``reference_frame`` is then required.
+    Recorded drift corrections that differ between replicas are refused. The record
+    holds only the kind of mean and the size of the reference group. The caller is
+    responsible for using corresponding groups and weights in all replicas, and for
+    the frame of replicas without a record.
+
     The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K),
     common fixed volume, unaliased sampling, statistical independence of
     replicas (do not pass split halves or pooled curves as independent
@@ -878,13 +931,14 @@ def fit_collective_conductivity_window(
         temperature_k: Common positive simulation temperature in kelvin.
         reference_frame: Optional non-empty label naming the physical reference
             frame used when computing the displacements. Required when any
-            replica has nonzero ``net_charge``.
+            replica has nonzero ``net_charge`` or is split by species.
 
     Returns:
         Signed per-replica apparent total, self, and distinct conductivities in
         S/m, free intercepts in ``e^2 * Angstrom^2``, arithmetic means and
         between-replica standard errors, early/late half-window collective
-        conductivities, and the retained thermodynamic and frame metadata.
+        conductivities, the parts of each species if the replicas have them, and
+        the retained thermodynamic and frame metadata.
 
     Raises:
         TypeError: If ``replicas``, ``time_window``, ``volume_angstrom3``,
@@ -895,7 +949,8 @@ def fit_collective_conductivity_window(
             incompatible, ``time_window`` selects fewer than 4 distinct times,
             ``volume_angstrom3`` or ``temperature_k`` is not finite and
             positive, ``reference_frame`` is empty or omitted for a charged
-            subgroup, or the fit overflows float64.
+            subgroup or for species, the species of the replicas do not match or do
+            not add up, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -961,15 +1016,33 @@ def fit_collective_conductivity_window(
             grid_len = int(raw_times.size)
         elif int(raw_times.size) != grid_len:
             raise ValueError("replicas must share a common lag_times grid")
+        if (replica.species is None) != (replicas[0].species is None):
+            raise ValueError("either all replicas or none must be split by species")
+        if replica.species is not None:
+            if reference_frame is None:
+                raise ValueError("an explicit reference_frame is required for species")
+            inspect_species(
+                replica.species,
+                replicas[0].species,
+                idx=idx,
+                n_lags=grid_len,
+                net_charge=net_q_val,
+            )
 
     assert grid_len is not None
+    if replicas[0].species is not None:
+        check_common_frame([replica.species for replica in replicas])
     # Single-replica sort/cast scratch, common grid, window basis, chunked checks, and outputs.
-    _admission.admit(
-        additional_bytes=96 * grid_len
-        + 32 * min(grid_len, _DECOMPOSITION_CHUNK)
-        + 80 * n_replicas
-        + 65_536
+    workspace_bytes = (
+        96 * grid_len + 32 * min(grid_len, _DECOMPOSITION_CHUNK) + 80 * n_replicas + 65_536
     )
+    n_species = 0 if replicas[0].species is None else len(replicas[0].species.labels)
+    if n_species:
+        workspace_bytes += fit_workspace_bytes(
+            n_replicas=n_replicas, n_species=n_species, n_lags=grid_len
+        )
+    _admission.admit(additional_bytes=workspace_bytes)
+    parts = SpeciesFits(n_replicas, n_species, scale) if n_species else None
 
     common_times: np.ndarray | None = None
     mask: np.ndarray | None = None
@@ -1048,11 +1121,16 @@ def fit_collective_conductivity_window(
             idx=idx,
             rtol=decomp_rtol,
         )
+        if parts is not None:
+            check_species_sums(replica.species, total_msd, self_msd, idx=idx, rtol=decomp_rtol)
 
         win_total = total_msd[window_order]
         win_self = self_msd[window_order]
         win_cross = cross_msd[window_order]
-        del total_msd, self_msd, cross_msd, window_order
+        del total_msd, self_msd, cross_msd
+        if parts is not None:
+            parts.add(idx, replica.species, window_order, partial(_ols_1d, basis=full_basis))
+        del window_order
 
         tot_b, tot_m = _ols_1d(win_total, full_basis)
         self_b, self_m = _ols_1d(win_self, full_basis)
@@ -1133,6 +1211,7 @@ def fit_collective_conductivity_window(
         late_apparent_conductivities=late_apparent,
         mean_early_apparent_conductivity=mean_early,
         mean_late_apparent_conductivity=mean_late,
+        species=None if parts is None else parts.summarize(replicas[0].species),
     )
 
 
@@ -1242,6 +1321,17 @@ class _MultiOriginSetup:
     charge_values: np.ndarray | None
     charges_sq: np.ndarray | None
     net_charge: float
+    # Labels in ascending order, and the position of each selected particle among them.
+    species: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _drift_correction(setup: _MultiOriginSetup) -> str:
+    """Describe the subtracted motion, so that results in different frames can be told apart."""
+
+    if setup.ref_slots is None:
+        return "none"
+    kind = "mean" if setup.ref_weights is None else "weighted mean"
+    return f"{kind} of {setup.ref_slots.size} particles"
 
 
 def _validate_real_sequence_items(
@@ -1430,6 +1520,7 @@ def _prepare_multi_origin_run(
     drift_reference: Sequence[int] | np.ndarray | None,
     drift_reference_weights: Sequence[float] | np.ndarray | None = None,
     charges: Sequence[float] | np.ndarray | object = _UNSET,
+    species: Sequence[int] | np.ndarray | None = None,
 ) -> _MultiOriginSetup:
     if cell is not None and not isinstance(cell, Cell):
         raise TypeError("cell must be a Cell, or None for unwrapped frames")
@@ -1515,6 +1606,12 @@ def _prepare_multi_origin_run(
         collective_charge=has_charges,
         weighted_reference=drift_reference_weights is not None,
     )
+    species_axes: tuple[np.ndarray, np.ndarray] | None = None
+    if species is not None:
+        species_axes = read_species(species, n_selected)
+        workspace_bytes += species_workspace_bytes(
+            n_sites=n_selected, n_species=species_axes[0].size, n_lags=n_lags
+        )
     _admission.admit(additional_bytes=workspace_bytes)
 
     lag_indices = _materialize_range(lags) if lag_arr is None else lag_arr
@@ -1570,6 +1667,7 @@ def _prepare_multi_origin_run(
         charge_values=charge_values,
         charges_sq=charges_sq,
         net_charge=net_charge,
+        species=species_axes,
     )
 
 
@@ -1761,6 +1859,8 @@ __all__ = [
     "CollectiveChargeDisplacement",
     "CollectiveConductivityFit",
     "MultiOriginTracerDisplacement",
+    "SpeciesChargeDisplacement",
+    "SpeciesConductivityFit",
     "TracerDisplacement",
     "TracerWindowFit",
     "collective_charge_mean_squared_displacement",
