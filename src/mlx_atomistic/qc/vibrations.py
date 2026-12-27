@@ -1,4 +1,4 @@
-"""Harmonic vibrations of a free molecule and the Hessian they need."""
+"""Harmonic vibrations and torsional inertia of a free molecule."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 
 __all__ = [
     "HarmonicModes",
     "NumericalHessian",
     "compute_harmonic_modes",
     "compute_numerical_hessian",
+    "compute_torsional_inertia",
 ]
 
 # The same values as in the periodic phonons, which this module does not import.
@@ -33,6 +34,12 @@ _LINEAR_MOMENT = 1e-8
 # Largest accepted rounding error of a displacement, relative to the step. The derivatives have
 # the same relative error.
 _MAX_STEP_ERROR = 1e-6
+# A tangent holds internal motion if more than this fraction of its length remains without the
+# rigid motion. The projection leaves up to about 2e-12 for a molecule that is barely not linear.
+_MIN_INTERNAL = 1e-11
+# The same fraction for rounded coordinates, per distance from the origin in units of the size of
+# the molecule. Rounding leaves up to about one epsilon, and more if the molecule is narrow.
+_COORDINATE_ROUNDING = 8.0 * np.finfo(np.float64).eps
 # NumPy reads a transposed matrix through a buffer of up to 64 KiB.
 _SMALL_ARRAYS = 98_304
 
@@ -113,6 +120,13 @@ def _real_array(value: object, shape: tuple[int, ...], name: str) -> np.ndarray:
     return values
 
 
+def _real_masses(masses_u: object, n_atoms: int) -> np.ndarray:
+    masses = _real_array(masses_u, (n_atoms,), "masses_u")
+    if not np.min(masses) > 0.0:
+        raise ValueError("masses_u must be positive")
+    return masses
+
+
 def _asymmetry(matrix: np.ndarray) -> float:
     # The difference changes sign when transposed, so its maximum is its largest magnitude.
     return float(np.max(matrix - matrix.T))
@@ -188,9 +202,7 @@ def compute_harmonic_modes(
             f"hessian must have shape {(size, size)} with the three axes of each atom side by "
             f"side, got {hessian.shape}"
         )
-    masses = _real_array(masses_u, (n_atoms,), "masses_u")
-    if not np.min(masses) > 0.0:
-        raise ValueError("masses_u must be positive")
+    masses = _real_masses(masses_u, n_atoms)
     # The copy, the weighted matrix, the basis, its projection, and the vectors of the
     # eigensolver with its workspace take at most ten matrices.
     _admission.admit(additional_bytes=80 * size * size + 512 * size + _SMALL_ARRAYS)
@@ -353,3 +365,89 @@ def compute_numerical_hessian(
         gradient_max=gradient_max,
         step_bohr=step,
     )
+
+
+def compute_torsional_inertia(
+    system: MolecularSystem,
+    tangent: np.ndarray,
+    *,
+    masses_u: Sequence[float] | np.ndarray,
+) -> float:
+    """Calculate the moment of inertia of a torsion in a freely rotating molecule.
+
+    When one side of a molecule turns and the other side is held, the center of mass moves
+    and the molecule as a whole turns. A free molecule makes no such motion. This function
+    removes every translation and rotation from the tangent in the metric of the masses. The
+    inertia is ``sum(masses_u[:, None] * rest**2)`` for the part that is left. It can be
+    passed on to `compute_hindered_rotor_thermal`::
+
+        turned, tangent = rotate_to_dihedral(peroxide, (0, 1, 2, 3), [3], math.radians(120.0))
+        inertia = compute_torsional_inertia(
+            turned, tangent, masses_u=[1.00782503, 15.99491462, 15.99491462, 1.00782503]
+        )
+        thermal = compute_hindered_rotor_thermal(
+            inertia, 298.15, max_angular_momentum=40, cosine_kj_mol=[12.4, 7.9, 0.6]
+        )
+
+    The result does not depend on which side moves, on the place and orientation of the
+    molecule or on a common velocity and rotation in the tangent. It grows with the square
+    of the tangent, so the tangent and the potential must use the same angle in radians.
+
+    **What it describes.** The inertia is local. It belongs to this geometry and this
+    tangent. A rigid rotation and a relaxed path have different tangents at the same
+    geometry, and the inertia changes along both. Using one value for the full turn,
+    ignoring other torsions and choosing the vibrational mode that the torsion replaces are
+    choices of the caller. Leave that mode out of the harmonic sum instead of adding both
+    terms. A potential that fits measured levels with this inertia does not show that either
+    of them is accurate.
+
+    Args:
+        system: Molecule at the geometry of the tangent, for example the one that
+            `rotate_to_dihedral` returns. Only its positions are used. They must not lie on
+            one line.
+        tangent: Derivative of the positions with respect to the angle in bohr/radian, as an
+            array of shape ``(n_atoms, 3)``.
+        masses_u: Mass of each atom in unified atomic mass units, in the order of the atoms.
+            Choose isotopes explicitly, there is no default.
+
+    Returns:
+        The moment of inertia in Da Angstrom**2.
+
+    Raises:
+        TypeError: If an input has the wrong type or is not real.
+        ValueError: If a shape does not fit, a value is not finite, a mass is not positive,
+            the molecule is linear, or the tangent has no internal motion that exceeds its
+            rounding.
+        MemoryError: If the shared memory budget refuses the workspace.
+    """
+
+    _require_molecule(system)
+    n_atoms = system.n_atoms
+    if not isinstance(tangent, np.ndarray):
+        raise TypeError("tangent must be a NumPy array")
+    if tangent.shape != (n_atoms, 3):
+        raise ValueError(f"tangent must have shape {(n_atoms, 3)}, got {tangent.shape}")
+    # The rigid directions, their parts and the weighted tangent.
+    _admission.admit(additional_bytes=640 * n_atoms + _SMALL_ARRAYS)
+    masses = _real_masses(masses_u, n_atoms)
+    velocity = _real_array(tangent, (n_atoms, 3), "tangent")
+
+    positions = system.positions_bohr
+    rigid = _rigid_directions(positions, masses)
+    if rigid.shape[1] < 6:
+        raise ValueError("system must not be linear, because no torsion is defined on a line")
+    with np.errstate(over="ignore", invalid="ignore"):
+        weighted = (np.sqrt(masses)[:, None] * velocity).reshape(-1)
+        internal = weighted - rigid @ (rigid.T @ weighted)
+        length, rest = float(np.linalg.norm(weighted)), float(np.linalg.norm(internal))
+        inertia = (BOHR_TO_ANGSTROM * rest) * (BOHR_TO_ANGSTROM * rest)
+    if not (math.isfinite(length) and math.isfinite(inertia)):
+        raise ValueError("the inertia of the tangent exceeds the range of float64")
+    distance = np.max(np.abs(positions)) / np.max(np.abs(positions - positions[0]))
+    rounding = max(_MIN_INTERNAL, _COORDINATE_ROUNDING * distance)
+    if not (inertia > 0.0 and rest > rounding * length):
+        raise ValueError(
+            "tangent must change the shape of the molecule, but it only moves or turns the "
+            "molecule as a whole"
+        )
+    return inertia
