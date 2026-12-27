@@ -293,29 +293,105 @@ def test_multi_origin_unwrapping_preserves_float64_precision_across_bisector(
     np.testing.assert_allclose(ref_result.mean_squared[1], expected_lag2, rtol=1e-12, atol=1e-12)
 
 
-def test_multi_origin_sheared_basis_fails_closed():
-    # Legitimate sheared basis for cubic L=8 where 27-image search around round(frac) misses 0.
-    sheared_cubic = np.array([[8.0, 0.0, 0.0], [40.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
-    frames = [
-        np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
-        np.array([[0.0, 3.2, 0.0]], dtype=np.float64),
-    ]
-    with pytest.raises(ValueError, match="cell=None"):
-        multi_origin_tracer_mean_squared_displacement(
-            frames,
-            frame_interval=1.0,
-            lags=[0, 1],
-            cell=Cell(sheared_cubic),
-        )
-    with pytest.raises(ValueError, match="cell=None"):
-        tracer_mean_squared_displacement(frames, cell=Cell(sheared_cubic))
-    unwrapped = multi_origin_tracer_mean_squared_displacement(
-        frames, frame_interval=1.0, lags=[0, 1], cell=None
+def _box_with_added_rows(multiple: int) -> np.ndarray:
+    """Return a cubic cell whose second row also holds whole multiples of the first."""
+
+    return np.array([[8.0, 0.0, 0.0], [8.0 * multiple, 8.0, 0.0], [0.0, 0.0, 8.0]])
+
+
+@pytest.mark.parametrize("multiple", [0, 5, -5])
+def test_displacements_do_not_depend_on_the_cell_vectors(multiple):
+    matrix = _box_with_added_rows(multiple)
+    cell = Cell(matrix)
+    # Two mobile atoms and two reference atoms, each step below half of the edge.
+    steps = np.array([[0.0, 3.2, 0.0], [0.5, 3.0, -1.0], [0.2, 0.4, 0.0], [-0.2, 1.2, 0.4]])
+    start = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [4.0, 4.0, 4.0], [7.0, 6.0, 5.0]])
+    # The same atoms may be stored in any periodic copy.
+    copies = np.array([[0, 0, 0], [1, -2, 0], [0, 3, 1], [2, 0, -1]]) @ matrix
+    frames = [start, start + steps + copies]
+    run = {"frame_interval": 1.0, "lags": [0, 1], "cell": cell}
+
+    first = tracer_mean_squared_displacement(frames, cell=cell, particles=[0])
+    np.testing.assert_allclose(first.mean_squared, [0.0, 10.24], rtol=1e-12, atol=1e-12)
+    assert first.largest_step == pytest.approx(3.2, abs=1e-12)
+    single = multi_origin_tracer_mean_squared_displacement(frames, particles=[0], **run)
+    np.testing.assert_allclose(single.mean_squared, [0.0, 10.24], rtol=1e-12, atol=1e-12)
+    assert single.largest_step == pytest.approx(3.2, abs=1e-12)
+
+    # Reference weights 1 and 3 give a drift of (-0.1, 1.0, 0.3).
+    weighted = multi_origin_tracer_mean_squared_displacement(
+        frames,
+        particles=[0],
+        drift_reference=[2, 3],
+        drift_reference_weights=[1.0, 3.0],
+        **run,
     )
-    first_origin = tracer_mean_squared_displacement(frames, cell=None)
-    np.testing.assert_allclose(unwrapped.mean_squared, [0.0, 10.24], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(first_origin.mean_squared, unwrapped.mean_squared, rtol=1e-12)
-    assert unwrapped.largest_step == pytest.approx(3.2, abs=1e-12)
+    assert weighted.mean_squared[1] == pytest.approx(0.1**2 + 2.2**2 + 0.3**2, rel=1e-12)
+
+    # Charges 1 and -2 give a cross term of -4 times the product of the two steps, 9.6.
+    charged = collective_charge_mean_squared_displacement(
+        frames, charges=[1.0, -2.0], particles=[0, 1], **run
+    )
+    own = 10.24 + 4.0 * (0.5**2 + 3.0**2 + 1.0**2)
+    assert charged.self_mean_squared[1] == pytest.approx(own, rel=1e-12)
+    assert charged.cross_mean_squared[1] == pytest.approx(-38.4, rel=1e-12)
+    assert charged.total_mean_squared[1] == pytest.approx(own - 38.4, rel=1e-12)
+
+
+ROTATION = np.array([[2.0, -1.0, 2.0], [2.0, 2.0, -1.0], [-1.0, 2.0, 2.0]]) / 3.0
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        pytest.param(np.array([[1, 0, 0], [4, 1, 0], [0, 0, 1]]) @ SKEWED @ ROTATION, id="plus"),
+        pytest.param(np.array([[1, 0, 0], [-4, 1, 0], [2, 3, 1]]) @ SKEWED @ ROTATION, id="minus"),
+        pytest.param(np.array([[3.0, 0.0, 0.0], [1.5, 2.6, 0.0], [1.0, 1.0, 40.0]]), id="slab"),
+    ],
+)
+def test_the_unwrapped_step_is_the_shortest_of_every_image_within_reach(matrix):
+    cell = Cell(matrix)
+    matrix = np.asarray(cell.matrix, dtype=np.float64)
+    inverse = np.linalg.inv(matrix)
+    n_beyond = 0
+    for fraction in np.random.default_rng(5).uniform(-3.0, 3.0, (25, 3)):
+        step = fraction @ matrix
+        result = tracer_mean_squared_displacement([np.zeros((1, 3)), step[None]], cell=cell)
+        # Every image up to this length lies within these shifts of the declared vectors.
+        reach = result.largest_step * (1.0 + 1e-9)
+        extent = reach * np.linalg.norm(inverse, axis=0)
+        ranges = [
+            np.arange(np.ceil(-extent[i] - fraction[i]), np.floor(extent[i] - fraction[i]) + 1)
+            for i in range(3)
+        ]
+        shifts = np.stack(np.meshgrid(*ranges, indexing="ij"), axis=-1).reshape(-1, 3)
+        lengths = np.linalg.norm(step + shifts @ matrix, axis=1)
+        assert result.largest_step == pytest.approx(np.min(lengths), rel=1e-9)
+        n_beyond += result.largest_step > 1.5 / np.max(np.linalg.norm(inverse, axis=0))
+    # Several steps exceed the bound that the declared vectors alone could certify.
+    assert n_beyond >= 5
+
+
+def test_cells_and_steps_beyond_float64_are_refused():
+    far = Cell([[8.0, 0.0, 0.0], [8.0e11, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    sheared = Cell(_box_with_added_rows(5))
+    still = np.zeros((1, 3))
+    runs = (
+        lambda frames, cell: tracer_mean_squared_displacement(frames, cell=cell),
+        lambda frames, cell: multi_origin_tracer_mean_squared_displacement(
+            frames, frame_interval=1.0, lags=[0, 1], cell=cell
+        ),
+        lambda frames, cell: collective_charge_mean_squared_displacement(
+            frames, charges=[1.0], frame_interval=1.0, lags=[0, 1], cell=cell
+        ),
+    )
+    for run in runs:
+        with pytest.raises(ValueError, match="too skewed"):
+            run([still, still], far)
+        with pytest.raises(ValueError, match="frame 1 moved too far to unwrap in float64"):
+            run([still, still + 1e20], sheared)
+        with pytest.raises(ValueError, match="non-finite"):
+            run([still, still + np.nan], sheared)
 
 
 def test_multi_origin_drift_is_kept_by_default_and_removed_only_with_reference():
@@ -1279,14 +1355,3 @@ def test_collective_charge_msd_invalid_inputs_and_overflow():
         run([frame, np.zeros((4, 3))])
     with pytest.raises(TypeError, match="cell"):
         run([frame, frame], cell=[10.0, 10.0, 10.0])
-
-    # Sheared basis fails closed just like multi_origin_tracer_mean_squared_displacement.
-    sheared_cubic = np.array([[8.0, 0.0, 0.0], [40.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
-    with pytest.raises(ValueError, match="cell=None"):
-        collective_charge_mean_squared_displacement(
-            [np.zeros((1, 3)), np.array([[0.0, 3.2, 0.0]])],
-            charges=[1.0],
-            frame_interval=1.0,
-            lags=[0, 1],
-            cell=Cell(sheared_cubic),
-        )
