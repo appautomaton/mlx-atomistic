@@ -281,12 +281,26 @@ def _looks_like_psf_float_mass(token: str) -> bool:
     return "." in lower or "e" in lower or "d" in lower or lower in {"nan", "inf", "+inf", "-inf"}
 
 
+def _split_charge_equilibration_columns(record: str) -> tuple[str, float]:
+    """Return a PSF atom record without its ECH and EHA columns, and the ECH value.
+
+    CHARMM builds with charge equilibration append both columns to every PSF.
+    A fixed-charge topology leaves the electronegativity ECH at zero.
+    """
+
+    if len(record.split()) >= 10:
+        body, electronegativity, hardness = record.rsplit(maxsplit=2)
+        if is_fortran_float(electronegativity) and is_fortran_float(hardness):
+            return body, parse_fortran_float(electronegativity)
+    return record, 0.0
+
+
 def _parse_charmm_psf_atom_line(
     raw_line: str,
     *,
     is_ext: bool,
 ) -> tuple[int, str, str, str, str, str, float, float] | None:
-    body = raw_line.split("!", maxsplit=1)[0].rstrip("\r\n")
+    body, _ = _split_charge_equilibration_columns(raw_line.split("!", maxsplit=1)[0].rstrip("\r\n"))
     fields = body.split()
     if len(fields) >= 9:
         try:
@@ -393,7 +407,7 @@ def _read_charmm_psf(path: Path) -> CharmmPsfTopology:
         )
     header = lines[0].upper()
     is_ext = "EXT" in header.split()
-    if any(flag in header for flag in ("DRUDE", "CHEQ")):
+    if "DRUDE" in header:
         msg = "unsupported_terms:charmm_polarizable_psf"
         raise TopologyImportError(msg)
 
@@ -480,6 +494,18 @@ def _read_charmm_psf_atoms(
                     label="CHARMM PSF",
                     detail="malformed PSF atom record",
                     legacy_blocker="unsupported_terms:charmm_malformed_psf",
+                )
+            record = raw_line.split("!", maxsplit=1)[0]
+            if _split_charge_equilibration_columns(record)[1] != 0.0:
+                raise TopologyImportError(
+                    code="charmm_polarizable_psf",
+                    category="unsupported_term",
+                    path=path,
+                    line_number=offset,
+                    section="!NATOM",
+                    label="CHARMM PSF",
+                    detail="the atom has charge-equilibration parameters",
+                    legacy_blocker="unsupported_terms:charmm_polarizable_psf",
                 )
             atom_index, segid, resid, resname, atomname, atomtype, charge, mass = parsed
             if not (is_finite_float32(charge) and is_finite_float32(mass)):
@@ -915,7 +941,8 @@ def _parse_charmm_bond_parameter(
         msg = "unsupported_terms:charmm_malformed_bond_parameters"
         raise TopologyImportError(msg) from exc
     _validate_charmm_finite("unsupported_terms:charmm_malformed_bond_parameters", k, distance)
-    if k < 0.0 or distance <= 0.0:
+    # CGenFF lists its lone pairs with a zero bond. Those records carry no term.
+    if k < 0.0 or distance < 0.0 or (distance == 0.0 and k > 0.0):
         msg = "unsupported_terms:charmm_invalid_bond_parameters"
         raise TopologyImportError(msg)
     return (_charmm_type_key(fields[0]), _charmm_type_key(fields[1])), (k, distance)
@@ -1088,6 +1115,11 @@ def _parse_charmm_nonbonded_parameter(
         sigma_14,
         epsilon_14,
     )
+    # A type without a well has no LJ interaction, so its zero size is stored as 1 A.
+    if sigma == 0.0 and epsilon == 0.0:
+        sigma = 1.0
+    if sigma_14 == 0.0 and epsilon_14 == 0.0:
+        sigma_14 = 1.0
     return _charmm_type_key(fields[0]), (sigma, epsilon, sigma_14, epsilon_14)
 
 
