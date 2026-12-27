@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -126,7 +127,7 @@ class TracerWindowFit:
             shape ``(n_points,)``, in the caller's time unit.
         apparent_diffusivities: Read-only float64 signed ``slope / 6`` fit per
             replica, shape ``(n_replicas,)``, in ``length^2 / time``.
-        intercepts: Read-only float64 free OLS intercepts per replica, shape
+        intercepts: Read-only float64 free intercepts per replica, shape
             ``(n_replicas,)``, in the squared length unit.
         mean_apparent_diffusivity: Signed arithmetic mean of
             ``apparent_diffusivities`` across replicas.
@@ -140,6 +141,8 @@ class TracerWindowFit:
             ``early_apparent_diffusivities``.
         mean_late_apparent_diffusivity: Arithmetic mean of
             ``late_apparent_diffusivities``.
+        weighting: Weights of the lag times in every fit, ``"uniform"`` or
+            ``"inverse_time"``.
     """
 
     lag_times: np.ndarray
@@ -151,6 +154,7 @@ class TracerWindowFit:
     late_apparent_diffusivities: np.ndarray
     mean_early_apparent_diffusivity: float
     mean_late_apparent_diffusivity: float
+    weighting: str = "uniform"
 
 
 @dataclass(frozen=True)
@@ -173,11 +177,11 @@ class CollectiveConductivityFit:
             ``(n_replicas,)``.
         distinct_conductivities: Read-only float64 signed apparent distinct
             (cross) conductivity per replica in S/m, shape ``(n_replicas,)``.
-        total_intercepts: Read-only float64 free OLS intercepts of
+        total_intercepts: Read-only float64 free intercepts of
             ``total_mean_squared`` per replica in ``e^2 * Angstrom^2``.
-        self_intercepts: Read-only float64 free OLS intercepts of
+        self_intercepts: Read-only float64 free intercepts of
             ``self_mean_squared`` per replica in ``e^2 * Angstrom^2``.
-        distinct_intercepts: Read-only float64 free OLS intercepts of
+        distinct_intercepts: Read-only float64 free intercepts of
             ``cross_mean_squared`` per replica in ``e^2 * Angstrom^2``.
         mean_apparent_conductivity: Signed arithmetic mean of
             ``apparent_conductivities`` across replicas in S/m.
@@ -201,6 +205,8 @@ class CollectiveConductivityFit:
             ``late_apparent_conductivities`` in S/m.
         species: Fits of the parts as a `SpeciesConductivityFit`, or ``None`` when
             the replicas are not split by species.
+        weighting: Weights of the lag times in every fit, also in those of the
+            species, ``"uniform"`` or ``"inverse_time"``.
     """
 
     lag_times: np.ndarray
@@ -224,6 +230,7 @@ class CollectiveConductivityFit:
     mean_early_apparent_conductivity: float
     mean_late_apparent_conductivity: float
     species: SpeciesConductivityFit | None = None
+    weighting: str = "uniform"
 
 
 @dataclass(frozen=True)
@@ -730,14 +737,19 @@ def fit_tracer_msd_window(
     replicas: Sequence[MultiOriginTracerDisplacement],
     *,
     time_window: tuple[float, float],
+    weighting: Literal["uniform", "inverse_time"] = "uniform",
 ) -> TracerWindowFit:
     """Fit ``y = intercept + slope * t`` on an explicit 3D MSD time window.
 
     Replicas are processed one at a time on the CPU in float64, retaining only
     the common lag-time grid and per-replica fit outputs, with shared compute
     admission checked once before sorting or casting curves. Each replica is
-    fit separately by unweighted ordinary least squares with a free intercept
-    and without weighting by ``origin_counts``. Overlapping origins inside a
+    fit separately by least squares with a free intercept and without weighting
+    by ``origin_counts``. By default all lag times in the window count equally.
+    With ``weighting="inverse_time"`` the squared residual at lag ``t`` has a
+    weight proportional to ``1 / t``, as in some published analyses. The two
+    conventions differ for a curve that is not a straight line, so state which
+    one a value used. Overlapping origins inside a
     replica are correlated, so uncertainty is reported only as the
     between-replica standard error of the arithmetic mean for two or more
     replicas. Negative raw ``mean_squared`` values are rejected, while negative
@@ -757,16 +769,22 @@ def fit_tracer_msd_window(
         time_window: Caller-chosen finite positive ``(start_time, end_time)``
             interval with ``0 < start_time < end_time`` selecting at least 4
             distinct lag times.
+        weighting: ``"uniform"`` for equal weights, or ``"inverse_time"`` for
+            weights proportional to ``1 / t`` inside every fit. Replicas count
+            equally in the mean either way.
 
     Returns:
         Signed apparent diffusivities, free intercepts, between-replica mean
-        and standard error, and early/late half-window apparent diffusivities.
+        and standard error, early/late half-window apparent diffusivities, and
+        the weighting.
 
     Raises:
-        TypeError: If ``replicas`` or ``time_window`` has an invalid type.
+        TypeError: If ``replicas``, ``time_window``, or ``weighting`` has an
+            invalid type.
         ValueError: If ``replicas`` is empty, grids are invalid, negative, or
             mismatched, ``time_window`` is invalid or selects fewer than 4
-            distinct times, or the fit overflows float64.
+            distinct times, ``weighting`` is not supported, the lag times span
+            too wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -778,6 +796,7 @@ def fit_tracer_msd_window(
     if n_replicas == 0:
         raise ValueError("replicas must contain at least one MultiOriginTracerDisplacement")
     start, end = _parse_time_window(time_window)
+    _check_weighting(weighting)
 
     grid_len: int | None = None
     for idx, replica in enumerate(replicas):
@@ -803,14 +822,16 @@ def fit_tracer_msd_window(
 
     assert grid_len is not None
     # Single-curve sorting/casting scratch, common grid, window basis, and per-replica outputs.
-    _admission.admit(additional_bytes=104 * grid_len + 48 * n_replicas)
+    _admission.admit(
+        additional_bytes=104 * grid_len + 48 * n_replicas + _weight_bytes(grid_len, weighting)
+    )
 
     common_times: np.ndarray | None = None
     mask: np.ndarray | None = None
     window_times: np.ndarray | None = None
-    full_basis: tuple[float, np.ndarray, float] | None = None
-    early_basis: tuple[float, np.ndarray, float] | None = None
-    late_basis: tuple[float, np.ndarray, float] | None = None
+    full_basis: _LineBasis | None = None
+    early_basis: _LineBasis | None = None
+    late_basis: _LineBasis | None = None
     mid = 0
     apparent = np.empty(n_replicas, dtype=np.float64)
     intercepts = np.empty(n_replicas, dtype=np.float64)
@@ -838,20 +859,20 @@ def fit_tracer_msd_window(
             if window_times.size < 4:
                 raise ValueError("time_window must select at least 4 distinct lag times")
             mid = window_times.size // 2
-            full_basis = _ols_basis(window_times)
-            early_basis = _ols_basis(window_times[:mid])
-            late_basis = _ols_basis(window_times[mid:])
+            full_basis = _line_basis(window_times, weighting)
+            early_basis = _line_basis(window_times[:mid], weighting)
+            late_basis = _line_basis(window_times[mid:], weighting)
         elif not np.array_equal(ordered_times, common_times):
             raise ValueError("replicas must share a common lag_times grid")
 
         assert mask is not None and full_basis is not None
         assert early_basis is not None and late_basis is not None
         window_y = msd[order[mask]]
-        intercept, slope = _ols_1d(window_y, full_basis)
+        intercept, slope = _fit_line(window_y, full_basis)
         intercepts[idx] = intercept
         apparent[idx] = slope / 6.0
-        early_apparent[idx] = _ols_1d(window_y[:mid], early_basis)[1] / 6.0
-        late_apparent[idx] = _ols_1d(window_y[mid:], late_basis)[1] / 6.0
+        early_apparent[idx] = _fit_line(window_y[:mid], early_basis)[1] / 6.0
+        late_apparent[idx] = _fit_line(window_y[mid:], late_basis)[1] / 6.0
 
     assert window_times is not None
     with np.errstate(over="ignore"):
@@ -880,6 +901,7 @@ def fit_tracer_msd_window(
         late_apparent_diffusivities=late_apparent,
         mean_early_apparent_diffusivity=mean_early,
         mean_late_apparent_diffusivity=mean_late,
+        weighting=weighting,
     )
 
 
@@ -890,6 +912,7 @@ def fit_collective_conductivity_window(
     volume_angstrom3: float,
     temperature_k: float,
     reference_frame: str | None = None,
+    weighting: Literal["uniform", "inverse_time"] = "uniform",
 ) -> CollectiveConductivityFit:
     """Fit apparent 3D ionic conductivities on an explicit collective MSD window.
 
@@ -897,8 +920,12 @@ def fit_collective_conductivity_window(
     curves across replicas, with shared compute admission checked once before
     sorting or casting arrays. Each replica's ``total_mean_squared``,
     ``self_mean_squared``, and signed ``cross_mean_squared`` are fit separately
-    by unweighted ordinary least squares with a free intercept, independent of
-    lag order and ``origin_counts``.
+    by least squares with a free intercept, independent of lag order and
+    ``origin_counts``. By default all lag times in the window count equally. With
+    ``weighting="inverse_time"`` the squared residual at lag ``t`` has a weight
+    proportional to ``1 / t`` in every fit, as in some published analyses. The two
+    conventions differ for a curve that is not a straight line, so state which one a
+    value used.
 
     Inputs must already be charge-weighted sums in ``e^2 * Angstrom^2`` with
     ``lag_times`` in ps, ``volume_angstrom3`` in cubic Angstrom, and
@@ -953,6 +980,9 @@ def fit_collective_conductivity_window(
         reference_frame: Optional non-empty label naming the physical reference
             frame used when computing the displacements. Required when any
             replica has nonzero ``net_charge`` or is split by species.
+        weighting: ``"uniform"`` for equal weights, or ``"inverse_time"`` for
+            weights proportional to ``1 / t`` inside every fit. Replicas count
+            equally in the means either way.
 
     Returns:
         Signed per-replica apparent total, self, and distinct conductivities in
@@ -963,8 +993,8 @@ def fit_collective_conductivity_window(
 
     Raises:
         TypeError: If ``replicas``, ``time_window``, ``volume_angstrom3``,
-            ``temperature_k``, ``reference_frame``, or replica array dtypes
-            have invalid types.
+            ``temperature_k``, ``reference_frame``, ``weighting``, or replica
+            array dtypes have invalid types.
         ValueError: If ``replicas`` is empty, grids are invalid or mismatched,
             raw total or self MSD is negative, ``total == self + cross`` is
             incompatible, ``time_window`` selects fewer than 4 distinct times,
@@ -972,7 +1002,8 @@ def fit_collective_conductivity_window(
             finite and positive, a recorded volume differs from
             ``volume_angstrom3``, ``reference_frame`` is empty or omitted for a charged
             subgroup or for species, the species of the replicas do not match or do
-            not add up, or the fit overflows float64.
+            not add up, ``weighting`` is not supported, the lag times span too
+            wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -984,6 +1015,7 @@ def fit_collective_conductivity_window(
     if n_replicas == 0:
         raise ValueError("replicas must contain at least one CollectiveChargeDisplacement")
     start, end = _parse_time_window(time_window)
+    _check_weighting(weighting)
     volume = _positive_finite_float(volume_angstrom3, "volume_angstrom3")
     temperature = _positive_finite_float(temperature_k, "temperature_k")
     if reference_frame is not None:
@@ -1063,7 +1095,11 @@ def fit_collective_conductivity_window(
         check_common_frame([replica.species for replica in replicas])
     # Single-replica sort/cast scratch, common grid, window basis, chunked checks, and outputs.
     workspace_bytes = (
-        96 * grid_len + 32 * min(grid_len, _DECOMPOSITION_CHUNK) + 80 * n_replicas + 65_536
+        96 * grid_len
+        + 32 * min(grid_len, _DECOMPOSITION_CHUNK)
+        + 80 * n_replicas
+        + _weight_bytes(grid_len, weighting)
+        + 65_536
     )
     n_species = 0 if replicas[0].species is None else len(replicas[0].species.labels)
     if n_species:
@@ -1076,9 +1112,9 @@ def fit_collective_conductivity_window(
     common_times: np.ndarray | None = None
     mask: np.ndarray | None = None
     window_times: np.ndarray | None = None
-    full_basis: tuple[float, np.ndarray, float] | None = None
-    early_basis: tuple[float, np.ndarray, float] | None = None
-    late_basis: tuple[float, np.ndarray, float] | None = None
+    full_basis: _LineBasis | None = None
+    early_basis: _LineBasis | None = None
+    late_basis: _LineBasis | None = None
     mid = 0
 
     apparent = np.empty(n_replicas, dtype=np.float64)
@@ -1109,9 +1145,9 @@ def fit_collective_conductivity_window(
             if window_times.size < 4:
                 raise ValueError("time_window must select at least 4 distinct lag times")
             mid = window_times.size // 2
-            full_basis = _ols_basis(window_times)
-            early_basis = _ols_basis(window_times[:mid])
-            late_basis = _ols_basis(window_times[mid:])
+            full_basis = _line_basis(window_times, weighting)
+            early_basis = _line_basis(window_times[:mid], weighting)
+            late_basis = _line_basis(window_times[mid:], weighting)
         else:
             if not np.array_equal(ordered_times, common_times):
                 raise ValueError("replicas must share a common lag_times grid")
@@ -1158,14 +1194,14 @@ def fit_collective_conductivity_window(
         win_cross = cross_msd[window_order]
         del total_msd, self_msd, cross_msd
         if parts is not None:
-            parts.add(idx, replica.species, window_order, partial(_ols_1d, basis=full_basis))
+            parts.add(idx, replica.species, window_order, partial(_fit_line, basis=full_basis))
         del window_order
 
-        tot_b, tot_m = _ols_1d(win_total, full_basis)
-        self_b, self_m = _ols_1d(win_self, full_basis)
-        cross_b, cross_m = _ols_1d(win_cross, full_basis)
-        early_m = _ols_1d(win_total[:mid], early_basis)[1]
-        late_m = _ols_1d(win_total[mid:], late_basis)[1]
+        tot_b, tot_m = _fit_line(win_total, full_basis)
+        self_b, self_m = _fit_line(win_self, full_basis)
+        cross_b, cross_m = _fit_line(win_cross, full_basis)
+        early_m = _fit_line(win_total[:mid], early_basis)[1]
+        late_m = _fit_line(win_total[mid:], late_basis)[1]
         del win_total, win_self, win_cross
 
         with np.errstate(over="ignore", invalid="ignore"):
@@ -1241,6 +1277,7 @@ def fit_collective_conductivity_window(
         mean_early_apparent_conductivity=mean_early,
         mean_late_apparent_conductivity=mean_late,
         species=None if parts is None else parts.summarize(replicas[0].species),
+        weighting=weighting,
     )
 
 
@@ -1326,6 +1363,16 @@ def _resolve_tracked_groups(
     tracer_slots = np.searchsorted(tracked, tracers)
     ref_slots = np.searchsorted(tracked, reference)
     return tracked, tracer_slots, ref_slots
+
+
+class _LineBasis(NamedTuple):
+    """Center, weighted distances from it and their spread, for fits on one time grid."""
+
+    center: float
+    arms: np.ndarray
+    spread: float
+    # Normalized weights, or None for equal ones.
+    shares: np.ndarray | None
 
 
 @dataclass
@@ -1790,24 +1837,54 @@ def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
     return start, end
 
 
-def _ols_basis(t: np.ndarray) -> tuple[float, np.ndarray, float]:
-    with np.errstate(over="ignore", invalid="ignore"):
-        t_mean = float(np.mean(t))
-        dt = t - t_mean
-        denom = float(np.dot(dt, dt))
-    if not np.isfinite(denom) or denom <= 0.0:
+def _check_weighting(weighting: object) -> None:
+    if not isinstance(weighting, str):
+        raise TypeError("weighting must be a string")
+    if weighting not in ("uniform", "inverse_time"):
+        raise ValueError(f"weighting must be 'uniform' or 'inverse_time', got {weighting!r}")
+
+
+def _weight_bytes(n_lags: int, weighting: str) -> int:
+    """Forecast the shares of the lag times in the full window and in its two halves."""
+
+    return 0 if weighting == "uniform" else 16 * n_lags
+
+
+def _line_basis(t: np.ndarray, weighting: str) -> _LineBasis:
+    """Prepare fits on ascending positive times ``t`` for any number of curves."""
+
+    shares = None
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if weighting == "uniform":
+            center = float(np.mean(t))
+            arms = t - center
+            spread = float(np.dot(arms, arms))
+        else:
+            # The first time is the smallest, so these ratios to it cannot overflow.
+            shares = t[0] / t
+            shares /= np.sum(shares)
+            if shares[-1] < np.finfo(np.float64).tiny:
+                # A late time has leverage even with a tiny weight, so it may not vanish.
+                raise ValueError(
+                    "lag-time range too wide for inverse_time in float64, use a narrower "
+                    "time_window"
+                )
+            center = float(np.dot(shares, t))
+            offsets = t - center
+            arms = shares * offsets
+            spread = float(np.dot(arms, offsets))
+    if not np.isfinite(spread) or spread <= 0.0:
         raise ValueError("time_window points cannot fit a finite slope in float64")
-    return t_mean, dt, denom
+    return _LineBasis(center, arms, spread, shares)
 
 
-def _ols_1d(y: np.ndarray, basis: tuple[float, np.ndarray, float]) -> tuple[float, float]:
-    """Fit y = intercept + slope * t on one replica in centered float64 OLS."""
+def _fit_line(y: np.ndarray, basis: _LineBasis) -> tuple[float, float]:
+    """Fit ``y = intercept + slope * t`` for one curve by centered float64 least squares."""
 
-    t_mean, dt, denom = basis
     with np.errstate(over="ignore", invalid="ignore"):
-        y_mean = float(np.mean(y))
-        slope = float(np.dot(y - y_mean, dt)) / denom
-        intercept = y_mean - slope * t_mean
+        y_mean = float(np.mean(y) if basis.shares is None else np.dot(basis.shares, y))
+        slope = float(np.dot(y - y_mean, basis.arms)) / basis.spread
+        intercept = y_mean - slope * basis.center
     if not np.isfinite(slope) or not np.isfinite(intercept):
         raise ValueError("linear window fit overflowed float64")
     return intercept, slope
