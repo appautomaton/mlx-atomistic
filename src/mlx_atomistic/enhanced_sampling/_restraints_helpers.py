@@ -18,6 +18,7 @@ from mlx_atomistic._dihedral_geometry import (
     dihedral_geometry,
     wrap_iupac_angle_mx,
 )
+from mlx_atomistic._nearest_image import prepare_cell, shortest_images
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.enhanced_sampling._umbrella_helpers import _apply_unwrapped_molecular_virial
 from mlx_atomistic.enhanced_sampling.cv import (
@@ -28,20 +29,6 @@ from mlx_atomistic.enhanced_sampling.cv import (
 from mlx_atomistic.forcefields import _explicit_intramolecular_zero_virial
 from mlx_atomistic.metal_kernels import _sum_atom_vectors
 from mlx_atomistic.nonbonded import normalize_molecule_ids
-
-_OFFSETS_27_FP64 = np.asarray(
-    [
-        (0, 0, 0),
-        *[
-            (i, j, k)
-            for i in (-1, 0, 1)
-            for j in (-1, 0, 1)
-            for k in (-1, 0, 1)
-            if (i, j, k) != (0, 0, 0)
-        ],
-    ],
-    dtype=np.float64,
-)
 
 
 def _freeze_array(values: np.ndarray, *, dtype: object) -> np.ndarray:
@@ -362,22 +349,14 @@ def _is_diagonal_cell_fp64(cell_matrix: np.ndarray) -> bool:
 
 
 def _minimum_image_fp64(dr: np.ndarray, cell_matrix: np.ndarray | None) -> np.ndarray:
-    """Apply exact FP64 minimum-image convention for orthorhombic or triclinic cells."""
+    """Return shortest images in FP64, whichever vectors describe the lattice."""
 
     if cell_matrix is None:
         return dr
     if _is_diagonal_cell_fp64(cell_matrix):
         lengths = np.diag(cell_matrix)
         return dr - lengths * np.round(dr / lengths)
-    inv = np.linalg.inv(cell_matrix)
-    frac = dr @ inv
-    base_offset = np.round(frac)
-    base = dr - base_offset @ cell_matrix
-    shifts = _OFFSETS_27_FP64 @ cell_matrix
-    candidates = base[..., None, :] + shifts
-    best = np.argmin(np.sum(candidates * candidates, axis=-1), axis=-1)
-    chosen = _OFFSETS_27_FP64[best]
-    return dr + (chosen - base_offset) @ cell_matrix
+    return shortest_images(dr, *prepare_cell(cell_matrix))
 
 
 def _group_com_fp64(
