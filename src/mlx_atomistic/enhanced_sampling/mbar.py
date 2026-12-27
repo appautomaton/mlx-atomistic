@@ -36,6 +36,7 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _scale_mbar_covariance_g_k,
     _solve_mbar_sampled,
     _solve_mbar_workspace_bytes,
+    _state_path_workspace_bytes,
     _validate_mbar_inputs,
     _validate_positive_scalar,
     _validate_range_pair,
@@ -536,6 +537,169 @@ def solve_mbar(
         n_iterations=total_iters,
         n_sampled_states=int(n_s.shape[0]),
         problem_digest=problem_digest,
+    )
+
+
+@dataclass(frozen=True)
+class StatePathResult:
+    """Free energy along an ordered sequence of states, with read-only arrays.
+
+    Args:
+        states: Selected state indices in the order of the path, ``S`` values.
+        step_energies: Free energy of each state minus that of the state before
+            it, shape ``(S - 1,)``.
+        step_covariance: Joint covariance of the steps in squared energy units,
+            shape ``(S - 1, S - 1)``.
+        free_energy_difference: Free energy of the last state minus that of the
+            first state.
+        standard_error: Standard error of ``free_energy_difference``. It contains
+            the covariances between the steps.
+        kbt: Thermal energy ``k_B * T`` that sets the energy unit.
+    """
+
+    states: tuple[int, ...]
+    step_energies: np.ndarray
+    step_covariance: np.ndarray
+    free_energy_difference: float
+    standard_error: float
+    kbt: float
+
+
+def _successive_contrasts(block: np.ndarray) -> np.ndarray:
+    """Return the covariance of the differences between successive rows of ``block``."""
+
+    steps = block[1:, 1:] + block[:-1, :-1]
+    steps -= block[1:, :-1] + block[:-1, 1:]
+    return steps
+
+
+def _check_contrast_covariance(covariance: np.ndarray, states: np.ndarray) -> None:
+    """Refuse a covariance that no differences between these distinct states can have."""
+
+    block = np.asarray(covariance[states[:, None], states], dtype=np.float64)
+    largest = max(float(np.max(block)), -float(np.min(block)))
+    if not np.isfinite(largest):
+        msg = "mbar.covariance must be finite for the selected states"
+        raise ValueError(msg)
+    # Each entry sums up to K overlap modes, and a common part cancels in it. Its rounding
+    # error can therefore exceed a tiny entry, and one squared kBT is the smallest scale.
+    rounding = 8.0 * covariance.shape[0] * np.finfo(np.float64).eps * max(1.0, largest)
+    if float(np.max(block - block.T)) > rounding:
+        msg = "mbar.covariance is not symmetric for the selected states"
+        raise ValueError(msg)
+    contrasts = _successive_contrasts(block)
+    if not np.all(np.isfinite(contrasts)):
+        msg = "the variances of the selected differences are not finite in float64"
+        raise ValueError(msg)
+    # The smallest eigenvalue bounds the variance of every combination of differences.
+    lowest = float(np.min(np.linalg.eigvalsh(contrasts), initial=0.0))
+    if lowest < -rounding * len(states):
+        msg = (
+            "mbar.covariance is inconsistent for the selected states. A combination of their "
+            f"differences has the variance {lowest:.3e} in squared units of kBT"
+        )
+        raise ValueError(msg)
+
+
+def state_path_from_mbar(
+    mbar: MBARResult,
+    states: Sequence[int] | np.ndarray,
+    *,
+    kbt: float,
+) -> StatePathResult:
+    """Report the free energy along selected states of one solved MBAR problem.
+
+    The steps of a path share samples and states, so their errors are correlated.
+    Add steps with ``step_covariance``. A sum of their variances alone can be far
+    too small or too large. Correlation in time is already part of
+    ``mbar.covariance`` if ``solve_mbar`` received the statistical inefficiencies.
+
+    The order of ``states`` is the direction of the path. States may be skipped or
+    repeated, and a path that ends where it starts gives exactly zero with a
+    standard error of zero. The target of ``mbar.log_weights`` has no influence.
+
+    One leg of a hydration free energy is one such path. If the path removes the
+    interactions of a solute with its solvent, the free energy of solvation is
+    ``-free_energy_difference``. This holds for unchanged internal interactions and
+    equal standard concentrations in gas and solution. The chemistry of the end
+    states and corrections for restraints, net charge or another standard state
+    remain with the caller.
+
+    Args:
+        mbar: Converged result with connected sampled overlap.
+        states: At least two state indices, counted from 0.
+        kbt: Positive thermal energy ``k_B * T`` in the wanted energy unit.
+
+    Returns:
+        Step energies with their joint covariance, and the total with its error.
+
+    Raises:
+        TypeError: If ``mbar`` is not an ``MBARResult``.
+        ValueError: If the result is not identified, if an index is not an integer
+            in range, if the selected covariance is not symmetric or gives a
+            significantly negative variance, or if a value is not finite.
+        MemoryError: If the forecasted workspace exceeds the shared memory budget.
+    """
+
+    kbt_val = _validate_positive_scalar(kbt, name="kbt")
+    _require_identified_mbar(mbar)
+    raw_fe, _ = _inspect_real_array(mbar.free_energies, name="mbar.free_energies")
+    raw_cov, _ = _inspect_real_array(mbar.covariance, name="mbar.covariance")
+    if raw_fe.ndim != 1 or raw_cov.shape != 2 * raw_fe.shape:
+        msg = (
+            "mbar.free_energies and mbar.covariance must have shapes (K,) and (K, K), "
+            f"got {raw_fe.shape} and {raw_cov.shape}"
+        )
+        raise ValueError(msg)
+    n_states = int(raw_fe.shape[0])
+    if (
+        not isinstance(states, (Sequence, np.ndarray))
+        or getattr(states, "ndim", 1) != 1
+        or len(states) < 2
+    ):
+        msg = "states must be an ordered sequence of at least two state indices"
+        raise ValueError(msg)
+    _admission.admit(additional_bytes=_state_path_workspace_bytes(len(states)))
+    for state in states:
+        if isinstance(state, (bool, np.bool_)) or not isinstance(state, (int, np.integer)):
+            msg = f"states must contain integers, got {state!r}"
+            raise ValueError(msg)
+        if not 0 <= state < n_states:
+            msg = f"state {state} is outside the {n_states} states of the MBAR result"
+            raise ValueError(msg)
+    path = np.array(states, dtype=np.int64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        _check_contrast_covariance(raw_cov, np.unique(path))
+        energies = np.asarray(raw_fe[path], dtype=np.float64)
+        block = np.asarray(raw_cov[path[:, None], path], dtype=np.float64)
+        ends = float(block[-1, -1] + block[0, 0] - (block[0, -1] + block[-1, 0]))
+        steps = _successive_contrasts(block)
+        del block
+        diagonal = np.einsum("ii->i", steps)
+        np.maximum(diagonal, 0.0, out=diagonal)
+        # Two factors, because the square of kbt may overflow where its product is zero.
+        steps *= kbt_val
+        steps *= kbt_val
+        step_energies = kbt_val * np.diff(energies)
+        difference = kbt_val * float(energies[-1] - energies[0])
+        standard_error = kbt_val * float(np.sqrt(max(ends, 0.0)))
+    if not (
+        np.all(np.isfinite(step_energies))
+        and np.all(np.isfinite(steps))
+        and np.isfinite(difference)
+        and np.isfinite(standard_error)
+    ):
+        msg = "the free energies of the path or their covariance are not finite in float64"
+        raise ValueError(msg)
+    for arr in (step_energies, steps):
+        arr.setflags(write=False)
+    return StatePathResult(
+        states=tuple(path.tolist()),
+        step_energies=step_energies,
+        step_covariance=steps,
+        free_energy_difference=difference,
+        standard_error=standard_error,
+        kbt=kbt_val,
     )
 
 
@@ -1159,11 +1323,13 @@ __all__ = [
     "MBARResult",
     "PMF1DResult",
     "PMF2DResult",
+    "StatePathResult",
     "binding_free_energy_from_1d_pmf",
     "circular_statistical_inefficiency",
     "pmf_1d_from_mbar",
     "pmf_2d_from_mbar",
     "solve_mbar",
+    "state_path_from_mbar",
     "statistical_inefficiency",
 ]
 

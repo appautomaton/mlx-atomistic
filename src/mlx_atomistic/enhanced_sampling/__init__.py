@@ -44,11 +44,13 @@ if TYPE_CHECKING:
         MBARResult,
         PMF1DResult,
         PMF2DResult,
+        StatePathResult,
         binding_free_energy_from_1d_pmf,
         circular_statistical_inefficiency,
         pmf_1d_from_mbar,
         pmf_2d_from_mbar,
         solve_mbar,
+        state_path_from_mbar,
         statistical_inefficiency,
     )
     from mlx_atomistic.enhanced_sampling.metadynamics import (
@@ -129,6 +131,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.umbrella",
         "PeriodicTorsionBiasPotential",
     ),
+    "StatePathResult": ("mlx_atomistic.enhanced_sampling.mbar", "StatePathResult"),
     "ThermodynamicIntegrationResult": (
         "mlx_atomistic.enhanced_sampling.thermodynamic_integration",
         "ThermodynamicIntegrationResult",
@@ -213,6 +216,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "simulate_metadynamics_nvt",
     ),
     "solve_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "solve_mbar"),
+    "state_path_from_mbar": (
+        "mlx_atomistic.enhanced_sampling.mbar",
+        "state_path_from_mbar",
+    ),
     "statistical_inefficiency": (
         "mlx_atomistic.enhanced_sampling.mbar",
         "statistical_inefficiency",
@@ -259,6 +266,7 @@ __all__ = [
     "PMF1DResult",
     "PMF2DResult",
     "PeriodicTorsionBiasPotential",
+    "StatePathResult",
     "ThermodynamicIntegrationResult",
     "TimeSlicedConvergenceResult",
     "TransitionCountResult",
@@ -283,6 +291,7 @@ __all__ = [
     "sample_bin_microstates",
     "simulate_metadynamics_nvt",
     "solve_mbar",
+    "state_path_from_mbar",
     "statistical_inefficiency",
     "tiwary_parrinello_reweight",
     "verify_enhanced_sampling_bundle",
