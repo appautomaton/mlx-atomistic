@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from math import pi
 from pathlib import Path
@@ -537,28 +538,33 @@ def test_upf_nlcc_xc_spin_polarized_and_unsupported_functional_rejection(tmp_pat
     delta = _smooth_valence_density(basis.grid, electron_count=1.0, relative_modulation=0.2)
     delta = delta - np.mean(delta)
     eps = 5.0e-2
-    e_up_p = periodic_upf_nlcc_xc(
-        rho_v + eps * delta,
-        pseudo,
-        basis,
-        positions,
-        xc_functional=spin_xc,
-        spin_densities=(rho_up + eps * delta, rho_down),
-    ).xc_energy
-    e_up_m = periodic_upf_nlcc_xc(
-        rho_v - eps * delta,
-        pseudo,
-        basis,
-        positions,
-        xc_functional=spin_xc,
-        spin_densities=(rho_up - eps * delta, rho_down),
-    ).xc_energy
-    np.testing.assert_allclose(
-        (e_up_p - e_up_m) / (2.0 * eps),
-        float(np.sum(v_up * delta) * basis.grid.dv),
-        rtol=1e-3,
-        atol=1e-6,
-    )
+    for channel_idx, potential in enumerate((v_up, v_down)):
+        up_p = rho_up + (eps * delta if channel_idx == 0 else 0.0)
+        dn_p = rho_down + (eps * delta if channel_idx == 1 else 0.0)
+        up_m = rho_up - (eps * delta if channel_idx == 0 else 0.0)
+        dn_m = rho_down - (eps * delta if channel_idx == 1 else 0.0)
+        e_p = periodic_upf_nlcc_xc(
+            rho_v + eps * delta,
+            pseudo,
+            basis,
+            positions,
+            xc_functional=spin_xc,
+            spin_densities=(up_p, dn_p),
+        ).xc_energy
+        e_m = periodic_upf_nlcc_xc(
+            rho_v - eps * delta,
+            pseudo,
+            basis,
+            positions,
+            xc_functional=spin_xc,
+            spin_densities=(up_m, dn_m),
+        ).xc_energy
+        np.testing.assert_allclose(
+            (e_p - e_m) / (2.0 * eps),
+            float(np.sum(potential * delta) * basis.grid.dv),
+            rtol=1e-3,
+            atol=1e-6,
+        )
 
     # Unsupported functionals (meta-GGA stub, spin/unpolarized mismatch, bad spin sum) fail.
     class _UnsupportedMetaGGA:
@@ -586,6 +592,93 @@ def test_upf_nlcc_xc_spin_polarized_and_unsupported_functional_rejection(tmp_pat
             xc_functional=spin_xc,
             spin_densities=(rho_up * 1.1, rho_down),
         )
+
+
+def test_upf_nlcc_spin_recovers_libxc_two_channel_potentials_and_energy(tmp_path: Path):
+    """Recover committed Libxc spin potentials and energy after splitting out an analytic core."""
+
+    fixture = Path(__file__).parent / "fixtures/dft/silicon-paired-kpoint-pyscf.json"
+    reference = json.loads(fixture.read_text(encoding="utf-8"))["spin_pbe"]
+    grid = RealSpaceGrid(tuple(reference["grid"]), tuple(reference["lengths_bohr"]))
+    basis = PlaneWaveBasis(grid=grid, cutoff_hartree=10.0)
+    fractional = np.stack(
+        np.meshgrid(*[np.arange(size) / size for size in grid.shape], indexing="ij"), axis=-1
+    )
+    total_channels = []
+    for channel in reference["channels"]:
+        density = np.full(grid.shape, channel["mean"], dtype=np.float64)
+        for amplitude, wave, phase in channel["waves"]:
+            density += amplitude * np.cos(2.0 * pi * fractional @ np.array(wave) + phase)
+        total_channels.append(density)
+    total_up, total_down = total_channels
+
+    alpha = 0.6
+    amplitude = 0.016
+    pseudo, q_core_exact = _gaussian_core_upf(
+        tmp_path,
+        alpha=alpha,
+        amplitude=amplitude,
+        n_points=501,
+        r_max=10.0,
+        name="libxc_spin_core.upf",
+    )
+    position = np.array([[1.8, 2.5, 3.1]], dtype=np.float64)
+
+    # Analytic periodic Fourier coefficients of A * exp(-alpha * |r - R|^2) on this grid.
+    freqs = [np.fft.fftfreq(n) * n for n in grid.shape]
+    m0, m1, m2 = np.meshgrid(*freqs, indexing="ij")
+    recip = 2.0 * pi * np.linalg.inv(np.asarray(grid.cell.matrix, dtype=np.float64)).T
+    g_vecs = m0[..., None] * recip[0] + m1[..., None] * recip[1] + m2[..., None] * recip[2]
+    g2 = np.sum(g_vecs * g_vecs, axis=-1)
+    g_dot_r = np.sum(g_vecs * position[0], axis=-1)
+    core_hat = (q_core_exact / float(grid.volume)) * np.exp(-g2 / (4.0 * alpha) - 1j * g_dot_r)
+    rho_core_exact = np.fft.ifftn(core_hat * float(grid.size)).real
+
+    val_up = total_up - 0.5 * rho_core_exact
+    val_down = total_down - 0.5 * rho_core_exact
+    assert float(val_up.min()) > 1.0e-3
+    assert float(val_down.min()) > 1.0e-3
+    rho_valence = val_up + val_down
+
+    spin_xc = ProductionSpinPBEExchangeCorrelation()
+    res = periodic_upf_nlcc_xc(
+        rho_valence,
+        pseudo,
+        basis,
+        position,
+        xc_functional=spin_xc,
+        spin_densities=(val_up, val_down),
+    )
+    assert res.spin_potentials is not None
+    assert res.xc_energy == pytest.approx(reference["energy_hartree"], abs=1.0e-5)
+    sampled = np.stack(res.spin_potentials, axis=0).reshape(2, -1)[:, :: reference["stride"]]
+    np.testing.assert_allclose(sampled, reference["potentials_hartree"], rtol=0.0, atol=2.0e-6)
+
+    # Shifted core placement must be visibly detected in both channels.
+    shifted = periodic_upf_nlcc_xc(
+        rho_valence,
+        pseudo,
+        basis,
+        position + np.array([[0.9, 0.0, 0.0]]),
+        xc_functional=spin_xc,
+        spin_densities=(val_up, val_down),
+    )
+    assert shifted.spin_potentials is not None
+    shifted_sampled = np.stack(shifted.spin_potentials, axis=0).reshape(2, -1)[
+        :, :: reference["stride"]
+    ]
+    assert np.max(np.abs(shifted_sampled[0] - reference["potentials_hartree"][0])) > 1.0e-3
+    assert np.max(np.abs(shifted_sampled[1] - reference["potentials_hartree"][1])) > 1.0e-3
+
+    # Omitting the core from the down channel (all core placed in up) must be detected.
+    skewed_core = spin_xc.evaluate(
+        mx.array((val_up + rho_core_exact).astype(np.float32)),
+        mx.array(val_down.astype(np.float32)),
+        grid,
+    )
+    skewed_sampled = np.asarray(skewed_core.potentials).reshape(2, -1)[:, :: reference["stride"]]
+    assert np.max(np.abs(skewed_sampled[0] - reference["potentials_hartree"][0])) > 1.0e-3
+    assert np.max(np.abs(skewed_sampled[1] - reference["potentials_hartree"][1])) > 1.0e-3
 
 
 def test_upf_nlcc_forces_exact_sign_and_finite_differences(tmp_path: Path):
