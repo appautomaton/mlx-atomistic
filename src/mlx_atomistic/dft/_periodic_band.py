@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -49,7 +48,7 @@ from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._periodic_spin_validation import (
-    _validate_real_density_metadata,
+    _validate_converged_fixed_spin_source,
     _validated_periodic_spin_densities,
     _validated_real_density_array,
     _validated_spin_channel_metadata,
@@ -66,10 +65,7 @@ from mlx_atomistic.dft.periodic_upf import (
 )
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
-from mlx_atomistic.dft.spin_gga import (
-    _PRODUCTION_SPIN_PBE_CONTRACT_ID,
-    ProductionSpinPBEExchangeCorrelation,
-)
+from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
     _float64_grid_integral,
@@ -863,55 +859,13 @@ def _validated_spin_band_request(
         if point.coordinate_system != "reduced":
             msg = "periodic spin band energies require reduced-coordinate k-points"
             raise ValueError(msg)
-    if not isinstance(source, PeriodicSCFResult):
-        msg = "source must be a converged collinear spin PeriodicSCFResult"
-        raise TypeError(msg)
-    if (
-        not source.converged
-        or source.status != "converged"
-        or source.numerical_status != "converged"
-        or source.continuation is not None
-        or source._checkpoint_state is not None
-    ):
-        msg = (
-            "periodic spin band energies require a converged SCF result "
-            "without pending continuation state"
-        )
-        raise ValueError(msg)
-    if source.point_group_symmetry_reduced:
-        msg = "periodic spin band energies do not support point-group-reduced k-point meshes"
-        raise ValueError(msg)
-    if source.smearing_width_hartree is not None:
-        msg = "periodic spin band energies require fixed occupations without smearing"
-        raise ValueError(msg)
-    if not source.spin_channels:
-        msg = "periodic spin band energies require a collinear spin SCF result"
-        raise ValueError(msg)
-    if source.kpoints:
-        msg = "collinear spin SCF result must store k-points on spin_channels"
-        raise ValueError(msg)
-    if source._spin_mode != "fixed_magnetization":
-        msg = "periodic spin band energies require fixed_magnetization collinear spin"
-        raise ValueError(msg)
-    xc = ProductionSpinPBEExchangeCorrelation()
-    if (
-        source._xc_functional_name != xc.name
-        or source._spin_xc_revision != _PRODUCTION_SPIN_PBE_CONTRACT_ID
-    ):
-        msg = (
-            "periodic spin band energies require "
-            f"{ProductionSpinPBEExchangeCorrelation.__name__} "
-            f"({_PRODUCTION_SPIN_PBE_CONTRACT_ID})"
-        )
-        raise ValueError(msg)
-    policy_precision = (
-        source.batch_policy.get("hpsi_precision", "standard")
-        if isinstance(source.batch_policy, Mapping)
-        else None
+    source = _validate_converged_fixed_spin_source(
+        system,
+        source,
+        context="periodic spin band energies",
+        system_context="periodic spin band system",
     )
-    if source._hpsi_precision != "standard" or policy_precision != "standard":
-        msg = "periodic spin band energies require standard Hpsi precision"
-        raise ValueError(msg)
+    xc = ProductionSpinPBEExchangeCorrelation()
     has_nlcc = _validate_periodic_upf_nlcc_execution(
         system.pseudopotentials,
         spin=True,
@@ -924,33 +878,6 @@ def _validated_spin_band_request(
         allow_gpu=True,
         allow_fixed_collinear_spin=True,
     )
-    if source.system_fingerprint is None or source.system_fingerprint != system.fingerprint:
-        msg = "SCF result system_fingerprint must match the periodic system"
-        raise ValueError(msg)
-    _validate_real_density_metadata(
-        source.density,
-        expected_shape=system.grid.shape,
-        label="SCF density",
-        context="periodic spin band system",
-    )
-    if source.magnetization_density is None:
-        msg = "collinear spin SCF result is missing magnetization_density"
-        raise ValueError(msg)
-    _validate_real_density_metadata(
-        source.magnetization_density,
-        expected_shape=system.grid.shape,
-        label="spin magnetization density",
-        context="periodic spin band system",
-    )
-    count_tolerance = max(1.0e-4, 1.0e-5 * system.electron_count)
-    if not np.isfinite(source.electron_count) or not np.isclose(
-        source.electron_count,
-        system.electron_count,
-        rtol=0.0,
-        atol=count_tolerance,
-    ):
-        msg = "SCF electron count does not match the periodic spin band system"
-        raise ValueError(msg)
 
     cell_matrix = np.asarray(system.grid.cell.matrix, dtype=np.float64)
     spin_meta = _validated_spin_channel_metadata(

@@ -6,14 +6,18 @@ from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Literal
 
+import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_analytic_stress import (
     _evaluate_periodic_analytic_stress,
 )
 from mlx_atomistic.dft._periodic_frozen_energy import (
     _evaluate_periodic_frozen_energy,
+    _evaluate_periodic_spin_frozen_energy,
+    _spin_frozen_energy_workspace_bytes,
 )
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
@@ -24,6 +28,11 @@ from mlx_atomistic.dft._periodic_models import (
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _validate_periodic_upf_nlcc_execution,
 )
+from mlx_atomistic.dft._periodic_spin_validation import (
+    _validate_compact_orbital_finiteness,
+    _validate_converged_fixed_spin_source,
+    _validated_spin_channel_metadata,
+)
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.kpoints import KPointMesh
@@ -31,6 +40,8 @@ from mlx_atomistic.dft.periodic_scf import (
     _run_periodic_scf_fixed_topology,
     run_periodic_scf,
 )
+from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
+from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 HARTREE_PER_BOHR3_TO_GPA = 29421.02648438959
@@ -249,15 +260,19 @@ def _requested_components(mode: PeriodicStressMode) -> tuple[tuple[str, int, int
     return ()
 
 
+def _result_kpoints(result: PeriodicSCFResult):
+    return result.spin_channels[0].kpoints if result.spin_channels else result.kpoints
+
+
 def _active_integer_sets(result: PeriodicSCFResult) -> tuple[np.ndarray, ...]:
     return tuple(
         np.asarray(point.basis.active_integer_g, dtype=np.int32)
-        for point in result.kpoints
+        for point in _result_kpoints(result)
     )
 
 
 def _active_counts(result: PeriodicSCFResult) -> tuple[int, ...]:
-    return tuple(int(point.basis.active_count) for point in result.kpoints)
+    return tuple(int(point.basis.active_count) for point in _result_kpoints(result))
 
 
 def _explicit_xc_name(xc_functional: object) -> str | None:
@@ -400,10 +415,15 @@ def _resolve_stress_request(
     n_bands: int | None,
     config: PeriodicStressConfig | None,
     scf_config: PeriodicSCFConfig | None,
-    xc_functional: ExchangeCorrelationFunctional | None,
+    xc_functional: ExchangeCorrelationFunctional | ProductionSpinPBEExchangeCorrelation | None,
     base_result: PeriodicSCFResult | None,
     route_label: str,
-) -> tuple[PeriodicStressConfig, PeriodicSCFConfig, ExchangeCorrelationFunctional]:
+    allow_spin_frozen_gth: bool = False,
+) -> tuple[
+    PeriodicStressConfig,
+    PeriodicSCFConfig,
+    ExchangeCorrelationFunctional | ProductionSpinPBEExchangeCorrelation,
+]:
     if not isinstance(system, PeriodicDFTSystem):
         raise TypeError("system must be PeriodicDFTSystem")
     if not isinstance(kpoint_mesh, KPointMesh):
@@ -427,8 +447,75 @@ def _resolve_stress_request(
         raise TypeError("scf_config must be PeriodicSCFConfig")
     if base_result is not None and not isinstance(base_result, PeriodicSCFResult):
         raise TypeError("base_result must be PeriodicSCFResult")
-    if scf_config is not None and scf_config.spin is not None:
-        raise ValueError(f"{route_label} does not support collinear spin calculations")
+
+    config_has_spin = scf_config is not None and scf_config.spin is not None
+    base_has_spin = base_result is not None and bool(base_result.spin_channels)
+    if config_has_spin or base_has_spin:
+        if not allow_spin_frozen_gth:
+            if config_has_spin:
+                raise ValueError(f"{route_label} does not support collinear spin calculations")
+            raise ValueError(
+                "base_result is spin-polarized, which periodic stress does not support"
+            )
+        if not config_has_spin:
+            raise ValueError(
+                "base_result is spin-polarized and requires explicit "
+                "fixed_magnetization scf_config"
+            )
+        assert scf_config is not None and scf_config.spin is not None
+        if resolved.electronic_response != "frozen_variational":
+            raise ValueError(
+                "collinear spin finite-difference stress supports "
+                "frozen_variational response only"
+            )
+        if scf_config.spin.mode != "fixed_magnetization":
+            raise ValueError(
+                "collinear spin finite-difference stress supports "
+                "fixed_magnetization mode only"
+            )
+        if scf_config.smearing is not None or (
+            base_result is not None and base_result.smearing_width_hartree is not None
+        ):
+            raise ValueError(
+                "collinear spin finite-difference stress requires fixed "
+                "integer occupations without smearing"
+            )
+        if scf_config.hpsi_precision != "standard":
+            raise ValueError(
+                "collinear spin finite-difference stress requires standard Hpsi precision"
+            )
+        if mx.default_device().type != mx.DeviceType.cpu:
+            raise ValueError(
+                "collinear spin frozen finite-difference stress supports CPU execution only"
+            )
+        if any(
+            pseudo.format != PseudopotentialFormat.GTH
+            for pseudo in system.pseudopotentials
+        ):
+            raise ValueError(
+                "collinear spin frozen finite-difference stress supports GTH "
+                "pseudopotentials only"
+            )
+        if (
+            xc_functional is not None
+            and type(xc_functional) is not ProductionSpinPBEExchangeCorrelation
+        ):
+            raise ValueError(
+                "collinear spin frozen finite-difference stress supports "
+                "ProductionSpinPBEExchangeCorrelation only"
+            )
+        if base_result is not None and not base_has_spin:
+            raise ValueError(
+                "base_result must be a collinear spin PeriodicSCFResult when "
+                "spin is configured"
+            )
+        spin_functional = (
+            ProductionSpinPBEExchangeCorrelation()
+            if xc_functional is None
+            else xc_functional
+        )
+        return resolved, scf_config, spin_functional
+
     if scf_config is not None:
         resolved_scf = scf_config
     elif base_result is not None and base_result.smearing_width_hartree is not None:
@@ -454,13 +541,7 @@ def _resolve_stress_request(
     )
     _validate_periodic_upf_nlcc_execution(
         system.pseudopotentials,
-        spin=(
-            resolved_scf.spin is not None
-            or (
-                base_result is not None
-                and bool(base_result.spin_channels)
-            )
-        ),
+        spin=False,
         smearing=(
             resolved_scf.smearing is not None
             or (
@@ -559,6 +640,7 @@ def periodic_analytic_stress(
         xc_functional=xc_functional,
         base_result=base_result,
         route_label="analytic stress",
+        allow_spin_frozen_gth=False,
     )
     started = perf_counter()
     scf_evaluations = 0
@@ -632,17 +714,22 @@ def periodic_finite_difference_stress(
 
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system at the
-            unstrained cell.
+            unstrained cell. Collinear spin frozen finite-difference stress is
+            supported on CPU only for GTH systems with fixed-magnetization,
+            fixed-occupation ``ProductionSpinPBEExchangeCorrelation``, standard
+            ``Hpsi`` precision, unreduced k-point meshes, and
+            ``electronic_response="frozen_variational"``.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
         n_bands: Fixed computed band count. When omitted with ``base_result``,
             the common stored band count across ``base_result.kpoints`` is
             validated and retained for reconverged strain solves.
         config: Numerical strain and topology controls.
-        scf_config: Exact periodic SCF controls. When omitted with a smeared
-            ``base_result``, the default configuration inherits the source
-            Fermi-Dirac smearing width. An explicit ``scf_config`` must match
-            the source occupation mode and smearing width.
+        scf_config: Exact periodic SCF controls. For unpolarized calculations,
+            omitting ``scf_config`` with a smeared ``base_result`` inherits the
+            source Fermi-Dirac smearing width, while an explicit ``scf_config``
+            must match the source occupation mode and smearing width. Collinear
+            spin calculations require explicit ``fixed_magnetization`` controls.
         xc_functional: Exchange-correlation functional. Any explicit name
             conflict against a recorded ``base_result`` functional is rejected
             before frozen-energy evaluation, seed preparation, or strained SCF
@@ -659,7 +746,7 @@ def periodic_finite_difference_stress(
             consistency, or plane-wave topology fails.
     """
 
-    resolved, resolved_scf, _functional = _resolve_stress_request(
+    resolved, resolved_scf, functional = _resolve_stress_request(
         system,
         cutoff_hartree=cutoff_hartree,
         kpoint_mesh=kpoint_mesh,
@@ -669,7 +756,9 @@ def periodic_finite_difference_stress(
         xc_functional=xc_functional,
         base_result=base_result,
         route_label="finite-difference stress",
+        allow_spin_frozen_gth=True,
     )
+    is_spin = resolved_scf.spin is not None
     started = perf_counter()
     scf_evaluations = 0
     continuation_uses = 0
@@ -680,30 +769,105 @@ def periodic_finite_difference_stress(
             kpoint_mesh=kpoint_mesh,
             n_bands=n_bands,
             config=resolved_scf,
-            xc_functional=xc_functional,
+            xc_functional=None if is_spin else xc_functional,
             observer=observer,
         )
         scf_evaluations += 1
-    resolved_n_bands = _validate_scf_state(
-        system,
-        base_result,
-        cutoff_hartree=cutoff_hartree,
-        kpoint_mesh=kpoint_mesh,
-        n_bands=n_bands,
-        label="base_result",
-        scf_config=resolved_scf,
-        xc_functional=xc_functional,
-    )
-    base_variational_error = None
-    if resolved.electronic_response == "frozen_variational":
-        frozen_base_energy = _evaluate_periodic_frozen_energy(
+
+    spin_occupied_counts: tuple[int, int] | None = None
+    spin_owned_by_channel = None
+    if is_spin:
+        assert resolved_scf.spin is not None
+        assert isinstance(functional, ProductionSpinPBEExchangeCorrelation)
+        base_result = _validate_converged_fixed_spin_source(
             system,
+            base_result,
+            context="collinear spin periodic stress",
+            system_context="periodic spin stress system",
+        )
+        spin_meta = _validated_spin_channel_metadata(
+            system,
+            base_result,
+            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+            context="collinear spin periodic stress",
+            system_context="periodic spin stress system",
+            require_compact_states=True,
+            require_consistent_cutoff=True,
+            require_integrated_magnetization=True,
+            expected_kpoint_mesh=kpoint_mesh,
+            expected_cutoff_hartree=cutoff_hartree,
+            expected_n_bands=n_bands,
+            expected_magnetization=resolved_scf.spin.magnetization,
+            require_explicit_owner_indices=True,
+        )
+        if spin_meta.occupied_band_counts is None:
+            raise ValueError(
+                "collinear spin periodic stress requires fixed integer channel occupations"
+            )
+        spin_occupied_counts = spin_meta.occupied_band_counts
+        spin_owned_by_channel = spin_meta.owned_by_channel
+        resolved_n_bands = spin_meta.band_count
+        _admission.admit(
+            additional_bytes=_spin_frozen_energy_workspace_bytes(
+                system,
+                base_result,
+                spin_owned_by_channel[0],
+                band_count=resolved_n_bands,
+                config=resolved_scf,
+            )
+        )
+        _validate_compact_orbital_finiteness(
+            spin_owned_by_channel,
+            context="collinear spin periodic stress",
+        )
+    else:
+        resolved_n_bands = _validate_scf_state(
+            system,
+            base_result,
+            cutoff_hartree=cutoff_hartree,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=n_bands,
+            label="base_result",
+            scf_config=resolved_scf,
+            xc_functional=xc_functional,
+        )
+
+    def evaluate_frozen(
+        target_system: PeriodicDFTSystem,
+        *,
+        check_base_densities: bool = False,
+    ):
+        if is_spin:
+            assert spin_occupied_counts is not None
+            assert spin_owned_by_channel is not None
+            assert isinstance(functional, ProductionSpinPBEExchangeCorrelation)
+            return _evaluate_periodic_spin_frozen_energy(
+                target_system,
+                base_result,
+                cutoff_hartree=cutoff_hartree,
+                kpoint_mesh=kpoint_mesh,
+                config=resolved_scf,
+                spin_xc=functional,
+                observer=observer,
+                occupied_band_counts=spin_occupied_counts,
+                owned_by_channel=spin_owned_by_channel,
+                check_base_channel_densities=check_base_densities,
+            )
+        return _evaluate_periodic_frozen_energy(
+            target_system,
             base_result,
             cutoff_hartree=cutoff_hartree,
             kpoint_mesh=kpoint_mesh,
             config=resolved_scf,
             xc_functional=xc_functional,
             observer=observer,
+        )
+
+    base_variational_error = None
+    if resolved.electronic_response == "frozen_variational":
+        frozen_base_energy = evaluate_frozen(
+            system,
+            check_base_densities=is_spin,
         ).total_energy
         base_variational_error = abs(frozen_base_energy - base_result.total_energy)
         if base_variational_error > resolved.variational_energy_tolerance:
@@ -711,12 +875,19 @@ def periodic_finite_difference_stress(
                 "base frozen variational energy differs from the converged SCF by "
                 f"{base_variational_error:.6g} Hartree"
             )
-    reference_topology = _active_integer_sets(base_result)
+    use_seeds = (
+        resolved.electronic_response == "reconverged" and resolved.reuse_scf_state
+    )
+    reference_topology = (
+        _active_integer_sets(base_result)
+        if resolved.electronic_response == "reconverged"
+        else ()
+    )
     base_matrix = np.asarray(system.grid.cell.matrix, dtype=np.float64)
     base_volume = float(system.grid.volume)
-    density_seed = base_result.density if resolved.reuse_scf_state else None
+    density_seed = base_result.density if use_seeds else None
     coefficient_seed = (
-        base_result.continuation_coefficients if resolved.reuse_scf_state else None
+        base_result.continuation_coefficients if use_seeds else None
     )
     samples: list[PeriodicStressSample] = []
     effective_steps: dict[str, float] = {}
@@ -736,15 +907,7 @@ def periodic_finite_difference_stress(
     ) -> tuple[float, PeriodicStressSample, bool]:
         nonlocal scf_evaluations, continuation_uses
         if resolved.electronic_response == "frozen_variational":
-            frozen = _evaluate_periodic_frozen_energy(
-                strained,
-                base_result,
-                cutoff_hartree=cutoff_hartree,
-                kpoint_mesh=kpoint_mesh,
-                config=resolved_scf,
-                xc_functional=xc_functional,
-                observer=observer,
-            )
+            frozen = evaluate_frozen(strained)
             if abs(frozen.electron_count - system.electron_count) > 1.0e-4:
                 raise ValueError("frozen variational state changes the electron count")
             sample = PeriodicStressSample(
