@@ -1,8 +1,8 @@
-"""Mean squared displacement of tracer particles from in-memory frames."""
+"""Tracer and collective charge mean squared displacement from in-memory frames."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -14,6 +14,54 @@ from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell
 _TRICLINIC_OFFSETS: np.ndarray = _TRICLINIC_IMAGE_OFFSETS_NP[1:].astype(np.float64)
 _CERT_HEIGHT_FACTOR = 1.5 * (1.0 - 1e-12)
 _LAZY_SEQ_PRECHECK = 1_048_576
+_CHARGES_EAGER_LIMIT = 1024
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class CollectiveChargeDisplacement:
+    """Multi-time-origin collective charge displacement with self and cross terms.
+
+    Attributes:
+        lag_times: Read-only float64 lag times with shape ``(n_lags,)``, equal
+            to each requested lag index multiplied by ``frame_interval`` in the
+            caller's time unit.
+        origin_counts: Read-only int64 number of time origins averaged at each
+            requested lag, with shape ``(n_lags,)``. Entry ``k`` equals
+            ``n_frames - lags[k]``.
+        total_mean_squared: Read-only float64 mean squared norm of the
+            collective charge displacement vector
+            ``M(t) = sum_i q_i * d_i(t)``, averaged over every available time
+            origin at each requested lag, with shape ``(n_lags,)``. The unit is
+            the caller's ``(charge * length)^2``, and lag 0 is exact zero.
+        self_mean_squared: Read-only float64 self (uncorrelated) contribution
+            ``< sum_i q_i^2 * |d_i(t + k) - d_i(t)|^2 >``, averaged over every
+            available time origin at each requested lag, with shape
+            ``(n_lags,)``. The unit is the caller's ``(charge * length)^2``,
+            and lag 0 is exact zero.
+        cross_mean_squared: Read-only float64 signed distinct (cross)
+            correlation term ``total_mean_squared - self_mean_squared``, equal
+            to the time-origin average of
+            ``sum_{i != j} q_i * q_j * (d_i(t + k) - d_i(t)) . (d_j(t + k) - d_j(t))``,
+            with shape ``(n_lags,)``. The unit is the caller's
+            ``(charge * length)^2``, and lag 0 is exact zero.
+        net_charge: Arithmetic sum ``sum_i q_i`` of the selected particle
+            charges in the caller's charge unit. A nonzero value indicates that
+            uniform translational drift of the selected group contributes to
+            ``total_mean_squared``.
+        largest_step: Largest unwrapped distance any tracked particle (selected
+            charged particles and any ``drift_reference`` particles) moved
+            between two adjacent frames before drift subtraction, in the input
+            length unit.
+    """
+
+    lag_times: np.ndarray
+    origin_counts: np.ndarray
+    total_mean_squared: np.ndarray
+    self_mean_squared: np.ndarray
+    cross_mean_squared: np.ndarray
+    net_charge: float
+    largest_step: float
 
 
 @dataclass(frozen=True)
@@ -270,131 +318,38 @@ def multi_origin_tracer_mean_squared_displacement(
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
-    if cell is not None and not isinstance(cell, Cell):
-        raise TypeError("cell must be a Cell, or None for unwrapped frames")
-    interval = _positive_finite_float(frame_interval, "frame_interval")
-    lag_arr, n_lags, max_lag = _parse_index_input(lags, "lags")
-    if not np.isfinite(float(max_lag) * interval):
-        raise ValueError("lag times overflow float64")
-    tracer_arr: np.ndarray | None = None
-    n_tracers_sel = 0
-    max_tracer = -1
-    if particles is not None:
-        tracer_arr, n_tracers_sel, max_tracer = _parse_index_input(particles, "particles")
-    ref_arr: np.ndarray | None = None
-    n_ref = 0
-    max_ref = -1
-    if drift_reference is not None:
-        ref_arr, n_ref, max_ref = _parse_index_input(drift_reference, "drift_reference")
-
-    matrix: np.ndarray | None = None
-    inverse: np.ndarray | None = None
-    ortho_lengths: np.ndarray | None = None
-    shifts: np.ndarray | None = None
-    cert_limit_sq = 0.0
-    if cell is not None:
-        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
-
-    iterator = iter(frames)
-    try:
-        first_frame = next(iterator)
-    except StopIteration:
-        raise ValueError("frames must contain at least one frame") from None
-
-    shape = tuple(np.shape(first_frame))
-    if len(shape) != 2 or shape[1] != 3 or shape[0] == 0:
-        raise ValueError("frames must have shape (n_atoms, 3) with at least one atom")
-    n_atoms = shape[0]
-    if particles is not None and max_tracer >= n_atoms:
-        raise ValueError("particles contains an index outside the frames")
-    if drift_reference is not None and max_ref >= n_atoms:
-        raise ValueError("drift_reference contains an index outside the frames")
-
-    n_tracers = n_atoms if particles is None else n_tracers_sel
-    if particles is None or drift_reference is None:
-        n_tracked = n_tracers
-    else:
-        n_tracked = min(n_atoms, n_tracers + n_ref)
-    window = max_lag + 1
-    workspace_bytes = _multi_origin_workspace_bytes(
-        window=window,
-        n_tracers=n_tracers,
-        n_tracked=n_tracked,
-        n_ref=n_ref,
-        n_lags=n_lags,
-        periodic=matrix is not None,
-        triclinic=inverse is not None,
+    setup = _prepare_multi_origin_run(
+        frames,
+        frame_interval=frame_interval,
+        lags=lags,
+        cell=cell,
+        particles=particles,
+        drift_reference=drift_reference,
     )
-    _admission.admit(additional_bytes=workspace_bytes)
-
-    lag_indices = _materialize_range(lags) if lag_arr is None else lag_arr
-    lag_times = lag_indices.astype(np.float64) * interval
-    selected_tracers = (
-        None
-        if particles is None
-        else (_materialize_range(particles) if tracer_arr is None else tracer_arr)
-    )
-    selected_ref = (
-        None
-        if drift_reference is None
-        else (_materialize_range(drift_reference) if ref_arr is None else ref_arr)
-    )
-    tracked_indices, tracer_slots, ref_slots = _resolve_tracked_groups(
-        selected_tracers, selected_ref
-    )
-    previous = _selected_coordinates(first_frame, tracked_indices)
-    del first_frame
-    if not np.isfinite(previous).all():
-        raise ValueError("frame 0 has a non-finite selected coordinate")
-
-    history = np.empty((window, n_tracers, 3), dtype=np.float64)
-    displacement = np.zeros((n_tracers, 3), dtype=np.float64)
-    diff = np.empty((n_tracers, 3), dtype=np.float64)
+    history = np.empty((setup.window, setup.n_selected, 3), dtype=np.float64)
+    displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
+    diff = np.empty((setup.n_selected, 3), dtype=np.float64)
     diff_flat = diff.ravel()
     history[0] = 0.0
 
-    zero_matches = np.flatnonzero(lag_indices == 0)
-    zero_slot = int(zero_matches[0]) if zero_matches.size else None
-    msd_sums = np.zeros(lag_indices.size, dtype=np.float64)
-    origin_counts = np.zeros(lag_indices.size, dtype=np.int64)
+    msd_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
+    origin_counts = np.zeros(setup.lag_indices.size, dtype=np.int64)
     largest_step = 0.0
     n_frames = 1
 
-    for number, frame in enumerate(iterator, start=1):
-        if tuple(np.shape(frame)) != shape:
-            raise ValueError(f"frame {number} has a different shape")
-        current = _selected_coordinates(frame, tracked_indices)
-        if not np.isfinite(current).all():
-            raise ValueError(f"frame {number} has a non-finite selected coordinate")
-        with np.errstate(over="ignore"):
-            step = current - previous
-            previous = current
-            del current
-            if matrix is not None:
-                step = _minimum_image_f64(
-                    step, matrix, inverse, ortho_lengths, shifts, cert_limit_sq, number
-                )
-            elif not np.isfinite(step).all():
-                raise ValueError(f"frame {number} moved too far in float64")
-            step_max = float(np.max(np.linalg.norm(step, axis=1)))
-        if not np.isfinite(step_max):
-            raise ValueError(f"frame {number} step norm overflowed float64")
+    for number, frame in enumerate(setup.iterator, start=1):
+        step_max = _advance_unwrapped_displacement(
+            frame, number=number, setup=setup, displacement=displacement
+        )
         largest_step = max(largest_step, step_max)
-        tracer_step = step if tracer_slots is None else step[tracer_slots]
-        with np.errstate(over="ignore"):
-            if ref_slots is not None:
-                displacement += tracer_step - np.mean(step[ref_slots], axis=0)
-            else:
-                displacement += tracer_step
-        if not np.isfinite(displacement).all():
-            raise ValueError(f"frame {number} displacement overflowed float64")
-
-        if max_lag > 0:
+        if setup.max_lag > 0:
             with np.errstate(over="ignore"):
-                for slot in range(lag_indices.size):
-                    lag = int(lag_indices[slot])
+                for slot in range(setup.lag_indices.size):
+                    lag = int(setup.lag_indices[slot])
                     if 0 < lag <= number:
-                        np.subtract(displacement, history[(number - lag) % window], out=diff)
+                        np.subtract(
+                            displacement, history[(number - lag) % setup.window], out=diff
+                        )
                         sq_sum = float(np.dot(diff_flat, diff_flat))
                         if not np.isfinite(sq_sum):
                             raise ValueError(
@@ -402,29 +357,219 @@ def multi_origin_tracer_mean_squared_displacement(
                             )
                         msd_sums[slot] += sq_sum
                         origin_counts[slot] += 1
-        history[number % window] = displacement
+        history[number % setup.window] = displacement
         n_frames = number + 1
 
-    if n_frames <= max_lag:
+    if n_frames <= setup.max_lag:
         raise ValueError(
-            f"frames has {n_frames} frame(s), but lag {max_lag} requires at least {max_lag + 1}"
+            f"frames has {n_frames} frame(s), but lag {setup.max_lag} requires at least "
+            f"{setup.max_lag + 1}"
         )
-    if zero_slot is not None:
-        origin_counts[zero_slot] = n_frames
-    mean_squared = np.divide(
-        msd_sums, origin_counts.astype(np.float64) * n_tracers, dtype=np.float64
-    )
-    if zero_slot is not None:
-        mean_squared[zero_slot] = 0.0
+    if setup.zero_slot is not None:
+        origin_counts[setup.zero_slot] = n_frames
+    with np.errstate(over="ignore"):
+        mean_squared = np.divide(
+            msd_sums, origin_counts.astype(np.float64) * setup.n_selected, dtype=np.float64
+        )
+    if setup.zero_slot is not None:
+        mean_squared[setup.zero_slot] = 0.0
     if not np.isfinite(largest_step) or not np.isfinite(mean_squared).all():
         raise ValueError("mean squared displacement overflowed float64")
-    lag_times.setflags(write=False)
+    setup.lag_times.setflags(write=False)
     origin_counts.setflags(write=False)
     mean_squared.setflags(write=False)
     return MultiOriginTracerDisplacement(
-        lag_times=lag_times,
+        lag_times=setup.lag_times,
         origin_counts=origin_counts,
         mean_squared=mean_squared,
+        largest_step=largest_step,
+    )
+
+
+def collective_charge_mean_squared_displacement(
+    frames: Iterable[mx.array | np.ndarray],
+    *,
+    charges: Sequence[float] | np.ndarray,
+    frame_interval: float,
+    lags: Sequence[int] | np.ndarray,
+    cell: Cell | None,
+    particles: Sequence[int] | np.ndarray | None = None,
+    drift_reference: Sequence[int] | np.ndarray | None = None,
+) -> CollectiveChargeDisplacement:
+    """Compute multi-origin collective charge displacement with self and cross terms.
+
+    Frames must be uniformly spaced by ``frame_interval`` and are consumed in
+    one pass on the CPU in float64, so generators and reused frame buffers are
+    supported. Memory is bounded by ``max(lags) + 1`` and the tracked particle
+    count rather than the trajectory length, storing a ``(max(lags) + 1, M, 3)``
+    displacement ring buffer to evaluate both the collective charge
+    displacement ``delta M(t, k) = sum_i q_i * (d_i(t + k) - d_i(t))`` and the
+    self term from the same lag differences. Shared compute admission is
+    checked once before copying frame 0 coordinates or materializing compact
+    range inputs.
+
+    In a fixed periodic cell, adjacent frames are unwrapped in float64 using
+    the same shortest-image convention and triclinic certification as
+    `multi_origin_tracer_mean_squared_displacement`. If a step on a skewed
+    basis cannot be certified, this function fails closed rather than silently
+    returning a wrong image. Unwrap the trajectory first and pass ``cell=None``
+    in that case.
+
+    No translational drift is subtracted by default. For a charge-neutral group
+    (``net_charge == 0``), uniform rigid drift cancels in ``total_mean_squared``
+    while shifting ``self_mean_squared`` and ``cross_mean_squared`` by equal
+    and opposite amounts. For a group with nonzero ``net_charge``, uniform
+    drift contributes directly to ``total_mean_squared``. Pass
+    ``drift_reference`` to subtract the unwrapped arithmetic mean displacement
+    of an explicit reference group (such as a host framework) at every step. Do
+    not pass the mobile ions themselves unless you intend to remove their
+    collective motion.
+
+    Overlapping time origins are correlated across origins and across lags.
+    This function reports collective charge displacement (total, self, and
+    cross terms) in the caller's ``(charge * length)^2`` units only, not ionic
+    conductivity. Estimating ionic conductivity additionally requires fixed
+    volume, temperature, an explicit charge convention (such as formal or
+    effective charges), a drift reference frame, a verified linear diffusive
+    regime, and uncertainty across independent replicas.
+
+    Args:
+        frames: Uniformly sampled coordinates with shape ``(n_atoms, 3)`` in
+            one length unit and a fixed particle order. At least
+            ``max(lags) + 1`` frames are required.
+        charges: One-dimensional sequence or array of finite real charges with
+            one entry per selected particle, matching ``n_atoms`` when
+            ``particles`` is ``None`` and ``len(particles)`` (in the same
+            order) when ``particles`` is provided.
+        frame_interval: Finite positive time spacing between adjacent frames in
+            the caller's time unit.
+        lags: Non-empty sequence of distinct nonnegative integer lag indices.
+        cell: Fixed periodic cell in the same length unit for wrapped frames,
+            or ``None`` when frames are already unwrapped. Trajectories with a
+            changing cell must be unwrapped first.
+        particles: Distinct nonnegative indices of the charged particles to
+            include. ``None`` selects all particles.
+        drift_reference: Optional distinct nonnegative indices of a reference
+            group whose unwrapped arithmetic mean displacement is subtracted
+            from every selected particle step. ``None`` leaves collective drift
+            intact.
+
+    Returns:
+        Lag times, origin counts, total, self, and cross collective charge
+        mean squared displacements, net charge of the selection, and the
+        largest adjacent-frame step across all tracked particles.
+
+    Raises:
+        TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
+            ``frame_interval`` is not a real number, if ``charges`` is not a
+            sequence or array of real numbers, if ``lags``, ``particles``, or
+            ``drift_reference`` does not hold integers, or if a frame is not
+            real.
+        ValueError: If ``frame_interval`` is not finite and positive, if
+            ``charges``, ``lags``, ``particles``, or ``drift_reference`` is
+            invalid, if ``charges`` length does not match the selected particle
+            count, if ``frames`` has too few frames for ``max(lags)``, if a
+            shape or index is invalid, if a tracked coordinate is not finite,
+            if a periodic step cannot be unwrapped or certified in float64, or
+            if charges, steps, norms, or charge displacements overflow float64.
+        MemoryError: If shared compute admission refuses the lag workspace.
+    """
+
+    setup = _prepare_multi_origin_run(
+        frames,
+        frame_interval=frame_interval,
+        lags=lags,
+        cell=cell,
+        particles=particles,
+        drift_reference=drift_reference,
+        charges=charges,
+    )
+    assert setup.charge_values is not None and setup.charges_sq is not None
+    charge_values = setup.charge_values
+    charges_sq = setup.charges_sq
+
+    history = np.empty((setup.window, setup.n_selected, 3), dtype=np.float64)
+    displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
+    diff = np.empty((setup.n_selected, 3), dtype=np.float64)
+    sq_norms = np.empty(setup.n_selected, dtype=np.float64)
+    history[0] = 0.0
+
+    total_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
+    self_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
+    origin_counts = np.zeros(setup.lag_indices.size, dtype=np.int64)
+    largest_step = 0.0
+    n_frames = 1
+
+    for number, frame in enumerate(setup.iterator, start=1):
+        step_max = _advance_unwrapped_displacement(
+            frame, number=number, setup=setup, displacement=displacement
+        )
+        largest_step = max(largest_step, step_max)
+        if setup.max_lag > 0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                for slot in range(setup.lag_indices.size):
+                    lag = int(setup.lag_indices[slot])
+                    if 0 < lag <= number:
+                        prev_slot = (number - lag) % setup.window
+                        np.subtract(displacement, history[prev_slot], out=diff)
+                        delta_m = charge_values @ diff
+                        total_sq = float(np.dot(delta_m, delta_m))
+                        np.multiply(diff, diff, out=diff)
+                        np.sum(diff, axis=1, out=sq_norms)
+                        self_sq = float(np.dot(charges_sq, sq_norms))
+                        if (
+                            not np.isfinite(delta_m).all()
+                            or not np.isfinite(total_sq)
+                            or not np.isfinite(self_sq)
+                        ):
+                            raise ValueError(
+                                f"frame {number} collective charge displacement overflowed float64"
+                            )
+                        total_sums[slot] += total_sq
+                        self_sums[slot] += self_sq
+                        origin_counts[slot] += 1
+        history[number % setup.window] = displacement
+        n_frames = number + 1
+
+    if n_frames <= setup.max_lag:
+        raise ValueError(
+            f"frames has {n_frames} frame(s), but lag {setup.max_lag} requires at least "
+            f"{setup.max_lag + 1}"
+        )
+    if setup.zero_slot is not None:
+        origin_counts[setup.zero_slot] = n_frames
+    with np.errstate(over="ignore", invalid="ignore"):
+        counts_f = origin_counts.astype(np.float64)
+        total_mean_squared = np.divide(total_sums, counts_f, dtype=np.float64)
+        self_mean_squared = np.divide(self_sums, counts_f, dtype=np.float64)
+        if setup.zero_slot is not None:
+            total_mean_squared[setup.zero_slot] = 0.0
+            self_mean_squared[setup.zero_slot] = 0.0
+        cross_mean_squared = total_mean_squared - self_mean_squared
+        if setup.zero_slot is not None:
+            cross_mean_squared[setup.zero_slot] = 0.0
+    if (
+        not np.isfinite(largest_step)
+        or not np.isfinite(total_mean_squared).all()
+        or not np.isfinite(self_mean_squared).all()
+        or not np.isfinite(cross_mean_squared).all()
+    ):
+        raise ValueError("collective charge displacement overflowed float64")
+    for arr in (
+        setup.lag_times,
+        origin_counts,
+        total_mean_squared,
+        self_mean_squared,
+        cross_mean_squared,
+    ):
+        arr.setflags(write=False)
+    return CollectiveChargeDisplacement(
+        lag_times=setup.lag_times,
+        origin_counts=origin_counts,
+        total_mean_squared=total_mean_squared,
+        self_mean_squared=self_mean_squared,
+        cross_mean_squared=cross_mean_squared,
+        net_charge=setup.net_charge,
         largest_step=largest_step,
     )
 
@@ -670,6 +815,312 @@ def _resolve_tracked_groups(
     return tracked, tracer_slots, ref_slots
 
 
+@dataclass
+class _MultiOriginSetup:
+    iterator: Iterator[mx.array | np.ndarray]
+    shape: tuple[int, int]
+    n_selected: int
+    window: int
+    max_lag: int
+    lag_indices: np.ndarray
+    lag_times: np.ndarray
+    zero_slot: int | None
+    tracked_indices: np.ndarray | None
+    tracer_slots: np.ndarray | None
+    ref_slots: np.ndarray | None
+    matrix: np.ndarray | None
+    inverse: np.ndarray | None
+    ortho_lengths: np.ndarray | None
+    shifts: np.ndarray | None
+    cert_limit_sq: float
+    previous: np.ndarray
+    charge_values: np.ndarray | None
+    charges_sq: np.ndarray | None
+    net_charge: float
+
+
+def _validate_charge_sequence_items(charges: Sequence[float]) -> None:
+    for item in charges:
+        if isinstance(item, (bool, np.bool_)):
+            raise TypeError("charges must contain real numbers")
+        if isinstance(item, (int, float, np.integer, np.floating)):
+            try:
+                value = float(item)
+            except OverflowError:
+                raise ValueError("charges must contain finite real numbers") from None
+            if not np.isfinite(value):
+                raise ValueError("charges must contain finite real numbers")
+        elif isinstance(item, (Sequence, np.ndarray, mx.array)) and not isinstance(
+            item, (str, bytes, bytearray)
+        ):
+            raise ValueError("charges must be a non-empty one-dimensional sequence")
+        else:
+            raise TypeError("charges must contain real numbers")
+
+
+def _inspect_charges(charges: Sequence[float] | np.ndarray) -> int:
+    if isinstance(charges, (str, bytes, bytearray)):
+        raise TypeError("charges must contain real numbers")
+    if isinstance(charges, range):
+        n_charges = len(charges)
+        if n_charges == 0:
+            raise ValueError("charges must be a non-empty one-dimensional sequence")
+        try:
+            low_f = float(charges[0])
+            high_f = float(charges[-1])
+        except OverflowError:
+            raise ValueError("charges must contain finite real numbers") from None
+        if not (np.isfinite(low_f) and np.isfinite(high_f)):
+            raise ValueError("charges must contain finite real numbers")
+        return n_charges
+    if isinstance(charges, np.ndarray):
+        if charges.ndim != 1 or charges.size == 0:
+            raise ValueError("charges must be a non-empty one-dimensional sequence")
+        if charges.dtype.kind not in "iuf":
+            raise TypeError("charges must contain real numbers")
+        if charges.size <= _CHARGES_EAGER_LIMIT and not np.isfinite(charges).all():
+            raise ValueError("charges must contain finite real numbers")
+        return int(charges.size)
+    if isinstance(charges, mx.array):
+        if charges.ndim != 1 or charges.size == 0:
+            raise ValueError("charges must be a non-empty one-dimensional sequence")
+        if charges.dtype == mx.bool_ or not (
+            mx.issubdtype(charges.dtype, mx.integer)
+            or mx.issubdtype(charges.dtype, mx.floating)
+        ):
+            raise TypeError("charges must contain real numbers")
+        if charges.size <= _CHARGES_EAGER_LIMIT:
+            arr = np.array(charges, copy=True)
+            if not np.isfinite(arr).all():
+                raise ValueError("charges must contain finite real numbers")
+        return int(charges.size)
+    if isinstance(charges, Sequence):
+        n_charges = len(charges)
+        if n_charges == 0:
+            raise ValueError("charges must be a non-empty one-dimensional sequence")
+        if n_charges <= _CHARGES_EAGER_LIMIT:
+            _validate_charge_sequence_items(charges)
+        return n_charges
+    raise TypeError("charges must be a sequence or array of real numbers")
+
+
+def _materialize_charges(
+    charges: Sequence[float] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    if isinstance(charges, range):
+        n_charges = len(charges)
+        info = np.iinfo(np.int64)
+        if (
+            info.min <= charges[0] <= info.max
+            and info.min <= charges[-1] <= info.max
+            and info.min <= charges.step <= info.max
+        ):
+            values = _materialize_range(charges).astype(np.float64)
+        elif n_charges == 1:
+            values = np.array([float(charges[0])], dtype=np.float64)
+        else:
+            try:
+                step_f = float(charges.step)
+            except OverflowError:
+                raise ValueError("charges overflowed float64") from None
+            with np.errstate(over="ignore", invalid="ignore"):
+                values = float(charges.start) + np.arange(n_charges, dtype=np.float64) * step_f
+    elif isinstance(charges, np.ndarray):
+        values = np.array(charges, dtype=np.float64, copy=True)
+    elif isinstance(charges, mx.array):
+        values = np.array(charges, copy=True).astype(np.float64, copy=False)
+    else:
+        assert isinstance(charges, Sequence)
+        if len(charges) > _CHARGES_EAGER_LIMIT:
+            _validate_charge_sequence_items(charges)
+        values = np.fromiter(
+            (float(item) for item in charges), dtype=np.float64, count=len(charges)
+        )
+
+    if not np.isfinite(values).all():
+        raise ValueError("charges must contain finite real numbers")
+    with np.errstate(over="ignore", invalid="ignore"):
+        charges_sq = values * values
+        net_charge = float(np.sum(values))
+    if not np.isfinite(charges_sq).all() or not np.isfinite(net_charge):
+        raise ValueError("charges overflowed float64")
+    return values, charges_sq, net_charge
+
+
+def _prepare_multi_origin_run(
+    frames: Iterable[mx.array | np.ndarray],
+    *,
+    frame_interval: float,
+    lags: Sequence[int] | np.ndarray,
+    cell: Cell | None,
+    particles: Sequence[int] | np.ndarray | None,
+    drift_reference: Sequence[int] | np.ndarray | None,
+    charges: Sequence[float] | np.ndarray | object = _UNSET,
+) -> _MultiOriginSetup:
+    if cell is not None and not isinstance(cell, Cell):
+        raise TypeError("cell must be a Cell, or None for unwrapped frames")
+    interval = _positive_finite_float(frame_interval, "frame_interval")
+    lag_arr, n_lags, max_lag = _parse_index_input(lags, "lags")
+    if not np.isfinite(float(max_lag) * interval):
+        raise ValueError("lag times overflow float64")
+    tracer_arr: np.ndarray | None = None
+    n_tracers_sel = 0
+    max_tracer = -1
+    if particles is not None:
+        tracer_arr, n_tracers_sel, max_tracer = _parse_index_input(particles, "particles")
+    ref_arr: np.ndarray | None = None
+    n_ref = 0
+    max_ref = -1
+    if drift_reference is not None:
+        ref_arr, n_ref, max_ref = _parse_index_input(drift_reference, "drift_reference")
+
+    has_charges = charges is not _UNSET
+    n_charges = 0
+    if has_charges:
+        n_charges = _inspect_charges(charges)  # type: ignore[arg-type]
+        if particles is not None and n_charges != n_tracers_sel:
+            raise ValueError(
+                f"charges has length {n_charges}, expected {n_tracers_sel} to match particles"
+            )
+
+    matrix: np.ndarray | None = None
+    inverse: np.ndarray | None = None
+    ortho_lengths: np.ndarray | None = None
+    shifts: np.ndarray | None = None
+    cert_limit_sq = 0.0
+    if cell is not None:
+        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
+
+    iterator = iter(frames)
+    try:
+        first_frame = next(iterator)
+    except StopIteration:
+        raise ValueError("frames must contain at least one frame") from None
+
+    shape = tuple(np.shape(first_frame))
+    if len(shape) != 2 or shape[1] != 3 or shape[0] == 0:
+        raise ValueError("frames must have shape (n_atoms, 3) with at least one atom")
+    n_atoms = shape[0]
+    if particles is not None and max_tracer >= n_atoms:
+        raise ValueError("particles contains an index outside the frames")
+    if drift_reference is not None and max_ref >= n_atoms:
+        raise ValueError("drift_reference contains an index outside the frames")
+
+    n_selected = n_atoms if particles is None else n_tracers_sel
+    if has_charges and n_charges != n_selected:
+        raise ValueError(
+            f"charges has length {n_charges}, expected {n_selected} to match selected particles"
+        )
+    if particles is None or drift_reference is None:
+        n_tracked = n_selected
+    else:
+        n_tracked = min(n_atoms, n_selected + n_ref)
+    window = max_lag + 1
+    workspace_bytes = _multi_origin_workspace_bytes(
+        window=window,
+        n_tracers=n_selected,
+        n_tracked=n_tracked,
+        n_ref=n_ref,
+        n_lags=n_lags,
+        periodic=matrix is not None,
+        triclinic=inverse is not None,
+        collective_charge=has_charges,
+    )
+    _admission.admit(additional_bytes=workspace_bytes)
+
+    lag_indices = _materialize_range(lags) if lag_arr is None else lag_arr
+    lag_times = lag_indices.astype(np.float64) * interval
+    selected_tracers = (
+        None
+        if particles is None
+        else (_materialize_range(particles) if tracer_arr is None else tracer_arr)
+    )
+    selected_ref = (
+        None
+        if drift_reference is None
+        else (_materialize_range(drift_reference) if ref_arr is None else ref_arr)
+    )
+    charge_values: np.ndarray | None = None
+    charges_sq: np.ndarray | None = None
+    net_charge = 0.0
+    if has_charges:
+        charge_values, charges_sq, net_charge = _materialize_charges(charges)  # type: ignore[arg-type]
+    tracked_indices, tracer_slots, ref_slots = _resolve_tracked_groups(
+        selected_tracers, selected_ref
+    )
+    previous = _selected_coordinates(first_frame, tracked_indices)
+    del first_frame
+    if not np.isfinite(previous).all():
+        raise ValueError("frame 0 has a non-finite selected coordinate")
+
+    zero_matches = np.flatnonzero(lag_indices == 0)
+    zero_slot = int(zero_matches[0]) if zero_matches.size else None
+    return _MultiOriginSetup(
+        iterator=iterator,
+        shape=(shape[0], shape[1]),
+        n_selected=n_selected,
+        window=window,
+        max_lag=max_lag,
+        lag_indices=lag_indices,
+        lag_times=lag_times,
+        zero_slot=zero_slot,
+        tracked_indices=tracked_indices,
+        tracer_slots=tracer_slots,
+        ref_slots=ref_slots,
+        matrix=matrix,
+        inverse=inverse,
+        ortho_lengths=ortho_lengths,
+        shifts=shifts,
+        cert_limit_sq=cert_limit_sq,
+        previous=previous,
+        charge_values=charge_values,
+        charges_sq=charges_sq,
+        net_charge=net_charge,
+    )
+
+
+def _advance_unwrapped_displacement(
+    frame: mx.array | np.ndarray,
+    *,
+    number: int,
+    setup: _MultiOriginSetup,
+    displacement: np.ndarray,
+) -> float:
+    if tuple(np.shape(frame)) != setup.shape:
+        raise ValueError(f"frame {number} has a different shape")
+    current = _selected_coordinates(frame, setup.tracked_indices)
+    if not np.isfinite(current).all():
+        raise ValueError(f"frame {number} has a non-finite selected coordinate")
+    with np.errstate(over="ignore"):
+        step = current - setup.previous
+        setup.previous = current
+        del current
+        if setup.matrix is not None:
+            step = _minimum_image_f64(
+                step,
+                setup.matrix,
+                setup.inverse,
+                setup.ortho_lengths,
+                setup.shifts,
+                setup.cert_limit_sq,
+                number,
+            )
+        elif not np.isfinite(step).all():
+            raise ValueError(f"frame {number} moved too far in float64")
+        step_max = float(np.max(np.linalg.norm(step, axis=1)))
+    if not np.isfinite(step_max):
+        raise ValueError(f"frame {number} step norm overflowed float64")
+    tracer_step = step if setup.tracer_slots is None else step[setup.tracer_slots]
+    with np.errstate(over="ignore"):
+        if setup.ref_slots is not None:
+            displacement += tracer_step - np.mean(step[setup.ref_slots], axis=0)
+        else:
+            displacement += tracer_step
+    if not np.isfinite(displacement).all():
+        raise ValueError(f"frame {number} displacement overflowed float64")
+    return step_max
+
+
 def _multi_origin_workspace_bytes(
     *,
     window: int,
@@ -679,6 +1130,7 @@ def _multi_origin_workspace_bytes(
     n_lags: int,
     periodic: bool,
     triclinic: bool,
+    collective_charge: bool = False,
 ) -> int:
     # Ring buffer, accumulated displacement, diff scratch, and tracer gather/drift temps.
     tracer_buffers = window + 4
@@ -692,7 +1144,11 @@ def _multi_origin_workspace_bytes(
     ref_bytes = 24 * n_ref + 8 * (n_tracked + n_tracers + n_ref)
     # Lag indices, lag times, accumulators, origin counts, output MSD, and division scratch.
     lag_bytes = 56 * n_lags
-    return 24 * (tracer_buffers * n_tracers + tracked_buffers * n_tracked) + ref_bytes + lag_bytes
+    total = 24 * (tracer_buffers * n_tracers + tracked_buffers * n_tracked) + ref_bytes + lag_bytes
+    if collective_charge:
+        # Charge, squared-charge, per-particle norm vectors, and extra lag arrays.
+        total += 32 * n_tracers + 24 * n_lags
+    return total
 
 
 def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
@@ -808,9 +1264,11 @@ def _selected_coordinates(frame: mx.array | np.ndarray, selected: np.ndarray | N
 
 
 __all__ = [
+    "CollectiveChargeDisplacement",
     "MultiOriginTracerDisplacement",
     "TracerDisplacement",
     "TracerWindowFit",
+    "collective_charge_mean_squared_displacement",
     "fit_tracer_msd_window",
     "multi_origin_tracer_mean_squared_displacement",
     "tracer_mean_squared_displacement",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import weakref
+from collections.abc import Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -11,8 +12,10 @@ import pytest
 from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.displacement import (
+    CollectiveChargeDisplacement,
     MultiOriginTracerDisplacement,
     TracerWindowFit,
+    collective_charge_mean_squared_displacement,
     fit_tracer_msd_window,
     multi_origin_tracer_mean_squared_displacement,
     tracer_mean_squared_displacement,
@@ -764,3 +767,540 @@ def test_fit_tracer_msd_window_admits_once_and_avoids_stacking(monkeypatch):
     monkeypatch.setattr(np, "argsort", forbid_sort)
     with pytest.raises(MemoryError, match="budget exhausted"):
         fit_tracer_msd_window([huge], time_window=(1.0, 4.0))
+
+
+def _direct_collective_charge_msd(
+    unwrapped: np.ndarray,
+    charges: Sequence[float] | np.ndarray,
+    lags: list[int],
+    *,
+    particles: list[int] | None = None,
+    drift_reference: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    selected = unwrapped if particles is None else unwrapped[:, particles, :]
+    if drift_reference is not None:
+        selected = selected - np.mean(unwrapped[:, drift_reference, :], axis=1, keepdims=True)
+    q = np.asarray(charges, dtype=np.float64)
+    q_sq = q * q
+    n_frames = unwrapped.shape[0]
+    counts = np.array([n_frames - lag for lag in lags], dtype=np.int64)
+    total = np.empty(len(lags), dtype=np.float64)
+    self_term = np.empty(len(lags), dtype=np.float64)
+    cross = np.empty(len(lags), dtype=np.float64)
+    for idx, lag in enumerate(lags):
+        if lag == 0:
+            total[idx] = 0.0
+            self_term[idx] = 0.0
+            cross[idx] = 0.0
+        else:
+            diffs = selected[lag:] - selected[:-lag]
+            collective = np.einsum("i,tik->tk", q, diffs)
+            total[idx] = float(np.mean(np.sum(collective * collective, axis=-1)))
+            self_term[idx] = float(
+                np.mean(np.sum(q_sq[None, :] * np.sum(diffs * diffs, axis=-1), axis=-1))
+            )
+            cross[idx] = total[idx] - self_term[idx]
+    return counts, total, self_term, cross
+
+
+def test_collective_charge_msd_distinguishes_comotion_and_countermotion():
+    v = np.array([0.4, -0.3, 0.2], dtype=np.float64)
+    v_sq = float(np.dot(v, v))
+    n_frames = 12
+    lags = [0, 1, 3, 6]
+    lag_arr = np.array(lags, dtype=np.float64)
+    expected_self = 2.0 * v_sq * lag_arr**2
+    expected_counts = np.array([n_frames - lag for lag in lags], dtype=np.int64)
+
+    co_frames = [np.stack([v * t, v * t]) for t in range(n_frames)]
+    counter_frames = [np.stack([v * t, -v * t]) for t in range(n_frames)]
+
+    tracer_co = multi_origin_tracer_mean_squared_displacement(
+        co_frames, frame_interval=0.5, lags=lags, cell=None
+    )
+    tracer_counter = multi_origin_tracer_mean_squared_displacement(
+        counter_frames, frame_interval=0.5, lags=lags, cell=None
+    )
+    np.testing.assert_allclose(tracer_co.mean_squared, tracer_counter.mean_squared, rtol=1e-12)
+
+    cases = (
+        (co_frames, [1.0, 1.0], 2.0, 4.0 * v_sq * lag_arr**2, 2.0 * v_sq * lag_arr**2),
+        (counter_frames, [1.0, 1.0], 2.0, np.zeros_like(lag_arr), -2.0 * v_sq * lag_arr**2),
+        (co_frames, [1.0, -1.0], 0.0, np.zeros_like(lag_arr), -2.0 * v_sq * lag_arr**2),
+        (counter_frames, [1.0, -1.0], 0.0, 4.0 * v_sq * lag_arr**2, 2.0 * v_sq * lag_arr**2),
+    )
+    for frames, charges, expected_net, expected_total, expected_cross in cases:
+        result = collective_charge_mean_squared_displacement(
+            frames,
+            charges=charges,
+            frame_interval=0.5,
+            lags=lags,
+            cell=None,
+        )
+        assert isinstance(result, CollectiveChargeDisplacement)
+        np.testing.assert_allclose(result.lag_times, lag_arr * 0.5, rtol=0.0, atol=0.0)
+        np.testing.assert_array_equal(result.origin_counts, expected_counts)
+        assert result.net_charge == pytest.approx(expected_net, abs=0.0)
+        assert isinstance(result.net_charge, float)
+        np.testing.assert_allclose(result.self_mean_squared, expected_self, rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(
+            result.self_mean_squared, 2.0 * tracer_co.mean_squared, rtol=1e-12, atol=1e-13
+        )
+        np.testing.assert_allclose(
+            result.total_mean_squared, expected_total, rtol=1e-12, atol=1e-13
+        )
+        np.testing.assert_allclose(
+            result.cross_mean_squared, expected_cross, rtol=1e-12, atol=1e-13
+        )
+        np.testing.assert_allclose(
+            result.total_mean_squared,
+            result.self_mean_squared + result.cross_mean_squared,
+            rtol=1e-12,
+            atol=1e-13,
+        )
+        assert result.total_mean_squared[0] == 0.0
+        assert result.self_mean_squared[0] == 0.0
+        assert result.cross_mean_squared[0] == 0.0
+        for arr in (
+            result.lag_times,
+            result.origin_counts,
+            result.total_mean_squared,
+            result.self_mean_squared,
+            result.cross_mean_squared,
+        ):
+            assert not arr.flags.writeable
+
+
+@pytest.mark.parametrize("as_mlx", [False, True], ids=["numpy", "mlx"])
+def test_collective_charge_msd_skewed_periodic_parity_and_drift_behavior(as_mlx):
+    rng = np.random.default_rng(23)
+    n_frames = 28
+    # Atoms 0, 1, 2 are ions with charges [+2, -1, -1]. Atoms 3, 4 are host. Atom 5 is NaN.
+    rel_steps = np.zeros((n_frames - 1, 5, 3), dtype=np.float64)
+    rel_steps[:, :3, :] = np.array([0.25, -0.15, 0.1]) + rng.uniform(
+        -0.25, 0.25, size=(n_frames - 1, 3, 3)
+    )
+    rel_steps[:, 3:5, :] = rng.uniform(-0.06, 0.06, size=(n_frames - 1, 2, 3))
+    drift_steps = np.broadcast_to(np.array([1.1, -0.7, 0.5]), (n_frames - 1, 1, 3))
+    total_steps = rel_steps + drift_steps
+
+    base = np.array(
+        [[1.0, 2.0, 3.0], [8.5, 7.5, 6.5], [0.2, 8.8, 1.1], [9.7, 0.3, 7.8], [4.0, 4.0, 4.0]]
+    )
+    undrifted_path = base + np.concatenate([np.zeros((1, 5, 3)), np.cumsum(rel_steps, axis=0)])
+    drifted_path = base + np.concatenate([np.zeros((1, 5, 3)), np.cumsum(total_steps, axis=0)])
+    assert np.ptp(np.floor(drifted_path[:, :3, :] @ np.linalg.inv(SKEWED)), axis=0).max() >= 3
+    assert np.ptp(np.floor(drifted_path[:, 3:5, :] @ np.linalg.inv(SKEWED)), axis=0).max() >= 2
+
+    def pack(path: np.ndarray) -> list[mx.array | np.ndarray]:
+        out: list[mx.array | np.ndarray] = []
+        for frame in path:
+            full = np.empty((6, 3), dtype=np.float64)
+            full[:5] = _wrap(frame, SKEWED)
+            full[5] = np.nan
+            out.append(mx.array(full, dtype=mx.float32) if as_mlx else full)
+        return out
+
+    drifted_frames = pack(drifted_path)
+    undrifted_frames = pack(undrifted_path)
+    lags = [9, 0, 4, 1]
+    tol = 1e-3 if as_mlx else 1e-11
+
+    # Neutral group [+2, -1, -1] in non-sorted particle order matches direct sum.
+    neutral_drifted = collective_charge_mean_squared_displacement(
+        drifted_frames,
+        charges=[-1.0, 2.0, -1.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[2, 0, 1],
+    )
+    neutral_undrifted = collective_charge_mean_squared_displacement(
+        undrifted_frames,
+        charges=[2.0, -1.0, -1.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0, 1, 2],
+    )
+    exp_counts, exp_total, exp_self, exp_cross = _direct_collective_charge_msd(
+        drifted_path, [-1.0, 2.0, -1.0], lags, particles=[2, 0, 1]
+    )
+    assert neutral_drifted.net_charge == 0.0
+    np.testing.assert_array_equal(neutral_drifted.origin_counts, exp_counts)
+    np.testing.assert_allclose(neutral_drifted.total_mean_squared, exp_total, rtol=tol, atol=tol)
+    np.testing.assert_allclose(neutral_drifted.self_mean_squared, exp_self, rtol=tol, atol=tol)
+    np.testing.assert_allclose(neutral_drifted.cross_mean_squared, exp_cross, rtol=tol, atol=tol)
+
+    # Neutral group total MSD is invariant to uniform drift, while self and cross shift.
+    np.testing.assert_allclose(
+        neutral_drifted.total_mean_squared,
+        neutral_undrifted.total_mean_squared,
+        rtol=tol,
+        atol=tol,
+    )
+    assert neutral_drifted.self_mean_squared[0] > 4.0 * neutral_undrifted.self_mean_squared[0]
+
+    # Explicit drift reference removes uniform drift from total, self, and cross terms.
+    neutral_ref = collective_charge_mean_squared_displacement(
+        drifted_frames,
+        charges=[-1.0, 2.0, -1.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[2, 0, 1],
+        drift_reference=[3, 4],
+    )
+    _, ref_total, ref_self, ref_cross = _direct_collective_charge_msd(
+        drifted_path, [-1.0, 2.0, -1.0], lags, particles=[2, 0, 1], drift_reference=[3, 4]
+    )
+    np.testing.assert_allclose(neutral_ref.total_mean_squared, ref_total, rtol=tol, atol=tol)
+    np.testing.assert_allclose(neutral_ref.self_mean_squared, ref_self, rtol=tol, atol=tol)
+    np.testing.assert_allclose(neutral_ref.cross_mean_squared, ref_cross, rtol=tol, atol=tol)
+    assert neutral_ref.largest_step == pytest.approx(
+        float(np.max(np.linalg.norm(total_steps, axis=-1))), abs=1e-4 if as_mlx else 1e-12
+    )
+
+    # Non-neutral selection (+2, -1 -> net +1) is drift-sensitive until drift_reference is given.
+    charged_raw = collective_charge_mean_squared_displacement(
+        drifted_frames,
+        charges=[2.0, -1.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0, 1],
+    )
+    charged_ref = collective_charge_mean_squared_displacement(
+        drifted_frames,
+        charges=[2.0, -1.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0, 1],
+        drift_reference=[3, 4],
+    )
+    assert charged_raw.net_charge == pytest.approx(1.0, abs=0.0)
+    assert charged_raw.total_mean_squared[0] > 2.5 * charged_ref.total_mean_squared[0]
+    _, c_total, c_self, c_cross = _direct_collective_charge_msd(
+        drifted_path, [2.0, -1.0], lags, particles=[0, 1], drift_reference=[3, 4]
+    )
+    np.testing.assert_allclose(charged_ref.total_mean_squared, c_total, rtol=tol, atol=tol)
+    np.testing.assert_allclose(charged_ref.self_mean_squared, c_self, rtol=tol, atol=tol)
+    np.testing.assert_allclose(charged_ref.cross_mean_squared, c_cross, rtol=tol, atol=tol)
+
+    # Single-particle selection has zero cross term.
+    single = collective_charge_mean_squared_displacement(
+        drifted_frames,
+        charges=[2.0],
+        frame_interval=0.25,
+        lags=lags,
+        cell=Cell(SKEWED),
+        particles=[0],
+        drift_reference=[3, 4],
+    )
+    assert single.net_charge == pytest.approx(2.0, abs=0.0)
+    np.testing.assert_allclose(single.cross_mean_squared, 0.0, atol=1e-11)
+
+
+def test_collective_charge_msd_streams_generators_reused_buffers_and_lag_zero_only():
+    alive: list[weakref.ref] = []
+    most_alive = 0
+
+    def separate_frames():
+        nonlocal most_alive
+        alive.clear()
+        for t in range(50):
+            most_alive = max(most_alive, sum(ref() is not None for ref in alive))
+            frame = np.full((4, 3), 0.2 * t, dtype=np.float64)
+            alive.append(weakref.ref(frame))
+            yield frame
+
+    def one_buffer():
+        buffer = np.zeros((4, 3), dtype=np.float64)
+        for t in range(50):
+            buffer[:] = 0.2 * t
+            buffer[3] = np.nan
+            yield buffer
+
+    lags = range(0, 11, 5)
+    charges = range(-1, 2, 2)  # [-1, +1], neutral pair moving together -> total = 0
+    lag_arr = np.array(list(lags), dtype=np.float64)
+    expected_self = 2.0 * 3.0 * (0.2 * lag_arr) ** 2
+    expected_counts = np.array([50 - lag for lag in lags], dtype=np.int64)
+    for source in (separate_frames, one_buffer):
+        result = collective_charge_mean_squared_displacement(
+            source(),
+            charges=charges,
+            frame_interval=0.5,
+            lags=lags,
+            cell=None,
+            particles=[0, 2],
+        )
+        assert result.net_charge == 0.0
+        np.testing.assert_array_equal(result.origin_counts, expected_counts)
+        np.testing.assert_allclose(result.total_mean_squared, 0.0, atol=1e-12)
+        np.testing.assert_allclose(result.self_mean_squared, expected_self, atol=1e-12)
+        np.testing.assert_allclose(result.cross_mean_squared, -expected_self, atol=1e-12)
+    assert most_alive <= 2
+
+    # Lag 0 alone works on a single-frame trajectory, and zero charges stay exact zero.
+    single = collective_charge_mean_squared_displacement(
+        [np.zeros((2, 3))],
+        charges=[1.0, -1.0],
+        frame_interval=0.25,
+        lags=[0],
+        cell=None,
+    )
+    np.testing.assert_array_equal(single.origin_counts, [1])
+    np.testing.assert_allclose(single.lag_times, [0.0])
+    np.testing.assert_allclose(single.total_mean_squared, [0.0])
+    np.testing.assert_allclose(single.self_mean_squared, [0.0])
+    np.testing.assert_allclose(single.cross_mean_squared, [0.0])
+    assert single.net_charge == 0.0
+    assert single.largest_step == 0.0
+
+    zero_q = collective_charge_mean_squared_displacement(
+        [np.zeros((2, 3)), np.ones((2, 3))],
+        charges=[0.0, 0.0],
+        frame_interval=1.0,
+        lags=[0, 1],
+        cell=None,
+    )
+    np.testing.assert_allclose(zero_q.total_mean_squared, [0.0, 0.0])
+    np.testing.assert_allclose(zero_q.self_mean_squared, [0.0, 0.0])
+    np.testing.assert_allclose(zero_q.cross_mean_squared, [0.0, 0.0])
+
+
+def test_collective_charge_msd_admits_once_and_refuses_before_large_allocation(monkeypatch):
+    calls: list[int] = []
+
+    def record(*, additional_bytes: int) -> int:
+        calls.append(additional_bytes)
+        return additional_bytes
+
+    monkeypatch.setattr(_admission, "admit", record)
+    for n_frames in (12, 30):
+        frames = [np.full((3, 3), 0.1 * t) for t in range(n_frames)]
+        collective_charge_mean_squared_displacement(
+            frames,
+            charges=[1.0, -1.0],
+            frame_interval=1.0,
+            lags=[0, 1, 4],
+            cell=None,
+            particles=[0, 1],
+        )
+    # Admission is checked once per call and depends on lag window, not trajectory length.
+    assert len(calls) == 2
+    assert calls[0] == calls[1] > 0
+
+    multi_origin_tracer_mean_squared_displacement(
+        [np.full((3, 3), 0.1 * t) for t in range(12)],
+        frame_interval=1.0,
+        lags=[0, 1, 4],
+        cell=None,
+        particles=[0, 1],
+    )
+    assert calls[0] > calls[2]
+
+    class _HugeLazyCharges(Sequence):
+        def __init__(self, size: int) -> None:
+            self._size = size
+
+        def __len__(self) -> int:
+            return self._size
+
+        def __getitem__(self, index):
+            pytest.fail(f"materialized huge lazy charge sequence at index {index}")
+
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    orig_empty = np.empty
+    orig_array = np.array
+    orig_arange = np.arange
+
+    def guarded_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 1024:
+            pytest.fail(f"allocated large buffer {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    def guarded_array(obj, *args, **kwargs):
+        if np.size(obj) > 1024:
+            pytest.fail(f"copied large array of size {np.size(obj)} before admission")
+        return orig_array(obj, *args, **kwargs)
+
+    def guarded_arange(*args, **kwargs):
+        if len(args) >= 1 and isinstance(args[0], (int, np.integer)) and int(args[0]) > 1024:
+            pytest.fail(f"materialized large arange {args} before admission")
+        return orig_arange(*args, **kwargs)
+
+    huge_frame = np.broadcast_to(np.zeros(3, dtype=np.float64), (100_000_000, 3))
+    small_frame = np.zeros((2, 3), dtype=np.float64)
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "empty", guarded_empty)
+    monkeypatch.setattr(np, "array", guarded_array)
+    monkeypatch.setattr(np, "arange", guarded_arange)
+
+    def stream(first: np.ndarray, counter: list[int]):
+        for _ in range(3):
+            counter[0] += 1
+            yield first
+
+    # Huge lazy charge sequences with wrong length fail BEFORE admission without materializing.
+    for bad_huge in (
+        range(10**9),
+        np.broadcast_to(np.float32(1.0), (100_000_000,)),
+        _HugeLazyCharges(10**9),
+    ):
+        for particles in (None, [0, 1]):
+            with pytest.raises(ValueError, match="charges"):
+                collective_charge_mean_squared_displacement(
+                    [small_frame],
+                    charges=bad_huge,
+                    frame_interval=1.0,
+                    lags=[0],
+                    cell=None,
+                    particles=particles,
+                )
+
+    for frame0, charges, lags, particles in (
+        (small_frame, [1.0, -1.0], [0, 100_000_000], [0, 1]),
+        (small_frame, [1.0, -1.0], range(10**9), [0, 1]),
+        (huge_frame, range(100_000_000), [0, 1], None),
+        (huge_frame, np.broadcast_to(np.float32(1.0), (100_000_000,)), [0, 1], None),
+        (huge_frame, _HugeLazyCharges(100_000_000), [0, 1], None),
+    ):
+        consumed = [0]
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            collective_charge_mean_squared_displacement(
+                stream(frame0, consumed),
+                charges=charges,
+                frame_interval=1.0,
+                lags=lags,
+                cell=None,
+                particles=particles,
+            )
+        assert consumed == [1]
+
+
+def test_collective_charge_msd_invalid_inputs_and_overflow():
+    frame = np.zeros((3, 3), dtype=np.float64)
+    bad = frame.copy()
+    bad[2, 0] = np.nan
+
+    def run(
+        frames,
+        *,
+        charges=(1.0, -1.0, 0.0),
+        frame_interval=0.5,
+        lags=(0, 1),
+        cell=None,
+        particles=None,
+        drift_reference=None,
+    ):
+        return collective_charge_mean_squared_displacement(
+            frames,
+            charges=charges,
+            frame_interval=frame_interval,
+            lags=lags,
+            cell=cell,
+            particles=particles,
+            drift_reference=drift_reference,
+        )
+
+    for bad_type in (
+        None,
+        1.0,
+        "123",
+        b"123",
+        {0: 1.0},
+        (1.0 for _ in range(3)),
+        [True, False, True],
+        [1.0, True, -1.0],
+        np.array([True, False, True]),
+        mx.array([True, False, True]),
+        [1.0 + 0j, -1.0, 0.0],
+        np.array([1.0 + 0j, -1.0, 0.0]),
+        ["1.0", "-1.0", "0.0"],
+        np.array([1.0, -1.0, 0.0], dtype=object),
+    ):
+        with pytest.raises(TypeError, match="charges"):
+            run([frame, frame], charges=bad_type)
+
+    for bad_value in (
+        [],
+        range(0),
+        np.array([], dtype=np.float64),
+        [[1.0, -1.0, 0.0]],
+        np.zeros((3, 1)),
+        np.array(1.0),
+        [1.0, float("nan"), 0.0],
+        [1.0, float("inf"), 0.0],
+        [1.0, float("-inf"), 0.0],
+        np.array([1.0, np.nan, 0.0]),
+        mx.array([1.0, float("nan"), 0.0]),
+        [10**400, -1.0, 0.0],
+        range(10**400, 10**400 + 3),
+        [1.0, -1.0],
+        [1.0, -1.0, 0.0, 0.0],
+    ):
+        with pytest.raises(ValueError, match="charges"):
+            run([frame, frame], charges=bad_value)
+
+    # When particles is provided, charges must match len(particles), not n_atoms.
+    with pytest.raises(ValueError, match="charges"):
+        run([frame, frame], charges=[1.0, -1.0, 0.0], particles=[0, 1])
+
+    # Overflow in charges, collective vector M(t), total/self squared, and sum across origins.
+    for frames, charges in (
+        ([frame], [1e200, -1e200, 0.0]),
+        ([frame], [1e308, 1e308, 0.0]),
+        ([np.zeros((2, 3))], range(-(10**308), 10**308 + 1, 2 * 10**308)),
+        (
+            [np.zeros((2, 3)), np.array([[1e160, 0.0, 0.0], [0.0, 0.0, 0.0]])],
+            [1e150, -1e150],
+        ),
+        (
+            [np.zeros((2, 3)), np.array([[1e60, 0.0, 0.0], [0.0, 0.0, 0.0]])],
+            [1e100, -1e100],
+        ),
+        (
+            [np.zeros((2, 3)), np.array([[1e60, 0.0, 0.0], [1e60, 0.0, 0.0]])],
+            [1e100, -1e100],
+        ),
+        (
+            [
+                np.zeros((1, 3)),
+                np.array([[1e154, 0.0, 0.0]]),
+                np.zeros((1, 3)),
+                np.array([[1e154, 0.0, 0.0]]),
+                np.zeros((1, 3)),
+            ],
+            [1.0],
+        ),
+    ):
+        with pytest.raises(ValueError, match="overflowed float64"):
+            run(frames, charges=charges, lags=[0] if len(frames) == 1 else [0, 1])
+
+    with pytest.raises(ValueError, match="overflow"):
+        run([frame, frame], frame_interval=1e308, lags=[0, 10])
+    with pytest.raises(ValueError, match="requires at least 3"):
+        run([frame, frame], lags=[0, 2])
+    with pytest.raises(ValueError, match="non-finite"):
+        run([frame, bad], charges=[1.0], particles=[0], drift_reference=[2])
+    with pytest.raises(ValueError, match="frame 1 has a different shape"):
+        run([frame, np.zeros((4, 3))])
+    with pytest.raises(TypeError, match="cell"):
+        run([frame, frame], cell=[10.0, 10.0, 10.0])
+
+    # Sheared basis fails closed just like multi_origin_tracer_mean_squared_displacement.
+    sheared_cubic = np.array([[8.0, 0.0, 0.0], [40.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    with pytest.raises(ValueError, match="cell=None"):
+        collective_charge_mean_squared_displacement(
+            [np.zeros((1, 3)), np.array([[0.0, 3.2, 0.0]])],
+            charges=[1.0],
+            frame_interval=1.0,
+            lags=[0, 1],
+            cell=Cell(sheared_cubic),
+        )
