@@ -273,8 +273,9 @@ def run_periodic_band_structure(
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system matching the
             source SCF calculation. Scalar UPF inputs with nonlinear core
-            correction require CPU execution, `ProductionPBEExchangeCorrelation`,
-            and an exact `system_fingerprint` on `PeriodicFrozenDensity`.
+            correction require CPU or Metal execution,
+            `ProductionPBEExchangeCorrelation`, and an exact
+            `system_fingerprint` on `PeriodicFrozenDensity`.
         source: Converged periodic SCF result or validated portable density.
         band_path: Explicit reduced-coordinate k-point path.
         n_bands: Lowest bands to return. Defaults to occupied bands plus eight.

@@ -56,7 +56,10 @@ from mlx_atomistic.dft.periodic_upf import (
 )
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
-from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
+from mlx_atomistic.dft.xc import (
+    ExchangeCorrelationFunctional,
+    _float64_grid_integral,
+)
 
 _BAND_WAVE_SIZE = 8
 _BAND_POLICY = _CompactBatchPolicy(batch_cap=_BAND_WAVE_SIZE, shape_policy="finite-buckets")
@@ -108,7 +111,17 @@ def _source_from_scf(
     )
 
 
-def _normalized_band_source(
+def _is_complex_density(value: object) -> bool:
+    if isinstance(value, mx.array):
+        return bool(mx.issubdtype(value.dtype, mx.complexfloating))
+    return bool(np.iscomplexobj(value))
+
+
+def _is_real_float32_mx(value: object) -> bool:
+    return isinstance(value, mx.array) and value.dtype == mx.float32
+
+
+def _normalized_band_source_metadata(
     system: PeriodicDFTSystem,
     source: PeriodicSCFResult | PeriodicFrozenDensity,
 ) -> _PeriodicBandSource:
@@ -125,10 +138,10 @@ def _normalized_band_source(
     else:
         msg = "source must be PeriodicSCFResult or PeriodicFrozenDensity"
         raise TypeError(msg)
-    return _validated_band_source(system, normalized)
+    return _validated_band_source_metadata(system, normalized)
 
 
-def _validated_band_source(
+def _validated_band_source_metadata(
     system: PeriodicDFTSystem,
     source: _PeriodicBandSource,
 ) -> _PeriodicBandSource:
@@ -145,7 +158,10 @@ def _validated_band_source(
     elif source.system_fingerprint != system.fingerprint:
         msg = "frozen density pseudopotential assignment must match the periodic system"
         raise ValueError(msg)
-    if source.density.shape != system.grid.shape:
+    if _is_complex_density(source.density):
+        msg = "frozen density must be real-valued"
+        raise ValueError(msg)
+    if tuple(source.density.shape) != system.grid.shape:
         msg = "frozen density shape must match system.grid.shape"
         raise ValueError(msg)
     if not np.isclose(
@@ -156,32 +172,63 @@ def _validated_band_source(
     ):
         msg = "frozen density electron count must match the periodic system"
         raise ValueError(msg)
-    density = mx.real(mx.array(source.density))
+    return source
+
+
+def _validated_band_density_array(
+    system: PeriodicDFTSystem,
+    source: _PeriodicBandSource,
+) -> mx.array:
+    if _is_complex_density(source.density):
+        msg = "frozen density must be real-valued"
+        raise ValueError(msg)
+    density = (
+        source.density
+        if _is_real_float32_mx(source.density)
+        else mx.array(source.density, dtype=mx.float32)
+    )
     finite = mx.all(mx.isfinite(density))
     minimum = mx.min(density)
-    integrated = mx.sum(density) * system.grid.dv
-    mx.eval(density, finite, minimum, integrated)
+    mx.eval(density, finite, minimum)
     if not bool(finite):
         msg = "frozen density must contain only finite values"
         raise ValueError(msg)
     if float(minimum) < -1e-6:
         msg = "frozen density must be nonnegative within numerical tolerance"
         raise ValueError(msg)
+    integrated = _float64_grid_integral(density, system.grid.dv)
     count_tolerance = max(1e-4, 1e-5 * source.electron_count)
     if not np.isclose(
-        float(integrated),
+        integrated,
         source.electron_count,
         rtol=0.0,
         atol=count_tolerance,
     ):
         msg = "frozen density integral does not match its electron count"
         raise ValueError(msg)
+    return density
+
+
+def _normalized_band_source(
+    system: PeriodicDFTSystem,
+    source: PeriodicSCFResult | PeriodicFrozenDensity,
+) -> _PeriodicBandSource:
+    normalized = _normalized_band_source_metadata(system, source)
+    return _validated_band_source(system, normalized)
+
+
+def _validated_band_source(
+    system: PeriodicDFTSystem,
+    source: _PeriodicBandSource,
+) -> _PeriodicBandSource:
+    checked = _validated_band_source_metadata(system, source)
+    density = _validated_band_density_array(system, checked)
     return _PeriodicBandSource(
         density=density,
-        cutoff_hartree=source.cutoff_hartree,
-        electron_count=source.electron_count,
-        kind=source.kind,
-        system_fingerprint=source.system_fingerprint,
+        cutoff_hartree=checked.cutoff_hartree,
+        electron_count=checked.electron_count,
+        kind=checked.kind,
+        system_fingerprint=checked.system_fingerprint,
     )
 
 
@@ -245,12 +292,14 @@ def _validated_band_request(
             if isinstance(source, PeriodicSCFResult)
             else None
         ),
+        require_xc_functional_name=isinstance(source, PeriodicSCFResult),
         point_group_symmetry_reduced=(
             isinstance(source, PeriodicSCFResult)
             and source.point_group_symmetry_reduced
         ),
+        allow_gpu=True,
     )
-    normalized = _normalized_band_source(system, source)
+    normalized = _normalized_band_source_metadata(system, source)
     physical_electron_count = float(system.electron_count)
     occupied_bands = int(round(physical_electron_count / 2.0))
     if occupied_bands <= 0 or abs(2.0 * occupied_bands - physical_electron_count) > 1e-8:
@@ -351,11 +400,15 @@ class _PeriodicBandController:
                     grid_size=grid.size,
                 )
             nlcc_bytes += 4 * grid.size
+        density_copy_bytes = (
+            0 if _is_real_float32_mx(request.source.density) else 4 * grid.size
+        )
         active = _active_plane_wave_bound(grid, request.source.cutoff_hartree)
         wave = (active,) * min(_BAND_WAVE_SIZE, len(unique_indices))
         retained_bytes = active * (56 + 8 * request.solved_bands) * len(unique_indices)
         workspace_bytes = (
-            96 * grid.size
+            128 * grid.size
+            + density_copy_bytes
             + nlcc_bytes
             + retained_bytes
             + _compact_davidson_bytes(
@@ -375,8 +428,10 @@ class _PeriodicBandController:
         )
         _admission.admit(additional_bytes=workspace_bytes)
         with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
+            density = _validated_band_density_array(request.system, request.source)
             reciprocal, effective_potential = self._build_effective_potential(
-                nlcc_groups=nlcc_groups
+                density=density,
+                nlcc_groups=nlcc_groups,
             )
             solved_by_index: dict[int, PeriodicBandPointResult] = {}
             warm_states: list[tuple[np.ndarray, _CompactLaneState]] = []
@@ -411,10 +466,12 @@ class _PeriodicBandController:
     def _build_effective_potential(
         self,
         *,
+        density: mx.array | None = None,
         nlcc_groups: list[tuple[object, list[int], np.ndarray]] | None = None,
     ) -> tuple[ReciprocalGrid, mx.array]:
         start = perf_counter()
         request = self.request
+        valence_density = request.source.density if density is None else density
         reciprocal = ReciprocalGrid.from_real_space(request.system.grid)
         gamma_basis = PlaneWaveBasis(
             request.system.grid,
@@ -428,8 +485,8 @@ class _PeriodicBandController:
             request.system.positions,
             allow_nlcc=request.has_nlcc,
         )
-        hartree = hartree_potential(request.source.density, request.system.grid)
-        xc_density = request.source.density
+        hartree = hartree_potential(valence_density, request.system.grid)
+        xc_density = valence_density
         if request.has_nlcc:
             core = request.retained_nlcc_core
             if core is None:
@@ -439,7 +496,7 @@ class _PeriodicBandController:
                     request.system.positions,
                     groups=nlcc_groups,
                 )
-            xc_density = (request.source.density + core.core_density_f32).astype(
+            xc_density = (valence_density + core.core_density_f32).astype(
                 mx.float32
             )
         xc_result = request.xc.evaluate(xc_density, request.system.grid)
@@ -451,6 +508,7 @@ class _PeriodicBandController:
             & mx.all(mx.isfinite(effective))
         )
         mx.eval(effective, finite)
+        del xc_density, xc_result, hartree, local_potential
         if not bool(finite):
             msg = "frozen-density effective potential is non-finite"
             raise ValueError(msg)

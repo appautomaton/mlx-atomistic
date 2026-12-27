@@ -50,9 +50,9 @@ inputs without ultrasoft augmentation, PAW or spin-orbit terms run through
 the full periodic surface, including checkpoints. Scalar norm-conserving UPF
 inputs with valid `PP_NLCC` nonlinear core correction are supported on one
 restricted route: spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF and analytic fixed-cell forces run on
-CPU or Metal (with host float64 core preprocessing and force contractions),
-while NLCC frozen-density bands and analytic symmetric stress run on CPU only.
+`ProductionPBEExchangeCorrelation` SCF, frozen-density bands and analytic
+fixed-cell forces run on CPU or Metal (with host float64 core preprocessing
+and force contractions), while NLCC analytic symmetric stress runs on CPU only.
 Point-group-reduced meshes, pause continuation, and durable checkpoints remain
 closed for NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
@@ -118,9 +118,9 @@ consistency gates do not by themselves establish broad material accuracy.
   synthetic operator, force and stress checks.
 - Ultrasoft, PAW and spin-orbit UPF inputs remain unsupported. Scalar
   norm-conserving UPF nonlinear core correction is supported on fixed-occupation
-  spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF and
-  analytic fixed-cell force routes, while NLCC bands and stress remain
-  CPU-only. Spin polarization, smearing, point-group-reduced meshes and
+  spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF,
+  frozen-density band and analytic fixed-cell force routes, while NLCC stress
+  remains CPU-only. Spin polarization, smearing, point-group-reduced meshes and
   checkpoints remain closed.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon

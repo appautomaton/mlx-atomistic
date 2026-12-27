@@ -39,6 +39,7 @@ from mlx_atomistic.dft import (
     PseudopotentialData,
     PseudopotentialFormat,
     _memory,
+    _periodic_band,
     hartree_potential,
     optimize_periodic_cell,
     optimize_periodic_geometry,
@@ -1146,12 +1147,84 @@ def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
         with pytest.raises(MemoryError, match="denied"):
             periodic_scf_forces(system, res)
 
-    # 7. Unverified derivative routes stay CPU-only on Metal while forces still
-    #    enforce XC metadata and admission guards before local/nonlocal work.
+    # 7. Unverified derivative routes stay CPU-only on Metal while forces and
+    #    bands enforce XC metadata, identity, shape, snapshot isolation, real
+    #    dtype, and admission guards before density copies, core builds, or work.
+    assert pinned.density is not res.density
+    snap_src = mx.array([[[0.5, 0.5]]], dtype=mx.float32)
+    mx.eval(snap_src)
+    snap_frozen = PeriodicFrozenDensity(
+        density=snap_src,
+        cutoff_hartree=5.0,
+        electron_count=1.0,
+        system_fingerprint=system.fingerprint,
+    )
+    mx.eval(snap_frozen.density)
+    snap_src[0, 0, 0] = 0.25
+    snap_src[0, 0, 1] = 0.75
+    mx.eval(snap_src, snap_frozen.density)
+    np.testing.assert_allclose(
+        np.asarray(snap_frozen.density, dtype=np.float32),
+        np.array([[[0.5, 0.5]]], dtype=np.float32),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    mutable_density = mx.array(np.asarray(res.density, dtype=np.float32))
+    mx.eval(mutable_density)
+    isolated_frozen = PeriodicFrozenDensity(
+        density=mutable_density,
+        cutoff_hartree=5.0,
+        electron_count=res.electron_count,
+        system_fingerprint=system.fingerprint,
+    )
+    mx.eval(isolated_frozen.density)
+    mutable_density[0, 0, 0] = float(mutable_density[0, 0, 0]) + 1.0
+    mutable_density[0, 0, 1] = max(0.0, float(mutable_density[0, 0, 1]) - 1.0)
+    mx.eval(mutable_density, isolated_frozen.density)
+    np.testing.assert_allclose(
+        np.asarray(isolated_frozen.density, dtype=np.float32),
+        np.asarray(res.density, dtype=np.float32),
+        atol=0.0,
+        rtol=0.0,
+    )
+    bands_isolated = run_periodic_band_structure(system, isolated_frozen, path, n_bands=2)
+    np.testing.assert_allclose(
+        np.asarray(bands_isolated.eigenvalues, dtype=np.float64),
+        np.asarray(bands_pinned.eigenvalues, dtype=np.float64),
+        atol=1.0e-6,
+        rtol=0.0,
+    )
+
+    for bad_complex in (
+        mx.array([[[0.5 + 4.0j, 0.5 - 4.0j]]], dtype=mx.complex64),
+        mx.array([[[0.5 + float("nan") * 1j, 0.5]]], dtype=mx.complex64),
+        np.array([[[0.5 + 4.0j, 0.5 - 4.0j]]], dtype=np.complex128),
+        [[[0.5 + 4.0j, 0.5 - 4.0j]]],
+    ):
+        with pytest.raises(ValueError, match="real-valued"):
+            PeriodicFrozenDensity(
+                density=bad_complex,
+                cutoff_hartree=5.0,
+                electron_count=1.0,
+                system_fingerprint=system.fingerprint,
+            )
+
+    complex_scf = replace(
+        res,
+        density=res.density.astype(mx.complex64) + mx.array(1j, dtype=mx.complex64),
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            _admission,
+            "admit",
+            lambda **kwargs: pytest.fail("admit ran on complex density"),
+        )
+        with pytest.raises(ValueError, match="real-valued"):
+            run_periodic_band_structure(system, complex_scf, path, n_bands=2)
+
     gpu_device = mx.Device(mx.DeviceType.gpu, 0)
     monkeypatch.setattr(mx, "default_device", lambda: gpu_device)
-    with pytest.raises(ValueError, match="CPU execution only"):
-        run_periodic_band_structure(system, res, path, n_bands=2)
     with pytest.raises(ValueError, match="CPU execution only"):
         _evaluate_periodic_frozen_energy(
             system,
@@ -1164,11 +1237,49 @@ def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
         )
     with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
         periodic_scf_forces(system, unverified_xc)
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+        run_periodic_band_structure(system, unverified_xc, path, n_bands=2)
+    with pytest.raises(ValueError, match="exact system_fingerprint"):
+        run_periodic_band_structure(system, unpinned, path, n_bands=2)
+    with pytest.raises(ValueError, match="must match the periodic system"):
+        run_periodic_band_structure(sys_b, pinned, path, n_bands=2)
     with monkeypatch.context() as scoped:
         scoped.setattr(_admission, "admit", deny_admission)
         scoped.setattr(periodic_upf, "periodic_upf_local_forces", forbid_local_forces)
         with pytest.raises(MemoryError, match="denied"):
             periodic_scf_forces(system, res)
+
+    def forbid_band_work(*args, **kwargs):
+        pytest.fail("band work ran before metadata or admission guard")
+
+    bad_shape_frozen = PeriodicFrozenDensity(
+        density=mx.ones((2, 2, 2), dtype=mx.float32),
+        cutoff_hartree=5.0,
+        electron_count=res.electron_count,
+        system_fingerprint=system.fingerprint,
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", forbid_band_work)
+        scoped.setattr(_periodic_band, "_validated_band_density_array", forbid_band_work)
+        scoped.setattr(
+            periodic_upf, "_upf_core_charge_radial_transform", forbid_band_work
+        )
+        with pytest.raises(ValueError, match="shape"):
+            run_periodic_band_structure(system, bad_shape_frozen, path, n_bands=2)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", deny_admission)
+        scoped.setattr(_periodic_band, "_validated_band_density_array", forbid_band_work)
+        scoped.setattr(
+            _periodic_band._PeriodicBandController,
+            "_build_effective_potential",
+            forbid_band_work,
+        )
+        scoped.setattr(
+            periodic_upf, "_upf_core_charge_radial_transform", forbid_band_work
+        )
+        with pytest.raises(MemoryError, match="denied"):
+            run_periodic_band_structure(system, pinned, path, n_bands=2)
 
 
 @pytest.mark.parametrize(
@@ -1243,13 +1354,23 @@ def test_nlcc_metal_allocator_limit_preservation_and_restore_on_failure(
         assert observed_xc_limits[-1] == expected_inside
         assert forces.nlcc is not None
 
-        # Failure inside NLCC SCF and force XC stages must still restore caller limits.
+        band_path = BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+        bands = run_periodic_band_structure(system, res, band_path, n_bands=3)
+        assert limits == initial_limits
+        assert len(observed_xc_limits) == scf_xc_calls + 2
+        assert observed_xc_limits[-1] == expected_inside
+        assert bands.eigenvalues.shape == (1, 3)
+
+        # Failure inside NLCC SCF, force, and band XC stages must still restore caller limits.
         fail_next = True
         with pytest.raises(RuntimeError, match="injected NLCC XC failure"):
             run_periodic_scf(system, cutoff_hartree=4.0, kpoint_mesh=mesh, config=cfg)
         assert limits == initial_limits
         with pytest.raises(RuntimeError, match="injected NLCC XC failure"):
             periodic_scf_forces(system, res)
+        assert limits == initial_limits
+        with pytest.raises(RuntimeError, match="injected NLCC XC failure"):
+            run_periodic_band_structure(system, res, band_path, n_bands=3)
         assert limits == initial_limits
 
 
@@ -1488,7 +1609,6 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
         )
 
         # 5. Unverified derivatives and unsupported Hpsi precision stay closed on Metal.
-        path = BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
         with pytest.raises(ValueError, match="CPU execution only"):
             periodic_analytic_stress(
                 mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, base_result=scf_gpu
@@ -1497,8 +1617,6 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
             periodic_finite_difference_stress(
                 mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh
             )
-        with pytest.raises(ValueError, match="CPU execution only"):
-            run_periodic_band_structure(mixed_sys, scf_gpu, path, n_bands=2)
         with pytest.raises(ValueError, match="CPU execution only"):
             _evaluate_periodic_frozen_energy(
                 mixed_sys,
@@ -1515,6 +1633,295 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
                 cutoff_hartree=cutoff,
                 kpoint_mesh=mesh,
                 config=PeriodicSCFConfig(hpsi_precision="compensated"),
+            )
+    finally:
+        if previous_cache_limit is not None:
+            mx.set_cache_limit(previous_cache_limit)
+        mx.set_default_device(previous_device)
+
+
+@pytest.mark.gpu
+def test_nlcc_metal_mixed_bands_parity_against_cpu(
+    tmp_path: Path, monkeypatch
+):
+    """Verify fixed-density mixed NLCC bands on Metal match CPU at the same density."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    base_sys, p_nlcc = _asymmetric_triclinic_case(
+        tmp_path, nlcc_amplitude=0.25, name="metal_band_nlcc.upf"
+    )
+    p_changed = _build_smooth_upf(
+        tmp_path / "metal_band_nlcc_changed.upf", nlcc_amplitude=0.33
+    )
+    p_plain = _build_smooth_upf(tmp_path / "metal_band_plain.upf", nlcc_amplitude=None)
+    mixed_sys = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_nlcc, p_plain),
+    )
+    changed_sys = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_changed, p_plain),
+    )
+    plain_sys = PeriodicDFTSystem(
+        base_sys.grid.cell,
+        base_sys.grid.shape,
+        base_sys.positions,
+        pseudopotentials=(p_plain, p_plain),
+    )
+    mesh = GammaCenteredGrid((1, 1, 1))
+    cfg = _tight_scf_config()
+    cutoff = 6.0
+    band_path = BandPath(
+        (
+            KPoint((0.0, 0.0, 0.0), label="G", coordinate_system="reduced"),
+            KPoint((0.25, 0.125, -0.125), label="Q", coordinate_system="reduced"),
+            KPoint((0.0, 0.0, 0.0), label="G_rep", coordinate_system="reduced"),
+        )
+    )
+    band_cfg = PeriodicDavidsonConfig(
+        tolerance=1.0e-6,
+        max_iterations=48,
+        max_subspace_size=32,
+    )
+
+    previous_device = mx.default_device()
+    strict_cache_limit = 32 * 1024 * 1024
+    previous_cache_limit: int | None = None
+    try:
+        # 1. Converge one Gamma ground state on Metal and reuse it across band checks.
+        mx.set_default_device(mx.gpu)
+        scf_gpu = run_periodic_scf(
+            mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
+        )
+        assert scf_gpu.converged and scf_gpu.kpoints[0].eigen.converged
+
+        # 2. Same-density CPU band reference (occupied + empty states, guard bands).
+        mx.set_default_device(mx.cpu)
+        bands_cpu = run_periodic_band_structure(
+            mixed_sys,
+            scf_gpu,
+            band_path,
+            n_bands=5,
+            guard_bands=2,
+            config=band_cfg,
+        )
+        assert all(pt.eigen.converged for pt in bands_cpu.points)
+
+        # 3. Serialized real Metal bands from SCF result and from pinned frozen density.
+        mx.set_default_device(mx.gpu)
+        previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+
+        events: list[str] = []
+        reused_sources: list[tuple[int, int]] = []
+        xc_devices: list[mx.DeviceType] = []
+        hpsi_devices: list[mx.DeviceType] = []
+        orig_xc_eval = ProductionPBEExchangeCorrelation.evaluate
+        orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
+        orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
+        orig_radial = periodic_upf._upf_core_charge_radial_transform
+        orig_admit = _admission.admit
+        orig_clear_cache = mx.clear_cache
+
+        def spy_xc(self, density, grid, *args, **kwargs):
+            active_dev = mx.default_device().type
+            stream_dev = mx.default_stream(mx.default_device()).device.type
+            assert active_dev == mx.DeviceType.gpu
+            assert stream_dev == mx.DeviceType.gpu
+            xc_devices.append(active_dev)
+            current_cache = mx.set_cache_limit(strict_cache_limit)
+            mx.set_cache_limit(current_cache)
+            assert current_cache <= strict_cache_limit
+            return orig_xc_eval(self, density, grid, *args, **kwargs)
+
+        def spy_hpsi(*args, **kwargs):
+            active_dev = mx.default_device().type
+            stream_dev = mx.default_stream(mx.default_device()).device.type
+            assert active_dev == mx.DeviceType.gpu
+            assert stream_dev == mx.DeviceType.gpu
+            hpsi_devices.append(active_dev)
+            return orig_hpsi(*args, **kwargs)
+
+        def spy_density(*args, **kwargs):
+            events.append("core_density_build")
+            return orig_density_impl(*args, **kwargs)
+
+        def spy_radial(*args, **kwargs):
+            events.append("core_radial_transform")
+            return orig_radial(*args, **kwargs)
+
+        def spy_admit(*args, **kwargs):
+            events.append("admit")
+            return orig_admit(*args, **kwargs)
+
+        def spy_clear_cache():
+            events.append("clear_cache")
+            return orig_clear_cache()
+
+        def forbid_scf(*args, **kwargs):
+            pytest.fail("run_periodic_band_structure must not trigger SCF")
+
+        class _BandObserver(RuntimeObserver):
+            def emit(self, event: str, **fields):
+                if (
+                    event == "band_kpoint"
+                    and fields.get("status") == "completed"
+                    and "reused_from_point_index" in fields
+                ):
+                    reused_sources.append(
+                        (
+                            int(fields["point_index"]),
+                            int(fields["reused_from_point_index"]),
+                        )
+                    )
+                return super().emit(event, **fields)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
+            scoped.setattr(
+                PeriodicKohnShamOperator,
+                "_apply_compact_batch",
+                staticmethod(spy_hpsi),
+            )
+            scoped.setattr(
+                periodic_upf, "_upf_core_charge_density_grid_impl", spy_density
+            )
+            scoped.setattr(
+                periodic_upf, "_upf_core_charge_radial_transform", spy_radial
+            )
+            scoped.setattr(_admission, "admit", spy_admit)
+            scoped.setattr(mx, "clear_cache", spy_clear_cache)
+            scoped.setattr(
+                "mlx_atomistic.dft.periodic_scf.run_periodic_scf", forbid_scf
+            )
+            scoped.setattr(
+                "mlx_atomistic.dft._periodic_scf_engine._run_periodic_scf_controlled",
+                forbid_scf,
+            )
+
+            mx.reset_peak_memory()
+            bands_gpu = run_periodic_band_structure(
+                mixed_sys,
+                scf_gpu,
+                band_path,
+                n_bands=5,
+                guard_bands=2,
+                config=band_cfg,
+                observer=_BandObserver(detail_events=False),
+            )
+            band_peak_bytes = mx.get_peak_memory()
+
+            assert band_peak_bytes > 0
+            assert len(xc_devices) == 1
+            assert len(hpsi_devices) >= 2
+            assert "core_density_build" not in events
+            assert "core_radial_transform" not in events
+            assert events.count("admit") == 1
+            assert "clear_cache" not in events
+            assert reused_sources == [(2, 0)]
+
+            # Pinned PeriodicFrozenDensity builds core once after admission, reuses density.
+            events.clear()
+            xc_devices.clear()
+            hpsi_devices.clear()
+            pinned = PeriodicFrozenDensity(
+                density=scf_gpu.density,
+                cutoff_hartree=cutoff,
+                electron_count=scf_gpu.electron_count,
+                system_fingerprint=mixed_sys.fingerprint,
+            )
+            assert pinned.density is not scf_gpu.density
+            bands_pinned_gpu = run_periodic_band_structure(
+                mixed_sys,
+                pinned,
+                band_path,
+                n_bands=5,
+                guard_bands=2,
+                config=band_cfg,
+            )
+            assert events.count("core_density_build") == 1
+            assert events.count("core_radial_transform") == 1
+            assert events.count("admit") == 1
+            assert len(xc_devices) == 1
+            assert len(hpsi_devices) >= 2
+            assert "clear_cache" not in events
+
+            restored_cache = mx.set_cache_limit(strict_cache_limit)
+            assert restored_cache == strict_cache_limit
+
+        # 4. Spectral parity (occupied + empty, single reference energy across k points).
+        eig_cpu = np.asarray(bands_cpu.eigenvalues, dtype=np.float64)
+        eig_gpu = np.asarray(bands_gpu.eigenvalues, dtype=np.float64)
+        eig_pinned = np.asarray(bands_pinned_gpu.eigenvalues, dtype=np.float64)
+        assert eig_gpu.shape == (3, 5)
+        assert bands_gpu.occupied_band_count == 2
+        assert bands_gpu.guard_band_count == 2
+        assert bands_gpu.to_dict()["self_consistency_iterations"] == 0
+        assert all(pt.eigen.converged for pt in bands_gpu.points)
+        assert all(pt.eigen.converged for pt in bands_pinned_gpu.points)
+        assert np.all(np.diff(eig_gpu, axis=1) >= -1.0e-7)
+        np.testing.assert_array_equal(eig_gpu[2], eig_gpu[0])
+        assert float(np.max(np.abs(eig_gpu - eig_cpu))) <= _METAL_ENERGY_TOL_HA
+        assert float(np.max(np.abs(eig_pinned - eig_gpu))) <= 2.0e-5
+        scf_occ = np.asarray(scf_gpu.kpoints[0].eigen.eigenvalues, dtype=np.float64)
+        assert float(np.max(np.abs(eig_gpu[0, :2] - scf_occ))) <= 2.0e-5
+
+        # Removing the core at the same density shifts the spectrum detectably.
+        plain_frozen = PeriodicFrozenDensity(
+            density=scf_gpu.density,
+            cutoff_hartree=cutoff,
+            electron_count=scf_gpu.electron_count,
+            system_fingerprint=plain_sys.fingerprint,
+        )
+        bands_plain_gpu = run_periodic_band_structure(
+            plain_sys, plain_frozen, band_path, n_bands=5, guard_bands=2, config=band_cfg
+        )
+        assert float(
+            np.max(np.abs(eig_gpu - np.asarray(bands_plain_gpu.eigenvalues, dtype=np.float64)))
+        ) > 5.0e-2
+
+        # 5. Pinned identity, changed-core, and CPU-only stress guards remain enforced.
+        unpinned = PeriodicFrozenDensity(
+            density=scf_gpu.density,
+            cutoff_hartree=cutoff,
+            electron_count=scf_gpu.electron_count,
+            system_fingerprint=None,
+        )
+        with pytest.raises(ValueError, match="exact system_fingerprint"):
+            run_periodic_band_structure(mixed_sys, unpinned, band_path, n_bands=5)
+        with pytest.raises(ValueError, match="must match the periodic system"):
+            run_periodic_band_structure(changed_sys, scf_gpu, band_path, n_bands=5)
+        with pytest.raises(ValueError, match="must match the periodic system"):
+            run_periodic_band_structure(changed_sys, pinned, band_path, n_bands=5)
+        with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+            run_periodic_band_structure(
+                mixed_sys,
+                replace(scf_gpu, _xc_functional_name=None),
+                band_path,
+                n_bands=5,
+            )
+        with pytest.raises(ValueError, match="CPU execution only"):
+            periodic_analytic_stress(
+                mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, base_result=scf_gpu
+            )
+        with pytest.raises(ValueError, match="CPU execution only"):
+            periodic_finite_difference_stress(
+                mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh
+            )
+        with pytest.raises(ValueError, match="CPU execution only"):
+            _evaluate_periodic_frozen_energy(
+                mixed_sys,
+                scf_gpu,
+                cutoff_hartree=cutoff,
+                kpoint_mesh=mesh,
+                config=cfg,
+                xc_functional=ProductionPBEExchangeCorrelation(),
+                observer=None,
             )
     finally:
         if previous_cache_limit is not None:
