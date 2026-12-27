@@ -116,6 +116,10 @@ class SteeredCOMBiasPotential:
     each group to lie within half the shortest periodic box length
     (``< L / 2``) of its anchor atom.
 
+    Without ``reference_indices`` the projection depends on the periodic image of
+    the first ligand atom. `simulate_steered_nvt` therefore integrates continuous
+    coordinates in this mode. With another integrator, set ``wrap_positions=False``.
+
     Args:
         ligand_indices: Non-empty 1D integer atom indices of the steered group.
         direction: Non-zero 3D steering axis vector (normalized internally).
@@ -470,7 +474,14 @@ def simulate_steered_nvt(
     thermostat: LangevinThermostat | None = None,
     constraints: DistanceConstraints | None = None,
 ) -> SteeredNVTResult:
-    """Run Langevin NVT while steering a ligand COM projection."""
+    """Run Langevin NVT while steering a ligand COM projection.
+
+    Without ``reference_indices`` the target is an absolute position. The
+    integrator and ``final_state`` then keep continuous coordinates, which can leave
+    the cell. Sampled frames still follow ``config.wrap_positions``, so continue a
+    run from ``final_state`` and not from a frame. With a reference group all
+    coordinates are wrapped as configured.
+    """
 
     return _simulate_steered_nvt(
         positions,
@@ -535,6 +546,11 @@ def _simulate_steered_nvt(
     if config.virtual_sites is not None and config.virtual_sites.n_virtual_sites > 0:
         msg = "steered NVT does not support virtual sites"
         raise ValueError(msg)
+    # Wrapping the first ligand atom would shift an absolute projection by a cell vector.
+    # In that mode only the reported frames are wrapped.
+    wrap_requested = cell is not None and config.wrap_positions
+    wrap_positions = wrap_requested and reference_indices is not None
+    wrap_frames = wrap_requested and reference_indices is None
     base_terms = _as_force_terms(force_terms)
     _validate_neighbor_coverage(base_terms, cell=cell, neighbor_manager=neighbor_manager)
     named_base_terms = _named_force_terms(base_terms)
@@ -773,7 +789,7 @@ def _simulate_steered_nvt(
         acceleration = config.force_to_acceleration_scale * state.forces / masses[:, None]
         velocities_half = state.velocities + 0.5 * config.dt * acceleration
         next_positions = state.positions + 0.5 * config.dt * velocities_half
-        if cell is not None and config.wrap_positions:
+        if wrap_positions:
             next_positions = cell.wrap(next_positions)
 
         keys = mx.random.split(key, 2)
@@ -783,7 +799,7 @@ def _simulate_steered_nvt(
         thermostatted_velocities = velocity_decay * velocities_half + thermal_scale * noise
 
         next_positions = next_positions + 0.5 * config.dt * thermostatted_velocities
-        if cell is not None and config.wrap_positions:
+        if wrap_positions:
             next_positions = cell.wrap(next_positions)
         constraint_error = _zero_constraint_error(next_positions)
         if constraints is not None:
@@ -859,6 +875,11 @@ def _simulate_steered_nvt(
             step=current_step,
             time=current_time,
         )
+        frame = (
+            replace(state, positions=cell.wrap(state.positions))
+            if wrap_frames and (sample_step or diagnostic_step)
+            else state
+        )
         if reporters_tuple and (sample_step or diagnostic_step):
             thermostat_metadata = _thermostat_metadata(
                 thermostat,
@@ -874,10 +895,10 @@ def _simulate_steered_nvt(
         )
         if sample_step:
             if keep_samples or reporters_tuple or is_final_local:
-                mx.eval(state.positions, state.velocities)
+                mx.eval(state.positions, state.velocities, frame.positions)
             if keep_samples:
                 assert target_arr is not None
-                sampled_positions.append(state.positions)
+                sampled_positions.append(frame.positions)
                 sampled_velocities.append(state.velocities)
                 sampled_steps.append(current_step)
                 sampled_times.append(state.time)
@@ -893,7 +914,7 @@ def _simulate_steered_nvt(
                         event_type="sample",
                         step=current_step,
                         time=state.time,
-                        state=state,
+                        state=frame,
                         thermostat=thermostat_metadata,
                         cell=cell,
                     ),
@@ -939,7 +960,7 @@ def _simulate_steered_nvt(
                         event_type="diagnostic",
                         step=current_step,
                         time=state.time,
-                        state=state,
+                        state=frame,
                         potential_energy=potential_energy,
                         kinetic_energy=ke,
                         total_energy=potential_energy + ke,

@@ -6,13 +6,13 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from math import ceil, sqrt
+from math import ceil, pi, sqrt
 from typing import Any, ClassVar
 
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.dft.grids import ReciprocalGrid
+from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
 
 _COMPACT_DEFAULT_MAX_PADDING_FRACTION = 0.25
 _COMPACT_DEFAULT_MAX_TRANSIENT_BYTES = 512 * 1024 * 1024
@@ -349,6 +349,222 @@ def _first_inactive_indices(
     result = np.ascontiguousarray(inactive[:count], dtype=np.int32)
     result.setflags(write=False)
     return result
+
+
+def _reduce_2d_lattice(
+    b0: np.ndarray,
+    b1: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return Lagrange-Gauss reduced 2D basis vectors and unimodular integer rows."""
+
+    u0 = np.array(b0, dtype=np.float64, copy=True)
+    u1 = np.array(b1, dtype=np.float64, copy=True)
+    t0 = np.array([1, 0], dtype=np.int64)
+    t1 = np.array([0, 1], dtype=np.int64)
+    if float(np.dot(u1, u1)) < float(np.dot(u0, u0)):
+        u0, u1 = u1, u0
+        t0, t1 = t1, t0
+    for _ in range(128):
+        norm0 = float(np.dot(u0, u0))
+        if norm0 <= 0.0:
+            break
+        mu = int(np.rint(float(np.dot(u0, u1)) / norm0))
+        if mu != 0:
+            u1 = u1 - mu * u0
+            t1 = t1 - mu * t0
+        if float(np.dot(u1, u1)) >= norm0 * (1.0 - 1.0e-12):
+            break
+        u0, u1 = u1, u0
+        t0, t1 = t1, t0
+    return u0, u1, t0, t1
+
+
+def _closest_2d_plane_wave(
+    offset: np.ndarray,
+    u0: np.ndarray,
+    u1: np.ndarray,
+    t0: np.ndarray,
+    t1: np.ndarray,
+) -> tuple[tuple[int, int], float]:
+    """Find the exact integer pair minimizing 0.5 * ||offset + m0 * b0 + m1 * b1||^2."""
+
+    g00 = float(np.dot(u0, u0))
+    g01 = float(np.dot(u0, u1))
+    g11 = float(np.dot(u1, u1))
+    r0 = -float(np.dot(u0, offset))
+    r1 = -float(np.dot(u1, offset))
+    det = g00 * g11 - g01 * g01
+    y1 = (g00 * r1 - g01 * r0) / det
+    n1_center = int(np.rint(y1))
+
+    best_kinetic = float("inf")
+    best_pair = (0, 0)
+    for dn1 in (-1, 0, 1):
+        n1 = n1_center + dn1
+        shifted = offset + n1 * u1
+        n0_center = int(np.rint(-float(np.dot(shifted, u0)) / g00))
+        for dn0 in (-1, 0, 1):
+            n0 = n0_center + dn0
+            vec = shifted + n0 * u0
+            kinetic = 0.5 * float(np.dot(vec, vec))
+            if kinetic < best_kinetic:
+                best_kinetic = kinetic
+                m0 = int(n0 * t0[0] + n1 * t1[0])
+                m1 = int(n0 * t0[1] + n1 * t1[1])
+                best_pair = (m0, m1)
+    return best_pair, best_kinetic
+
+
+def _find_clipped_plane_wave(
+    grid_shape: tuple[int, int, int],
+    cell_matrix: np.ndarray,
+    cutoff_hartree: float,
+    reduced_kpoint: Sequence[float],
+    *,
+    cutoff_tol: float = 1.0e-12,
+    _cached_direct_norms: np.ndarray | None = None,
+    _cached_recip: np.ndarray | None = None,
+    _cached_2d_bases: (
+        dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None
+    ) = None,
+) -> tuple[tuple[int, int, int], float] | None:
+    """Return one missing integer-G wave inside the cutoff sphere, or None if complete.
+
+    Checks wavefunction-sphere representability (``0.5 |G + k|^2 <= cutoff_hartree``)
+    against the exact signed FFT integer bounds ``[-(N // 2), (N - 1) // 2]`` without
+    conflating it with the denser 2x charge-density quadrature grid. The admissible
+    interior case exits in O(1) without enumerating lattice points.
+    """
+
+    direct = np.asarray(cell_matrix, dtype=np.float64)
+    kappa = np.asarray(reduced_kpoint, dtype=np.float64)
+    if kappa.shape != (3,) or not np.isfinite(kappa).all():
+        msg = "reduced_kpoint must contain three finite coordinates"
+        raise ValueError(msg)
+    cutoff = float(cutoff_hartree)
+    if not np.isfinite(cutoff) or cutoff <= 0.0:
+        msg = "cutoff_hartree must be finite and positive"
+        raise ValueError(msg)
+
+    threshold = cutoff + float(cutoff_tol)
+    radius = sqrt(2.0 * threshold)
+    lengths = (
+        np.linalg.norm(direct, axis=1)
+        if _cached_direct_norms is None
+        else _cached_direct_norms
+    )
+    m_min = tuple(-(int(n) // 2) for n in grid_shape)
+    m_max = tuple((int(n) - 1) // 2 for n in grid_shape)
+
+    # Exact continuous ellipsoid projection onto each Miller index axis:
+    # m_a + kappa_a = (q . a_a) / (2 * pi) with |q| <= radius.
+    half_spans = radius * lengths / (2.0 * pi)
+    lowers = tuple(
+        int(np.ceil(-kappa[a] - half_spans[a] - 1.0e-12)) for a in range(3)
+    )
+    uppers = tuple(
+        int(np.floor(-kappa[a] + half_spans[a] + 1.0e-12)) for a in range(3)
+    )
+
+    if all(lowers[a] >= m_min[a] and uppers[a] <= m_max[a] for a in range(3)):
+        return None
+
+    recip = (
+        2.0 * pi * np.linalg.inv(direct).T
+        if _cached_recip is None
+        else _cached_recip
+    )
+    for axis in range(3):
+        intervals: list[tuple[int, int]] = []
+        if uppers[axis] > m_max[axis]:
+            c_lo = max(m_max[axis] + 1, lowers[axis])
+            if c_lo <= uppers[axis]:
+                intervals.append((c_lo, uppers[axis]))
+        if lowers[axis] < m_min[axis]:
+            c_hi = min(m_min[axis] - 1, uppers[axis])
+            if lowers[axis] <= c_hi:
+                intervals.append((lowers[axis], c_hi))
+        if not intervals:
+            continue
+        other = [idx for idx in range(3) if idx != axis]
+        b_axis = recip[axis]
+        b0 = recip[other[0]]
+        b1 = recip[other[1]]
+        if _cached_2d_bases is not None and axis in _cached_2d_bases:
+            u0, u1, t0, t1 = _cached_2d_bases[axis]
+        else:
+            u0, u1, t0, t1 = _reduce_2d_lattice(b0, b1)
+            if _cached_2d_bases is not None:
+                _cached_2d_bases[axis] = (u0, u1, t0, t1)
+        k_other = kappa[other[0]] * b0 + kappa[other[1]] * b1
+        for c_lo, c_hi in intervals:
+            center = int(np.rint(-kappa[axis]))
+            c_best = min(c_hi, max(c_lo, center))
+            offset_step = 0
+            while True:
+                candidates: list[int] = []
+                if offset_step == 0:
+                    candidates.append(c_best)
+                else:
+                    if c_best + offset_step <= c_hi:
+                        candidates.append(c_best + offset_step)
+                    if c_best - offset_step >= c_lo:
+                        candidates.append(c_best - offset_step)
+                if not candidates:
+                    break
+                for plane in candidates:
+                    offset = (plane + kappa[axis]) * b_axis + k_other
+                    (m_o0, m_o1), kinetic = _closest_2d_plane_wave(
+                        offset, u0, u1, t0, t1
+                    )
+                    if kinetic <= threshold:
+                        miller = [0, 0, 0]
+                        miller[axis] = int(plane)
+                        miller[other[0]] = m_o0
+                        miller[other[1]] = m_o1
+                        return (miller[0], miller[1], miller[2]), kinetic
+                offset_step += 1
+    return None
+
+
+def _validate_kpoints_cutoff_grid_coverage(
+    grid: RealSpaceGrid,
+    cutoff_hartree: float,
+    kpoints: Sequence[object],
+    *,
+    context: str,
+) -> None:
+    """Reject physical plane-wave cutoffs whose wavefunction sphere clips the FFT grid."""
+
+    direct = np.asarray(grid.cell.matrix, dtype=np.float64)
+    direct_norms = np.linalg.norm(direct, axis=1)
+    cached_recip: np.ndarray | None = None
+    cached_2d: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    cutoff = float(cutoff_hartree)
+    for point in kpoints:
+        reduced = getattr(point, "vector", point)
+        clipped = _find_clipped_plane_wave(
+            grid.shape,
+            direct,
+            cutoff,
+            reduced,
+            _cached_direct_norms=direct_norms,
+            _cached_recip=cached_recip,
+            _cached_2d_bases=cached_2d,
+        )
+        if clipped is not None:
+            miller, kinetic = clipped
+            k_tuple = tuple(float(value) for value in reduced)
+            msg = (
+                f"{context} cutoff_hartree={cutoff:.6g} Ha clips the plane-wave "
+                f"wavefunction basis on FFT grid {grid.shape} at reduced k-point "
+                f"{k_tuple} (missing integer wave {miller} has kinetic energy "
+                f"{kinetic:.6g} Ha). Increase grid_shape (for example via "
+                "recommend_fft_grid) or lower cutoff_hartree"
+            )
+            raise ValueError(msg)
+        if cached_2d and cached_recip is None:
+            cached_recip = 2.0 * pi * np.linalg.inv(direct).T
 
 
 @dataclass(frozen=True)

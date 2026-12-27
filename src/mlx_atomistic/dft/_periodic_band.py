@@ -13,6 +13,7 @@ from mlx_atomistic.dft._compact import (
     _CompactBatchPolicy,
     _CompactLaneState,
     _remap_initial_coefficients,
+    _validate_kpoints_cutoff_grid_coverage,
 )
 from mlx_atomistic.dft._memory import (
     _active_plane_wave_bound,
@@ -810,6 +811,12 @@ def _validated_band_request(
                 "cross-functional comparison"
             )
             raise ValueError(msg)
+    _validate_kpoints_cutoff_grid_coverage(
+        system.grid,
+        normalized.cutoff_hartree,
+        band_path.points,
+        context="periodic band structure",
+    )
     physical_electron_count = float(system.electron_count)
     occupied_bands = int(round(physical_electron_count / 2.0))
     if occupied_bands <= 0 or abs(2.0 * occupied_bands - physical_electron_count) > 1e-8:
@@ -915,6 +922,12 @@ def _validated_spin_band_request(
     if spin_meta.occupied_band_counts is None:
         msg = "periodic spin band energies require fixed integer channel occupations"
         raise ValueError(msg)
+    _validate_kpoints_cutoff_grid_coverage(
+        system.grid,
+        spin_meta.cutoff_hartree,
+        band_path.points,
+        context="periodic spin band energies",
+    )
     up_occ, down_occ = spin_meta.occupied_band_counts
     min_bands = max(1, up_occ, down_occ)
     requested_bands = max(up_occ, down_occ) + 8 if n_bands is None else n_bands
