@@ -189,6 +189,44 @@ def test_allowlisted_edits_and_new_periodic_dft_test_select_candidate_set(repo_t
 
 
 @pytest.mark.parametrize(
+    ("rule", "reviewed", "names"),
+    [
+        (
+            sel.QC_DOMAIN_RULE,
+            "mol_xc.py",
+            ("model_eval.py", "periodic_embedding.py", "polarizable_embedding.py"),
+        ),
+        (
+            sel.PERIODIC_DFT_DOMAIN_RULE,
+            "periodic_scf.py",
+            ("_periodic_analytic_stress.py", "_periodic_resume.py"),
+        ),
+    ],
+)
+def test_later_reviewed_modules_select_the_same_tests_when_only_modified(
+    root_init_bytes: bytes, rule: sel.DomainRule, reviewed: str, names: tuple[str, ...]
+) -> None:
+    modes, loader = _synthetic_tracked(rule, root_init_bytes)
+
+    def _plan(*edits: tuple[str, str, str]) -> sel.SelectionPlan:
+        changes = tuple(
+            sel.ChangedRecord(old, "100644", status, f"{rule.package_prefix}{name}")
+            for old, status, name in edits
+        )
+        return sel.decide_selection(changes, modes, loader)
+
+    expected = _plan(("100644", "M", reviewed))
+    for name in names:
+        plan = _plan(("100644", "M", name))
+        assert plan.proposed_scope == "narrow", plan.reason
+        assert plan.selected_tests == expected.selected_tests
+        added = _plan(("000000", "A", name))
+        assert added.proposed_scope == "broad" and added.reason.startswith("disallowed_")
+        exported = _plan(("100644", "M", name), ("100644", "M", "__init__.py"))
+        assert exported.reason.startswith("path_outside_allowlist:")
+
+
+@pytest.mark.parametrize(
     ("entries", "expected_prefix"),
     [
         ([("100644", "100644", "M", "src/mlx_atomistic/dft/system.py")], "path_outside_allowlist"),

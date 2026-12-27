@@ -52,6 +52,9 @@ ALLOWLISTED_QC_MODULES: frozenset[str] = frozenset(
         "_supplied_results.py",
         "excited.py",
         "excited_grad.py",
+        "model_eval.py",
+        "periodic_embedding.py",
+        "polarizable_embedding.py",
     )
 )
 
@@ -132,6 +135,8 @@ ALLOWLISTED_PERIODIC_DFT_MODULES: frozenset[str] = frozenset(
         "_periodic_davidson.py",
         "_periodic_davidson_subspace.py",
         "_periodic_scf_engine.py",
+        "_periodic_analytic_stress.py",
+        "_periodic_resume.py",
     )
 )
 
