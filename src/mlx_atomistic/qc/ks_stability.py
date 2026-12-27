@@ -422,7 +422,10 @@ def analyze_rks_stability(
     The curvature is the derivative at zero rotation. With density gradients, points where
     the density almost vanishes follow it only for very small rotations. In LiH and LiH+
     with def2-TZVP this changed the lowest eigenvalues by up to 3e-3 Ha for rotations of
-    0.003 to 0.03. Confirm an eigenvalue of that size with energies of rotated orbitals.
+    0.003 to 0.03. A nodal plane through all occupied orbitals is worse for functionals with
+    Becke exchange, such as BLYP and B3LYP. With both electrons of H2 in the antibonding
+    orbital, a rotation of 0.03 changed an eigenvalue of -1.5 Ha by 0.4 Ha. Confirm an
+    eigenvalue that is not large against such changes with energies of rotated orbitals.
 
     Args:
         rks_result: Converged result of `run_rks` or `run_ri_rks` in float64.
