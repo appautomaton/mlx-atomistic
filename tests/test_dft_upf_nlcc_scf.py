@@ -2694,7 +2694,9 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
 
     # 3. Excluded routes remain strictly closed for spin + NLCC (including on simulated Metal).
     with monkeypatch.context() as scoped:
-        scoped.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+        gpu_device = mx.Device(mx.DeviceType.gpu, 0)
+        scoped.setattr(mx, "default_device", lambda: gpu_device)
+        scoped.setattr(mx.metal, "is_available", lambda: True)
         scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _forbid_core)
         with pytest.raises(ValueError, match="standard Hpsi precision"):
             run_periodic_scf(
