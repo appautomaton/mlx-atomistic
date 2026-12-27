@@ -111,9 +111,10 @@ class MultiOriginTracerDisplacement:
             caller's time unit.
         origin_counts: Read-only int64 number of time origins averaged at each
             requested lag, with shape ``(n_lags,)``. Entry ``k`` equals
-            ``n_frames - lags[k]``.
+            ``n_frames - lags[k]``. With common origins every entry equals
+            ``n_frames - max(lags)``.
         mean_squared: Read-only float64 mean squared displacement averaged over
-            every available time origin and selected tracer at each requested
+            the counted time origins and selected tracers at each requested
             lag, with shape ``(n_lags,)``. The unit is the squared length unit
             of the input, and lag 0 is exact zero.
         largest_step: Largest unwrapped distance any tracked particle (tracers
@@ -124,6 +125,13 @@ class MultiOriginTracerDisplacement:
             ``"mean of N particles"``, or ``"weighted mean of N particles"``),
             or ``None`` when not recorded. A matching description cannot certify
             reference particle identities or weights.
+        displacement_tensor: Read-only float64 mean of the outer product of
+            each displacement vector with itself, with shape
+            ``(n_lags, 3, 3)`` in the squared length unit, or ``None`` when not
+            requested. It averages the same displacements as ``mean_squared``,
+            which is its trace up to rounding.
+        origin_mode: Choice of the time origins, ``"all"`` or ``"common"``, or
+            ``None`` when not recorded.
     """
 
     lag_times: np.ndarray
@@ -131,6 +139,8 @@ class MultiOriginTracerDisplacement:
     mean_squared: np.ndarray
     largest_step: float
     drift_correction: str | None = None
+    displacement_tensor: np.ndarray | None = None
+    origin_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -509,8 +519,10 @@ def multi_origin_tracer_mean_squared_displacement(
     particles: Sequence[int] | np.ndarray | None = None,
     drift_reference: Sequence[int] | np.ndarray | None = None,
     drift_reference_weights: Sequence[float] | np.ndarray | None = None,
+    origin_mode: Literal["all", "common"] = "all",
+    return_tensor: bool = False,
 ) -> MultiOriginTracerDisplacement:
-    """Average squared tracer displacement over every available time origin.
+    """Average squared tracer displacement over many time origins.
 
     Frames must be uniformly spaced by ``frame_interval`` and are consumed in
     one pass on the CPU in float64, so generators and reused frame buffers are
@@ -543,6 +555,27 @@ def multi_origin_tracer_mean_squared_displacement(
     drift of the tracers biases self-diffusion and differs from mass-weighted
     center-of-mass drift for unequal masses.
 
+    By default each lag uses every possible origin, so a short lag has more of
+    them than a long one. With ``origin_mode="common"`` every lag uses the
+    same origins, the first ``n_frames - max(lags)`` frames, as in some
+    published analyses. The two choices give different curves for a finite
+    trajectory, so state which one a value used.
+
+    With ``return_tensor=True`` the result also holds the mean outer product
+    ``M`` of the displacement vectors at each lag. For an interface with the
+    unit normal ``n``, the motion along the normal and in the plane is::
+
+        tensor = result.displacement_tensor
+        normal = np.einsum("i,kij,j->k", n, tensor, n)
+        in_plane = np.trace(tensor, axis1=1, axis2=2) - normal
+
+    Keep the off-diagonal entries, because a tilted normal needs them. Only the
+    requested drift is removed, and no mean displacement is subtracted. Where
+    the motion is known to be diffusive, the slope with time divided by 2 gives
+    the diffusion coefficient along the normal and divided by 4 the one in the
+    plane. `fit_tracer_msd_window` divides by 6 and fits only the sum of all
+    three directions.
+
     Overlapping time origins are correlated across origins and across lags. This
     function reports displacement only, not a fitted diffusion coefficient or
     ionic conductivity. It records a ``drift_correction`` description so replica
@@ -569,20 +602,25 @@ def multi_origin_tracer_mean_squared_displacement(
             masses for a center-of-mass frame). Normalized safely once in
             float64. Requires ``drift_reference``. ``None`` uses the arithmetic
             centroid.
+        origin_mode: ``"all"`` for every possible origin at each lag, or
+            ``"common"`` for the same origins at every lag.
+        return_tensor: Whether to return ``displacement_tensor`` as well.
 
     Returns:
         Lag times, origin counts, mean squared displacement at each requested
-        lag, and the largest adjacent-frame step across all tracked particles.
+        lag, the largest adjacent-frame step across all tracked particles, and
+        the displacement tensor if requested.
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``frame_interval`` is not a real number, if ``lags``, ``particles``,
             or ``drift_reference`` does not hold integers, if
-            ``drift_reference_weights`` does not hold real numbers, or if a
-            frame is not real.
+            ``drift_reference_weights`` does not hold real numbers, if
+            ``origin_mode`` is not a string, if ``return_tensor`` is not a
+            truth value, or if a frame is not real.
         ValueError: If ``frame_interval`` is not finite and positive, if
-            ``lags``, ``particles``, ``drift_reference``, or
-            ``drift_reference_weights`` is invalid, if
+            ``origin_mode`` is not supported, if ``lags``, ``particles``,
+            ``drift_reference``, or ``drift_reference_weights`` is invalid, if
             ``drift_reference_weights`` is passed without ``drift_reference`` or
             with mismatched length, if ``frames`` has too few frames for
             ``max(lags)``, if a shape or index is invalid, if a tracked
@@ -592,6 +630,9 @@ def multi_origin_tracer_mean_squared_displacement(
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
+    _check_origin_mode(origin_mode)
+    if not isinstance(return_tensor, (bool, np.bool_)):
+        raise TypeError("return_tensor must be True or False")
     setup = _prepare_multi_origin_run(
         frames,
         frame_interval=frame_interval,
@@ -600,6 +641,7 @@ def multi_origin_tracer_mean_squared_displacement(
         particles=particles,
         drift_reference=drift_reference,
         drift_reference_weights=drift_reference_weights,
+        displacement_tensor=bool(return_tensor),
     )
     history = np.empty((setup.window, setup.n_selected, 3), dtype=np.float64)
     displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
@@ -609,6 +651,9 @@ def multi_origin_tracer_mean_squared_displacement(
 
     msd_sums = np.zeros(setup.lag_indices.size, dtype=np.float64)
     origin_counts = np.zeros(setup.lag_indices.size, dtype=np.int64)
+    tensor = np.zeros((setup.lag_indices.size, 3, 3), dtype=np.float64) if return_tensor else None
+    outer = np.empty((3, 3), dtype=np.float64) if return_tensor else None
+    common = origin_mode == "common"
     largest_step = 0.0
     n_frames = 1
 
@@ -617,22 +662,26 @@ def multi_origin_tracer_mean_squared_displacement(
             frame, number=number, setup=setup, displacement=displacement
         )
         largest_step = max(largest_step, step_max)
+        # The ring holds this frame and the max_lag frames before it. The origin that just got
+        # its longest lag therefore still has all of its shorter ones.
+        history[number % setup.window] = displacement
         if setup.max_lag > 0:
             with np.errstate(over="ignore"):
                 for slot in range(setup.lag_indices.size):
                     lag = int(setup.lag_indices[slot])
-                    if 0 < lag <= number:
+                    origin = number - (setup.max_lag if common else lag)
+                    if lag > 0 and origin >= 0:
+                        end = origin + lag
                         np.subtract(
-                            displacement, history[(number - lag) % setup.window], out=diff
+                            history[end % setup.window], history[origin % setup.window], out=diff
                         )
                         sq_sum = float(np.dot(diff_flat, diff_flat))
                         if not np.isfinite(sq_sum):
-                            raise ValueError(
-                                f"frame {number} squared displacement overflowed float64"
-                            )
+                            raise ValueError(f"frame {end} squared displacement overflowed float64")
                         msd_sums[slot] += sq_sum
                         origin_counts[slot] += 1
-        history[number % setup.window] = displacement
+                        if tensor is not None:
+                            tensor[slot] += np.dot(diff.T, diff, out=outer)
         n_frames = number + 1
 
     if n_frames <= setup.max_lag:
@@ -641,11 +690,16 @@ def multi_origin_tracer_mean_squared_displacement(
             f"{setup.max_lag + 1}"
         )
     if setup.zero_slot is not None:
-        origin_counts[setup.zero_slot] = n_frames
+        origin_counts[setup.zero_slot] = n_frames - (setup.max_lag if common else 0)
     with np.errstate(over="ignore"):
-        mean_squared = np.divide(
-            msd_sums, origin_counts.astype(np.float64) * setup.n_selected, dtype=np.float64
-        )
+        samples = origin_counts.astype(np.float64) * setup.n_selected
+        mean_squared = np.divide(msd_sums, samples, dtype=np.float64)
+        if tensor is not None:
+            # No entry exceeds the sum of squares, which is checked below. One division for all
+            # lags would need a buffer of 64 KiB.
+            for matrix, count in zip(tensor, samples, strict=True):
+                matrix /= count
+            tensor.setflags(write=False)
     if setup.zero_slot is not None:
         mean_squared[setup.zero_slot] = 0.0
     if not np.isfinite(largest_step) or not np.isfinite(mean_squared).all():
@@ -659,6 +713,8 @@ def multi_origin_tracer_mean_squared_displacement(
         mean_squared=mean_squared,
         largest_step=largest_step,
         drift_correction=_drift_correction(setup),
+        displacement_tensor=tensor,
+        origin_mode=origin_mode,
     )
 
 
@@ -927,10 +983,23 @@ def fit_tracer_msd_window(
     linear diffusive regime before claiming a physical diffusion coefficient.
     Conductivity needs separate validation.
 
+    Curves with different recorded ``origin_mode`` values are refused, because
+    the two choices average different parts of a trajectory. A curve with
+    ``None`` remains usable when all recorded values agree.
+
+    The window includes both ends and compares the stored times exactly. A
+    stored time is a lag index multiplied by the frame interval, which can
+    differ from the decimal number in the last digit. With an interval of 0.2,
+    index 56 is stored as 11.200000000000001, so a window that ends at 11.2
+    leaves it out. When a reference gives indices, take both ends from the
+    curve::
+
+        time_window = tuple(curve.lag_times[[19, 56]])
+
     Args:
         replicas: Non-empty sequence of `MultiOriginTracerDisplacement` results
             sharing a common lag-time grid (lag order may differ) and a common
-            recorded ``drift_correction`` when present.
+            recorded ``drift_correction`` and ``origin_mode`` when present.
         time_window: Caller-chosen finite positive ``(start_time, end_time)``
             interval with ``0 < start_time < end_time`` selecting at least 4
             distinct lag times.
@@ -945,10 +1014,12 @@ def fit_tracer_msd_window(
 
     Raises:
         TypeError: If ``replicas``, ``time_window``, ``weighting``, or a
-            recorded ``drift_correction`` has an invalid type.
+            recorded ``drift_correction`` or ``origin_mode`` has an invalid
+            type.
         ValueError: If ``replicas`` is empty, grids are invalid, negative, or
             mismatched, recorded ``drift_correction`` descriptions are blank or
-            conflict across replicas, ``time_window`` is invalid or selects
+            conflict across replicas, recorded ``origin_mode`` values are not
+            supported or conflict, ``time_window`` is invalid or selects
             fewer than 4 distinct times, ``weighting`` is not supported, the lag
             times span too wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
@@ -966,6 +1037,7 @@ def fit_tracer_msd_window(
 
     grid_len: int | None = None
     drift_corrections: list[str | None] = []
+    origin_mode: str | None = None
     for idx, replica in enumerate(replicas):
         if not isinstance(replica, MultiOriginTracerDisplacement):
             raise TypeError(f"replica {idx} must be a MultiOriginTracerDisplacement")
@@ -985,6 +1057,14 @@ def fit_tracer_msd_window(
         drift_corrections.append(
             resolve_drift_correction(replica.drift_correction, None, idx=idx)
         )
+        if replica.origin_mode is not None:
+            _check_origin_mode(replica.origin_mode)
+            if origin_mode not in (None, replica.origin_mode):
+                raise ValueError(
+                    f"replicas must use the same time origins, but replica {idx} has origin_mode "
+                    f"{replica.origin_mode!r} after {origin_mode!r}"
+                )
+            origin_mode = replica.origin_mode
         if grid_len is None:
             grid_len = int(raw_times.size)
         elif int(raw_times.size) != grid_len:
@@ -1851,6 +1931,7 @@ def _prepare_multi_origin_run(
     drift_reference_weights: Sequence[float] | np.ndarray | None = None,
     charges: Sequence[float] | np.ndarray | object = _UNSET,
     species: Sequence[int] | np.ndarray | None = None,
+    displacement_tensor: bool = False,
 ) -> _MultiOriginSetup:
     if cell is not None and not isinstance(cell, Cell):
         raise TypeError("cell must be a Cell, or None for unwrapped frames")
@@ -1935,6 +2016,7 @@ def _prepare_multi_origin_run(
         triclinic=inverse is not None,
         collective_charge=has_charges,
         weighted_reference=drift_reference_weights is not None,
+        displacement_tensor=displacement_tensor,
     )
     species_axes: tuple[np.ndarray, np.ndarray] | None = None
     if species is not None:
@@ -2057,6 +2139,7 @@ def _multi_origin_workspace_bytes(
     triclinic: bool,
     collective_charge: bool = False,
     weighted_reference: bool = False,
+    displacement_tensor: bool = False,
 ) -> int:
     # Ring buffer, accumulated displacement, diff scratch, and tracer gather/drift temps.
     tracer_buffers = window + 4
@@ -2076,6 +2159,9 @@ def _multi_origin_workspace_bytes(
     if collective_charge:
         # Charge, squared-charge, per-particle norm vectors, and extra lag arrays.
         total += 32 * n_tracers + 24 * n_lags
+    if displacement_tensor:
+        # One matrix for each lag, which becomes the result, and one product.
+        total += 72 * (n_lags + 1)
     return total
 
 
@@ -2089,6 +2175,13 @@ def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
     if end <= start:
         raise ValueError("time_window end must be greater than start")
     return start, end
+
+
+def _check_origin_mode(origin_mode: object) -> None:
+    if not isinstance(origin_mode, str):
+        raise TypeError("origin_mode must be a string")
+    if origin_mode not in ("all", "common"):
+        raise ValueError(f"origin_mode must be 'all' or 'common', got {origin_mode!r}")
 
 
 def _check_weighting(weighting: object) -> None:

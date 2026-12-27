@@ -5,6 +5,7 @@ from __future__ import annotations
 import tracemalloc
 import weakref
 from collections.abc import Sequence
+from dataclasses import replace
 
 import mlx.core as mx
 import numpy as np
@@ -573,6 +574,162 @@ def test_multi_origin_checks_admission_once_and_refuses_before_large_allocation(
         assert least < requests[-1] < 3 * least
 
 
+def _direct_tensors(moved: np.ndarray, lags: list[int], *, common: bool):
+    """Return the origin counts and mean outer products from plain coordinate differences."""
+
+    counts = [len(moved) - (max(lags) if common else lag) for lag in lags]
+    differences = [
+        moved[lag : lag + count] - moved[:count] for lag, count in zip(lags, counts, strict=True)
+    ]
+    return counts, np.stack(
+        [np.einsum("fni,fnj->ij", d, d) / (d.shape[0] * d.shape[1]) for d in differences]
+    )
+
+
+@pytest.mark.parametrize("matrix", [CUBIC, SKEWED], ids=["cubic", "skewed"])
+def test_common_origins_and_tensor_match_plain_differences(matrix):
+    # Two tracers on curved paths, two reference atoms that share the drift, and one unused atom.
+    time = np.arange(14.0)[:, None]
+    path = np.empty((14, 5, 3))
+    path[:, 0] = [9.0, 1.0, 5.0] + np.hstack([0.06 * time**2, -0.4 * time, np.sin(time)])
+    path[:, 1] = [2.0, 8.5, 0.5] + np.hstack([0.3 * time, 0.003 * time**3, -0.05 * time**2])
+    path[:, 2] = [5.0, 5.0, 5.0] + 0.2 * np.sin(2.0 * time)
+    path[:, 3] = [1.0, 9.0, 9.5] - 0.1 * np.cos(time)
+    path[:, :4] += time[:, None] * [0.9, -0.6, 0.3]
+    path[:, 4] = np.nan
+    # Every step is below half of the shortest edge, so unwrapping is unique.
+    assert np.nanmax(np.linalg.norm(np.diff(path, axis=0), axis=-1)) < 3.0
+    assert np.ptp(np.floor(path[:, :4] @ np.linalg.inv(matrix)), axis=0).max() >= 1
+    relative = path[:, [1, 0]] - np.mean(path[:, 2:4], axis=1, keepdims=True)
+
+    def one_buffer(n_frames=14):
+        buffer = np.empty((5, 3))
+        for frame in path[:n_frames]:
+            buffer[:] = _wrap(frame, matrix)
+            yield buffer
+
+    lags = [5, 0, 2, 9]
+    run = {"frame_interval": 0.5, "cell": Cell(matrix), "particles": [1, 0]}
+    run["drift_reference"] = [2, 3]
+    results = {}
+    for mode in ("all", "common"):
+        result = multi_origin_tracer_mean_squared_displacement(
+            one_buffer(), lags=lags, origin_mode=mode, return_tensor=True, **run
+        )
+        counts, tensors = _direct_tensors(relative, lags, common=mode == "common")
+        np.testing.assert_array_equal(result.origin_counts, counts)
+        np.testing.assert_allclose(result.displacement_tensor, tensors, rtol=1e-11, atol=1e-11)
+        trace = np.trace(result.displacement_tensor, axis1=1, axis2=2)
+        np.testing.assert_allclose(result.mean_squared, trace, rtol=1e-14)
+        assert not np.any(result.displacement_tensor[1]) and result.mean_squared[1] == 0.0
+        assert not result.displacement_tensor.flags.writeable
+        results[mode] = result
+    assert results["common"].origin_counts.tolist() == [5] * 4
+    # The longest lag has the same origins in both modes, and the shorter ones do not.
+    ratio = results["common"].mean_squared[[0, 2, 3]] / results["all"].mean_squared[[0, 2, 3]]
+    assert ratio[2] == 1.0 and np.all(np.abs(ratio[:2] - 1.0) > 0.05)
+
+    default = multi_origin_tracer_mean_squared_displacement(one_buffer(), lags=lags, **run)
+    np.testing.assert_array_equal(default.mean_squared, results["all"].mean_squared)
+    np.testing.assert_array_equal(default.origin_counts, results["all"].origin_counts)
+    assert default.displacement_tensor is None and default.origin_mode == "all"
+    assert results["common"].origin_mode == "common"
+
+    # One common origin is enough, and lag 0 alone has every frame as its origin.
+    first = multi_origin_tracer_mean_squared_displacement(
+        one_buffer(10), lags=lags, origin_mode="common", **run
+    )
+    assert first.origin_counts.tolist() == [1] * 4
+    moved = np.sum((relative[lags] - relative[0]) ** 2, axis=-1)
+    np.testing.assert_allclose(first.mean_squared, np.mean(moved, axis=1), rtol=1e-11)
+    with pytest.raises(ValueError, match="requires at least 10"):
+        multi_origin_tracer_mean_squared_displacement(
+            one_buffer(9), lags=lags, origin_mode="common", **run
+        )
+    still = multi_origin_tracer_mean_squared_displacement(
+        one_buffer(), lags=[0], origin_mode="common", return_tensor=True, **run
+    )
+    assert still.origin_counts.tolist() == [14]
+    np.testing.assert_array_equal(still.displacement_tensor, np.zeros((1, 3, 3)))
+
+
+def test_tensor_separates_directions_with_the_same_scalar_displacement():
+    distance = np.array([0.0, 1.0, 1.5, 3.5, 3.0, 5.0])
+    oblique = np.array([2.0, -1.0, 2.0]) / 3.0
+    directions = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], oblique])
+    path = distance[:, None, None] * directions
+    lags = [0, 1, 3]
+
+    def moments(frames, particle):
+        return multi_origin_tracer_mean_squared_displacement(
+            frames,
+            frame_interval=1.0,
+            lags=lags,
+            cell=None,
+            particles=[particle],
+            return_tensor=True,
+        )
+
+    squared = [np.mean((distance[lag:] - distance[: len(distance) - lag]) ** 2) for lag in lags]
+    for particle, direction in enumerate(directions):
+        result = moments(path, particle)
+        np.testing.assert_allclose(result.mean_squared, squared, rtol=1e-14)
+        expected = np.multiply.outer(squared, np.outer(direction, direction))
+        np.testing.assert_allclose(result.displacement_tensor, expected, atol=1e-14)
+        # A rotation of the coordinates turns the tensor and leaves its trace.
+        turned = moments(path @ ROTATION.T, particle)
+        np.testing.assert_allclose(
+            turned.displacement_tensor, ROTATION @ expected @ ROTATION.T, atol=1e-13
+        )
+        np.testing.assert_allclose(turned.mean_squared, squared, rtol=1e-14)
+    # The last path is oblique. Its negative cross terms carry the motion along its own direction.
+    tensor = moments(path, 2).displacement_tensor
+    assert tensor[1, 0, 1] < 0.0 < tensor[1, 0, 2]
+    normal = np.einsum("i,kij,j->k", oblique, tensor, oblique)
+    np.testing.assert_allclose(normal, squared, rtol=1e-14)
+    in_plane = np.trace(tensor, axis1=1, axis2=2) - normal
+    np.testing.assert_allclose(in_plane, 0.0, atol=1e-14)
+
+
+def test_origin_and_tensor_options_are_checked_and_counted_in_one_request(monkeypatch):
+    taken = [0]
+
+    def stream(n_frames=3):
+        for number in range(n_frames):
+            taken[0] += 1
+            yield np.full((2, 3), 0.1 * number)
+
+    def run(lags, **options):
+        return multi_origin_tracer_mean_squared_displacement(
+            stream(), frame_interval=1.0, lags=lags, cell=None, **options
+        )
+
+    for options, error in (
+        ({"origin_mode": "first"}, ValueError),
+        ({"origin_mode": None}, TypeError),
+        ({"return_tensor": 1}, TypeError),
+        ({"return_tensor": None}, TypeError),
+    ):
+        with pytest.raises(error, match=next(iter(options))):
+            run([0, 1], **options)
+    assert taken == [0]
+
+    calls: list[int] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(_admission, "admit", lambda **sizes: calls.append(sizes["additional_bytes"]))
+        for options in ({}, {"origin_mode": "common"}, {"return_tensor": True}):
+            run([0, 1], **options)
+    # The origins cost nothing, and the tensor adds one matrix for each lag and one product.
+    assert len(calls) == 3 and calls[1] == calls[0] and calls[2] - calls[0] == 72 * 3
+
+    requests = _deny_memory(monkeypatch)
+    taken[0] = 0
+    for options in ({}, {"return_tensor": True}):
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            run(range(_LONG), **options)
+    assert taken == [2] and requests[1] - requests[0] == 72 * (_LONG + 1)
+
+
 def test_multi_origin_estimate_grows_with_each_dimension_at_any_size():
     # Integers alone, so a size of a billion costs nothing.
     sizes = {"window": 5, "n_tracers": 7, "n_tracked": 7, "n_ref": 0, "n_lags": 3}
@@ -944,6 +1101,34 @@ def test_fit_tracer_msd_window_checks_drift_correction_frames(monkeypatch):
         )
         with pytest.raises(exc, match="drift_correction"):
             fit_tracer_msd_window([broken], time_window=(1.0, 4.0))
+
+
+def test_fit_tracer_msd_window_keeps_origins_apart_and_uses_stored_ends():
+    path = np.cumsum(np.sin(np.arange(80.0))[:, None, None] * np.ones((1, 1, 3)), axis=0)
+
+    def curve(mode):
+        return multi_origin_tracer_mean_squared_displacement(
+            path, frame_interval=0.2, lags=range(76), cell=None, origin_mode=mode
+        )
+
+    every, common = curve("all"), curve("common")
+    unknown = replace(every, origin_mode=None)
+    window = tuple(common.lag_times[[19, 56]])
+    for replicas in ([every, common], [common, unknown, every]):
+        with pytest.raises(ValueError, match="same time origins"):
+            fit_tracer_msd_window(replicas, time_window=window)
+    for replicas in ([common, unknown, common], [unknown, every], [unknown, unknown]):
+        fit_tracer_msd_window(replicas, time_window=window)
+    with pytest.raises(ValueError, match="origin_mode must be"):
+        fit_tracer_msd_window([replace(every, origin_mode="first")], time_window=window)
+    with pytest.raises(TypeError, match="origin_mode must be"):
+        fit_tracer_msd_window([replace(every, origin_mode=1)], time_window=window)
+
+    # 56 * 0.2 is just above 11.2 in float64. The stored ends select every index from 19 to 56.
+    stored = fit_tracer_msd_window([common], time_window=window)
+    np.testing.assert_array_equal(stored.lag_times, common.lag_times[19:57])
+    rounded = fit_tracer_msd_window([common], time_window=(3.8, 11.2))
+    np.testing.assert_array_equal(rounded.lag_times, common.lag_times[19:56])
 
 
 def _weighted_line(times: np.ndarray, values: np.ndarray, power: float) -> np.ndarray:
