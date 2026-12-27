@@ -53,10 +53,10 @@ nonbonded.lj
 nonbonded.coulomb
 ```
 
-For large fixed-cell orthorhombic PME workloads on Apple Silicon, the runtime
-automatically promotes eligible systems to the 32-atom Metal interaction engine
-(`mlx_interaction32`) documented in
-[Metal interaction engine](./metal-interaction-engine.md).
+On Apple Silicon, eligible prepared PME runs automatically use the 32-atom Metal
+interaction engine (`mlx_interaction32`). See
+[when a run uses it](./metal-interaction-engine.md#when-a-run-uses-this-engine)
+for the conditions and fallbacks.
 
 ## Constraints and Ensembles
 

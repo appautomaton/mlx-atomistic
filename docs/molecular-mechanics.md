@@ -69,13 +69,14 @@ background policy. `NonbondedPotential.bind_pme_plan(...)` binds one plan to
 all PME force scopes; unbound direct API calls retain one-shot behavior. No
 process-global PME cache is used.
 
-Production fixed-cell PME is currently admitted only for supported
-orthorhombic configurations within the measured 100,000-atom and 1,048,576
-mesh-point checks. Large lazy-topology PME uses shared
-`mlx_cell_pairs` compact neighbors for LJ and direct-space Coulomb and refuses
-a dense fallback. Historical validation reports may record the earlier
-`mlx_cell_blocks` representation; the physical PME contract is unchanged. Two
-measured workloads now anchor this boundary:
+The PME readiness check (`pme_readiness_report`) reports systems above 100,000
+atoms or 1,048,576 mesh points as blocked. It does not choose the neighbor
+backend. Large lazy-topology PME uses shared compact neighbors for LJ and
+direct-space Coulomb and refuses a dense fallback. The
+[engine guide](./metal-interaction-engine.md#when-a-run-uses-this-engine) lists
+which backend a prepared run selects. Historical validation reports may record
+the earlier `mlx_cell_blocks` representation; the physical PME contract is
+unchanged. Two measured workloads now anchor this boundary:
 
 - the 94,232-atom charged AMBER20 JAC envelope with explicit
   `uniform_neutralizing_plasma`, documented in
