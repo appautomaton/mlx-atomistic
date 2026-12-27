@@ -17,6 +17,7 @@ from mlx_atomistic.dft._periodic_frozen_energy import (
 )
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
+    PeriodicFermiDiracSmearing,
     PeriodicSCFConfig,
     PeriodicSCFResult,
 )
@@ -259,6 +260,74 @@ def _active_counts(result: PeriodicSCFResult) -> tuple[int, ...]:
     return tuple(int(point.basis.active_count) for point in result.kpoints)
 
 
+def _explicit_xc_name(xc_functional: object) -> str | None:
+    name = getattr(xc_functional, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    return None
+
+
+def _validate_smearing_match(
+    result: PeriodicSCFResult,
+    scf_config: PeriodicSCFConfig,
+    *,
+    label: str,
+) -> None:
+    base_width = result.smearing_width_hartree
+    if base_width is not None and (
+        isinstance(base_width, (bool, np.bool_))
+        or not np.isfinite(base_width)
+        or float(base_width) <= 0.0
+    ):
+        raise ValueError(f"{label} smearing_width_hartree must be finite and positive")
+    requested = scf_config.smearing
+    if base_width is None and requested is not None:
+        raise ValueError(
+            f"{label} uses fixed occupations, which conflicts with requested smearing"
+        )
+    if base_width is not None and requested is None:
+        raise ValueError(
+            f"{label} uses Fermi-Dirac smearing, which conflicts with explicit "
+            "fixed-occupation scf_config"
+        )
+    if (
+        base_width is not None
+        and requested is not None
+        and not np.isclose(
+            requested.width_hartree,
+            float(base_width),
+            rtol=1.0e-12,
+            atol=0.0,
+        )
+    ):
+        raise ValueError(
+            f"{label} smearing width {float(base_width):.6g} Ha does not match "
+            f"requested smearing width {requested.width_hartree:.6g} Ha"
+        )
+
+
+def _validate_xc_match(
+    result: PeriodicSCFResult,
+    xc_functional: ExchangeCorrelationFunctional | None,
+    *,
+    label: str,
+) -> None:
+    source_name = result._xc_functional_name
+    if not isinstance(source_name, str) or not source_name:
+        return
+    requested = (
+        ProductionPBEExchangeCorrelation()
+        if xc_functional is None
+        else xc_functional
+    )
+    requested_name = _explicit_xc_name(requested)
+    if requested_name is not None and source_name != requested_name:
+        raise ValueError(
+            f"{label} XC functional {source_name!r} does not match requested "
+            f"XC functional {requested_name!r}"
+        )
+
+
 def _validate_scf_state(
     system: PeriodicDFTSystem,
     result: PeriodicSCFResult,
@@ -267,7 +336,9 @@ def _validate_scf_state(
     kpoint_mesh: KPointMesh,
     n_bands: int | None,
     label: str,
-) -> None:
+    scf_config: PeriodicSCFConfig | None = None,
+    xc_functional: ExchangeCorrelationFunctional | None = None,
+) -> int:
     if not isinstance(result, PeriodicSCFResult):
         raise TypeError(f"{label} must be PeriodicSCFResult")
     if result.spin_channels:
@@ -290,8 +361,12 @@ def _validate_scf_state(
     # A different basis or mesh can still have exactly that fingerprint.
     if n_bands is not None and (type(n_bands) is not int or n_bands < 1):
         raise ValueError("n_bands must be a positive integer")
+    if scf_config is not None:
+        _validate_smearing_match(result, scf_config, label=label)
+        _validate_xc_match(result, xc_functional, label=label)
     if len(result.kpoints) != len(kpoint_mesh.points):
         raise ValueError(f"{label} k-point count does not match the requested mesh")
+    stored_bands: int | None = None
     for point, expected in zip(result.kpoints, kpoint_mesh.points, strict=True):
         if point.basis.cutoff_hartree != cutoff_hartree:
             raise ValueError(f"{label} plane-wave cutoff does not match cutoff_hartree")
@@ -302,8 +377,115 @@ def _validate_scf_state(
             or not np.isclose(point.weight, expected.weight, rtol=8 * np.finfo(float).eps, atol=0)
         ):
             raise ValueError(f"{label} k-point coordinates or weights do not match the mesh")
-        if n_bands is not None and point.eigen.eigenvalues.shape != (n_bands,):
+        eig_shape = tuple(point.eigen.eigenvalues.shape)
+        if len(eig_shape) != 1 or eig_shape[0] < 1:
+            raise ValueError(f"{label} k-point eigenvalues must be non-empty 1D arrays")
+        band_count = int(eig_shape[0])
+        if stored_bands is None:
+            stored_bands = band_count
+        elif band_count != stored_bands:
+            raise ValueError(f"{label} k-points have inconsistent band counts")
+        if n_bands is not None and band_count != n_bands:
             raise ValueError(f"{label} band count does not match n_bands")
+    if stored_bands is None:
+        raise ValueError(f"{label} has no k-point band spectra")
+    return stored_bands
+
+
+def _resolve_stress_request(
+    system: PeriodicDFTSystem,
+    *,
+    cutoff_hartree: float,
+    kpoint_mesh: KPointMesh,
+    n_bands: int | None,
+    config: PeriodicStressConfig | None,
+    scf_config: PeriodicSCFConfig | None,
+    xc_functional: ExchangeCorrelationFunctional | None,
+    base_result: PeriodicSCFResult | None,
+    route_label: str,
+) -> tuple[PeriodicStressConfig, PeriodicSCFConfig, ExchangeCorrelationFunctional]:
+    if not isinstance(system, PeriodicDFTSystem):
+        raise TypeError("system must be PeriodicDFTSystem")
+    if not isinstance(kpoint_mesh, KPointMesh):
+        raise TypeError("kpoint_mesh must be KPointMesh")
+    if kpoint_mesh.point_group_symmetry_reduced:
+        raise ValueError(
+            f"{route_label} does not support point-group-reduced k-point meshes"
+        )
+    if (
+        isinstance(cutoff_hartree, (bool, np.bool_))
+        or not np.isfinite(cutoff_hartree)
+        or cutoff_hartree <= 0.0
+    ):
+        raise ValueError("cutoff_hartree must be finite and positive")
+    if n_bands is not None and (type(n_bands) is not int or n_bands < 1):
+        raise ValueError("n_bands must be a positive integer")
+    resolved = PeriodicStressConfig() if config is None else config
+    if not isinstance(resolved, PeriodicStressConfig):
+        raise TypeError("config must be PeriodicStressConfig")
+    if scf_config is not None and not isinstance(scf_config, PeriodicSCFConfig):
+        raise TypeError("scf_config must be PeriodicSCFConfig")
+    if base_result is not None and not isinstance(base_result, PeriodicSCFResult):
+        raise TypeError("base_result must be PeriodicSCFResult")
+    if scf_config is not None and scf_config.spin is not None:
+        raise ValueError(f"{route_label} does not support collinear spin calculations")
+    if scf_config is not None:
+        resolved_scf = scf_config
+    elif base_result is not None and base_result.smearing_width_hartree is not None:
+        base_width = base_result.smearing_width_hartree
+        if (
+            isinstance(base_width, (bool, np.bool_))
+            or not np.isfinite(base_width)
+            or float(base_width) <= 0.0
+        ):
+            raise ValueError(
+                "base_result smearing_width_hartree must be finite and positive"
+            )
+        resolved_scf = PeriodicSCFConfig(
+            smearing=PeriodicFermiDiracSmearing(width_hartree=float(base_width))
+        )
+    else:
+        resolved_scf = PeriodicSCFConfig()
+
+    functional = (
+        ProductionPBEExchangeCorrelation()
+        if xc_functional is None
+        else xc_functional
+    )
+    _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=(
+            resolved_scf.spin is not None
+            or (
+                base_result is not None
+                and bool(base_result.spin_channels)
+            )
+        ),
+        smearing=(
+            resolved_scf.smearing is not None
+            or (
+                base_result is not None
+                and base_result.smearing_width_hartree is not None
+            )
+        ),
+        xc_functional=functional,
+        xc_functional_name=(
+            base_result._xc_functional_name
+            if base_result is not None
+            else None
+        ),
+        require_xc_functional_name=base_result is not None,
+        hpsi_precision=resolved_scf.hpsi_precision,
+        point_group_symmetry_reduced=(
+            kpoint_mesh.point_group_symmetry_reduced
+            or (
+                base_result is not None
+                and base_result.point_group_symmetry_reduced
+            )
+        ),
+        allow_gpu=True,
+    )
+    return resolved, resolved_scf, functional
 
 
 def _topology_matches(
@@ -344,10 +526,17 @@ def periodic_analytic_stress(
             reductions on Metal).
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
-        n_bands: Fixed computed band count.
+        n_bands: Fixed computed band count. When omitted with ``base_result``,
+            the common stored band count across ``base_result.kpoints`` is
+            validated and retained.
         config: Tensor mode and analytic admission tolerances.
-        scf_config: Exact periodic SCF controls.
-        xc_functional: MLX PBE exchange-correlation functional.
+        scf_config: Exact periodic SCF controls. When omitted with a smeared
+            ``base_result``, the default configuration inherits the source
+            Fermi-Dirac smearing width. An explicit ``scf_config`` must match
+            the source occupation mode and smearing width.
+        xc_functional: MLX PBE exchange-correlation functional. Any explicit
+            name conflict against a recorded ``base_result`` functional is
+            rejected before frozen-energy evaluation.
         observer: Optional shared runtime observer.
         base_result: Optional converged SCF state for the exact base system.
 
@@ -356,67 +545,20 @@ def periodic_analytic_stress(
 
     Raises:
         TypeError: If public inputs have unsupported types.
-        ValueError: If state identity, energy reconciliation, or functional
-            support fails.
+        ValueError: If state identity, occupation or functional consistency,
+            energy reconciliation, or functional support fails.
     """
 
-    if not isinstance(system, PeriodicDFTSystem):
-        raise TypeError("system must be PeriodicDFTSystem")
-    if not isinstance(kpoint_mesh, KPointMesh):
-        raise TypeError("kpoint_mesh must be KPointMesh")
-    if kpoint_mesh.point_group_symmetry_reduced:
-        raise ValueError("analytic stress does not support point-group-reduced k-point meshes")
-    if (
-        isinstance(cutoff_hartree, (bool, np.bool_))
-        or not np.isfinite(cutoff_hartree)
-        or cutoff_hartree <= 0.0
-    ):
-        raise ValueError("cutoff_hartree must be finite and positive")
-    resolved = PeriodicStressConfig() if config is None else config
-    resolved_scf = PeriodicSCFConfig() if scf_config is None else scf_config
-    if not isinstance(resolved, PeriodicStressConfig):
-        raise TypeError("config must be PeriodicStressConfig")
-    if not isinstance(resolved_scf, PeriodicSCFConfig):
-        raise TypeError("scf_config must be PeriodicSCFConfig")
-    if resolved_scf.spin is not None:
-        raise ValueError("analytic stress does not support collinear spin calculations")
-    functional = (
-        ProductionPBEExchangeCorrelation()
-        if xc_functional is None
-        else xc_functional
-    )
-    _validate_periodic_upf_nlcc_execution(
-        system.pseudopotentials,
-        spin=(
-            resolved_scf.spin is not None
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and bool(base_result.spin_channels)
-            )
-        ),
-        smearing=(
-            resolved_scf.smearing is not None
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and base_result.smearing_width_hartree is not None
-            )
-        ),
-        xc_functional=functional,
-        xc_functional_name=(
-            base_result._xc_functional_name
-            if isinstance(base_result, PeriodicSCFResult)
-            else None
-        ),
-        require_xc_functional_name=isinstance(base_result, PeriodicSCFResult),
-        hpsi_precision=resolved_scf.hpsi_precision,
-        point_group_symmetry_reduced=(
-            kpoint_mesh.point_group_symmetry_reduced
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and base_result.point_group_symmetry_reduced
-            )
-        ),
-        allow_gpu=True,
+    resolved, resolved_scf, functional = _resolve_stress_request(
+        system,
+        cutoff_hartree=cutoff_hartree,
+        kpoint_mesh=kpoint_mesh,
+        n_bands=n_bands,
+        config=config,
+        scf_config=scf_config,
+        xc_functional=xc_functional,
+        base_result=base_result,
+        route_label="analytic stress",
     )
     started = perf_counter()
     scf_evaluations = 0
@@ -438,6 +580,8 @@ def periodic_analytic_stress(
         kpoint_mesh=kpoint_mesh,
         n_bands=n_bands,
         label="base_result",
+        scf_config=resolved_scf,
+        xc_functional=functional,
     )
     frozen_reference = _evaluate_periodic_frozen_energy(
         system,
@@ -491,10 +635,18 @@ def periodic_finite_difference_stress(
             unstrained cell.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
-        n_bands: Fixed computed band count.
+        n_bands: Fixed computed band count. When omitted with ``base_result``,
+            the common stored band count across ``base_result.kpoints`` is
+            validated and retained for reconverged strain solves.
         config: Numerical strain and topology controls.
-        scf_config: Exact periodic SCF controls.
-        xc_functional: Exchange-correlation functional.
+        scf_config: Exact periodic SCF controls. When omitted with a smeared
+            ``base_result``, the default configuration inherits the source
+            Fermi-Dirac smearing width. An explicit ``scf_config`` must match
+            the source occupation mode and smearing width.
+        xc_functional: Exchange-correlation functional. Any explicit name
+            conflict against a recorded ``base_result`` functional is rejected
+            before frozen-energy evaluation, seed preparation, or strained SCF
+            runs.
         observer: Optional shared runtime observer.
         base_result: Optional converged SCF state for the exact base system.
 
@@ -503,65 +655,20 @@ def periodic_finite_difference_stress(
 
     Raises:
         TypeError: If public inputs have unsupported types.
-        ValueError: If SCF convergence, identity, or plane-wave topology fails.
+        ValueError: If SCF convergence, identity, occupation or functional
+            consistency, or plane-wave topology fails.
     """
 
-    if not isinstance(system, PeriodicDFTSystem):
-        raise TypeError("system must be PeriodicDFTSystem")
-    if not isinstance(kpoint_mesh, KPointMesh):
-        raise TypeError("kpoint_mesh must be KPointMesh")
-    if kpoint_mesh.point_group_symmetry_reduced:
-        raise ValueError(
-            "finite-difference stress does not support point-group-reduced k-point meshes"
-        )
-    if (
-        isinstance(cutoff_hartree, (bool, np.bool_))
-        or not np.isfinite(cutoff_hartree)
-        or cutoff_hartree <= 0.0
-    ):
-        raise ValueError("cutoff_hartree must be finite and positive")
-    resolved = PeriodicStressConfig() if config is None else config
-    resolved_scf = PeriodicSCFConfig() if scf_config is None else scf_config
-    if not isinstance(resolved, PeriodicStressConfig):
-        raise TypeError("config must be PeriodicStressConfig")
-    if not isinstance(resolved_scf, PeriodicSCFConfig):
-        raise TypeError("scf_config must be PeriodicSCFConfig")
-    if resolved_scf.spin is not None:
-        raise ValueError(
-            "finite-difference stress does not support collinear spin calculations"
-        )
-    _validate_periodic_upf_nlcc_execution(
-        system.pseudopotentials,
-        spin=(
-            resolved_scf.spin is not None
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and bool(base_result.spin_channels)
-            )
-        ),
-        smearing=(
-            resolved_scf.smearing is not None
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and base_result.smearing_width_hartree is not None
-            )
-        ),
+    resolved, resolved_scf, _functional = _resolve_stress_request(
+        system,
+        cutoff_hartree=cutoff_hartree,
+        kpoint_mesh=kpoint_mesh,
+        n_bands=n_bands,
+        config=config,
+        scf_config=scf_config,
         xc_functional=xc_functional,
-        xc_functional_name=(
-            base_result._xc_functional_name
-            if isinstance(base_result, PeriodicSCFResult)
-            else None
-        ),
-        require_xc_functional_name=isinstance(base_result, PeriodicSCFResult),
-        hpsi_precision=resolved_scf.hpsi_precision,
-        point_group_symmetry_reduced=(
-            kpoint_mesh.point_group_symmetry_reduced
-            or (
-                isinstance(base_result, PeriodicSCFResult)
-                and base_result.point_group_symmetry_reduced
-            )
-        ),
-        allow_gpu=True,
+        base_result=base_result,
+        route_label="finite-difference stress",
     )
     started = perf_counter()
     scf_evaluations = 0
@@ -577,13 +684,15 @@ def periodic_finite_difference_stress(
             observer=observer,
         )
         scf_evaluations += 1
-    _validate_scf_state(
+    resolved_n_bands = _validate_scf_state(
         system,
         base_result,
         cutoff_hartree=cutoff_hartree,
         kpoint_mesh=kpoint_mesh,
         n_bands=n_bands,
         label="base_result",
+        scf_config=resolved_scf,
+        xc_functional=xc_functional,
     )
     base_variational_error = None
     if resolved.electronic_response == "frozen_variational":
@@ -656,7 +765,7 @@ def periodic_finite_difference_stress(
         scf_kwargs = {
             "cutoff_hartree": cutoff_hartree,
             "kpoint_mesh": kpoint_mesh,
-            "n_bands": n_bands,
+            "n_bands": resolved_n_bands,
             "config": resolved_scf,
             "xc_functional": xc_functional,
             "initial_density": density_seed,
@@ -678,8 +787,10 @@ def periodic_finite_difference_stress(
             result,
             cutoff_hartree=cutoff_hartree,
             kpoint_mesh=kpoint_mesh,
-            n_bands=n_bands,
+            n_bands=resolved_n_bands,
             label=f"{component}:{sign:+d}",
+            scf_config=resolved_scf,
+            xc_functional=xc_functional,
         )
         sample = PeriodicStressSample(
             component=component,

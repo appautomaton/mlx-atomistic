@@ -990,3 +990,273 @@ def test_analytic_stress_metal_route_matches_cpu():
 
     np.testing.assert_allclose(stress_gpu.stress, stress_cpu.stress, atol=5.0e-6, rtol=0.0)
     assert stress_gpu.pressure == pytest.approx(stress_cpu.pressure, abs=5.0e-6)
+
+
+@pytest.fixture(scope="module")
+def _electronic_source_stress_fixture():
+    from mlx_atomistic.dft import (
+        GammaCenteredGrid,
+        LDAExchangeCorrelation,
+        PeriodicDavidsonConfig,
+        PeriodicFermiDiracSmearing,
+        run_periodic_scf,
+    )
+
+    h_pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    h1_sys = PeriodicDFTSystem((6.0, 6.0, 6.0), (6, 6, 6), ((3.0, 3.0, 3.0),), h_pseudo)
+    h2_sys = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0), (6, 6, 6), ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)), h_pseudo
+    )
+    mesh = GammaCenteredGrid((1, 1, 1))
+
+    def make_cfg(width: float | None) -> PeriodicSCFConfig:
+        return PeriodicSCFConfig(
+            max_iterations=36,
+            mixer="diis",
+            mixing_beta=0.45,
+            density_tolerance=1.0e-5,
+            energy_tolerance=1.0e-6,
+            orbital_tolerance=1.0e-5,
+            smearing=None if width is None else PeriodicFermiDiracSmearing(width),
+            davidson=PeriodicDavidsonConfig(
+                max_iterations=40,
+                tolerance=8.0e-6,
+                max_subspace_size=16,
+            ),
+        )
+
+    scf_01 = run_periodic_scf(
+        h1_sys, cutoff_hartree=2.5, kpoint_mesh=mesh, n_bands=2, config=make_cfg(0.01)
+    )
+    scf_lda = run_periodic_scf(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=make_cfg(0.01),
+        xc_functional=LDAExchangeCorrelation(),
+    )
+    scf_fixed = run_periodic_scf(
+        h2_sys, cutoff_hartree=2.5, kpoint_mesh=mesh, n_bands=1, config=make_cfg(None)
+    )
+    assert scf_01.converged and scf_lda.converged and scf_fixed.converged
+    return {
+        "h1_sys": h1_sys,
+        "h2_sys": h2_sys,
+        "mesh": mesh,
+        "make_cfg": make_cfg,
+        "scf_01": scf_01,
+        "scf_lda": scf_lda,
+        "scf_fixed": scf_fixed,
+    }
+
+
+@pytest.mark.parametrize(
+    ("route", "response"),
+    [
+        ("analytic", "frozen_variational"),
+        ("finite_difference", "frozen_variational"),
+        ("finite_difference", "reconverged"),
+    ],
+)
+def test_stress_rejects_electronic_source_conflicts_before_work(
+    _electronic_source_stress_fixture,
+    monkeypatch,
+    route,
+    response,
+):
+    from dataclasses import replace
+
+    import mlx_atomistic.dft.periodic_stress as module
+    from mlx_atomistic.dft import (
+        LDAExchangeCorrelation,
+        ProductionPBEExchangeCorrelation,
+    )
+
+    fx = _electronic_source_stress_fixture
+    h1_sys, h2_sys, mesh = fx["h1_sys"], fx["h2_sys"], fx["mesh"]
+    make_cfg = fx["make_cfg"]
+    scf_01, scf_lda, scf_fixed = fx["scf_01"], fx["scf_lda"], fx["scf_fixed"]
+    stress_fn = (
+        periodic_analytic_stress if route == "analytic" else periodic_finite_difference_stress
+    )
+    stress_cfg = PeriodicStressConfig(mode="isotropic", electronic_response=response)
+
+    def _forbid(*_args, **_kwargs):
+        pytest.fail("conflicting electronic source reached frozen, seed, or SCF work")
+
+    monkeypatch.setattr(module, "_evaluate_periodic_frozen_energy", _forbid)
+    monkeypatch.setattr(module, "_active_integer_sets", _forbid)
+    monkeypatch.setattr(module, "run_periodic_scf", _forbid)
+    monkeypatch.setattr(module, "_run_periodic_scf_fixed_topology", _forbid)
+
+    # 1. Conflicting explicit smearing widths (0.01 source vs 0.20 request).
+    with pytest.raises(ValueError, match="smearing width"):
+        stress_fn(
+            h1_sys,
+            cutoff_hartree=2.5,
+            kpoint_mesh=mesh,
+            n_bands=2,
+            config=stress_cfg,
+            scf_config=make_cfg(0.20),
+            base_result=scf_01,
+        )
+
+    # 2. Smeared source with explicit fixed-occupation scf_config (no silent inheritance).
+    with pytest.raises(ValueError, match="fixed-occupation scf_config"):
+        stress_fn(
+            h1_sys,
+            cutoff_hartree=2.5,
+            kpoint_mesh=mesh,
+            n_bands=2,
+            config=stress_cfg,
+            scf_config=make_cfg(None),
+            base_result=scf_01,
+        )
+
+    # 3. Fixed-occupation source with explicit smeared scf_config.
+    with pytest.raises(ValueError, match="conflicts with requested smearing"):
+        stress_fn(
+            h2_sys,
+            cutoff_hartree=2.5,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=stress_cfg,
+            scf_config=make_cfg(0.01),
+            base_result=scf_fixed,
+        )
+
+    # 4. Demonstrable XC functional conflicts (default PBE vs LDA, and PBE vs LDA).
+    for base, xc_arg in (
+        (scf_lda, None),
+        (scf_lda, ProductionPBEExchangeCorrelation()),
+        (scf_01, LDAExchangeCorrelation()),
+    ):
+        with pytest.raises(ValueError, match="XC functional"):
+            stress_fn(
+                h1_sys,
+                cutoff_hartree=2.5,
+                kpoint_mesh=mesh,
+                n_bands=2,
+                config=stress_cfg,
+                scf_config=make_cfg(0.01),
+                xc_functional=xc_arg,
+                base_result=base,
+            )
+
+    # 5. Stored k-point band counts must agree even when n_bands is omitted.
+    pt0 = scf_01.kpoints[0]
+    two_k_mesh = KPointMesh(
+        [
+            KPoint((0.0, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        ]
+    )
+    short_eigen = SimpleNamespace(eigenvalues=np.zeros(1, dtype=np.float32))
+    inconsistent = replace(
+        scf_01,
+        kpoints=(
+            replace(pt0, reduced_kpoint=(0.0, 0.0, 0.0), weight=0.5),
+            replace(pt0, reduced_kpoint=(0.25, 0.0, 0.0), weight=0.5, eigen=short_eigen),
+        ),
+    )
+    with pytest.raises(ValueError, match="inconsistent band counts"):
+        stress_fn(
+            h1_sys,
+            cutoff_hartree=2.5,
+            kpoint_mesh=two_k_mesh,
+            n_bands=None,
+            config=stress_cfg,
+            scf_config=None,
+            base_result=inconsistent,
+        )
+
+
+def test_stress_electronic_source_matched_calls_and_omissions(
+    _electronic_source_stress_fixture,
+):
+    import mlx_atomistic.dft.periodic_stress as module
+    from mlx_atomistic.dft import LDAExchangeCorrelation
+
+    fx = _electronic_source_stress_fixture
+    h1_sys, mesh, make_cfg = fx["h1_sys"], fx["mesh"], fx["make_cfg"]
+    scf_01, scf_lda = fx["scf_01"], fx["scf_lda"]
+    iso_fv = PeriodicStressConfig(mode="isotropic", electronic_response="frozen_variational")
+    iso_rc = PeriodicStressConfig(mode="isotropic", electronic_response="reconverged")
+
+    # Matched explicit controls agree tightly across all three routes.
+    an_explicit = periodic_analytic_stress(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=iso_fv,
+        scf_config=make_cfg(0.01),
+        base_result=scf_01,
+    )
+    fv_explicit = periodic_finite_difference_stress(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=iso_fv,
+        scf_config=make_cfg(0.01),
+        base_result=scf_01,
+    )
+    rc_explicit = periodic_finite_difference_stress(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=iso_rc,
+        scf_config=make_cfg(0.01),
+        base_result=scf_01,
+    )
+    assert an_explicit.pressure == pytest.approx(fv_explicit.pressure, abs=5.0e-7)
+    assert an_explicit.pressure == pytest.approx(rc_explicit.pressure, abs=5.0e-7)
+
+    # Omitting scf_config and n_bands inherits source Fermi width and band count.
+    an_omit = periodic_analytic_stress(
+        h1_sys, cutoff_hartree=2.5, kpoint_mesh=mesh, config=iso_fv, base_result=scf_01
+    )
+    fv_omit = periodic_finite_difference_stress(
+        h1_sys, cutoff_hartree=2.5, kpoint_mesh=mesh, config=iso_fv, base_result=scf_01
+    )
+    rc_omit = periodic_finite_difference_stress(
+        h1_sys, cutoff_hartree=2.5, kpoint_mesh=mesh, config=iso_rc, base_result=scf_01
+    )
+    assert an_omit.pressure == pytest.approx(an_explicit.pressure, abs=1.0e-8)
+    assert fv_omit.pressure == pytest.approx(fv_explicit.pressure, abs=1.0e-8)
+    assert rc_omit.pressure == pytest.approx(rc_explicit.pressure, abs=5.0e-7)
+
+    # Matched non-PBE XC remains valid on frozen and reconverged routes.
+    lda_fv = periodic_finite_difference_stress(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        config=iso_fv,
+        scf_config=make_cfg(0.01),
+        xc_functional=LDAExchangeCorrelation(),
+        base_result=scf_lda,
+    )
+    lda_rc = periodic_finite_difference_stress(
+        h1_sys,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        config=iso_rc,
+        scf_config=make_cfg(0.01),
+        xc_functional=LDAExchangeCorrelation(),
+        base_result=scf_lda,
+    )
+    assert lda_fv.pressure == pytest.approx(lda_rc.pressure, abs=5.0e-7)
+
+    # Arbitrary XC callables without an explicit name are not inferred by class.
+    unnamed_xc = SimpleNamespace(evaluate=lambda *_a, **_kw: None)
+    module._validate_xc_match(scf_01, unnamed_xc, label="base_result")
