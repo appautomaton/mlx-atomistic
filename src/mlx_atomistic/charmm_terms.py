@@ -494,6 +494,12 @@ class CHARMMForceSwitchNonbondedPotential:
         object.__setattr__(self, "charges", charges)
         object.__setattr__(self, "_atom_count", int(sigma.shape[0]))
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the interaction radius that a neighbor list must cover."""
+
+        return float(self.cutoff)
+
     def _pairs(self, pairs: mx.array | None) -> mx.array:
         if pairs is None:
             return _all_pairs(self._atom_count)

@@ -118,6 +118,12 @@ class GBSAForcePotential:
         object.__setattr__(self, "scale", _vector_parameter(scale, count=count, name="scale"))
         object.__setattr__(self, "_cached_all_pairs", _build_all_pairs(count))
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return infinity because every pair contributes to the Born radii."""
+
+        return float("inf")
+
     def _validate_positions(self, positions: object) -> mx.array:
         positions_mx = as_mx_array(positions)
         if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
