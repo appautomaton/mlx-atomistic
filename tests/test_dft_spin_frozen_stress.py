@@ -1,0 +1,695 @@
+"""Compact CPU tests for collinear spin frozen finite-difference GTH stress."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import replace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic import _admission
+from mlx_atomistic.dft import (
+    GammaCenteredGrid,
+    GTHProjectorChannel,
+    LDAExchangeCorrelation,
+    NonlocalProjectorData,
+    PeriodicCollinearSpinConfig,
+    PeriodicDavidsonConfig,
+    PeriodicDFTSystem,
+    PeriodicFermiDiracSmearing,
+    PeriodicKohnShamOperator,
+    PeriodicSCFConfig,
+    PeriodicStressConfig,
+    PlaneWaveBasis,
+    ProductionPBEExchangeCorrelation,
+    ProductionSpinPBEExchangeCorrelation,
+    PseudopotentialData,
+    PseudopotentialFormat,
+    RadialGrid,
+    cubic_reciprocal_symmetry_operations,
+    periodic_analytic_stress,
+    periodic_finite_difference_stress,
+    reduce_kpoint_mesh_by_symmetry,
+    run_periodic_scf,
+)
+from mlx_atomistic.dft import _periodic_frozen_energy as frozen_module
+from mlx_atomistic.dft import periodic_stress as stress_module
+
+
+def _local_h_gth() -> PseudopotentialData:
+    return PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(),
+        gth_local_only=True,
+    )
+
+
+def _proj_h_gth() -> PseudopotentialData:
+    return PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+
+
+def _spin_cfg(
+    magnetization: float = 1.0,
+    *,
+    max_iterations: int = 40,
+    mixer: str = "spin_diis",
+) -> PeriodicSCFConfig:
+    return PeriodicSCFConfig(
+        max_iterations=max_iterations,
+        min_iterations=2,
+        density_tolerance=1.0e-5,
+        energy_tolerance=1.0e-6,
+        orbital_tolerance=1.0e-5,
+        mixing_beta=0.6,
+        mixer=mixer,
+        spin=PeriodicCollinearSpinConfig(
+            mode="fixed_magnetization",
+            magnetization=magnetization,
+            magnetization_mixing_beta=0.2,
+        ),
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=50,
+            tolerance=1.0e-5,
+            max_subspace_size=20,
+        ),
+    )
+
+
+def _skew_3ion_system() -> PeriodicDFTSystem:
+    cell = ((5.0, 0.0, 0.0), (0.5, 4.8, 0.0), (0.2, 0.4, 5.1))
+    positions = ((0.9, 1.1, 0.8), (2.4, 1.5, 1.3), (3.1, 3.2, 3.0))
+    return PeriodicDFTSystem(
+        cell,
+        (7, 7, 7),
+        positions,
+        pseudopotentials=(_local_h_gth(), _proj_h_gth(), _local_h_gth()),
+    )
+
+
+def _skew_2ion_system() -> PeriodicDFTSystem:
+    cell = ((5.0, 0.0, 0.0), (0.4, 4.9, 0.0), (0.1, 0.3, 5.0))
+    positions = ((1.2, 2.0, 2.1), (3.4, 2.6, 2.8))
+    return PeriodicDFTSystem(cell, (7, 7, 7), positions, _proj_h_gth())
+
+
+def _minimal_upf_pseudo(*, with_core: bool) -> PseudopotentialData:
+    r = np.linspace(0.0, 6.0, 121, dtype=np.float64)
+    rab = np.full_like(r, 0.05)
+    rab[0] = rab[-1] = 0.025
+    local = -np.exp(-0.5 * r * r)
+    beta = r * np.exp(-0.8 * r * r)
+    core = (
+        RadialGrid(r, 0.05 * np.exp(-0.5 * r * r), integration_weights=rab) if with_core else None
+    )
+    return PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=1.0,
+        local_grid=RadialGrid(r, local, integration_weights=rab),
+        nonlocal_projectors=(
+            NonlocalProjectorData(
+                angular_momentum=0,
+                values=tuple(float(v) for v in beta),
+                radial_grid=RadialGrid(r, beta, integration_weights=rab),
+                cutoff_radius=6.0,
+                coupling=0.3,
+            ),
+        ),
+        nonlocal_coupling_matrix=((0.3,),),
+        core_charge_grid=core,
+        metadata={
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": with_core,
+            "mesh_size": int(r.size),
+        },
+    )
+
+
+@pytest.fixture(scope="module")
+def _spin_stress_fixtures():
+    mesh_g = GammaCenteredGrid((1, 1, 1))
+    sys3 = _skew_3ion_system()
+    cfg_pos = _spin_cfg(1.0)
+    cfg_neg = _spin_cfg(-1.0)
+    scf_pos = run_periodic_scf(
+        sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, config=cfg_pos
+    )
+    scf_neg = run_periodic_scf(
+        sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, config=cfg_neg
+    )
+    assert scf_pos.converged and scf_neg.converged
+
+    # 3-kpoint mesh with time-reversal pair (+1/3, -1/3) -> 2 owned, 1 partner view.
+    mesh_tr = GammaCenteredGrid((3, 1, 1))
+    sys1 = PeriodicDFTSystem((4.5, 4.5, 4.5), (6, 6, 6), ((2.25, 2.25, 2.25),), _proj_h_gth())
+    scf_empty_tr = run_periodic_scf(
+        sys1, cutoff_hartree=2.0, kpoint_mesh=mesh_tr, n_bands=2, config=cfg_pos
+    )
+    assert scf_empty_tr.converged
+    return {
+        "sys3": sys3,
+        "mesh_g": mesh_g,
+        "cfg_pos": cfg_pos,
+        "cfg_neg": cfg_neg,
+        "scf_pos": scf_pos,
+        "scf_neg": scf_neg,
+        "sys1": sys1,
+        "mesh_tr": mesh_tr,
+        "scf_empty_tr": scf_empty_tr,
+    }
+
+
+def test_spin_frozen_stress_skew_shear_reversal_and_no_reserves(
+    _spin_stress_fixtures,
+    monkeypatch,
+):
+    fx = _spin_stress_fixtures
+    sys3, mesh_g = fx["sys3"], fx["mesh_g"]
+    cfg_pos, cfg_neg = fx["cfg_pos"], fx["cfg_neg"]
+    scf_pos, scf_neg = fx["scf_pos"], fx["scf_neg"]
+    sym_cfg = PeriodicStressConfig(
+        mode="symmetric",
+        strain_step=1.0e-3,
+        electronic_response="frozen_variational",
+    )
+
+    admit_calls = 0
+    orig_admit = _admission.admit
+
+    def counted_admit(*args, **kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        return orig_admit(*args, **kwargs)
+
+    def _forbid_scf(*_args, **_kwargs):
+        pytest.fail("frozen spin stress must not start any new SCF when base_result is supplied")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", counted_admit)
+        scoped.setattr(stress_module, "run_periodic_scf", _forbid_scf)
+        scoped.setattr(stress_module, "_run_periodic_scf_fixed_topology", _forbid_scf)
+        res_pos = periodic_finite_difference_stress(
+            sys3,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=3,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_pos,
+        )
+        res_neg = periodic_finite_difference_stress(
+            sys3,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=3,
+            config=sym_cfg,
+            scf_config=cfg_neg,
+            xc_functional=ProductionSpinPBEExchangeCorrelation(),
+            base_result=scf_neg,
+        )
+
+    assert admit_calls == 2
+    assert res_pos.scf_evaluations == 0 and res_pos.continuation_density_uses == 0
+    assert len(res_pos.samples) == 24
+    assert res_pos.base_variational_energy_error is not None
+    assert res_pos.base_variational_energy_error <= sym_cfg.variational_energy_tolerance
+    assert res_pos.to_dict()["energy_convention"] == "total_energy"
+    assert "entropy_correction" not in res_pos.base_energy_by_term
+
+    # Nonzero shear components and exact symmetry of the tensor.
+    np.testing.assert_allclose(res_pos.stress, res_pos.stress.T, atol=1.0e-12)
+    offdiag = np.array([res_pos.stress[0, 1], res_pos.stress[0, 2], res_pos.stress[1, 2]])
+    assert float(np.max(np.abs(offdiag))) > 1.0e-5
+
+    # Channel reversal M -> -M preserves the full 6-component stress tensor.
+    np.testing.assert_allclose(res_pos.stress, res_neg.stress, atol=2.0e-6)
+    assert res_pos.pressure == pytest.approx(res_neg.pressure, abs=2.0e-6)
+
+
+def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
+    _spin_stress_fixtures,
+    monkeypatch,
+):
+    fx = _spin_stress_fixtures
+    sys1, mesh_tr = fx["sys1"], fx["mesh_tr"]
+    cfg_pos, cfg_neg = fx["cfg_pos"], fx["cfg_neg"]
+    scf_empty = fx["scf_empty_tr"]
+    iso_cfg = PeriodicStressConfig(
+        mode="isotropic",
+        strain_step=1.0e-3,
+        electronic_response="frozen_variational",
+    )
+
+    # Structural counter: only the 2 owned TR k-points build basis layouts and apply
+    # per cell (10 applied lanes and 10 PlaneWaveBasis constructions across 1 base +
+    # 4 strained cells, never 15 and no extra Gamma local-potential layout), and empty
+    # minority runs zero Hpsi calls.
+    total_applied_lanes = 0
+    basis_init_calls = 0
+    orig_batch = PeriodicKohnShamOperator._apply_compact_batch
+    orig_basis_init = PlaneWaveBasis.__init__
+
+    def counted_batch(operators, states, *args, **kwargs):
+        nonlocal total_applied_lanes
+        total_applied_lanes += len(operators)
+        return orig_batch(operators, states, *args, **kwargs)
+
+    def counted_basis_init(self, *args, **kwargs):
+        nonlocal basis_init_calls
+        basis_init_calls += 1
+        return orig_basis_init(self, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            PeriodicKohnShamOperator, "_apply_compact_batch", staticmethod(counted_batch)
+        )
+        scoped.setattr(PlaneWaveBasis, "__init__", counted_basis_init)
+        res_tr = periodic_finite_difference_stress(
+            sys1,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh_tr,
+            n_bands=2,
+            config=iso_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_empty,
+        )
+
+    assert res_tr.scf_evaluations == 0
+    assert total_applied_lanes == 10
+    assert basis_init_calls == 10
+    owned_up = tuple(
+        pt for pt in scf_empty.spin_channels[0].kpoints if not pt.eigen.is_time_reversal_view
+    )
+    budget = frozen_module._spin_frozen_energy_workspace_bytes(
+        sys1, scf_empty, owned_up, band_count=2, config=cfg_pos
+    )
+    owned_active = sum(int(pt.basis.active_count) for pt in owned_up)
+    assert budget >= 56 * owned_active + 2 * 8 * owned_active * 2
+    assert all(sample.active_counts == res_tr.samples[0].active_counts for sample in res_tr.samples)
+    assert len(res_tr.samples[0].active_counts) == 3
+
+    # Reversed sign via base_result=None runs exactly one ordinary base SCF and matches.
+    res_neg = periodic_finite_difference_stress(
+        sys1,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh_tr,
+        n_bands=2,
+        config=iso_cfg,
+        scf_config=cfg_neg,
+    )
+    assert res_neg.scf_evaluations == 1
+    np.testing.assert_allclose(res_tr.stress, res_neg.stress, atol=2.0e-6)
+
+
+def test_spin_frozen_stress_matches_scalar_at_equal_filling():
+    sys2 = _skew_2ion_system()
+    mesh = GammaCenteredGrid((1, 1, 1))
+    sym_cfg = PeriodicStressConfig(
+        mode="symmetric",
+        strain_step=1.0e-3,
+        electronic_response="frozen_variational",
+    )
+    spin_cfg = _spin_cfg(0.0)
+    scalar_cfg = PeriodicSCFConfig(
+        max_iterations=40,
+        min_iterations=2,
+        density_tolerance=1.0e-5,
+        energy_tolerance=1.0e-6,
+        orbital_tolerance=1.0e-5,
+        davidson=PeriodicDavidsonConfig(max_iterations=50, tolerance=1.0e-5, max_subspace_size=20),
+    )
+    scf_spin = run_periodic_scf(
+        sys2, cutoff_hartree=3.0, kpoint_mesh=mesh, n_bands=2, config=spin_cfg
+    )
+    scf_scalar = run_periodic_scf(
+        sys2, cutoff_hartree=3.0, kpoint_mesh=mesh, n_bands=1, config=scalar_cfg
+    )
+    assert scf_spin.converged and scf_scalar.converged
+
+    stress_spin = periodic_finite_difference_stress(
+        sys2,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh,
+        config=sym_cfg,
+        scf_config=spin_cfg,
+        base_result=scf_spin,
+    )
+    stress_scalar = periodic_finite_difference_stress(
+        sys2,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh,
+        config=sym_cfg,
+        scf_config=scalar_cfg,
+        base_result=scf_scalar,
+    )
+    stress_analytic = periodic_analytic_stress(
+        sys2,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh,
+        config=sym_cfg,
+        scf_config=scalar_cfg,
+        base_result=scf_scalar,
+    )
+    np.testing.assert_allclose(stress_spin.stress, stress_scalar.stress, atol=5.0e-6)
+    np.testing.assert_allclose(stress_spin.stress, stress_analytic.stress, atol=5.0e-6)
+
+
+def _tampered_spin_source(fx: dict[str, object], case: str):
+    sys3, scf = fx["sys3"], fx["scf_pos"]
+    up_ch, dn_ch = scf.spin_channels
+    up_pt, dn_pt = up_ch.kpoints[0], dn_ch.kpoints[0]
+    if case == "paused_forged":
+        return replace(scf, status="paused", numerical_status="paused", continuation=object())
+    if case == "v1_xc_rev":
+        return replace(scf, _spin_xc_revision="production-spin-pbe-v1")
+    if case == "unconstrained_mode":
+        return replace(scf, _spin_mode="unconstrained")
+    if case == "compensated_source":
+        return replace(scf, _hpsi_precision="compensated")
+    if case == "point_group_source":
+        return replace(scf, point_group_symmetry_reduced=True)
+    if case == "smeared_source":
+        return replace(scf, smearing_width_hartree=0.01)
+    if case == "discarded_coeffs":
+        no_coeff = copy.copy(up_pt.eigen)
+        object.__setattr__(no_coeff, "_compact_coefficients", None)
+        return replace(
+            scf, spin_channels=(replace(up_ch, kpoints=(replace(up_pt, eigen=no_coeff),)), dn_ch)
+        )
+    if case == "nan_coeffs":
+        bad_eig = copy.copy(up_pt.eigen)
+        compact = up_pt.eigen._compact_coefficients
+        nan_state = up_pt.basis._state_from_compact(
+            compact.values + mx.array(np.nan, dtype=mx.float32)
+        )
+        object.__setattr__(bad_eig, "_compact_coefficients", nan_state)
+        return replace(
+            scf, spin_channels=(replace(up_ch, kpoints=(replace(up_pt, eigen=bad_eig),)), dn_ch)
+        )
+    if case == "bad_explicit_index":
+        return replace(
+            scf,
+            spin_channels=(
+                replace(up_ch, kpoints=(replace(up_pt, explicit_index=1),)),
+                replace(dn_ch, kpoints=(replace(dn_pt, explicit_index=1),)),
+            ),
+        )
+    if case == "non_prefix_occ":
+        return replace(
+            scf,
+            spin_channels=(
+                replace(up_ch, kpoints=(replace(up_pt, occupations=(1.0, 0.0, 1.0)),)),
+                dn_ch,
+            ),
+        )
+    if case == "wrong_cutoff":
+        other = PlaneWaveBasis(sys3.grid, 2.5)
+        return replace(
+            scf,
+            spin_channels=(
+                replace(up_ch, kpoints=(replace(up_pt, basis=other),)),
+                replace(dn_ch, kpoints=(replace(dn_pt, basis=other),)),
+            ),
+        )
+    if case == "cross_channel_tr_owner":
+        scf_tr = fx["scf_empty_tr"]
+        tr_up, tr_dn = scf_tr.spin_channels
+        bad_view = copy.copy(tr_dn.kpoints[2].eigen)
+        object.__setattr__(bad_view, "_time_reversal_owner", tr_up.kpoints[1].eigen)
+        bad_dn = replace(
+            tr_dn,
+            kpoints=(tr_dn.kpoints[0], tr_dn.kpoints[1], replace(tr_dn.kpoints[2], eigen=bad_view)),
+        )
+        return replace(scf_tr, spin_channels=(tr_up, bad_dn))
+    raise AssertionError(f"unknown case {case}")
+
+
+@pytest.mark.parametrize(
+    ("case", "pattern"),
+    [
+        ("paused_forged", "converged SCF"),
+        ("v1_xc_rev", "ProductionSpinPBEExchangeCorrelation"),
+        ("unconstrained_mode", "fixed_magnetization"),
+        ("compensated_source", "standard Hpsi precision"),
+        ("point_group_source", "point-group-reduced"),
+        ("smeared_source", "without smearing"),
+        ("discarded_coeffs", "compact occupied k-point states"),
+        ("nan_coeffs", "non-finite"),
+        ("bad_explicit_index", "explicit indices"),
+        ("non_prefix_occ", "fixed integer channel occupations"),
+        ("wrong_cutoff", "cutoff_hartree"),
+        ("cross_channel_tr_owner", "same spin channel"),
+    ],
+)
+def test_spin_frozen_stress_rejects_invalid_sources_before_strain(
+    _spin_stress_fixtures,
+    monkeypatch,
+    case,
+    pattern,
+):
+    fx = _spin_stress_fixtures
+    use_tr = case == "cross_channel_tr_owner"
+    system = fx["sys1"] if use_tr else fx["sys3"]
+    mesh = fx["mesh_tr"] if use_tr else fx["mesh_g"]
+    cutoff = 2.0 if use_tr else 3.0
+    n_bands = 2 if use_tr else 3
+
+    def _forbid(*_args, **_kwargs):
+        pytest.fail("invalid spin source reached frozen evaluation or SCF")
+
+    monkeypatch.setattr(stress_module, "_evaluate_periodic_spin_frozen_energy", _forbid)
+    monkeypatch.setattr(stress_module, "run_periodic_scf", _forbid)
+    with pytest.raises(ValueError, match=pattern):
+        periodic_finite_difference_stress(
+            system,
+            cutoff_hartree=cutoff,
+            kpoint_mesh=mesh,
+            n_bands=n_bands,
+            config=PeriodicStressConfig(mode="isotropic"),
+            scf_config=fx["cfg_pos"],
+            base_result=_tampered_spin_source(fx, case),
+        )
+
+
+def test_spin_frozen_stress_rejects_substituted_channel_and_closed_routes(
+    _spin_stress_fixtures,
+    monkeypatch,
+):
+    fx = _spin_stress_fixtures
+    sys3, mesh_g, cfg_pos, scf_pos = fx["sys3"], fx["mesh_g"], fx["cfg_pos"], fx["scf_pos"]
+    iso_cfg = PeriodicStressConfig(mode="isotropic")
+
+    # 1a. Direct channel eigen substitution fails at metadata validation before frozen energy.
+    up_ch, dn_ch = scf_pos.spin_channels
+    up_pt, dn_pt = up_ch.kpoints[0], dn_ch.kpoints[0]
+    direct_swap = replace(
+        scf_pos,
+        spin_channels=(replace(up_ch, kpoints=(replace(up_pt, eigen=dn_pt.eigen),)), dn_ch),
+    )
+    eval_calls = 0
+    orig_eval = frozen_module._evaluate_periodic_spin_frozen_energy
+
+    def counted_eval(target_sys, *args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        if eval_calls > 1:
+            pytest.fail("substituted channel reached a strained cell")
+        return orig_eval(target_sys, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(stress_module, "_evaluate_periodic_spin_frozen_energy", counted_eval)
+        with pytest.raises(ValueError, match="lane basis identity"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=direct_swap,
+            )
+    assert eval_calls == 0
+
+    # 1b. Forged-layout orbital substitution (down values wrapped in up layout) is caught on
+    # the unstrained base cell before any strained cell runs.
+    forged_eig = copy.copy(up_pt.eigen)
+    forged_state = up_pt.basis._state_from_compact(dn_pt.eigen._compact_coefficients.values)
+    object.__setattr__(forged_eig, "_compact_coefficients", forged_state)
+    forged_swap = replace(
+        scf_pos,
+        spin_channels=(replace(up_ch, kpoints=(replace(up_pt, eigen=forged_eig),)), dn_ch),
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(stress_module, "_evaluate_periodic_spin_frozen_energy", counted_eval)
+        with pytest.raises(ValueError, match="do not match the stored channel density"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=forged_swap,
+            )
+    assert eval_calls == 1
+
+    # 2. All out-of-scope routes fail before frozen energy or SCF.
+    def _forbid(*_args, **_kwargs):
+        pytest.fail("closed route reached frozen evaluation or SCF")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(stress_module, "_evaluate_periodic_spin_frozen_energy", _forbid)
+        scoped.setattr(stress_module, "run_periodic_scf", _forbid)
+
+        # Analytic spin stress stays closed.
+        with pytest.raises(ValueError, match="collinear spin"):
+            periodic_analytic_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                scf_config=cfg_pos,
+                base_result=scf_pos,
+            )
+        # Reconverged spin stress stays closed.
+        with pytest.raises(ValueError, match="frozen_variational response only"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                config=PeriodicStressConfig(mode="isotropic", electronic_response="reconverged"),
+                scf_config=cfg_pos,
+                base_result=scf_pos,
+            )
+        # Missing explicit spin scf_config stays refused.
+        with pytest.raises(ValueError, match="spin-polarized"):
+            periodic_finite_difference_stress(
+                sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, base_result=scf_pos
+            )
+        # Mismatched magnetization between config and source.
+        with pytest.raises(ValueError, match="magnetization"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=fx["cfg_neg"],
+                base_result=scf_pos,
+            )
+        # Unconstrained spin mode & smearing stay closed.
+        unconstrained = PeriodicSCFConfig(
+            smearing=PeriodicFermiDiracSmearing(0.02),
+            spin=PeriodicCollinearSpinConfig(
+                mode="unconstrained",
+                magnetization=None,
+                initial_magnetization=1.0,
+            ),
+        )
+        with pytest.raises(ValueError, match="fixed_magnetization"):
+            periodic_finite_difference_stress(
+                sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, scf_config=unconstrained
+            )
+        smeared_fixed = PeriodicSCFConfig(
+            smearing=PeriodicFermiDiracSmearing(0.02),
+            spin=PeriodicCollinearSpinConfig(mode="fixed_magnetization", magnetization=1.0),
+        )
+        with pytest.raises(ValueError, match="without smearing"):
+            periodic_finite_difference_stress(
+                sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, scf_config=smeared_fixed
+            )
+        # Compensated precision stays closed.
+        comp_cfg = replace(cfg_pos, hpsi_precision="compensated")
+        with pytest.raises(ValueError, match="standard Hpsi precision"):
+            periodic_finite_difference_stress(
+                sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, scf_config=comp_cfg
+            )
+        # Non-GTH UPF (with and without NLCC) stays closed.
+        for with_core in (False, True):
+            upf_sys = PeriodicDFTSystem(
+                (5.0, 5.0, 5.0),
+                (6, 6, 6),
+                ((2.5, 2.5, 2.5),),
+                _minimal_upf_pseudo(with_core=with_core),
+            )
+            with pytest.raises(ValueError, match="GTH pseudopotentials only"):
+                periodic_finite_difference_stress(
+                    upf_sys, cutoff_hartree=2.0, kpoint_mesh=mesh_g, n_bands=2, scf_config=cfg_pos
+                )
+        # Non-spin-PBE XC stays closed.
+        for bad_xc in (LDAExchangeCorrelation(), ProductionPBEExchangeCorrelation()):
+            with pytest.raises(ValueError, match="ProductionSpinPBEExchangeCorrelation only"):
+                periodic_finite_difference_stress(
+                    sys3,
+                    cutoff_hartree=3.0,
+                    kpoint_mesh=mesh_g,
+                    n_bands=3,
+                    scf_config=cfg_pos,
+                    xc_functional=bad_xc,
+                    base_result=scf_pos,
+                )
+        # Point-group-reduced mesh stays closed.
+        pg_mesh = reduce_kpoint_mesh_by_symmetry(
+            GammaCenteredGrid((2, 2, 2)),
+            cubic_reciprocal_symmetry_operations(),
+        )
+        with pytest.raises(ValueError, match="point-group-reduced"):
+            periodic_finite_difference_stress(
+                sys3, cutoff_hartree=3.0, kpoint_mesh=pg_mesh, n_bands=3, scf_config=cfg_pos
+            )
+        # Non-CPU (simulated Metal) fails closed and never redirects to CPU.
+        gpu_dev = mx.Device(mx.DeviceType.gpu, 0)
+        scoped.setattr(mx, "default_device", lambda: gpu_dev)
+        with pytest.raises(ValueError, match="CPU execution only"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_pos,
+            )
+
+    # 3. Denied memory admission fails before compact-array finiteness scan or frozen evaluation.
+    isfinite_scans = 0
+    orig_isfinite = mx.isfinite
+
+    def counted_isfinite(array, *args, **kwargs):
+        nonlocal isfinite_scans
+        isfinite_scans += 1
+        return orig_isfinite(array, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            _admission, "admit", lambda **_kw: (_ for _ in ()).throw(MemoryError("denied"))
+        )
+        scoped.setattr(mx, "isfinite", counted_isfinite)
+        scoped.setattr(stress_module, "_evaluate_periodic_spin_frozen_energy", _forbid)
+        with pytest.raises(MemoryError, match="denied"):
+            periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_pos,
+            )
+    assert isfinite_scans == 0

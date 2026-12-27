@@ -534,6 +534,7 @@ def test_periodic_stress_fails_closed_on_collinear_spin_config_and_state():
             system,
             cutoff_hartree=2.0,
             kpoint_mesh=mesh,
+            config=PeriodicStressConfig(electronic_response="reconverged"),
             scf_config=spin_scf,
         )
 

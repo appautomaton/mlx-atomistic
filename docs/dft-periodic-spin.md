@@ -7,7 +7,13 @@ the total magnetic moment or use a common Fermi level.
 The solver provides collinear forces and fixed-density spin-resolved band
 energies through `run_periodic_spin_band_energies` for converged
 `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
-calculations with standard `Hpsi` precision on CPU or Metal. Scalar
+calculations with standard `Hpsi` precision on CPU or Metal. For GTH systems on
+CPU, `periodic_finite_difference_stress` also supports the `frozen_variational`
+response on converged `fixed_magnetization` fixed-occupation
+`ProductionSpinPBEExchangeCorrelation` states with standard `Hpsi` precision
+and unreduced k-point meshes, while analytic spin stress, reconverged spin
+stress, UPF and NLCC spin stress, smearing, cell optimization and GPU spin
+stress stay closed. Scalar
 norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction are also
 supported on CPU or Metal for `fixed_magnetization` fixed-occupation SCF
 (including same-process pause continuation via `pause_after_iteration` and
@@ -18,7 +24,7 @@ retains band energies and direct residuals only without keeping eigenspaces or
 inferring a Fermi level or band gap, and rejects `PeriodicFrozenDensity`,
 smearing, unconstrained spin, point-group-reduced meshes and compensated `Hpsi`
 precision. Non-collinear magnetism, spin-orbit coupling, constrained local
-moments, DFT+U and magnetic stress are outside the scope of this calculation.
+moments and DFT+U are outside the scope of this calculation.
 
 ## Public Contract
 
