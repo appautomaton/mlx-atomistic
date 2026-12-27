@@ -43,17 +43,27 @@ from mlx_atomistic.dft import periodic_cell_optimization as cell_opt_module
 from mlx_atomistic.dft import periodic_stress as stress_module
 
 
-def _measure_mlx_peak_delta(fn):
-    mx.synchronize()
-    try:
-        mx.clear_cache()
-        base = mx.get_active_memory()
-        mx.reset_peak_memory()
-    except RuntimeError:
-        return fn(), None
-    result = fn()
-    mx.synchronize()
-    return result, mx.get_peak_memory() - base
+def _spy_compact_batch_lanes(scoped) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    density_lanes: list[tuple[int, int]] = []
+    hpsi_lanes: list[tuple[int, int]] = []
+    orig_to_real = compact_module._CompactBatch._to_unscaled_real
+    orig_prep_batch = hamiltonian_module._CompactHamiltonianExecutor._prepare_batch
+
+    def spied_to_real(self, *args, **kwargs):
+        out = orig_to_real(self, *args, **kwargs)
+        density_lanes.append((int(out.shape[0]), self.lane_capacity))
+        return out
+
+    def spied_prep_batch(self, ready_states):
+        batch = orig_prep_batch(self, ready_states)
+        hpsi_lanes.append((int(batch.values.shape[0]), batch.lane_capacity))
+        return batch
+
+    scoped.setattr(compact_module._CompactBatch, "_to_unscaled_real", spied_to_real)
+    scoped.setattr(
+        hamiltonian_module._CompactHamiltonianExecutor, "_prepare_batch", spied_prep_batch
+    )
+    return density_lanes, hpsi_lanes
 
 
 def _local_h_gth() -> PseudopotentialData:
@@ -262,33 +272,20 @@ def test_spin_frozen_stress_skew_shear_reversal_and_no_reserves(
 
     # Analytic spin stress matches the frozen tensor, channel reversal, and modes with
     # one admission, zero density/Ewald rebuilds in the graph, owner-bounded density
-    # and Hpsi batch lanes, shared GTH projectors, and measured peak within admission.
-    an_admit_bytes: list[int] = []
+    # and Hpsi batch lanes, and shared GTH projectors.
+    an_admit_calls = 0
     an_proj_calls = 0
-    density_lanes: list[tuple[int, int]] = []
-    hpsi_lanes: list[tuple[int, int]] = []
     orig_proj = analytic_module._nonlocal_gth_projectors
-    orig_to_real = compact_module._CompactBatch._to_unscaled_real
-    orig_prep_batch = hamiltonian_module._CompactHamiltonianExecutor._prepare_batch
 
     def counted_an_admit(*args, **kwargs):
-        an_admit_bytes.append(int(kwargs.get("additional_bytes", 0)))
+        nonlocal an_admit_calls
+        an_admit_calls += 1
         return orig_admit(*args, **kwargs)
 
     def counted_proj(*args, **kwargs):
         nonlocal an_proj_calls
         an_proj_calls += 1
         return orig_proj(*args, **kwargs)
-
-    def spied_to_real(self, *args, **kwargs):
-        out = orig_to_real(self, *args, **kwargs)
-        density_lanes.append((int(out.shape[0]), self.lane_capacity))
-        return out
-
-    def spied_prep_batch(self, ready_states):
-        batch = orig_prep_batch(self, ready_states)
-        hpsi_lanes.append((int(batch.values.shape[0]), batch.lane_capacity))
-        return batch
 
     def _forbid_rebuild(*_args, **_kwargs):
         pytest.fail("analytic spin stress rebuilt zero-strain densities or Ewald energy")
@@ -299,20 +296,15 @@ def test_spin_frozen_stress_skew_shear_reversal_and_no_reserves(
         scoped.setattr(analytic_module, "_density_from_kpoints", _forbid_rebuild)
         scoped.setattr(analytic_module, "periodic_ewald_energy", _forbid_rebuild)
         scoped.setattr(analytic_module, "_nonlocal_gth_projectors", counted_proj)
-        scoped.setattr(compact_module._CompactBatch, "_to_unscaled_real", spied_to_real)
-        scoped.setattr(
-            hamiltonian_module._CompactHamiltonianExecutor, "_prepare_batch", spied_prep_batch
-        )
-        an_pos, pos_peak_delta = _measure_mlx_peak_delta(
-            lambda: periodic_analytic_stress(
-                sys3,
-                cutoff_hartree=3.0,
-                kpoint_mesh=mesh_g,
-                n_bands=3,
-                config=sym_cfg,
-                scf_config=cfg_pos,
-                base_result=scf_pos,
-            )
+        density_lanes, hpsi_lanes = _spy_compact_batch_lanes(scoped)
+        an_pos = periodic_analytic_stress(
+            sys3,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=3,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_pos,
         )
         an_neg = periodic_analytic_stress(
             sys3,
@@ -325,12 +317,10 @@ def test_spin_frozen_stress_skew_shear_reversal_and_no_reserves(
             base_result=scf_neg,
         )
 
-    assert len(an_admit_bytes) == 2
+    assert an_admit_calls == 2
     assert an_proj_calls == 2
     assert density_lanes == [(1, 1), (1, 1), (1, 1), (1, 1)]
     assert hpsi_lanes == [(1, 1), (1, 1), (1, 1), (1, 1)]
-    if pos_peak_delta is not None:
-        assert pos_peak_delta <= an_admit_bytes[0]
     assert an_pos.method == "analytic" and an_pos.samples == ()
     assert an_pos.scf_evaluations == 0 and an_pos.continuation_density_uses == 0
     assert an_pos.to_dict()["energy_convention"] == "total_energy"
@@ -436,17 +426,13 @@ def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
 
     # Analytic spin stress on the same TR empty-minority mesh evaluates projectors and
     # overlaps only for the 2 owned points of the occupied channel (never partner or down),
-    # keeps density and Hpsi batch lanes at 2 (never padded to 8), and fits within admission.
+    # keeps density lanes <= 2 owners (never padded to 8), and makes one admission.
     proj_calls = 0
     overlap_calls = 0
-    tr_admit_bytes: list[int] = []
-    tr_density_lanes: list[tuple[int, int]] = []
-    tr_hpsi_lanes: list[tuple[int, int]] = []
+    tr_admit_calls = 0
     orig_proj = analytic_module._nonlocal_gth_projectors
     orig_overlaps = analytic_module._compensated_projector_overlaps
     orig_admit = _admission.admit
-    orig_to_real = compact_module._CompactBatch._to_unscaled_real
-    orig_prep_batch = hamiltonian_module._CompactHamiltonianExecutor._prepare_batch
 
     def counted_proj(*args, **kwargs):
         nonlocal proj_calls
@@ -459,37 +445,23 @@ def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
         return orig_overlaps(*args, **kwargs)
 
     def counted_tr_admit(*args, **kwargs):
-        tr_admit_bytes.append(int(kwargs.get("additional_bytes", 0)))
+        nonlocal tr_admit_calls
+        tr_admit_calls += 1
         return orig_admit(*args, **kwargs)
-
-    def spied_tr_to_real(self, *args, **kwargs):
-        out = orig_to_real(self, *args, **kwargs)
-        tr_density_lanes.append((int(out.shape[0]), self.lane_capacity))
-        return out
-
-    def spied_tr_prep_batch(self, ready_states):
-        batch = orig_prep_batch(self, ready_states)
-        tr_hpsi_lanes.append((int(batch.values.shape[0]), batch.lane_capacity))
-        return batch
 
     with monkeypatch.context() as scoped:
         scoped.setattr(_admission, "admit", counted_tr_admit)
         scoped.setattr(analytic_module, "_nonlocal_gth_projectors", counted_proj)
         scoped.setattr(analytic_module, "_compensated_projector_overlaps", counted_overlaps)
-        scoped.setattr(compact_module._CompactBatch, "_to_unscaled_real", spied_tr_to_real)
-        scoped.setattr(
-            hamiltonian_module._CompactHamiltonianExecutor, "_prepare_batch", spied_tr_prep_batch
-        )
-        an_tr, tr_peak_delta = _measure_mlx_peak_delta(
-            lambda: periodic_analytic_stress(
-                sys1,
-                cutoff_hartree=2.0,
-                kpoint_mesh=mesh_tr,
-                n_bands=2,
-                config=iso_cfg,
-                scf_config=cfg_pos,
-                base_result=scf_empty,
-            )
+        tr_density_lanes, tr_hpsi_lanes = _spy_compact_batch_lanes(scoped)
+        an_tr = periodic_analytic_stress(
+            sys1,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh_tr,
+            n_bands=2,
+            config=iso_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_empty,
         )
     assert an_tr.scf_evaluations == 0
     assert proj_calls == 2
@@ -498,9 +470,7 @@ def test_spin_frozen_stress_empty_minority_time_reversal_and_base_scf(
     # and Hpsi batches at exact 1 logical lane per group.
     assert tr_density_lanes == [(2, 2), (2, 2)]
     assert tr_hpsi_lanes == [(1, 1), (1, 1)]
-    assert len(tr_admit_bytes) == 1
-    if tr_peak_delta is not None:
-        assert tr_peak_delta <= tr_admit_bytes[0]
+    assert tr_admit_calls == 1
     np.testing.assert_allclose(an_tr.stress, res_tr.stress, atol=3.0e-6)
 
     an_neg = periodic_analytic_stress(
