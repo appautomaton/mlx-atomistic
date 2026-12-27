@@ -25,14 +25,17 @@ from mlx_atomistic.qc import (
     resolve_d3bj_params,
     resolve_functional,
     run_ri_rhf,
+    run_ri_rks,
 )
 from mlx_atomistic.qc._gto_kernels import compute_eri_2c_matrix
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._validation import compute_core_hamiltonian_fingerprint
 from mlx_atomistic.qc.counterpoise import (
     CounterpoiseGradientResult,
+    CounterpoiseTotalGradientResult,
     compute_counterpoise_gradient,
     compute_counterpoise_interaction,
+    compute_counterpoise_total_gradient,
 )
 from mlx_atomistic.qc.grad import _factorize_metric_2c
 from mlx_atomistic.qc.integrals import build_ri_integrals
@@ -280,7 +283,12 @@ def test_dispersion_forecast_covers_the_dimer_and_the_pair_arrays():
 
 
 @pytest.mark.parametrize(
-    "compute", [compute_counterpoise_interaction, compute_counterpoise_gradient]
+    "compute",
+    [
+        compute_counterpoise_interaction,
+        compute_counterpoise_gradient,
+        compute_counterpoise_total_gradient,
+    ],
 )
 @pytest.mark.parametrize("dispersion", [None, "d3bj"])
 def test_memory_refusal_comes_before_the_dimer(monkeypatch, compute, dispersion):
@@ -299,7 +307,7 @@ def test_memory_refusal_comes_before_the_dimer(monkeypatch, compute, dispersion)
         monkeypatch.setattr(counterpoise, name, fail)
     with pytest.raises(MemoryError, match="refused"):
         compute(*fragments, "sto-3g", functional="b3lyp", dispersion=dispersion)
-    with_gradient = compute is compute_counterpoise_gradient
+    with_gradient = compute is not compute_counterpoise_interaction
     expected = (
         counterpoise._dimer_workspace_bytes(5)
         if dispersion is None
@@ -693,3 +701,182 @@ assert drivers <= set(sys.modules)
         [sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=120
     )
     assert done.returncode == 0, done.stderr
+
+
+def _flexible_pair():
+    hydrogen = MolecularSystem.from_positions(["H", "H"], [[0, 0, 0], [1.6, 0.2, 0]])
+    return hydrogen, _helium_hydride(3.7)
+
+
+def test_total_gradient_follows_a_five_energy_distortion_and_one_dimer_dispersion():
+    fragments = _flexible_pair()
+    cfg = replace(_TIGHT, functional="b3lyp", grid_level="coarse")
+
+    def energies(pair):
+        # Build fresh grids and integrals on both sides, without either gradient driver.
+        shared = compute_counterpoise_interaction(*pair, "sto-3g", config=cfg)
+        own = [run_ri_rks(part, "sto-3g", config=cfg, eri_backend="cpu") for part in pair]
+        assert all(state.converged for state in own)
+        electronic = (
+            shared.dimer_energy
+            - shared.fragment_a_energy
+            - shared.fragment_b_energy
+            + own[0].total_energy
+            + own[1].total_energy
+        )
+        d3 = compute_d3bj_dispersion(_joined(*pair), "b3lyp", compute_gradient=False)
+        return np.array([shared.interaction_energy, electronic, electronic + d3.energy])
+
+    result = compute_counterpoise_total_gradient(
+        *fragments, "sto-3g", config=cfg, dispersion="d3bj"
+    )
+    # Stretch both bonds. The interaction derivative alone has the wrong sign.
+    direction = np.array([[0, 0, 0], [1, 0.125, 0], [0, 0, 0], [0, 0.1, 0.35]])
+    h = 1e-4
+    ahead, behind = (energies(_displaced(fragments, step * direction)) for step in (h, -h))
+    interaction, electronic, total = (ahead - behind) / (2 * h)
+    assert interaction < -1e-3 and total > 1e-3
+    assert np.sum(result.electronic_gradient * direction) == pytest.approx(
+        electronic, rel=0, abs=2e-6
+    )
+    assert np.sum(result.gradient * direction) == pytest.approx(total, rel=0, abs=2e-6)
+    np.testing.assert_allclose(
+        [result.interaction.interaction_energy, result.electronic_energy, result.total_energy],
+        energies(fragments),
+        rtol=0,
+        atol=1e-10,
+    )
+    assert result.interaction.dispersion_interaction_energy is None
+    assert result.dispersion == compute_d3bj_dispersion(_joined(*fragments), "b3lyp")
+    assert result.dispersion.c6_model == "tabulated"
+    interaction_d3 = compute_counterpoise_gradient(
+        *fragments, "sto-3g", config=cfg, dispersion="d3bj"
+    ).dispersion_interaction_gradient
+    assert np.max(np.abs(result.dispersion.gradient - interaction_d3)) > 1e-4
+    for array in (result.gradient, result.forces, result.electronic_gradient):
+        assert array.shape == (4, 3) and array.dtype == np.float64 and not array.flags.writeable
+        np.testing.assert_allclose(array.sum(axis=0), 0, atol=1e-10)
+    np.testing.assert_array_equal(result.forces, -result.gradient)
+
+
+def test_total_gradient_follows_fragment_exchange_and_rigid_motion():
+    # HF has no angular grid error, so a rigid rotation preserves the objective.
+    fragments = _helium(), _helium_hydride(2.0)
+    rotation = np.array([[0.6, -0.8, 0], [0.8, 0.6, 0], [0, 0, 1.0]])
+    moved = [
+        MolecularSystem.from_positions(
+            f.symbols, f.positions_bohr @ rotation + [1.0, -0.4, 0.3], charge=f.charge
+        )
+        for f in fragments[::-1]
+    ]
+    first, second = (
+        compute_counterpoise_total_gradient(*pair, "sto-3g", functional="hf")
+        for pair in (fragments, moved)
+    )
+    assert first.dispersion is None and first.total_energy == first.electronic_energy
+    np.testing.assert_array_equal(first.gradient, first.electronic_gradient)
+    assert first.total_energy == pytest.approx(second.total_energy, abs=1e-10, rel=0)
+    np.testing.assert_allclose(
+        second.gradient[[2, 0, 1]], first.gradient @ rotation, rtol=0, atol=1e-9
+    )
+    assert first == replace(first)
+    with pytest.raises(ValueError, match="electronic_gradient must be a finite"):
+        replace(first, electronic_gradient=np.zeros((1, 3)))
+    with pytest.raises(ValueError, match="gradient for every dimer atom"):
+        replace(first, dispersion=compute_d3bj_dispersion(fragments[0]))
+
+
+def test_total_gradient_shares_the_model_and_releases_each_state(monkeypatch):
+    from mlx_atomistic.qc import mol_ks_grad
+
+    fragments = _helium(), _helium_hydride(2.0)
+    custom = replace(resolve_functional("b3lyp"), name="my-hybrid", hf_exchange_alpha=0.15)
+    cfg = replace(_TIGHT, grid_level="coarse", density_floor=1e-13)
+    builds, states, factors = [], [], []
+
+    def spy(build):
+        def record(basis, aux, **kwargs):
+            assert all(ref() is None for ref in factors)
+            assert (kwargs["backend"], kwargs["precision"]) == ("cpu", "fp64")
+            builds.append((basis.n_ao, aux.name))
+            return build(basis, aux, **kwargs)
+
+        return record
+
+    def solve(integrals, basis, grid, **kwargs):
+        assert all(ref() is None for ref in states)
+        state = run_rks(integrals, basis, grid, **kwargs)
+        assert state.ks_model.functional == custom
+        assert state.ks_model.density_floor == cfg.density_floor
+        assert state.ks_model.grid_level == "coarse"
+        assert state.backend_used == state.grid_backend_used == "cpu"
+        states.append(weakref.ref(state))
+        factors.append(weakref.ref(integrals.b_tensor))
+        return state
+
+    monkeypatch.setattr(counterpoise, "compute_eri_3c", spy(counterpoise.compute_eri_3c))
+    monkeypatch.setattr(
+        mol_ks_grad, "compute_eri_3c_for_grad", spy(mol_ks_grad.compute_eri_3c_for_grad)
+    )
+    for driver in (counterpoise, mol_ks_grad):
+        monkeypatch.setattr(driver, "run_rks", solve)
+    result = compute_counterpoise_total_gradient(
+        *fragments, "sto-3g", aux_basis=_AUX_BASIS, functional=custom, config=cfg
+    )
+    assert result.interaction.ks_model.functional == custom
+    assert result.interaction.ks_model.grid is None
+    assert builds == [(3, _AUX_BASIS), (1, _AUX_BASIS), (2, _AUX_BASIS)]
+    assert len(states) == 5 and all(ref() is None for ref in states + factors)
+
+
+def test_total_gradient_stops_on_a_failed_final_scf_and_only_computes_dimer_d3(monkeypatch):
+    from mlx_atomistic.qc import mol_ks_grad
+
+    fragments = _helium(), _helium_hydride(2.0)
+    calls = _record_calls(monkeypatch, "compute_d3bj_dispersion")
+    counts = []
+
+    def solve(*args, **kwargs):
+        cfg = kwargs["config"]
+        assert (cfg.energy_tol, cfg.density_tol, cfg.grad_tol) == (1e-12, 1e-10, 1e-10)
+        counts.append(args[0].n_ao)
+        state = run_rks(*args, **kwargs)
+        return replace(state, converged=False) if len(counts) == 2 else state
+
+    monkeypatch.setattr(mol_ks_grad, "run_rks", solve)
+    with pytest.raises(ValueError, match="fragment B in its own basis: RI-RKS failed to converge"):
+        compute_counterpoise_total_gradient(*fragments, "sto-3g", dispersion="d3bj")
+    assert counts == [1, 2]
+    assert len(calls) == 1 and calls[0][0][0].n_atoms == 3
+    assert calls[0][2].params == resolve_d3bj_params("pbe")
+
+
+def test_total_gradient_requires_a_shared_recipe(monkeypatch):
+    from mlx_atomistic import qc
+
+    assert qc.compute_counterpoise_total_gradient is compute_counterpoise_total_gradient
+    assert qc.CounterpoiseTotalGradientResult is CounterpoiseTotalGradientResult
+    fragments = _helium(), _helium(3.0)
+    dimer = _joined(*fragments)
+    monkeypatch.setattr(counterpoise, "_build_shared_ri", lambda *_: pytest.fail("built RI"))
+    for options, message in (
+        ({"basis": load_basis(dimer, "sto-3g")}, "bundled basis"),
+        ({"aux_basis": load_basis(dimer, _AUX_BASIS)}, "bundled basis"),
+        ({"basis": _AUX_BASIS, "aux_basis": _AUX_BASIS}, "orbital basis"),
+        ({"aux_basis": "sto-3g"}, "auxiliary basis"),
+        ({"basis": "def2-tzvpd"}, "default auxiliary basis"),
+        ({"functional": "cam-b3lyp"}, "range-separated"),
+        ({"config": RKSConfig(backend="mlx_fp32")}, "only on the CPU"),
+        ({"config": RKSConfig(grid_backend="mlx_fp32")}, "only on the CPU"),
+        (
+            {
+                "dispersion": "d3bj",
+                "functional": replace(resolve_functional("pbe0"), hf_exchange_alpha=0.2),
+            },
+            "no D3.BJ. parameters match",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            compute_counterpoise_total_gradient(*fragments, **({"basis": "sto-3g"} | options))
+    with pytest.raises(TypeError, match="grid"):
+        compute_counterpoise_total_gradient(*fragments, "sto-3g", grid=build_molecular_grid(dimer))
