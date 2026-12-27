@@ -1056,7 +1056,10 @@ class PeriodicFrozenDensity:
         if not _is_finite_positive_control(self.electron_count):
             msg = "electron_count must be finite and positive"
             raise ValueError(msg)
-        object.__setattr__(self, "density", mx.real(mx.array(self.density)))
+        raw_density = self.density
+        if not (isinstance(raw_density, mx.array) and raw_density.dtype == mx.float32):
+            raw_density = mx.real(mx.array(raw_density))
+        object.__setattr__(self, "density", raw_density)
         object.__setattr__(self, "cutoff_hartree", float(self.cutoff_hartree))
         object.__setattr__(self, "electron_count", float(self.electron_count))
         if self.system_fingerprint is not None and (
