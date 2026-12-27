@@ -5,7 +5,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_atomistic import _lbfgs_math
+from mlx_atomistic import _admission, _lbfgs_math
 from mlx_atomistic.core import Cell
 from mlx_atomistic.dft import _geometry_math
 from mlx_atomistic.md import LennardJonesPotential
@@ -96,6 +96,102 @@ class MullerBrown2D:
             grad_y = grad_y + term * (coeff_b * dx + 2.0 * coeff_c * dy)
         forces = mx.stack([-grad_x, -grad_y, -z]).reshape((1, 3))
         return energy, forces
+
+
+@pytest.mark.parametrize(
+    "method", ["steepest_descent", "conjugate_gradient", "l-bfgs", "l-bfgs-two-loop"]
+)
+def test_explicit_float64_resolves_initial_force_below_float32_spacing(method):
+    offset = 2.0**-26
+    start = mx.array([[1.0 + offset, 0.0, 0.0]], dtype=mx.float64)
+    result = minimize_energy(
+        start, HarmonicWell([[1.0, 0.0, 0.0]]), method=method, max_steps=0, force_tolerance=1e-10
+    )
+
+    assert result.steps == 0 and not result.converged
+    assert result.convergence_reason == "max_steps"
+    assert result.positions.dtype == mx.float64
+    np.testing.assert_array_equal(result.positions, start)
+    np.testing.assert_array_equal(result.max_force_history, [offset])
+
+
+@pytest.mark.parametrize(
+    "method,record",
+    [
+        ("steepest_descent", True),
+        ("l-bfgs-two-loop", True),
+        ("conjugate_gradient", True),
+        ("conjugate_gradient", False),
+        ("l-bfgs", False),
+    ],
+)
+def test_float64_trials_reach_a_sub_float32_minimum(method, record):
+    offset = 2.0**-26
+    start = mx.array([[1.0, 0.0, 0.0]], dtype=mx.float64)
+    target = mx.array([[1.0 + offset, 0.0, 0.0]], dtype=mx.float64)
+
+    class Well:
+        def energy_forces(self, positions, cell, pairs=None):
+            assert mx.default_device() == mx.cpu
+            assert positions.dtype == mx.float64
+            displacement = positions - target
+            return 0.5 * mx.sum(displacement**2), -displacement
+
+    result = minimize_energy(
+        start,
+        Well(),
+        method=method,
+        max_steps=2,
+        step_size=1.0,
+        force_tolerance=1e-10,
+        record_trajectory=record,
+    )
+    assert result.steps == 1 and result.converged
+    assert result.convergence_reason == "force_tolerance"
+    np.testing.assert_allclose(result.positions, target, atol=1e-12, rtol=0)
+    assert float(result.max_force_history[-1].item()) <= 1e-10
+    if record:
+        for values in (result.positions_history, result.forces_history, result.search_directions):
+            assert values.dtype == mx.float64
+        np.testing.assert_array_equal(result.positions_history[:, 0, 0], [1.0, 1.0 + offset])
+        np.testing.assert_array_equal(result.forces_history[:, 0, 0], [offset, 0.0])
+        np.testing.assert_array_equal(result.search_directions[:, 0, 0], [offset])
+
+
+def test_implicit_and_periodic_coordinates_keep_float32_minimization():
+    start = [[1.0, 0.0, 0.0]]
+    for positions, cell in (
+        (start, None),
+        (np.asarray(start, dtype=np.float64), None),
+        (mx.array(start, dtype=mx.float32), None),
+        (mx.array(start, dtype=mx.float64), Cell.cubic(8.0)),
+    ):
+        result = minimize_energy(positions, HarmonicWell(start), cell=cell, max_steps=0)
+        assert result.positions.dtype == mx.float32
+
+
+def test_minimization_admits_coordinate_width_and_stacked_history_once(monkeypatch):
+    requests = []
+
+    def capture(*, additional_bytes):
+        requests.append(additional_bytes)
+
+    monkeypatch.setattr(_admission, "admit", capture)
+    steps = 2
+    for dtype in (mx.float32, mx.float64):
+        for record in (False, True):
+            minimize_energy(
+                mx.ones((1, 3), dtype=dtype),
+                HarmonicWell([[0.0, 0.0, 0.0]]),
+                method="l-bfgs-two-loop",
+                max_steps=steps,
+                record_trajectory=record,
+            )
+    plain32, recorded32, plain64, recorded64 = requests
+    assert plain32 < plain64 < 2 * plain32
+    # Both copies of each history widen. Host curvature pairs are always FP64.
+    vectors = 2 * (steps + 1) + steps
+    assert (recorded64 - plain64) - (recorded32 - plain32) == 2 * vectors * 3 * (8 - 4)
 
 
 @pytest.mark.parametrize("method", ["l-bfgs", "conjugate_gradient"])
