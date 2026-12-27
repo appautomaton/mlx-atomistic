@@ -896,3 +896,50 @@ def test_upf_nlcc_shared_admission_single_preflight_and_refusal(
             _ForbidVectorsBasis(),  # type: ignore[arg-type]
             positions,
         )
+
+
+def test_upf_nlcc_bounds_ion_phase_slabs_and_matches_direct_sum(tmp_path: Path, monkeypatch):
+    pseudo, _ = _gaussian_core_upf(tmp_path, alpha=1.3, amplitude=0.2, n_points=41, r_max=5.0)
+    cell = np.diag([9.0, 9.0, 9.0])
+    basis = _make_basis(cell, shape=(8, 8, 8))
+    rng = np.random.default_rng(7)
+    pos_16 = rng.uniform(0.0, 9.0, size=(16, 3))
+    pos_24 = rng.uniform(0.0, 9.0, size=(24, 3))
+    v_xc = _smooth_valence_density(basis.grid, electron_count=12.0)
+
+    grants_16: list[int] = []
+    grants_24: list[int] = []
+    slab_widths: list[int] = []
+    orig_matmul = np.matmul
+
+    def record_matmul(a, b, *args, **kwargs):
+        if np.ndim(a) == 2 and np.ndim(b) == 2 and b.shape[1] == basis.grid.size:
+            slab_widths.append(int(a.shape[0]))
+            assert a.shape[0] <= 16
+        return orig_matmul(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(np, "matmul", record_matmul)
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: grants_16.append(additional_bytes) or 0
+    )
+    upf_core_charge_reciprocal_coefficients(pseudo, basis, pos_16)
+    periodic_upf_nlcc_forces(v_xc, pseudo, basis, pos_16)
+    periodic_upf_nlcc_stress(v_xc, pseudo, basis, pos_16)
+
+    slab_widths.clear()
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: grants_24.append(additional_bytes) or 0
+    )
+    coeff_24 = upf_core_charge_reciprocal_coefficients(pseudo, basis, pos_24)
+    forces_24 = periodic_upf_nlcc_forces(v_xc, pseudo, basis, pos_24)
+    stress_24 = periodic_upf_nlcc_stress(v_xc, pseudo, basis, pos_24)
+
+    # Bounded 16-ion slabs: 24-ion run uses slabs of width 16 and 8, with identical grant cap.
+    assert grants_24 == grants_16
+    assert slab_widths == [16, 8, 16, 8, 16, 8]
+    assert np.isfinite(forces_24).all() and np.isfinite(stress_24).all()
+
+    # Exact parity against direct two-chunk sum for coefficients on the 24-ion cell.
+    coeff_a = upf_core_charge_reciprocal_coefficients(pseudo, basis, pos_24[:16])
+    coeff_b = upf_core_charge_reciprocal_coefficients(pseudo, basis, pos_24[16:])
+    np.testing.assert_allclose(coeff_24, coeff_a + coeff_b, rtol=1e-13, atol=1e-13)

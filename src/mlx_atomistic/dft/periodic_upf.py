@@ -1641,35 +1641,84 @@ def _nlcc_workspace_bytes(
 
     max_radial = max((core_grid.size for core_grid, _, _ in groups), default=0)
     max_species_ions = max((len(indices) for _, indices, _ in groups), default=0)
+    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
     radial_slab = (
-        40 * min(n_grid, _RADIAL_TRANSFORM_CHUNK_SIZE) * max_radial
+        64 * min(n_grid, _RADIAL_TRANSFORM_CHUNK_SIZE) * max_radial
         if max_radial > 0
         else 0
     )
-    strf_scratch = (16 + 24 * max_species_ions) * n_grid if max_species_ions > 0 else 0
-    # vectors (24) + q/unique/inverse (40) + radial (8) + coefficients (16) + strf
-    coeff_peak = 88 * n_grid + strf_scratch + radial_slab if groups else 16 * n_grid
+    phase_slab = (24 * ion_chunk + 32) * n_grid if ion_chunk > 0 else 0
+    # vectors (24) + q/unique/inverse/sort (56) + coefficients (16) + radial (8)
+    # + radial*strf product (16) + bounded ion-phase slab + radial transform slab.
+    coeff_peak = 120 * n_grid + phase_slab + radial_slab if groups else 16 * n_grid
     if mode == "coefficients":
         return coeff_peak
-    density_peak = coeff_peak + 24 * n_grid if groups else 8 * n_grid
+    # coefficients + ifftn complex128 work/output (32) + float64 real density (8).
+    density_peak = coeff_peak + 40 * n_grid if groups else 8 * n_grid
     if mode == "density":
         return density_peak
     if mode == "xc":
         input_and_total = (32 if spin_polarized else 16) * n_grid
-        xc_stage = (168 if spin_polarized else 88) * n_grid
+        xc_stage = (200 if spin_polarized else 112) * n_grid
         return input_and_total + max(density_peak, 8 * n_grid + xc_stage)
     if mode == "forces":
         vxc_bytes = (24 if spin_polarized else 8) * n_grid
         if not groups:
             return vxc_bytes
-        ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
-        return vxc_bytes + (184 + 16 * ion_chunk) * n_grid + radial_slab
+        # vectors (24) + q/unique (56) + fftn/vxc_conj_g (32) + vxc_vec (48)
+        # + radial (8) + species_kernel (48) + reusable phase slab (24 * ion_chunk).
+        return vxc_bytes + (264 + 24 * ion_chunk) * n_grid + radial_slab
     if mode == "stress":
         vxc_bytes = (24 if spin_polarized else 8) * n_grid
         if not groups:
             return vxc_bytes
-        return vxc_bytes + 128 * n_grid + strf_scratch + radial_slab
+        # vectors (24) + q/unique/mask (72) + fftn/vxc_hat_conj (32) + weight/rhoc/drhoc (56)
+        # + bounded ion-phase slab + radial transform slab.
+        return vxc_bytes + 184 * n_grid + phase_slab + radial_slab
     raise ValueError(f"unknown NLCC workspace mode {mode!r}")
+
+
+def _fill_nlcc_ion_phases(
+    chunk_centers: np.ndarray,
+    vectors_flat: np.ndarray,
+    phase_real: np.ndarray,
+    phase_complex: np.ndarray,
+) -> np.ndarray:
+    """Fill ``exp(-i * chunk_centers @ vectors_flat.T)`` in place using slab buffers."""
+
+    width = int(chunk_centers.shape[0])
+    real_view = phase_real[:width]
+    complex_view = phase_complex[:width]
+    np.matmul(chunk_centers, vectors_flat.T, out=real_view)
+    np.cos(real_view, out=complex_view.real)
+    np.sin(real_view, out=complex_view.imag)
+    np.negative(complex_view.imag, out=complex_view.imag)
+    return complex_view
+
+
+def _nlcc_structure_factor(
+    vectors_flat: np.ndarray,
+    species_centers: np.ndarray,
+    grid_shape: tuple[int, int, int],
+    phase_real: np.ndarray,
+    phase_complex: np.ndarray,
+) -> np.ndarray:
+    """Accumulate ``sum_I exp(-i G . R_I)`` over bounded ion slabs."""
+
+    n_grid = int(vectors_flat.shape[0])
+    strf = np.zeros(n_grid, dtype=np.complex128)
+    slab_sum = np.empty(n_grid, dtype=np.complex128)
+    chunk = int(phase_real.shape[0])
+    for start in range(0, int(species_centers.shape[0]), chunk):
+        slab = _fill_nlcc_ion_phases(
+            species_centers[start : start + chunk],
+            vectors_flat,
+            phase_real,
+            phase_complex,
+        )
+        np.sum(slab, axis=0, out=slab_sum)
+        strf += slab_sum
+    return strf.reshape(grid_shape)
 
 
 def _upf_core_charge_reciprocal_coefficients_impl(
@@ -1680,15 +1729,28 @@ def _upf_core_charge_reciprocal_coefficients_impl(
     if not groups:
         return coefficients
     vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    q_flat = np.sqrt(np.sum(vectors * vectors, axis=-1)).ravel()
+    vectors_flat = vectors.reshape(-1, 3)
+    n_grid = int(vectors_flat.shape[0])
+    q_flat = np.sqrt(np.sum(vectors_flat * vectors_flat, axis=-1))
     q_unique, inverse = np.unique(q_flat, return_inverse=True)
+    max_species_ions = max(len(indices) for _, indices, _ in groups)
+    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
+    phase_real = np.empty((ion_chunk, n_grid), dtype=np.float64)
+    phase_complex = np.empty((ion_chunk, n_grid), dtype=np.complex128)
     for core_grid, _indices, species_centers in groups:
         radial = _upf_core_charge_radial_transform(
             core_grid,
             q_unique,
             volume=basis.volume,
         )[inverse].reshape(basis.grid.shape)
-        coefficients += radial * _periodic_structure_factor(vectors, species_centers)
+        strf = _nlcc_structure_factor(
+            vectors_flat,
+            species_centers,
+            basis.grid.shape,
+            phase_real,
+            phase_complex,
+        )
+        coefficients += radial * strf
     return coefficients
 
 
@@ -1985,10 +2047,15 @@ def periodic_upf_nlcc_forces(
 
     vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
     vectors_flat = vectors.reshape(-1, 3)
-    q_flat = np.sqrt(np.sum(vectors * vectors, axis=-1)).ravel()
+    n_grid = int(vectors_flat.shape[0])
+    q_flat = np.sqrt(np.sum(vectors_flat * vectors_flat, axis=-1))
     q_unique, inverse = np.unique(q_flat, return_inverse=True)
     vxc_conj_g = np.conjugate(np.fft.fftn(vxc_avg))
-    vxc_vec = vxc_conj_g[..., None] * (1j * vectors) * float(basis.grid.dv)
+    vxc_vec = (vxc_conj_g * (1j * float(basis.grid.dv)))[..., None] * vectors
+    max_species_ions = max(len(indices) for _, indices, _ in groups)
+    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
+    phase_real = np.empty((ion_chunk, n_grid), dtype=np.float64)
+    phase_complex = np.empty((ion_chunk, n_grid), dtype=np.complex128)
 
     for core_grid, ion_indices, species_centers in groups:
         radial = _upf_core_charge_radial_transform(
@@ -1997,11 +2064,16 @@ def periodic_upf_nlcc_forces(
             volume=basis.volume,
         )[inverse].reshape(basis.grid.shape)
         species_kernel = (vxc_vec * radial[..., None]).reshape(-1, 3)
-        for start in range(0, len(ion_indices), _LOCAL_FORCE_ION_CHUNK_SIZE):
-            chunk_indices = ion_indices[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
-            chunk_centers = species_centers[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
-            phases = np.exp(-1j * (chunk_centers @ vectors_flat.T))
-            forces[chunk_indices] = np.real(phases @ species_kernel)
+        for start in range(0, len(ion_indices), ion_chunk):
+            chunk_indices = ion_indices[start : start + ion_chunk]
+            chunk_centers = species_centers[start : start + ion_chunk]
+            slab = _fill_nlcc_ion_phases(
+                chunk_centers,
+                vectors_flat,
+                phase_real,
+                phase_complex,
+            )
+            forces[chunk_indices] = np.real(slab @ species_kernel)
     return forces
 
 
@@ -2049,15 +2121,27 @@ def periodic_upf_nlcc_stress(
         return sigma
 
     vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    vectors_flat = vectors.reshape(-1, 3)
+    n_grid = int(vectors_flat.shape[0])
     q = np.sqrt(np.sum(vectors * vectors, axis=-1))
     q_unique, inverse = np.unique(q.ravel(), return_inverse=True)
     nonzero = q > 1.0e-14
     safe_q = np.where(nonzero, q, 1.0)
     vxc_hat_conj = np.conjugate(np.fft.fftn(vxc_avg)) / float(basis.grid.size)
+    max_species_ions = max(len(indices) for _, indices, _ in groups)
+    ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
+    phase_real = np.empty((ion_chunk, n_grid), dtype=np.float64)
+    phase_complex = np.empty((ion_chunk, n_grid), dtype=np.complex128)
     sigmadiag = 0.0
 
     for core_grid, _indices, species_centers in groups:
-        strf = _periodic_structure_factor(vectors, species_centers)
+        strf = _nlcc_structure_factor(
+            vectors_flat,
+            species_centers,
+            basis.grid.shape,
+            phase_real,
+            phase_complex,
+        )
         weight_g = np.real(vxc_hat_conj * strf)
         rhoc_g = _upf_core_charge_radial_transform(
             core_grid,
