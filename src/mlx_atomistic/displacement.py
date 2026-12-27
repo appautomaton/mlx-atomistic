@@ -251,6 +251,145 @@ class TracerDisplacement:
     largest_step: float
 
 
+def _molecular_weights(
+    molecule_ids: Sequence[int] | np.ndarray,
+    masses: Sequence[float] | np.ndarray,
+    n_atoms: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Map sparse labels to sorted rows and normalize masses within each row."""
+    if isinstance(molecule_ids, (np.ndarray, mx.array)):
+        labels = np.asarray(molecule_ids)
+        if labels.dtype.kind not in "iu":
+            raise TypeError("molecule_ids must contain integers")
+    else:
+        # Converting mixed signed and unsigned integers together can round them to float64.
+        labels = np.empty(n_atoms, dtype=object)
+        for i in range(n_atoms):
+            label = molecule_ids[i]
+            if isinstance(label, (bool, np.bool_)) or not isinstance(label, (int, np.integer)):
+                raise TypeError("molecule_ids must contain integers")
+            labels[i] = int(label)
+    unique, rows = np.unique(labels, return_inverse=True)
+    weights = _materialize_real_sequence(masses, name="masses")
+    if np.any(weights < 0.0):
+        raise ValueError("masses must be nonnegative")
+    # Molecules can have very different mass scales. Avoid overflowing their sums.
+    scale = np.zeros(unique.size, dtype=np.float64)
+    np.maximum.at(scale, rows, weights)
+    if np.any(scale == 0.0):
+        raise ValueError("each molecule must have positive total mass")
+    with np.errstate(under="ignore"):
+        weights /= scale[rows]
+        weights /= np.bincount(rows, weights=weights)[rows]
+    return rows, weights, unique.size
+
+
+def iter_molecular_displacements(
+    frames: Iterable[mx.array | np.ndarray],
+    *,
+    molecule_ids: Sequence[int] | np.ndarray,
+    masses: Sequence[float] | np.ndarray,
+    cell: Cell | None,
+) -> Iterator[np.ndarray]:
+    """Yield each molecule's mass-weighted displacement from the first frame.
+
+    Each atom's step is mapped to its shortest periodic image before averaging
+    within molecules. This cancels arbitrary initial images, even for a molecule
+    split across a face. A wrapped atom moving more than half a box between
+    samples can look like a shorter move in the opposite direction, even when
+    internal motion leaves its molecular center nearly still. Choose the sampling
+    interval for the fastest atom.
+
+    The CPU calculation keeps one previous frame and float64 workspace linear
+    in the atom count. It preserves drift. The outputs are continuous relative
+    displacements and cannot locate a molecule in the original cell.
+
+    Args:
+        frames: At least one array of shape ``(n_atoms, 3)``, in fixed atom order
+            and one length unit. A generator may reuse its frame buffer.
+        molecule_ids: One integer label per atom. Labels may be sparse or negative.
+        masses: One finite nonnegative mass per atom. Each molecule needs positive
+            total mass.
+        cell: Fixed periodic cell in the coordinate length unit. Pass ``None``
+            for already continuous coordinates.
+
+    Yields:
+        One independent NumPy float64 array of shape ``(n_molecules, 3)`` per
+        frame, starting at zero. Rows follow sorted unique molecule IDs. Use
+        this order for molecular charges, selections and reference masses.
+
+    Raises:
+        TypeError: If labels are not integers, masses or coordinates are not
+            real numbers, or the cell is invalid.
+        ValueError: If input is empty, shapes disagree, masses are invalid, or
+            coordinates or displacements cannot be represented safely in float64.
+        MemoryError: If the shared compute budget refuses the workspace.
+
+    Examples:
+        Pass ``cell=None`` downstream to avoid unwrapping twice. Keep the source
+        volume separately for a conductivity fit.
+
+        >>> cell = Cell.cubic(10.0)
+        >>> source_volume = float(cell.volume)
+        >>> frames = np.zeros((2, 3, 3))
+        >>> frames[:, 0, 0] = [9.75, 0.25]
+        >>> motion = iter_molecular_displacements(
+        ...     frames, molecule_ids=[7, 7, -2], masses=[1, 3, 2], cell=cell
+        ... )
+        >>> curve = collective_charge_mean_squared_displacement(
+        ...     motion, charges=[-1, 1], frame_interval=1.0, lags=[1], cell=None
+        ... )
+    """
+    if cell is not None and not isinstance(cell, Cell):
+        raise TypeError("cell must be a Cell, or None for unwrapped frames")
+    geometry = None if cell is None else _prepare_periodic_cell(cell)
+    n_atoms = _inspect_real_sequence(masses, name="masses")
+    if isinstance(molecule_ids, (str, bytes, bytearray)) or not isinstance(
+        molecule_ids, (Sequence, np.ndarray, mx.array)
+    ):
+        raise TypeError("molecule_ids must be a sequence or array of integers")
+    if isinstance(molecule_ids, (np.ndarray, mx.array)):
+        shape = molecule_ids.shape
+    else:
+        shape = (len(molecule_ids),)
+    if shape != (n_atoms,):
+        raise ValueError("molecule_ids and masses must have one entry per atom")
+
+    # Reserve rows, weights, running sum and output at one molecule per atom.
+    # The additional vectors include the coordinate copies and image scratch.
+    vectors = 3
+    if geometry is not None:
+        vectors = 5 if geometry[1] is None else 10
+    # NumPy may buffer strided or broadcast operands in 64 KiB blocks.
+    _admission.admit(additional_bytes=n_atoms * (64 + 24 * vectors) + (128 << 10))
+    previous = None
+    for number, frame in enumerate(frames):
+        if tuple(np.shape(frame)) != (n_atoms, 3):
+            raise ValueError(f"frame {number} must have shape ({n_atoms}, 3) to match masses")
+        current = _selected_coordinates(frame, None)
+        if not np.isfinite(current).all():
+            raise ValueError(f"frame {number} has a non-finite coordinate")
+        if previous is None:
+            rows, weights, count = _molecular_weights(molecule_ids, masses, n_atoms)
+            displacement = np.zeros((count, 3), dtype=np.float64)
+        else:
+            with np.errstate(over="ignore", invalid="ignore"):
+                step = current - previous
+                if geometry is not None:
+                    step = _minimum_image_f64(step, *geometry, number)
+                elif not np.isfinite(step).all():
+                    raise ValueError(f"frame {number} moved too far in float64")
+                for axis in range(3):
+                    displacement[:, axis] += np.bincount(rows, weights=weights * step[:, axis])
+                del step
+            if not np.isfinite(displacement).all():
+                raise ValueError(f"frame {number} displacement overflowed float64")
+        previous = current
+        yield displacement.copy()
+    if previous is None:
+        raise ValueError("frames must contain at least one frame")
+
+
 def tracer_mean_squared_displacement(
     frames: Iterable[mx.array | np.ndarray],
     *,
@@ -2044,6 +2183,7 @@ __all__ = [
     "collective_charge_mean_squared_displacement",
     "fit_collective_conductivity_window",
     "fit_tracer_msd_window",
+    "iter_molecular_displacements",
     "msd_log_slope",
     "multi_origin_tracer_mean_squared_displacement",
     "tracer_mean_squared_displacement",
