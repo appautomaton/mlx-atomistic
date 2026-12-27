@@ -923,10 +923,10 @@ def fit_collective_conductivity_window(
     responsible for using corresponding groups and weights in all replicas, and for
     the frame of replicas without a record.
 
-    Every replica that records its ``cell_volume`` must have the volume
-    ``volume_angstrom3``. Replicas in different cells are different systems and are
-    refused, not rescaled. Fit each volume on its own, with its own replicas. Records
-    without a volume, for example from unwrapped frames, rely on the argument alone.
+    The fit rejects a recorded ``cell_volume`` that differs from ``volume_angstrom3``.
+    It does not compare cell shape or composition, and it rescales nothing. Fit each
+    volume on its own, with its own replicas. Records without a volume, for example
+    from unwrapped frames, rely on the argument alone.
 
     The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K), a
     common fixed volume where it is not recorded, unaliased sampling, statistical
