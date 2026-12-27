@@ -516,18 +516,39 @@ def test_cli_binds_the_printed_values_to_the_output_bytes(monkeypatch, capsys):
 
 
 @pytest.mark.data
-def test_pinned_upf_builds_every_native_case():
+def test_pinned_upf_builds_every_native_case(monkeypatch):
+    from dataclasses import replace
+
     path = oncv.silicon_oncv_upf_path()
     content = path.read_bytes()
     assert sha256(content).hexdigest() == UPF_SHA256
     assert md5(content).hexdigest() == oncv.UPF_MD5
 
     pseudopotential = read_upf(path)
+    assert _pseudopotential_fingerprint(pseudopotential) == oncv.UPF_FINGERPRINT
     for case_id in oncv.CASE_IDS:
         system = oncv.silicon_oncv_system(oncv.silicon_oncv_case(case_id), pseudopotential)
         assert system.electron_count == 8
+        assert system.fingerprint == oncv.CASE_SYSTEM_FINGERPRINTS[case_id]
         text = QE.render_silicon_oncv_input(case_id, scratch=Path("/scratch"))
         assert f"pseudo_dir = '{path.parent.resolve()}'" in text
+
+    # Changing nonlocal_coupling_matrix by 1% is rejected even with the original SHA-256 string.
+    perturbed_dij = tuple(
+        tuple(1.01 * val for val in row) for row in pseudopotential.nonlocal_coupling_matrix
+    )
+    perturbed = replace(pseudopotential, nonlocal_coupling_matrix=perturbed_dij)
+    ref_sys = oncv.silicon_oncv_system(oncv.silicon_oncv_case("reference"), perturbed)
+    ref_scf = _lightweight_oncv_scf(ref_sys)
+    monkeypatch.setattr(oncv, "periodic_scf_forces", lambda _s, _r: _lightweight_force("upf"))
+    with pytest.raises(ValueError, match="pinned silicon ONCV UPF content"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=_lightweight_stress(ref_scf),
+        )
 
 
 def _synthetic_qe_output(
@@ -627,8 +648,6 @@ def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
             ),
         ),
     }
-    pseudo = _pseudopotential()
-    pseudo_fp = _pseudopotential_fingerprint(pseudo)
     qe_records: dict[str, dict] = {}
     native_records: dict[str, dict] = {}
     # Constant absolute energy zero offset cancels in relative energies.
@@ -643,17 +662,18 @@ def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
         raw_forces = np.asarray(qe_rec["forces_hartree_per_bohr"], dtype=np.float64)
         if case_id == "displaced":
             raw_forces = raw_forces + small_drift_ha_bohr
-        system = oncv.silicon_oncv_system(oncv.silicon_oncv_case(case_id), pseudo)
         native_records[case_id] = {
             "schema_version": oncv.ONCV_NATIVE_RECORD_SCHEMA,
             "target_id": oncv.TARGET_ID,
             "case_id": case_id,
-            "system_fingerprint": system.fingerprint,
-            "pseudopotential_fingerprint": pseudo_fp,
+            "system_fingerprint": oncv.CASE_SYSTEM_FINGERPRINTS[case_id],
+            "pseudopotential_fingerprint": oncv.UPF_FINGERPRINT,
             "settings": oncv.silicon_oncv_settings(),
             "pseudopotential_sha256": oncv.UPF_SHA256,
             "converged": True,
             "complete": True,
+            "scf_status": "converged",
+            "scf_functional_verified": False,
             "iterations": 8,
             "total_energy_hartree": qe_rec["total_energy_hartree"] + energy_offset_ha,
             "forces_hartree_per_bohr": raw_forces.tolist(),
@@ -673,6 +693,7 @@ def _lightweight_oncv_scf(
     cutoff_hartree: float = oncv.CUTOFF_HARTREE,
     band_count: int = oncv.OCCUPIED_BAND_COUNT,
     converged: object = True,
+    status: str = "converged",
     iterations: object = 8,
     system_fingerprint: str | None = None,
     smearing_width_hartree: float | None = None,
@@ -694,7 +715,7 @@ def _lightweight_oncv_scf(
     )
     return PeriodicSCFResult(
         converged=converged,  # type: ignore[arg-type]
-        status="converged",
+        status=status,
         iterations=iterations,  # type: ignore[arg-type]
         total_energy=-7.9,
         electron_count=float(oncv.ELECTRON_COUNT),
@@ -751,6 +772,19 @@ def test_native_case_record_verifies_system_scf_mesh_and_derivative_binding(monk
     ref_stress = _lightweight_stress(ref_scf)
 
     monkeypatch.setattr(oncv, "periodic_scf_forces", lambda _s, _r: _lightweight_force("upf"))
+    # Unpinned synthetic UPF is rejected even when given the pinned UPF SHA-256 string.
+    with pytest.raises(ValueError, match="pinned silicon ONCV UPF content"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=ref_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=ref_stress,
+        )
+
+    # Pin the synthetic fixture identity only to isolate the downstream SCF/derivative gates.
+    monkeypatch.setattr(oncv, "UPF_FINGERPRINT", _pseudopotential_fingerprint(pseudo))
+    monkeypatch.setitem(oncv.CASE_SYSTEM_FINGERPRINTS, "reference", ref_sys.fingerprint)
     record = oncv.silicon_oncv_native_case_record(
         "reference",
         system=ref_sys,
@@ -761,8 +795,10 @@ def test_native_case_record_verifies_system_scf_mesh_and_derivative_binding(monk
     assert record["system_fingerprint"] == ref_sys.fingerprint
     assert record["stress_mode"] == "symmetric"
     assert record["force_pseudopotential_format"] == "upf"
+    assert record["scf_status"] == "converged"
+    assert record["scf_functional_verified"] is False
 
-    # Mismatched geometry, grid, fingerprint, convergence, mesh, functional, and derivatives.
+    # Mismatched geometry, grid, fingerprint, status, convergence, mesh, functional, derivatives.
     with pytest.raises(ValueError, match="does not match silicon ONCV case"):
         oncv.silicon_oncv_native_case_record(
             "reference",
@@ -797,6 +833,13 @@ def test_native_case_record_verifies_system_scf_mesh_and_derivative_binding(monk
             "reference",
             system=ref_sys,
             scf_result=_lightweight_oncv_scf(ref_sys, converged="False"),
+            pseudopotential_sha256=oncv.UPF_SHA256,
+        )
+    with pytest.raises(ValueError, match="status == 'converged'"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=_lightweight_oncv_scf(ref_sys, converged=True, status="paused"),
             pseudopotential_sha256=oncv.UPF_SHA256,
         )
     with pytest.raises(ValueError, match="positive integer"):
@@ -957,7 +1000,21 @@ def test_oncv_comparison_refuses_gth_target_identity_and_integrity_mismatches():
         lambda n, _q: n["displaced"].__setitem__(
             "system_fingerprint", n["reference"]["system_fingerprint"]
         ),
-        "native_duplicate_system_fingerprint",
+        "native_system_fingerprint_mismatch:displaced",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("system_fingerprint", "0" * 64),
+        "native_system_fingerprint_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: [
+            n[cid].__setitem__("pseudopotential_fingerprint", "f" * 64) for cid in oncv.CASE_IDS
+        ],
+        "native_pseudopotential_fingerprint_mismatch:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("scf_status", "paused"),
+        "native_case_incomplete_or_unconverged:reference",
     )
     mutate_and_block(
         lambda n, _q: n["reference"].__setitem__("force_pseudopotential_format", "gth"),
