@@ -51,18 +51,30 @@ _SOC_SCRATCH_CAP_BYTES: int = 32 << 20
 _SOC_ANTISYM_TOL: float = 1e-10
 _INV_SQRT2: float = 1.0 / math.sqrt(2.0)
 
-# All-electron Koseki-Schmidt-Gordon effective nuclear charges for Z = 1..36.
-# Sources:
-#   - Koseki, Schmidt, Gordon, J. Phys. Chem. 1992, 96, 10768 (H..Ar)
-#   - Koseki, Gordon, Schmidt, Matsunaga, J. Phys. Chem. 1995, 99, 12764 (main group)
-#   - Koseki, Schmidt, Gordon, J. Phys. Chem. A 1998, 102, 10430 (Sc..Zn)
-# Row formulas reproduce screened all-electron one-electron spin-orbit couplings:
-#   - Z = 1..2:   Z_eff = Z
-#   - Z = 3..10:  Z_eff = Z * (0.40 + 0.05 * (Z - 2)) = Z * (0.30 + 0.05 * Z)
-#   - Z = 11..18: Z_eff = Z * (0.55 + 0.05 * (Z - 10))
-#   - Z = 19..20: Z_eff = Z * (0.60 + 0.05 * (Z - 18))
-#   - Z = 21..30: Z_eff = Z * (0.385 + 0.025 * (Z - 20))
-#   - Z = 31..36: Z_eff = Z * (0.60 + 0.05 * (Z - 28))
+# Effective nuclear charges for Z = 1..36 with all-electron orbital bases.
+#
+# The original tables were not accessed. They are Koseki, Schmidt, Gordon,
+# J. Phys. Chem. 1992, 96, 10768 (H..Ar), Koseki, Gordon, Schmidt, Matsunaga,
+# J. Phys. Chem. 1995, 99, 12764 (main group), and Koseki, Schmidt, Gordon,
+# J. Phys. Chem. A 1998, 102, 10430 (transition metals). The rows below were
+# compared with these secondary sources instead:
+#   [G] https://github.com/gms-bbg/test-validation/blob/4825ba71b2f559022f38d7b0f655f482b481e958/relwfn/parallel/
+#       na-soc.inp uses Na 10.04 with 6-31G. aro-soc.inp uses Ar 14.85 and
+#       O 5.60, "taken from Koseki". Both files belong to the GAMESS group.
+#   [P] https://github.com/pyscf/properties/blob/4eee5a430fb47eca5962f36fdcaf75c2b87e7ede/pyscf/prop/zfs/uhf.py#L43-L63
+#       ascribes the first three formulas to the 1992 paper and the Sc..Zn
+#       formula to the 1998 paper.
+#
+#   Z = 1..2:   Z                             [P]
+#   Z = 3..10:  Z * (0.30 + 0.05 * Z)         [P], O in [G]
+#   Z = 11..18: Z * (1.05 - 0.0125 * Z)       [P], Na and Ar in [G]
+#   Z = 21..30: Z * (0.385 + 0.025 * (Z - 20))
+#               [P]. Its use with all-electron bases is unverified.
+#   Z = 19..20: Z * (0.60 + 0.05 * (Z - 18))
+#   Z = 31..36: Z * (0.60 + 0.05 * (Z - 28))
+#               No source was found for these two rows. The abstract of the 1995
+#               paper describes effective core potential bases, whose charges
+#               do not apply to an all-electron basis.
 _KOSEKI_TABLE: dict[int, float] = {
     1: 1.00,
     2: 2.00,
@@ -74,14 +86,14 @@ _KOSEKI_TABLE: dict[int, float] = {
     8: 5.60,
     9: 6.75,
     10: 8.00,
-    11: 6.60,
-    12: 7.80,
-    13: 9.10,
-    14: 10.50,
-    15: 12.00,
+    11: 10.0375,
+    12: 10.80,
+    13: 11.5375,
+    14: 12.25,
+    15: 12.9375,
     16: 13.60,
-    17: 15.30,
-    18: 17.10,
+    17: 14.2375,
+    18: 14.85,
     19: 12.35,
     20: 14.00,
     21: 8.61,
@@ -110,9 +122,16 @@ def koseki_effective_charge(atomic_number: int) -> float:
 
     Effective nuclear charges empirically fold two-electron spin-other-orbit
     screening into the one-electron Breit-Pauli spin-orbit operator for
-    all-electron Gaussian basis sets (Koseki, Schmidt, and Gordon, J. Phys.
-    Chem. 1992, 96, 10768, J. Phys. Chem. 1995, 99, 12764, and J. Phys. Chem.
-    A 1998, 102, 10430).
+    all-electron Gaussian basis sets. Do not use them with an effective core
+    potential, which needs charges fitted to that potential.
+
+    The values for H to Ar follow the formulas that later programs ascribe to
+    Koseki, Schmidt, and Gordon, J. Phys. Chem. 1992, 96, 10768. The original
+    tables were not accessed. The values for Sc to Zn follow a formula ascribed
+    to J. Phys. Chem. A 1998, 102, 10430, and their use with all-electron bases
+    is unverified. No source was found for the values of K, Ca, and Ga to Kr.
+    Pass explicit charges to `compute_soc_1e_integrals` when these elements
+    matter. The comments above the table give the sources.
 
     Args:
         atomic_number: Positive integer nuclear charge in ``[1, 36]``.
@@ -230,7 +249,9 @@ def compute_soc_1e_integrals(
         effective_charges: Effective nuclear charge model. Use ``"koseki"``
             (default) for Koseki-Schmidt-Gordon screened charges (``Z = 1..36``),
             ``"nuclear"`` for bare nuclear charges ``Z_A``, or a custom
-            length-``n_atoms`` sequence of nonnegative effective charges.
+            length-``n_atoms`` sequence of nonnegative effective charges. The
+            values for K, Ca, and Sc to Kr are unverified. See
+            `koseki_effective_charge`.
 
     Returns:
         Contiguous float64 array of shape ``(3, n_ao, n_ao)`` in Hartree,

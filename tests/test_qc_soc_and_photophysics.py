@@ -175,6 +175,36 @@ def _slater_1e_operator_matrix(
     return mat
 
 
+def test_third_row_effective_charges_match_the_published_inputs_and_formula():
+    # The GAMESS group's inputs give rounded values. qc/soc.py pins both files.
+    assert round(koseki_effective_charge(11), 2) == 10.04
+    assert round(koseki_effective_charge(18), 2) == 14.85
+    # Si and P lie below S, Cl above. S is the element that did not change.
+    expected = {13: 11.5375, 14: 12.25, 15: 12.9375, 16: 13.60, 17: 14.2375}
+    assert {z: koseki_effective_charge(z) for z in expected} == expected
+    for z in range(11, 19):
+        assert koseki_effective_charge(z) == pytest.approx(z * (1.05 - 0.0125 * z), rel=1e-15)
+    # Neighboring rows are untouched.
+    neighbors = {8: 5.60, 10: 8.00, 19: 12.35, 20: 14.00, 21: 8.61, 31: 23.25, 32: 25.60}
+    assert {z: koseki_effective_charge(z) for z in neighbors} == neighbors
+
+
+@pytest.mark.parametrize(("symbol", "z"), [("Si", 14), ("Cl", 17)])
+def test_one_centre_coupling_is_proportional_to_the_effective_charge(symbol: str, z: int):
+    atom = MolecularSystem.from_positions([symbol], [[0.0, 0.0, 0.0]], spin=z % 2, unit="bohr")
+    basis = load_basis(atom, "sto-3g")
+    nuclear = compute_soc_1e_integrals(atom, basis, effective_charges="nuclear")
+    screened = compute_soc_1e_integrals(atom, basis)
+    assert np.max(np.abs(nuclear)) > 0.0
+    np.testing.assert_allclose(screened, (koseki_effective_charge(z) / z) * nuclear, rtol=1e-13)
+
+    # Charges chosen by the caller are used as given.
+    unit = compute_soc_1e_integrals(atom, basis, effective_charges=[1.0])
+    np.testing.assert_allclose(nuclear, z * unit, rtol=1e-13)
+    chosen = compute_soc_1e_integrals(atom, basis, effective_charges=[9.5])
+    np.testing.assert_allclose(chosen, 9.5 * unit, rtol=1e-13)
+
+
 def test_soc_1e_integrals_antisymmetry_hermiticity_and_charges():
     # Koseki table checks across Z = 1..36.
     assert len(KOSEKI_EFFECTIVE_CHARGES) == 36
