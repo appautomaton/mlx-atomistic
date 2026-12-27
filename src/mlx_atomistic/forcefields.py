@@ -520,6 +520,19 @@ class PositionalRestraintPotential:
         displacement = as_mx_array(positions) - self.reference_positions
         return displacement if cell is None else cell.minimum_image(displacement)
 
+    def _needs_another_image(self, positions: mx.array, cell: Cell) -> bool:
+        """Whether any restrained atom is not in the image nearest its reference.
+
+        Virtual sites follow the real atoms in the arrays and need no coordinates here.
+        """
+
+        count = int(positions.shape[0])
+        direct = positions - self.reference_positions[:count]
+        shift = cell.minimum_image(direct) - direct
+        # Any lattice translation is at least one smallest cell height long.
+        moved = mx.sum(shift * shift, axis=1) > (0.5 * mx.min(cell.perpendicular_heights)) ** 2
+        return bool(np.asarray(mx.any(moved & (self.mask[:count] > 0.0))))
+
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
         """Return the positional-restraint energy ``0.5 * k * sum(mask * |x - x_ref|**2)``.
 
