@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -439,3 +440,319 @@ def test_solve_mbar_preflight_admission_once_and_refuses_before_cast(
         solve_mbar(big_bcast, big_n)
     assert len(refused_bytes) == 1
     assert refused_bytes[0] >= 8 * 27 * 200_000
+
+
+def test_reporting_rejects_mixed_matrix_counts_and_protects_solver_arrays():
+    # Exact 4-sample counterexample: connected A (zeros) vs disconnected B (1000 barrier).
+    counts = np.array([2, 2], dtype=np.int64)
+    u_a = np.zeros((2, 4), dtype=np.float64)
+    u_b = np.array([[0.0, 0.0, 1000.0, 1000.0], [1000.0, 1000.0, 0.0, 0.0]], dtype=np.float64)
+    x = np.array([0.1, 0.2, 0.8, 0.9], dtype=np.float64)
+    cv_2d = np.column_stack([x - 0.5, x - 0.5])
+    obs = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    mask_a = np.array([True, True, False, False], dtype=np.bool_)
+    mask_b = ~mask_a
+
+    mbar_a = solve_mbar(u_a, counts)
+    mbar_b = solve_mbar(u_b, counts)
+    assert mbar_a.supports_estimate and mbar_a.has_problem_binding
+    assert not mbar_b.supports_estimate and mbar_b.has_problem_binding
+
+    # Solver-owned arrays are read-only while caller inputs stay writeable.
+    assert u_a.flags.writeable and counts.flags.writeable
+    for arr in (
+        mbar_a.free_energies,
+        mbar_a.covariance,
+        mbar_a.log_weights,
+        mbar_a.overlap_matrix,
+        mbar_a.overlap_eigenvalues,
+    ):
+        assert not arr.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        mbar_a.free_energies[0] = 1.0
+
+    # Baseline connected A produces 0 +/- 1 basin contrast and positive PMF uncertainty.
+    df_a, se_a = basin_free_energy_difference(
+        mbar_a, u_a, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+    )
+    assert df_a == pytest.approx(0.0, abs=1e-12)
+    assert se_a == pytest.approx(1.0, abs=1e-12)
+    pmf1_a = pmf_1d_from_mbar(x, mbar_a, u_a, counts, bins=2, range_bounds=(0.0, 1.0), kbt=1.0)
+    pmf2_a = pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, bins=2, kbt=1.0)
+    assert float(np.nanmax(pmf1_a.uncertainty)) > 0.5
+    assert float(np.nanmax(pmf2_a.uncertainty)) > 0.5
+
+    # Mixing mbar_a with disconnected u_b OR wrong counts (1, 3) is refused on all four APIs.
+    bad_counts = np.array([1, 3], dtype=np.int64)
+    for bad_u, bad_n in ((u_b, counts), (u_a, bad_counts)):
+        with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+            pmf_1d_from_mbar(x, mbar_a, bad_u, bad_n, bins=2, range_bounds=(0.0, 1.0), kbt=1.0)
+        with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+            pmf_2d_from_mbar(cv_2d, mbar_a, bad_u, bad_n, bins=2, kbt=1.0)
+        with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+            basin_free_energy_difference(
+                mbar_a, bad_u, bad_n, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+            )
+        with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+            bin_expectation_2d_from_mbar(obs, cv_2d, mbar_a, bad_u, bad_n, bins=2)
+
+    # Reordered distinct columns are also refused.
+    u_distinct = np.array([[0.0, 0.25, 0.5, 1.0], [1.0, 0.5, 0.25, 0.0]], dtype=np.float64)
+    mbar_d = solve_mbar(u_distinct, counts)
+    u_perm = u_distinct[:, [1, 0, 2, 3]]
+    with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+        basin_free_energy_difference(mbar_d, u_perm, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0)
+
+    # Valid views, equal-valued copies, float32/Fortran views, -0.0, and explicit target_u_n pass.
+    target = np.array([0.0, 0.5, 0.25, 0.75], dtype=np.float64)
+    mbar_t = solve_mbar(u_distinct, counts, target_u_n=target)
+    assert target.flags.writeable
+    base_df, base_se = basin_free_energy_difference(
+        mbar_t, u_distinct, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+    )
+    padded = np.full((2, 8), 99.0, dtype=np.float64)
+    padded[:, ::2] = u_distinct
+    noncontig = padded[:, ::2]
+    assert not noncontig.flags.c_contiguous
+    u_neg_zero = u_distinct.copy()
+    u_neg_zero[0, 0] = -0.0
+    for equivalent in (
+        u_distinct.copy(),
+        noncontig,
+        np.asfortranarray(u_distinct),
+        u_distinct.astype(np.float32),
+        u_neg_zero,
+    ):
+        df_eq, se_eq = basin_free_energy_difference(
+            mbar_t, equivalent, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+        )
+        assert df_eq == pytest.approx(base_df, abs=1e-12)
+        assert se_eq == pytest.approx(base_se, abs=1e-12)
+
+    # Shifted potential fails with old mbar and passes after re-solving with shifted target.
+    col_shift = np.array([10.0, -5.0, 20.0, 3.0], dtype=np.float64)
+    u_shifted = u_distinct + col_shift[None, :]
+    with pytest.raises(ValueError, match="do not match the solved MBARResult"):
+        basin_free_energy_difference(
+            mbar_t, u_shifted, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+        )
+    mbar_shifted = solve_mbar(u_shifted, counts, target_u_n=target + col_shift)
+    df_sh, se_sh = basin_free_energy_difference(
+        mbar_shifted, u_shifted, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+    )
+    assert df_sh == pytest.approx(base_df, abs=1e-12)
+    assert se_sh == pytest.approx(base_se, abs=1e-12)
+
+    # Manual MBARResult (unknown provenance) stays usable on connected inputs,
+    # never freezes caller's arrays, and STILL refuses a disconnected matrix.
+    caller_fe = np.array([0.0, 0.0], dtype=np.float64)
+    manual_ok = MBARResult(
+        free_energies=caller_fe,
+        covariance=mbar_a.covariance.copy(),
+        log_weights=mbar_a.log_weights.copy(),
+        overlap_matrix=mbar_a.overlap_matrix.copy(),
+        overlap_eigenvalues=mbar_a.overlap_eigenvalues.copy(),
+        max_gradient=0.0,
+        converged=True,
+        n_iterations=1,
+        n_sampled_states=2,
+    )
+    assert not manual_ok.has_problem_binding
+    assert manual_ok.problem_digest is None
+    assert caller_fe.flags.writeable
+    assert not manual_ok.free_energies.flags.writeable
+
+    df_man, se_man = basin_free_energy_difference(
+        manual_ok, u_a, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+    )
+    assert df_man == pytest.approx(0.0, abs=1e-12)
+    assert se_man == pytest.approx(1.0, abs=1e-12)
+
+    with pytest.raises(ValueError, match="disconnected"):
+        pmf_1d_from_mbar(x, manual_ok, u_b, counts, bins=2, range_bounds=(0.0, 1.0), kbt=1.0)
+    with pytest.raises(ValueError, match="disconnected"):
+        pmf_2d_from_mbar(cv_2d, manual_ok, u_b, counts, bins=2, kbt=1.0)
+    with pytest.raises(ValueError, match="disconnected"):
+        basin_free_energy_difference(manual_ok, u_b, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0)
+    with pytest.raises(ValueError, match="disconnected"):
+        bin_expectation_2d_from_mbar(obs, cv_2d, manual_ok, u_b, counts, bins=2)
+
+    # Genuine shape errors stay specific rather than reporting digest mismatch.
+    with pytest.raises(ValueError, match="mbar.log_weights must have shape"):
+        basin_free_energy_difference(
+            mbar_a,
+            np.zeros((2, 6)),
+            np.array([3, 3]),
+            mask_a=np.array([True, True, True, False, False, False]),
+            mask_b=np.array([False, False, False, True, True, True]),
+            kbt=1.0,
+        )
+
+    # Mixed-target PMF (same U, counts, and histogram, different target_u_n) is refused,
+    # while an additively shifted PMF with another valid occupied ref_bin still passes.
+    mbar_other_target = solve_mbar(
+        u_a, counts, target_u_n=np.array([0.0, 0.0, 5.0, 5.0], dtype=np.float64)
+    )
+    pmf_other_target = pmf_2d_from_mbar(
+        cv_2d, mbar_other_target, u_a, counts, kbt=1.0, bins=(2, 2)
+    )
+    with pytest.raises(ValueError, match="pmf.free_energy contrasts do not match"):
+        bin_expectation_2d_from_mbar(
+            np.zeros(4, dtype=np.float64),
+            cv_2d,
+            mbar_a,
+            u_a,
+            counts,
+            bins=(2, 2),
+            pmf=pmf_other_target,
+        )
+
+    pmf_same_target = pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, kbt=1.0, bins=(2, 2))
+    alt_ref = (1, 1) if pmf_same_target.ref_bin == (0, 0) else (0, 0)
+    pmf_shifted = replace(
+        pmf_same_target,
+        free_energy=pmf_same_target.free_energy + 17.5,
+        ref_bin=alt_ref,
+    )
+    exp_shifted = bin_expectation_2d_from_mbar(
+        np.zeros(4, dtype=np.float64),
+        cv_2d,
+        mbar_a,
+        u_a,
+        counts,
+        bins=(2, 2),
+        pmf=pmf_shifted,
+    )
+    assert exp_shifted.minus_ts is not None
+    np.testing.assert_allclose(np.diag(exp_shifted.minus_ts), [0.0, 0.0], atol=1e-12)
+
+
+def test_reporting_preflight_admission_once_denial_and_layout_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    counts = np.array([2, 2], dtype=np.int64)
+    u_a = np.zeros((2, 4), dtype=np.float64)
+    x = np.array([0.1, 0.2, 0.8, 0.9], dtype=np.float64)
+    cv_2d = np.column_stack([x - 0.5, x - 0.5])
+    obs = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    mask_a = np.array([True, True, False, False], dtype=np.bool_)
+    mask_b = ~mask_a
+    mbar_a = solve_mbar(u_a, counts)
+    pmf_ref = pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, bins=4, kbt=1.0)
+
+    admitted: list[int] = []
+    orig_admit = _admission.admit
+
+    def spy_admit(*, additional_bytes: int = 0, **kwargs):
+        admitted.append(int(additional_bytes))
+        return orig_admit(additional_bytes=additional_bytes, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", spy_admit)
+
+    # 1. Single admission per call across all four entry points, including sparse 37-bin 1D PMF.
+    pmf_1d_small = pmf_1d_from_mbar(
+        x, mbar_a, u_a, counts, bins=8, range_bounds=(0.0, 1.0), kbt=1.0
+    )
+    assert len(admitted) == 1
+    req_1d_8 = admitted.pop()
+    assert pmf_1d_small.free_energy_covariance is not None
+
+    pmf_1d_sparse = pmf_1d_from_mbar(
+        x, mbar_a, u_a, counts, bins=37, range_bounds=(0.0, 1.0), kbt=1.0
+    )
+    assert len(admitted) == 1
+    req_1d_37 = admitted.pop()
+    assert pmf_1d_sparse.free_energy_covariance is not None
+    assert pmf_1d_sparse.free_energy_covariance.shape == (37, 37)
+    # Quadratic reservation in requested 1D bins (including empty bins).
+    assert req_1d_37 - req_1d_8 >= 16 * (37 * 37 - 8 * 8)
+
+    # Heterogeneous g_k increases 1D PMF reservation while keeping one call.
+    pmf_1d_from_mbar(
+        x,
+        mbar_a,
+        u_a,
+        counts,
+        bins=8,
+        range_bounds=(0.0, 1.0),
+        kbt=1.0,
+        statistical_inefficiencies=np.array([1.0, 4.0]),
+    )
+    assert len(admitted) == 1
+    req_1d_gk = admitted.pop()
+    assert req_1d_gk > req_1d_8
+
+    # 2D PMF reserves linearly in bin count (not quadratically) and scales with windows/samples.
+    pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, bins=(4, 4), kbt=1.0)
+    assert len(admitted) == 1
+    req_2d_16 = admitted.pop()
+    pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, bins=(10, 10), kbt=1.0)
+    assert len(admitted) == 1
+    req_2d_100 = admitted.pop()
+    assert req_2d_100 > req_2d_16
+    assert (req_2d_100 - req_2d_16) < 8 * (100 * 100 - 16 * 16)
+
+    # 2D expectation admits once and accounts for optional PMF entropy arrays.
+    bin_expectation_2d_from_mbar(obs, cv_2d, mbar_a, u_a, counts, bins=4)
+    assert len(admitted) == 1
+    req_exp_no_pmf = admitted.pop()
+    bin_expectation_2d_from_mbar(obs, cv_2d, mbar_a, u_a, counts, bins=4, pmf=pmf_ref)
+    assert len(admitted) == 1
+    req_exp_pmf = admitted.pop()
+    assert req_exp_pmf > req_exp_no_pmf
+
+    # Basin difference admits once and increases with more windows and samples.
+    basin_free_energy_difference(mbar_a, u_a, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0)
+    assert len(admitted) == 1
+    req_basin_small = admitted.pop()
+
+    counts_more = np.array([4, 4, 4, 4], dtype=np.int64)
+    u_more = np.zeros((4, 16), dtype=np.float64)
+    mbar_more = solve_mbar(u_more, counts_more)
+    admitted.clear()
+    mask_m_a = np.arange(16) < 8
+    basin_free_energy_difference(
+        mbar_more,
+        u_more,
+        counts_more,
+        mask_a=mask_m_a,
+        mask_b=~mask_m_a,
+        kbt=1.0,
+        statistical_inefficiencies=np.array([1.0, 2.0, 3.0, 4.0]),
+    )
+    assert len(admitted) == 1
+    assert admitted.pop() > req_basin_small
+
+    # 2. Denial sentinel stops all four operations BEFORE float32 cast or bin allocation.
+    refused: list[int] = []
+
+    def refuse_admit(*, additional_bytes: int = 0, **kwargs):
+        refused.append(int(additional_bytes))
+        raise MemoryError("reporting budget exceeded")
+
+    monkeypatch.setattr(_admission, "admit", refuse_admit)
+
+    u_f32_nan = np.zeros((2, 4), dtype=np.float32)
+    u_f32_nan[0, 0] = np.nan  # Would raise ValueError if scanned/cast before admission.
+    with pytest.raises(MemoryError, match="reporting budget exceeded"):
+        pmf_1d_from_mbar(
+            x.astype(np.float32),
+            mbar_a,
+            u_f32_nan,
+            counts,
+            bins=37,
+            range_bounds=(0.0, 1.0),
+            kbt=1.0,
+        )
+    with pytest.raises(MemoryError, match="reporting budget exceeded"):
+        pmf_2d_from_mbar(cv_2d.astype(np.float32), mbar_a, u_f32_nan, counts, bins=6, kbt=1.0)
+    with pytest.raises(MemoryError, match="reporting budget exceeded"):
+        basin_free_energy_difference(
+            mbar_a, u_f32_nan, counts, mask_a=mask_a, mask_b=mask_b, kbt=1.0
+        )
+    with pytest.raises(MemoryError, match="reporting budget exceeded"):
+        bin_expectation_2d_from_mbar(
+            obs.astype(np.float32), cv_2d.astype(np.float32), mbar_a, u_f32_nan, counts, bins=6
+        )
+    assert len(refused) == 4
+    assert refused[0] >= 16 * 37 * 37

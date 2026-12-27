@@ -10,16 +10,22 @@ from typing import Any
 import numpy as np
 from scipy.special import logsumexp
 
+from mlx_atomistic import _admission
+from mlx_atomistic.enhanced_sampling._mbar_helpers import (
+    _basin_diff_workspace_bytes,
+    _bin_expectation_2d_workspace_bytes,
+    _inspect_real_array,
+    _is_heterogeneous_g_k,
+    _woodbury_identified_spectral_factor,
+)
 from mlx_atomistic.enhanced_sampling.cv import wrap_periodic_angle
 from mlx_atomistic.enhanced_sampling.mbar import (
     MBARResult,
     PMF2DResult,
     _bin_axis,
-    _normalize_statistical_inefficiencies,
+    _finalize_mbar_reporting_problem,
+    _inspect_mbar_reporting_problem,
     _require_identified_mbar,
-    _validate_mbar_inputs,
-    _weights_from_free_energies,
-    _woodbury_spectral_factor,
 )
 from mlx_atomistic.enhanced_sampling.metadynamics import (
     MetadynamicsResult,
@@ -140,39 +146,6 @@ def _validate_ranges(
             raise ValueError(msg)
         parsed.append((lo, hi))
     return tuple(parsed)
-
-
-def _validate_mbar_problem(
-    mbar: MBARResult,
-    u_kn: object,
-    n_k: object,
-    statistical_inefficiencies: float | np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    if not isinstance(mbar, MBARResult):
-        msg = "mbar must be an MBARResult instance"
-        raise TypeError(msg)
-    u_checked = _as_finite_float64_array(u_kn, name="u_kn")
-    u, counts_k = _validate_mbar_inputs(u_checked, n_k)
-    k_states, n_total = u.shape
-
-    log_w = _as_finite_float64_array(mbar.log_weights, name="mbar.log_weights")
-    if log_w.shape != (n_total,):
-        msg = f"mbar.log_weights must have shape ({n_total},), got {log_w.shape}"
-        raise ValueError(msg)
-    free_energies = _as_finite_float64_array(mbar.free_energies, name="mbar.free_energies")
-    if free_energies.shape != (k_states,):
-        msg = f"mbar.free_energies must have shape ({k_states},), got {free_energies.shape}"
-        raise ValueError(msg)
-    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
-
-    g_k: np.ndarray | None = None
-    if statistical_inefficiencies is not None:
-        g_checked = _as_finite_float64_array(
-            statistical_inefficiencies,
-            name="statistical_inefficiencies",
-        )
-        g_k = _normalize_statistical_inefficiencies(g_checked, k_states)
-    return u, counts_k, log_w, free_energies, g_k
 
 
 def _apply_g_k_sandwich(
@@ -365,10 +338,12 @@ def bin_expectation_2d_from_mbar(
     anchored at ``pmf.ref_bin`` so that ``minus_ts[ref_bin] == 0.0`` and the
     result is invariant to additive shifts in ``observable``. Its correlated
     1-sigma uncertainty ``minus_ts_uncertainty`` accounts for the exact MBAR
-    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``. Refuses
-    unconverged solves or disconnected sampled overlap graphs under the shared
-    Woodbury null cutoff. Passing that check cannot prove physical sampling
-    convergence.
+    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``. For
+    solver-produced results, ``u_kn`` and ``n_k`` must match the solved
+    problem. Re-solve with ``solve_mbar(u_kn, n_k, target_u_n=...)`` when using
+    shifted potentials or a different target. Refuses unconverged solves or
+    disconnected sampled overlap graphs under the shared Woodbury null cutoff.
+    Passing that check cannot prove physical sampling convergence.
 
     Args:
         observable: Per-frame scalar observable ``A_n`` of shape ``(N,)``,
@@ -394,29 +369,75 @@ def bin_expectation_2d_from_mbar(
     Raises:
         TypeError: If ``mbar`` or ``pmf`` has the wrong type.
         ValueError: If inputs contain booleans, non-finite values, mismatched
-            shapes, invalid ranges, empty histograms, or incompatible ``pmf``.
+            shapes or solved potentials, invalid ranges, empty histograms, or
+            incompatible ``pmf``.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget.
     """
 
-    u, counts_k, log_w, free_energies, g_k = _validate_mbar_problem(
+    raw_u, counts_k, u_cast_bytes, g_k, raw_lw, raw_fe = _inspect_mbar_reporting_problem(
         mbar,
         u_kn,
         n_k,
         statistical_inefficiencies,
     )
-    _, n_total = u.shape
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
 
-    obs = _as_finite_float64_array(observable, name="observable")
-    if obs.shape != (n_total,):
-        msg = f"observable must have shape ({n_total},), got {obs.shape}"
+    raw_obs, obs_cast_bytes = _inspect_real_array(observable, name="observable")
+    if raw_obs.shape != (n_total,):
+        msg = f"observable must have shape ({n_total},), got {raw_obs.shape}"
         raise ValueError(msg)
 
-    samples = _as_finite_float64_array(cv_samples, name="cv_samples")
-    if samples.shape != (n_total, 2):
-        msg = f"cv_samples must have shape ({n_total}, 2), got {samples.shape}"
+    raw_samples, cv_cast_bytes = _inspect_real_array(cv_samples, name="cv_samples")
+    if raw_samples.shape != (n_total, 2):
+        msg = f"cv_samples must have shape ({n_total}, 2), got {raw_samples.shape}"
         raise ValueError(msg)
 
     n_x, n_y = _validate_bins_2d(bins)
     (x_lo, x_hi), (y_lo, y_hi) = _validate_ranges(ranges, expected_dim=2, name="ranges")
+    if pmf is not None:
+        if not isinstance(pmf, PMF2DResult):
+            msg = "pmf must be a PMF2DResult instance"
+            raise TypeError(msg)
+        _validate_positive_scalar(pmf.kbt, name="pmf.kbt")
+
+    k_sampled = int(np.count_nonzero(counts_k > 0))
+    _require_identified_mbar(mbar, n_sampled=k_sampled)
+    _admission.admit(
+        additional_bytes=_bin_expectation_2d_workspace_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            n_x=n_x,
+            n_y=n_y,
+            u_cast_bytes=u_cast_bytes,
+            cv_cast_bytes=cv_cast_bytes,
+            obs_cast_bytes=obs_cast_bytes,
+            has_pmf=pmf is not None,
+            heterogeneous_g_k=_is_heterogeneous_g_k(g_k, counts_k),
+        )
+    )
+
+    u, log_w, free_energies = _finalize_mbar_reporting_problem(
+        mbar, raw_u, counts_k, raw_lw, raw_fe
+    )
+    del raw_u, raw_lw, raw_fe
+
+    obs = raw_obs if raw_obs.dtype == np.float64 else np.asarray(raw_obs, dtype=np.float64)
+    del raw_obs
+    if not np.all(np.isfinite(obs)):
+        msg = "observable must contain only finite values"
+        raise ValueError(msg)
+
+    samples = (
+        raw_samples
+        if raw_samples.dtype == np.float64
+        else np.asarray(raw_samples, dtype=np.float64)
+    )
+    del raw_samples
+    if not np.all(np.isfinite(samples)):
+        msg = "cv_samples must contain only finite values"
+        raise ValueError(msg)
 
     edges_x, idx_x = _bin_axis(samples[:, 0], x_lo, x_hi, n_x)
     edges_y, idx_y = _bin_axis(samples[:, 1], y_lo, y_hi, n_y)
@@ -467,30 +488,40 @@ def bin_expectation_2d_from_mbar(
         mean_flat[b_idx] = float(np.dot(w_norm, obs[s_idx]))
         neff_flat[b_idx] = 1.0 / float(np.dot(w_norm, w_norm))
 
-    sampled_mask = counts_k > 0
-    n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
+    pmf_contrast: np.ndarray | None = None
+    ref_flat = -1
+    if pmf_fe is not None and ref_bin is not None:
+        r0, r1 = ref_bin
+        ref_flat = r0 * n_y + r1
+        pmf_fe_flat = pmf_fe.ravel()
+        pmf_contrast = pmf_fe_flat[occupied] - pmf_fe_flat[ref_flat]
+        expected_contrast = -kbt_val * (bin_log_z[occupied] - bin_log_z[ref_flat])
+        if not np.allclose(
+            pmf_contrast,
+            expected_contrast,
+            rtol=1e-9,
+            atol=1e-9 * max(1.0, kbt_val),
+        ):
+            msg = (
+                "pmf.free_energy contrasts do not match mbar.log_weights on occupied bins. "
+                "Compute pmf with the same MBARResult target distribution"
+            )
+            raise ValueError(msg)
+
+    q_mat, eigvecs, alpha = _woodbury_identified_spectral_factor(free_energies, u, counts_k)
 
     var_mean_flat = np.full(n_bins, np.nan, dtype=np.float64)
     minus_ts_flat: np.ndarray | None = None
     var_ts_flat: np.ndarray | None = None
-    ref_flat = -1
     ref_samples = np.empty((0,), dtype=np.int64)
     v_ref_ts = np.empty((0,), dtype=np.float64)
     sum_v2_ref_ts = 0.0
     z_ref_ts = np.empty((0,), dtype=np.float64)
 
-    if pmf_fe is not None and ref_bin is not None:
-        r0, r1 = ref_bin
-        ref_flat = r0 * n_y + r1
+    if pmf_contrast is not None:
         minus_ts_flat = np.full(n_bins, np.nan, dtype=np.float64)
         var_ts_flat = np.full(n_bins, np.nan, dtype=np.float64)
-        pmf_fe_flat = pmf_fe.ravel()
-        minus_ts_flat[occupied] = (
-            (pmf_fe_flat[occupied] - pmf_fe_flat[ref_flat])
-            - (mean_flat[occupied] - mean_flat[ref_flat])
-        )
+        minus_ts_flat[occupied] = pmf_contrast - (mean_flat[occupied] - mean_flat[ref_flat])
         minus_ts_flat[ref_flat] = 0.0
         var_ts_flat[ref_flat] = 0.0
 
@@ -585,9 +616,11 @@ def basin_free_energy_difference(
     ``mbar.log_weights`` (for the target distribution configured in
     `solve_mbar`, zero reduced potential by default or an explicit
     ``target_u_n``) and computes its exact correlated Woodbury 1-sigma standard
-    error. Refuses unconverged solves or disconnected sampled overlap graphs
-    under the shared Woodbury null cutoff. Passing that check cannot prove
-    physical sampling convergence.
+    error. For solver-produced results, ``u_kn`` and ``n_k`` must match the
+    solved problem. Re-solve with ``solve_mbar(u_kn, n_k, target_u_n=...)``
+    when using shifted potentials or a different target. Refuses unconverged
+    solves or disconnected sampled overlap graphs under the shared Woodbury
+    null cutoff. Passing that check cannot prove physical sampling convergence.
 
     Args:
         mbar: Converged ``MBARResult`` matching ``u_kn`` and ``n_k``.
@@ -606,20 +639,45 @@ def basin_free_energy_difference(
     Raises:
         TypeError: If ``mbar`` is not an ``MBARResult``.
         ValueError: If masks are empty, non-boolean, wrong shape, or if inputs
-            contain non-finite or out-of-range values.
+            contain non-finite, mismatched solved potentials or counts, or
+            out-of-range values.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget.
     """
 
-    u, counts_k, log_w, free_energies, g_k = _validate_mbar_problem(
+    raw_u, counts_k, u_cast_bytes, g_k, raw_lw, raw_fe = _inspect_mbar_reporting_problem(
         mbar,
         u_kn,
         n_k,
         statistical_inefficiencies,
     )
-    _, n_total = u.shape
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
     kbt_val = _validate_positive_scalar(kbt, name="kbt")
 
     arr_a = _validate_bool_mask(mask_a, length=n_total, name="mask_a")
     arr_b = _validate_bool_mask(mask_b, length=n_total, name="mask_b")
+    mask_cast_bytes = (
+        (0 if isinstance(mask_a, np.ndarray) and mask_a.dtype == np.bool_ else n_total)
+        + (0 if isinstance(mask_b, np.ndarray) and mask_b.dtype == np.bool_ else n_total)
+    )
+    k_sampled = int(np.count_nonzero(counts_k > 0))
+    _require_identified_mbar(mbar, n_sampled=k_sampled)
+    _admission.admit(
+        additional_bytes=_basin_diff_workspace_bytes(
+            k_states=k_states,
+            k_sampled=k_sampled,
+            n_total=n_total,
+            u_cast_bytes=u_cast_bytes,
+            mask_cast_bytes=mask_cast_bytes,
+            heterogeneous_g_k=_is_heterogeneous_g_k(g_k, counts_k),
+        )
+    )
+
+    u, log_w, free_energies = _finalize_mbar_reporting_problem(
+        mbar, raw_u, counts_k, raw_lw, raw_fe
+    )
+    del raw_u, raw_lw, raw_fe
+
     if not np.any(arr_a):
         msg = "mask_a must select at least one sample"
         raise ValueError(msg)
@@ -640,10 +698,7 @@ def basin_free_energy_difference(
     w_b[arr_b] = np.exp(log_w[arr_b] - log_p_b)
     diff = w_b - w_a
 
-    sampled_mask = counts_k > 0
-    n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
+    q_mat, eigvecs, alpha = _woodbury_identified_spectral_factor(free_energies, u, counts_k)
 
     sum_diff2 = float(np.dot(diff, diff))
     z_diff = (diff @ q_mat) @ eigvecs
