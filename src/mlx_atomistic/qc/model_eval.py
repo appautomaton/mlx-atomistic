@@ -6,6 +6,7 @@ import math
 import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain, repeat
 from typing import Literal
 
 import numpy as np
@@ -418,11 +419,11 @@ class WeightedBlockStats:
     Args:
         mean: Exact sampling-weighted mean across all observations.
         block_variance: Unbiased reliability-weighted variance across block
-            means, or ``None`` when fewer than two blocks carry resolvable weight.
+            means, or ``None`` for a single block.
         standard_error: Weighted block standard error of the grand mean, or
-            ``None`` when fewer than two blocks carry resolvable weight. Check
-            ``effective_blocks`` before relying on it, because one dominant block
-            leaves too little information for a meaningful error estimate.
+            ``None`` for a single block. Check ``effective_blocks`` before relying
+            on it, because one dominant block leaves too little information for a
+            meaningful error estimate.
         n_observations: Number of input observations.
         n_blocks: Number of contiguous blocks formed.
         effective_blocks: Kish effective block count ``(sum W_b)^2 / sum W_b^2``.
@@ -439,9 +440,25 @@ class WeightedBlockStats:
 
 
 def _series_length(value: object) -> int:
-    """Return the length of a one-dimensional input without converting it, otherwise 0."""
-    shape = value.shape if hasattr(value, "shape") else (len(value),)
-    return int(shape[0]) if len(shape) == 1 else 0
+    """Return the length of a one-dimensional series without converting it, otherwise 0."""
+    if hasattr(value, "shape"):
+        return int(value.shape[0]) if len(value.shape) == 1 else 0
+    # NumPy would turn a sequence of arrays into one array with more dimensions.
+    if hasattr(value, "__len__") and all(
+        isinstance(item, (int, float)) or getattr(item, "shape", None) == () for item in value
+    ):
+        return len(value)
+    return 0
+
+
+def _weighted_mean(weights: np.ndarray, values: np.ndarray, total: float) -> tuple[float, float]:
+    """Return a mean in two parts, its float64 value and the rest that rounding left."""
+    # sumprod forms the products and their sum in extended precision.
+    mean = math.sumprod(weights.data, values.data) / total
+    rest = math.sumprod(
+        chain(weights.data, weights.data), chain(values.data, repeat(-mean, len(values)))
+    )
+    return mean, rest / total
 
 
 def compute_weighted_block_stats(
@@ -476,7 +493,8 @@ def compute_weighted_block_stats(
 
     Raises:
         ValueError: If inputs are empty, mismatched, nonfinite, or have
-            nonpositive weights or block size, or if a result exceeds float64.
+            nonpositive weights or block size, if the share of a block in the
+            total weight is too small for float64, or if a result is too large.
         MemoryError: If the shared memory budget refuses the workspace.
     """
     bsize = _require_strict_int(block_size, "block_size")
@@ -484,19 +502,14 @@ def compute_weighted_block_stats(
         msg = f"block_size must be >= 1, got {bsize}"
         raise ValueError(msg)
 
-    # Only the conversion tells the size of an object without a length.
-    values, weights = (
-        item if hasattr(item, "__len__") else _as_cpu_f64_array(item, name)
-        for item, name in ((values, "values"), (weights, "weights"))
-    )
     shape_msg = "values and weights must be non-empty 1D arrays of identical length"
     n_obs = _series_length(values)
     if n_obs == 0 or _series_length(weights) != n_obs:
         raise ValueError(shape_msg)
     bsize = min(bsize, n_obs)
     n_blocks = -(-n_obs // bsize)
-    # Both inputs, their conversion and the expanded block values, then the block arrays.
-    _admission.ensure_workspace(48 * n_obs + 64 * n_blocks + 65_536)
+    # Both inputs with the conversion of the second, then the block arrays.
+    _admission.ensure_workspace(32 * n_obs + 72 * n_blocks + 65_536)
 
     vals = _as_cpu_f64_array(values, "values", readonly=False)
     wts = _as_cpu_f64_array(weights, "weights", readonly=False)
@@ -506,64 +519,50 @@ def compute_weighted_block_stats(
         msg = "weights must be strictly positive"
         raise ValueError(msg)
 
-    starts = np.arange(0, n_obs, bsize)
-    lengths = np.full(n_blocks, bsize)
-    lengths[-1] = n_obs - starts[-1]
-    with np.errstate(over="ignore"):
-        shares = np.add.reduceat(wts, starts)
-    try:
-        total_weight = math.fsum(shares.data)
-    except OverflowError:
-        total_weight = math.inf
-    if not math.isfinite(total_weight):
+    # Powers of two bring both below 2 without rounding, so that no sum overflows.
+    largest = max(float(np.max(vals)), -float(np.min(vals))), float(np.max(wts))
+    exponents = [math.frexp(value)[1] - 1 for value in largest]
+    unit, weight_unit = (math.ldexp(1.0, exponent) for exponent in exponents)
+    for array, exponent in zip((vals, wts), exponents, strict=True):
+        np.ldexp(array, -exponent, out=array)
+    total = math.fsum(wts.data)
+    if not math.isfinite(total * weight_unit):
         msg = "total weight must be finite and positive"
         raise ValueError(msg)
-    shares /= total_weight
+    mean = sum(_weighted_mean(wts, vals, total)) * unit
 
-    # A power of two brings the values below 2 without rounding, so no difference overflows.
-    exponent = math.frexp(max(float(np.max(vals)), -float(np.min(vals))))[1] - 1
-    unit = math.ldexp(1.0, exponent)
-    np.ldexp(vals, -exponent, out=vals)
-    # The mean of a block is its heaviest observation plus the mean difference from it. The two
-    # parts stay separate, because their sum would round at the size of the values.
-    wts /= np.repeat(np.maximum.reduceat(wts, starts), lengths)
-    heaviest = np.flatnonzero(wts == 1.0)
-    origins = vals[heaviest[np.searchsorted(heaviest, starts)]]
-    del heaviest
-    vals -= np.repeat(origins, lengths)
-    vals *= wts
-    offsets = np.add.reduceat(vals, starts) / np.add.reduceat(wts, starts)
-    del vals, wts
-
-    # Block means relative to the block with the largest weight, each rounded once.
-    top = int(np.argmax(shares))
-    origin, offset = float(origins[top]), float(offsets[top])
-    relative = np.fromiter(
-        (
-            math.fsum((first, second, -origin, -offset))
-            for first, second in zip(origins.data, offsets.data, strict=True)
-        ),
-        dtype=np.float64,
-        count=n_blocks,
-    )
-    mean_shift = math.fsum((shares * relative).data)
-    mean = math.fsum((origin, offset, mean_shift)) * unit
-    if not math.isfinite(mean):
-        msg = "weighted grand mean overflowed float64"
-        raise ValueError(msg)
-
+    shares, means, rests = (np.empty(n_blocks) for _ in range(3))
+    for block, start in enumerate(range(0, n_obs, bsize)):
+        part = slice(start, start + bsize)
+        weight = math.fsum(wts[part].data)
+        if weight < np.finfo(np.float64).tiny * total:
+            msg = f"the share of block {block} in the total weight is too small for float64"
+            raise ValueError(msg)
+        shares[block] = weight / total
+        means[block], rests[block] = _weighted_mean(wts[part], vals[part], weight)
     sum_p2 = math.fsum((shares * shares).data)
-    # 1 - sum(p_b^2) without the cancellation that one dominant block would cause.
-    others = shares.copy()
-    others[top] = 0.0
-    denom = math.fsum((others * (1.0 + float(shares[top]) - others)).data)
+
     block_var: float | None = None
     standard_error: float | None = None
-    if denom > 0.0:
-        relative -= mean_shift
-        scaled_var = math.fsum((shares * relative * relative).data) / denom
-        block_var = scaled_var * unit * unit
-        standard_error = math.sqrt(scaled_var * sum_p2) * unit
+    if n_blocks > 1:
+        # Differences from the heaviest block, each rounded once and then scaled to at most 1.
+        top = int(np.argmax(shares))
+        origin = -float(means[top]), -float(rests[top])
+        pairs = zip(means.data, rests.data, strict=True)
+        relative = np.fromiter((math.fsum((*pair, *origin)) for pair in pairs), float, n_blocks)
+        width = float(np.max(np.abs(relative))) or 1.0
+        relative /= width
+        relative -= math.fsum((shares * relative).data)
+        # 1 - sum(p_b^2) without the cancellation that one dominant block would cause. Both
+        # sums are divided by the second largest share, because their terms could underflow.
+        others = shares.copy()
+        others[top] = 0.0
+        second = float(np.max(others))
+        denom = math.fsum((others / second * (1.0 + float(shares[top]) - others)).data)
+        variance = math.fsum((shares / second * relative * relative).data) / denom
+        width *= unit
+        block_var = variance * width * width
+        standard_error = math.sqrt(variance * sum_p2) * width
         if not math.isfinite(block_var):
             msg = "weighted block variance overflowed float64"
             raise ValueError(msg)
@@ -574,7 +573,7 @@ def compute_weighted_block_stats(
         n_observations=n_obs,
         n_blocks=n_blocks,
         effective_blocks=1.0 / sum_p2,
-        total_weight=total_weight,
+        total_weight=total * weight_unit,
     )
 
 

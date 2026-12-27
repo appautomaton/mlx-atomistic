@@ -1135,12 +1135,31 @@ def test_block_statistics_agree_with_exact_fractions(values, weights, block_size
     assert stats.standard_error == pytest.approx(error, rel=1e-13, abs=0.0)
 
 
-def test_block_statistics_keep_small_blocks_next_to_large_values():
-    # The first block cancels, so its size must not reach the second one.
-    values, weights = [1.0e16, -1.0e16, 0.0, 1.0], [1.0] * 4
-    stats = compute_weighted_block_stats(values, weights, block_size=2)
-    assert (stats.mean, stats.block_variance, stats.standard_error) == (0.25, 0.125, 0.25)
+@pytest.mark.parametrize("weights", [[1.0] * 6, [0.3, 0.2, 0.3, 0.7, 0.1, 0.4]])
+def test_large_values_that_cancel_leave_the_small_ones(weights):
+    values = [1.0e12, 1.0e-3, -1.0e12, 0.0, 2.0e-3, 0.0]
+    whole = compute_weighted_block_stats(values[:3], weights[:3], block_size=3)
+    assert whole.mean == pytest.approx(1.0e-3 * weights[1] / sum(weights[:3]), rel=1e-14, abs=0.0)
+    stats = compute_weighted_block_stats(values, weights, block_size=3)
+    expected = _exact_block_stats(values, weights, 3)
+    for found, exact in zip(
+        (stats.mean, stats.block_variance, stats.standard_error), expected, strict=True
+    ):
+        assert found == pytest.approx(exact, rel=1e-13, abs=0.0)
 
+
+def test_weights_beyond_the_range_of_float64_are_refused_and_small_ones_kept():
+    with pytest.raises(ValueError, match="share of block 1 in the total weight is too small"):
+        compute_weighted_block_stats([0.0, 1.0], [1.0e280, 1.0e-58])
+    # Within one block such a weight has no effect on the mean.
+    assert compute_weighted_block_stats([2.0, 1.0], [1.0e280, 1.0e-58], block_size=2).mean == 2.0
+    # The products of a small share and a small squared difference would underflow.
+    for offset in (0.0, 2.0**52):
+        stats = compute_weighted_block_stats([offset, offset + 1.0], [1.0, 1.0e-300])
+        assert stats.block_variance == pytest.approx(0.5, rel=1e-14)
+
+
+def test_constant_values_and_single_blocks_are_exact_far_from_zero():
     for block_size in (1, 2, 3):
         flat = compute_weighted_block_stats(
             [2.0**52 + 1.0] * 5, [0.4, 0.2, 0.3, 0.1, 0.5], block_size=block_size
@@ -1167,6 +1186,12 @@ def test_block_statistics_accept_views_and_device_arrays_without_changing_them()
     before = values.copy(), weights.copy()
     expected = compute_weighted_block_stats(values[::2].tolist(), weights.tolist(), block_size=2)
     proxies = _CountingArrayProxy(values[::2]), _CountingArrayProxy(weights)
+    # Without a length the size is known only after the conversion.
+    with pytest.raises(ValueError, match="1D arrays"):
+        compute_weighted_block_stats(*proxies, block_size=2)
+    assert [proxy.array_calls for proxy in proxies] == [0, 0]
+    for proxy in proxies:
+        proxy.shape = (5,)
     for inputs in (
         (values[::2], weights),
         (values.astype(np.float64)[::2], weights.astype(np.float64)),
@@ -1177,9 +1202,18 @@ def test_block_statistics_accept_views_and_device_arrays_without_changing_them()
     assert [proxy.array_calls for proxy in proxies] == [1, 1]
     np.testing.assert_array_equal(values, before[0])
     np.testing.assert_array_equal(weights, before[1])
-    for wrong in (values.reshape(3, 3), [[1.0], [2.0]], 1.0, None, "ab"):
-        with pytest.raises(ValueError):
-            compute_weighted_block_stats(wrong, wrong)
+
+
+@pytest.mark.parametrize(
+    "wrong", [np.ones((3, 3)), [np.ones(3)] * 3, [[1.0], [2.0]], [None, 1.0], 1.0, None, "ab"]
+)
+def test_input_that_is_no_series_is_refused_before_a_conversion(monkeypatch, wrong):
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("requested memory"))
+    monkeypatch.setattr(model_eval, "_as_cpu_f64_array", lambda *_, **__: pytest.fail("converted"))
+    right = [1.0] * (len(wrong) if hasattr(wrong, "__len__") else 1)
+    for inputs in ((wrong, right), (right, wrong)):
+        with pytest.raises(ValueError, match="1D arrays"):
+            compute_weighted_block_stats(*inputs)
 
 
 def test_block_statistics_request_memory_once_and_first(monkeypatch):
