@@ -69,8 +69,11 @@ to request a fresh orbital Hessian analysis. This takes extra work. Read
 `channels` for the perturbations tested and `stability_check` to distinguish
 the short ROHF screen from Davidson. `"no_instability_found"` applies only
 to those rotations. It cannot establish the lowest energy across electronic
-states. A polarizable RHF calculation needs the induced-dipole response,
-which the ordinary RHF stability operator does not provide.
+states. `summarize_scf` does not test a polarizable RHF calculation. Pass its
+complete result to
+[`qc.analyze_rhf_stability`](../src/mlx_atomistic/qc/stability.py) with integrals
+that include the permanent charges. The induced dipoles then relax at every
+rotation. This needs float64 and the direct dipole solver.
 
 A Kohn–Sham state also needs its molecule and basis, because the search
 integrates the exchange-correlation response on the SCF grid. Call

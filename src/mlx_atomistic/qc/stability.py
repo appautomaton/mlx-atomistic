@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 import numpy as np
 import scipy.linalg
@@ -21,10 +21,18 @@ from mlx_atomistic.qc._rohf_newton import (
 )
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.excited import davidson_eigensolver
-from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_f64_contiguous
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _scf_eri_precision,
+)
 from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.rohf import ROHFResult
 from mlx_atomistic.qc.uhf import UHFResult
+
+if TYPE_CHECKING:
+    # Optional at run time. Only the coupled branches below load it.
+    from mlx_atomistic.qc.polarizable_embedding import PolarizableRHFResult
 
 StabilityReferenceKind = Literal["rhf", "rohf", "uhf", "rks", "uks"]
 StabilityChannel = Literal[
@@ -372,7 +380,9 @@ def _build_spin_mo_blocks(
 
 
 def _admit_stability_mo_blocks(
-    b_tensor: np.ndarray, channels: tuple[tuple[int, int], ...]
+    b_tensor: np.ndarray,
+    channels: tuple[tuple[int, int], ...],
+    coupled: PolarizableRHFResult | None = None,
 ) -> None:
     n_aux, n_ao, _ = b_tensor.shape
     active = tuple((occ, virt) for occ, virt in channels if occ and virt)
@@ -380,6 +390,15 @@ def _admit_stability_mo_blocks(
     # At most one transform chunk, including its output before the copy into
     # the persistent block. The Hessian action streams comparable RI slabs.
     scratch = 2 * min(n_aux * half_row_bytes, max(half_row_bytes, _STABILITY_CHUNK_BYTES))
+    if coupled is not None:
+        from mlx_atomistic.qc.polarizable_embedding import _dipole_response_bytes
+
+        # The response factor stays. Its setup ends before the first transform chunk.
+        ((occ, virt),) = active
+        field = coupled.polarizable_field
+        n_pol = field.n_polarizable
+        setup = _dipole_response_bytes(field.n_sites, n_pol, "cpu") + 48 * virt * (n_ao + occ)
+        scratch = 24 * n_pol * occ * virt + max(scratch, setup)
     _memory.admit_mo_blocks(
         active, exchange_aux=n_aux, transition_aux=n_aux, extra_bytes=scratch
     )
@@ -453,6 +472,7 @@ def _make_rhf_channel_operator(
     j_diag: np.ndarray,
     k1_diag: np.ndarray,
     channel: RHFStabilityChannel,
+    response: np.ndarray | None = None,
 ) -> tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]:
     n_aux, n_occ, n_virt = b_ov.shape
     n_dim = n_occ * n_virt
@@ -463,6 +483,9 @@ def _make_rhf_channel_operator(
         # ((A + B) x)_{ia} = (eps_a - eps_i) x_{ia} + 4 (ia|jb) x_{jb}
         #                    - (ij|ab) x_{jb} - (ib|aj) x_{jb}
         diag = np.ascontiguousarray((delta_eps + 3.0 * j_diag - k1_diag).ravel(), dtype=np.float64)
+        if response is not None:
+            # The dipoles follow the total density and add -4 W^T W.
+            diag -= 4.0 * np.einsum("ki,ki->i", response, response)
 
         def matvec(vec: np.ndarray) -> np.ndarray:
             x_flat = _as_real_f64_contiguous(vec, "vec")
@@ -474,11 +497,13 @@ def _make_rhf_channel_operator(
             j_term = (v_aux @ bov_flat).reshape(n_occ, n_virt)
             k_sum = _exchange_contractions_chunked(b_oo, b_ov, b_vv, x_ov)
             out = delta_eps * x_ov + 4.0 * j_term - k_sum
+            if response is not None:
+                out -= 4.0 * ((response @ x_flat) @ response).reshape(n_occ, n_virt)
             return np.ascontiguousarray(out.ravel(), dtype=np.float64)
 
         return matvec, diag
 
-    # rhf_to_uhf_triplet:
+    # rhf_to_uhf_triplet, where the total density has no first-order change and no response:
     # ((A - B) x)_{ia} = (eps_a - eps_i) x_{ia} - (ij|ab) x_{jb} - (ib|aj) x_{jb}
     diag = np.ascontiguousarray((delta_eps - j_diag - k1_diag).ravel(), dtype=np.float64)
 
@@ -588,8 +613,109 @@ def _solve_stability_channel(
     )
 
 
+def _require_rhf_reference(
+    result: object, integrals: object
+) -> tuple[RHFResult, PolarizableRHFResult | None]:
+    """Return the converged RHF state, and the coupled result if its dipoles must follow."""
+
+    ordinary = isinstance(result, RHFResult)
+    rhf = result if ordinary else getattr(result, "rhf", None)
+    if not isinstance(rhf, RHFResult):
+        msg = (
+            "rhf_result must be an RHFResult or a PolarizableRHFResult instance, "
+            f"got {type(result).__name__}"
+        )
+        raise ValueError(msg)
+    if ordinary and rhf.polarizable:
+        raise ValueError(
+            "the rhf of a polarizable result lacks the induced-dipole response. "
+            "Pass the complete PolarizableRHFResult"
+        )
+    if ordinary and not rhf.converged:
+        msg = "rhf_result must be converged before stability analysis"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if ordinary:
+        validate_scf_integrals_pair(rhf, integrals, check_aux_basis=True, context="rhf_result")
+        return rhf, None
+    return rhf, _require_coupled_state(result, integrals)
+
+
+def _require_coupled_state(
+    coupled: object, integrals: RIIntegrals
+) -> PolarizableRHFResult | None:
+    """Check a coupled state against the integrals. Return ``None`` without a dipole response."""
+
+    from mlx_atomistic.qc.polarizable_embedding import (
+        _DIRECT_SOLVE_MAX_SITES,
+        PolarizableRHFResult,
+        _require_coupled_reference,
+        _solves_directly,
+    )
+
+    if not isinstance(coupled, PolarizableRHFResult):
+        msg = f"rhf_result must be a PolarizableRHFResult, got {type(coupled).__name__}"
+        raise ValueError(msg)
+    _require_coupled_reference(coupled)
+    rhf = coupled.rhf
+    field = coupled.polarizable_field
+    n_pol = field.n_polarizable
+    if coupled.site_model_fingerprint is None:
+        raise ValueError("rhf_result does not record its site model. Repeat the calculation")
+    if n_pol and not _solves_directly(n_pol, coupled.dipole_backend):
+        raise ValueError(
+            "orbital stability with induced dipoles needs dipole_backend='cpu' and at most "
+            f"{_DIRECT_SOLVE_MAX_SITES} polarizable sites. The iterative and FP32 dipole "
+            f"solvers are not supported, got {coupled.dipole_backend!r} with {n_pol} sites"
+        )
+    precisions = (rhf.eri_precision, _scf_eri_precision(integrals))
+    if rhf.backend_used == "mlx_fp32" or precisions != ("fp64", "fp64"):
+        raise ValueError(
+            "orbital stability with induced dipoles needs a float64 SCF and float64 integrals"
+        )
+    for name in (
+        "geometry_fingerprint",
+        "basis_fingerprint",
+        "aux_basis_fingerprint",
+        "electronic_embedding_fingerprint",
+    ):
+        if getattr(rhf, name) is None or getattr(integrals, name, None) is None:
+            raise ValueError(f"rhf_result and integrals must both record {name}")
+    validate_scf_integrals_pair(
+        rhf,
+        integrals,
+        point_charges=field.to_point_charge_field(),
+        check_embedding=True,
+        check_aux_basis=True,
+        context="rhf_result",
+    )
+    n_ao = integrals.n_ao
+    tensor = coupled.electric_field_integrals
+    shape = (field.n_sites, 3, n_ao, n_ao)
+    if not isinstance(tensor, np.ndarray) or tensor.shape != shape or tensor.dtype != np.float64:
+        raise ValueError("electric_field_integrals do not fit the sites and the orbital basis")
+    return coupled if n_pol else None
+
+
+def _orbital_response(
+    coupled: PolarizableRHFResult | None, coefficients: np.ndarray, n_occ: int
+) -> np.ndarray | None:
+    if coupled is None:
+        return None
+    from mlx_atomistic.qc.polarizable_embedding import _orbital_response_factor
+
+    return _orbital_response_factor(
+        coupled.polarizable_field,
+        coupled.electric_field_integrals,
+        coefficients[:, :n_occ],
+        coefficients[:, n_occ:],
+    )
+
+
 def build_rhf_stability_hvp(
-    rhf_result: RHFResult,
+    rhf_result: RHFResult | PolarizableRHFResult,
     integrals: RIIntegrals,
     *,
     channel: RHFStabilityChannel = "rhf_internal_singlet",
@@ -602,8 +728,13 @@ def build_rhf_stability_hvp(
     (same alpha and beta rotation) and ``d^2 E_UHF / dt^2 = 4 * x^T M_triplet x``
     for ``"rhf_to_uhf_triplet"`` (opposite alpha and beta rotations).
 
+    For a `PolarizableRHFResult` the energy at each rotation has its own relaxed
+    dipoles. They add ``-4 G^T A^-1 G`` to ``M_singlet``. See
+    `analyze_rhf_stability` for what such a result needs.
+
     Args:
-        rhf_result: Converged closed-shell `RHFResult`.
+        rhf_result: Converged closed-shell `RHFResult`, or the complete
+            `PolarizableRHFResult` of a coupled calculation.
         integrals: Matching `RIIntegrals` container.
         channel: Stability channel, ``"rhf_internal_singlet"`` or
             ``"rhf_to_uhf_triplet"``. Defaults to ``"rhf_internal_singlet"``.
@@ -616,20 +747,12 @@ def build_rhf_stability_hvp(
     Raises:
         ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
             ``integrals``, or ``channel`` is invalid or mismatched. This
-            includes integrals built with another SCF auxiliary basis.
+            includes integrals built with another SCF auxiliary basis, and a
+            polarizable result with an unsupported dipole solver or precision.
+        MemoryError: If the shared memory budget has no room for the orbital
+            blocks and the dipole response. The one check precedes both.
     """
 
-    if not isinstance(rhf_result, RHFResult):
-        msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
-        raise ValueError(msg)
-    if rhf_result.polarizable:
-        raise ValueError("the RHF Hessian does not include polarizable embedding response")
-    if not rhf_result.converged:
-        msg = "rhf_result must be converged before stability analysis"
-        raise ValueError(msg)
-    if not isinstance(integrals, RIIntegrals):
-        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
-        raise ValueError(msg)
     if not isinstance(channel, str) or channel not in (
         "rhf_internal_singlet",
         "rhf_to_uhf_triplet",
@@ -639,12 +762,12 @@ def build_rhf_stability_hvp(
             f"got {channel!r}"
         )
         raise ValueError(msg)
-    validate_scf_integrals_pair(
-        rhf_result, integrals, check_aux_basis=True, context="rhf_result"
-    )
+    rhf, coupled = _require_rhf_reference(rhf_result, integrals)
+    if channel == "rhf_to_uhf_triplet":
+        coupled = None  # This channel has no dipole response to prepare.
 
-    n_occ = int(rhf_result.n_occ)
-    n_mo = int(rhf_result.n_mo)
+    n_occ = int(rhf.n_occ)
+    n_mo = int(rhf.n_mo)
     n_virt = n_mo - n_occ
     if n_occ == 0 or n_virt == 0:
         empty = np.empty((0,), dtype=np.float64)
@@ -658,13 +781,11 @@ def build_rhf_stability_hvp(
 
         return empty_matvec, empty
 
-    eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
-    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),))
-    b_oo, b_ov, b_vv = _build_spin_mo_blocks(
-        integrals.b_tensor,
-        np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
-        n_occ,
-    )
+    eps = np.asarray(rhf.orbital_energies, dtype=np.float64)
+    coefficients = np.asarray(rhf.mo_coefficients, dtype=np.float64)
+    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),), coupled)
+    response = _orbital_response(coupled, coefficients, n_occ)
+    b_oo, b_ov, b_vv = _build_spin_mo_blocks(integrals.b_tensor, coefficients, n_occ)
     j_diag, k1_diag = _channel_diagonal_components(b_oo, b_ov, b_vv)
     return _make_rhf_channel_operator(
         eps[:n_occ],
@@ -675,11 +796,12 @@ def build_rhf_stability_hvp(
         j_diag,
         k1_diag,
         channel,
+        response,
     )
 
 
 def analyze_rhf_stability(
-    rhf_result: RHFResult,
+    rhf_result: RHFResult | PolarizableRHFResult,
     integrals: RIIntegrals,
     *,
     n_roots: int = 3,
@@ -694,9 +816,20 @@ def analyze_rhf_stability(
     restricted real internal singlet stability Hessian and the spin-symmetry
     breaking RHF-to-UHF triplet stability Hessian via matrix-free Davidson.
 
+    A `PolarizableRHFResult` is judged with dipoles that relax at every rotation.
+    A state can then be unstable although its converged dipoles vanish and its
+    Fock matrix equals that of fixed charges. The dipoles follow only the total
+    density, so the triplet channel changes through the orbital energies alone.
+    Such a result needs a float64 SCF, the direct dipole solver with
+    ``dipole_backend="cpu"`` and at most 512 polarizable sites, and a recorded site
+    model. The ``rhf`` of a coupled result alone is refused.
+
     Args:
-        rhf_result: Converged closed-shell `RHFResult`.
-        integrals: Matching `RIIntegrals` container.
+        rhf_result: Converged closed-shell `RHFResult`, or the complete
+            `PolarizableRHFResult` of a coupled calculation.
+        integrals: Matching `RIIntegrals` container. For a polarizable result it
+            includes the permanent charges, as from
+            ``build_ri_integrals(..., point_charges=field.to_point_charge_field())``.
         n_roots: Maximum number of lowest eigenvalues to compute per channel.
             Clamped automatically to the rotation-space dimension. Defaults to
             ``3``.
@@ -715,30 +848,20 @@ def analyze_rhf_stability(
     Raises:
         ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
             ``integrals``, or solver parameters are invalid or mismatched. This
-            includes integrals built with another SCF auxiliary basis.
+            includes integrals built with another SCF auxiliary basis, and a
+            polarizable result with an unsupported dipole solver or precision.
+        MemoryError: If the shared memory budget has no room for the orbital
+            blocks and the dipole response. The one check precedes both.
     """
 
-    if not isinstance(rhf_result, RHFResult):
-        msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
-        raise ValueError(msg)
-    if rhf_result.polarizable:
-        raise ValueError("the RHF Hessian does not include polarizable embedding response")
-    if not rhf_result.converged:
-        msg = "rhf_result must be converged before stability analysis"
-        raise ValueError(msg)
-    if not isinstance(integrals, RIIntegrals):
-        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
-        raise ValueError(msg)
     n_roots_val = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     stab_tol_val = _require_nonneg_float(stability_tol, "stability_tol")
     max_iter_val = _require_pos_int(max_iter, "max_iter")
-    validate_scf_integrals_pair(
-        rhf_result, integrals, check_aux_basis=True, context="rhf_result"
-    )
+    rhf, coupled = _require_rhf_reference(rhf_result, integrals)
 
-    n_occ = int(rhf_result.n_occ)
-    n_mo = int(rhf_result.n_mo)
+    n_occ = int(rhf.n_occ)
+    n_mo = int(rhf.n_mo)
     n_virt = n_mo - n_occ
     if n_occ == 0 or n_virt == 0:
         empty = np.empty((0,), dtype=np.float64)
@@ -767,15 +890,13 @@ def analyze_rhf_stability(
             ),
         }
 
-    eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
+    eps = np.asarray(rhf.orbital_energies, dtype=np.float64)
     eps_occ = eps[:n_occ]
     eps_virt = eps[n_occ:]
-    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),))
-    b_oo, b_ov, b_vv = _build_spin_mo_blocks(
-        integrals.b_tensor,
-        np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
-        n_occ,
-    )
+    coefficients = np.asarray(rhf.mo_coefficients, dtype=np.float64)
+    _admit_stability_mo_blocks(integrals.b_tensor, ((n_occ, n_virt),), coupled)
+    response = _orbital_response(coupled, coefficients, n_occ)
+    b_oo, b_ov, b_vv = _build_spin_mo_blocks(integrals.b_tensor, coefficients, n_occ)
     j_diag, k1_diag = _channel_diagonal_components(b_oo, b_ov, b_vv)
 
     results: dict[RHFStabilityChannel, OrbitalStabilityResult] = {}
@@ -793,6 +914,7 @@ def analyze_rhf_stability(
             j_diag,
             k1_diag,
             chan,
+            response,
         )
         results[chan] = _solve_stability_channel(
             matvec,
