@@ -1466,13 +1466,11 @@ def test_replay_neb_path_fixed_cell_periodic_control_and_statuses():
         replay_neb_path(images, energies, forces, cell=cell, image_cells=bad_ortho)
 
 
-def test_replay_neb_path_refuses_huge_band_before_allocation(monkeypatch):
-    huge_images = np.broadcast_to(np.zeros((1, 3), dtype=np.float32), (5, 5_000_000, 3))
-    huge_forces = np.broadcast_to(np.zeros((1, 3), dtype=np.float32), (5, 5_000_000, 3))
-    energies = np.zeros(5, dtype=np.float64)
+def test_replay_neb_path_requests_memory_before_copying_the_band(monkeypatch):
+    requests: list[int] = []
 
     def deny(*, additional_bytes: int) -> int:
-        assert additional_bytes > 1 << 30
+        requests.append(additional_bytes)
         raise MemoryError("budget exhausted")
 
     orig_array = np.array
@@ -1484,8 +1482,16 @@ def test_replay_neb_path_refuses_huge_band_before_allocation(monkeypatch):
 
     monkeypatch.setattr(neb_module._admission, "admit", deny)
     monkeypatch.setattr(np, "array", guarded_array)
-    with pytest.raises(MemoryError, match="budget exhausted"):
-        replay_neb_path(huge_images, energies, huge_forces)
+    # Large enough to exceed the guard above, and harmless if the request came too late.
+    for n_images, n_atoms in ((5, 400), (5, 800), (9, 400)):
+        band = np.broadcast_to(np.zeros((1, 3), dtype=np.float32), (n_images, n_atoms, 3))
+        with pytest.raises(MemoryError, match="budget exhausted"):
+            replay_neb_path(band, np.zeros(n_images, dtype=np.float64), band)
+    # Float64 images, forces, the unwrapped path and its wrapped copy exist together.
+    least = 4 * 24 * 5 * 400
+    assert requests[0] >= least
+    assert requests[1] - requests[0] >= least
+    assert requests[2] - requests[0] >= 4 * 24 * 4 * 400
 
 
 def test_replay_neb_path_preserves_source_energy_precision_for_barrier_resolution():
