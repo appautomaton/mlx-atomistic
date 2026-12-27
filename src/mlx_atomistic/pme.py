@@ -694,8 +694,10 @@ def pme_readiness_report(
         exclusion_count: Number of excluded pairs.
         one_four_count: Number of 1-4 corrected pairs.
         explicit_exception_count: Number of explicit nonbonded exceptions.
-        cell_matrix: Optional full cell matrix used to assert the orthorhombic
-            execution envelope. ``None`` treats valid lengths as orthorhombic.
+        cell_matrix: Optional full cell matrix used to validate an invertible
+            periodic cell (``"orthorhombic_or_triclinic"``) and record
+            ``checks["orthorhombic_cell"]``. ``None`` treats valid lengths as
+            orthorhombic.
 
     Returns:
         A readiness dict with a ``"status"``, a ``"blockers"`` list, and the

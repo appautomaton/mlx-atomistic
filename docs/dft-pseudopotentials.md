@@ -137,9 +137,11 @@ consistency gates do not by themselves establish broad material accuracy.
   spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF,
   frozen-density band, analytic fixed-cell force and stress routes, and on
   `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
-  CPU and Metal SCF, spin band-energy and analytic fixed-cell force routes.
-  Geometry and cell optimization, unconstrained spin, smearing,
-  point-group-reduced meshes and durable checkpoints remain closed.
+  CPU and Metal SCF, spin band-energy, analytic fixed-cell force, and analytic
+  or frozen finite-difference stress routes (with standard `Hpsi` precision and
+  unreduced k-point meshes). Geometry and cell optimization, unconstrained spin,
+  reconverged spin stress, smearing, point-group-reduced meshes, phonons,
+  session adapters and durable checkpoints remain closed.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon
   relaxation and one bounded analytic-stress/variable-cell 2H-Silicon path;

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-import mlx.core as mx
 import numpy as np
 from scipy.special import logsumexp
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 
 def _freeze_array(arr: np.ndarray, *, dtype: np.dtype[object] | type) -> np.ndarray:
@@ -97,7 +101,8 @@ def _contains_bool(value: object) -> bool:
     """Return True if a Python/NumPy/MLX container contains any boolean entry."""
     if isinstance(value, (bool, np.bool_)):
         return True
-    if isinstance(value, mx.array):
+    mx = sys.modules.get("mlx.core")
+    if mx is not None and isinstance(value, mx.array):
         return bool(value.dtype == mx.bool_)
     if isinstance(value, np.ndarray):
         if value.dtype == np.bool_:

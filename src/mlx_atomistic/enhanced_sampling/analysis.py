@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.special import logsumexp
@@ -18,7 +18,6 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _is_heterogeneous_g_k,
     _woodbury_identified_spectral_factor,
 )
-from mlx_atomistic.enhanced_sampling.cv import wrap_periodic_angle
 from mlx_atomistic.enhanced_sampling.mbar import (
     MBARResult,
     PMF2DResult,
@@ -27,12 +26,9 @@ from mlx_atomistic.enhanced_sampling.mbar import (
     _inspect_mbar_reporting_problem,
     _require_identified_mbar,
 )
-from mlx_atomistic.enhanced_sampling.metadynamics import (
-    MetadynamicsResult,
-    _eval_periodic_spline_np,
-    _periodic_bicubic_coefficients_2d,
-    _periodic_cubic_coefficients_1d,
-)
+
+if TYPE_CHECKING:
+    from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
 
 
 def _freeze_array(value: object, *, dtype: np.dtype[Any] | type[Any]) -> np.ndarray:
@@ -1068,6 +1064,8 @@ def _validate_metadynamics_snapshots(
     *,
     required_dim: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
+
     if not isinstance(metad, MetadynamicsResult):
         msg = "metad must be a MetadynamicsResult instance"
         raise TypeError(msg)
@@ -1119,6 +1117,11 @@ def _validate_metadynamics_snapshots(
 
 
 def _snapshot_spline_coeffs(snapshot: np.ndarray) -> np.ndarray:
+    from mlx_atomistic.enhanced_sampling.metadynamics import (
+        _periodic_bicubic_coefficients_2d,
+        _periodic_cubic_coefficients_1d,
+    )
+
     if snapshot.ndim == 1:
         return _periodic_cubic_coefficients_1d(snapshot)
     return _periodic_bicubic_coefficients_2d(snapshot)
@@ -1168,7 +1171,8 @@ def tiwary_parrinello_reweight(
     Raises:
         TypeError: If ``metad`` is not a ``MetadynamicsResult``.
         ValueError: If ``kbt``, ``bias_factor``, snapshots, or CV arrays are
-            invalid or non-finite.
+            invalid or non-finite, or if ``bias_factor`` or ``kbt`` does not
+            match ``metad.bias``.
     """
 
     kbt_val = _validate_positive_scalar(kbt, name="kbt")
@@ -1178,6 +1182,50 @@ def tiwary_parrinello_reweight(
         raise ValueError(msg)
 
     snapshots, snap_steps, cv_traj, cv_steps = _validate_metadynamics_snapshots(metad)
+    bias_obj = getattr(metad, "bias", None)
+    if bias_obj is not None and hasattr(bias_obj, "bias_factor"):
+        raw_metad_gamma = bias_obj.bias_factor
+        if isinstance(raw_metad_gamma, (bool, np.bool_)) or not isinstance(
+            raw_metad_gamma, (int, float, np.integer, np.floating)
+        ):
+            msg = "metad.bias.bias_factor must be a real number > 1.0 or +inf"
+            raise ValueError(msg)
+        metad_gamma = float(raw_metad_gamma)
+        if math.isnan(metad_gamma) or metad_gamma <= 1.0:
+            msg = f"metad.bias.bias_factor must be > 1.0 or +inf, got {metad_gamma}"
+            raise ValueError(msg)
+        both_pos_inf = (
+            math.isinf(gamma) and gamma > 0.0 and math.isinf(metad_gamma) and metad_gamma > 0.0
+        )
+        both_finite_match = (
+            math.isfinite(gamma)
+            and math.isfinite(metad_gamma)
+            and math.isclose(gamma, metad_gamma, rel_tol=1e-6, abs_tol=1e-9)
+        )
+        if not (both_pos_inf or both_finite_match):
+            msg = (
+                f"bias_factor ({gamma}) does not match "
+                f"metad.bias.bias_factor ({metad_gamma})"
+            )
+            raise ValueError(msg)
+    if bias_obj is not None and (
+        hasattr(bias_obj, "boltzmann_constant") or hasattr(bias_obj, "temperature")
+    ):
+        bias_kb = _validate_positive_scalar(
+            getattr(bias_obj, "boltzmann_constant", None),
+            name="metad.bias.boltzmann_constant",
+        )
+        bias_temp = _validate_positive_scalar(
+            getattr(bias_obj, "temperature", None),
+            name="metad.bias.temperature",
+        )
+        bias_kbt = bias_kb * bias_temp
+        if not math.isclose(kbt_val, bias_kbt, rel_tol=1e-6, abs_tol=0.0):
+            msg = (
+                f"kbt ({kbt_val}) does not match "
+                f"metad.bias.boltzmann_constant * metad.bias.temperature ({bias_kbt})"
+            )
+            raise ValueError(msg)
     n_snaps = snapshots.shape[0]
     if n_snaps == 2 and cv_steps.size > 0:
         raw_hill_steps = getattr(metad, "hill_steps", None)
@@ -1220,6 +1268,9 @@ def tiwary_parrinello_reweight(
             dtype=np.float64,
         )
 
+    from mlx_atomistic.enhanced_sampling.cv import wrap_periodic_angle
+    from mlx_atomistic.enhanced_sampling.metadynamics import _eval_periodic_spline_np
+
     wrapped_cv = np.asarray(wrap_periodic_angle(cv_traj), dtype=np.float64)
     v_frame = np.empty(n_frames, dtype=np.float64)
     c_frame = np.empty(n_frames, dtype=np.float64)
@@ -1243,6 +1294,8 @@ def tiwary_parrinello_reweight(
             return cached
 
         for snap_idx in np.unique(left_idx).tolist():
+            for stale_idx in [key for key in spline_cache if key < snap_idx]:
+                del spline_cache[stale_idx]
             mask = left_idx == snap_idx
             pts = wrapped_cv[mask]
             steps_sub = cv_steps[mask]
@@ -1340,7 +1393,8 @@ def metadynamics_time_sliced_convergence(
         TypeError: If ``metad``, ``reference_pmf``, or basin callbacks have
             invalid types.
         ValueError: If inputs have invalid shapes, non-finite values, mismatched
-            optional basin arguments, or empty basin grid selections.
+            optional basin arguments, mismatched ``reference_pmf.kbt`` and
+            ``metad.bias`` thermal energy, or empty basin grid selections.
     """
 
     snapshots, snap_steps, cv_traj, cv_steps = _validate_metadynamics_snapshots(
@@ -1355,6 +1409,21 @@ def metadynamics_time_sliced_convergence(
         raise ValueError(msg)
     max_fe = _validate_positive_scalar(max_free_energy, name="max_free_energy")
     kbt_val = _validate_positive_scalar(reference_pmf.kbt, name="reference_pmf.kbt")
+    bias_kb = _validate_positive_scalar(
+        getattr(metad.bias, "boltzmann_constant", None),
+        name="metad.bias.boltzmann_constant",
+    )
+    bias_temp = _validate_positive_scalar(
+        getattr(metad.bias, "temperature", None),
+        name="metad.bias.temperature",
+    )
+    bias_kbt = bias_kb * bias_temp
+    if not math.isclose(kbt_val, bias_kbt, rel_tol=1e-6, abs_tol=0.0):
+        msg = (
+            f"reference_pmf.kbt ({kbt_val}) does not match "
+            f"metad.bias.boltzmann_constant * metad.bias.temperature ({bias_kbt})"
+        )
+        raise ValueError(msg)
 
     bias_factor_raw = metad.bias.bias_factor
     if isinstance(bias_factor_raw, (bool, np.bool_)) or not isinstance(
@@ -1439,6 +1508,11 @@ def metadynamics_time_sliced_convergence(
         trans = count_basin_transitions(cv_traj, basin_a_fn, basin_b_fn)
         trans_steps = cv_steps[trans.transition_indices]
         n_trans_arr = np.searchsorted(trans_steps, snap_steps, side="right").astype(np.int64)
+
+    from mlx_atomistic.enhanced_sampling.metadynamics import (
+        _eval_periodic_spline_np,
+        _periodic_bicubic_coefficients_2d,
+    )
 
     beta = 1.0 / kbt_val
     for idx in range(n_snaps):

@@ -52,8 +52,11 @@ bands, analytic fixed-cell forces and analytic or finite-difference stress run
 on CPU or Metal. For collinear `fixed_magnetization` fixed-occupation
 `ProductionSpinPBEExchangeCorrelation`, `run_periodic_scf` (including
 same-process pause continuation via `pause_after_iteration` and
-`continue_from`), `run_periodic_spin_band_energies` and `periodic_scf_forces`
-run on CPU or Metal, splitting the
+`continue_from`), `run_periodic_spin_band_energies`, `periodic_scf_forces`,
+and `frozen_variational` analytic or finite-difference stress
+(`periodic_analytic_stress` and `periodic_finite_difference_stress` with
+standard `Hpsi` precision and unreduced k-point meshes) run on CPU or Metal,
+splitting the
 frozen core equally across both channels only inside exchange-correlation
 evaluation and contracting the core force against the average of the two
 total-density potentials in host float64. The frozen core density is built once
@@ -65,7 +68,7 @@ float64 grid reductions on CPU, and double-float compensated forward and
 backward grid reductions on Metal. Geometry and cell optimization, durable
 checkpoints, smearing, point-group-reduced meshes and other functionals fail
 closed for NLCC inputs. Collinear spin with NLCC also stays closed for
-unconstrained spin, stress, phonons and session adapters.
+unconstrained spin, reconverged spin stress, phonons and session adapters.
 Synthetic UPF force and stress checks do not establish external material
 accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
 The production periodic GTH path retains its separate analytic radial

@@ -9,7 +9,6 @@ from typing import Any
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.analysis import _kabsch_rotation
 
 __all__ = ["RelativePose", "measure_relative_pose"]
 
@@ -104,6 +103,30 @@ def _signed_volumes(points: np.ndarray, centers: np.ndarray) -> np.ndarray:
 
 def _root_mean_square(differences: np.ndarray) -> float:
     return float(np.sqrt(np.vdot(differences, differences) / len(differences)))
+
+
+def _unit_extent(points: np.ndarray) -> np.ndarray:
+    scale = np.max(np.abs(points), axis=(-2, -1), keepdims=True)
+    return points / np.where(scale > 0.0, scale, 1.0)
+
+
+def _kabsch_rotation(
+    mobile: np.ndarray, reference: np.ndarray, weights: np.ndarray | None = None
+) -> np.ndarray:
+    """Fit centered coordinates in float64 using the caller's admitted workspace."""
+    target = _unit_extent(reference)
+    if weights is not None:
+        target *= weights[:, None]
+    cov = _unit_extent(mobile).swapaxes(-1, -2) @ target
+    u, _, vt = np.linalg.svd(cov)
+    v = vt.swapaxes(-1, -2)
+    ut = u.swapaxes(-1, -2)
+    signs = np.where(np.linalg.det(v @ ut) < 0, -1.0, 1.0)
+    v[..., :, 2] *= signs[..., None]
+    rotation = v @ ut
+    # A single effective site or a constant structure supplies no orientation.
+    rotation[np.all(cov == 0.0, axis=(-2, -1))] = np.eye(3)
+    return rotation
 
 
 def _fit_anchors(

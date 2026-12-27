@@ -6,14 +6,15 @@ import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from mlx_atomistic._artifact_identity import _fsync_descriptor
 from mlx_atomistic.enhanced_sampling.mbar import MBARResult, PMF2DResult
-from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
-from mlx_atomistic.io import _atomic_savez_compressed
+
+if TYPE_CHECKING:
+    from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
 
 ENHANCED_SAMPLING_BUNDLE_SCHEMA = "mlx-atomistic.enhanced-sampling.v1"
 _MANIFEST_KEYS = frozenset({"schema", "units", "metadata", "artifacts"})
@@ -261,6 +262,8 @@ def write_enhanced_sampling_bundle(
                 _validate_no_object_arrays(analysis, label="analysis"),
             )
         )
+
+    from mlx_atomistic.io import _atomic_savez_compressed
 
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
