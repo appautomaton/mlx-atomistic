@@ -1734,7 +1734,6 @@ class _PeriodicSCFController:
         for members, capacity in _density_capacity_groups(states, policy):
             # The last member has the largest active count of its group.
             widest = states[members[-1]]
-            grid_size = widest.layout.grid_size
             try:
                 plan = _compact_batch_plan(
                     (widest,),
@@ -1745,10 +1744,10 @@ class _PeriodicSCFController:
                 )
             except ValueError:
                 return False
-            required = _density_batch_bytes(plan, grid_size=grid_size)
+            required = _density_batch_bytes(plan)
             if self.setup.density_symmetry_plan is not None:
                 # Symmetry adds at least one bucket and one result grid of float32 values.
-                required += 8 * grid_size
+                required += 8 * plan.grid_size
             if required > policy.max_transient_bytes:
                 return False
         return True

@@ -11,7 +11,9 @@ import mlx.core as mx
 
 from mlx_atomistic.dft._compact import (
     _DEFAULT_COMPACT_BATCH_POLICY,
+    _compact_batch_plan,
     _CompactBatch,
+    _CompactBatchPlan,
     _CompactBatchPolicy,
     _CompactLaneState,
 )
@@ -197,7 +199,7 @@ class _DavidsonScheduler:
         widest = max(states, key=lambda state: state.layout.active_count)
         lane_capacity = self._bounded_lane_capacity(len(states))
         try:
-            batch = _CompactBatch.from_states(
+            batch = _compact_batch_plan(
                 (widest,),
                 policy=self._policy,
                 lane_capacity=lane_capacity,
@@ -397,7 +399,7 @@ class _DavidsonScheduler:
     ) -> _CompactSubmissionPlan:
         def estimate_submission(
             indices: tuple[int, ...],
-            batch: _CompactBatch,
+            batch: _CompactBatchPlan,
         ) -> int:
             return PeriodicKohnShamOperator._estimated_batch_transient_bytes(
                 [compatible[index].operator for index in indices],

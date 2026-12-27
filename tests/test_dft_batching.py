@@ -34,6 +34,7 @@ from mlx_atomistic.dft._periodic_davidson import (
     _initial_coefficients,
 )
 from mlx_atomistic.dft._periodic_davidson_planner import (
+    _CompactBatchCapacity,
     _plan_compact_submissions,
     _stable_compact_capacity_groups,
 )
@@ -545,6 +546,61 @@ def test_compact_submission_planner_respects_byte_and_padding_bounds():
     ]
 
 
+def test_candidate_planning_and_density_capture_check_bytes_without_packing(monkeypatch):
+    first, second = _bases()
+    bases = (first, second, first)
+    states = (_state(first, seed=30), _state(second, seed=31), _state(first, vectors=3, seed=32))
+    operators = tuple(
+        PeriodicKohnShamOperator(
+            basis,
+            mx.zeros(basis.grid.shape),
+            PeriodicGTHNonlocalOperator(_hydrogen_gth(), basis, ((1.0, 2.0, 3.0),)),
+        )
+        for basis in bases
+    )
+    policy = _CompactBatchPolicy(batch_cap=8, hpsi_precision="compensated")
+
+    def estimate(indices, batch):
+        return PeriodicKohnShamOperator._estimated_batch_transient_bytes(
+            [operators[i] for i in indices], batch, captured_density_lanes=len(indices)
+        )
+
+    # Three logical lanes share four physical lanes and the widest vector block.
+    packed = _CompactBatch.from_states(states, policy=policy, lane_capacity=4)
+    fixed = _CompactBatchCapacity(4, 3, packed.bucket_size)
+    complete = estimate(range(3), packed)
+    dynamic = _CompactBatch.from_states(states[:2], policy=policy).estimated_transient_bytes
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("planning constructed or evaluated an MLX operand")
+
+    monkeypatch.setattr(_CompactBatch, "from_states", unexpected)
+    for name in ("array", "zeros", "ones", "arange", "concatenate", "stack", "eval"):
+        monkeypatch.setattr(mx, name, unexpected)
+
+    for delta, fits in ((0, True), (-1, False)):
+        limited = replace(policy, max_transient_bytes=complete + delta)
+        scheduler = _DavidsonScheduler(policy=limited)
+        assert scheduler.can_capture_densities(operators, states, 2) is fits
+        stable = _plan_compact_submissions(
+            states, policy=limited, capacity=fixed, batch_byte_estimator=estimate
+        )
+        assert not stable.failures
+        assert [len(s.indices) for s in stable.submissions] == ([3] if fits else [2, 1])
+        planned = _plan_compact_submissions(
+            states[:2], policy=replace(policy, max_transient_bytes=dynamic + delta)
+        )
+        assert not planned.failures
+        assert [len(s.indices) for s in planned.submissions] == ([2] if fits else [1, 1])
+
+    invalid = _plan_compact_submissions(
+        states[:1],
+        policy=replace(policy, max_padding_fraction=0.99),
+        capacity=replace(fixed, active=first.grid.size + 1),
+    )
+    assert "insufficient inactive padding indices" in str(invalid.failures[0])
+
+
 def test_stable_capacity_groups_split_only_when_padding_bound_requires_it():
     first, second = _bases()
     nearby_states = (
@@ -1012,6 +1068,7 @@ def test_density_fft_is_no_wider_than_its_states(monkeypatch, kpoints, batch_cap
             controller = SimpleNamespace(setup=setup)
             assert _PeriodicSCFController._separate_density_fits(controller, states) is fits
 
+    monkeypatch.setattr(_CompactBatch, "from_states", unexpected)
     captured_observer = RuntimeObserver()
     captured = _density_from_kpoints(
         results,

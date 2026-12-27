@@ -14,7 +14,7 @@ from scipy.interpolate import CubicSpline
 from scipy.special import erf, spherical_jn
 
 from mlx_atomistic import _admission
-from mlx_atomistic.dft._compact import _CompactBatch, _CompactLaneState
+from mlx_atomistic.dft._compact import _CompactBatch, _CompactBatchPlan, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
     _periodic_positions,
     _periodic_pseudopotentials,
@@ -1261,7 +1261,7 @@ class PeriodicUPFNonlocalOperator:
     @staticmethod
     def _estimated_batch_transient_bytes(
         operators: Sequence[PeriodicUPFNonlocalOperator],
-        batch: _CompactBatch,
+        batch: _CompactBatch | _CompactBatchPlan,
     ) -> int:
         """Return a conservative logical workspace bound for batched UPF."""
 

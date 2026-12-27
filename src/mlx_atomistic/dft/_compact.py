@@ -768,23 +768,36 @@ def _remap_initial_coefficients(
 
 @dataclass(frozen=True)
 class _CompactBatchPlan:
+    """Physical dimensions and padding for a batch before packing its operands."""
+
     lane_capacity: int
     vector_capacity: int
     active_capacity: int
+    grid_shape: tuple[int, int, int]
+    grid_size: int
+    hpsi_precision: str
     vector_counts: tuple[int, ...]
     padding_elements: int
     lane_padding_elements: int
     vector_padding_elements: int
     estimated_transient_bytes: int
 
+    @property
+    def vector_count(self) -> int:
+        return self.vector_capacity
+
+    @property
+    def bucket_size(self) -> int:
+        return self.active_capacity
+
 
 def _compact_batch_plan(
     states: Sequence[_CompactLaneState],
     *,
     policy: _CompactBatchPolicy,
-    lane_capacity: int | None,
-    vector_capacity: int | None,
-    active_capacity: int | None,
+    lane_capacity: int | None = None,
+    vector_capacity: int | None = None,
+    active_capacity: int | None = None,
 ) -> _CompactBatchPlan:
     if not states:
         msg = "a compact batch requires at least one lane"
@@ -819,15 +832,22 @@ def _compact_batch_plan(
     vector_padding = sum(vector_bucket - count for count in vector_counts) * active_bucket
     payload_bytes = lane_bucket * vector_bucket * active_bucket * 8
     index_and_mask_bytes = lane_bucket * active_bucket * (4 + 1)
-    fft_workspace_bytes = 2 * lane_bucket * vector_bucket * states[0].layout.grid_size * 8
+    grid_size = states[0].layout.grid_size
+    fft_workspace_bytes = 2 * lane_bucket * vector_bucket * grid_size * 8
     estimated_bytes = payload_bytes + index_and_mask_bytes + fft_workspace_bytes
     if estimated_bytes > policy.max_transient_bytes:
         msg = "compact batch exceeds the transient byte budget"
+        raise ValueError(msg)
+    if active_bucket > grid_size:
+        msg = "compact FFT layout has insufficient inactive padding indices"
         raise ValueError(msg)
     return _CompactBatchPlan(
         lane_capacity=lane_bucket,
         vector_capacity=vector_bucket,
         active_capacity=active_bucket,
+        grid_shape=states[0].layout.grid_shape,
+        grid_size=grid_size,
+        hpsi_precision=policy.hpsi_precision,
         vector_counts=vector_counts,
         padding_elements=padding_elements,
         lane_padding_elements=lane_padding,

@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.core import _bounded_metal_limit_bytes
-from mlx_atomistic.dft._compact import _CompactBatch, _CompactLaneState
+from mlx_atomistic.dft._compact import _CompactBatch, _CompactBatchPlan, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
     _periodic_positions,
     _periodic_pseudopotentials,
@@ -35,7 +35,7 @@ from mlx_atomistic.dft.pseudopotentials import (
 _GTH_OVERLAP_CHUNK_SIZE = 1024
 
 
-def _overlap_chunk_size(batch: _CompactBatch) -> int:
+def _overlap_chunk_size(batch: _CompactBatch | _CompactBatchPlan) -> int:
     # Shorten the uncompensated dot products inside the compensated sum.
     return 32 if batch.hpsi_precision == "compensated" else _GTH_OVERLAP_CHUNK_SIZE
 
@@ -901,7 +901,7 @@ class PeriodicGTHNonlocalOperator:
     @staticmethod
     def _estimated_batch_transient_bytes(
         operators: Sequence[PeriodicGTHNonlocalOperator],
-        batch: _CompactBatch,
+        batch: _CompactBatch | _CompactBatchPlan,
     ) -> int:
         """Return a conservative workspace bound for separable projectors."""
 

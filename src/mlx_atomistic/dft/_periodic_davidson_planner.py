@@ -7,7 +7,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from mlx_atomistic.dft._compact import (
-    _CompactBatch,
+    _compact_batch_plan,
+    _CompactBatchPlan,
     _CompactBatchPolicy,
     _CompactLaneState,
 )
@@ -71,14 +72,14 @@ class _CompactSubmissionPlanner:
         states: Sequence[_CompactLaneState],
         *,
         policy: _CompactBatchPolicy,
-        batch_byte_estimator: (Callable[[tuple[int, ...], _CompactBatch], int] | None),
+        batch_byte_estimator: Callable[[tuple[int, ...], _CompactBatchPlan], int] | None,
         capacity: _CompactBatchCapacity | None,
     ) -> None:
         self.states = tuple(states)
         self.policy = policy
         self.batch_byte_estimator = batch_byte_estimator
         self.capacity = capacity
-        self.capacity_prototype: _CompactBatch | None = None
+        self.capacity_prototype: _CompactBatchPlan | None = None
         self._validate_capacity()
 
     def _validate_capacity(self) -> None:
@@ -138,7 +139,7 @@ class _CompactSubmissionPlanner:
         submissions: list[_CompactSubmission] = []
         failures: dict[int, Exception] = {}
         current: list[int] = []
-        current_batch: _CompactBatch | None = None
+        current_batch: _CompactBatchPlan | None = None
         for index in ordered:
             if len(current) == self.policy.batch_cap:
                 self._append_submission(
@@ -168,11 +169,11 @@ class _CompactSubmissionPlanner:
     def _extend_group(
         self,
         current: list[int],
-        current_batch: _CompactBatch | None,
+        current_batch: _CompactBatchPlan | None,
         index: int,
         submissions: list[_CompactSubmission],
         failures: dict[int, Exception],
-    ) -> tuple[list[int], _CompactBatch | None]:
+    ) -> tuple[list[int], _CompactBatchPlan | None]:
         candidate = [*current, index]
         try:
             candidate_batch = self._build_candidate(candidate)
@@ -196,7 +197,7 @@ class _CompactSubmissionPlanner:
         self,
         submissions: list[_CompactSubmission],
         indices: Sequence[int],
-        batch: _CompactBatch | None,
+        batch: _CompactBatchPlan | None,
         stage: str,
     ) -> None:
         if batch is None:
@@ -212,18 +213,15 @@ class _CompactSubmissionPlanner:
     def _build_candidate(
         self,
         indices: Sequence[int],
-    ) -> _CompactBatch:
+    ) -> _CompactBatchPlan:
         selected = [self.states[index] for index in indices]
         capacity = self.capacity
         if capacity is None:
-            candidate_batch = _CompactBatch.from_states(
-                selected,
-                policy=self.policy,
-            )
+            candidate_batch = _compact_batch_plan(selected, policy=self.policy)
         else:
             self._validate_selected_capacity(selected)
             if self.capacity_prototype is None:
-                self.capacity_prototype = _CompactBatch.from_states(
+                self.capacity_prototype = _compact_batch_plan(
                     selected[:1],
                     policy=self.policy,
                     lane_capacity=capacity.lanes,
@@ -269,7 +267,7 @@ def _plan_compact_submissions(
     states: Sequence[_CompactLaneState],
     *,
     policy: _CompactBatchPolicy,
-    batch_byte_estimator: Callable[[tuple[int, ...], _CompactBatch], int] | None = None,
+    batch_byte_estimator: Callable[[tuple[int, ...], _CompactBatchPlan], int] | None = None,
     capacity: _CompactBatchCapacity | None = None,
 ) -> _CompactSubmissionPlan:
     """Build deterministic active-count buckets within hard batch bounds."""
