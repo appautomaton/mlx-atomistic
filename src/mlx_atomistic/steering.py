@@ -38,6 +38,7 @@ from mlx_atomistic.md import (
     _advance_prng_key,
     _array_or_empty,
     _constrained_position_step,
+    _finite_boundary,
     _flush_reporters,
     _is_diagnostic_step,
     _normalize_reporters,
@@ -452,6 +453,7 @@ class _SteeredSegmentCarry:
     protocol_time: float = 0.0
     boundary_constraint_error: mx.array | None = None
     last_diagnostic_step: int | None = None
+    boundary_finite: mx.array | None = None
 
 
 @_bounded_metal_md_cache()
@@ -989,6 +991,7 @@ def _simulate_steered_nvt(
             )
 
     if segment_carry is not None:
+        segment_carry.boundary_finite = _finite_boundary(state, accumulated_work)
         mx.eval(
             key,
             accumulated_work,
@@ -996,6 +999,7 @@ def _simulate_steered_nvt(
             state.positions,
             state.velocities,
             state.forces,
+            segment_carry.boundary_finite,
         )
         segment_carry.prng_key = key
         segment_carry.rng_step_offset = int(rng_step_offset) + int(config.steps)

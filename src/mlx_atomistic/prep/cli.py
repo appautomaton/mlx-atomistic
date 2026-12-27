@@ -363,6 +363,11 @@ def run_staged_protocol(
         updates = {"positions": pos}
         if velocities is not None:
             updates["velocities"] = np.asarray(velocities, dtype=np.float32)
+        if not all(np.isfinite(values).all() for values in updates.values()):
+            raise FloatingPointError(
+                "a preparation stage produced coordinates or velocities that are not finite. "
+                "No equilibrated system is written. Minimize further or reduce the time step"
+            )
         if reset_reference:
             updates["reference_positions"] = pos.copy()
         if new_cell is not None:
