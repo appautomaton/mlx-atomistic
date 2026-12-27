@@ -520,7 +520,8 @@ def compute_weighted_block_stats(
         raise ValueError(msg)
 
     # Powers of two bring both below 2 without rounding, so that no sum overflows.
-    largest = max(float(np.max(vals)), -float(np.min(vals))), float(np.max(wts))
+    lowest, highest = float(np.min(vals)), float(np.max(vals))
+    largest = max(highest, -lowest), float(np.max(wts))
     exponents = [math.frexp(value)[1] - 1 for value in largest]
     unit, weight_unit = (math.ldexp(1.0, exponent) for exponent in exponents)
     for array, exponent in zip((vals, wts), exponents, strict=True):
@@ -531,15 +532,11 @@ def compute_weighted_block_stats(
         raise ValueError(msg)
     mean = sum(_weighted_mean(wts, vals, total)) * unit
 
-    shares, means, rests = (np.empty(n_blocks) for _ in range(3))
-    for block, start in enumerate(range(0, n_obs, bsize)):
-        part = slice(start, start + bsize)
-        weight = math.fsum(wts[part].data)
-        if weight < np.finfo(np.float64).tiny * total:
-            msg = f"the share of block {block} in the total weight is too small for float64"
-            raise ValueError(msg)
-        shares[block] = weight / total
-        means[block], rests[block] = _weighted_mean(wts[part], vals[part], weight)
+    shares = np.add.reduceat(wts, np.arange(0, n_obs, bsize)) / total
+    if np.min(shares) < np.finfo(np.float64).tiny:
+        block = int(np.argmin(shares))
+        msg = f"the share of block {block} in the total weight is too small for float64"
+        raise ValueError(msg)
     sum_p2 = math.fsum((shares * shares).data)
 
     block_var: float | None = None
@@ -547,9 +544,16 @@ def compute_weighted_block_stats(
     if n_blocks > 1:
         # Differences from the heaviest block, each rounded once and then scaled to at most 1.
         top = int(np.argmax(shares))
-        origin = -float(means[top]), -float(rests[top])
-        pairs = zip(means.data, rests.data, strict=True)
-        relative = np.fromiter((math.fsum((*pair, *origin)) for pair in pairs), float, n_blocks)
+        if bsize == 1 or lowest == highest:
+            # The first observation of each block is its mean.
+            relative = vals[::bsize] - vals[top]
+        else:
+            means = np.empty((n_blocks, 2))
+            for block, share in enumerate(shares.data):
+                part = slice(block * bsize, (block + 1) * bsize)
+                means[block] = _weighted_mean(wts[part], vals[part], share * total)
+            origin = (-means[top]).tolist()
+            relative = np.fromiter((math.fsum((*pair, *origin)) for pair in means), float, n_blocks)
         width = float(np.max(np.abs(relative))) or 1.0
         relative /= width
         relative -= math.fsum((shares * relative).data)

@@ -1160,11 +1160,12 @@ def test_weights_beyond_the_range_of_float64_are_refused_and_small_ones_kept():
 
 
 def test_constant_values_and_single_blocks_are_exact_far_from_zero():
-    for block_size in (1, 2, 3):
-        flat = compute_weighted_block_stats(
-            [2.0**52 + 1.0] * 5, [0.4, 0.2, 0.3, 0.1, 0.5], block_size=block_size
-        )
-        assert (flat.mean, flat.block_variance, flat.standard_error) == (2.0**52 + 1.0, 0.0, 0.0)
+    for value in (2.0**52 + 1.0, -1.1e9 / 3.0):
+        for block_size in (1, 2, 3):
+            flat = compute_weighted_block_stats(
+                [value] * 7, [0.4, 0.2, 0.3, 0.1, 0.5, 0.7, 0.6], block_size=block_size
+            )
+            assert (flat.mean, flat.block_variance, flat.standard_error) == (value, 0.0, 0.0)
     whole = compute_weighted_block_stats([2.0**52, 2.0**52 + 4.0], [3.0, 1.0], block_size=10**30)
     assert (whole.mean, whole.n_blocks) == (2.0**52 + 1.0, 1)
     assert whole.block_variance is None and whole.standard_error is None
@@ -1234,6 +1235,14 @@ def test_block_statistics_request_memory_once_and_first(monkeypatch):
         tracemalloc.stop()
         assert len(requests) == 1
         assert peak < requests[0] < 4 * peak
+
+    # Blocks of one observation need no mean of their own.
+    calls = []
+    mean = model_eval._weighted_mean
+    with monkeypatch.context() as patch:
+        patch.setattr(model_eval, "_weighted_mean", lambda *a: calls.append(a) or mean(*a))
+        compute_weighted_block_stats(values, weights, block_size=1)
+    assert len(calls) == 1
 
     def refuse(*, additional_bytes: int) -> None:
         raise MemoryError("refused")
