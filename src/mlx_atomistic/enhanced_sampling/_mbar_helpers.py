@@ -378,7 +378,8 @@ def _state_path_workspace_bytes(n_selected: int) -> int:
 def _binding_workspace_bytes(n_bins: int, n_selected: int, covariance_type: type | None) -> int:
     """Forecast peak scratch bytes for ``binding_free_energy_from_1d_pmf``."""
 
-    vectors = 32 * n_bins + 192 * n_selected + 65_536
+    # The profile checks end before the arrays of the selected bins reach their peak.
+    vectors = 40 * n_bins + 112 * n_selected + 65_536
     if covariance_type is None:
         return vectors
     # A few square blocks of one row or more are alive while the variance is summed.
@@ -682,13 +683,24 @@ def _validate_range_pair(bounds: object, *, name: str) -> tuple[float, float]:
     return lo, hi
 
 
+def _cut_bins(edges: np.ndarray, lo: float, hi: float) -> tuple[int, int]:
+    """Return the first bin that ``[lo, hi]`` cuts and the end of these bins, without an array.
+
+    Both stay within the profile, also for edges that are not checked yet.
+    """
+
+    n_bins = edges.size - 1
+    first = max(int(np.searchsorted(edges, lo, side="right")) - 1, 0)
+    stop = min(int(np.searchsorted(edges, hi, side="left")), n_bins)
+    return first, max(first, stop)
+
+
 def _bin_parts(
     edges: np.ndarray, free_energy: np.ndarray, lo: float, hi: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the occupied bins that ``[lo, hi]`` cuts and the ends of their parts inside it."""
 
-    first = int(np.searchsorted(edges, lo, side="right")) - 1
-    stop = int(np.searchsorted(edges, hi, side="left"))
+    first, stop = _cut_bins(edges, lo, hi)
     bins = first + np.flatnonzero(np.isfinite(free_energy[first:stop]))
     return bins, np.maximum(edges[bins], lo), np.minimum(edges[bins + 1], hi)
 

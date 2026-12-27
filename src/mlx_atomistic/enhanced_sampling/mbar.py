@@ -24,6 +24,7 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _binding_workspace_bytes,
     _check_rows_finite,
     _count_woodbury_null_modes,
+    _cut_bins,
     _freeze_array,
     _geyer_ips_1d,
     _inspect_mbar_inputs,
@@ -1107,7 +1108,7 @@ def binding_free_energy_from_1d_pmf(
             contains no finite PMF bins, or if the result does not fit in
             float64.
         MemoryError: If the forecasted workspace exceeds the shared memory
-            budget. The one check precedes any access to the covariance.
+            budget. The one check precedes the first array of the profile's size.
     """
 
     if not isinstance(pmf, PMF1DResult):
@@ -1142,20 +1143,33 @@ def binding_free_energy_from_1d_pmf(
     centers = np.asarray(pmf.centers, dtype=np.float64)
     free_energy = np.asarray(pmf.free_energy, dtype=np.float64)
     uncertainty = np.asarray(pmf.uncertainty, dtype=np.float64)
-    if edges.ndim != 1 or edges.size < 2 or not np.all(np.isfinite(edges)):
+    if edges.ndim != 1 or edges.size < 2:
         msg = "pmf.edges must be a finite 1D array with at least 2 entries"
         raise ValueError(msg)
-    dr = np.diff(edges)
-    if np.any(dr <= 0.0):
-        msg = "pmf.edges must be strictly increasing"
-        raise ValueError(msg)
-    n_bins = dr.shape[0]
+    n_bins = edges.size - 1
     if (
         centers.shape != (n_bins,)
         or free_energy.shape != (n_bins,)
         or uncertainty.shape != (n_bins,)
     ):
         msg = "pmf centers, free_energy, and uncertainty must match bin count"
+        raise ValueError(msg)
+
+    # Count the bins from the stored edges. The first array comes after the request.
+    cuts = (_cut_bins(edges, b_lo, b_hi), _cut_bins(edges, u_lo, u_hi))
+    n_selected = min(n_bins, sum(stop - first for first, stop in cuts))
+    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
+    _admission.admit(
+        additional_bytes=_binding_workspace_bytes(
+            n_bins, n_selected, None if cov_source is None else type(cov_source)
+        )
+    )
+
+    if not np.all(np.isfinite(edges)):
+        msg = "pmf.edges must be a finite 1D array with at least 2 entries"
+        raise ValueError(msg)
+    if np.any(np.diff(edges) <= 0.0):
+        msg = "pmf.edges must be strictly increasing"
         raise ValueError(msg)
     if not np.all(np.isfinite(centers)):
         msg = "pmf.centers must be finite"
@@ -1186,13 +1200,6 @@ def binding_free_energy_from_1d_pmf(
     if not np.all(np.isfinite(selected_unc)) or np.any(selected_unc < 0.0):
         msg = "pmf.uncertainty must be finite and non-negative on selected bins"
         raise ValueError(msg)
-
-    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
-    _admission.admit(
-        additional_bytes=_binding_workspace_bytes(
-            n_bins, selected.size, None if cov_source is None else type(cov_source)
-        )
-    )
 
     def log_volume(inner: np.ndarray, outer: np.ndarray) -> np.ndarray:
         if geometry == "cylindrical":

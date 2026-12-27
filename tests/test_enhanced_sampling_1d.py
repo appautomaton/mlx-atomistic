@@ -2093,6 +2093,41 @@ def test_binding_reads_only_the_selected_covariance_within_one_request(monkeypat
         if ranges is few:
             assert requests[1] < diagonal.nbytes
 
+    # The request also covers the checks of the whole profile, and nothing precedes it.
+    long = _profile(np.linspace(0.0, 30.0, 2001), np.zeros(2000))
+    thin = {"bound_range": (0.0, 0.01), "unbound_range": (29.99, 30.0)}
+    dense = {"bound_range": (0.0, 15.0), "unbound_range": (15.0, 30.0)}
+    for ranges in (thin, dense):
+        for refused in (False, True):
+            before: list[int] = []
+
+            def measure(*, additional_bytes: int, before=before, refused=refused) -> None:
+                before.extend((tracemalloc.get_traced_memory()[1], additional_bytes))
+                if refused:
+                    raise MemoryError("no room")
+
+            monkeypatch.setattr(_admission, "admit", measure)
+            tracemalloc.start()
+            try:
+                if refused:
+                    with pytest.raises(MemoryError, match="no room"):
+                        binding_free_energy_from_1d_pmf(long, **ranges)
+                else:
+                    binding_free_energy_from_1d_pmf(long, **ranges)
+                    assert tracemalloc.get_traced_memory()[1] <= before[1]
+            finally:
+                tracemalloc.stop()
+            assert len(before) == 2 and before[0] < 8 * 2000  # Less than one array.
+    monkeypatch.setattr(_admission, "admit", record)
+    # Edges in a wrong order count no more bins than there are, and are then refused.
+    for edges in ([3.0, 2.0, 1.0, 0.0], [0.0, np.nan, 2.0, 3.0]):
+        requests.clear()
+        with pytest.raises(ValueError, match="pmf.edges must be"):
+            binding_free_energy_from_1d_pmf(
+                _profile(edges, np.zeros(3)), bound_range=(0.0, 1.0), unbound_range=(2.0, 3.0)
+            )
+        assert len(requests) == 1 and requests[0] < 2**17
+
     class Rows(list):
         def __getitem__(self, index):
             if index >= 6:
