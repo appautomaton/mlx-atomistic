@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Literal
 
-import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
@@ -42,6 +41,7 @@ from mlx_atomistic.dft.periodic_scf import (
     _run_periodic_scf_fixed_topology,
     run_periodic_scf,
 )
+from mlx_atomistic.dft.potentials import _RECIPROCAL_DATA_CACHE_LIMIT
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
 from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
@@ -478,10 +478,6 @@ def _resolve_stress_request(
             raise ValueError(
                 f"collinear spin {route_label} requires standard Hpsi precision"
             )
-        if mx.default_device().type != mx.DeviceType.cpu:
-            raise ValueError(
-                f"collinear spin {route_label} supports CPU execution only"
-            )
         if any(
             pseudo.format != PseudopotentialFormat.GTH
             for pseudo in system.pseudopotentials
@@ -714,10 +710,11 @@ def periodic_analytic_stress(
             and the total-density PBE gradient with respect to cell strain
             (using float64 host preprocessing and Ewald derivatives, float64
             grid reductions on CPU, and double-float compensated grid
-            reductions on Metal). Collinear spin analytic stress is supported
-            on CPU only for GTH systems with fixed-magnetization,
-            fixed-occupation ``ProductionSpinPBEExchangeCorrelation``,
-            standard ``Hpsi`` precision, unreduced k-point meshes, and
+            and double-float compensated grid reductions on Metal). Collinear
+            spin analytic stress is supported on CPU and Metal for GTH systems
+            with fixed-magnetization, fixed-occupation
+            ``ProductionSpinPBEExchangeCorrelation``, standard ``Hpsi``
+            precision, unreduced k-point meshes, and
             ``electronic_response="frozen_variational"``.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
@@ -854,9 +851,10 @@ def periodic_finite_difference_stress(
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system at the
             unstrained cell. Collinear spin frozen finite-difference stress is
-            supported on CPU only for GTH systems with fixed-magnetization,
-            fixed-occupation ``ProductionSpinPBEExchangeCorrelation``, standard
-            ``Hpsi`` precision, unreduced k-point meshes, and
+            supported on CPU and Metal for GTH systems with
+            fixed-magnetization, fixed-occupation
+            ``ProductionSpinPBEExchangeCorrelation``, standard ``Hpsi``
+            precision, unreduced k-point meshes, and
             ``electronic_response="frozen_variational"``.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
@@ -910,6 +908,15 @@ def periodic_finite_difference_stress(
     continuation_uses = 0
     if is_spin:
         assert spin_owned_by_channel is not None
+        strained_cells = (
+            4
+            if resolved.mode == "isotropic"
+            else 4 * len(_requested_components(resolved.mode))
+        )
+        # Strained cells populate up to _RECIPROCAL_DATA_CACHE_LIMIT cached reciprocal grids.
+        cached_reciprocal_bytes = (
+            min(strained_cells, _RECIPROCAL_DATA_CACHE_LIMIT) * 69 * system.grid.size
+        )
         _admission.admit(
             additional_bytes=_spin_frozen_energy_workspace_bytes(
                 system,
@@ -918,6 +925,7 @@ def periodic_finite_difference_stress(
                 band_count=resolved_n_bands,
                 config=resolved_scf,
             )
+            + cached_reciprocal_bytes
         )
         _validate_compact_orbital_finiteness(
             spin_owned_by_channel,
