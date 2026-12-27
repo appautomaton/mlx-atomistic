@@ -51,6 +51,9 @@ from mlx_atomistic.dft.pseudopotentials import (
 )
 from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
+    _df_add,
+    _df_reduce_pair,
+    _df_two_prod,
     _float64_grid_integral,
 )
 
@@ -144,9 +147,86 @@ def _inverse_3x3(matrix: mx.array) -> mx.array:
     return adjugate / _determinant_3x3(matrix)
 
 
-def _apply_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
-    """Multiply trailing 3-vectors by a 3 by 3 matrix in full float32 precision."""
+def _df_sum_scalar(values: mx.array) -> mx.array:
+    if values.size == 0:
+        return mx.array(0.0, dtype=mx.float32)
+    hi, lo = _df_reduce_pair(values, mx.zeros_like(values))
+    return hi[0] + lo[0]
 
+
+def _df_dot_scalar(a: mx.array, b: mx.array) -> mx.array:
+    if a.size == 0:
+        return mx.array(0.0, dtype=mx.float32)
+    hi, lo = _df_reduce_pair(*_df_two_prod(a.reshape(-1), b.reshape(-1)))
+    return hi[0] + lo[0]
+
+
+@mx.custom_function
+def _df_sum_metal(values: mx.array) -> mx.array:
+    return _df_sum_scalar(values)
+
+
+@_df_sum_metal.vjp
+def _df_sum_metal_vjp(
+    primals: mx.array,
+    cotangent: mx.array,
+    _output: mx.array,
+) -> mx.array:
+    return mx.broadcast_to(cotangent, primals.shape)
+
+
+@mx.custom_function
+def _df_scale_real_by_inv_volume_metal(
+    field: mx.array,
+    volume_scale: mx.array,
+) -> mx.array:
+    return field / volume_scale
+
+
+@_df_scale_real_by_inv_volume_metal.vjp
+def _df_scale_real_by_inv_volume_metal_vjp(
+    primals: tuple[mx.array, mx.array],
+    cotangent: mx.array,
+    _output: mx.array,
+) -> tuple[mx.array, mx.array]:
+    field, volume_scale = primals
+    grad_field = cotangent / volume_scale
+    grad_scale = -_df_dot_scalar(cotangent, field) / (volume_scale * volume_scale)
+    return (grad_field, grad_scale)
+
+
+@mx.custom_function
+def _df_scale_complex_by_inv_volume_metal(
+    field: mx.array,
+    volume_scale: mx.array,
+) -> mx.array:
+    return field / volume_scale
+
+
+@_df_scale_complex_by_inv_volume_metal.vjp
+def _df_scale_complex_by_inv_volume_metal_vjp(
+    primals: tuple[mx.array, mx.array],
+    cotangent: mx.array,
+    _output: mx.array,
+) -> tuple[mx.array, mx.array]:
+    field, volume_scale = primals
+    grad_field = cotangent / volume_scale
+    if field.size == 0:
+        total = mx.array(0.0, dtype=mx.float32)
+    else:
+        re_hi, re_lo = _df_two_prod(
+            mx.real(cotangent).reshape(-1), mx.real(field).reshape(-1)
+        )
+        im_hi, im_lo = _df_two_prod(
+            mx.imag(cotangent).reshape(-1), mx.imag(field).reshape(-1)
+        )
+        hi, lo = _df_reduce_pair(*_df_add(re_hi, re_lo, im_hi, im_lo))
+        total = hi[0] + lo[0]
+    grad_scale = -total / (volume_scale * volume_scale)
+    return (grad_field, grad_scale)
+
+
+def _apply_3x3_explicit(vectors: mx.array, matrix: mx.array) -> mx.array:
     x = vectors[..., 0]
     y = vectors[..., 1]
     z = vectors[..., 2]
@@ -158,6 +238,42 @@ def _apply_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
         ],
         axis=-1,
     )
+
+
+@mx.custom_function
+def _df_apply_3x3_metal(vectors: mx.array, matrix: mx.array) -> mx.array:
+    return _apply_3x3_explicit(vectors, matrix)
+
+
+@_df_apply_3x3_metal.vjp
+def _df_apply_3x3_metal_vjp(
+    primals: tuple[mx.array, mx.array],
+    cotangent: mx.array,
+    _output: mx.array,
+) -> tuple[mx.array, mx.array]:
+    vectors, matrix = primals
+    grad_vectors = _apply_3x3_explicit(cotangent, mx.transpose(matrix))
+    v = vectors.reshape(-1, 3)
+    c = cotangent.reshape(-1, 3)
+    entries = [
+        _df_dot_scalar(v[:, i], c[:, j])
+        for i in range(3)
+        for j in range(3)
+    ]
+    grad_matrix = mx.stack(entries, axis=0).reshape(3, 3)
+    return (grad_vectors, grad_matrix)
+
+
+def _apply_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
+    """Multiply trailing 3-vectors by a 3 by 3 matrix in full precision."""
+
+    if (
+        not _is_cpu_device()
+        and vectors.dtype == mx.float32
+        and matrix.dtype == mx.float32
+    ):
+        return _df_apply_3x3_metal(vectors, matrix)
+    return _apply_3x3_explicit(vectors, matrix)
 
 
 def _safe_norm(vectors: mx.array) -> tuple[mx.array, mx.array]:
@@ -226,12 +342,14 @@ def _scale_real_by_inv_volume(
     field: mx.array,
     volume_scale: mx.array,
 ) -> mx.array:
-    """Scale a real grid field by ``1 / volume_scale`` with float64 VJP on CPU."""
+    """Scale a real grid field by ``1 / volume_scale`` with high-precision VJP."""
 
     if _is_cpu_device():
         return (field.astype(mx.float64) / volume_scale.astype(mx.float64)).astype(
             field.dtype
         )
+    if field.dtype == mx.float32 and volume_scale.dtype == mx.float32:
+        return _df_scale_real_by_inv_volume_metal(field, volume_scale)
     return field / volume_scale
 
 
@@ -239,13 +357,15 @@ def _scale_complex_by_inv_volume(
     field: mx.array,
     volume_scale: mx.array,
 ) -> mx.array:
-    """Scale a complex grid field by ``1 / volume_scale`` with float64 VJP on CPU."""
+    """Scale a complex grid field by ``1 / volume_scale`` with high-precision VJP."""
 
     if _is_cpu_device():
         scale_f64 = volume_scale.astype(mx.float64)
         real = (mx.real(field).astype(mx.float64) / scale_f64).astype(mx.float32)
         imag = (mx.imag(field).astype(mx.float64) / scale_f64).astype(mx.float32)
         return real + 1j * imag
+    if field.dtype == mx.complex64 and volume_scale.dtype == mx.float32:
+        return _df_scale_complex_by_inv_volume_metal(field, volume_scale)
     return field / volume_scale
 
 
@@ -255,7 +375,7 @@ def _stable_scaled_real_sum(
     *,
     factor: float = 1.0,
 ) -> mx.array:
-    """Differentiably reduce a real grid array, accumulating in float64 on CPU."""
+    """Differentiably reduce a real grid array with high-precision accumulation."""
 
     if _is_cpu_device():
         scale_f64 = (
@@ -264,6 +384,8 @@ def _stable_scaled_real_sum(
             else mx.array(scale, dtype=mx.float64)
         )
         return (mx.sum(terms.astype(mx.float64)) * scale_f64 * float(factor)).astype(terms.dtype)
+    if terms.dtype == mx.float32:
+        return _df_sum_metal(terms) * (scale * float(factor))
     return mx.sum(terms) * (scale * float(factor))
 
 
@@ -496,13 +618,17 @@ class _PeriodicAnalyticStressGraph:
             smearing=result.smearing_width_hartree,
             xc_functional=xc_functional,
             xc_functional_name=result._xc_functional_name,
+            require_xc_functional_name=True,
             point_group_symmetry_reduced=result.point_group_symmetry_reduced,
+            allow_gpu=True,
         )
         self.pseudopotential_format = _periodic_pseudopotential_format(
             system.pseudopotentials,
             allow_nlcc=self.has_nlcc,
         )
-        cpu_reduction_bytes = 104 * self.grid_size if _is_cpu_device() else 0
+        reduction_bytes = (
+            104 * self.grid_size if _is_cpu_device() else 144 * self.grid_size
+        )
         if self.has_nlcc:
             max_radial = max(
                 (
@@ -513,10 +639,10 @@ class _PeriodicAnalyticStressGraph:
                 default=0,
             )
             _admission.ensure_workspace(
-                384 * self.grid_size + 64 * 1024 * max_radial + cpu_reduction_bytes
+                384 * self.grid_size + 64 * 1024 * max_radial + reduction_bytes
             )
-        elif cpu_reduction_bytes:
-            _admission.ensure_workspace(cpu_reduction_bytes)
+        else:
+            _admission.ensure_workspace(reduction_bytes)
         # Only the zero-strain orbital density and Ewald scalar are constant.
         # The graph still differentiates density scaling and reconstructs
         # strain-dependent projectors. The Ewald derivative is analytic.

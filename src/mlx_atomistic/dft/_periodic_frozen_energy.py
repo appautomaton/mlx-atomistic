@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.dft._compact import _CompactLaneState, _remap_initial_coefficients
+from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_davidson_subspace import _rayleigh_quotients_float64
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
 from mlx_atomistic.dft._periodic_hamiltonian import PeriodicKohnShamOperator
@@ -194,79 +195,82 @@ def _evaluate_periodic_frozen_energy(
         smearing=config.smearing or source.smearing_width_hartree,
         xc_functional=xc,
         xc_functional_name=source._xc_functional_name,
+        require_xc_functional_name=True,
         hpsi_precision=config.hpsi_precision,
         point_group_symmetry_reduced=(
             kpoint_mesh.point_group_symmetry_reduced
             or source.point_group_symmetry_reduced
         ),
+        allow_gpu=True,
     )
-    bases = _transported_bases(
-        system,
-        source,
-        cutoff_hartree=cutoff_hartree,
-        kpoint_mesh=kpoint_mesh,
-    )
-    owned = _transported_owned_results(source, bases)
-    density = _density_from_kpoints(
-        owned,
-        occupation=2.0 if source.smearing_width_hartree is None else None,
-        policy=config._compact_batch_policy(),
-        observer=observer,
-    )
-    dv = system.grid.dv
-    electron_count = _float64_grid_integral(density, dv)
-    if not np.isfinite(electron_count) or electron_count <= 0.0:
-        raise ValueError("frozen orbital density is non-finite or empty")
-    density = density * (system.electron_count / electron_count)
-    electron_count = _float64_grid_integral(density, dv)
-    gamma_basis = PlaneWaveBasis(
-        system.grid,
-        cutoff_hartree,
-        reciprocal_grid=bases[0].reciprocal_grid,
-        lane_label="gamma-local-potential",
-    )
-    hartree = hartree_potential(density, system.grid)
-    xc_density = density
-    if has_nlcc:
-        retained_core = source._retained_nlcc_core
-        if retained_core is not None and retained_core.matches(
-            system.pseudopotentials,
-            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
-            grid_shape=system.grid.shape,
-            positions=system.positions,
-        ):
-            core = retained_core
-        else:
-            core = _build_frozen_nlcc_core(
+    with _bounded_dft_allocator():
+        bases = _transported_bases(
+            system,
+            source,
+            cutoff_hartree=cutoff_hartree,
+            kpoint_mesh=kpoint_mesh,
+        )
+        owned = _transported_owned_results(source, bases)
+        density = _density_from_kpoints(
+            owned,
+            occupation=2.0 if source.smearing_width_hartree is None else None,
+            policy=config._compact_batch_policy(),
+            observer=observer,
+        )
+        dv = system.grid.dv
+        electron_count = _float64_grid_integral(density, dv)
+        if not np.isfinite(electron_count) or electron_count <= 0.0:
+            raise ValueError("frozen orbital density is non-finite or empty")
+        density = density * (system.electron_count / electron_count)
+        electron_count = _float64_grid_integral(density, dv)
+        gamma_basis = PlaneWaveBasis(
+            system.grid,
+            cutoff_hartree,
+            reciprocal_grid=bases[0].reciprocal_grid,
+            lane_label="gamma-local-potential",
+        )
+        hartree = hartree_potential(density, system.grid)
+        xc_density = density
+        if has_nlcc:
+            retained_core = source._retained_nlcc_core
+            if retained_core is not None and retained_core.matches(
                 system.pseudopotentials,
-                gamma_basis,
-                system.positions,
-            )
-        xc_density = (density + core.core_density_f32).astype(mx.float32)
-    xc_result = xc.evaluate(xc_density, system.grid)
-    local = _periodic_local_potential_grid(
-        system.pseudopotentials,
-        gamma_basis,
-        system.positions,
-        allow_nlcc=has_nlcc,
-    )
-    effective = mx.array(local + hartree + xc_result.potential)
-    band_energy = _frozen_band_energy(
-        owned,
-        effective,
-        system,
-        config=config,
-        observer=observer,
-        source=source,
-        allow_nlcc=has_nlcc,
-    )
-    hartree_energy = 0.5 * _float64_grid_dot(density, hartree, dv)
-    xc_energy = (
-        float(xc_result.total_energy_float64(dv))
-        if hasattr(xc_result, "total_energy_float64")
-        else _float64_grid_integral(xc_result.energy_density, dv)
-    )
-    density_xc = _float64_grid_dot(density, xc_result.potential, dv)
+                cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+                grid_shape=system.grid.shape,
+                positions=system.positions,
+            ):
+                core = retained_core
+            else:
+                core = _build_frozen_nlcc_core(
+                    system.pseudopotentials,
+                    gamma_basis,
+                    system.positions,
+                )
+            xc_density = (density + core.core_density_f32).astype(mx.float32)
+        xc_result = xc.evaluate(xc_density, system.grid)
+        local = _periodic_local_potential_grid(
+            system.pseudopotentials,
+            gamma_basis,
+            system.positions,
+            allow_nlcc=has_nlcc,
+        )
+        effective = mx.array(local + hartree + xc_result.potential)
+        band_energy = _frozen_band_energy(
+            owned,
+            effective,
+            system,
+            config=config,
+            observer=observer,
+            source=source,
+            allow_nlcc=has_nlcc,
+        )
+        hartree_energy = 0.5 * _float64_grid_dot(density, hartree, dv)
+        xc_energy = (
+            float(xc_result.total_energy_float64(dv))
+            if hasattr(xc_result, "total_energy_float64")
+            else _float64_grid_integral(xc_result.energy_density, dv)
+        )
+        density_xc = _float64_grid_dot(density, xc_result.potential, dv)
     ewald = periodic_ewald_energy(system.charges, system.positions, system.grid.cell)
     internal = band_energy - hartree_energy + xc_energy - density_xc + ewald
     entropy_correction = -(

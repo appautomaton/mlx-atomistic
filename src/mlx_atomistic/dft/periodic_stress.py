@@ -335,10 +335,13 @@ def periodic_analytic_stress(
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system at the
             current cell. Scalar norm-conserving UPF inputs with nonlinear
-            core correction are supported on CPU for spin-unpolarized
+            core correction are supported on CPU or Metal for spin-unpolarized
             fixed-occupation `ProductionPBEExchangeCorrelation` states and
             differentiate core volume normalization, core radial response,
-            and the total-density PBE gradient with respect to cell strain.
+            and the total-density PBE gradient with respect to cell strain
+            (using float64 host preprocessing and Ewald derivatives, float64
+            grid reductions on CPU, and double-float compensated grid
+            reductions on Metal).
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
         n_bands: Fixed computed band count.
@@ -404,6 +407,7 @@ def periodic_analytic_stress(
             if isinstance(base_result, PeriodicSCFResult)
             else None
         ),
+        require_xc_functional_name=isinstance(base_result, PeriodicSCFResult),
         hpsi_precision=resolved_scf.hpsi_precision,
         point_group_symmetry_reduced=(
             kpoint_mesh.point_group_symmetry_reduced
@@ -412,6 +416,7 @@ def periodic_analytic_stress(
                 and base_result.point_group_symmetry_reduced
             )
         ),
+        allow_gpu=True,
     )
     started = perf_counter()
     scf_evaluations = 0
@@ -547,6 +552,7 @@ def periodic_finite_difference_stress(
             if isinstance(base_result, PeriodicSCFResult)
             else None
         ),
+        require_xc_functional_name=isinstance(base_result, PeriodicSCFResult),
         hpsi_precision=resolved_scf.hpsi_precision,
         point_group_symmetry_reduced=(
             kpoint_mesh.point_group_symmetry_reduced
@@ -555,6 +561,7 @@ def periodic_finite_difference_stress(
                 and base_result.point_group_symmetry_reduced
             )
         ),
+        allow_gpu=True,
     )
     started = perf_counter()
     scf_evaluations = 0
