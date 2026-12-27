@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import mlx_atomistic.qc.ensemble_spectroscopy as ensemble_mod
+from mlx_atomistic import _admission
 from mlx_atomistic.analysis import compute_dihedrals, compute_distances
 from mlx_atomistic.qc.ensemble_spectroscopy import (
     ChromophoreModeSpec,
@@ -156,6 +157,74 @@ def test_statistical_inefficiency_ar1_trend_and_edge_cases() -> None:
     assert estimate_statistical_inefficiency(ar1_corr * 1e200) == pytest.approx(
         g_corr, rel=1e-12
     )
+
+
+def _direct_monotone_inefficiency(series: np.ndarray) -> float:
+    """Sum the initial positive monotone sequence of pair averages one lag at a time."""
+
+    n = len(series)
+    values = series - math.fsum(series) / n
+    variance = math.fsum(values * values) / n
+    lowest, total = 1.0, 0.0
+    for lag in range(1, n):
+        average = math.fsum(values[lag:] * values[:-lag]) / (n - lag) / variance
+        if average <= 0.0:
+            break
+        lowest = min(lowest, average)
+        total += (1.0 - lag / n) * lowest
+    return min(float(n), max(1.0, 1.0 + 2.0 * total))
+
+
+def test_statistical_inefficiency_ignores_offset_and_survives_extremes() -> None:
+    """Compare with direct pair averages at exact offsets and at both ends of float64."""
+
+    blocks = np.repeat(np.tile([-1.0, 1.0], 8), 40) * 2.0**-12
+    walk = np.cumsum([3, 1, -2, 4, 1, 1, -5, 2, -1, -4, 2, 2, 1, -3, 5, 1, -2]) * 2.0**-10
+    assert _direct_monotone_inefficiency(blocks) == pytest.approx(20.65625, rel=1e-12)
+    for series in (blocks, walk, walk[:9]):
+        expected = _direct_monotone_inefficiency(series)
+        found = estimate_statistical_inefficiency(series)
+        assert found == pytest.approx(expected, rel=1e-12)
+        assert estimate_statistical_inefficiency(series + 2.0**30) == found
+        # The last two span float64, so that neither their range nor their sum is finite.
+        unit = 2.0 * (series - np.min(series)) / np.ptp(series) - 1.0
+        with np.errstate(all="raise"):
+            for changed in (-series, 2.0**-1000 * series, 1.7e308 * unit, -1.7e308 * unit):
+                assert estimate_statistical_inefficiency(changed) == pytest.approx(
+                    expected, rel=1e-12
+                )
+
+
+def test_frame_selection_requests_the_longest_transform_once(monkeypatch) -> None:
+    """Admit one workspace for all replicas before any transform."""
+
+    replicas = [
+        ReplicaTrajectorySlice(f"r{count}", np.zeros((count, 1, 3)), np.sin(np.arange(count)))
+        for count in (8, 33, 16)
+    ]
+    requests: list[int] = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    ensemble = select_decorrelated_frames(replicas)
+    estimate_statistical_inefficiency(replicas[1].observable_trace)
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    assert [info.statistical_inefficiency for info in ensemble.replica_stats] == [
+        estimate_statistical_inefficiency(replica.observable_trace) for replica in replicas
+    ]
+
+    def refuse(*, additional_bytes: int) -> None:
+        raise MemoryError("refused")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    monkeypatch.setattr(np.fft, "rfft", lambda *_, **__: pytest.fail("a transform was started"))
+    for call in (
+        lambda: select_decorrelated_frames(replicas),
+        lambda: estimate_statistical_inefficiency(range(8)),
+    ):
+        with pytest.raises(MemoryError, match="refused"):
+            call()
 
 
 def test_multi_replica_decorrelation_burn_in_boundaries_and_weights() -> None:
