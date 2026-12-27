@@ -86,6 +86,28 @@ def test_weights_multiply_the_contributions(monkeypatch):
     np.testing.assert_allclose(astuple(blocks), repeated, rtol=1e-14)
 
 
+def test_only_one_block_of_a_sequence_is_converted_at_a_time(monkeypatch):
+    modes, weights = range(100, 119), [1.0 + 0.1 * index for index in range(19)]
+    expected = compute_harmonic_thermal(np.array(modes), 300.0, weights=np.array(weights))
+    sizes = []
+    convert = np.asarray
+
+    def recorded(values, *args, **kwargs):
+        sizes.append(len(values))
+        return convert(values, *args, **kwargs)
+
+    monkeypatch.setattr(harmonic_thermal, "_BLOCK", 4)
+    monkeypatch.setattr(np, "asarray", recorded)
+    result = compute_harmonic_thermal(modes, 300.0, weights=weights)
+    monkeypatch.undo()
+    assert max(sizes) == 4
+    np.testing.assert_allclose(astuple(result), astuple(expected), rtol=1e-14)
+    # A bad value in a later block keeps its own index.
+    weights[17] = 0.0
+    with pytest.raises(ValueError, match="value 17"):
+        compute_harmonic_thermal(modes, 300.0, weights=weights)
+
+
 def test_zero_temperature_leaves_the_zero_point_energy():
     ground = 0.5 * _QUANTUM * 330.0
     for temperature in (0, 1e-300, 0.05):

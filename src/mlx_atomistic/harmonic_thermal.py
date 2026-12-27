@@ -41,21 +41,37 @@ class HarmonicThermal:
     heat_capacity_kj_mol_k: float
 
 
-def _real_vector(values: object, name: str) -> np.ndarray:
-    raw = np.asarray(values)
+def _require_real_vector(raw: np.ndarray, name: str) -> None:
     if raw.ndim != 1 or raw.size == 0:
-        raise ValueError(f"{name} must be a one-dimensional array with at least one value")
-    # NumPy turns a truth value among numbers into 0 or 1.
-    has_flags = not hasattr(values, "dtype") and any(
-        isinstance(item, (bool, np.bool_)) for item in values
-    )
-    if raw.dtype.kind not in "iuf" or has_flags:
+        raise ValueError(f"{name} must be one-dimensional with at least one value")
+    if raw.dtype.kind not in "iuf":
         raise TypeError(f"{name} must contain real numbers")
-    return raw
 
 
-def _positive_block(raw: np.ndarray, start: int, name: str) -> np.ndarray:
-    block = np.asarray(raw[start : start + _BLOCK], dtype=np.float64)
+def _open_vector(values: object, name: str) -> np.ndarray | Sequence[float]:
+    """Return an array without a copy, or another sequence unread."""
+
+    if hasattr(values, "dtype"):
+        raw = np.asarray(values)
+        _require_real_vector(raw, name)
+        return raw
+    if not isinstance(values, Sequence) or len(values) == 0:
+        raise ValueError(f"{name} must be one-dimensional with at least one value")
+    return values
+
+
+def _positive_block(values: np.ndarray | Sequence[float], start: int, name: str) -> np.ndarray:
+    stop = min(start + _BLOCK, len(values))
+    if isinstance(values, np.ndarray):
+        raw = values[start:stop]
+    else:
+        items = [values[index] for index in range(start, stop)]
+        # NumPy turns a truth value among numbers into 0 or 1.
+        if any(isinstance(item, (bool, np.bool_)) for item in items):
+            raise TypeError(f"{name} must contain real numbers")
+        raw = np.asarray(items)
+        _require_real_vector(raw, name)
+    block = np.asarray(raw, dtype=np.float64)
     accepted = (block > 0.0) & np.isfinite(block)
     if not np.all(accepted):
         index = int(np.argmin(accepted))
@@ -117,17 +133,18 @@ def compute_harmonic_thermal(
     temperature = float(temperature_k)
     if not (math.isfinite(temperature) and temperature >= 0.0):
         raise ValueError(f"temperature_k must be finite and not negative, got {temperature:g}")
-    modes = _real_vector(wavenumbers_cm1, "wavenumbers_cm1")
-    factors = None if weights is None else _real_vector(weights, "weights")
-    if factors is not None and factors.shape != modes.shape:
+    modes = _open_vector(wavenumbers_cm1, "wavenumbers_cm1")
+    factors = None if weights is None else _open_vector(weights, "weights")
+    if factors is not None and len(factors) != len(modes):
         raise ValueError(
-            f"weights must have shape {modes.shape} like wavenumbers_cm1, got {factors.shape}"
+            f"weights must have the shape of wavenumbers_cm1, got {len(factors)} values "
+            f"for {len(modes)} modes"
         )
 
     thermal = BOLTZMANN_CONSTANT_KJ_MOL_K * temperature
     ground = excited = log_ground = capacity = 0.0
     with np.errstate(all="ignore"):
-        for start in range(0, modes.size, _BLOCK):
+        for start in range(0, len(modes), _BLOCK):
             quanta = _KJ_MOL_PER_CM1 * _positive_block(modes, start, "wavenumbers_cm1")
             factor = 1.0 if factors is None else _positive_block(factors, start, "weights")
             ratio = np.minimum(quanta / thermal, _FROZEN)
