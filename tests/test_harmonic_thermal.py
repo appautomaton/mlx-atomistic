@@ -108,6 +108,19 @@ def test_only_one_block_of_a_sequence_is_converted_at_a_time(monkeypatch):
         compute_harmonic_thermal(modes, 300.0, weights=weights)
 
 
+def test_rows_in_a_sequence_are_refused_before_conversion(monkeypatch):
+    scalars = [40.0, 300, np.float32(500.0), np.int64(900), np.array(1200.0)]
+    expected = compute_harmonic_thermal([40.0, 300.0, 500.0, 900.0, 1200.0], 300.0)
+    assert compute_harmonic_thermal(scalars, 300.0) == expected
+
+    monkeypatch.setattr(np, "asarray", lambda *_, **__: pytest.fail("converted a row"))
+    for rows in ([np.arange(1.0, 8.0)] * 4, [[1.0, 2.0]] * 4, [(1.0,)], [np.ones((1, 1))]):
+        with pytest.raises(ValueError, match="one-dimensional"):
+            compute_harmonic_thermal(rows, 300.0)
+        with pytest.raises(ValueError, match="one-dimensional"):
+            compute_quasi_rrho_entropy(rows, 300.0, crossover_cm1=100.0)
+
+
 def test_zero_temperature_leaves_the_zero_point_energy():
     ground = 0.5 * _QUANTUM * 330.0
     for temperature in (0, 1e-300, 0.05):

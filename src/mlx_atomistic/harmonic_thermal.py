@@ -107,16 +107,24 @@ def _open_vector(values: object, name: str) -> np.ndarray | Sequence[float]:
     return values
 
 
+def _single_value(item: object, name: str) -> object:
+    """Return an item of a sequence, but refuse a row before NumPy can expand it."""
+
+    # NumPy turns a truth value among numbers into 0 or 1.
+    if not isinstance(item, (bool, np.bool_)):
+        if isinstance(item, (int, float, np.number)) or getattr(item, "shape", None) == ():
+            return item
+        if hasattr(item, "__len__") and not isinstance(item, (str, bytes)):
+            raise ValueError(f"{name} must be one-dimensional with at least one value")
+    raise TypeError(f"{name} must contain real numbers")
+
+
 def _positive_block(values: np.ndarray | Sequence[float], start: int, name: str) -> np.ndarray:
     stop = min(start + _BLOCK, len(values))
     if isinstance(values, np.ndarray):
         raw = values[start:stop]
     else:
-        items = [values[index] for index in range(start, stop)]
-        # NumPy turns a truth value among numbers into 0 or 1.
-        if any(isinstance(item, (bool, np.bool_)) for item in items):
-            raise TypeError(f"{name} must contain real numbers")
-        raw = np.asarray(items)
+        raw = np.asarray([_single_value(values[index], name) for index in range(start, stop)])
         _require_real_vector(raw, name)
     block = np.asarray(raw, dtype=np.float64)
     accepted = (block > 0.0) & np.isfinite(block)
@@ -264,7 +272,8 @@ def compute_quasi_rrho_entropy(
     is not necessarily closer to experiment. The function does not look at the motion of a
     mode or at the symmetry of the molecule. The rotor is classical. If ``R T`` is small
     compared with the quantum of a mode at the crossover, its entropy is negative and the model
-    has no meaning. For 100 1/cm that happens below 17 K.
+    has no meaning. With the default inertia and a crossover of 100 1/cm that happens below
+    17 K.
 
     **Explicit rotors.** If a separate calculation such as `compute_hindered_rotor_thermal`
     replaces a mode, leave out its wavenumber here and in `compute_harmonic_thermal`.
