@@ -218,6 +218,72 @@ relaxed. `energy_slope` is the derivative of the relaxed energy in
 hartree/radian. The search finds a stationary point near the start. It
 does not compare other conformers or check second derivatives.
 
+### Interaction, relaxation and binding of two fragments
+
+Two molecules in a finite basis borrow functions from each other, which makes
+a complex look too stable. The counterpoise functions correct this. They answer
+different questions.
+
+| Question | Use | What it leaves out |
+| --- | --- | --- |
+| How strongly do the fragments interact at this geometry? | [`qc.compute_counterpoise_interaction`](../src/mlx_atomistic/qc/counterpoise.py) | The energy that it cost to deform each fragment. |
+| Where do two flexible fragments relax? | `qc.compute_counterpoise_total_gradient` | The comparison with separate fragments. |
+| How strongly is the complex bound? | The relaxed total minus the energies of both fragments, each relaxed alone | Zero-point and thermal motion. |
+
+Use the total to move atoms. The gradient of the interaction lacks the forces
+inside each fragment and can point the wrong way along a bond. For the
+subtraction in the last row, keep the functional, basis, auxiliary basis, grid
+level and dispersion the same in all calculations.
+
+This example uses hartree and bohr:
+
+```python
+from mlx_atomistic import qc
+
+hydrogen = qc.MolecularSystem.from_positions(["H", "H"], [[0, 0, 0], [1.5, 0, 0]])
+helium = qc.MolecularSystem.from_positions(["He"], [[0.7, 0, 5.0]])
+pair = qc.compute_counterpoise_total_gradient(
+    hydrogen, helium, "sto-3g", functional="b3lyp", dispersion="d3bj",
+)
+energy, gradient = pair.total_energy, pair.gradient
+on_hydrogen, on_helium = pair.forces[:2], pair.forces[2:]
+```
+
+The rows hold the atoms of the first fragment and then those of the second.
+`forces` is `-gradient`. `minimize_energy` expects the energy with the forces,
+and `qc.relax_at_dihedral` expects it with the gradient. A force term that
+returns these values needs its positions in bohr.
+
+With `dispersion="d3bj"` the total already contains the dispersion energy of
+the whole complex once. Do not add a `D3ForceTerm` or the dispersion part of
+the interaction. The energies of the separate fragments then need their own
+dispersion as well.
+
+**Precision.** `minimize_energy` keeps float64 positions only if you pass an
+`mx.float64` array without a cell, neighbor manager or virtual sites. It then
+runs on the CPU. A NumPy float64 array becomes float32.
+
+`QCForceTerm`, `KSForceTerm`, `CISForceTerm`, `TDAForceTerm` and `D3ForceTerm`
+read positions in float64, but the active device decides the type of the
+returned energy and forces. It is float32 on the GPU and float64 on the CPU.
+`minimize_energy` selects the CPU itself in the case above. In a direct call,
+for example for a finite difference, select it explicitly:
+
+```python
+import mlx.core as mx
+
+term = qc.D3ForceTerm(["H", "H", "He"], functional="b3lyp", unit="bohr", energy_unit="hartree")
+positions = mx.array([[0, 0, 0], [1.5, 0, 0], [0.7, 0, 5.0]], dtype=mx.float64)
+with mx.stream(mx.cpu):
+    energy, forces = term.energy_forces(positions)
+```
+
+`unit` and `energy_unit` only convert numbers. They default to angstrom and
+kJ/mol and change no precision. The `force_tolerance` of `minimize_energy` is in
+the units of the force term. Float64 positions do not tighten the electronic
+calculation. Its convergence limits and the precision of its integrals have
+their own settings.
+
 ## Shared compute budget
 
 Local compute jobs for the same OS user share one admission ledger across
