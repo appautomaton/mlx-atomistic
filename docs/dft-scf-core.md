@@ -69,7 +69,8 @@ during MD trajectories.
   `periodic_finite_difference_stress(...)` evaluate symmetric stress tensors
   for unpolarized GTH and scalar norm-conserving UPF systems without
   point-group mesh reduction, and on CPU or Metal for fixed-magnetization
-  collinear spin GTH systems with fixed integer occupations as documented in
+  collinear spin GTH and scalar norm-conserving UPF systems (with or without
+  nonlinear core correction) with fixed integer occupations as documented in
   [DFT Periodic Collinear Spin](./dft-periodic-spin.md). Analytic stress
   requires MLX PBE.
 

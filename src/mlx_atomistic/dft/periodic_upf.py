@@ -301,6 +301,74 @@ class _UPFRadialSplineTable:
 _UPF_SPLINE_CACHE: OrderedDict[str, _UPFRadialSplineTable] = OrderedDict()
 
 
+def _upf_max_q_bound(cell_matrix: np.ndarray, grid_shape: tuple[int, int, int]) -> float:
+    """Return an O(1) upper bound on full-grid |G| from the 3x3 cell matrix."""
+
+    reciprocal_rows = 2.0 * pi * np.linalg.inv(np.asarray(cell_matrix, dtype=np.float64)).T
+    half_shape = np.asarray(grid_shape, dtype=np.float64) * 0.5
+    return float(np.sum(half_shape * np.linalg.norm(reciprocal_rows, axis=1)))
+
+
+def _upf_spline_workspace_bytes(
+    pseudopotentials: Sequence[PseudopotentialData],
+    *,
+    cell_matrix: np.ndarray,
+    grid_shape: tuple[int, int, int],
+    q_scale: float = 1.0,
+    q_margin: float = 0.0,
+    need_nonlocal: bool = True,
+    need_core: bool = False,
+) -> tuple[int, int]:
+    """Return ``(persistent_table_bytes, peak_transform_scratch_bytes)`` for UPF splines.
+
+    Counts unique UPF species only (never per-ion or per-perturbation) and includes
+    ``local_grid``, every ``nonlocal_projectors`` ``radial_grid``, and ``core_charge_grid``
+    in the cold radial transform slab bound.
+    """
+
+    unique_species: dict[str, PseudopotentialData] = {}
+    for pseudo in pseudopotentials:
+        if pseudo.format == PseudopotentialFormat.UPF:
+            unique_species.setdefault(_pseudopotential_fingerprint(pseudo), pseudo)
+    if not unique_species:
+        return 0, 0
+    q_max_estimate = _upf_max_q_bound(cell_matrix, grid_shape) * float(q_scale) + float(q_margin)
+    bucket_q_max = _spline_q_max_bucket(q_max_estimate)
+    n_intervals = int(round(bucket_q_max * _UPF_SPLINE_INV_DQ))
+    # Persistent cubic spline arrays per species: 4 float64 + 4 float32 (= 48 B/interval)
+    # for local and each projector, plus 4 float32 (= 16 B/interval) for core when requested.
+    persistent_bytes = 0
+    max_radial = 0
+    max_group_projectors = 1
+    for pseudo in unique_species.values():
+        persistent_bytes += 48 * n_intervals
+        if pseudo.local_grid is not None:
+            max_radial = max(max_radial, int(pseudo.local_grid.size))
+        if need_nonlocal:
+            persistent_bytes += len(pseudo.nonlocal_projectors) * 48 * n_intervals
+            by_l: dict[int, int] = {}
+            for proj in pseudo.nonlocal_projectors:
+                by_l[int(proj.angular_momentum)] = by_l.get(int(proj.angular_momentum), 0) + 1
+                if proj.radial_grid is not None:
+                    max_radial = max(max_radial, int(proj.radial_grid.size))
+            if by_l:
+                max_group_projectors = max(max_group_projectors, max(by_l.values()))
+        if need_core and pseudo.core_charge_grid is not None:
+            persistent_bytes += 16 * n_intervals
+            max_radial = max(max_radial, int(pseudo.core_charge_grid.size))
+    # Cold transform slab is bounded by _RADIAL_TRANSFORM_CHUNK_SIZE (1024) q-nodes
+    # times the largest radial grid across local, projector, and core tables.
+    # Local/core chunks allocate ~64 B/(q*r), and grouped projector chunks allocate
+    # (3 + max_group_projectors) * 8 B/(q*r) for qr, bessel, integrand, and products.
+    bytes_per_qr = max(64, (3 + max_group_projectors) * 8)
+    transform_scratch_bytes = (
+        bytes_per_qr * min(n_intervals + 1, _RADIAL_TRANSFORM_CHUNK_SIZE) * max_radial
+        if max_radial > 0
+        else 0
+    )
+    return persistent_bytes, transform_scratch_bytes
+
+
 def _clear_upf_spline_cache() -> None:
     """Clear the process-level UPF radial spline cache."""
 
