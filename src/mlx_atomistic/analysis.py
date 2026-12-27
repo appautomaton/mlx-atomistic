@@ -1,4 +1,8 @@
-"""Core trajectory analysis, periodic imaging, and local electric-field Stark probes."""
+"""Core trajectory analysis, periodic imaging, and local electric-field Stark probes.
+
+Shortest periodic images do not depend on which vectors describe the lattice. Vectors that are
+too skewed to find them in float64 raise a ``ValueError``.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +17,7 @@ import mlx.core as mx
 import numpy as np
 from scipy.special import erfc
 
+from mlx_atomistic._nearest_image import IMAGE_OFFSETS, compact_cells, shortest_images
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
 
@@ -21,19 +26,6 @@ from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
 _FARADAY_KJ_PER_MOL_EV: float = 96.48533212331002
 KJ_MOL_ANGSTROM_E_TO_MV_CM: float = 100.0 / _FARADAY_KJ_PER_MOL_EV
 
-_TRICLINIC_OFFSETS: np.ndarray = np.asarray(
-    [
-        (0, 0, 0),
-        *[
-            (i, j, k)
-            for i in (-1, 0, 1)
-            for j in (-1, 0, 1)
-            for k in (-1, 0, 1)
-            if (i, j, k) != (0, 0, 0)
-        ],
-    ],
-    dtype=np.float64,
-)
 _SUPPORTED_FIELD_MODES = ("minimum_image", "ewald", "pme")
 _SUPPORTED_HBOND_MODES = ("donor_acceptor", "hydrogen_acceptor")
 _HBOND_SCRATCH_CAP_BYTES = 16 << 20
@@ -434,35 +426,41 @@ def _normalize_cells(
     raise ValueError(msg)
 
 
+def _image_cells(
+    cells: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return normalized cells with vectors in which the shortest image is easy to find.
+
+    They span the same lattice. Use them only for displacements between images, never to wrap
+    positions into the cell that the caller declared.
+    """
+
+    if cells is None or np.all(cells[2]):
+        return cells
+    return *compact_cells(*cells), cells[2]
+
+
 def _minimum_image_single(
     displacement: np.ndarray,
     matrix: np.ndarray,
     inv_matrix: np.ndarray,
     is_orthorhombic: bool,
 ) -> np.ndarray:
-    """Apply exact minimum-image convention to ``(..., 3)`` vectors for one cell."""
+    """Return the shortest images of ``(..., 3)`` vectors in a cell from `_image_cells`."""
 
     if displacement.size == 0:
         return displacement
     if is_orthorhombic:
         lengths = np.diag(matrix)
         return displacement - np.round(displacement / lengths) * lengths
-    fractional = displacement @ inv_matrix
-    base_offset = np.round(fractional)
-    base_disp = displacement - base_offset @ matrix
-    shifts = _TRICLINIC_OFFSETS @ matrix
-    candidates = base_disp[..., None, :] + shifts
-    dist_sq = np.sum(candidates * candidates, axis=-1)
-    best_idx = np.argmin(dist_sq, axis=-1)
-    chosen_offsets = _TRICLINIC_OFFSETS[best_idx]
-    return displacement + (chosen_offsets - base_offset) @ matrix
+    return shortest_images(displacement, matrix, inv_matrix)
 
 
 def _minimum_image_frames(
     displacements: np.ndarray,
     cells: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> np.ndarray:
-    """Apply minimum-image convention to ``(T, ..., 3)`` displacements."""
+    """Return the shortest images of ``(T, ..., 3)`` vectors in cells from `_image_cells`."""
 
     if cells is None or displacements.size == 0:
         return displacements
@@ -623,7 +621,7 @@ def unwrap_molecules(
     n_frames, n_atoms, _ = pos_3d.shape
     bonds_arr = _normalize_bonds(bonds, n_atoms)
     mol_ids = _normalize_molecule_ids(molecule_ids, n_atoms)
-    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
 
     levels, _ = _build_molecule_spanning_levels(n_atoms, bonds_arr, mol_ids)
     unwrapped = pos_3d.copy()
@@ -701,10 +699,11 @@ def wrap_molecules_to_box(
             raise ValueError(msg)
 
     levels, components = _build_molecule_spanning_levels(n_atoms, bonds_arr, mol_ids)
+    image_cells = _image_cells(cells)
     wrapped = pos_3d.copy()
     for parents, children in levels:
         raw_disp = pos_3d[:, children, :] - pos_3d[:, parents, :]
-        mic_disp = _minimum_image_frames(raw_disp, cells)
+        mic_disp = _minimum_image_frames(raw_disp, image_cells)
         wrapped[:, children, :] = wrapped[:, parents, :] + mic_disp
 
     if n_atoms == 0:
@@ -1100,7 +1099,7 @@ def compute_distances(
         msg = f"pair atom indices must lie in [0, {n_atoms})"
         raise ValueError(msg)
 
-    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     disp = pos_3d[:, pairs_arr[:, 1], :] - pos_3d[:, pairs_arr[:, 0], :]
     disp = _minimum_image_frames(disp, cells)
     distances = np.linalg.norm(disp, axis=-1)
@@ -1148,7 +1147,7 @@ def compute_angles(
         msg = f"triplet atom indices must lie in [0, {n_atoms})"
         raise ValueError(msg)
 
-    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     vec_ji = _minimum_image_frames(
         pos_3d[:, triplets_arr[:, 0], :] - pos_3d[:, triplets_arr[:, 1], :],
         cells,
@@ -1211,7 +1210,7 @@ def compute_dihedrals(
         msg = f"quadruplet atom indices must lie in [0, {n_atoms})"
         raise ValueError(msg)
 
-    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     b1 = _minimum_image_frames(
         pos_3d[:, quads_arr[:, 1], :] - pos_3d[:, quads_arr[:, 0], :],
         cells,
@@ -1317,7 +1316,7 @@ def compute_hbonds(
         raise ValueError(msg)
 
     # Validate cell early even when no candidates exist.
-    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
 
     n_dh = dh_arr.shape[0]
     n_acc = acc_arr.shape[0]
@@ -1348,7 +1347,7 @@ def compute_hbonds(
     contacts = np.zeros((n_frames, n_cand), dtype=bool)
     dist_cut = float(distance_cutoff)
     ang_cut = float(angle_cutoff_deg)
-    triclinic_offsets_mx = as_mx_array(_TRICLINIC_OFFSETS, dtype=mx.float32)
+    triclinic_offsets_mx = as_mx_array(IMAGE_OFFSETS, dtype=mx.float32)
 
     def _min_image_frame_mx(
         disp_mx: mx.array,
@@ -2220,6 +2219,9 @@ def compute_local_electric_field(
     if mode in {"ewald", "pme"} and cells is None:
         msg = f"periodic cell is required for mode={mode!r}"
         raise ValueError(msg)
+
+    if mode == "minimum_image":
+        cells = _image_cells(cells)
 
     # Group probes sharing the same exclusion set to avoid redundant reciprocal work.
     excl_groups: dict[frozenset[int], list[int]] = {}

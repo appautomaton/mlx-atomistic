@@ -11,7 +11,8 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell, as_mx_array
+from mlx_atomistic._nearest_image import prepare_cell, shortest_images
+from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
 from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
@@ -434,21 +435,7 @@ def _minimum_image_np(
             else np.diag(matrix)
         )
         return disp - np.round(disp / lengths) @ matrix
-    inv_matrix = np.linalg.inv(matrix)
-    base_offset = np.round(disp @ inv_matrix)
-    reduced = disp - base_offset @ matrix
-    offsets = np.asarray(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=np.float64)
-    shifts = offsets @ matrix
-    best_sq = np.sum(reduced * reduced, axis=-1)
-    chosen_offset = np.zeros_like(reduced)
-    for offset_vec, shift_vec in zip(offsets[1:], shifts[1:], strict=True):
-        cand = reduced + shift_vec
-        cand_sq = np.sum(cand * cand, axis=-1)
-        better = cand_sq < best_sq
-        if np.any(better):
-            best_sq = np.where(better, cand_sq, best_sq)
-            chosen_offset = np.where(better[..., None], offset_vec, chosen_offset)
-    return disp + (chosen_offset - base_offset) @ matrix
+    return shortest_images(disp, *prepare_cell(matrix))
 
 
 def _make_host_wrapper_f64(cell: Cell) -> Callable[[np.ndarray], np.ndarray]:
@@ -817,8 +804,10 @@ def interpolate_neb_path(
 
     When ``cell`` is provided, images follow the continuous unwrapped
     minimum-image displacement from ``reactant`` so adjacent images and bond
-    vectors remain smooth across periodic faces. Use a reduced cell, because a
-    tilt longer than the cell vector it follows can hide the nearest image.
+    vectors remain smooth across periodic faces. In ``float64`` the path does
+    not depend on which vectors describe the lattice. In ``float32`` use a
+    reduced cell, because a tilt longer than the cell vector it follows can
+    hide the nearest image.
     When ``cell`` is ``None`` and ``align=True`` with at least two atoms,
     ``product`` is rigidly aligned to ``reactant`` with a proper ``SO(3)``
     Kabsch rotation before interpolation.
