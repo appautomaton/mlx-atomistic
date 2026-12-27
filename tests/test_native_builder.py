@@ -517,6 +517,103 @@ def test_one_atom_under_two_names_is_refused_unless_alternates_separate_it() -> 
     )
 
 
+def _solvent_file(path: Path, records: list[tuple[str, str, str, float]]) -> Path:
+    """Write (residue, atom, altloc, x) records that all carry one overflowed number."""
+
+    if path.suffix == ".cif":
+        columns = ["auth_atom_id", "type_symbol", "label_alt_id", "auth_comp_id"]
+        columns += ["label_asym_id", "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z"]
+        lines = ["data_solvent", "loop_", *(f"_atom_site.{column}" for column in columns)]
+        lines += [
+            f"{atom} {atom[:2] if res == 'NA' else atom[0]} {alt or '.'} {res} W . {x} 0.0 0.0"
+            for res, atom, alt, x in records
+        ]
+    else:
+        lines = [
+            f"HETATM{i:5d}  {atom:<3s}{alt or ' '}{res:>3s} W****    {x:8.3f}{0.0:8.3f}{0.0:8.3f}"
+            f"  1.00  0.00          {atom if res == 'NA' else atom[0]:>2s}"
+            for i, (res, atom, alt, x) in enumerate(records, start=1)
+        ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+_WATER_AT = {"O": 0.0, "H1": 0.957, "H2": -0.24}
+
+
+def _waters(*atoms: str) -> list[tuple[str, str, str, float]]:
+    """Turn labels such as ``H1:2`` or ``O:1:B`` into atoms of numbered waters 5 angstrom apart."""
+
+    records = []
+    for label in atoms:
+        name, number, *altloc = label.split(":")
+        records.append(("HOH", name, "".join(altloc), 5.0 * int(number) + _WATER_AT[name]))
+    return records
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+@pytest.mark.parametrize(
+    ("atoms", "expected"),
+    [
+        (["O:1", "O:2", "O:3"], [5.0, 10.0, 15.0]),
+        (["O:1", "H1:1", "H2:1", "O:2", "H1:2", "H2:2"], [5.0, 10.0]),
+        # The hydrogens can come first, and one molecule can lack a hydrogen.
+        (["H1:1", "H2:1", "O:1", "H1:2", "O:2"], [5.0, 10.0]),
+        # Alternate locations belong to one water, also when the number repeats.
+        (["O:1:A", "O:2:B"], [5.0]),
+        (["O:1:A", "O:2:B", "O:3:A", "O:4:B"], [5.0, 15.0]),
+    ],
+)
+def test_waters_with_one_number_stay_separate_molecules(tmp_path, suffix, atoms, expected) -> None:
+    path = _solvent_file(tmp_path / f"w{suffix}", _waters(*atoms))
+    loaded = load_structure(path, use_gemmi=False)
+    assert loaded.atom_count == len(atoms)
+    result = clean_structure(loaded, keep_water="all")
+    kept = result.structure.residues()
+    assert [float(res.get_atom("O").position[0]) for res in kept] == expected
+    assert result.kept_waters == len(expected)
+    assert clean_structure(loaded).removed_waters == len(expected)
+    # Every water receives its own two hydrogens, from the cleaned or the loaded structure.
+    assert add_hydrogens(result.structure).atom_count == 3 * len(expected)
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+def test_ions_with_one_number_stay_separate(tmp_path, suffix) -> None:
+    ions = [("NA", "NA", "", 5.0 * i) for i in range(3)]
+    loaded = load_structure(_solvent_file(tmp_path / f"ions{suffix}", ions), use_gemmi=False)
+    kept = clean_structure(loaded).structure
+    np.testing.assert_array_equal(kept.positions()[:, 0], [0.0, 5.0, 10.0])
+    assert {atom.element for atom in kept.atoms()} == {"Na"}
+
+
+@pytest.mark.parametrize(
+    ("atoms", "message"),
+    [
+        # Atoms sorted by name do not say which hydrogens belong to which oxygen.
+        (["O:1", "O:2", "H1:1", "H1:2", "H2:1", "H2:2"], "belongs to another water"),
+        (["O:1", "H1:1", "H2:1", "H1:2", "H2:2"], "exactly one oxygen|another water"),
+        (["H1:1", "H2:1"], "exactly one oxygen"),
+        (["O:1", "H1:2", "H2:2", "O:2", "H1:1", "H2:1"], "belongs to another water"),
+        (["O:1", "O:2:A", "O:3:B"], "exactly one oxygen at each alternate"),
+        (["O:1:A", "O:2:A", "O:1:B", "O:2:B"], "other alternate locations"),
+    ],
+)
+def test_waters_that_cannot_be_told_apart_are_refused_only_when_kept(
+    tmp_path, atoms, message
+) -> None:
+    loaded = load_structure(_solvent_file(tmp_path / "w.pdb", _waters(*atoms)), use_gemmi=False)
+    with pytest.raises(ValueError, match=message):
+        clean_structure(loaded, keep_water="all")
+    assert clean_structure(loaded, keep_water="none").structure.atom_count == 0
+
+
+def test_a_repeated_atom_record_is_still_one_atom() -> None:
+    oxygen = AtomRecord("O", "O", np.zeros(3))
+    water = Residue("HOH", 1, atoms=[oxygen, AtomRecord("O", "O", np.zeros(3))])
+    result = clean_structure(Structure(chains=[Chain("A", [water])]), keep_water="all")
+    assert result.structure.atom_count == 1 and result.removed_altlocs == 1
+
+
 # Residues 38 and 39 in the first model of PDB entry 1GB1, joined by a peptide bond.
 _OBSERVED_PEPTIDE = {
     "GLY": {

@@ -6,7 +6,7 @@ import copy
 import importlib.util
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +33,8 @@ from mlx_atomistic.prep.prepare import MissingPrepDependencyError
 
 # CHARMM spelling of the ILE delta methyl. All tables here use the PDB spelling.
 _ILE_PDB_NAMES = {"CD": "CD1", "HD1": "HD11", "HD2": "HD12", "HD3": "HD13"}
+
+_WATER_OH_CUTOFF = 1.35
 
 WaterRetentionMode = Literal["none", "all", "buried"]
 ResidueKey = tuple[str, int, str]
@@ -238,7 +240,7 @@ class Structure:
                     o_pos = self._atom_pos_from_slice(res_atoms, o_idx)
                     for h_idx in hyd_indices:
                         h_pos = self._atom_pos_from_slice(res_atoms, h_idx)
-                        if float(np.linalg.norm(o_pos - h_pos)) <= 1.35:
+                        if float(np.linalg.norm(o_pos - h_pos)) <= _WATER_OH_CUTOFF:
                             _add(o_idx, h_idx)
                 continue
 
@@ -1087,13 +1089,39 @@ def _load_structure_gemmi(path: Path, *, model_index: int = 0) -> Structure:
     )
 
 
-def _use_pdb_atom_names(structure: Structure) -> Structure:
-    """Rename the ILE delta methyl of CHARMM files in place, without moving an atom."""
+def _separate_solvent(residue: Residue) -> list[Residue]:
+    """Split a record that repeats an atom name into its water molecules or ions.
 
-    for residue in structure.residues():
-        if canonical_amino_acid(residue.name) == "ILE":
-            for atom in residue.atoms:
-                atom.name = _ILE_PDB_NAMES.get(atom.name, atom.name)
+    Files can give many waters one number, for example ``****`` or a missing
+    mmCIF number. A new molecule starts where a name repeats at one alternate
+    location with another position. The atom order does not change.
+    """
+
+    if not (is_water_residue(residue.name) or is_ion_residue(residue.name)):
+        return [residue]
+    molecules: list[list[AtomRecord]] = []
+    seen: dict[tuple[str, str], np.ndarray] = {}
+    for atom in residue.atoms:
+        first = seen.get((atom.name, atom.altloc))
+        if not molecules or (first is not None and not np.array_equal(first, atom.position)):
+            molecules.append([])
+            seen = {}
+        molecules[-1].append(atom)
+        seen.setdefault((atom.name, atom.altloc), atom.position)
+    if len(molecules) < 2:
+        return [residue]
+    return [replace(residue, atoms=atoms) for atoms in molecules]
+
+
+def _normalize_identity(structure: Structure) -> Structure:
+    """Give one ILE methyl name and one record per solvent molecule, in place."""
+
+    for chain in structure.chains:
+        chain.residues = [part for res in chain.residues for part in _separate_solvent(res)]
+        for residue in chain.residues:
+            if canonical_amino_acid(residue.name) == "ILE":
+                for atom in residue.atoms:
+                    atom.name = _ILE_PDB_NAMES.get(atom.name, atom.name)
     return structure
 
 
@@ -1106,7 +1134,9 @@ def load_structure(
     """Load a PDB or mmCIF structure using pure Python or an optional gemmi fast path.
 
     The CHARMM name ``CD`` of the isoleucine methyl carbon becomes the PDB name
-    ``CD1``, together with its hydrogens. Other names stay as written.
+    ``CD1``, together with its hydrogens. Waters and ions that share one residue
+    number become separate residues with that number. Other names and numbers
+    stay as written.
 
     Args:
         path: Path to a ``.pdb``, ``.ent``, ``.cif``, or ``.mmcif`` file.
@@ -1131,10 +1161,10 @@ def load_structure(
         if not gemmi_available:
             msg = "gemmi is required when use_gemmi=True"
             raise MissingPrepDependencyError(msg)
-        return _use_pdb_atom_names(_load_structure_gemmi(file_path, model_index=model_index))
+        return _normalize_identity(_load_structure_gemmi(file_path, model_index=model_index))
     if use_gemmi is None and gemmi_available:
         try:
-            return _use_pdb_atom_names(
+            return _normalize_identity(
                 _load_structure_gemmi(file_path, model_index=model_index)
             )
         except Exception:
@@ -1142,8 +1172,8 @@ def load_structure(
 
     suffix = file_path.suffix.lower()
     if suffix in {".cif", ".mmcif"}:
-        return _use_pdb_atom_names(_parse_mmcif(file_path, model_index=model_index))
-    return _use_pdb_atom_names(_parse_pdb(file_path, model_index=model_index))
+        return _normalize_identity(_parse_mmcif(file_path, model_index=model_index))
+    return _normalize_identity(_parse_pdb(file_path, model_index=model_index))
 
 
 def _select_alternate_residues(chain: Chain) -> tuple[int, dict[ResidueKey, Residue]]:
@@ -1189,6 +1219,56 @@ def _select_alternate_residues(chain: Chain) -> tuple[int, dict[ResidueKey, Resi
     return removed, reduced
 
 
+def _identity_conflict(residue: Residue) -> str | None:
+    """Say why the atoms of one record do not describe one molecule."""
+
+    seen: dict[tuple[str, str], np.ndarray] = {}
+    for atom in residue.atoms:
+        first = seen.setdefault((atom.name, atom.altloc), atom.position)
+        if first is not atom.position and not np.array_equal(first, atom.position):
+            return (
+                f"gives two positions for atom {atom.name} at one alternate location. "
+                "Check for one atom under two names"
+            )
+    if is_water_residue(residue.name):
+        locations = {(a.name, a.altloc) for a in residue.atoms if a.element == "O"}
+        altlocs = sorted(altloc for _, altloc in locations)
+        if not altlocs or len(set(altlocs)) < len(altlocs) or (altlocs[0] == "" and altlocs[1:]):
+            return "is a water without exactly one oxygen at each alternate location"
+    return None
+
+
+def _shared_number_conflict(molecules: Sequence[Residue]) -> str | None:
+    """Say why solvent molecules with one residue number cannot be told apart."""
+
+    if len({frozenset(atom.altloc for atom in mol.atoms) for mol in molecules}) > 1:
+        return "shares its number with solvent that has other alternate locations"
+    for molecule in molecules:
+        oxygens = [atom.position for atom in molecule.atoms if atom.element == "O"]
+        for atom in molecule.atoms:
+            if atom.element == "H" and not any(
+                np.linalg.norm(atom.position - oxygen) <= _WATER_OH_CUTOFF for oxygen in oxygens
+            ):
+                return f"shares its number, and its atom {atom.name} belongs to another water"
+    return None
+
+
+def _identity_conflicts(chain: Chain) -> dict[int, str]:
+    """Return an error message for each ambiguous residue, by ``id`` of the residue."""
+
+    conflicts: dict[int, str] = {}
+    for key, run in groupby(chain.residues, key=lambda residue: residue.key):
+        residues = list(run)
+        solvent = [r for r in residues if is_water_residue(r.name) or is_ion_residue(r.name)]
+        shared = _shared_number_conflict(solvent) if len(solvent) > 1 else None
+        reasons = {id(molecule): shared for molecule in solvent}
+        for residue in residues:
+            reason = _identity_conflict(residue) or reasons.get(id(residue))
+            if reason is not None:
+                conflicts[id(residue)] = f"residue {residue.name} {key} {reason}"
+    return conflicts
+
+
 def _resolve_altlocs(residue: Residue) -> int:
     """Resolve alternate conformations in place and return removed atom count."""
 
@@ -1198,15 +1278,6 @@ def _resolve_altlocs(residue: Residue) -> int:
         if atom.name not in grouped:
             name_order.append(atom.name)
             grouped[atom.name] = []
-        if is_protein_residue(residue.name) and any(
-            other.altloc == atom.altloc and not np.array_equal(other.position, atom.position)
-            for other in grouped[atom.name]
-        ):
-            msg = (
-                f"residue {residue.name} {residue.key} gives two positions for atom {atom.name} "
-                "at one alternate location. Check for one atom under two names."
-            )
-            raise ValueError(msg)
         grouped[atom.name].append(atom)
 
     # Determine preferred altloc for the residue from atoms that have multiple altlocs.
@@ -1456,15 +1527,16 @@ def clean_structure(
         ``CleanStructureResult`` with the cleaned structure and diagnostic tables.
 
     Raises:
-        ValueError: If ``keep_water`` is unknown, or if a protein residue gives
-            two positions for one atom at the same alternate location.
+        ValueError: If ``keep_water`` is unknown, if a retained residue gives two
+            positions for one atom, or if retained waters or ions that share one
+            number cannot be told apart.
     """
 
     if keep_water not in {"none", "all", "buried"}:
         msg = f"unsupported keep_water policy {keep_water!r}, expected 'none', 'all', or 'buried'"
         raise ValueError(msg)
 
-    work = _use_pdb_atom_names(structure.copy())
+    work = _normalize_identity(structure.copy())
     selected_chains = set(chains) if chains is not None else None
     if selected_chains is not None:
         work.chains = [c for c in work.chains if c.chain_id in selected_chains]
@@ -1472,10 +1544,12 @@ def clean_structure(
     # Step 1: Select one residue name at each site, then resolve its conformations.
     removed_altlocs = 0
     reduced_sites: dict[ResidueKey, Residue] = {}
+    conflicts: dict[int, str] = {}
     for chain in work.chains:
         removed, reduced = _select_alternate_residues(chain)
         removed_altlocs += removed
         reduced_sites.update(reduced)
+        conflicts.update(_identity_conflicts(chain))
         for residue in chain.residues:
             removed_altlocs += _resolve_altlocs(residue)
     # A link to an atom of a removed alternate must not reach the kept residue.
@@ -1606,6 +1680,10 @@ def clean_structure(
             new_residues.append(res)
         chain.residues = new_residues
     work.chains = [c for c in work.chains if c.residues]
+    # Report an ambiguous residue only when it stays in the model.
+    for res in work.residues():
+        if id(res) in conflicts:
+            raise ValueError(conflicts[id(res)])
 
     # Step 4: Detect disulfides and mark bonded cysteines as CYX.
     disulfides: list[tuple[ResidueKey, ResidueKey]] = []
