@@ -45,16 +45,27 @@ class RelativePose:
     placed_points: np.ndarray
 
 
-def _inspect_coordinates(value: Any, name: str) -> np.ndarray:
-    raw = value if isinstance(value, np.ndarray) else np.asarray(value)
-    if raw.ndim != 2 or raw.shape[1] != 3 or raw.shape[0] == 0:
-        raise ValueError(f"{name} must have shape (n, 3) with at least one row, got {raw.shape}")
+def _count_rows(value: Any, name: str) -> int:
+    """Return the length of an array or a sequence without reading its items."""
+
+    if not isinstance(value, Sequence) and not hasattr(value, "shape"):
+        raise TypeError(f"{name} must be an array or a sequence of rows")
+    return len(value)
+
+
+def _read_coordinates(value: Any, name: str) -> tuple[np.ndarray, float]:
+    """Return float64 coordinates and their largest magnitude."""
+
+    has_rows = (
+        all(hasattr(row, "__len__") and len(row) == 3 for row in value)
+        if isinstance(value, Sequence)
+        else len(value.shape) == 2 and value.shape[1] == 3
+    )
+    raw = np.asarray(value) if has_rows else np.empty(0)
+    if raw.ndim != 2 or raw.size == 0:
+        raise ValueError(f"{name} must have shape (n, 3) with at least one row")
     if raw.dtype.kind not in "iuf":
         raise TypeError(f"{name} must contain real numbers")
-    return raw
-
-
-def _read_coordinates(raw: np.ndarray, name: str) -> tuple[np.ndarray, float]:
     values = np.asarray(raw, dtype=np.float64)
     largest = max(float(np.max(values)), -float(np.min(values)))
     if not largest < _MAX_COORDINATE:
@@ -128,7 +139,7 @@ def measure_relative_pose(
     reference_anchors: Any,
     reference_points: Any,
     correspondences: Iterable[Sequence[int]] | None = None,
-    handed_centers: Iterable[Sequence[int]] | None = None,
+    handed_centers: Sequence[Sequence[int]] | None = None,
 ) -> RelativePose:
     """Measure where a group lies relative to anchors, compared with a reference.
 
@@ -166,11 +177,16 @@ def measure_relative_pose(
             correspondence with an inverted or unresolved center is not used.
             Defaults to ``None``, where nothing is checked.
 
+    Coordinates and centers are arrays or sequences of rows, whose length sets the
+    memory request. Correspondences may come from a generator and are read one at
+    a time.
+
     Returns:
         A `RelativePose` with read-only arrays.
 
     Raises:
-        TypeError: If coordinates are not real numbers or indices not integers.
+        TypeError: If coordinates are not real numbers, indices are not integers,
+            or coordinates or centers have no length.
         ValueError: If shapes or indices are invalid, a coordinate is not finite,
             the anchors do not determine one orientation, a declared center is
             unresolved in the reference, or no correspondence keeps the declared
@@ -179,23 +195,23 @@ def measure_relative_pose(
 
     named = {
         "anchors": anchors,
-        "points": points,
         "reference_anchors": reference_anchors,
+        "points": points,
         "reference_points": reference_points,
     }
-    inspected = {name: _inspect_coordinates(value, name) for name, value in named.items()}
+    counts = {name: _count_rows(value, name) for name, value in named.items()}
     for name in ("anchors", "points"):
-        if inspected[name].shape != inspected[f"reference_{name}"].shape:
-            raise ValueError(f"{name} and reference_{name} must have the same shape")
-    n_points = len(inspected["points"])
-    centers = [] if handed_centers is None else list(handed_centers)
-    _admission.admit(
-        8 * (48 * len(inspected["anchors"]) + 24 * n_points + 64 * len(centers)) + 65_536
-    )
+        if counts[name] != counts[f"reference_{name}"]:
+            raise ValueError(f"{name} and reference_{name} must have the same number of rows")
+    n_points = counts["points"]
+    centers = () if handed_centers is None else handed_centers
+    n_centers = _count_rows(centers, "handed_centers")
+    # Nothing is read or converted before this request.
+    _admission.admit(8 * (48 * counts["anchors"] + 24 * n_points + 64 * n_centers) + 65_536)
 
     values, sizes = {}, []
-    for name, raw in inspected.items():
-        values[name], largest = _read_coordinates(raw, name)
+    for name, value in named.items():
+        values[name], largest = _read_coordinates(value, name)
         sizes.append(largest)
     centers = np.array(
         [

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tracemalloc
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -60,7 +61,7 @@ def test_a_shared_motion_gives_zero_and_a_shift_of_the_group_gives_its_length():
     np.testing.assert_array_equal(pose.correspondence, np.arange(5))
 
     shift = np.array([2.0, -1.0, 2.0])
-    pose = _measure(_moved(GROUP + shift), anchors)
+    pose = _measure(_moved(GROUP + shift).tolist(), anchors.tolist())
     assert pose.placement_rmsd == pytest.approx(3.0, abs=1e-13)
     np.testing.assert_allclose(pose.placed_points, GROUP + shift, rtol=0.0, atol=1e-13)
     assert kabsch_align(_moved(GROUP + shift), GROUP)[1] < 1e-13
@@ -229,15 +230,20 @@ def test_every_correspondence_is_checked_even_after_a_perfect_one(bad, error):
 @pytest.mark.parametrize(
     ("changes", "error", "message"),
     [
-        ({"points": GROUP[:4]}, ValueError, "same shape"),
-        ({"points": GROUP[0]}, ValueError, "at least one row"),
+        ({"points": GROUP[:4]}, ValueError, "same number of rows"),
+        ({"points": GROUP[:, 0]}, ValueError, "at least one row"),
+        ({"points": GROUP[:, :2]}, ValueError, "at least one row"),
+        ({"points": GROUP[:, :2].tolist()}, ValueError, "at least one row"),
+        ({"points": GROUP[:, 0].tolist()}, ValueError, "at least one row"),
+        ({"points": iter(GROUP)}, TypeError, "sequence of rows"),
         ({"points": GROUP[:0], "reference_points": GROUP[:0]}, ValueError, "at least one row"),
         ({"points": GROUP + 1j}, TypeError, "real numbers"),
         ({"points": np.where(GROUP == 5.0, np.nan, GROUP)}, ValueError, "points must be finite"),
         ({"anchors": np.where(ANCHORS == 9.0, np.inf, ANCHORS)}, ValueError, "must be finite"),
         ({"reference_points": -1e200 * GROUP}, ValueError, "must be finite"),
-        ({"anchors": ANCHORS[:4]}, ValueError, "same shape"),
+        ({"anchors": ANCHORS[:4]}, ValueError, "same number of rows"),
         ({"correspondences": []}, ValueError, "at least one permutation"),
+        ({"handed_centers": iter([CENTER])}, TypeError, "sequence of rows"),
         ({"handed_centers": [(0, 1, 2)]}, ValueError, "4 indices"),
         ({"handed_centers": [(0, 1, 2, 2)]}, ValueError, "repeats an index"),
         ({"handed_centers": [CENTER, (0, 0, 1, 2)]}, ValueError, r"handed_centers\[1\]"),
@@ -287,17 +293,46 @@ def test_one_fit_and_one_admission_serve_every_correspondence(monkeypatch):
     assert 0.4 * forecasts[0] < peaks[0] < forecasts[0]
 
 
-def test_memory_is_requested_before_any_input_is_expanded(monkeypatch):
+class _UnreadSequence(Sequence):
+    """Sixteen rows that fail when one is read."""
+
+    def __len__(self):
+        return 16
+
+    def __getitem__(self, index):
+        raise AssertionError("read before the memory request")
+
+
+class _UnreadArray(_UnreadSequence):
+    """The same trap with the shape of an array and no way to convert it."""
+
+    def __init__(self, width):
+        self.shape = (16, width)
+
+    def __array__(self, *args, **kwargs):
+        raise AssertionError("converted before the memory request")
+
+
+@pytest.mark.parametrize("name", ["anchors", "points", "handed_centers"])
+@pytest.mark.parametrize("kind", ["sequence", "array"])
+def test_memory_is_requested_before_any_input_is_read(monkeypatch, name, kind):
     def refuse(planned_bytes):
-        assert planned_bytes > 1e12
         raise MemoryError("refused")
 
     monkeypatch.setattr(relative_pose._admission, "admit", refuse)
-    huge = np.broadcast_to(np.float32(1.0), (10**10, 3))
+    width = 4 if name == "handed_centers" else 3
+    unread = _UnreadSequence() if kind == "sequence" else _UnreadArray(width)
+    valid = {
+        "anchors": ANCHORS,
+        "points": GROUP,
+        "reference_anchors": ANCHORS,
+        "reference_points": GROUP,
+        name: unread,
+    }
+    if name != "handed_centers":
+        valid[f"reference_{name}"] = unread
     with pytest.raises(MemoryError, match="refused"):
-        measure_relative_pose(
-            anchors=huge, points=GROUP, reference_anchors=huge, reference_points=GROUP
-        )
+        measure_relative_pose(**valid)
 
 
 def test_the_module_loads_no_unrelated_part_of_the_package():
