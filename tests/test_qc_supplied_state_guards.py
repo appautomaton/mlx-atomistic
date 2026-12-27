@@ -203,6 +203,14 @@ def test_wavefunction_overlaps_refuse_states_of_another_step(water, moved_water)
     refused = (
         ((basis_curr, replace(rhf_curr, converged=False), cis_curr), "rhf_curr must be a conv"),
         ((basis_curr, rhf_curr, replace(cis_curr, converged=False)), "cis_curr must be a conv"),
+        (
+            (
+                basis_curr,
+                rhf_curr,
+                replace(cis_curr, excitation_energies=-cis_curr.excitation_energies),
+            ),
+            "cis_curr found a state at or below the RHF reference",
+        ),
         ((basis_curr, rhf_prev, cis_prev), "rhf_curr .*basis fingerprint does not match"),
         ((basis_curr, rhf_curr, cis_prev), "ground_energy does not match"),
         (

@@ -37,6 +37,7 @@ import numpy as np
 import scipy.linalg
 from scipy.optimize import linear_sum_assignment
 
+from mlx_atomistic.qc._reference_stability import require_stable_reference
 from mlx_atomistic.qc._supplied_results import _AMPLITUDE_ORTHONORMALITY_TOL
 from mlx_atomistic.qc._validation import validate_rhf_identity
 from mlx_atomistic.qc.basis import BasisSet
@@ -213,6 +214,7 @@ def _validate_cis_step_inputs(
         raise ValueError(f"rhf_{label} must be a converged RHFResult")
     if not cis.converged:
         raise ValueError(f"cis_{label} must be a converged CISResult")
+    require_stable_reference(cis.excitation_energies, f"cis_{label}", "RHF", can_allow=False)
     # The basis carries the atom positions, so this also refuses the RHF state of another step.
     validate_rhf_identity(rhf, basis=basis, check_embedding=False, context=f"rhf_{label}")
     if not abs(float(cis.ground_energy) - float(rhf.total_energy)) <= _MATCH_TOL:
@@ -481,6 +483,7 @@ def compute_cis_wavefunction_overlaps(
             orbital dimensions, non-singlet spin state, or non-finite values, if a
             result is unconverged, or if the RHF and CIS results of a step do not
             belong together.
+        UnstableReferenceError: If a CIS root is not above its RHF reference.
     """
 
     align_flag = _require_bool(phase_align, "phase_align")

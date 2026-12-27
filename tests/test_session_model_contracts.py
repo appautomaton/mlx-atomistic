@@ -43,6 +43,7 @@ from mlx_atomistic.qc.excited_grad import CISForceTerm
 from mlx_atomistic.qc.grad import QCForceTerm
 from mlx_atomistic.qc.mol_ks_grad import KSForceTerm
 from mlx_atomistic.qc.mol_tda_grad import TDAForceTerm
+from mlx_atomistic.qc.qmmm import ElectrostaticQMMMForceTerm
 from mlx_atomistic.simulation import Simulation
 from mlx_atomistic.tensornet2 import (
     EV_TO_KJ_MOL_CODATA,
@@ -346,6 +347,34 @@ def test_excited_state_identity_ignores_the_last_result(term_type, monkeypatch):
     assert force_terms_identity([used]) != force_terms_identity([fresh])
 
 
+def test_qmmm_term_resumes_and_binds_its_whole_partition():
+    def build(charge=-0.4, basis="sto-3g", **options):
+        qm_term = QCForceTerm(["H", "H"], basis, **options)
+        return ElectrostaticQMMMForceTerm(qm_term, [1, 2], [0], [charge], atom_count=3)
+
+    live = simulation(build(), unit_system=MDUnitSystem())
+    live.run(1)
+    saved = live.checkpoint()
+    resumed = Simulation.from_checkpoint(saved, force_terms=build())
+    live.run(1)
+    resumed.run(1)
+    np.testing.assert_array_equal(
+        np.asarray(resumed.checkpoint().positions), np.asarray(live.checkpoint().positions)
+    )
+    for changed in (build(charge=-0.5), build(basis="def2-svp")):
+        with pytest.raises(ValueError, match="force-term parameters"):
+            Simulation.from_checkpoint(saved, force_terms=changed)
+
+    fresh, used = (
+        ElectrostaticQMMMForceTerm(
+            CISForceTerm(["H", "H"], "sto-3g"), [1, 2], [0], [0.1], atom_count=3
+        )
+        for _ in range(2)
+    )
+    used.qm_term.last_result = object()
+    assert force_terms_identity([used]) == force_terms_identity([fresh])
+
+
 def test_identities_of_other_terms_are_unchanged(monkeypatch):
     class Custom:
         name = "custom"
@@ -388,6 +417,20 @@ MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
         lambda: KSForceTerm(["O", "H", "H"], "sto-3g", energy_unit="hartree"),
         MDUnitSystem(),
         "energies in hartree",
+    ),
+    "QM/MM in bohr": (
+        lambda: ElectrostaticQMMMForceTerm(
+            QCForceTerm(["H", "H"], "sto-3g", unit="bohr"), [1, 2], [0], [0.1], atom_count=3
+        ),
+        MDUnitSystem(),
+        "positions in bohr",
+    ),
+    "QM/MM in eV": (
+        lambda: ElectrostaticQMMMForceTerm(
+            QCForceTerm(["H", "H"], "sto-3g", energy_unit="eV"), [1, 2], [0], [0.1], atom_count=3
+        ),
+        MDUnitSystem(),
+        "energies in eV",
     ),
     "D3 in nm": (lambda: D3ForceTerm(["O", "H", "H"]), NANOMETER, "positions in angstrom"),
     "DFT in nm": (periodic_dft, NANOMETER, "positions in angstrom"),

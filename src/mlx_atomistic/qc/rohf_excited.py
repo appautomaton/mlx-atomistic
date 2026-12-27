@@ -16,6 +16,10 @@ from mlx_atomistic.qc._excited_metal import (
     _metal_mo_transform_workspace_bytes,
     _transform_dipole_ao_ov,
 )
+from mlx_atomistic.qc._reference_stability import (
+    is_reference_stable,
+    require_stable_reference,
+)
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet
@@ -375,6 +379,17 @@ class ROCISResult:
         """Return the column labels for ``subspace_weights``."""
 
         return SUBSPACE_WEIGHT_LABELS
+
+    @property
+    def reference_stable_in_subspace(self) -> bool:
+        """Return whether every solved root lies above the ROHF reference.
+
+        ``False`` means that a state of single excitations lies at or below the
+        reference, within ``1e-6`` Hartree. ``True`` covers only the solved roots
+        of the reference spin. Use `analyze_rohf_stability` for a full test.
+        """
+
+        return is_reference_stable(self.excitation_energies)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `ROCISResult` instances by exact value equality."""
@@ -1662,6 +1677,7 @@ def run_ri_rocis(
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ROCISBackend = "cpu",
+    allow_unstable_reference: bool = False,
 ) -> ROCISResult:
     """Compute spin-pure restricted open-shell RI-ROCIS excited states.
 
@@ -1695,6 +1711,9 @@ def run_ri_rocis(
             float64 reference) or ``"mlx_fp32"`` (Metal FP32 contractions with
             float64 host accumulation and clean CPU fallback if Metal is
             unavailable).
+        allow_unstable_reference: Whether to return roots that lie at or below the
+            ROHF reference instead of raising. The result then reports
+            ``reference_stable_in_subspace=False``. Defaults to ``False``.
 
     Returns:
         Frozen `ROCISResult` with exact ``<S^2> == S(S + 1)`` for every root,
@@ -1708,6 +1727,8 @@ def run_ri_rocis(
             ``include_cv_triplet``, ``basis``, ``dipole_ao``, or ``backend``
             are invalid, or if the active spin-adapted excitation space is
             empty.
+            A lowest root at or below ``1e-6`` Hartree also raises unless
+            ``allow_unstable_reference`` is ``True``.
     """
 
     if not isinstance(rohf_result, ROHFResult):
@@ -1729,6 +1750,7 @@ def run_ri_rocis(
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
     backend_req = _validate_rocis_backend(backend)
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
 
     n_ao = int(rohf_result.mo_coefficients.shape[0])
     if integrals.n_ao != n_ao:
@@ -1813,6 +1835,9 @@ def run_ri_rocis(
             res_norm = float(np.linalg.norm(cpu_op.matvec(vec_k) - float(evals[k]) * vec_k))
             if res_norm > max_res:
                 max_res = res_norm
+
+    if not allow_unstable:
+        require_stable_reference(evals, "RI-ROCIS", "ROHF")
 
     amplitudes = np.ascontiguousarray(evecs.T, dtype=np.float64)
     weights = _compute_subspace_weights(amplitudes, blocks)

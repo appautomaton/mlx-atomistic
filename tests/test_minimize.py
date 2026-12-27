@@ -1,11 +1,13 @@
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlx_atomistic import _admission, _lbfgs_math
+from mlx_atomistic import minimize as minimize_module
 from mlx_atomistic.core import Cell
 from mlx_atomistic.dft import _geometry_math
 from mlx_atomistic.md import LennardJonesPotential
@@ -807,6 +809,126 @@ def test_non_finite_energy_or_positions_never_report_converged(method, record_tr
     assert not nan_pos_res.converged
     assert nan_pos_res.convergence_reason == "non_finite"
     assert nan_pos_res.steps == 0
+
+
+class _RefusedGeometryError(ValueError):
+    rejects_trial_geometry = True
+
+
+class _WellWithForbiddenRegion:
+    """A harmonic well that raises an error for every displacement above 0.12 Angstrom."""
+
+    name = "forbidden_region"
+    limit = 0.12
+    center = np.array([[0.5, 0.0, 0.0]])
+
+    def __init__(self, error=_RefusedGeometryError):
+        self.error, self.calls, self.refused = error, 0, 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        self.calls += 1
+        x = positions - mx.array(self.center, dtype=positions.dtype)
+        if float(mx.max(mx.abs(x)).item()) > self.limit:
+            self.refused += 1
+            raise self.error("outside of the region")
+        stiffness = mx.array([[40.0, 10.0, 20.0]], dtype=positions.dtype)
+        return 0.5 * mx.sum(stiffness * x * x), -stiffness * x
+
+
+_ALL_METHODS = ("steepest_descent", "conjugate-gradient", "l-bfgs", "l-bfgs-two-loop")
+# The first step of every method crosses the well and ends outside of the region.
+_NEAR_THE_EDGE = mx.array(
+    _WellWithForbiddenRegion.center + [[0.10, 0.05, -0.05]], dtype=mx.float64
+)
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_trial_steps_back_from_a_refused_geometry(method, record):
+    """A refused trial shortens the step, and no such geometry is accepted."""
+    term = _WellWithForbiddenRegion()
+    result = minimize_energy(
+        _NEAR_THE_EDGE,
+        term,
+        method=method,
+        step_size=0.5,
+        force_tolerance=1e-4,
+        record_trajectory=record,
+    )
+    assert term.refused > 0
+    assert result.converged
+    np.testing.assert_allclose(np.asarray(result.positions), term.center, atol=1e-5)
+    assert np.all(np.isfinite(np.asarray(result.energy_history)))
+    if record:
+        visited = np.asarray(result.positions_history) - term.center
+        assert np.max(np.abs(visited)) <= term.limit
+
+
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_only_a_refused_trial_is_forgiven(method):
+    """The starting geometry and every other error still stop the run."""
+    outside = _WellWithForbiddenRegion()
+    with pytest.raises(_RefusedGeometryError, match="outside of the region"):
+        minimize_energy(np.array([[9.0, 0.0, 0.0]]), outside, method=method)
+    assert outside.calls == 1
+    other = _WellWithForbiddenRegion(error=ValueError)
+    with pytest.raises(ValueError, match="outside of the region"):
+        minimize_energy(_NEAR_THE_EDGE, other, method=method, step_size=0.5)
+    assert other.calls > 1
+
+
+class _SlopeWithNearbyWall:
+    """A constant force of 0.01 kJ/mol/Angstrom toward a wall 1e-10 Angstrom away.
+
+    The offset is the total energy of a molecule. Its float64 spacing of 6e-11 kJ/mol hides the
+    energy change of a step that ends just behind the wall.
+    """
+
+    name = "slope_with_wall"
+    limit = 1e-10
+    offset = -294581.0
+    force = 0.01
+
+    def __init__(self):
+        self.refused = 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        x = positions[0, 0]
+        if float(x.item()) > self.limit:
+            self.refused += 1
+            raise _RefusedGeometryError("behind the wall")
+        forces = mx.array([[self.force, 0.0, 0.0]], dtype=positions.dtype)
+        return self.offset - self.force * x, forces
+
+
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_a_large_total_energy_does_not_hide_a_refused_trial(method):
+    """The optimizer stays in front of the wall although it cannot see any energy change."""
+    term = _SlopeWithNearbyWall()
+    result = minimize_energy(mx.zeros((1, 3), dtype=mx.float64), term, method=method, step_size=1.0)
+    assert term.refused > 0
+    assert not result.converged
+    assert float(np.asarray(result.positions)[0, 0]) <= term.limit
+    assert float(np.asarray(result.energy)) == pytest.approx(term.offset, abs=1e-9)
+
+
+@pytest.mark.parametrize("method", ["conjugate-gradient", "l-bfgs"])
+def test_a_refused_final_point_falls_back_to_the_accepted_one(method, monkeypatch):
+    """No result of SciPy can turn a refused geometry into the answer or into a crash."""
+
+    def accept_a_refused_point(fun, x0, callback, **_):
+        fun(x0 + [0.0, 0.0, 0.01])
+        callback(x0 + [0.0, 0.0, 0.01])
+        return SimpleNamespace(x=x0 + [1.0, 0.0, 0.0], success=True, nit=1, message="")
+
+    monkeypatch.setattr(minimize_module, "scipy_minimize", accept_a_refused_point)
+    result = minimize_energy(_NEAR_THE_EDGE, _WellWithForbiddenRegion(), method=method)
+    accepted = np.asarray(_NEAR_THE_EDGE) + [0.0, 0.0, 0.01]
+    np.testing.assert_allclose(np.asarray(result.positions), accepted, atol=1e-15)
+    assert (result.converged, result.convergence_reason) == (False, "line_search_failed")
+    energy, forces = _WellWithForbiddenRegion().energy_forces(result.positions)
+    assert float(np.asarray(result.energy)) == float(np.asarray(energy))
+    assert float(np.asarray(result.max_force_history)[-1]) == np.max(np.abs(np.asarray(forces)))
 
 
 def test_minimizer_rejects_non_finite_bool_and_empty_inputs():

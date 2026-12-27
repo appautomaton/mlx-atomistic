@@ -36,6 +36,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model
+from mlx_atomistic.qc._reference_stability import require_stable_reference
 from mlx_atomistic.qc._response_exec import (
     RICPUResponseExecutor,
     RIMetalFP32ResponseExecutor,
@@ -2230,6 +2231,7 @@ def _run_ri_tda_gradient_once(
     reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
+    allow_unstable_reference: bool = False,
 ) -> tuple[
     RITDAGradientResult,
     np.ndarray,
@@ -2262,6 +2264,7 @@ def _run_ri_tda_gradient_once(
     allow_ambig_match = _require_bool(
         allow_ambiguous_state_match, "allow_ambiguous_state_match"
     )
+    allow_unstable = _require_bool(allow_unstable_reference, "allow_unstable_reference")
     if n_roots is not None:
         n_roots_val = _require_pos_int(n_roots, "n_roots")
         if n_roots_val < state_idx:
@@ -2656,6 +2659,7 @@ def _run_ri_tda_gradient_once(
             functional=spec,
             ao_cache=ao_cache,
             density_floor=eff_rks_cfg.density_floor,
+            allow_unstable_reference=allow_unstable,
         )
         if not solved.converged:
             msg = (
@@ -2772,6 +2776,8 @@ def _run_ri_tda_gradient_once(
                 f"state_index={state_idx}"
             )
             raise ValueError(msg)
+        if not allow_unstable:
+            require_stable_reference(tda_result.excitation_energies, "RI-TDA gradient", "RKS")
         tda = tda_result
 
     ref_amps_match: np.ndarray | None = None
@@ -3431,6 +3437,7 @@ def run_ri_tda_gradient(
     reference_system: MolecularSystem | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
+    allow_unstable_reference: bool = False,
 ) -> RITDAGradientResult:
     """Compute the analytical nuclear gradient for closed-shell molecular RI-TDA.
 
@@ -3563,6 +3570,9 @@ def run_ri_tda_gradient(
         allow_ambiguous_state_match: If ``False``, fail closed with
             `StateTrackingError` when the tracked root is flagged ambiguous.
             Defaults to ``False``.
+        allow_unstable_reference: If ``False``, raise `ValueError` when a TDA
+            root lies at or below the RKS reference, within ``1e-6`` Hartree.
+            Defaults to ``False``.
 
     Returns:
         Frozen `RITDAGradientResult` with total excited-state gradient, forces,
@@ -3576,9 +3586,10 @@ def run_ri_tda_gradient(
             ``state_index`` exceeds the TDA space, SCF or TDA fails to
             converge, precomputed results are unconverged or mismatched, the
             target state is degenerate with an adjacent root within ``1e-6``
-            Hartree, or another root lies within ``1e-3`` Hartree of the target
+            Hartree, another root lies within ``1e-3`` Hartree of the target
             while FP32 or otherwise inaccurate integrals or Kohn-Sham orbitals were
-            requested or supplied.
+            requested or supplied, or a TDA root is not above the RKS reference and
+            ``allow_unstable_reference`` is ``False``.
         StateTrackingError: If ``reference_amplitudes`` is supplied and state
             tracking fails overlap or ambiguity checks.
         RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
@@ -3630,6 +3641,7 @@ def run_ri_tda_gradient(
         reference_orbital_frame=reference_orbital_frame,
         track_min_overlap=track_min_overlap,
         allow_ambiguous_state_match=allow_ambiguous_state_match,
+        allow_unstable_reference=allow_unstable_reference,
     )
     return res
 
@@ -3689,6 +3701,7 @@ class TDAForceTerm:
         require_reference_on_track: bool = False,
         track_min_overlap: float = 0.5,
         allow_ambiguous_state_match: bool = False,
+        allow_unstable_reference: bool = False,
         name: str = "tda",
     ) -> None:
         """Configure a closed-shell RI-TDA excited-state `ForceTerm`.
@@ -3779,6 +3792,11 @@ class TDAForceTerm:
             allow_ambiguous_state_match: If ``False``, fail closed with
                 `StateTrackingError` on ambiguous state matches. Defaults to
                 ``False``.
+            allow_unstable_reference: If ``False``, raise `UnstableReferenceError`
+                when a TDA root lies at or below the RKS reference, within
+                ``1e-6`` Hartree. `minimize_energy` shortens a trial step that
+                reaches such a geometry, and raises the error only for the starting
+                geometry. Defaults to ``False``.
             name: Force-term label for diagnostics. Defaults to ``"tda"``.
 
         Raises:
@@ -3836,6 +3854,7 @@ class TDAForceTerm:
         allow_ambig_val = _require_bool(
             allow_ambiguous_state_match, "allow_ambiguous_state_match"
         )
+        allow_unstable_val = _require_bool(allow_unstable_reference, "allow_unstable_reference")
 
         init_ref_arr: np.ndarray | None = None
         if initial_reference_amplitudes is not None:
@@ -4039,6 +4058,7 @@ class TDAForceTerm:
         self.require_reference_on_track = req_ref_val
         self.track_min_overlap = track_ovlp_val
         self.allow_ambiguous_state_match = allow_ambig_val
+        self.allow_unstable_reference = allow_unstable_val
         self.reference_amplitudes: np.ndarray | None = init_ref_arr
         self.reference_rks: RKSResult | None = init_ref_rks_val
         self.reference_positions: np.ndarray | None = init_ref_pos_ro
@@ -4072,8 +4092,10 @@ class TDAForceTerm:
 
         Raises:
             ValueError: If ``cell is not None``, ``positions`` or
-                ``point_charges`` are invalid, SCF/TDA fails to converge, or
-                the target excited state is degenerate with an adjacent root.
+                ``point_charges`` are invalid, SCF/TDA fails to converge, the
+                target excited state is degenerate with an adjacent root, or a
+                TDA root is not above the RKS reference and
+                ``allow_unstable_reference`` is ``False``.
             StateTrackingError: If ``track_state`` is enabled and the required
                 reference or orbital frame is missing, or state matching fails
                 overlap or ambiguity checks.
@@ -4162,6 +4184,7 @@ class TDAForceTerm:
             reference_orbital_frame=ref_frame,
             track_min_overlap=self.track_min_overlap,
             allow_ambiguous_state_match=self.allow_ambiguous_state_match,
+            allow_unstable_reference=self.allow_unstable_reference,
         )
         if not res.cpks_converged:
             msg = (
@@ -4227,8 +4250,10 @@ class TDAForceTerm:
 
         Raises:
             ValueError: If ``cell is not None``, ``positions`` shape or values
-                are invalid, SCF/TDA fails to converge, or the target excited
-                state is degenerate with an adjacent root.
+                are invalid, SCF/TDA fails to converge, the target excited
+                state is degenerate with an adjacent root, or a TDA root is not
+                above the RKS reference and ``allow_unstable_reference`` is
+                ``False``.
             StateTrackingError: If ``track_state`` is enabled and the required
                 reference or orbital frame is missing, or state matching fails
                 overlap or ambiguity checks.

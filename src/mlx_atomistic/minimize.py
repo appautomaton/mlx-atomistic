@@ -90,6 +90,29 @@ class _LineSearchCandidate:
     directional_derivative: float
 
 
+def _only_rejects_geometry(error: ValueError) -> bool:
+    # A marker on the error keeps this module independent of the packages that raise it.
+    return getattr(error, "rejects_trial_geometry", False) is True
+
+
+def _reject_marked_trials(energy_forces: _EnergyForces) -> _EnergyForces:
+    """Return a trial evaluation with infinite energy where a term refuses the geometry.
+
+    Every line search already rejects such an energy and shortens the step. The starting
+    geometry must use the original function, so that its error reaches the caller.
+    """
+
+    def evaluate(positions: mx.array) -> tuple[mx.array, mx.array]:
+        try:
+            return energy_forces(positions)
+        except ValueError as error:
+            if not _only_rejects_geometry(error):
+                raise
+        return mx.array(float("inf"), dtype=positions.dtype), mx.zeros_like(positions)
+
+    return evaluate
+
+
 def _validate_real_scalar(value: object, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
@@ -569,7 +592,10 @@ def minimize_energy(
         TypeError: If ``record_trajectory`` is not a boolean.
         ValueError: If numeric controls, ``positions`` shape, ``force_terms``,
             or ``method`` are invalid, or if ``neighbor_manager`` cannot cover
-            every term.
+            every term. An error of a force term also reaches the caller. The
+            exception is an error with ``rejects_trial_geometry = True``, such as
+            the one for an unstable electronic reference. It stops the run at the
+            starting geometry and only shortens the step at a trial geometry.
     """
 
     if (
@@ -784,6 +810,7 @@ def _minimize_steepest_descent(
     if cell is not None:
         current_positions = cell.wrap(current_positions)
     energy, forces = energy_forces(current_positions)
+    trial_energy_forces = _reject_marked_trials(energy_forces)
     if not _is_finite_state(current_positions, energy, forces):
         return _non_finite_initial_result(
             current_positions,
@@ -818,7 +845,7 @@ def _minimize_steepest_descent(
             if not bool(mx.all(mx.isfinite(trial_positions)).item()):
                 trial_step *= backtracking
                 continue
-            trial_energy, trial_forces = energy_forces(trial_positions)
+            trial_energy, trial_forces = trial_energy_forces(trial_positions)
             trial_finite_mx = mx.all(mx.isfinite(trial_energy)) & mx.all(
                 mx.isfinite(trial_forces)
             )
@@ -898,13 +925,16 @@ def _minimize_lbfgs_two_loop(
     dtype = initial_positions.dtype
     n_atoms = initial_positions.shape[0]
 
-    def evaluate_unwrapped(unwrapped: np.ndarray) -> tuple[mx.array, mx.array, mx.array]:
+    trial_energy_forces = _reject_marked_trials(energy_forces)
+
+    def evaluate_trial(unwrapped: np.ndarray) -> tuple[mx.array, mx.array, mx.array]:
         eval_pos = _eval_positions(unwrapped, cell, dtype=dtype)
-        energy_val, forces_val = energy_forces(eval_pos)
+        energy_val, forces_val = trial_energy_forces(eval_pos)
         return eval_pos, energy_val, forces_val
 
     current_unwrapped = np.asarray(initial_positions, dtype=np.float64)
-    current_eval_positions, energy_mx, forces_mx = evaluate_unwrapped(current_unwrapped)
+    current_eval_positions = _eval_positions(current_unwrapped, cell, dtype=dtype)
+    energy_mx, forces_mx = energy_forces(current_eval_positions)
     if not _is_finite_state(current_eval_positions, energy_mx, forces_mx):
         return _non_finite_initial_result(
             current_eval_positions,
@@ -981,7 +1011,7 @@ def _minimize_lbfgs_two_loop(
                 current_energy,
                 current_forces,
                 direction,
-                eval_fn=evaluate_unwrapped,
+                eval_fn=evaluate_trial,
                 dtype=dtype,
                 alpha_init=alpha_init,
                 alpha_max=max(alpha_init, alpha_max),
@@ -1079,13 +1109,16 @@ def _minimize_conjugate_gradient(
     n_atoms = initial_positions.shape[0]
     restart_period = max(1, 3 * n_atoms)
 
-    def evaluate_unwrapped(unwrapped: np.ndarray) -> tuple[mx.array, mx.array, mx.array]:
+    trial_energy_forces = _reject_marked_trials(energy_forces)
+
+    def evaluate_trial(unwrapped: np.ndarray) -> tuple[mx.array, mx.array, mx.array]:
         eval_pos = _eval_positions(unwrapped, cell, dtype=dtype)
-        energy_val, forces_val = energy_forces(eval_pos)
+        energy_val, forces_val = trial_energy_forces(eval_pos)
         return eval_pos, energy_val, forces_val
 
     current_unwrapped = np.asarray(initial_positions, dtype=np.float64)
-    current_eval_positions, energy_mx, forces_mx = evaluate_unwrapped(current_unwrapped)
+    current_eval_positions = _eval_positions(current_unwrapped, cell, dtype=dtype)
+    energy_mx, forces_mx = energy_forces(current_eval_positions)
     if not _is_finite_state(current_eval_positions, energy_mx, forces_mx):
         return _non_finite_initial_result(
             current_eval_positions,
@@ -1158,7 +1191,7 @@ def _minimize_conjugate_gradient(
                 current_energy,
                 current_forces,
                 direction,
-                eval_fn=evaluate_unwrapped,
+                eval_fn=evaluate_trial,
                 dtype=dtype,
                 alpha_init=alpha_init,
                 alpha_max=max(alpha_init, alpha_max),
@@ -1274,6 +1307,10 @@ def _minimize_with_scipy(
     last_result: (
         tuple[float, np.ndarray, mx.array, mx.array, mx.array, mx.array] | None
     ) = None
+    # Position and evaluation of an accepted iterate. No later iterate is higher in energy.
+    accepted: (
+        tuple[np.ndarray, tuple[float, np.ndarray, mx.array, mx.array, mx.array, mx.array]] | None
+    ) = None
 
     def evaluate(flat_positions: np.ndarray) -> tuple[float, np.ndarray]:
         nonlocal last_flat, last_result
@@ -1284,7 +1321,18 @@ def _minimize_with_scipy(
         ):
             return last_result[0], last_result[1].copy()
         trial_positions = _eval_positions(flat_f64.reshape(shape), cell, dtype=dtype)
-        energy, forces = energy_forces(trial_positions)
+        try:
+            energy, forces = energy_forces(trial_positions)
+        except ValueError as error:
+            if accepted is None or not _only_rejects_geometry(error):
+                raise
+            # SciPy interpolates between trial energies and needs finite ones. An uphill mirror
+            # image of the accepted slope fails its decrease test and shortens the step.
+            origin, (origin_energy, origin_gradient, *_) = accepted
+            rise = abs(float(np.dot(origin_gradient, flat_f64 - origin)))
+            # A smaller rise can vanish when it is added to the total energy of a molecule.
+            rise = max(rise, 1e-10 * max(1.0, abs(origin_energy)))
+            return origin_energy + rise, -origin_gradient
         max_force = mx.max(mx.abs(forces))
         energy_history.append(energy)
         max_force_history.append(max_force)
@@ -1295,7 +1343,7 @@ def _minimize_with_scipy(
         return energy_value, gradient.copy()
 
     initial_flat = np.asarray(initial_positions, dtype=np.float64).reshape(-1)
-    initial_energy, initial_gradient = evaluate(initial_flat)
+    _, initial_gradient = evaluate(initial_flat)
     if last_result is None or not _is_finite_state(
         last_result[2],
         last_result[3],
@@ -1327,16 +1375,26 @@ def _minimize_with_scipy(
             convergence_reason="force_tolerance" if converged0 else "max_steps",
         )
 
+    accepted = (initial_flat.copy(), last_result)
+
+    def record_accepted(flat_positions: np.ndarray) -> None:
+        nonlocal accepted
+        # SciPy can accept an earlier trial than the last one. The older iterate then stays valid.
+        if last_result is not None and np.array_equal(flat_positions, last_flat):
+            accepted = (last_flat, last_result)
+
     scipy_method = "L-BFGS-B" if method == "l-bfgs" else "CG"
     result = scipy_minimize(
         fun=evaluate,
         x0=initial_flat,
         jac=True,
         method=scipy_method,
+        callback=record_accepted,
         options={"maxiter": max_steps, "gtol": force_tolerance},
     )
 
     result_flat = np.asarray(result.x, dtype=np.float64)
+    ended_on_refused = False
     if last_flat is not None and last_result is not None and np.array_equal(
         result_flat,
         last_flat,
@@ -1350,7 +1408,13 @@ def _minimize_with_scipy(
         if cell is not None and np.isfinite(result_flat).all():
             final_positions = cell.wrap(final_positions)
         if np.isfinite(result_flat).all():
-            final_energy, final_forces = energy_forces(final_positions)
+            try:
+                final_energy, final_forces = energy_forces(final_positions)
+            except ValueError as error:
+                if not _only_rejects_geometry(error):
+                    raise
+                ended_on_refused = True
+                _, _, final_positions, final_energy, final_forces, _ = accepted[1]
             final_max_force = mx.max(mx.abs(final_forces))
         else:
             final_energy = mx.array(float("nan"), dtype=dtype)
@@ -1359,9 +1423,15 @@ def _minimize_with_scipy(
         energy_history.append(final_energy)
         max_force_history.append(final_max_force)
     final_finite = _is_finite_state(final_positions, final_energy, final_forces)
-    converged = final_finite and bool(float(np.asarray(final_max_force)) <= force_tolerance)
+    converged = (
+        final_finite
+        and not ended_on_refused
+        and bool(float(np.asarray(final_max_force)) <= force_tolerance)
+    )
     if not final_finite:
         convergence_reason = "non_finite"
+    elif ended_on_refused:
+        convergence_reason = "line_search_failed"
     elif converged:
         convergence_reason = "force_tolerance"
     elif result.success:
@@ -1371,9 +1441,6 @@ def _minimize_with_scipy(
     else:
         convergence_reason = str(result.message)
 
-    # Keep the initial-energy local alive for debuggers and to make the first
-    # evaluation intentional rather than an unused side effect.
-    _ = initial_energy
     return MinimizationResult(
         positions=final_positions,
         energy=final_energy,

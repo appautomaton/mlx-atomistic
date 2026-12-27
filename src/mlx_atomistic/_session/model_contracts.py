@@ -139,6 +139,8 @@ _INPUTS: dict[str, _Reader] = {
     "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _public_fields,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _without_last_result,
     "mlx_atomistic.qc.excited_grad.CISForceTerm": _without_last_result,
+    # The QM term is a public field and gets its own entry above.
+    "mlx_atomistic.qc.qmmm.ElectrostaticQMMMForceTerm": _public_fields,
 }
 
 
@@ -239,6 +241,7 @@ _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _own_units,
     "mlx_atomistic.qc.excited_grad.CISForceTerm": _own_units,
     "mlx_atomistic.qc.dispersion.D3ForceTerm": _own_units,
+    "mlx_atomistic.qc.qmmm.ElectrostaticQMMMForceTerm": _own_units,
 }
 
 

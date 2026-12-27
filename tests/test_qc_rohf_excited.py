@@ -417,6 +417,8 @@ def test_exact_determinant_hamiltonian_and_spin_projection_doublet_and_triplet(
         include_cv_triplet=True,
         tol=1e-12,
         backend="cpu",
+        # The OH ground state is spatially degenerate, and this LiH triplet is a saddle point.
+        allow_unstable_reference=True,
     )
     assert res.converged
     assert res.backend_used == "cpu"
@@ -459,6 +461,7 @@ def test_exact_determinant_hamiltonian_and_spin_projection_doublet_and_triplet(
         include_cv_triplet=False,
         tol=1e-12,
         backend="cpu",
+        allow_unstable_reference=True,
     )
     assert res_no_t.converged
     np.testing.assert_allclose(res_no_t.excitation_energies, ref_evals_no_t, rtol=0.0, atol=1e-10)
@@ -531,7 +534,10 @@ def test_rocis_zero_virtual_co_only_space() -> None:
         n_roots=u_mat.shape[1],
         n_frozen=0,
         tol=1e-12,
+        # The three p orbitals of the atom are equivalent, so two roots are zero.
+        allow_unstable_reference=True,
     )
+    assert res.reference_stable_in_subspace is False
     assert res.converged
     assert res.n_virt == 0
     assert res.n_open == 1

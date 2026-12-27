@@ -25,6 +25,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _tuv_index_map,
     _tuv_list,
 )
+from mlx_atomistic.qc._reference_stability import require_stable_reference
 from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc._validation import validate_rhf_identity
 from mlx_atomistic.qc.basis import BasisSet
@@ -669,6 +670,7 @@ def compute_excited_soc(
     effective_charges: Literal["koseki", "nuclear"] | Sequence[float] | np.ndarray = "koseki",
     n_frozen: int = 0,
     soc_integrals: np.ndarray | None = None,
+    excitation_energies: Sequence[float] | np.ndarray | None = None,
 ) -> SOCResult:
     """Compute singlet-triplet SOC directly from geometry, basis, RHF result, and amplitudes.
 
@@ -695,14 +697,22 @@ def compute_excited_soc(
             Defaults to ``0``.
         soc_integrals: Optional precomputed ``(3, n_ao, n_ao)`` AO spin-orbit
             matrices in Hartree.
+        excitation_energies: Optional excitation energies in Hartree of all roots
+            that were solved with the amplitudes, singlets and triplets together.
+            Every value must be above ``1e-6``, because the coupling is only
+            meaningful for states above the RHF reference. Bare amplitudes do not
+            carry this information. `run_ri_cis` already refuses such a reference,
+            so pass the energies when the amplitudes come from
+            ``allow_unstable_reference=True`` or from another program.
 
     Returns:
         `SOCResult` for the requested singlet-triplet pair.
 
     Raises:
         ValueError: If ``rhf_result`` is unconverged or belongs to another geometry or
-            basis, or if ``system``, ``basis``, ``soc_integrals``, or amplitudes fail
-            validation.
+            basis, if ``system``, ``basis``, ``soc_integrals``, or amplitudes fail
+            validation, or if ``excitation_energies`` contains a state that is not
+            above the reference.
     """
 
     if not isinstance(rhf_result, RHFResult):
@@ -711,6 +721,15 @@ def compute_excited_soc(
     if not rhf_result.converged:
         msg = "compute_excited_soc requires a converged RHFResult"
         raise ValueError(msg)
+    if excitation_energies is not None:
+        energies = _as_real_f64_contiguous(excitation_energies, "excitation_energies")
+        if energies.ndim != 1 or energies.size == 0 or not np.all(np.isfinite(energies)):
+            msg = (
+                "excitation_energies must be a nonempty finite 1D array, "
+                f"got shape {energies.shape}"
+            )
+            raise ValueError(msg)
+        require_stable_reference(energies, "compute_excited_soc", "RHF", can_allow=False)
     _validate_basis_matches_system(system, basis, "basis")
     if rhf_result.mo_coefficients.shape[0] != basis.n_ao:
         msg = (
