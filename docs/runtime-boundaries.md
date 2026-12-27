@@ -75,6 +75,35 @@ complete result to
 that include the permanent charges. The induced dipoles then relax at every
 rotation. This needs float64 and the direct dipole solver.
 
+A converged UHF state can be a saddle point, because convergence only means
+that the energy is stationary. Its data are valid for that point, which need
+not be the state you want. Check it, and compare two other starts:
+
+```python
+rohf = qc.run_rohf(integrals, spin=1)
+occupied = [rohf.mo_coefficients[:, :n] for n in (rohf.n_alpha, rohf.n_beta)]
+starts = {
+    "default": qc.run_uhf(integrals, spin=1),
+    "mixed": qc.run_uhf(integrals, spin=1, config=qc.UHFConfig(mix_homo_lumo=True)),
+    "rohf": qc.run_uhf(
+        integrals, spin=1, initial_density=tuple(c @ c.T for c in occupied)
+    ),
+}
+for name, state in starts.items():
+    print(name, state.total_energy, qc.analyze_uhf_stability(state, integrals).status)
+```
+
+`current-verified` on 2026-12-27 for NO₂ with def2-TZVP, bond length 1.1934 Å
+and angle 134.1°. The default start converged to an unstable state at
+−204.04587 Eh. Both other starts gave −204.11999 Eh, 195 kJ/mol lower, without
+an instability in real orbital rotations. This does not prove the lowest state.
+
+`qc.run_ri_ucis` warns when its lowest converged root is negative beyond the
+residual tolerance on the float64 CPU path. A state then lies below the
+reference, which also occurs for a determinant that was excited on purpose. The
+Metal FP32 path gives no warning, because its error has no such bound. All
+roots can be positive for an unstable reference, as for NO₂ with def2-SVP.
+
 A Kohn–Sham state also needs its molecule and basis, because the search
 integrates the exchange-correlation response on the SCF grid. Call
 [`qc.analyze_rks_stability`](../src/mlx_atomistic/qc/ks_stability.py) or

@@ -260,6 +260,26 @@ its own source tree. Keep that checkout intact while the session is active.
   constraints use the per-step path. Read `langevin_block_size` and
   `langevin_block_fallback_reason` in the `nonbonded_report` of a run result to
   see which path ran.
+- A run stops with `FloatingPointError` when its positions, velocities, forces,
+  time or carried thermostat, cell or steering values are NaN or infinite. The check
+  runs at each commit, which happens at least every `evaluation_interval`
+  steps. The failed advance is not committed. The session then refuses its
+  state, frames, exports and checkpoints, including frames kept before the
+  failure.
+  Restore a checkpoint taken before that run, then minimize the structure or
+  reduce the time step.
+- A nonfinite energy, temperature or pressure with a finite state does not stop
+  a run. Diagnostics count it in `nonfinite_count`.
+- Checkpoints with nonfinite restart values are refused when they are created,
+  written or resumed. The history of volume proposals is an observation, so an
+  infinite energy of a rejected proposal is kept. `run_mlx` stops before it
+  writes a final checkpoint or trajectory archive, and `run_staged_protocol`
+  before it writes an equilibrated system. Functions such as `simulate_nvt`
+  return their raw arrays without this check.
+- Observers are not transactional. DCD and XTC files, scalar logs and custom
+  reporters receive events before the check at the end of the segment. After a
+  failure they can hold samples of the failed advance, and an XTC file, log or
+  custom reporter can hold nonfinite values. The DCD writer refuses such frames.
 
 For a trajectory, pass `retention=RetentionPolicy.strict(max_bytes=budget)`
 or `retention=RetentionPolicy.ring(max_bytes=budget)` when creating the

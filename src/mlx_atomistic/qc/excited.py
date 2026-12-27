@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -1556,7 +1558,8 @@ class UCISResult:
 
     Attributes:
         excitation_energies: Vertical excitation energies in Hartree of shape
-            ``(n_roots,)``.
+            ``(n_roots,)``. A negative value is kept. It means that the state lies
+            below the UHF reference.
         excitation_energies_ev: Vertical excitation energies in eV.
         wavelengths_nm: Transition wavelengths in nanometers.
         amplitudes_alpha: Alpha-spin singles amplitudes of shape
@@ -4150,6 +4153,16 @@ def run_ri_ucis(
             are invalid.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
+
+    Warns:
+        RuntimeWarning: If the lowest converged root on the float64 CPU path is
+            below ``-tol``. The residual bounds the error of a root by ``tol``,
+            so a state then lies below the UHF reference. This happens when the
+            SCF stopped at an unstable point and for an intentionally excited
+            determinant. The roots and ``converged`` do not change. The Metal
+            FP32 path has no such error bound and does not warn. Without a
+            warning the reference can still be unstable. Use
+            `analyze_uhf_stability` to test it.
     """
 
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
@@ -4227,6 +4240,17 @@ def run_ri_ucis(
         max_iter=max_it,
         backend=resolved_backend,
     )
+    # A symmetric matrix has an eigenvalue within the residual norm of each root.
+    if converged and resolved_backend == "cpu" and evals[0] < -tol_val:
+        msg = (
+            f"the lowest UCIS root is {evals[0]:.6g} Ha, below zero by more than the residual "
+            f"tolerance {tol_val:.1e}. A state of single excitations lies below the UHF reference. "
+            "This happens when the SCF stopped at an unstable point and for an intentionally "
+            "excited determinant. To check the reference, call analyze_uhf_stability and compare "
+            "UHF energies started with mix_homo_lumo=True and from ROHF orbitals"
+        )
+        # Name the line outside this package.
+        warnings.warn(msg, RuntimeWarning, skip_file_prefixes=(os.path.dirname(__file__),))
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
 

@@ -47,6 +47,7 @@ from mlx_atomistic.io import (
     StreamingDCDReporter,
     TrajectoryRecord,
     _cell_payload,
+    _require_finite_checkpoint,
     _validate_dcd_schedule,
     load_npz_trajectory,
     load_simulation_checkpoint,
@@ -59,10 +60,12 @@ from mlx_atomistic.md import (
     MonteCarloBarostat,
     RuntimeReporter,
     SimulationConfig,
+    _finite_boundary,
     _NPTHotSegmentCarry,
     _NVTSegmentCarry,
     _prng_key_from_words,
     _prng_key_to_words,
+    _require_finite_boundary,
     _resolve_pressure_diagnostics,
     _simulate_npt,
     _simulate_nvt,
@@ -1144,9 +1147,7 @@ def _validate_resume_checkpoint(
                 f"prepared artifact shape {expected_shape}"
             )
             raise ValueError(msg)
-        if not np.all(np.isfinite(values)):
-            msg = f"resume checkpoint {name} must be finite"
-            raise ValueError(msg)
+    _require_finite_checkpoint(checkpoint, label="resume checkpoint")
     checkpoint_masses = np.asarray(checkpoint.masses)
     if checkpoint_masses.shape != masses.shape or not np.allclose(
         checkpoint_masses,
@@ -1688,6 +1689,10 @@ def run_mlx(
     Fresh NVT runs default to 50 minimization and 100 equilibration steps.
     Direct NPT and checkpoint runs start at the supplied boundary. Use
     ``run_staged_protocol`` for an NPT run with preparation stages.
+
+    Raises:
+        FloatingPointError: If the final state is not finite. No checkpoint or
+            trajectory archive is written.
     """
 
     del nonbonded_cutoff, coulomb_constant
@@ -2221,6 +2226,10 @@ def run_mlx(
                 resumed_boundary=checkpoint is not None,
                 initial_forces=None if resume_forces is None else mx.array(resume_forces),
             )
+        final_state = getattr(result, "final_state", None)
+        if final_state is not None:
+            carried = (final_state.masses, *((result.final_cell.matrix,) if use_npt else ()))
+            _require_finite_boundary(_finite_boundary(final_state, *carried), final_state)
     elapsed_wall_seconds = time.perf_counter() - run_started
     if use_npt:
         force_terms = result.final_force_terms
@@ -2254,7 +2263,6 @@ def run_mlx(
         if use_npt
         else 0
     )
-    final_state = getattr(result, "final_state", None)
     resolved_rng_offset_end = int(
         getattr(result, "thermostat_metadata", {}).get(
             "rng_step_offset",
