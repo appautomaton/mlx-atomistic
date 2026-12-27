@@ -397,6 +397,7 @@ if TYPE_CHECKING:
         NumericalHessian,
         compute_harmonic_modes,
         compute_numerical_hessian,
+        compute_torsional_inertia,
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
@@ -772,6 +773,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.nonadiabatic",
         "compute_time_derivative_nac",
     ),
+    "compute_torsional_inertia": ("mlx_atomistic.qc.vibrations", "compute_torsional_inertia"),
     "compute_weighted_block_stats": (
         "mlx_atomistic.qc.model_eval",
         "compute_weighted_block_stats",
@@ -1208,6 +1210,7 @@ __all__ = [
     "compute_state_specific_polarization_shift",
     "compute_tda_embedding_shift_gradient",
     "compute_time_derivative_nac",
+    "compute_torsional_inertia",
     "compute_weighted_block_stats",
     "contract_becke_weight_gradient",
     "contract_eri_2c_lr_gradient",

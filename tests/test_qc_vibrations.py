@@ -1,4 +1,4 @@
-"""Harmonic modes and numerical Hessians against springs, valence coordinates and energies."""
+"""Harmonic modes, numerical Hessians and torsional inertia against independent references."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ import pytest
 import scipy.linalg
 
 from mlx_atomistic import _admission
+from mlx_atomistic.hindered_rotor import compute_hindered_rotor_thermal
 from mlx_atomistic.qc import (
     HarmonicModes,
     MolecularSystem,
     build_ri_integrals,
     compute_harmonic_modes,
     compute_numerical_hessian,
+    compute_torsional_inertia,
     load_basis,
+    rotate_to_dihedral,
     run_rhf,
     run_rhf_gradient,
 )
@@ -379,6 +382,9 @@ def test_refused_memory_comes_before_any_work(monkeypatch):
         compute_harmonic_modes(
             _molecule(_BENT), masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9, dtype=np.float32)
         )
+    monkeypatch.setattr(module, "_real_array", fail)
+    with pytest.raises(MemoryError, match="refused"):
+        compute_torsional_inertia(_molecule(_BENT), np.eye(3), masses_u=[16.0, 1.0, 1.0])
 
 
 def test_memory_requests_cover_the_measured_peak(monkeypatch):
@@ -434,3 +440,181 @@ def test_hydrogen_stretch_agrees_with_the_curvature_of_its_energy():
     assert second.asymmetry < 1e-6
     # The bond is slightly longer than the relaxed one, which leaves a small residual.
     assert result.rigid_directions == 5
+
+
+# Hydrogen peroxide and a molecule without symmetry whose fourth to sixth atoms turn, in bohr.
+_PEROXIDE = np.array([[-0.3, 1.8, 0.0], [0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [3.1, -0.7, 1.6]])
+_UNEVEN = np.array(
+    [
+        [-0.6, 1.6, 0.8],
+        [0.0, 0.0, 0.0],
+        [2.75, 0.0, 0.0],
+        [3.5, 1.8, 0.7],
+        [3.4, -1.7, 0.9],
+        [3.9, 0.3, -2.4],
+        [-0.7, -1.5, 0.9],
+    ]
+)
+_ANGSTROM2 = (_BOHR_M * 1e10) ** 2
+
+
+def _aligned_inertia(
+    molecule: MolecularSystem, moving: list[int], angle: float, masses: np.ndarray
+) -> float:
+    """Return the inertia from two rotated molecules after the best rigid superposition."""
+
+    step = 1e-4
+    ends = [
+        rotate_to_dihedral(molecule, (0, 1, 2, 3), moving, angle + turn)[0].positions_bohr
+        for turn in (step, -step)
+    ]
+    first, last = (end - masses @ end / np.sum(masses) for end in ends)
+    left, _, right = np.linalg.svd(last.T @ (masses[:, None] * first))
+    superposed = first @ (left * [1.0, 1.0, np.linalg.det(left @ right)] @ right).T
+    return float(masses @ np.sum((last - superposed) ** 2, axis=1)) / (2.0 * step) ** 2 * _ANGSTROM2
+
+
+@pytest.mark.parametrize(
+    ("positions", "moving", "masses"),
+    [
+        (_PEROXIDE, [3], [1.00782503, 15.99491462, 15.99491462, 1.00782503]),
+        (_PEROXIDE, [3], [1.00782503, 15.99491462, 17.99915961, 2.01410178]),
+        (_UNEVEN, [3, 4, 5], [1.0078, 14.0031, 12.0, 2.0141, 1.0078, 34.9689, 1.0078]),
+    ],
+)
+@pytest.mark.parametrize("angle", [2.0 * math.pi / 3.0, -0.4])
+def test_torsional_inertia_agrees_with_superposed_rotations(positions, moving, masses, angle):
+    molecule, masses = _molecule(positions), np.array(masses)
+    turned, tangent = rotate_to_dihedral(molecule, (0, 1, 2, 3), moving, angle)
+    inertia = compute_torsional_inertia(turned, tangent, masses_u=masses)
+    assert type(inertia) is float
+    expected = _aligned_inertia(molecule, moving, angle, masses)
+    assert inertia == pytest.approx(expected, abs=1e-7)
+    # Neither a held side nor the two moments about the axis alone describe a free molecule.
+    axis = (positions[2] - positions[1]) / np.linalg.norm(positions[2] - positions[1])
+    arms = np.sum(np.cross(axis, turned.positions_bohr - positions[1]) ** 2, axis=1)
+    held = float(masses[moving] @ arms[moving]) * _ANGSTROM2
+    other = float(masses @ arms) * _ANGSTROM2 - held
+    assert inertia < held * other / (held + other) - 1e-3 < held
+
+
+@pytest.mark.parametrize("heavy", [1.00782503, 2.01410178])
+def test_coaxial_tops_have_the_reduced_moment_of_their_axis(heavy):
+    # Ethane keeps its threefold axis for both isotopes only if each end has equal masses.
+    turns = 2.0 * math.pi / 3.0 * np.arange(3)
+    ring = 1.9 * np.stack([np.zeros(3), np.cos(turns), np.sin(turns)], axis=1)
+    carbons = np.array([[0.0, 0.0, 0.0], [2.9, 0.0, 0.0]])
+    positions = np.concatenate([ring[:1] - [0.7, 0, 0], carbons, ring + [3.6, 0, 0]])
+    positions = np.concatenate([positions, ring[1:] - [0.7, 0, 0]])
+    masses = np.array([1.00782503, 12.0, 12.0, *[heavy] * 3, 1.00782503, 1.00782503])
+    turned, tangent = rotate_to_dihedral(_molecule(positions), (0, 1, 2, 3), [3, 4, 5], 0.8)
+    first, second = (3.0 * mass * 1.9**2 * _ANGSTROM2 for mass in (1.00782503, heavy))
+    assert compute_torsional_inertia(turned, tangent, masses_u=masses) == pytest.approx(
+        first * second / (first + second), rel=1e-12
+    )
+
+
+@pytest.mark.parametrize("heavy", [1.0, 1e8])
+def test_torsional_inertia_does_not_depend_on_the_frame_or_the_moving_side(heavy):
+    # With the large mass the internal part of one tangent is only 1e-4 of its length.
+    masses = np.array([1.0, 16.0, 12.0, heavy])
+    turned, tangent = rotate_to_dihedral(_molecule(_PEROXIDE), (0, 1, 2, 3), [3], 1.9)
+    expected = compute_torsional_inertia(turned, tangent, masses_u=masses)
+    opposite = rotate_to_dihedral(_molecule(_PEROXIDE), (3, 2, 1, 0), [0], 1.9)
+    assert compute_torsional_inertia(*opposite, masses_u=masses) == pytest.approx(
+        expected, rel=1e-10
+    )
+    rotation = np.linalg.qr(np.random.default_rng(2).normal(size=(3, 3)))[0]
+    positions = turned.positions_bohr @ rotation.T + [30.0, -20.0, 10.0]
+    moving = tangent @ rotation.T + np.cross([0.3, -0.8, 0.5], positions) + [2.0, 1.0, -3.0]
+    for scale in (1.0, -3.0):
+        inertia = compute_torsional_inertia(_molecule(positions), scale * moving, masses_u=masses)
+        assert inertia == pytest.approx(scale**2 * expected, rel=1e-8)
+
+
+def test_exact_coordinates_far_from_the_origin_keep_the_torsional_inertia():
+    # Whole numbers stay exact in float64, so the shift changes no difference between atoms.
+    positions = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]])
+    tangent = np.zeros((4, 3))
+    tangent[3, 0] = -1.0
+    masses = [2.01410178, 15.99491462, 15.99491462, 2.01410178]
+    near, far = (
+        compute_torsional_inertia(_molecule(positions + shift), tangent, masses_u=masses)
+        for shift in (0.0, 2.0**36)
+    )
+    assert far == near == pytest.approx(0.25334667794257, rel=1e-12)
+
+
+@pytest.mark.parametrize("shift", [0.0, 1e7])
+@pytest.mark.parametrize(
+    ("spin", "velocity"),
+    [((0, 0, 0), 0.0), ((0, 0, 0), 0.7), ((1, 0, 0), 0.0), ((1, -2, 3), 0.0), ((1, 2, 0), 5.0)],
+)
+def test_motion_of_the_whole_molecule_has_no_torsional_inertia(shift, spin, velocity):
+    tangent = np.cross(spin, _UNEVEN) + velocity
+    with pytest.raises(ValueError, match="as a whole"):
+        compute_torsional_inertia(
+            _molecule(_UNEVEN + shift), tangent, masses_u=[1.0, 14.0, 12.0, 2.0, 1.0, 35.0, 1.0]
+        )
+
+
+@pytest.mark.parametrize("offset", [0.0, 1e-5])
+def test_atoms_on_a_line_have_no_torsion(offset):
+    positions = _PEROXIDE * [1.0, offset, offset]
+    tangent = np.zeros((4, 3))
+    tangent[3] = np.cross([1.0, 0.0, 0.0], positions[3])
+    with pytest.raises(ValueError, match="linear"):
+        compute_torsional_inertia(_molecule(positions), tangent, masses_u=[1.0, 16.0, 16.0, 1.0])
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "message"),
+    [
+        ({"system": _BENT}, TypeError, "MolecularSystem"),
+        ({"tangent": np.eye(3).tolist()}, TypeError, "NumPy array"),
+        ({"tangent": np.eye(3) * 1j}, TypeError, "real numbers"),
+        ({"tangent": np.eye(3).ravel()}, ValueError, r"shape \(3, 3\)"),
+        ({"tangent": np.ones((4, 3))}, ValueError, r"shape \(3, 3\)"),
+        ({"tangent": np.diag([1.0, np.nan, 1.0])}, ValueError, "finite"),
+        ({"tangent": np.eye(3) * 1e200}, ValueError, "range of float64"),
+        ({"masses_u": [16.0, 1.0]}, ValueError, r"masses_u must have shape \(3,\)"),
+        ({"masses_u": [16.0, 1.0, 0.0]}, ValueError, "positive"),
+        ({"masses_u": [16.0, 1.0, np.inf]}, ValueError, "finite"),
+        ({"masses_u": [16.0, 1.0, True]}, TypeError, "real numbers"),
+    ],
+)
+def test_unsuitable_tangents_and_masses_are_refused(changes, error, message):
+    inputs = {"system": _molecule(_BENT), "tangent": np.eye(3), "masses_u": [16.0, 1.0, 1.0]}
+    inputs.update(changes)
+    with pytest.raises(error, match=message):
+        compute_torsional_inertia(inputs.pop("system"), inputs.pop("tangent"), **inputs)
+
+
+def test_one_small_memory_request_covers_the_torsional_inertia(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    positions, tangent = 20.0 * np.random.default_rng(4).normal(size=(2, 400, 3))
+    molecule, masses = _molecule(positions), [1.0] * 400
+    tangent = tangent.astype(np.float32)
+    compute_torsional_inertia(molecule, tangent, masses_u=masses)
+    requests.clear()
+    tracemalloc.start()
+    compute_torsional_inertia(molecule, tangent, masses_u=masses)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(requests) == 1
+    assert peak < requests[0] < 4 * peak
+
+
+def test_torsional_inertia_sets_the_levels_of_the_free_rotor():
+    turned, tangent = rotate_to_dihedral(_molecule(_PEROXIDE), (0, 1, 2, 3), [3], 2.0)
+    inertia = compute_torsional_inertia(
+        turned, tangent, masses_u=[1.0078, 15.9949, 15.9949, 2.0141]
+    )
+    rotor = compute_hindered_rotor_thermal(inertia, 298.15, max_angular_momentum=60)
+    # The first two levels of a free rotor differ by hbar**2 / (2 I).
+    planck, avogadro = 6.62607015e-34 / (2.0 * math.pi), 6.02214076e23
+    gap = planck**2 / (2.0 * inertia * _U_KG * 1e-20) * avogadro * 1e-3
+    assert rotor.first_excitation_kj_mol == pytest.approx(gap, rel=1e-8)
