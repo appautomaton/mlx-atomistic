@@ -29,6 +29,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSCFResult,
 )
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _has_upf_nlcc,
     _periodic_local_potential_grid,
     _periodic_nonlocal_operator,
     _validate_periodic_upf_nlcc_execution,
@@ -44,10 +45,15 @@ from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.kpoints import KPointMesh
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
-from mlx_atomistic.dft.periodic_upf import _build_frozen_nlcc_core
+from mlx_atomistic.dft.periodic_upf import (
+    _build_frozen_nlcc_core,
+    _build_frozen_nlcc_core_admitted,
+    _FrozenNLCCCore,
+    _nlcc_core_density_plan,
+    _upf_spline_workspace_bytes,
+)
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
 from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
@@ -261,6 +267,36 @@ def _frozen_band_energy(
     return total
 
 
+def _frozen_nlcc_core_for_system(
+    system: PeriodicDFTSystem,
+    source: PeriodicSCFResult,
+    local_basis: PlaneWaveBasis,
+    *,
+    admitted: bool = False,
+) -> _FrozenNLCCCore:
+    """Return a validated retained core for the exact system or rebuild it."""
+
+    retained_core = source._retained_nlcc_core
+    if retained_core is not None and retained_core.matches(
+        system.pseudopotentials,
+        cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+        grid_shape=system.grid.shape,
+        positions=system.positions,
+    ):
+        return retained_core
+    if admitted:
+        return _build_frozen_nlcc_core_admitted(
+            system.pseudopotentials,
+            local_basis,
+            system.positions,
+        )
+    return _build_frozen_nlcc_core(
+        system.pseudopotentials,
+        local_basis,
+        system.positions,
+    )
+
+
 def _evaluate_periodic_frozen_energy(
     system: PeriodicDFTSystem,
     source: PeriodicSCFResult,
@@ -317,20 +353,7 @@ def _evaluate_periodic_frozen_energy(
         hartree = hartree_potential(density, system.grid)
         xc_density = density
         if has_nlcc:
-            retained_core = source._retained_nlcc_core
-            if retained_core is not None and retained_core.matches(
-                system.pseudopotentials,
-                cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
-                grid_shape=system.grid.shape,
-                positions=system.positions,
-            ):
-                core = retained_core
-            else:
-                core = _build_frozen_nlcc_core(
-                    system.pseudopotentials,
-                    gamma_basis,
-                    system.positions,
-                )
+            core = _frozen_nlcc_core_for_system(system, source, gamma_basis)
             xc_density = (density + core.core_density_f32).astype(mx.float32)
         xc_result = xc.evaluate(xc_density, system.grid)
         local = _periodic_local_potential_grid(
@@ -430,11 +453,32 @@ def _spin_frozen_energy_workspace_bytes(
         owned_active_counts,
         _ProjectorCache.DEFAULT_BUDGET_BYTES,
     )
-    # Sequential peak: either spin-PBE value_and_grad (batched 2-ch FFT, 6-ch IFFT,
-    # forward+VJP tape, and prime-length or Metal FFT scratch) or density/Hpsi batch.
+    nlcc_core_bytes = 0
+    if _has_upf_nlcc(system.pseudopotentials):
+        _, core_build_bytes = _nlcc_core_density_plan(
+            system.pseudopotentials,
+            system.positions,
+            grid_size=grid_size,
+        )
+        # Core build workspace plus retained float32 core and two core-augmented XC grids.
+        nlcc_core_bytes = core_build_bytes + 3 * 4 * grid_size
+    # Cold UPF radial spline table build (covers cache eviction even with no NLCC).
+    # Persistent spline tables are charged once across all perturbations, and the
+    # radial transform chunk slab is sequential scratch against XC, batch, and core builds.
+    spline_persistent_bytes, spline_scratch_bytes = _upf_spline_workspace_bytes(
+        system.pseudopotentials,
+        cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+        grid_shape=system.grid.shape,
+        q_scale=1.05,
+        need_nonlocal=True,
+        need_core=False,
+    )
+    # Sequential peak: spin-PBE value_and_grad, density/Hpsi batch, deformed-cell
+    # NLCC core build, or one cold UPF spline radial transform slab.
     spin_xc_bytes = (
         128 if mx.default_device().type == mx.DeviceType.cpu else 280
     ) * 4 * grid_size
+    xc_stage_bytes = spin_xc_bytes + (3 * 4 * grid_size if nlcc_core_bytes else 0)
     batch_bytes = min(
         policy.max_transient_bytes,
         batch_lanes
@@ -447,7 +491,8 @@ def _spin_frozen_energy_workspace_bytes(
         + density_and_potential_bytes
         + transported_bytes
         + projector_bytes
-        + max(spin_xc_bytes, batch_bytes)
+        + spline_persistent_bytes
+        + max(xc_stage_bytes, batch_bytes, nlcc_core_bytes, spline_scratch_bytes)
     )
 
 
@@ -468,20 +513,28 @@ def _evaluate_periodic_spin_frozen_energy(
     check_base_channel_densities: bool = False,
     retain_densities: bool = False,
 ) -> _PeriodicFrozenEnergyResult:
-    """Evaluate a fixed-moment collinear GTH spin state on a replacement cell."""
+    """Evaluate a fixed-moment collinear GTH or NC UPF spin state on a replacement cell."""
 
-    if any(
-        pseudo.format != PseudopotentialFormat.GTH
-        for pseudo in system.pseudopotentials
-    ):
-        raise ValueError(
-            "collinear spin frozen finite-difference stress supports GTH pseudopotentials only"
-        )
     if type(spin_xc) is not ProductionSpinPBEExchangeCorrelation:
         raise ValueError(
             "collinear spin frozen finite-difference stress requires "
             "ProductionSpinPBEExchangeCorrelation"
         )
+    has_nlcc = _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=config.spin or bool(source.spin_channels),
+        smearing=config.smearing or source.smearing_width_hartree,
+        xc_functional=spin_xc,
+        xc_functional_name=source._xc_functional_name,
+        require_xc_functional_name=True,
+        hpsi_precision=config.hpsi_precision,
+        point_group_symmetry_reduced=(
+            kpoint_mesh.point_group_symmetry_reduced
+            or source.point_group_symmetry_reduced
+        ),
+        allow_gpu=True,
+        allow_fixed_collinear_spin=True,
+    )
 
     policy = config._compact_batch_policy()
     dv = system.grid.dv
@@ -558,16 +611,30 @@ def _evaluate_periodic_spin_frozen_energy(
             del source_total, source_up, source_down
 
         electron_count = _float64_grid_integral(total_density, dv)
-        # GTH local potential uses only the shared full-grid unshifted ReciprocalGrid.
+        # Local potential and UPF NLCC core use only full-grid unshifted reciprocal vectors.
         local_basis = next(iter(owned_bases.values()))
         hartree = hartree_potential(total_density, system.grid)
         local = _periodic_local_potential_grid(
             system.pseudopotentials,
             local_basis,
             system.positions,
-            allow_nlcc=False,
+            allow_nlcc=has_nlcc,
         )
-        xc_result = spin_xc.evaluate(up_density, down_density, system.grid)
+        xc_up = up_density
+        xc_down = down_density
+        core: _FrozenNLCCCore | None = None
+        half_core: mx.array | None = None
+        if has_nlcc:
+            core = _frozen_nlcc_core_for_system(
+                system,
+                source,
+                local_basis,
+                admitted=True,
+            )
+            half_core = (0.5 * core.core_density_f32).astype(mx.float32)
+            xc_up = (up_density + half_core).astype(mx.float32)
+            xc_down = (down_density + half_core).astype(mx.float32)
+        xc_result = spin_xc.evaluate(xc_up, xc_down, system.grid)
         shared_potential = local + hartree
         v_eff_up = mx.array(shared_potential + xc_result.up_potential)
         v_eff_down = mx.array(shared_potential + xc_result.down_potential)
@@ -582,7 +649,7 @@ def _evaluate_periodic_spin_frozen_energy(
                     config=config,
                     observer=observer,
                     source=source,
-                    allow_nlcc=False,
+                    allow_nlcc=has_nlcc,
                     projector_cache=shared_cache,
                 )
                 for channel_owned, v_eff, occ_count in zip(
@@ -617,6 +684,10 @@ def _evaluate_periodic_spin_frozen_energy(
             up_density,
             down_density,
             total_density,
+            xc_up,
+            xc_down,
+            core,
+            half_core,
             hartree,
             local,
             shared_potential,

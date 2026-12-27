@@ -57,21 +57,22 @@ preprocessing, radial splines, Ewald terms and force contractions, plus
 double-float compensated stress grid reductions on Metal). Collinear `fixed_magnetization` fixed-occupation
 `ProductionSpinPBEExchangeCorrelation` runs `run_periodic_scf` (including
 same-process pause continuation via `pause_after_iteration` and
-`continue_from`), `run_periodic_spin_band_energies` and `periodic_scf_forces`
-on CPU or Metal (with host float64
-core preprocessing, radial transforms, Ewald terms and force contractions),
-keeping unconstrained spin, durable checkpoints, stress, optimization,
-phonons and session adapters closed. Geometry and cell
-optimization, point-group-reduced meshes, and durable checkpoints remain closed
-for all NLCC inputs. Parsing an unsupported
+`continue_from`), `run_periodic_spin_band_energies`, `periodic_scf_forces`,
+and analytic or frozen finite-difference stress on CPU or Metal (with host
+float64 core preprocessing, radial transforms and splines, Ewald terms and
+force contractions, plus double-float compensated stress grid reductions on
+Metal), keeping unconstrained spin, reconverged spin stress, durable
+checkpoints, optimization, phonons and session adapters closed. Geometry and
+cell optimization, point-group-reduced meshes, and durable checkpoints remain
+closed for all NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
 or routes before large allocations.
 
 `source` Periodic UPF caches radial transforms on uniform momentum nodes
-and evaluates cubic splines for local and nonlocal contributions.
-[Analytic stress](./dft-stress-variable-cell.md) accepts scalar
-norm-conserving UPF with unpolarized MLX PBE and no point-group mesh
-reduction. Synthetic tests cover a triclinic tensor and an isotropic
+and evaluates cubic splines for local, nonlocal and nonlinear core
+contributions. [Analytic stress](./dft-stress-variable-cell.md) accepts scalar
+norm-conserving UPF with unpolarized MLX PBE and fixed-magnetization collinear
+spin PBE with fixed integer occupations and no point-group mesh reduction. Synthetic tests cover a triclinic tensor and an isotropic
 finite difference. The variable-cell controller uses this stress API.
 No UPF material relaxation is certified.
 

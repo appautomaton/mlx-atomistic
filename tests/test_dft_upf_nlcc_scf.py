@@ -2739,16 +2739,24 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
             BandPath((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)),
             n_bands=3,
         )
-    with pytest.raises(ValueError, match="collinear spin"):
+    with pytest.raises(ValueError, match="frozen_variational response only"):
         periodic_analytic_stress(
-            system, cutoff_hartree=6.0, kpoint_mesh=mesh, scf_config=cfg, base_result=res
+            system,
+            cutoff_hartree=6.0,
+            kpoint_mesh=mesh,
+            config=PeriodicStressConfig(electronic_response="reconverged"),
+            scf_config=cfg,
+            base_result=res,
         )
-    with pytest.raises(ValueError, match="collinear spin"):
+    with pytest.raises(ValueError, match="frozen_variational response only"):
         periodic_finite_difference_stress(
             system,
             cutoff_hartree=6.0,
             kpoint_mesh=mesh,
-            config=PeriodicStressConfig(strain_step=1.0e-3),
+            config=PeriodicStressConfig(
+                strain_step=1.0e-3,
+                electronic_response="reconverged",
+            ),
             scf_config=cfg,
         )
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):

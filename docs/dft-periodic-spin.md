@@ -7,19 +7,21 @@ the total magnetic moment or use a common Fermi level.
 The solver provides collinear forces and fixed-density spin-resolved band
 energies through `run_periodic_spin_band_energies` for converged
 `fixed_magnetization` fixed-occupation `ProductionSpinPBEExchangeCorrelation`
-calculations with standard `Hpsi` precision on CPU or Metal. For GTH systems on
-CPU or Metal, `periodic_analytic_stress` and
+calculations with standard `Hpsi` precision on CPU or Metal. For GTH and scalar norm-conserving UPF systems (with or without `PP_NLCC`
+nonlinear core correction) on CPU or Metal, `periodic_analytic_stress` and
 `periodic_finite_difference_stress` also support the `frozen_variational`
 response on converged `fixed_magnetization` fixed-occupation
 `ProductionSpinPBEExchangeCorrelation` states with standard `Hpsi` precision
-and unreduced k-point meshes, while reconverged spin stress, UPF and NLCC spin
-stress, smearing and cell optimization stay closed. Scalar
+and unreduced k-point meshes, while reconverged spin stress, mixed GTH and UPF
+inputs, smearing, unconstrained spin, durable checkpoints, cell optimization,
+phonons and session adapters stay closed. Scalar
 norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction are also
 supported on CPU or Metal for `fixed_magnetization` fixed-occupation SCF
 (including same-process pause continuation via `pause_after_iteration` and
-`continue_from`), fixed-density spin band energies, and analytic fixed-cell
-forces, keeping unconstrained spin, smearing, durable checkpoints, stress,
-optimization, phonons and session adapters closed. `run_periodic_spin_band_energies`
+`continue_from`), fixed-density spin band energies, analytic fixed-cell
+forces, and analytic or frozen finite-difference stress, keeping unconstrained
+spin, smearing, durable checkpoints, optimization, phonons and session
+adapters closed. `run_periodic_spin_band_energies`
 retains band energies and direct residuals only without keeping eigenspaces or
 inferring a Fermi level or band gap, and rejects `PeriodicFrozenDensity`,
 smearing, unconstrained spin, point-group-reduced meshes and compensated `Hpsi`

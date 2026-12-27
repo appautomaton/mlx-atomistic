@@ -42,7 +42,6 @@ from mlx_atomistic.dft.periodic_scf import (
     run_periodic_scf,
 )
 from mlx_atomistic.dft.potentials import _RECIPROCAL_DATA_CACHE_LIMIT
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
 from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
@@ -478,13 +477,6 @@ def _resolve_stress_request(
             raise ValueError(
                 f"collinear spin {route_label} requires standard Hpsi precision"
             )
-        if any(
-            pseudo.format != PseudopotentialFormat.GTH
-            for pseudo in system.pseudopotentials
-        ):
-            raise ValueError(
-                f"collinear spin {route_label} supports GTH pseudopotentials only"
-            )
         if (
             xc_functional is not None
             and type(xc_functional) is not ProductionSpinPBEExchangeCorrelation
@@ -502,6 +494,34 @@ def _resolve_stress_request(
             ProductionSpinPBEExchangeCorrelation()
             if xc_functional is None
             else xc_functional
+        )
+        _validate_periodic_upf_nlcc_execution(
+            system.pseudopotentials,
+            spin=scf_config.spin,
+            smearing=(
+                scf_config.smearing is not None
+                or (
+                    base_result is not None
+                    and base_result.smearing_width_hartree is not None
+                )
+            ),
+            xc_functional=spin_functional,
+            xc_functional_name=(
+                base_result._xc_functional_name
+                if base_result is not None
+                else None
+            ),
+            require_xc_functional_name=base_result is not None,
+            hpsi_precision=scf_config.hpsi_precision,
+            point_group_symmetry_reduced=(
+                kpoint_mesh.point_group_symmetry_reduced
+                or (
+                    base_result is not None
+                    and base_result.point_group_symmetry_reduced
+                )
+            ),
+            allow_gpu=True,
+            allow_fixed_collinear_spin=True,
         )
         return resolved, scf_config, spin_functional
 
@@ -711,8 +731,9 @@ def periodic_analytic_stress(
             (using float64 host preprocessing and Ewald derivatives, float64
             grid reductions on CPU, and double-float compensated grid
             and double-float compensated grid reductions on Metal). Collinear
-            spin analytic stress is supported on CPU and Metal for GTH systems
-            with fixed-magnetization, fixed-occupation
+            spin analytic stress is supported on CPU and Metal for GTH and
+            scalar norm-conserving UPF systems (with or without nonlinear core
+            correction) with fixed-magnetization, fixed-occupation
             ``ProductionSpinPBEExchangeCorrelation``, standard ``Hpsi``
             precision, unreduced k-point meshes, and
             ``electronic_response="frozen_variational"``.
@@ -851,7 +872,8 @@ def periodic_finite_difference_stress(
     Args:
         system: Periodic GTH or scalar norm-conserving UPF system at the
             unstrained cell. Collinear spin frozen finite-difference stress is
-            supported on CPU and Metal for GTH systems with
+            supported on CPU and Metal for GTH and scalar norm-conserving UPF
+            systems (with or without nonlinear core correction) with
             fixed-magnetization, fixed-occupation
             ``ProductionSpinPBEExchangeCorrelation``, standard ``Hpsi``
             precision, unreduced k-point meshes, and

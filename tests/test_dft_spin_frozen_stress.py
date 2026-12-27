@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import replace
 
 import mlx.core as mx
@@ -41,6 +42,7 @@ from mlx_atomistic.dft import _periodic_frozen_energy as frozen_module
 from mlx_atomistic.dft import _periodic_hamiltonian as hamiltonian_module
 from mlx_atomistic.dft import periodic_cell_optimization as cell_opt_module
 from mlx_atomistic.dft import periodic_stress as stress_module
+from mlx_atomistic.dft import periodic_upf as upf_module
 
 
 def _spy_compact_batch_lanes(scoped) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -896,17 +898,28 @@ def test_spin_frozen_stress_rejects_substituted_channel_and_closed_routes(
         comp_cfg = replace(cfg_pos, hpsi_precision="compensated")
         with pytest.raises(ValueError, match="standard Hpsi precision"):
             stress_fn(sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, scf_config=comp_cfg)
-        # Non-GTH UPF (with and without NLCC) stays closed.
-        for with_core in (False, True):
-            upf_sys = PeriodicDFTSystem(
-                (5.0, 5.0, 5.0),
-                (6, 6, 6),
-                ((2.5, 2.5, 2.5),),
-                _minimal_upf_pseudo(with_core=with_core),
+        # Mixed GTH and UPF formats and unsupported UPF variants (US/PAW/SOC) stay closed.
+        upf_plain = _minimal_upf_pseudo(with_core=False)
+        mixed_sys = PeriodicDFTSystem(
+            (5.0, 5.0, 5.0),
+            (6, 6, 6),
+            ((1.5, 2.5, 2.5), (3.5, 2.5, 2.5)),
+            pseudopotentials=(_proj_h_gth(), upf_plain),
+        )
+        with pytest.raises(ValueError, match="one pseudopotential format"):
+            stress_fn(
+                mixed_sys, cutoff_hartree=2.0, kpoint_mesh=mesh_g, n_bands=2, scf_config=cfg_pos
             )
-            with pytest.raises(ValueError, match="GTH pseudopotentials only"):
+        for bad_meta in (
+            {"pseudo_type": "US", "is_ultrasoft": True},
+            {"pseudo_type": "PAW", "is_paw": True},
+            {"relativistic": "full", "has_so": True},
+        ):
+            bad_upf = replace(upf_plain, metadata={**upf_plain.metadata, **bad_meta})
+            bad_sys = PeriodicDFTSystem((5.0, 5.0, 5.0), (6, 6, 6), ((2.5, 2.5, 2.5),), bad_upf)
+            with pytest.raises(ValueError, match="scalar norm-conserving"):
                 stress_fn(
-                    upf_sys, cutoff_hartree=2.0, kpoint_mesh=mesh_g, n_bands=2, scf_config=cfg_pos
+                    bad_sys, cutoff_hartree=2.0, kpoint_mesh=mesh_g, n_bands=2, scf_config=cfg_pos
                 )
         # Non-spin-PBE XC stays closed.
         for bad_xc in (LDAExchangeCorrelation(), ProductionPBEExchangeCorrelation()):
@@ -955,6 +968,518 @@ def test_spin_frozen_stress_rejects_substituted_channel_and_closed_routes(
                 base_result=scf_pos,
             )
     assert isfinite_scans == 0
+
+
+def _smooth_upf_pseudo(*, core_amplitude: float | None) -> PseudopotentialData:
+    r = np.linspace(0.0, 10.0, 501, dtype=np.float64)
+    rab = np.full_like(r, 0.02)
+    safe_r = np.where(r > 1.0e-12, r, 1.0)
+    local = np.where(
+        r > 1.0e-12,
+        -np.vectorize(math.erf)(r) / safe_r,
+        -2.0 / np.sqrt(np.pi),
+    )
+    beta = r * np.exp(-0.8 * r * r)
+    has_core = core_amplitude is not None
+    core = (
+        RadialGrid(r, float(core_amplitude) * np.exp(-0.38 * r * r), integration_weights=rab)
+        if has_core
+        else None
+    )
+    return PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=1.0,
+        local_grid=RadialGrid(r, local, integration_weights=rab),
+        nonlocal_projectors=(
+            NonlocalProjectorData(
+                angular_momentum=0,
+                values=tuple(float(v) for v in beta),
+                radial_grid=RadialGrid(r, beta, integration_weights=rab),
+                cutoff_radius=10.0,
+                coupling=0.3,
+            ),
+        ),
+        nonlocal_coupling_matrix=((0.3,),),
+        core_charge_grid=core,
+        metadata={
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": has_core,
+            "mesh_size": int(r.size),
+        },
+    )
+
+
+@pytest.fixture(scope="module")
+def _spin_upf_stress_fixtures():
+    cell = ((4.2, 0.0, 0.0), (0.6, 4.1, 0.0), (0.3, -0.4, 4.3))
+    positions = ((0.6, 0.8, 0.4), (2.1, 1.7, 1.8), (2.9, 0.7, 2.7))
+    p_core = _smooth_upf_pseudo(core_amplitude=0.046)
+    p_zero = _smooth_upf_pseudo(core_amplitude=0.0)
+    p_plain = _smooth_upf_pseudo(core_amplitude=None)
+    mesh_g = GammaCenteredGrid((1, 1, 1))
+    sys_mixed = PeriodicDFTSystem(
+        cell, (7, 7, 7), positions, pseudopotentials=(p_core, p_plain, p_plain)
+    )
+    sys_plain = PeriodicDFTSystem(
+        cell, (7, 7, 7), positions, pseudopotentials=(p_plain, p_plain, p_plain)
+    )
+    sys_zero = PeriodicDFTSystem(
+        cell, (7, 7, 7), positions, pseudopotentials=(p_zero, p_plain, p_plain)
+    )
+    cfg_pos = _spin_cfg(1.0, max_iterations=70)
+    cfg_neg = _spin_cfg(-1.0, max_iterations=70)
+    scf_mixed_pos = run_periodic_scf(
+        sys_mixed, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=4, config=cfg_pos
+    )
+    scf_mixed_neg = run_periodic_scf(
+        sys_mixed, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=4, config=cfg_neg
+    )
+    scf_plain = run_periodic_scf(
+        sys_plain, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=4, config=cfg_pos
+    )
+    scf_zero = run_periodic_scf(
+        sys_zero, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=4, config=cfg_pos
+    )
+    assert (
+        scf_mixed_pos.converged
+        and scf_mixed_neg.converged
+        and scf_plain.converged
+        and scf_zero.converged
+    )
+    return {
+        "mesh_g": mesh_g,
+        "cfg_pos": cfg_pos,
+        "cfg_neg": cfg_neg,
+        "sys_mixed": sys_mixed,
+        "sys_plain": sys_plain,
+        "sys_zero": sys_zero,
+        "scf_mixed_pos": scf_mixed_pos,
+        "scf_mixed_neg": scf_mixed_neg,
+        "scf_plain": scf_plain,
+        "scf_zero": scf_zero,
+    }
+
+
+def test_spin_upf_nlcc_stress_frozen_analytic_parity_zero_core_and_core_discriminators(
+    _spin_upf_stress_fixtures,
+    monkeypatch,
+):
+    fx = _spin_upf_stress_fixtures
+    mesh_g, cfg_pos, cfg_neg = fx["mesh_g"], fx["cfg_pos"], fx["cfg_neg"]
+    sys_mixed, sys_plain, sys_zero = fx["sys_mixed"], fx["sys_plain"], fx["sys_zero"]
+    scf_pos, scf_neg = fx["scf_mixed_pos"], fx["scf_mixed_neg"]
+    scf_plain, scf_zero = fx["scf_plain"], fx["scf_zero"]
+    sym_cfg = PeriodicStressConfig(
+        mode="symmetric", strain_step=1.0e-3, electronic_response="frozen_variational"
+    )
+
+    # 1. Mixed NLCC+plain UPF: 1 admission each, 0 base core rebuilds in analytic,
+    # exact 24 strained core builds in FD (never reusing base core on deformed cells),
+    # nonzero core-sensitive shear, channel reversal parity, and analytic == FD.
+    an_admits = 0
+    fd_admits = 0
+    an_core_builds = 0
+    fd_core_builds = 0
+    captured_graphs: list[analytic_module._PeriodicAnalyticStressGraph] = []
+    orig_admit = _admission.admit
+    orig_core_build = upf_module._upf_core_charge_density_grid_impl
+    orig_graph_cls = analytic_module._PeriodicAnalyticStressGraph
+
+    def _forbid_scf(*_args, **_kwargs):
+        pytest.fail("UPF spin stress must not launch SCF when base_result is supplied")
+
+    def capture_graph(*args, **kwargs):
+        graph = orig_graph_cls(*args, **kwargs)
+        captured_graphs.append(graph)
+        return graph
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(stress_module, "run_periodic_scf", _forbid_scf)
+        scoped.setattr(analytic_module, "_PeriodicAnalyticStressGraph", capture_graph)
+
+        def count_an_admit(*a, **kw):
+            nonlocal an_admits
+            an_admits += 1
+            return orig_admit(*a, **kw)
+
+        def count_an_core(*a, **kw):
+            nonlocal an_core_builds
+            an_core_builds += 1
+            return orig_core_build(*a, **kw)
+
+        scoped.setattr(_admission, "admit", count_an_admit)
+        scoped.setattr(upf_module, "_upf_core_charge_density_grid_impl", count_an_core)
+        an_pos = periodic_analytic_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_pos,
+        )
+        an_neg = periodic_analytic_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=sym_cfg,
+            scf_config=cfg_neg,
+            base_result=scf_neg,
+        )
+
+        def count_fd_admit(*a, **kw):
+            nonlocal fd_admits
+            fd_admits += 1
+            return orig_admit(*a, **kw)
+
+        def count_fd_core(*a, **kw):
+            nonlocal fd_core_builds
+            fd_core_builds += 1
+            return orig_core_build(*a, **kw)
+
+        scoped.setattr(_admission, "admit", count_fd_admit)
+        scoped.setattr(upf_module, "_upf_core_charge_density_grid_impl", count_fd_core)
+        fd_pos = periodic_finite_difference_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_pos,
+        )
+
+    assert an_admits == 2 and an_core_builds == 0
+    assert fd_admits == 1 and fd_core_builds == 24
+    assert len(fd_pos.samples) == 24 and an_pos.scf_evaluations == 0 and fd_pos.scf_evaluations == 0
+    np.testing.assert_allclose(an_pos.stress, an_pos.stress.T, atol=1.0e-12)
+    np.testing.assert_allclose(an_pos.stress, fd_pos.stress, atol=3.0e-6)
+    np.testing.assert_allclose(an_pos.stress, an_neg.stress, atol=2.0e-6)
+
+    # 2. Zero-core NLCC matches plain UPF on both analytic and frozen routes, while
+    # nonzero core produces a clear core-sensitive shear difference.
+    an_plain = periodic_analytic_stress(
+        sys_plain,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh_g,
+        n_bands=4,
+        config=sym_cfg,
+        scf_config=cfg_pos,
+        base_result=scf_plain,
+    )
+    an_zero = periodic_analytic_stress(
+        sys_zero,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh_g,
+        n_bands=4,
+        config=sym_cfg,
+        scf_config=cfg_pos,
+        base_result=scf_zero,
+    )
+    fd_plain = periodic_finite_difference_stress(
+        sys_plain,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh_g,
+        n_bands=4,
+        config=sym_cfg,
+        scf_config=cfg_pos,
+        base_result=scf_plain,
+    )
+    fd_zero = periodic_finite_difference_stress(
+        sys_zero,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh_g,
+        n_bands=4,
+        config=sym_cfg,
+        scf_config=cfg_pos,
+        base_result=scf_zero,
+    )
+    np.testing.assert_allclose(an_zero.stress, an_plain.stress, atol=1.0e-6)
+    np.testing.assert_allclose(fd_zero.stress, fd_plain.stress, atol=1.0e-6)
+    np.testing.assert_allclose(an_plain.stress, fd_plain.stress, atol=3.0e-6)
+    offdiag_mask = ~np.eye(3, dtype=bool)
+    assert float(np.max(np.abs((an_pos.stress - an_plain.stress)[offdiag_mask]))) > 1.0e-5
+
+    # 3. Discriminator: reusing the unstrained core on deformed cells visibly shifts FD stress.
+    frozen_core = scf_pos._retained_nlcc_core
+    assert frozen_core is not None
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            frozen_module,
+            "_frozen_nlcc_core_for_system",
+            lambda _sys, _src, _basis, admitted=False: frozen_core,
+        )
+        fd_wrong_core = periodic_finite_difference_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=PeriodicStressConfig(
+                mode="diagonal", strain_step=1.0e-3, electronic_response="frozen_variational"
+            ),
+            scf_config=cfg_pos,
+            base_result=scf_pos,
+        )
+    assert float(np.max(np.abs(np.diag(fd_wrong_core.stress - fd_pos.stress)))) > 1.0e-3
+
+    # 4. Discriminator: valence-only electrostatics + isolated XC derivative on captured graph
+    # match finite differences of the exact XC energy (including core radial response).
+    graph = captured_graphs[0]
+    assert graph.base_spin_densities is not None
+    up0, dn0 = graph.base_spin_densities
+    _v, xc_grad = mx.value_and_grad(lambda strain: graph._grid_terms(strain)[1][2])(
+        mx.zeros((3, 3), dtype=mx.float32)
+    )
+    mx.eval(_v, xc_grad)
+    xc_raw = -np.asarray(xc_grad, dtype=np.float64) / graph.base_volume
+    xc_an = 0.5 * (xc_raw + xc_raw.T)
+    base_cell = np.asarray(sys_mixed.grid.cell.matrix, dtype=np.float64)
+    spin_xc = ProductionSpinPBEExchangeCorrelation()
+    h = 1.0e-3
+    for i, j in ((1, 1), (0, 1)):
+        direction = np.zeros((3, 3), dtype=np.float64)
+        direction[i, j] = direction[j, i] = 1.0 if i == j else 0.5
+        energies = []
+        for sign in (1.0, -1.0):
+            deform = np.eye(3) + sign * h * direction
+            v_scale = float(np.linalg.det(deform))
+            strained = sys_mixed.with_cell(base_cell @ deform, scale_positions=True)
+            basis = PlaneWaveBasis(strained.grid, 3.0)
+            core_s = upf_module._build_frozen_nlcc_core(
+                strained.pseudopotentials, basis, strained.positions
+            )
+            half_c = (0.5 * core_s.core_density_f32).astype(mx.float32)
+            xc_res = spin_xc.evaluate(
+                up0 / v_scale + half_c, dn0 / v_scale + half_c, strained.grid
+            )
+            energies.append(float(xc_res.total_energy_float64(strained.grid.dv)))
+        fd_xc = -(energies[0] - energies[1]) / (2.0 * h * graph.base_volume)
+        assert xc_an[i, j] == pytest.approx(fd_xc, abs=2.0e-6)
+
+    # 5. Forecast metadata checks: no _upf_angular_blocks call before admission, projector
+    # radial_grid lengths are counted in cold spline scratch, and persistent spline tables
+    # are charged once across perturbations (never multiplied by 24).
+    def _forbid_blocks(*_args, **_kwargs):
+        pytest.fail("_spin_analytic_stress_workspace_bytes must not build angular blocks")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(analytic_module, "_upf_angular_blocks", _forbid_blocks)
+        owned_up = tuple(
+            pt for pt in scf_plain.spin_channels[0].kpoints if not pt.eigen.is_time_reversal_view
+        )
+        small_proj = sys_plain.pseudopotentials[0].nonlocal_projectors[0]
+        r_big = np.linspace(0.0, 10.0, 2001, dtype=np.float64)
+        big_grid = RadialGrid(
+            r_big,
+            np.zeros_like(r_big),
+            integration_weights=np.full_like(r_big, 0.005),
+        )
+        big_proj_pseudo = replace(
+            sys_plain.pseudopotentials[0],
+            nonlocal_projectors=(replace(small_proj, radial_grid=big_grid),),
+        )
+        big_sys = PeriodicDFTSystem(
+            sys_plain.grid.cell.matrix,
+            sys_plain.grid.shape,
+            sys_plain.positions,
+            pseudopotentials=(
+                big_proj_pseudo,
+                sys_plain.pseudopotentials[1],
+                sys_plain.pseudopotentials[2],
+            ),
+        )
+        base_an_b = analytic_module._spin_analytic_stress_workspace_bytes(
+            sys_plain, owned_up, band_count=4
+        )
+        big_an_b = analytic_module._spin_analytic_stress_workspace_bytes(
+            big_sys, owned_up, band_count=4
+        )
+        base_fd_b = frozen_module._spin_frozen_energy_workspace_bytes(
+            sys_plain, scf_plain, owned_up, band_count=4, config=cfg_pos
+        )
+        big_fd_b = frozen_module._spin_frozen_energy_workspace_bytes(
+            big_sys, scf_plain, owned_up, band_count=4, config=cfg_pos
+        )
+    assert big_an_b > base_an_b + 64 * 1024 * 1000
+    assert big_fd_b > base_fd_b + 64 * 1024 * 1000
+    # Cold spline build on plain UPF (no NLCC) after cache eviction still uses one admission.
+    upf_module._clear_upf_spline_cache()
+    cold_admits = 0
+
+    def count_cold_admit(*a, **kw):
+        nonlocal cold_admits
+        cold_admits += 1
+        return orig_admit(*a, **kw)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", count_cold_admit)
+        periodic_finite_difference_stress(
+            sys_plain,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=PeriodicStressConfig(mode="isotropic", strain_step=1.0e-3),
+            scf_config=cfg_pos,
+            base_result=scf_plain,
+        )
+    assert cold_admits == 1
+
+
+@pytest.mark.gpu
+def test_spin_upf_nlcc_stress_metal_matches_cpu_and_restores_cache_limit(
+    _spin_upf_stress_fixtures,
+    monkeypatch,
+):
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    fx = _spin_upf_stress_fixtures
+    sys_mixed, mesh_g, cfg_pos = fx["sys_mixed"], fx["mesh_g"], fx["cfg_pos"]
+    scf_cpu = fx["scf_mixed_pos"]
+    sym_cfg = PeriodicStressConfig(
+        mode="symmetric", strain_step=1.0e-3, electronic_response="frozen_variational"
+    )
+    iso_cfg = PeriodicStressConfig(
+        mode="isotropic", strain_step=1.0e-3, electronic_response="frozen_variational"
+    )
+    previous_device = mx.default_device()
+    strict_cache_limit = 32 << 20
+    old_cache_limit = mx.set_cache_limit(strict_cache_limit)
+    try:
+        mx.set_default_device(mx.cpu)
+        cpu_an = periodic_analytic_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_cpu,
+        )
+        cpu_fd_iso = periodic_finite_difference_stress(
+            sys_mixed,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=4,
+            config=iso_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_cpu,
+        )
+
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        assert mx.default_device() == mx.gpu
+        scf_gpu = run_periodic_scf(
+            sys_mixed, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=4, config=cfg_pos
+        )
+        assert scf_gpu.converged
+
+        counts = {"xc": 0, "hpsi": 0, "core_mx": 0, "df_scale": 0, "df_sum": 0, "admit": 0}
+        orig_admit = _admission.admit
+
+        def _gpu_spy(key: str, fn):
+            def wrapped(*args, **kwargs):
+                assert mx.default_device().type == mx.DeviceType.gpu
+                assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+                counts[key] += 1
+                return fn(*args, **kwargs)
+
+            return wrapped
+
+        def spy_admit(*args, **kwargs):
+            counts["admit"] += 1
+            return orig_admit(*args, **kwargs)
+
+        def _forbid_scf(*_args, **_kwargs):
+            pytest.fail("Metal UPF spin stress must not launch SCF when base_result is supplied")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                ProductionSpinPBEExchangeCorrelation,
+                "evaluate",
+                _gpu_spy("xc", ProductionSpinPBEExchangeCorrelation.evaluate),
+            )
+            scoped.setattr(
+                PeriodicKohnShamOperator,
+                "_apply_compact_batch",
+                staticmethod(_gpu_spy("hpsi", PeriodicKohnShamOperator._apply_compact_batch)),
+            )
+            scoped.setattr(
+                upf_module._UPFRadialSplineTable,
+                "evaluate_core_mx",
+                _gpu_spy("core_mx", upf_module._UPFRadialSplineTable.evaluate_core_mx),
+            )
+            scoped.setattr(
+                analytic_module,
+                "_df_scale_real_by_inv_volume_metal",
+                _gpu_spy("df_scale", analytic_module._df_scale_real_by_inv_volume_metal),
+            )
+            scoped.setattr(
+                analytic_module,
+                "_df_sum_metal",
+                _gpu_spy("df_sum", analytic_module._df_sum_metal),
+            )
+            scoped.setattr(_admission, "admit", spy_admit)
+            scoped.setattr(stress_module, "run_periodic_scf", _forbid_scf)
+            scoped.setattr(stress_module, "_run_periodic_scf_fixed_topology", _forbid_scf)
+
+            gpu_an = periodic_analytic_stress(
+                sys_mixed,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=4,
+                config=sym_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_gpu,
+            )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            gpu_fd_iso = periodic_finite_difference_stress(
+                sys_mixed,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=4,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_gpu,
+            )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            def fail_grid(self, _strain):
+                raise RuntimeError("injected Metal UPF spin stress failure")
+
+            scoped.setattr(analytic_module._PeriodicAnalyticStressGraph, "_grid_terms", fail_grid)
+            with pytest.raises(RuntimeError, match="injected Metal UPF spin stress failure"):
+                periodic_analytic_stress(
+                    sys_mixed,
+                    cutoff_hartree=3.0,
+                    kpoint_mesh=mesh_g,
+                    n_bands=4,
+                    config=sym_cfg,
+                    scf_config=cfg_pos,
+                    base_result=scf_gpu,
+                )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+        assert counts["admit"] == 3
+        assert counts["xc"] >= 6
+        assert counts["hpsi"] >= 12
+        assert counts["core_mx"] >= 1
+        assert counts["df_scale"] >= 3
+        assert counts["df_sum"] >= 3
+        assert gpu_an.scf_evaluations == 0 and gpu_fd_iso.scf_evaluations == 0
+        np.testing.assert_allclose(gpu_an.stress, cpu_an.stress, atol=2.0e-6, rtol=0.0)
+        np.testing.assert_allclose(gpu_fd_iso.stress, cpu_fd_iso.stress, atol=3.0e-6, rtol=0.0)
+        assert gpu_an.pressure == pytest.approx(gpu_fd_iso.pressure, abs=3.0e-6)
+    finally:
+        mx.set_cache_limit(old_cache_limit)
+        mx.set_default_device(previous_device)
 
 
 @pytest.mark.gpu
