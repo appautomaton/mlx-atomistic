@@ -57,6 +57,7 @@ __all__ = [
     "AlchemicalState",
     "assemble_abfe_cycle",
     "build_alchemical_force_terms",
+    "evaluate_alchemical_derivatives",
     "evaluate_alchemical_u_kn",
 ]
 
@@ -630,6 +631,106 @@ def evaluate_alchemical_u_kn(
         annihilate_electrostatics=annihilate_electrostatics,
         annihilate_sterics=annihilate_sterics,
         ewald_reciprocal_tolerance=ewald_reciprocal_tolerance,
+    )
+
+
+_COUPLINGS = ("lambda_electrostatics", "lambda_lj", "lambda_restraints")
+
+
+def evaluate_alchemical_derivatives(
+    frames_positions: np.ndarray | mx.array,
+    frames_cells: Cell | Sequence[Cell] | np.ndarray,
+    *,
+    base_force_terms: ForceTerm | Sequence[ForceTerm],
+    alchemical_atoms: Sequence[int],
+    state: AlchemicalState,
+    couplings: Sequence[str] = _COUPLINGS,
+    restraint: COMRestraintPotential | BoreschRestraintPotential | None = None,
+    kbt: float,
+    softcore_alpha: float = 0.5,
+    annihilate_electrostatics: bool = False,
+    annihilate_sterics: bool = False,
+    ewald_reciprocal_tolerance: float = 1e-8,
+) -> np.ndarray:
+    """Evaluate derivatives of the reduced energy with respect to the couplings.
+
+    Row ``i`` holds ``(dU / d couplings[i]) / kbt`` for each frame, where ``U / kbt``
+    is the energy that `evaluate_alchemical_u_kn` returns for ``state``. Multiply by
+    ``kbt`` for the derivative of the energy. The derivatives are analytic and take
+    one pass over the pairs of each frame.
+
+    Each value is a partial derivative at fixed positions, cell, cutoffs and other
+    couplings. The average over frames sampled at ``state`` is the slope of the
+    reduced free energy along that coupling. Derivatives for a path that changes
+    several couplings add up with the rates of the path.
+
+    A derivative can be finite where the energy is zero, for example at zero
+    coupling. For that reason a requested coupling is always evaluated in full, also
+    if the state switches it off. The derivative at an end of the range is
+    one-sided. The derivative with respect to ``lambda_restraints`` is the energy of
+    the restraint at full strength, or zero without a restraint.
+
+    Only terms that depend on a requested coupling are evaluated and checked. Two
+    atoms at the same place are refused if they make one of these derivatives
+    infinite. Charges on them do this at any ``lambda_electrostatics``, also at zero.
+    Lennard-Jones spheres do it where the soft core vanishes, at ``lambda_lj == 1``
+    or with ``softcore_alpha == 0``. A leg that changes only the spheres can leave
+    out the charges, which also saves the reciprocal sum.
+
+    Args:
+        frames_positions: As for `evaluate_alchemical_u_kn`.
+        frames_cells: As for `evaluate_alchemical_u_kn`.
+        base_force_terms: As for `evaluate_alchemical_u_kn`.
+        alchemical_atoms: As for `evaluate_alchemical_u_kn`.
+        state: The one `AlchemicalState` at which the derivatives are taken.
+        couplings: Distinct names of `AlchemicalState` fields. They give the order of
+            the rows. Defaults to all three.
+        restraint: As for `evaluate_alchemical_u_kn`.
+        kbt: Thermal energy in the active energy unit.
+        softcore_alpha: As for `evaluate_alchemical_u_kn`.
+        annihilate_electrostatics: As for `evaluate_alchemical_u_kn`.
+        annihilate_sterics: As for `evaluate_alchemical_u_kn`.
+        ewald_reciprocal_tolerance: As for `evaluate_alchemical_u_kn`.
+
+    Returns:
+        FP64 NumPy array of shape ``(len(couplings), n_frames)``.
+
+    Raises:
+        TypeError: If ``state``, ``couplings``, ``restraint``, or a flag has an
+            invalid type.
+        ValueError: If any other input is invalid, or if a requested derivative of a
+            frame is infinite or float64 cannot represent it.
+        MemoryError: If shared compute admission refuses the workspace.
+    """
+
+    _, _, base_nonbonded = _locate_base_nonbonded(base_force_terms)
+    _validate_base_nonbonded(base_nonbonded)
+    lig_tuple = _validate_alchemical_atoms(
+        alchemical_atoms, n_atoms=int(base_nonbonded.sigma.shape[0])
+    )
+    if not isinstance(state, AlchemicalState):
+        msg = "state must be an AlchemicalState instance"
+        raise TypeError(msg)
+    if isinstance(couplings, (str, bytes)) or not isinstance(couplings, Sequence):
+        msg = "couplings must be a sequence of AlchemicalState field names"
+        raise TypeError(msg)
+    names = tuple(couplings)
+    if not names or len(set(names)) != len(names) or not set(names) <= set(_COUPLINGS):
+        msg = f"couplings must be distinct names out of {_COUPLINGS}, got {names}"
+        raise ValueError(msg)
+    return _evaluate_alchemical_u_kn_impl(
+        frames_positions,
+        frames_cells,
+        base_nonbonded=base_nonbonded,
+        lig_tuple=lig_tuple,
+        states=(state,),
+        restraint=restraint,
+        kbt=kbt,
+        softcore_alpha=softcore_alpha,
+        annihilate_electrostatics=annihilate_electrostatics,
+        annihilate_sterics=annihilate_sterics,
+        ewald_reciprocal_tolerance=ewald_reciprocal_tolerance,
+        couplings=names,
     )
 
 
