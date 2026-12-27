@@ -2604,11 +2604,15 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
             replace(res, spin_channels=(replace(up_ch, label="down"), replace(dn_ch, label="up"))),
         )
 
-    # Non-contiguous (1,0,1), zeroed (0,0,0), fractional, and length-mismatched occupations.
+    # Non-contiguous, zeroed, perturbed, non-numeric, fractional, and wrong-length occupations.
     for bad_occ, pattern in (
         ((1.0, 0.0, 1.0), "fixed integer channel occupations"),
         ((0.0, 0.0, 0.0), "fixed integer channel occupations"),
+        ((1.0, 1.00008, -0.00008), "fixed integer channel occupations"),
+        ((1.0, 0.99991, 0.00009), "fixed integer channel occupations"),
         ((1.0, 0.5, 0.5), "fixed integer channel occupations"),
+        (("1", "1", "0"), "real numeric"),
+        (np.array([1.0, 1.0, 0.0], dtype=object), "real numeric"),
         ((1.0, 1.0), "retained band count"),
     ):
         bad_ch = (replace(up_ch, kpoints=(replace(up_pt, occupations=bad_occ),)), dn_ch)

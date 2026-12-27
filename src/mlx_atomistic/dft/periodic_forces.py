@@ -121,7 +121,10 @@ def _validate_real_density_metadata(
         if tuple(raw.shape) != expected_shape:
             msg = f"{label} shape does not match the periodic force system"
             raise ValueError(msg)
-        if np.iscomplexobj(raw) or raw.dtype == np.bool_:
+        if not (
+            np.issubdtype(raw.dtype, np.floating)
+            or np.issubdtype(raw.dtype, np.integer)
+        ):
             msg = f"{label} must be real-valued"
             raise ValueError(msg)
         return
@@ -280,12 +283,11 @@ def _validated_spin_channel_metadata(
                 msg = "spin-polarized periodic forces require resolved channel occupations"
                 raise ValueError(msg)
             occ_raw = np.asarray(point.occupations)
-            if (
-                occ_raw.ndim != 1
-                or np.iscomplexobj(occ_raw)
-                or occ_raw.dtype == np.bool_
+            if occ_raw.ndim != 1 or not (
+                np.issubdtype(occ_raw.dtype, np.floating)
+                or np.issubdtype(occ_raw.dtype, np.integer)
             ):
-                msg = "spin channel occupations must be real 1D vectors"
+                msg = "spin channel occupations must be real numeric 1D vectors"
                 raise ValueError(msg)
             if occ_raw.size != eig_count:
                 msg = "periodic force occupations must match the retained band count"
@@ -298,9 +300,10 @@ def _validated_spin_channel_metadata(
                 if target_electrons > eig_count:
                     msg = "spin channel electron count exceeds its band capacity"
                     raise ValueError(msg)
-                expected_occ = np.zeros(eig_count, dtype=np.float64)
-                expected_occ[:target_electrons] = 1.0
-                if not np.allclose(occ, expected_occ, rtol=0.0, atol=1.0e-4):
+                if not (
+                    np.all(occ[:target_electrons] == 1.0)
+                    and np.all(occ[target_electrons:] == 0.0)
+                ):
                     msg = (
                         "spin-polarized periodic forces require fixed integer "
                         "channel occupations"
@@ -380,8 +383,10 @@ def _validated_periodic_force_metadata(
             occ_raw = np.asarray(point.occupations)
             if (
                 occ_raw.ndim != 1
-                or np.iscomplexobj(occ_raw)
-                or occ_raw.dtype == np.bool_
+                or not (
+                    np.issubdtype(occ_raw.dtype, np.floating)
+                    or np.issubdtype(occ_raw.dtype, np.integer)
+                )
                 or occ_raw.size != compact.vector_count
                 or not np.all(np.isfinite(occ_raw.astype(np.float64, copy=False)))
             ):
