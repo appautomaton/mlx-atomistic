@@ -10,7 +10,11 @@ from math import ceil
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.dft._compact import _CompactLaneState, _remap_initial_coefficients
+from mlx_atomistic.dft._compact import (
+    _CompactBatchPolicy,
+    _CompactLaneState,
+    _remap_initial_coefficients,
+)
 from mlx_atomistic.dft._memory import (
     _bounded_dft_allocator,
     _compact_projector_bytes,
@@ -66,6 +70,9 @@ class _PeriodicFrozenEnergyResult:
     electron_count: float
     active_counts: tuple[int, ...]
     density: mx.array | None = field(default=None, repr=False, compare=False)
+    spin_densities: tuple[mx.array, mx.array] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _transported_basis_for_point(
@@ -385,6 +392,16 @@ def _evaluate_periodic_frozen_energy(
     )
 
 
+def _spin_density_batch_policy(
+    config: PeriodicSCFConfig,
+    owned_count: int,
+) -> _CompactBatchPolicy:
+    # Bound frozen spin density lanes to the actual owner count so small meshes
+    # (such as Gamma or Gamma +/- Q) do not pad to batch_cap and run extra FFTs.
+    policy = config._compact_batch_policy()
+    return replace(policy, batch_cap=min(policy.batch_cap, owned_count))
+
+
 def _spin_frozen_energy_workspace_bytes(
     system: PeriodicDFTSystem,
     source: PeriodicSCFResult,
@@ -400,8 +417,8 @@ def _spin_frozen_energy_workspace_bytes(
     owned_active_total = sum(owned_active_counts)
     max_active = max(owned_active_counts)
     padded_active = min(grid_size, ceil(4 * max_active / 3))
-    policy = config._compact_batch_policy()
-    batch_lanes = min(policy.batch_cap, len(owned_active_counts))
+    policy = _spin_density_batch_policy(config, len(owned_active_counts))
+    batch_lanes = policy.batch_cap
 
     # ReciprocalGrid: float32 vectors (3), g2 (1), bool zero_mask (1 B), int32 integer_g (3).
     reciprocal_bytes = (3 * 4 + 4 + 1 + 3 * 4) * grid_size
@@ -418,8 +435,6 @@ def _spin_frozen_energy_workspace_bytes(
     )
     # Up, down, and total densities plus local, Hartree (+FFT scratch), shared, and two V_eff.
     density_and_potential_bytes = (9 * 4 + 2 * 8) * grid_size
-    # Spin-PBE value_and_grad working grids.
-    spin_xc_bytes = 31 * 4 * grid_size
     # Owned transported basis layouts (48 B + 8/3 B padding <= 56 B per active wave)
     # plus owned compact orbital payloads for both spin channels.
     transported_bytes = 56 * owned_active_total + 2 * 8 * owned_active_total * band_count
@@ -429,21 +444,22 @@ def _spin_frozen_energy_workspace_bytes(
         owned_active_counts,
         _ProjectorCache.DEFAULT_BUDGET_BYTES,
     )
-    # Compact Hpsi / density FFT batch workspace matching _compact_davidson_bytes padding.
+    # Sequential peak: either spin-PBE value_and_grad (batched 2-ch FFT, 6-ch IFFT,
+    # forward+VJP tape, and prime-length FFT scratch) or owner-bounded density/Hpsi batch.
+    spin_xc_bytes = 128 * 4 * grid_size
     batch_bytes = min(
         policy.max_transient_bytes,
         batch_lanes
-        * (4 * band_count * grid_size + 6 * band_count * padded_active + padded_active)
+        * (6 * band_count * grid_size + 6 * band_count * padded_active + padded_active)
         * 8,
     )
     return (
         reciprocal_bytes
         + source_check_bytes
         + density_and_potential_bytes
-        + spin_xc_bytes
         + transported_bytes
         + projector_bytes
-        + batch_bytes
+        + max(spin_xc_bytes, batch_bytes)
     )
 
 
@@ -462,6 +478,7 @@ def _evaluate_periodic_spin_frozen_energy(
         tuple[PeriodicKPointResult, ...],
     ],
     check_base_channel_densities: bool = False,
+    retain_densities: bool = False,
 ) -> _PeriodicFrozenEnergyResult:
     """Evaluate a fixed-moment collinear GTH spin state on a replacement cell."""
 
@@ -482,7 +499,7 @@ def _evaluate_periodic_spin_frozen_energy(
             "ProductionSpinPBEExchangeCorrelation"
         )
 
-    policy = config._compact_batch_policy()
+    density_policy = _spin_density_batch_policy(config, len(owned_by_channel[0]))
     dv = system.grid.dv
     with _bounded_dft_allocator():
         # Build transported layouts for owned k-points only because fixed-G transport
@@ -508,7 +525,7 @@ def _evaluate_periodic_spin_frozen_energy(
             density_c = _density_from_kpoints(
                 channel_owned,
                 occupation=None,
-                policy=policy,
+                policy=density_policy,
                 observer=observer,
             )
             count_c = _float64_grid_integral(density_c, dv)
@@ -606,6 +623,8 @@ def _evaluate_periodic_spin_frozen_energy(
         active_counts = tuple(
             int(point.basis.active_count) for point in source.spin_channels[0].kpoints
         )
+        retained_total = total_density if retain_densities else None
+        retained_spin = (up_density, down_density) if retain_densities else None
         del (
             owned_up,
             owned_down,
@@ -637,5 +656,6 @@ def _evaluate_periodic_spin_frozen_energy(
         energy_by_term=terms,
         electron_count=electron_count,
         active_counts=active_counts,
-        density=None,
+        density=retained_total,
+        spin_densities=retained_spin,
     )
