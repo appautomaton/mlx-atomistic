@@ -669,6 +669,7 @@ class _PeriodicSCFController:
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None,
         checkpoint_iteration: int | None,
         pause: _PeriodicSCFPause | None,
+        allow_in_process_resume: bool = False,
     ) -> _PeriodicSCFController:
         scf_config = PeriodicSCFConfig() if config is None else config
         compact_policy = scf_config._compact_batch_policy()
@@ -701,6 +702,7 @@ class _PeriodicSCFController:
             xc_functional=xc,
             pause=pause,
             checkpoint_callback=checkpoint_callback,
+            allow_in_process_resume=allow_in_process_resume,
         )
         if not np.isfinite(cutoff_hartree) or cutoff_hartree <= 0.0:
             raise ValueError("cutoff_hartree must be finite and positive")
@@ -1102,6 +1104,7 @@ class _PeriodicSCFController:
         xc_functional: ExchangeCorrelationFunctional | None = None,
         pause: _PeriodicSCFPause | None = None,
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
+        allow_in_process_resume: bool = False,
     ) -> bool:
         has_nlcc = _validate_periodic_upf_nlcc_execution(
             system.pseudopotentials,
@@ -1113,13 +1116,12 @@ class _PeriodicSCFController:
             allow_gpu=True,
         )
         if has_nlcc and (
-            resume_state is not None
-            or pause is not None
-            or checkpoint_callback is not None
+            checkpoint_callback is not None
+            or (resume_state is not None and not allow_in_process_resume)
         ):
             msg = (
                 "periodic UPF nonlinear core correction does not support "
-                "pause continuation or durable checkpoints"
+                "durable checkpoints"
             )
             raise ValueError(msg)
         if type(band_count) is not int or band_count <= 0:
@@ -2460,6 +2462,7 @@ def _run_periodic_scf_with_projector_cache(
     checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
     checkpoint_iteration: int | None = None,
     pause: _PeriodicSCFPause | None = None,
+    allow_in_process_resume: bool = False,
 ) -> PeriodicSCFResult:
     """Run periodic SCF inside a caller-owned projector-cache lifetime."""
 
@@ -2479,6 +2482,7 @@ def _run_periodic_scf_with_projector_cache(
         checkpoint_callback=checkpoint_callback,
         checkpoint_iteration=checkpoint_iteration,
         pause=pause,
+        allow_in_process_resume=allow_in_process_resume,
     ).run()
 
 
@@ -2498,6 +2502,7 @@ def _run_periodic_scf_controlled(
     checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
     checkpoint_iteration: int | None = None,
     pause: _PeriodicSCFPause | None = None,
+    allow_in_process_resume: bool = False,
 ) -> PeriodicSCFResult:
     with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
         return _run_periodic_scf_with_projector_cache(
@@ -2516,4 +2521,5 @@ def _run_periodic_scf_controlled(
             checkpoint_callback=checkpoint_callback,
             checkpoint_iteration=checkpoint_iteration,
             pause=pause,
+            allow_in_process_resume=allow_in_process_resume,
         )

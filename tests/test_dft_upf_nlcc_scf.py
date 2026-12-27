@@ -399,11 +399,19 @@ def test_nlcc_scf_refuses_unsupported_routes_and_preallocation_denial(
             cutoff_hartree=4.0,
             kpoint_mesh=_point_group_reduced_gamma_mesh(),
         )
-    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
         run_periodic_scf(
             system,
             cutoff_hartree=4.0,
             kpoint_mesh=mesh,
+            xc_functional=LDAExchangeCorrelation(),
+            pause_after_iteration=1,
+        )
+    with pytest.raises(ValueError, match="point-group-reduced"):
+        run_periodic_scf(
+            system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=_point_group_reduced_gamma_mesh(),
             pause_after_iteration=1,
         )
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
@@ -1093,17 +1101,9 @@ def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
         cold_disp.history[0]["density_residual"]
     )
 
-    # 3. Checkpoints and pause continuation stay explicitly closed (not broadened).
+    # 3. Durable checkpoints and optimization stay explicitly closed (not broadened).
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
         periodic_scf_calculation_contract(system, cutoff_hartree=5.0, kpoint_mesh=mesh)
-    with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-        run_periodic_scf(
-            system,
-            cutoff_hartree=5.0,
-            kpoint_mesh=mesh,
-            config=cfg,
-            pause_after_iteration=1,
-        )
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
         optimize_periodic_geometry(system, cutoff_hartree=5.0, kpoint_mesh=mesh)
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):

@@ -50,12 +50,13 @@ inputs without ultrasoft augmentation, PAW or spin-orbit terms run through
 the full periodic surface, including checkpoints. Scalar norm-conserving UPF
 inputs with valid `PP_NLCC` nonlinear core correction are supported on one
 restricted route: spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF, frozen-density bands, analytic
-fixed-cell forces and analytic or finite-difference stress run on CPU or Metal
-(with host float64 core preprocessing, radial splines, Ewald terms and force
-contractions, plus double-float compensated stress grid reductions on Metal).
-Geometry and cell optimization, point-group-reduced meshes, pause continuation,
-and durable checkpoints remain closed for NLCC inputs. Parsing an unsupported
+`ProductionPBEExchangeCorrelation` SCF (including same-process pause
+continuation via `pause_after_iteration` and `continue_from`), frozen-density
+bands, analytic fixed-cell forces and analytic or finite-difference stress run
+on CPU or Metal (with host float64 core preprocessing, radial splines, Ewald
+terms and force contractions, plus double-float compensated stress grid
+reductions on Metal). Geometry and cell optimization, point-group-reduced
+meshes, and durable checkpoints remain closed for NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
 or routes before large allocations.
 
