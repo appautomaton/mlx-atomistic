@@ -616,6 +616,12 @@ def _validated_execution_config(
     if spec.use_dispersion_correction and spec.switch_distance is not None:
         msg = "analytic LJ dispersion correction does not support switching"
         raise ValueError(msg)
+    if spec.use_dispersion_correction and np.asarray(spec.nbfix_pairs).size > 0:
+        msg = (
+            "analytic LJ dispersion correction averages over particle types and does not "
+            "support atom-pair NBFIX overrides. Use nbfix_type_pairs instead."
+        )
+        raise ValueError(msg)
     return config
 
 

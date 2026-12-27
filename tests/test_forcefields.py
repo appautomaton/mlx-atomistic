@@ -428,6 +428,84 @@ def test_nonbonded_nbfix_type_pairs_substitute_lj_parameters():
     np.testing.assert_allclose(epsilon_table, [[0.0, 0.5], [0.5, 0.0]])
 
 
+def _tail_term(sigma, epsilon, **kwargs):
+    return NonbondedPotential(
+        sigma,
+        epsilon,
+        np.zeros(len(sigma)),
+        cutoff=6.0,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(16, 16, 16), alpha=0.4, real_cutoff=6.0),
+        use_dispersion_correction=True,
+        **kwargs,
+    )
+
+
+def test_dispersion_tail_averages_type_nbfix_overrides():
+    # Two atoms of type C share the parameters of type A but have no override.
+    types = ["A", "A", "A", "B", "B", "C", "C"]
+    table = {"A": (3.0, 0.2), "B": (3.4, 0.5), "C": (3.0, 0.2)}
+    overrides = {("A", "A"): (3.1, 0.8), ("A", "B"): (2.9, 0.0)}
+    sigma, epsilon = (np.array([table[name][k] for name in types]) for k in (0, 1))
+    term = _tail_term(
+        sigma,
+        epsilon,
+        atom_types=types,
+        nbfix_type_pairs=list(overrides),
+        nbfix_type_sigma=[value[0] for value in overrides.values()],
+        nbfix_type_epsilon=[value[1] for value in overrides.values()],
+    )
+
+    def expected(selected):
+        # Count each unordered pair and each atom with itself once, as OpenMM does.
+        total = 0.0
+        for i, left in enumerate(types):
+            for j in range(i, len(types)):
+                pair = tuple(sorted((left, types[j])))
+                mixed = (0.5 * (sigma[i] + sigma[j]), np.sqrt(epsilon[i] * epsilon[j]))
+                sig, eps = selected.get(pair, mixed)
+                # Integral of 4 eps ((s/r)^12 - (s/r)^6) r^2 from the cutoff outward.
+                total += 4 * eps * (sig**12 / (9 * 6.0**9) - sig**6 / (3 * 6.0**3))
+        n = len(types)
+        return 2 * pi * n * n * total / (n * (n + 1) / 2)
+
+    assert term._dispersion_coefficient == pytest.approx(expected(overrides), rel=1e-6)
+    plain = _tail_term(sigma, epsilon)
+    assert plain._dispersion_coefficient == pytest.approx(expected({}), rel=1e-6)
+    # Declaring atom types without an override cannot change the existing sum.
+    typed = _tail_term(sigma, epsilon, atom_types=types)
+    assert typed._dispersion_coefficient == plain._dispersion_coefficient
+
+    # The energy carries the full difference between the two mixtures.
+    cell = Cell.cubic(20.0)
+    tails = [float(value._dispersion_correction_energy(cell)) for value in (term, plain)]
+    difference = (expected(overrides) - expected({})) / 20.0**3
+    assert tails[0] - tails[1] == pytest.approx(difference, rel=1e-4)
+
+
+def test_dispersion_tail_of_one_overridden_type_matches_uniform_parameters():
+    overridden = _tail_term(
+        [3.0] * 4,
+        [0.2] * 4,
+        atom_types=["A"] * 4,
+        nbfix_type_pairs=[("A", "A")],
+        nbfix_type_sigma=[3.0],
+        nbfix_type_epsilon=[0.8],
+    )
+    uniform = _tail_term([3.0] * 4, [0.8] * 4)
+    assert overridden._dispersion_coefficient == pytest.approx(
+        uniform._dispersion_coefficient, rel=1e-6
+    )
+
+
+def test_dispersion_tail_refuses_atom_pair_nbfix():
+    pair = {"nbfix_pairs": [(0, 1)], "nbfix_sigma": [3.0], "nbfix_epsilon": [0.8]}
+    with pytest.raises(ValueError, match="does not support atom-pair NBFIX"):
+        _tail_term([3.0] * 3, [0.2] * 3, **pair)
+    # Atom-pair overrides remain available without the tail correction.
+    assert NonbondedPotential([3.0] * 3, [0.2] * 3, [0.0] * 3, **pair).has_nbfix
+
+
 def test_nonbonded_nbfix_explicit_pairs_substitute_lj_parameters():
     positions = np.array(
         [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 1.5, 0.0]],
