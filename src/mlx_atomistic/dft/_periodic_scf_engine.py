@@ -1273,6 +1273,18 @@ class _PeriodicSCFController:
         return up, down
 
     @staticmethod
+    def _static_grid_bytes(setup: _PeriodicSCFSetup) -> int:
+        """Return the full-grid bytes a run keeps besides its mixing history."""
+
+        symmetry_bytes = (
+            0
+            if setup.density_symmetry_plan is None
+            else setup.density_symmetry_plan.persistent_bytes
+        )
+        core_bytes = 0 if setup.nlcc_core is None else setup.system.grid.size * 12
+        return setup.system.grid.size * 4 * 4 + symmetry_bytes + core_bytes
+
+    @staticmethod
     def _emit_setup_completed(
         setup: _PeriodicSCFSetup,
         progress: _PeriodicSCFProgress,
@@ -1280,15 +1292,8 @@ class _PeriodicSCFController:
         observer = setup.observer
         if observer is None:
             return
-        symmetry_bytes = (
-            0
-            if setup.density_symmetry_plan is None
-            else setup.density_symmetry_plan.persistent_bytes
-        )
-        core_bytes = 0 if setup.nlcc_core is None else setup.system.grid.size * 12
         observer.record_memory(
-            "shared_full_grid_bytes",
-            setup.system.grid.size * 4 * 4 + symmetry_bytes + core_bytes,
+            "shared_full_grid_bytes", _PeriodicSCFController._static_grid_bytes(setup)
         )
         observer.record_memory("persistent_projector_bytes", 0)
         observer.emit(
@@ -2207,6 +2212,12 @@ class _PeriodicSCFController:
                 raise ValueError("spin mixer failed charge and positivity validation")
             self.progress.spin_densities = (up, down)
             self.progress.density = total
+            mixer = self.setup.mixer
+            if self.setup.observer is not None and isinstance(mixer, PulayDIISMixer):
+                self.setup.observer.record_peak_memory(
+                    "shared_full_grid_bytes",
+                    self._static_grid_bytes(self.setup) + mixer._checkpoint_array_bytes(),
+                )
 
     def _spin_channel_counts(self, moment: float) -> tuple[float, float]:
         electron_count = self.setup.system.electron_count
@@ -2272,8 +2283,10 @@ class _PeriodicSCFController:
         )
         # That can cross zero and would fill an empty channel. The Pulay guard restarts
         # its history at a negative density, so both limits hold before it is stored.
-        occupied = mx.array([[[[float(count > 0.0)]]] for count in channel_counts])
-        provisional = mx.maximum(provisional, 0.0) * occupied
+        provisional = mx.maximum(provisional, 0.0)
+        if min(channel_counts) <= 0.0:
+            occupied = mx.array([[[[float(count > 0.0)]]] for count in channel_counts])
+            provisional = provisional * occupied
         mixed = self.setup.mixer.mix(current, provisional)
         return mixed[0], mixed[1], channel_counts
 

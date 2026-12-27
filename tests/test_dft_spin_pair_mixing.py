@@ -32,6 +32,7 @@ from mlx_atomistic.dft._periodic_scf_engine import (
     _PeriodicSCFController,
     _run_periodic_scf_controlled,
 )
+from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.mixing import LinearMixer, PulayDIISMixer
 
 _CHARGE_BETA, _SPIN_BETA = 0.6, 0.2
@@ -218,11 +219,16 @@ def test_gapped_molecule_reaches_the_same_state_as_separate_mixing(atoms):
 def test_paused_run_keeps_the_paired_history(monkeypatch):
     problem = _problem(1.0)
     whole = run_periodic_scf(**problem)
-    paused = run_periodic_scf(**problem, pause_after_iteration=5)
+    observer = RuntimeObserver(detail_events=False)
+    paused = run_periodic_scf(**problem, pause_after_iteration=5, observer=observer)
     handle = paused.continuation
     history = handle._state.mixer_state
     pair_shape = (2, *problem["system"].grid.shape)
     assert [values.shape for values in history.densities + history.residuals] == [pair_shape] * 6
+    # The observer reports four fixed fields and both channels of every stored pair.
+    kept = sum(values.nbytes for values in history.densities + history.residuals)
+    memory = observer.snapshot()["memory"]
+    assert memory["shared_full_grid_bytes"] == 4 * paused.density.nbytes + kept
     resumed = run_periodic_scf(**problem, continue_from=handle)
     assert resumed.iterations == whole.iterations
     assert resumed.total_energy == whole.total_energy
