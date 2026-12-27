@@ -488,27 +488,40 @@ def bin_expectation_2d_from_mbar(
         mean_flat[b_idx] = float(np.dot(w_norm, obs[s_idx]))
         neff_flat[b_idx] = 1.0 / float(np.dot(w_norm, w_norm))
 
+    pmf_contrast: np.ndarray | None = None
+    ref_flat = -1
+    if pmf_fe is not None and ref_bin is not None:
+        r0, r1 = ref_bin
+        ref_flat = r0 * n_y + r1
+        pmf_fe_flat = pmf_fe.ravel()
+        pmf_contrast = pmf_fe_flat[occupied] - pmf_fe_flat[ref_flat]
+        expected_contrast = -kbt_val * (bin_log_z[occupied] - bin_log_z[ref_flat])
+        if not np.allclose(
+            pmf_contrast,
+            expected_contrast,
+            rtol=1e-9,
+            atol=1e-9 * max(1.0, kbt_val),
+        ):
+            msg = (
+                "pmf.free_energy contrasts do not match mbar.log_weights on occupied bins. "
+                "Compute pmf with the same MBARResult target distribution"
+            )
+            raise ValueError(msg)
+
     q_mat, eigvecs, alpha = _woodbury_identified_spectral_factor(free_energies, u, counts_k)
 
     var_mean_flat = np.full(n_bins, np.nan, dtype=np.float64)
     minus_ts_flat: np.ndarray | None = None
     var_ts_flat: np.ndarray | None = None
-    ref_flat = -1
     ref_samples = np.empty((0,), dtype=np.int64)
     v_ref_ts = np.empty((0,), dtype=np.float64)
     sum_v2_ref_ts = 0.0
     z_ref_ts = np.empty((0,), dtype=np.float64)
 
-    if pmf_fe is not None and ref_bin is not None:
-        r0, r1 = ref_bin
-        ref_flat = r0 * n_y + r1
+    if pmf_contrast is not None:
         minus_ts_flat = np.full(n_bins, np.nan, dtype=np.float64)
         var_ts_flat = np.full(n_bins, np.nan, dtype=np.float64)
-        pmf_fe_flat = pmf_fe.ravel()
-        minus_ts_flat[occupied] = (
-            (pmf_fe_flat[occupied] - pmf_fe_flat[ref_flat])
-            - (mean_flat[occupied] - mean_flat[ref_flat])
-        )
+        minus_ts_flat[occupied] = pmf_contrast - (mean_flat[occupied] - mean_flat[ref_flat])
         minus_ts_flat[ref_flat] = 0.0
         var_ts_flat[ref_flat] = 0.0
 

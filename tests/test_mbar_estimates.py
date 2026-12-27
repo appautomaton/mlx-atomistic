@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -586,6 +587,44 @@ def test_reporting_rejects_mixed_matrix_counts_and_protects_solver_arrays():
             mask_b=np.array([False, False, False, True, True, True]),
             kbt=1.0,
         )
+
+    # Mixed-target PMF (same U, counts, and histogram, different target_u_n) is refused,
+    # while an additively shifted PMF with another valid occupied ref_bin still passes.
+    mbar_other_target = solve_mbar(
+        u_a, counts, target_u_n=np.array([0.0, 0.0, 5.0, 5.0], dtype=np.float64)
+    )
+    pmf_other_target = pmf_2d_from_mbar(
+        cv_2d, mbar_other_target, u_a, counts, kbt=1.0, bins=(2, 2)
+    )
+    with pytest.raises(ValueError, match="pmf.free_energy contrasts do not match"):
+        bin_expectation_2d_from_mbar(
+            np.zeros(4, dtype=np.float64),
+            cv_2d,
+            mbar_a,
+            u_a,
+            counts,
+            bins=(2, 2),
+            pmf=pmf_other_target,
+        )
+
+    pmf_same_target = pmf_2d_from_mbar(cv_2d, mbar_a, u_a, counts, kbt=1.0, bins=(2, 2))
+    alt_ref = (1, 1) if pmf_same_target.ref_bin == (0, 0) else (0, 0)
+    pmf_shifted = replace(
+        pmf_same_target,
+        free_energy=pmf_same_target.free_energy + 17.5,
+        ref_bin=alt_ref,
+    )
+    exp_shifted = bin_expectation_2d_from_mbar(
+        np.zeros(4, dtype=np.float64),
+        cv_2d,
+        mbar_a,
+        u_a,
+        counts,
+        bins=(2, 2),
+        pmf=pmf_shifted,
+    )
+    assert exp_shifted.minus_ts is not None
+    np.testing.assert_allclose(np.diag(exp_shifted.minus_ts), [0.0, 0.0], atol=1e-12)
 
 
 def test_reporting_preflight_admission_once_denial_and_layout_scaling(
