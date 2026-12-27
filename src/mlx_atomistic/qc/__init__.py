@@ -378,6 +378,10 @@ if TYPE_CHECKING:
         resolve_tracked_root,
     )
     from mlx_atomistic.qc.torsion import rotate_to_dihedral
+    from mlx_atomistic.qc.transition_character import (
+        TransitionCharacter,
+        measure_transition_character,
+    )
     from mlx_atomistic.qc.uhf import UHFBackend, UHFConfig, UHFResult, run_ri_uhf, run_uhf
     from mlx_atomistic.qc.ump2 import (
         RIUMP2Backend,
@@ -583,6 +587,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TDAGridBackend": ("mlx_atomistic.qc.mol_tda_grad", "TDAGridBackend"),
     "TDDFTBackend": ("mlx_atomistic.qc.mol_tddft", "TDDFTBackend"),
     "TDDFTResult": ("mlx_atomistic.qc.mol_tddft", "TDDFTResult"),
+    "TransitionCharacter": ("mlx_atomistic.qc.transition_character", "TransitionCharacter"),
     "TripletNIRDiagnostic": ("mlx_atomistic.qc.rohf_excited", "TripletNIRDiagnostic"),
     "TripletReferenceComparison": (
         "mlx_atomistic.qc.rohf_excited",
@@ -832,6 +837,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "measure_chromophore_modes": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
         "measure_chromophore_modes",
+    ),
+    "measure_transition_character": (
+        "mlx_atomistic.qc.transition_character",
+        "measure_transition_character",
     ),
     "nuclear_mm_repulsion_energy": (
         "mlx_atomistic.qc.embedding",
@@ -1089,6 +1098,7 @@ __all__ = [
     "TDAGridBackend",
     "TDDFTBackend",
     "TDDFTResult",
+    "TransitionCharacter",
     "TripletNIRDiagnostic",
     "TripletReferenceComparison",
     "UADC2Result",
@@ -1204,6 +1214,7 @@ __all__ = [
     "marcus_jortner_isc_rate",
     "match_excited_states",
     "measure_chromophore_modes",
+    "measure_transition_character",
     "nuclear_mm_repulsion_energy",
     "nuclear_mm_repulsion_gradients",
     "prepare_grid_ao_cache",
