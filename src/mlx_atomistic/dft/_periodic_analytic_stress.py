@@ -218,10 +218,61 @@ def _local_single_gth_coefficients(
     return mx.where(g2 > 1.0e-14, nonzero, zero)
 
 
+def _is_cpu_device() -> bool:
+    return mx.default_device() == mx.cpu
+
+
+def _scale_real_by_inv_volume(
+    field: mx.array,
+    volume_scale: mx.array,
+) -> mx.array:
+    """Scale a real grid field by ``1 / volume_scale`` with float64 VJP on CPU."""
+
+    if _is_cpu_device():
+        return (field.astype(mx.float64) / volume_scale.astype(mx.float64)).astype(
+            field.dtype
+        )
+    return field / volume_scale
+
+
+def _scale_complex_by_inv_volume(
+    field: mx.array,
+    volume_scale: mx.array,
+) -> mx.array:
+    """Scale a complex grid field by ``1 / volume_scale`` with float64 VJP on CPU."""
+
+    if _is_cpu_device():
+        scale_f64 = volume_scale.astype(mx.float64)
+        real = (mx.real(field).astype(mx.float64) / scale_f64).astype(mx.float32)
+        imag = (mx.imag(field).astype(mx.float64) / scale_f64).astype(mx.float32)
+        return real + 1j * imag
+    return field / volume_scale
+
+
+def _stable_scaled_real_sum(
+    terms: mx.array,
+    scale: mx.array | float,
+    *,
+    factor: float = 1.0,
+) -> mx.array:
+    """Differentiably reduce a real grid array, accumulating in float64 on CPU."""
+
+    if _is_cpu_device():
+        scale_f64 = (
+            scale.astype(mx.float64)
+            if isinstance(scale, mx.array)
+            else mx.array(scale, dtype=mx.float64)
+        )
+        return (mx.sum(terms.astype(mx.float64)) * scale_f64 * float(factor)).astype(terms.dtype)
+    return mx.sum(terms) * (scale * float(factor))
+
+
 def _local_energy_parseval(
-    density_g: mx.array,
+    base_density_g: mx.array,
     g2: mx.array,
     volume: mx.array,
+    volume_scale: mx.array,
+    base_volume: float,
     grid_size: int,
     *,
     pseudopotential_format: PseudopotentialFormat,
@@ -229,36 +280,47 @@ def _local_energy_parseval(
     species_phases: tuple[mx.array, ...],
     species_upf_tables: tuple[_UPFRadialSplineTable, ...],
 ) -> mx.array:
-    coefficients = mx.zeros(g2.shape, dtype=mx.complex64)
+    ref_volume = mx.array(base_volume, dtype=mx.float32)
+    density_re = mx.real(base_density_g)
+    density_im = mx.imag(base_density_g)
+    terms = mx.zeros(g2.shape, dtype=mx.float32)
     if pseudopotential_format == PseudopotentialFormat.GTH:
         for pseudopotential, phase in zip(
             species_pseudopotentials,
             species_phases,
             strict=True,
         ):
-            single = _local_single_gth_coefficients(pseudopotential, g2, volume)
-            coefficients = coefficients + single * phase
+            single = _local_single_gth_coefficients(pseudopotential, g2, ref_volume)
+            real_phase = density_re * mx.real(phase) + density_im * mx.imag(phase)
+            terms = terms + single * real_phase
     else:
         for table, phase in zip(species_upf_tables, species_phases, strict=True):
-            single = table.evaluate_local_mx(g2, volume)
-            coefficients = coefficients + single * phase
-    return (
-        mx.real(mx.sum(mx.conjugate(density_g) * coefficients))
-        * volume
-        / grid_size
-    )
+            single = table.evaluate_local_mx(g2, ref_volume)
+            real_phase = density_re * mx.real(phase) + density_im * mx.imag(phase)
+            terms = terms + single * real_phase
+    # Both density_g and local coefficients scale inversely with volume_scale,
+    # while Parseval carries volume / grid_size. Keeping scalar volume factors
+    # outside the grid sum avoids float32/complex64 backward reduction loss.
+    scale = volume / (volume_scale * volume_scale)
+    return _stable_scaled_real_sum(terms, scale, factor=1.0 / float(grid_size))
 
 
 def _hartree_energy_parseval(
-    density_g: mx.array,
+    base_density_g: mx.array,
     g2: mx.array,
     volume: mx.array,
+    volume_scale: mx.array,
     grid_size: int,
 ) -> mx.array:
     safe_g2 = mx.where(g2 > 1.0e-14, g2, 1.0)
-    density_g_sq = mx.real(density_g) ** 2 + mx.imag(density_g) ** 2
+    density_g_sq = mx.real(base_density_g) ** 2 + mx.imag(base_density_g) ** 2
     terms = mx.where(g2 > 1.0e-14, density_g_sq / safe_g2, mx.zeros_like(g2))
-    return (2.0 * pi * volume / (grid_size * grid_size)) * mx.sum(terms)
+    scale = volume / (volume_scale * volume_scale)
+    return _stable_scaled_real_sum(
+        terms,
+        scale,
+        factor=2.0 * pi / float(grid_size * grid_size),
+    )
 
 
 def _xc_energy_from_density_g(
@@ -288,7 +350,11 @@ def _xc_energy_from_density_g(
         gradient,
         1.0e-12,
     )
-    return mx.sum(energy_density) * volume / grid_size
+    return _stable_scaled_real_sum(
+        energy_density,
+        volume,
+        factor=1.0 / float(grid_size),
+    )
 
 
 def _nonlocal_gth_projectors(
@@ -436,6 +502,7 @@ class _PeriodicAnalyticStressGraph:
             system.pseudopotentials,
             allow_nlcc=self.has_nlcc,
         )
+        cpu_reduction_bytes = 104 * self.grid_size if _is_cpu_device() else 0
         if self.has_nlcc:
             max_radial = max(
                 (
@@ -445,7 +512,11 @@ class _PeriodicAnalyticStressGraph:
                 ),
                 default=0,
             )
-            _admission.ensure_workspace(384 * self.grid_size + 64 * 1024 * max_radial)
+            _admission.ensure_workspace(
+                384 * self.grid_size + 64 * 1024 * max_radial + cpu_reduction_bytes
+            )
+        elif cpu_reduction_bytes:
+            _admission.ensure_workspace(cpu_reduction_bytes)
         # Only the zero-strain orbital density and Ewald scalar are constant.
         # The graph still differentiates density scaling and reconstructs
         # strain-dependent projectors. The Ewald derivative is analytic.
@@ -657,18 +728,32 @@ class _PeriodicAnalyticStressGraph:
         self,
         strain: mx.array,
     ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
-        volume_scale, volume, reciprocal_deformation = self._strain_geometry(strain)
-        reciprocal_vectors = _apply_3x3(
-            self.base_reciprocal_vectors,
-            reciprocal_deformation,
-        )
-        g2 = mx.sum(reciprocal_vectors * reciprocal_vectors, axis=-1)
-        density = self.base_density / volume_scale
-        density_g = self.base_density_g / volume_scale
+        if _is_cpu_device():
+            deform = mx.eye(3, dtype=mx.float64) + strain.astype(mx.float64)
+            volume_scale = _determinant_3x3(deform)
+            volume = self.base_volume * volume_scale
+            reciprocal_deformation = mx.transpose(_inverse_3x3(deform))
+            reciprocal_vectors64 = _apply_3x3(
+                self.base_reciprocal_vectors.astype(mx.float64),
+                reciprocal_deformation,
+            )
+            g2 = mx.sum(reciprocal_vectors64 * reciprocal_vectors64, axis=-1).astype(
+                mx.float32
+            )
+            reciprocal_vectors = reciprocal_vectors64.astype(mx.float32)
+        else:
+            volume_scale, volume, reciprocal_deformation = self._strain_geometry(strain)
+            reciprocal_vectors = _apply_3x3(
+                self.base_reciprocal_vectors,
+                reciprocal_deformation,
+            )
+            g2 = mx.sum(reciprocal_vectors * reciprocal_vectors, axis=-1)
         local_term = _local_energy_parseval(
-            density_g,
+            self.base_density_g,
             g2,
             volume,
+            volume_scale,
+            self.base_volume,
             self.grid_size,
             pseudopotential_format=self.pseudopotential_format,
             species_pseudopotentials=self.species_pseudopotentials,
@@ -676,12 +761,14 @@ class _PeriodicAnalyticStressGraph:
             species_upf_tables=self.species_upf_tables,
         )
         hartree = _hartree_energy_parseval(
-            density_g,
+            self.base_density_g,
             g2,
             volume,
+            volume_scale,
             self.grid_size,
         )
         if self.has_nlcc:
+            ref_volume = mx.array(self.base_volume, dtype=mx.float32)
             core_coeff = mx.zeros(g2.shape, dtype=mx.complex64)
             for table, phase in zip(
                 self.species_upf_tables,
@@ -690,16 +777,22 @@ class _PeriodicAnalyticStressGraph:
             ):
                 if table.has_core:
                     core_coeff = (
-                        core_coeff + table.evaluate_core_mx(g2, volume) * phase
+                        core_coeff + table.evaluate_core_mx(g2, ref_volume) * phase
                     )
-            core_density = mx.real(
+            core_density_ref = mx.real(
                 mx.fft.ifftn(core_coeff * float(self.grid_size))
             )
-            xc_density = density + core_density
+            xc_density = _scale_real_by_inv_volume(
+                self.base_density + core_density_ref,
+                volume_scale,
+            )
             xc_density_g = mx.fft.fftn(xc_density)
         else:
-            xc_density = density
-            xc_density_g = density_g
+            xc_density = _scale_real_by_inv_volume(self.base_density, volume_scale)
+            xc_density_g = _scale_complex_by_inv_volume(
+                self.base_density_g,
+                volume_scale,
+            )
         xc = _xc_energy_from_density_g(
             self.functional,
             xc_density,

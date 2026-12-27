@@ -696,3 +696,296 @@ def test_periodic_analytic_stress_chunked_kpoints_and_upf_match_oracles():
         base_result=upf_fd.base_scf,
     )
     assert upf_analytic.pressure == pytest.approx(upf_fd.pressure, abs=5.0e-6)
+
+
+def test_analytic_stress_grid_reductions_match_float64_oracle_and_strain():
+    from math import pi, sqrt
+
+    from mlx_atomistic.dft import _periodic_analytic_stress as mod
+    from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+
+    # Compact deterministic grid with a dominant G=0 / core peak and a long tail.
+    shape = (24, 24, 24)
+    grid_size = int(np.prod(shape))
+    cell = np.diag([9.3, 9.3, 10.2])
+    base_vol = float(np.linalg.det(cell))
+    recip_cell = 2.0 * np.pi * np.linalg.inv(cell).T
+    freqs = [np.fft.fftfreq(n, d=1.0 / n) for n in shape]
+    gx, gy, gz = np.meshgrid(*freqs, indexing="ij")
+    g_vecs_np = (np.stack([gx, gy, gz], axis=-1) @ recip_cell).astype(np.float32)
+
+    r_grid = (
+        np.stack(
+            np.meshgrid(*[np.linspace(0, 1, n, endpoint=False) for n in shape], indexing="ij"),
+            axis=-1,
+        )
+        @ cell
+    )
+    centers = (np.array([2.0, 2.0, 2.0]), np.array([5.0, 5.0, 5.0]))
+    rho_r = np.full(shape, 48.0 / base_vol, dtype=np.float64)
+    for center in centers:
+        dr = r_grid - center
+        dr -= np.round(dr @ np.linalg.inv(cell)) @ cell
+        rho_r += 6.0 * np.exp(-np.sum(dr**2, axis=-1) / 0.25)
+    rho_r *= 48.0 / (np.sum(rho_r) * base_vol / grid_size)
+    rho_f32 = mx.array(rho_r.astype(np.float32))
+    rho_g_mx = mx.fft.fftn(rho_f32)
+    mx.eval(rho_g_mx)
+    rho_g_np = np.asarray(rho_g_mx, dtype=np.complex64)
+
+    pseudo = PseudopotentialData(
+        element="O",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=6.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-16.0, 2.4),
+    )
+    phase_np = sum(
+        np.exp(-1j * (g_vecs_np.astype(np.float64) @ center)) for center in centers
+    ).astype(np.complex64)
+    phase_mx = mx.array(phase_np)
+    g_vecs_mx = mx.array(g_vecs_np)
+    zero = mx.zeros((3, 3), dtype=mx.float32)
+
+    # 1. Local Parseval: float64 forward energy, volume derivative, and full strain trace.
+    def np_local_f64(iso_eps: float) -> float:
+        vscale = (1.0 + iso_eps) ** 3
+        vol = base_vol * vscale
+        g_scaled = g_vecs_np.astype(np.float64) / (1.0 + iso_eps)
+        g2 = np.sum(g_scaled**2, axis=-1)
+        rloc, c1, c2, zion = 0.25, -16.0, 2.4, 6.0
+        rq2 = g2 * rloc * rloc
+        poly = c1 + c2 * (3.0 - rq2)
+        safe_g2 = np.where(g2 > 1e-14, g2, 1.0)
+        nz = (
+            4.0
+            * pi
+            * np.exp(-0.5 * rq2)
+            * (-zion / safe_g2 + sqrt(pi / 2.0) * rloc**3 * poly)
+            / vol
+        )
+        z0 = (2.0 * pi * rloc**2 * zion + (2.0 * pi) ** 1.5 * rloc**3 * (c1 + 3.0 * c2)) / vol
+        single = np.where(g2 > 1e-14, nz, z0)
+        dg = rho_g_np.astype(np.complex128) / vscale
+        real_terms = dg.real * (single * phase_np.real.astype(np.float64)) + dg.imag * (
+            single * phase_np.imag.astype(np.float64)
+        )
+        return float(np.sum(real_terms, dtype=np.float64) * vol / grid_size)
+
+    def local_energy(strain: mx.array) -> mx.array:
+        deform = mx.eye(3, dtype=mx.float64) + strain.astype(mx.float64)
+        vol_scale = mod._determinant_3x3(deform)
+        vol = base_vol * vol_scale
+        rv64 = mod._apply_3x3(g_vecs_mx.astype(mx.float64), mx.transpose(mod._inverse_3x3(deform)))
+        g2 = mx.sum(rv64 * rv64, axis=-1).astype(mx.float32)
+        return mod._local_energy_parseval(
+            rho_g_mx,
+            g2,
+            vol,
+            vol_scale,
+            base_vol,
+            grid_size,
+            pseudopotential_format=PseudopotentialFormat.GTH,
+            species_pseudopotentials=(pseudo,),
+            species_phases=(phase_mx,),
+            species_upf_tables=(),
+        )
+
+    h = 1.0e-6
+    ref_e_loc = np_local_f64(0.0)
+    ref_tr_loc = (np_local_f64(h) - np_local_f64(-h)) / (2.0 * h)
+    loc_val, loc_grad = mx.value_and_grad(local_energy)(zero)
+    g2_fixed = mx.sum(g_vecs_mx * g_vecs_mx, axis=-1)
+    loc_dvs = mx.grad(
+        lambda vs: mod._local_energy_parseval(
+            rho_g_mx,
+            g2_fixed,
+            base_vol * vs,
+            vs,
+            base_vol,
+            grid_size,
+            pseudopotential_format=PseudopotentialFormat.GTH,
+            species_pseudopotentials=(pseudo,),
+            species_phases=(phase_mx,),
+            species_upf_tables=(),
+        )
+    )(mx.array(1.0, dtype=mx.float32))
+    mx.eval(loc_val, loc_grad, loc_dvs)
+    assert float(loc_val) == pytest.approx(ref_e_loc, abs=2.0e-5)
+    assert float(loc_dvs) == pytest.approx(-ref_e_loc, abs=2.0e-5)
+    assert float(np.trace(np.asarray(loc_grad, dtype=np.float64))) == pytest.approx(
+        ref_tr_loc, abs=5.0e-5
+    )
+
+    # 2. Hartree Parseval: float64 forward sum and exact virial trace tr(dE_H/dstrain) == -E_H.
+    g2_zero = np.sum(g_vecs_np.astype(np.float64) ** 2, axis=-1)
+    safe_g2_zero = np.where(g2_zero > 1e-14, g2_zero, 1.0)
+    h_terms_np = np.where(
+        g2_zero > 1e-14,
+        (rho_g_np.real.astype(np.float64) ** 2 + rho_g_np.imag.astype(np.float64) ** 2)
+        / safe_g2_zero,
+        0.0,
+    )
+    ref_e_hartree = float(
+        (2.0 * pi * base_vol / (grid_size * grid_size)) * np.sum(h_terms_np, dtype=np.float64)
+    )
+
+    def hartree_energy(strain: mx.array) -> mx.array:
+        deform = mx.eye(3, dtype=mx.float64) + strain.astype(mx.float64)
+        vol_scale = mod._determinant_3x3(deform)
+        vol = base_vol * vol_scale
+        rv64 = mod._apply_3x3(g_vecs_mx.astype(mx.float64), mx.transpose(mod._inverse_3x3(deform)))
+        g2 = mx.sum(rv64 * rv64, axis=-1).astype(mx.float32)
+        return mod._hartree_energy_parseval(rho_g_mx, g2, vol, vol_scale, grid_size)
+
+    h_val, h_grad = mx.value_and_grad(hartree_energy)(zero)
+    mx.eval(h_val, h_grad)
+    assert float(h_val) == pytest.approx(ref_e_hartree, rel=1.0e-6)
+    assert float(np.trace(np.asarray(h_grad, dtype=np.float64))) == pytest.approx(
+        -ref_e_hartree, rel=1.0e-6
+    )
+
+    # 3. XC grid reduction: matches float64 sum of identical energy_density with live gradient.
+    xc_fn = ProductionPBEExchangeCorrelation()
+    grad_zero = mx.stack(
+        [mx.real(mx.fft.ifftn(1j * g_vecs_mx[..., ax] * rho_g_mx)) for ax in range(3)],
+        axis=0,
+    )
+    ed_zero = xc_fn._energy_density_from_gradient(rho_f32, grad_zero, 1.0e-12)
+    mx.eval(ed_zero)
+    ref_e_xc = float(np.sum(np.asarray(ed_zero, dtype=np.float64)) * base_vol / grid_size)
+
+    def xc_energy(strain: mx.array) -> mx.array:
+        deform = mx.eye(3, dtype=mx.float64) + strain.astype(mx.float64)
+        vol_scale = mod._determinant_3x3(deform)
+        vol = base_vol * vol_scale
+        rv = mod._apply_3x3(
+            g_vecs_mx.astype(mx.float64), mx.transpose(mod._inverse_3x3(deform))
+        ).astype(mx.float32)
+        dens = mod._scale_real_by_inv_volume(rho_f32, vol_scale)
+        dg = mod._scale_complex_by_inv_volume(rho_g_mx, vol_scale)
+        return mod._xc_energy_from_density_g(xc_fn, dens, dg, rv, vol, grid_size)
+
+    xc_val, xc_grad = mx.value_and_grad(xc_energy)(zero)
+    xc_h = 1.0e-3
+    xc_p = xc_energy(mx.eye(3, dtype=mx.float32) * xc_h)
+    xc_m = xc_energy(mx.eye(3, dtype=mx.float32) * (-xc_h))
+    mx.eval(xc_val, xc_grad, xc_p, xc_m)
+    assert float(xc_val) == pytest.approx(ref_e_xc, abs=2.0e-5)
+    assert float(np.trace(np.asarray(xc_grad, dtype=np.float64))) == pytest.approx(
+        (float(xc_p) - float(xc_m)) / (2.0 * xc_h), abs=5.0e-3
+    )
+
+
+def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays_f32(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from mlx_atomistic.dft import _periodic_analytic_stress as mod
+    from mlx_atomistic.dft import run_periodic_scf
+    from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+
+    system = _small_silicon_system()
+    scf_config = PeriodicSCFConfig(
+        max_iterations=25,
+        density_tolerance=2.0e-4,
+        energy_tolerance=2.0e-5,
+        orbital_tolerance=2.0e-4,
+    )
+    base_scf = run_periodic_scf(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=2,
+        config=scf_config,
+    )
+    requests: list[int] = []
+    monkeypatch.setattr(mod._admission, "ensure_workspace", requests.append)
+    graph = mod._PeriodicAnalyticStressGraph(
+        system,
+        base_scf,
+        ProductionPBEExchangeCorrelation(),
+    )
+    assert requests == [104 * system.grid.size]
+
+    # No additional admission calls during forward or gradient evaluation.
+    zero = mx.zeros((3, 3), dtype=mx.float32)
+    (grid_total, _terms), grid_grad = mx.value_and_grad(graph._grid_terms)(zero)
+    mx.eval(grid_total, grid_grad)
+    assert len(requests) == 1
+
+    # Non-CPU route stays on float32 without float64 casts and reserves no CPU cast scratch.
+    monkeypatch.setattr(mod, "_is_cpu_device", lambda: False)
+    requests.clear()
+    graph_non_cpu = mod._PeriodicAnalyticStressGraph(
+        system,
+        base_scf,
+        ProductionPBEExchangeCorrelation(),
+    )
+    assert requests == []
+    sample = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
+    reduced = mod._stable_scaled_real_sum(sample, mx.array(2.0, dtype=mx.float32), factor=0.5)
+    mx.eval(reduced)
+    assert reduced.dtype == mx.float32
+    assert float(reduced) == pytest.approx(6.0, abs=1.0e-6)
+    (grid_non_cpu, _), grad_non_cpu = mx.value_and_grad(graph_non_cpu._grid_terms)(zero)
+    mx.eval(grid_non_cpu, grad_non_cpu)
+    assert grid_non_cpu.dtype == mx.float32
+    assert grad_non_cpu.dtype == mx.float32
+
+
+@pytest.mark.gpu
+def test_analytic_stress_metal_route_matches_cpu():
+    from mlx_atomistic.dft import run_periodic_scf
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+    system = _small_silicon_system()
+    scf_config = PeriodicSCFConfig(
+        max_iterations=30,
+        density_tolerance=2.0e-4,
+        energy_tolerance=2.0e-5,
+        orbital_tolerance=2.0e-4,
+    )
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        base_cpu = run_periodic_scf(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=_mesh(),
+            n_bands=2,
+            config=scf_config,
+        )
+        stress_cpu = periodic_analytic_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=_mesh(),
+            n_bands=2,
+            config=PeriodicStressConfig(mode="symmetric"),
+            scf_config=scf_config,
+            base_result=base_cpu,
+        )
+
+        mx.set_default_device(mx.gpu)
+        assert mx.default_device() == mx.gpu
+        base_gpu = run_periodic_scf(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=_mesh(),
+            n_bands=2,
+            config=scf_config,
+        )
+        stress_gpu = periodic_analytic_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=_mesh(),
+            n_bands=2,
+            config=PeriodicStressConfig(mode="symmetric"),
+            scf_config=scf_config,
+            base_result=base_gpu,
+        )
+    finally:
+        mx.set_default_device(previous)
+
+    np.testing.assert_allclose(stress_gpu.stress, stress_cpu.stress, atol=5.0e-6, rtol=0.0)
+    assert stress_gpu.pressure == pytest.approx(stress_cpu.pressure, abs=5.0e-6)
