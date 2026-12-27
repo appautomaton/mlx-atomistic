@@ -198,6 +198,7 @@ class PseudopotentialData:
     nonlocal_coupling_matrix: tuple[tuple[float, ...], ...] = ()
     metadata: dict[str, str | int | float | bool] | None = None
     pseudo_wavefunctions: tuple[PseudoWavefunctionData, ...] = ()
+    core_charge_grid: RadialGrid | None = None
 
     @property
     def nonlocal_available(self) -> bool:
@@ -205,10 +206,7 @@ class PseudopotentialData:
 
         return bool(self.gth_channels or self.nonlocal_projectors)
 
-    @property
-    def periodic_upf_compatible(self) -> bool:
-        """Whether this UPF is within the scalar norm-conserving core boundary."""
-
+    def _is_scalar_norm_conserving_upf(self) -> bool:
         if self.format != PseudopotentialFormat.UPF or self.metadata is None:
             return False
         relativistic = str(self.metadata.get("relativistic", "")).strip().lower()
@@ -218,13 +216,46 @@ class PseudopotentialData:
             and self.metadata.get("is_ultrasoft") is False
             and self.metadata.get("is_paw") is False
             and self.metadata.get("has_so") is False
-            and self.metadata.get("core_correction") is False
             and bool(self.nonlocal_projectors)
             and bool(self.nonlocal_coupling_matrix)
             and all(
                 0 <= projector.angular_momentum <= 3
                 for projector in self.nonlocal_projectors
             )
+        )
+
+    @property
+    def periodic_upf_compatible(self) -> bool:
+        """Whether this UPF is within the scalar norm-conserving core boundary."""
+
+        return (
+            self._is_scalar_norm_conserving_upf()
+            and self.metadata is not None
+            and self.metadata.get("core_correction") is False
+            and self.core_charge_grid is None
+        )
+
+    @property
+    def periodic_upf_nlcc_compatible(self) -> bool:
+        """Whether this UPF is a scalar norm-conserving UPF with valid PP_NLCC."""
+
+        if not self._is_scalar_norm_conserving_upf() or self.metadata is None:
+            return False
+        if self.metadata.get("core_correction") is not True:
+            return False
+        local = self.local_grid
+        core = self.core_charge_grid
+        if (
+            local is None
+            or core is None
+            or local.integration_weights is None
+            or core.integration_weights is None
+        ):
+            return False
+        return (
+            core.size == local.size
+            and np.array_equal(core.radii, local.radii)
+            and np.array_equal(core.integration_weights, local.integration_weights)
         )
 
     def local_potential(self, radius: np.ndarray) -> np.ndarray:
@@ -408,14 +439,33 @@ class LocalPseudopotentialField:
         return mx.array(np.asarray(forces, dtype=np.float32))
 
 
+def _parse_upf_xml(path: Path) -> ET.Element:
+    """Parse UPF XML, tolerating raw Fortran namelists inside opaque PP_INFO."""
+
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        return ET.fromstring(raw_text)
+    except ET.ParseError as err:
+        sanitized = re.sub(
+            r"<PP_INFO\b[^>]*>.*?</PP_INFO>",
+            "<PP_INFO/>",
+            raw_text,
+            count=1,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if sanitized != raw_text:
+            try:
+                return ET.fromstring(sanitized)
+            except ET.ParseError:
+                pass
+        msg = f"failed to parse UPF file {path}"
+        raise ValueError(msg) from err
+
+
 def read_upf(path: str | Path) -> PseudopotentialData:
     """Read a UPF v2-style pseudopotential file."""
 
-    try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError as err:
-        msg = f"failed to parse UPF file {path}"
-        raise ValueError(msg) from err
+    root = _parse_upf_xml(Path(path))
     header = root.find("PP_HEADER")
     if header is None:
         msg = "UPF file is missing PP_HEADER"
@@ -523,6 +573,40 @@ def read_upf(path: str | Path) -> PseudopotentialData:
         radial_grid,
         integration_weights,
     )
+    core_correction = _upf_bool(
+        header.attrib.get("core_correction"),
+        default=False,
+    )
+    nlcc_node = root.find("PP_NLCC")
+    if nlcc_node is None:
+        nlcc_node = root.find("pp_nlcc")
+    core_charge_grid: RadialGrid | None = None
+    if nlcc_node is not None:
+        nlcc_values = _strict_numbers(nlcc_node.text, "UPF PP_NLCC")
+        if not np.isfinite(nlcc_values).all():
+            raise ValueError("UPF PP_NLCC values must be finite")
+        declared_size = nlcc_node.attrib.get("size")
+        if declared_size is not None:
+            try:
+                expected_size = int(declared_size.strip())
+            except ValueError as err:
+                raise ValueError("UPF PP_NLCC size attribute must be an integer") from err
+            if nlcc_values.size != expected_size:
+                raise ValueError("UPF PP_NLCC value count does not match its size attribute")
+        if not core_correction:
+            if nlcc_values.size > 0 and np.any(nlcc_values != 0.0):
+                raise ValueError(
+                    "UPF PP_NLCC contains non-zero core density while core_correction is False"
+                )
+        else:
+            if nlcc_values.shape != radii.shape:
+                raise ValueError("UPF PP_NLCC size does not match PP_R")
+            # QE PP_NLCC stores rho_c(r) directly in bohr^-3 on PP_R with PP_RAB weights.
+            core_charge_grid = RadialGrid(
+                radii,
+                nlcc_values,
+                integration_weights=integration_weights,
+            )
     metadata: dict[str, str | int | float | bool] = {
         "source_path": str(path),
         "version": root.attrib.get("version", ""),
@@ -532,10 +616,7 @@ def read_upf(path: str | Path) -> PseudopotentialData:
         "is_ultrasoft": _upf_bool(header.attrib.get("is_ultrasoft"), default=False),
         "is_paw": _upf_bool(header.attrib.get("is_paw"), default=False),
         "has_so": _upf_bool(header.attrib.get("has_so"), default=False),
-        "core_correction": _upf_bool(
-            header.attrib.get("core_correction"),
-            default=False,
-        ),
+        "core_correction": core_correction,
         "nonlocal_applied": False,
     }
     return PseudopotentialData(
@@ -547,6 +628,7 @@ def read_upf(path: str | Path) -> PseudopotentialData:
         nonlocal_coupling_matrix=coupling_matrix,
         metadata=metadata,
         pseudo_wavefunctions=pseudo_wavefunctions,
+        core_charge_grid=core_charge_grid,
     )
 
 
@@ -925,6 +1007,20 @@ def _numbers(text: str | None) -> np.ndarray:
     normalized = text.replace("D", "E").replace("d", "e")
     values = re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?)(?:[Ee][-+]?\d+)?", normalized)
     return np.asarray([float(value) for value in values], dtype=np.float64)
+
+
+def _strict_numbers(text: str | None, field: str) -> np.ndarray:
+    if text is None:
+        return np.array([], dtype=np.float64)
+    tokens = text.split()
+    values: list[float] = []
+    for token in tokens:
+        normalized = re.sub(r"(?<=[0-9.])([Dd])(?=[+-]?[0-9])", "e", token)
+        try:
+            values.append(float(normalized))
+        except ValueError as err:
+            raise ValueError(f"{field} contains non-numeric token {token!r}") from err
+    return np.asarray(values, dtype=np.float64)
 
 
 def _leading_floats(tokens: Sequence[str]) -> list[float]:
