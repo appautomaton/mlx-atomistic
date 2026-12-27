@@ -2,8 +2,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import cell_list as cell_list_module
 from mlx_atomistic.cell_list import build_periodic_cell_list, build_periodic_pair_list
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
 from mlx_atomistic.interaction_engine import _cell_atom_order
 from mlx_atomistic.md import LennardJonesPotential, simulate
@@ -687,6 +689,229 @@ def test_triclinic_periodic_cell_list_matches_dense_pairs():
     )
 
     assert _neighbor_pair_set(cell_pairs) == _neighbor_pair_set(dense_pairs)
+
+
+def test_sheared_cube_periodic_cell_list_recovers_pair_energy_and_forces():
+    positions = np.array([[0.0, 0.0, 0.0], [0.25, 3.25, 0.0]], dtype=np.float32)
+    cutoff = 3.5
+    sigma, epsilon = 2.8, 1.0
+    potential = NonbondedPotential(
+        sigma=np.array([sigma, sigma], dtype=np.float32),
+        epsilon=np.array([epsilon, epsilon], dtype=np.float32),
+        charges=np.array([0.0, 0.0], dtype=np.float32),
+        cutoff=cutoff,
+        lj_shift=False,
+    )
+
+    disp = np.array([0.25, 3.25, 0.0], dtype=np.float64)
+    r2 = float(np.dot(disp, disp))
+    sr2 = (sigma * sigma) / r2
+    sr6 = sr2**3
+    expected_energy = 4.0 * epsilon * (sr6 * sr6 - sr6)
+    dudr_over_r = 24.0 * epsilon * (sr6 - 2.0 * sr6 * sr6) / r2
+    expected_force_1 = -dudr_over_r * disp
+    expected_forces = np.stack((-expected_force_1, expected_force_1), axis=0)
+
+    cells = (
+        Cell.cubic(8.0),
+        Cell.triclinic([[8.0, 0.0, 0.0], [32.0, 8.0, 0.0], [0.0, 0.0, 8.0]]),
+        Cell.triclinic([[8.0, 0.0, 0.0], [-32.0, 8.0, 0.0], [0.0, 0.0, 8.0]]),
+    )
+    for cell in cells:
+        matrix = np.asarray(cell.matrix, dtype=np.float32)
+        shifted = positions.copy()
+        shifted[1] = shifted[1] + 2.0 * matrix[0] - matrix[1] + matrix[2]
+        for coords in (positions, shifted):
+            nl = build_neighbor_list(
+                coords,
+                cell,
+                cutoff=cutoff,
+                skin=0.0,
+                backend="periodic_cell_list",
+            )
+            dense = build_neighbor_list(
+                coords,
+                cell,
+                cutoff=cutoff,
+                skin=0.0,
+                backend="mlx_dense_pairs",
+            )
+            np.testing.assert_array_equal(np.asarray(nl.pairs), np.array([[0, 1]], dtype=np.int32))
+            assert _neighbor_pair_set(nl) == _neighbor_pair_set(dense)
+
+            energy, forces = potential.energy_forces(as_mx_array(coords), cell, pairs=nl.pairs)
+            assert float(np.asarray(energy)) == pytest.approx(expected_energy, abs=1.0e-5)
+            np.testing.assert_allclose(np.asarray(forces), expected_forces, atol=2.0e-5, rtol=0.0)
+
+
+def test_sheared_cell_preserves_small_displacement_without_float32_rewrap():
+    cell = Cell.triclinic([[8.0, 0.0, 0.0], [3200.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    positions = np.array([[0.0, 3.25, 0.0], [1.0e-5, 3.25, 0.0]], dtype=np.float32)
+
+    outside, stats_out = build_periodic_pair_list(positions, cell, search_radius=5.0e-6)
+    inside, stats_in = build_periodic_pair_list(positions, cell, search_radius=1.5e-5)
+
+    assert outside.shape == (0, 2)
+    assert stats_out.pair_count == 0
+    np.testing.assert_array_equal(inside, np.array([[0, 1]], dtype=np.int32))
+    assert stats_in.pair_count == 1
+
+
+def test_oblique_multibin_sheared_pair_list_matches_finite_image_oracle(monkeypatch):
+    base = np.array(
+        [[16.0, 0.0, 0.0], [4.0, 15.2, 0.0], [2.4, -3.2, 14.4]],
+        dtype=np.float64,
+    )
+    unimodular = np.array([[1.0, 0.0, 0.0], [8.0, 1.0, 0.0], [-1.0, 1.0, 1.0]], dtype=np.float64)
+    sheared = unimodular @ base
+    base_cell = Cell.triclinic(base.astype(np.float32))
+    sheared_cell = Cell.triclinic(sheared.astype(np.float32))
+
+    rng = np.random.default_rng(42)
+    frac = rng.uniform(0.0, 1.0, size=(24, 3))
+    coords = frac @ base
+    # Add boundary pairs strictly inside and strictly outside cutoff + skin,
+    # plus a lattice-shifted duplicate-distance pair.
+    cutoff, skin = 3.0, 0.25
+    search_radius = cutoff + skin
+    anchor = np.array([1.2, 2.3, 3.4], dtype=np.float64)
+    direction = np.array([0.1, 1.0, 0.05], dtype=np.float64)
+    direction /= np.linalg.norm(direction)
+    extras = np.array(
+        [
+            anchor,
+            anchor + (search_radius - 1.0e-4) * direction + sheared[1] - 2.0 * sheared[0],
+            anchor + (search_radius + 1.0e-4) * direction,
+            anchor + 2.0 * sheared[2] - sheared[1],
+        ],
+        dtype=np.float64,
+    )
+    positions = np.vstack((coords, extras)).astype(np.float32)
+
+    # Independent finite-image oracle on the compact base lattice over [-2, 2]^3.
+    base_inv = np.linalg.inv(base)
+    shifts = (
+        np.array(
+            [
+                (i, j, k)
+                for i in range(-2, 3)
+                for j in range(-2, 3)
+                for k in range(-2, 3)
+            ],
+            dtype=np.float64,
+        )
+        @ base
+    )
+    pos64 = positions.astype(np.float64)
+    expected: set[tuple[int, int]] = set()
+    for i in range(len(pos64)):
+        for j in range(i + 1, len(pos64)):
+            delta = pos64[i] - pos64[j]
+            delta = delta - np.round(delta @ base_inv) @ base
+            min_r2 = float(np.min(np.sum((delta[None, :] + shifts) ** 2, axis=-1)))
+            if min_r2 < search_radius * search_radius:
+                expected.add((i, j))
+
+    # Spy on cell preparation and chunked image calls to verify bounded work.
+    prep_calls = 0
+    imaged_pairs = 0
+    orig_prepare = cell_list_module.prepare_cell
+    orig_shortest = cell_list_module.shortest_images
+
+    def counted_prepare(matrix):
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prepare(matrix)
+
+    def counted_shortest(displacements, basis, inverse):
+        nonlocal imaged_pairs
+        imaged_pairs += int(displacements.shape[0])
+        return orig_shortest(displacements, basis, inverse)
+
+    monkeypatch.setattr(cell_list_module, "prepare_cell", counted_prepare)
+    monkeypatch.setattr(cell_list_module, "shortest_images", counted_shortest)
+
+    nl_sheared = build_neighbor_list(
+        positions,
+        sheared_cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="periodic_cell_list",
+    )
+    assert prep_calls == 1
+    assert nl_sheared.stats is not None
+    assert nl_sheared.stats.cell_count > 1
+    assert max(nl_sheared.stats.n_cells) >= 4
+    total_possible = len(pos64) * (len(pos64) - 1) // 2
+    assert imaged_pairs < total_possible
+    assert nl_sheared.pair_count == len(expected)
+    assert _neighbor_pair_set(nl_sheared) == expected
+
+    # Confirm strict boundary atoms and coincident lattice-shifted image.
+    assert (24, 25) in expected
+    assert (24, 26) not in expected
+    assert (24, 27) in expected
+
+    # Confirm lexicographic ordering, sort_pairs=False, threaded workers, and base-cell parity.
+    pairs_sorted = np.asarray(nl_sheared.pairs)
+    assert np.all(pairs_sorted[:, 0] < pairs_sorted[:, 1])
+    assert np.unique(pairs_sorted, axis=0).shape[0] == pairs_sorted.shape[0]
+    order = np.lexsort((pairs_sorted[:, 1], pairs_sorted[:, 0]))
+    np.testing.assert_array_equal(pairs_sorted, pairs_sorted[order])
+
+    pairs_unsorted, stats_unsorted = build_periodic_pair_list(
+        positions,
+        sheared_cell,
+        search_radius=search_radius,
+        sort_pairs=False,
+        max_workers=2,
+    )
+    assert stats_unsorted.pair_count == len(expected)
+    assert {tuple(row) for row in pairs_unsorted.tolist()} == expected
+
+    nl_base = build_neighbor_list(
+        positions,
+        base_cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="periodic_cell_list",
+    )
+    np.testing.assert_array_equal(np.asarray(nl_sheared.pairs), np.asarray(nl_base.pairs))
+
+
+def test_sheared_triclinic_empty_duplicate_exact_cutoff_and_skew_refusal():
+    cell = Cell.triclinic([[8.0, 0.0, 0.0], [32.0, 8.0, 0.0], [0.0, 0.0, 8.0]])
+
+    for empty_pos in (
+        np.empty((0, 3), dtype=np.float32),
+        np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+        np.array([[0.0, 0.0, 0.0], [4.0, 4.0, 4.0]], dtype=np.float32),
+    ):
+        pairs, stats = build_periodic_pair_list(empty_pos, cell, search_radius=3.5)
+        assert pairs.shape == (0, 2)
+        assert stats.pair_count == 0
+
+    # Coincident positions (including a lattice shift) appear once as (0, 1).
+    coincident = np.array([[1.0, 2.0, 3.0], [33.0, 10.0, 3.0]], dtype=np.float32)
+    dup_pairs, dup_stats = build_periodic_pair_list(coincident, cell, search_radius=1.0)
+    np.testing.assert_array_equal(dup_pairs, np.array([[0, 1]], dtype=np.int32))
+    assert dup_stats.pair_count == 1
+
+    # Strict cutoff excludes exact equality and accepts strictly smaller distances.
+    exact = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float32)
+    at_cut, _ = build_periodic_pair_list(exact, cell, search_radius=2.0)
+    above_cut, _ = build_periodic_pair_list(exact, cell, search_radius=2.0 + 1.0e-5)
+    assert at_cut.shape == (0, 2)
+    np.testing.assert_array_equal(above_cut, np.array([[0, 1]], dtype=np.int32))
+
+    # Pathologically skewed cell fails explicitly rather than silently dropping pairs.
+    extreme = Cell.triclinic([[8.0, 0.0, 0.0], [8.0e8, 8.0, 0.0], [0.0, 0.0, 8.0]])
+    with pytest.raises(ValueError, match="skewed"):
+        build_periodic_pair_list(
+            np.array([[0.0, 0.0, 0.0], [0.25, 3.25, 0.0]], dtype=np.float32),
+            extreme,
+            search_radius=3.5,
+        )
 
 
 def test_triclinic_numpy_rebuild_check_uses_minimum_image():
