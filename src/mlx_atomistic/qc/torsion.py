@@ -80,21 +80,8 @@ def rotate_to_dihedral(
         msg = f"angle_rad must be a finite real number, got {angle_rad!r}"
         raise ValueError(msg)
 
-    first, second, third, fourth = system.positions_bohr[list(dihedral)]
-    axis = third - second
-    length = float(np.linalg.norm(axis))
-    if length <= _MIN_DISTANCE_BOHR:
-        msg = f"atoms {dihedral[1]} and {dihedral[2]} are too close to define a rotation axis"
-        raise ValueError(msg)
-    axis /= length
-    # Each cross product is the offset of an end atom from the axis, turned by 90 degrees.
-    # Turning both by the same angle keeps the angle between them.
-    offsets = np.cross(axis, [first - second, fourth - third])
-    for index, offset in zip((dihedral[0], dihedral[3]), offsets, strict=True):
-        if float(np.linalg.norm(offset)) <= _MIN_DISTANCE_BOHR:
-            msg = f"atom {index} lies on the rotation axis, so the dihedral angle is undefined"
-            raise ValueError(msg)
-    current = math.atan2(float(axis @ np.cross(*offsets)), float(offsets[0] @ offsets[1]))
+    axis, _, _, current = _dihedral_frame(system.positions_bohr, dihedral)
+    third = system.positions_bohr[dihedral[2]]
     turn = math.remainder(angle_rad - current, 2.0 * math.pi)
 
     # The new molecule lists all its atom pairs for the nuclear repulsion, at up to 88 bytes
@@ -111,6 +98,29 @@ def rotate_to_dihedral(
     tangent[rows] = np.cross(axis, positions[rows] - third)
     tangent.setflags(write=False)
     return rotated, tangent
+
+
+def _dihedral_frame(
+    positions: np.ndarray, atoms: Sequence[int]
+) -> tuple[np.ndarray, float, np.ndarray, float]:
+    """Return the unit axis, its length, both turned end offsets and the signed angle."""
+
+    first, second, third, fourth = positions[list(atoms)]
+    axis = third - second
+    length = float(np.linalg.norm(axis))
+    if length <= _MIN_DISTANCE_BOHR:
+        msg = f"atoms {atoms[1]} and {atoms[2]} are too close to define a rotation axis"
+        raise ValueError(msg)
+    axis /= length
+    # Each cross product is the offset of an end atom from the axis, turned by 90 degrees.
+    # Turning both by the same angle keeps the angle between them.
+    offsets = np.cross(axis, [first - second, fourth - third])
+    for index, offset in zip((atoms[0], atoms[3]), offsets, strict=True):
+        if float(np.linalg.norm(offset)) <= _MIN_DISTANCE_BOHR:
+            msg = f"atom {index} lies on the rotation axis, so the dihedral angle is undefined"
+            raise ValueError(msg)
+    angle = math.atan2(float(axis @ np.cross(*offsets)), float(offsets[0] @ offsets[1]))
+    return axis, length, offsets, angle
 
 
 def _atom_indices(values: Iterable[int], name: str, n_atoms: int) -> tuple[int, ...]:
