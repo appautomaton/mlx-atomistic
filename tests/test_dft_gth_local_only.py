@@ -144,92 +144,62 @@ def test_gth_local_only_parser_accepts_standalone_and_database_entries(tmp_path:
     assert read_gth(pos_empty_db, element="He", name="GTH-PBE-q2").gth_local_only is True
 
 
+def _standalone_gth(
+    nonlocal_block: str,
+    *,
+    charge: str = "1 1 070301",
+    header: str = "10 11 -1 2 2001 0",
+    local: str = "0.2 2 -4.1 0.7",
+    element: str = "H",
+) -> str:
+    return (
+        f"Goedecker pseudopotential for {element}\n"
+        f"{charge}\n{header}\n{local}\n{nonlocal_block}\n"
+    )
+
+
 @pytest.mark.parametrize(
     ("body", "match"),
     [
+        (_standalone_gth("-1"), "non-negative"),
+        (_standalone_gth("0 1"), "unexpected numeric data"),
+        (_standalone_gth("0\n0.3 1 0.5"), "unexpected trailing data"),
+        (_standalone_gth("1", header="10 11 0 2 2001 0"), "incomplete"),
+        (_standalone_gth("1\n0.2 -1", header="10 11 0 2 2001 0"), "non-negative"),
+        (_standalone_gth("1\n0.2 0 1.25", header="10 11 0 2 2001 0"), "zero-projector channel"),
+        (_standalone_gth("1\n0.2 2 1.0", header="10 11 0 2 2001 0"), "incomplete"),
+        (_standalone_gth("1\n0.2 1 1.0 2.0", header="10 11 0 2 2001 0"), "row length"),
         (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n-1\n",
-            "non-negative",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n0 1\n",
-            "unexpected numeric data",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n0\n0.3 1 0.5\n",
-            "unexpected trailing data",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n",
-            "incomplete",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n0.2 -1\n",
-            "non-negative",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n0.2 0 1.25\n",
-            "zero-projector channel",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n0.2 2 1.0\n",
-            "incomplete",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n0.2 1 1.0 2.0\n",
-            "row length",
-        ),
-        (
-            "Goedecker pseudopotential for C\n6 4 070301\n10 11 1 2 2001 0\n"
-            "0.33 2 -8.8 1.3\n2\n0.3 1 9.6\n0.29 1 0.0\n",
+            _standalone_gth(
+                "2\n0.3 1 9.6\n0.29 1 0.0",
+                charge="6 4 070301",
+                header="10 11 1 2 2001 0",
+                local="0.33 2 -8.8 1.3",
+                element="C",
+            ),
             "spin-orbit",
         ),
         (
-            "Goedecker pseudopotential for C\n6 4 070301\n10 11 1 2 2001 0\n"
-            "0.33 2 -8.8 1.3\n0 nnonloc\n",
+            _standalone_gth(
+                "0 nnonloc",
+                charge="6 4 070301",
+                header="10 11 1 2 2001 0",
+                local="0.33 2 -8.8 1.3",
+                element="C",
+            ),
             "does not match header lmax",
         ),
+        (_standalone_gth("0", charge="1 NaN 070301"), "positive and finite"),
+        (_standalone_gth("0", charge="1 0 070301"), "positive and finite"),
+        (_standalone_gth("0", header="12 11 -1 2 2001 0"), "unsupported standalone GTH pspcod"),
+        (_standalone_gth("0", local="0.2 5 -4 1 0 0 2"), "at most 4 local coefficients"),
+        (_standalone_gth("0", local="0.2 2 -4 NaN"), "local coefficients must be finite"),
+        (_standalone_gth("5", header="10 11 4 2 2001 0"), "unsupported standalone GTH lmax"),
         (
-            "Goedecker pseudopotential for H\n1 NaN 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n0\n",
-            "positive and finite",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 0 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n0\n",
-            "positive and finite",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n12 11 -1 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n0\n",
-            "unsupported standalone GTH pspcod",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 -1 2 2001 0\n"
-            "0.2 5 -4 1 0 0 2\n0\n",
-            "at most 4 local coefficients",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 -1 2 2001 0\n"
-            "0.2 2 -4 NaN\n0\n",
-            "local coefficients must be finite",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 4 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n5\n",
-            "unsupported standalone GTH lmax",
-        ),
-        (
-            "Goedecker pseudopotential for H\n1 1 070301\n10 11 0 2 2001 0\n"
-            "0.2 2 -4.1 0.7\n1\n0.2 4 1.0 0.0 0.0 0.0\n0.0 0.0 0.0\n0.0 0.0\n0.0\n",
+            _standalone_gth(
+                "1\n0.2 4 1.0 0.0 0.0 0.0\n0.0 0.0 0.0\n0.0 0.0\n0.0",
+                header="10 11 0 2 2001 0",
+            ),
             "unsupported GTH projector count",
         ),
     ],
@@ -274,69 +244,37 @@ def test_gth_local_only_invariants_and_identity_separation():
     unmarked = _local_h_pseudo(local_only=False)
     projecting = _projecting_h_pseudo()
 
-    with pytest.raises(TypeError, match="boolean"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            gth_local_only=1,  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="valid only for GTH"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.UPF,
-            valence_charge=1.0,
-            local_grid=RadialGrid(np.array([0.0, 1.0]), np.array([0.0, 0.0])),
-            gth_local_only=True,
-        )
-    with pytest.raises(ValueError, match="at most 4 local coefficients"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            gth_coefficients=(-4.0, 1.0, 0.0, 0.0, 2.0),
-            gth_local_only=True,
-        )
-    with pytest.raises(ValueError, match="local coefficients must be finite"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            gth_coefficients=(-4.0, float("nan")),
-            gth_local_only=True,
-        )
+    for overrides, exc, match in (
+        ({"gth_local_only": 1}, TypeError, "boolean"),
+        (
+            {
+                "format": PseudopotentialFormat.UPF,
+                "local_grid": RadialGrid(np.array([0.0, 1.0]), np.array([0.0, 0.0])),
+            },
+            ValueError,
+            "valid only for GTH",
+        ),
+        (
+            {"gth_coefficients": (-4.0, 1.0, 0.0, 0.0, 2.0)},
+            ValueError,
+            "at most 4 local coefficients",
+        ),
+        (
+            {"gth_coefficients": (-4.0, float("nan"))},
+            ValueError,
+            "local coefficients must be finite",
+        ),
+        ({"valence_charge": 0.0}, ValueError, "positive finite valence"),
+        (
+            {"nonlocal_projectors": (NonlocalProjectorData(angular_momentum=0, coupling=0.5),)},
+            ValueError,
+            "cannot carry nonlocal",
+        ),
+    ):
+        with pytest.raises(exc, match=match):
+            replace(marked, **overrides)
     with pytest.raises(ValueError, match="cannot carry nonlocal"):
         replace(projecting, gth_local_only=True)
-    with pytest.raises(ValueError, match="at most 4 local coefficients"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            gth_coefficients=(-4.0, 1.0, 0.0, 0.0, 2.0),
-            gth_local_only=True,
-        )
-    with pytest.raises(ValueError, match="local coefficients must be finite"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            gth_coefficients=(-4.0, float("nan")),
-            gth_local_only=True,
-        )
-    with pytest.raises(ValueError, match="cannot carry nonlocal"):
-        PseudopotentialData(
-            element="H",
-            format=PseudopotentialFormat.GTH,
-            valence_charge=1.0,
-            gth_rloc=0.2,
-            nonlocal_projectors=(NonlocalProjectorData(angular_momentum=0, coupling=0.5),),
-            gth_local_only=True,
-        )
 
     # Distinct system, calculation, and session identities separate marked from unmarked.
     assert _pseudopotential_fingerprint(marked) != _pseudopotential_fingerprint(unmarked)
@@ -416,6 +354,13 @@ _ARCHIVE_FORCE_DIRECTION = np.array(
 ) / 8.0
 
 
+def _random_compact_state(basis: PlaneWaveBasis, seed: int) -> _CompactLaneState:
+    rng = np.random.default_rng(seed)
+    real = rng.standard_normal((2, basis.active_count))
+    imag = rng.standard_normal((2, basis.active_count))
+    return basis._state_from_compact(mx.array((real + 1j * imag).astype(np.complex64)))
+
+
 def test_gth_local_only_zero_operator_padded_metrics_and_guards(tmp_path: Path, monkeypatch):
     grid = RealSpaceGrid((8, 8, 8), (6.0, 6.0, 6.0))
     basis_gamma = PlaneWaveBasis(grid, 3.5, (0.0, 0.0, 0.0))
@@ -456,19 +401,8 @@ def test_gth_local_only_zero_operator_padded_metrics_and_guards(tmp_path: Path, 
     assert op_gamma.to_dict()["angular_projector_count_per_ion"] == 0
     assert op_gamma.to_dict()["angular_projector_count_total"] == 0
 
-    rng = np.random.default_rng(7)
-    coeff_gamma = basis_gamma._state_from_compact(
-        mx.array(
-            (rng.standard_normal((2, basis_gamma.active_count))
-             + 1j * rng.standard_normal((2, basis_gamma.active_count))).astype(np.complex64)
-        )
-    )
-    coeff_shifted = basis_shifted._state_from_compact(
-        mx.array(
-            (rng.standard_normal((2, basis_shifted.active_count))
-             + 1j * rng.standard_normal((2, basis_shifted.active_count))).astype(np.complex64)
-        )
-    )
+    coeff_gamma = _random_compact_state(basis_gamma, 7)
+    coeff_shifted = _random_compact_state(basis_shifted, 8)
 
     # Validation checks still execute before the zero-operator short-circuit.
     wrong_kind = _CompactLaneState(
@@ -567,13 +501,7 @@ def test_gth_mixed_local_and_projecting_skips_local_sites_and_preserves_indexing
 
     monkeypatch.setattr(PeriodicGTHNonlocalOperator, "_species_base_projector_matrix", spy_base)
 
-    rng = np.random.default_rng(13)
-    state = basis._state_from_compact(
-        mx.array(
-            (rng.standard_normal((2, basis.active_count))
-             + 1j * rng.standard_normal((2, basis.active_count))).astype(np.complex64)
-        )
-    )
+    state = _random_compact_state(basis, 13)
     full = basis._layout.unpack_fresh(state.values, single=False)
 
     act_inter = np.asarray(op_interleaved.apply(full))
