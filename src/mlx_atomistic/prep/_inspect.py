@@ -44,7 +44,8 @@ def _skip_exact(handle: BinaryIO, total_bytes: int, *, member: str) -> None:
 
 def _inspect_dcd_handle(handle: BinaryIO, *, path: str) -> dict[str, Any]:
     header = _read_dcd_header(handle)
-    n_frames = _dcd_frame_count(handle, header)
+    # Inspection can skip the coordinate records without a subsequent decode.
+    n_frames = _dcd_frame_count(handle, header, allow_wrapped_seek=True)
     first_cell = None
     if n_frames is None and not header.nset:
         # A pipe with an unfinalized header must be drained to count its frames.

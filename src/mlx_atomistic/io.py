@@ -1415,9 +1415,10 @@ def _read_dcd_block(
 def read_dcd_frames(path: str | Path | BinaryIO) -> DCDTrajectory:
     """Read all coordinates and optional unit cells from a 32-bit binary DCD trajectory.
 
-    A seekable source supplies the length for one allocation. On a pipe the
-    arrays grow geometrically as frames arrive. Use ``iter_dcd_chunks`` when
-    the full trajectory may exceed available memory.
+    Ordinary files and ``BytesIO`` supply the length for one allocation. On a
+    pipe or wrapped stream, arrays grow geometrically as frames arrive, even
+    if the stream supports seeking. Use ``iter_dcd_chunks`` when the full
+    trajectory may exceed available memory.
 
     Args:
         path: Path to a CHARMM/NAMD-compatible ``.dcd`` file or borrowed binary stream.

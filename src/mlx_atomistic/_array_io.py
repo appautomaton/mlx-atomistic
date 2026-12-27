@@ -141,8 +141,16 @@ def _read_dcd_header(handle: BinaryIO) -> _DCDHeader:
     return _DCDHeader(nset, istart, nsavc, nstep, dt, bool(cell_flag), n_atoms, titles)
 
 
-def _dcd_frame_count(handle: BinaryIO, header: _DCDHeader) -> int | None:
+def _dcd_frame_count(
+    handle: BinaryIO, header: _DCDHeader, *, allow_wrapped_seek: bool = False
+) -> int | None:
     """Verify the number of complete fixed-size frames when the length is available."""
+    # A seekable decoder can implement SEEK_END by consuming the entire input.
+    # Probe only standard storage with a direct byte offset before a full read.
+    if not allow_wrapped_seek:
+        raw = handle.raw if type(handle) in (io.BufferedReader, io.BufferedRandom) else handle
+        if type(raw) not in (io.BytesIO, io.FileIO):
+            return None
     if not hasattr(handle, "seekable") or not handle.seekable():
         return None
     try:

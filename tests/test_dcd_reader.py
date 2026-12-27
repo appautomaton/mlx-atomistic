@@ -1,5 +1,6 @@
 """CPU-only checks of single-pass DCD ingestion with in-memory streams."""
 
+import gzip
 import io
 import struct
 import weakref
@@ -99,6 +100,41 @@ def test_cosine_cell_and_unknown_length_on_a_partially_seekable_stream():
     ):
         np.testing.assert_allclose(result.unit_cell_lengths, [[10, 5, 8]])
         np.testing.assert_allclose(result.unit_cell_angles, [[90, 90, np.degrees(np.arccos(0.6))]])
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_seekable_decompressor_never_replays_payload_or_scans_before_admission(
+    monkeypatch, buffered
+):
+    class CountedSource(io.BytesIO):
+        bytes_read = 0
+
+        def read(self, size=-1):
+            # Keep gzip read-ahead smaller than this in-memory recording.
+            chunk = super().read(min(size, 512))
+            self.bytes_read += len(chunk)
+            return chunk
+
+    data, expected = _recording(180)
+    compressed = gzip.compress(data, compresslevel=0, mtime=0)
+
+    def open_recording(source):
+        stream = gzip.GzipFile(fileobj=source, mode="rb")
+        return io.BufferedReader(stream, buffer_size=1024) if buffered else stream
+
+    source = CountedSource(compressed)
+    with open_recording(source) as stream:
+        np.testing.assert_array_equal(read_dcd_frames(stream).positions, expected)
+    assert source.bytes_read == len(compressed)
+
+    def deny(**kwargs):
+        raise MemoryError("no room")
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    source = CountedSource(compressed)
+    with open_recording(source) as stream, pytest.raises(MemoryError, match="no room"):
+        read_dcd_frames(stream)
+    assert 0 < source.bytes_read < len(compressed)
 
 
 @pytest.mark.parametrize(
