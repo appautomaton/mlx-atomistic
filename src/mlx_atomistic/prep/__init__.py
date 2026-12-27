@@ -7,6 +7,17 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mlx_atomistic.prep._errors import TopologyImportError
+    from mlx_atomistic.prep.assembly import (
+        AssemblyAtom,
+        AssemblyResidueKey,
+        BiologicalAssembly,
+        BiologicalAssemblySpec,
+        BiomtOperator,
+        expand_biological_assembly,
+        expand_biological_assembly_from_file,
+        expand_biological_assembly_from_text,
+        parse_remark_350,
+    )
     from mlx_atomistic.prep.builder import (
         BUNDLED_FF_DATA_DIR,
         DEFAULT_FORCEFIELD_FILES,
@@ -143,8 +154,13 @@ if TYPE_CHECKING:
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ARTIFACT_VERSION": ("mlx_atomistic.prep.schema", "ARTIFACT_VERSION"),
+    "AssemblyAtom": ("mlx_atomistic.prep.assembly", "AssemblyAtom"),
+    "AssemblyResidueKey": ("mlx_atomistic.prep.assembly", "AssemblyResidueKey"),
     "AtomRecord": ("mlx_atomistic.prep.builder", "AtomRecord"),
     "BUNDLED_FF_DATA_DIR": ("mlx_atomistic.prep.builder", "BUNDLED_FF_DATA_DIR"),
+    "BiologicalAssembly": ("mlx_atomistic.prep.assembly", "BiologicalAssembly"),
+    "BiologicalAssemblySpec": ("mlx_atomistic.prep.assembly", "BiologicalAssemblySpec"),
+    "BiomtOperator": ("mlx_atomistic.prep.assembly", "BiomtOperator"),
     "COVALENT_STRIP_SCHEMA": ("mlx_atomistic.prep.mlmm", "COVALENT_STRIP_SCHEMA"),
     "Chain": ("mlx_atomistic.prep.builder", "Chain"),
     "ChromophoreLinkageReport": (
@@ -285,6 +301,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.prep.paired_variants",
         "enumerate_pocket_protonation_states",
     ),
+    "expand_biological_assembly": (
+        "mlx_atomistic.prep.assembly",
+        "expand_biological_assembly",
+    ),
+    "expand_biological_assembly_from_file": (
+        "mlx_atomistic.prep.assembly",
+        "expand_biological_assembly_from_file",
+    ),
+    "expand_biological_assembly_from_text": (
+        "mlx_atomistic.prep.assembly",
+        "expand_biological_assembly_from_text",
+    ),
     "extract_nested_qm_regions": (
         "mlx_atomistic.prep.paired_variants",
         "extract_nested_qm_regions",
@@ -311,6 +339,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "optional_prep_dependency_status",
     ),
     "parse_point_mutation": ("mlx_atomistic.prep.paired_variants", "parse_point_mutation"),
+    "parse_remark_350": ("mlx_atomistic.prep.assembly", "parse_remark_350"),
     "prepare_gpcrmd_artifact": ("mlx_atomistic.prep.gpcrmd", "prepare_gpcrmd_artifact"),
     "prepare_molecule_from_file": (
         "mlx_atomistic.prep.builder",
@@ -383,8 +412,13 @@ _SUBMODULES: frozenset[str] = (
 
 __all__ = [
     "ARTIFACT_VERSION",
+    "AssemblyAtom",
+    "AssemblyResidueKey",
     "AtomRecord",
     "BUNDLED_FF_DATA_DIR",
+    "BiologicalAssembly",
+    "BiologicalAssemblySpec",
+    "BiomtOperator",
     "COVALENT_STRIP_SCHEMA",
     "Chain",
     "ChromophoreLinkageReport",
@@ -453,6 +487,9 @@ __all__ = [
     "default_gpcrmd_targets",
     "ensure_solvated_ligand_receptor_example",
     "enumerate_pocket_protonation_states",
+    "expand_biological_assembly",
+    "expand_biological_assembly_from_file",
+    "expand_biological_assembly_from_text",
     "extract_nested_qm_regions",
     "gpcrmd_mlx_compatibility_report",
     "gpcrmd_selection_reports",
@@ -467,6 +504,7 @@ __all__ = [
     "normalize_supercell_replicas",
     "optional_prep_dependency_status",
     "parse_point_mutation",
+    "parse_remark_350",
     "prepare_gpcrmd_artifact",
     "prepare_molecule_from_file",
     "prepare_molecule_from_smiles",
