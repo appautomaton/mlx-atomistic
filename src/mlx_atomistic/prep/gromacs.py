@@ -26,17 +26,14 @@ from mlx_atomistic.prep.schema import (
 )
 from mlx_atomistic.prep.topology_import import (
     _ELEMENT_SYMBOLS,
+    _component_masks,
     _coordinate_name_conflict,
     _coordinate_name_warnings,
     _hydrogen_bond_constraints,
     _infer_symbol,
-    _ion_mask_from_residues,
-    _ligand_mask_from_residues,
-    _lipid_mask_from_residues,
     _molecule_ids_from_connectivity,
     _normalize_pair,
     _term_counts,
-    _water_mask_from_residues,
 )
 
 NM_TO_ANGSTROM = 10.0
@@ -319,11 +316,6 @@ def import_gromacs_top_gro(
             detail=name_conflict,
             legacy_blocker="unsupported_terms:gromacs_malformed_gro",
         )
-    ligand_mask = _ligand_mask_from_residues(residue_names)
-    water_mask = _water_mask_from_residues(residue_names)
-    ion_mask = _ion_mask_from_residues(residue_names)
-    lipid_mask = _lipid_mask_from_residues(residue_names)
-    receptor_mask = ~(ligand_mask | water_mask | ion_mask | lipid_mask)
     constraints, constraint_distance = _hydrogen_bond_constraints(
         expanded["bonds"],
         symbols=symbols,
@@ -336,6 +328,15 @@ def import_gromacs_top_gro(
         virtual_site_parent_atoms=empty_indices(4),
     )
     molecule_count = int(np.max(molecule_ids)) + 1
+    ligand_mask, water_mask, ion_mask, lipid_mask, receptor_mask = _component_masks(
+        residue_names,
+        molecule_ids=molecule_ids,
+        symbols=symbols,
+        atomic_numbers=expanded["atomic_numbers"],
+        masses=expanded["masses"],
+        charges=expanded["charges"],
+        bonds=expanded["bonds"],
+    )
 
     supported_terms = ["nonbonded_lj_coulomb"]
     if expanded["bonds"].shape[0]:
@@ -463,7 +464,7 @@ def import_gromacs_top_gro(
         nonbonded_pairs=empty_indices(2),
         ligand_mask=ligand_mask,
         receptor_mask=receptor_mask,
-        restraint_mask=receptor_mask & ~ligand_mask,
+        restraint_mask=receptor_mask.copy(),
         reference_positions=positions.astype(np.float32).copy(),
         cell_lengths=cell_lengths.astype(np.float32),
         cell_matrix=cell_matrix.astype(np.float32),
