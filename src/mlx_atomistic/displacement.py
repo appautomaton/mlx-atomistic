@@ -119,12 +119,18 @@ class MultiOriginTracerDisplacement:
         largest_step: Largest unwrapped distance any tracked particle (tracers
             and any ``drift_reference`` particles) moved between two adjacent
             frames before drift subtraction, in the input length unit.
+        drift_correction: Kind of the subtracted mean motion and number of
+            particles in the reference group (``"none"``,
+            ``"mean of N particles"``, or ``"weighted mean of N particles"``),
+            or ``None`` when not recorded. A matching description cannot certify
+            reference particle identities or weights.
     """
 
     lag_times: np.ndarray
     origin_counts: np.ndarray
     mean_squared: np.ndarray
     largest_step: float
+    drift_correction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -539,7 +545,9 @@ def multi_origin_tracer_mean_squared_displacement(
 
     Overlapping time origins are correlated across origins and across lags. This
     function reports displacement only, not a fitted diffusion coefficient or
-    ionic conductivity.
+    ionic conductivity. It records a ``drift_correction`` description so replica
+    fits can reject mixed drift conventions, though a matching description
+    cannot certify reference particle identities or weights.
 
     Args:
         frames: Uniformly sampled coordinates with shape ``(n_atoms, 3)`` in
@@ -650,6 +658,7 @@ def multi_origin_tracer_mean_squared_displacement(
         origin_counts=origin_counts,
         mean_squared=mean_squared,
         largest_step=largest_step,
+        drift_correction=_drift_correction(setup),
     )
 
 
@@ -908,15 +917,20 @@ def fit_tracer_msd_window(
 
     To expose curvature, the sorted window points are split into disjoint early
     and late halves (at least two distinct times each) and fit the same way.
-    The caller is responsible for unaliased sampling, statistical independence
-    of replicas, matching drift-reference choices, 3D coordinates in consistent
-    units (slopes are divided by 6), and verifying a linear diffusive regime
-    before claiming a physical diffusion coefficient. Conductivity needs
-    separate validation.
+    Recorded ``drift_correction`` descriptions are checked across all replicas,
+    including across legacy records without one, while records with ``None``
+    remain usable when all recorded values agree. A matching description cannot
+    certify that the same reference particle identities or weights were used.
+    The caller is responsible for identical reference particle identities and
+    weights, unaliased sampling, statistical independence of replicas, 3D
+    coordinates in consistent units (slopes are divided by 6), and verifying a
+    linear diffusive regime before claiming a physical diffusion coefficient.
+    Conductivity needs separate validation.
 
     Args:
         replicas: Non-empty sequence of `MultiOriginTracerDisplacement` results
-            sharing a common lag-time grid (lag order may differ).
+            sharing a common lag-time grid (lag order may differ) and a common
+            recorded ``drift_correction`` when present.
         time_window: Caller-chosen finite positive ``(start_time, end_time)``
             interval with ``0 < start_time < end_time`` selecting at least 4
             distinct lag times.
@@ -930,12 +944,13 @@ def fit_tracer_msd_window(
         the weighting.
 
     Raises:
-        TypeError: If ``replicas``, ``time_window``, or ``weighting`` has an
-            invalid type.
+        TypeError: If ``replicas``, ``time_window``, ``weighting``, or a
+            recorded ``drift_correction`` has an invalid type.
         ValueError: If ``replicas`` is empty, grids are invalid, negative, or
-            mismatched, ``time_window`` is invalid or selects fewer than 4
-            distinct times, ``weighting`` is not supported, the lag times span
-            too wide a range for it, or the fit overflows float64.
+            mismatched, recorded ``drift_correction`` descriptions are blank or
+            conflict across replicas, ``time_window`` is invalid or selects
+            fewer than 4 distinct times, ``weighting`` is not supported, the lag
+            times span too wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
 
@@ -950,6 +965,7 @@ def fit_tracer_msd_window(
     _check_weighting(weighting)
 
     grid_len: int | None = None
+    drift_corrections: list[str | None] = []
     for idx, replica in enumerate(replicas):
         if not isinstance(replica, MultiOriginTracerDisplacement):
             raise TypeError(f"replica {idx} must be a MultiOriginTracerDisplacement")
@@ -966,10 +982,14 @@ def fit_tracer_msd_window(
             raise ValueError(f"replica {idx} arrays must be non-empty 1D arrays of matching length")
         if not np.issubdtype(counts.dtype, np.integer):
             raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        drift_corrections.append(
+            resolve_drift_correction(replica.drift_correction, None, idx=idx)
+        )
         if grid_len is None:
             grid_len = int(raw_times.size)
         elif int(raw_times.size) != grid_len:
             raise ValueError("replicas must share a common lag_times grid")
+    check_common_frame(drift_corrections)
 
     assert grid_len is not None
     # Single-curve sorting/casting scratch, common grid, window basis, and per-replica outputs.
