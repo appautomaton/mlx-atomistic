@@ -137,6 +137,17 @@ attachment leaves the segment available to the publisher, the other readers
 and a later retry. Only the publisher removes the segment. It keeps Python's
 resource tracker enabled as a crash safeguard.
 
+### If a reader stops during a run
+
+A reader that exits or exceeds the timeout makes `Simulation.run` raise. That
+advance is incomplete, because random streams and observations can be ahead of
+the committed state. The session then refuses its state, frames, exports,
+checkpoints and further runs. Attaching another reader does not reopen it.
+
+Call `sim.checkpoint()` before a run with readers. To continue, pass that
+checkpoint to `Simulation.from_checkpoint`, attach a new ring and repeat the
+steps that followed it.
+
 ## Budget and trust boundary
 
 On little-endian macOS and Linux this uses POSIX shared memory and anonymous

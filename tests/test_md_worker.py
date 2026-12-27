@@ -263,6 +263,47 @@ def test_worker_loss_never_starts_another_process(address, monkeypatch):
     assert launched == [child]
 
 
+def test_orphaned_endpoint_stays_reserved_unlike_a_lost_worker():
+    """Without its resource tracker a killed owner leaves names that no client removes."""
+    import _multiprocessing
+    import _posixshmem
+    import os
+    import signal
+
+    private, generation = "test_" + secrets.token_hex(9), secrets.token_hex(12)
+    source = (
+        "import sys\n"
+        "from mlx_atomistic.prep import _worker_ipc as ipc\n"
+        "with ipc.listen(*sys.argv[1:]) as serve:\n"
+        "    serve(lambda command: ({}, False), lambda: print('ready', flush=True))\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-B", "-c", source, private, generation],
+        stdout=subprocess.PIPE, text=True, env=worker_env("cpu"), start_new_session=True,
+    )
+    wake = None
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        wake = ipc.discover(private)["wake"]
+        # The group includes the tracker. Killing the worker alone is tested above.
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=10)
+        assert ipc.discover(private)["session_id"] == generation
+        with pytest.raises(TimeoutError):
+            ipc.exchange(private, generation, {"op": "status"}, 0.2)
+        with pytest.raises(ipc.WorkerBusyError), ipc.listen(private, secrets.token_hex(12)):
+            pass
+        assert ipc.discover(private)["session_id"] == generation
+    finally:
+        orphaned = child.poll() is not None and wake is not None
+        child.kill()
+        child.wait(timeout=10)
+        child.stdout.close()
+        if orphaned:
+            _posixshmem.shm_unlink("/" + private)
+            _multiprocessing.sem_unlink(wake)
+
+
 def test_failed_preparation_does_not_reserve_worker(address):
     with pytest.raises(service.WorkerError, match="budget|max_bytes"):
         service.start(synthetic_prepared_system(), max_working_set_bytes=1)

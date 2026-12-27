@@ -376,6 +376,10 @@ The reservation survives `exec`. Workers such as pytest processes register
 separately. An idle worker keeps its grant after the client disconnects.
 Smaller nested requests cannot shrink a living process's high-water mark.
 Exit releases the reservation at the next inspection or grant decision.
+Release needs proof that the owner has exited. If the operating system denies
+that query, for example because another account now uses the same process ID,
+the record stays. Inspection and new reservations then fail with a permission
+error until that process ends.
 A killed writer releases its kernel lock. An unreadable or incompatible
 ledger blocks new reservations.
 

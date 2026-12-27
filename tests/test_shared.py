@@ -23,7 +23,7 @@ import pytest
 import mlx_atomistic.shared as shared
 from mlx_atomistic.core import Cell
 from mlx_atomistic.lj import LennardJonesPotential
-from mlx_atomistic.md import ReporterEvent, SimulationState
+from mlx_atomistic.md import LangevinThermostat, ReporterEvent, SimulationState
 from mlx_atomistic.shared import SharedTrajectoryReader, SharedTrajectoryRing
 from mlx_atomistic.simulation import Simulation
 
@@ -239,6 +239,40 @@ def test_backpressure_timeout_aborts_without_overwriting_reader():
         assert alias[1, 0] == 2
         with pytest.raises(ConnectionError):
             fast.read()
+
+
+@pytest.mark.parametrize("cause", ["stalled", "exited"])
+def test_reader_failure_locks_the_session_but_not_an_earlier_checkpoint(cause):
+    term = LennardJonesPotential(cutoff=2.5)
+    positions = np.array([[0.0, 0.0, 0.0], [1.3, 0.0, 0.0]], dtype=np.float32)
+
+    def session():
+        return Simulation(
+            positions, np.zeros_like(positions), force_terms=term, dt=1e-3, sample_interval=1,
+            thermostat=LangevinThermostat(temperature=1.0, friction=1.0, seed=11),
+        )
+
+    continuous, live = session(), session()
+    continuous.run(8)
+    live.run(3)
+    saved = live.checkpoint()
+    with _ring(timeout=0.1) as ring, _reader(ring) as reader:
+        ring.wait_for_readers()
+        live.attach_sink(ring)
+        if cause == "exited":
+            reader.close()
+        with pytest.raises(TimeoutError if cause == "stalled" else ConnectionError):
+            live.run(5)
+        live.detach_sink(ring)
+    # A free ring does not reopen the session. Only the earlier checkpoint continues.
+    for blocked in (lambda: live.run(1), live.checkpoint, live.summary):
+        with pytest.raises(RuntimeError, match="incomplete"):
+            blocked()
+    restored = Simulation.from_checkpoint(saved, force_terms=term)
+    restored.run(5)
+    np.testing.assert_array_equal(
+        np.asarray(restored.state.positions), np.asarray(continuous.state.positions)
+    )
 
 
 def test_disconnect_and_invalid_ack_are_never_treated_as_release():
