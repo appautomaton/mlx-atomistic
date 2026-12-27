@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from contextvars import ContextVar
 from copy import deepcopy
@@ -27,6 +27,7 @@ from mlx_atomistic.artifacts import (
     PreparedMLXArtifact,
     _checkpoint_force_identity,
     _metadata_nonbonded_cutoff,
+    _require_nearest_image_cutoff,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
@@ -452,6 +453,8 @@ def build_mlx_simulation_bundle(
         )
     else:
         force_terms = tuple(terms)
+    if require_production and system.cell is not None:
+        _bind_production_cutoffs(force_terms, system.cell)
     return PreparedSimulationBundle(
         system=system,
         force_terms=force_terms,
@@ -731,6 +734,19 @@ def _production_accelerated_pme_eligible(
     return True
 
 
+def _bind_production_cutoffs(force_terms: Iterable[object], cell: Cell) -> None:
+    """Hold direct cutoffs to the nearest images of this cell and of later volume moves."""
+
+    for term in force_terms:
+        # Pair-restricted and soft-core terms wrap the potential that owns the cutoff.
+        potential = getattr(term, "potential", term)
+        cutoff = getattr(potential, "cutoff", None)
+        if cutoff is None or getattr(potential, "electrostatics", "cutoff") != "cutoff":
+            continue
+        _require_nearest_image_cutoff(float(cutoff), cell)
+        object.__setattr__(term, "_nearest_image_cutoff", float(cutoff))
+
+
 def _production_neighbor_manager(
     system,
     force_terms,
@@ -743,6 +759,9 @@ def _production_neighbor_manager(
 ) -> NeighborListManager | None:
     if not require_production:
         return None
+    if system.cell is not None:
+        # The current cell can be smaller than the one declared by the artifact.
+        _bind_production_cutoffs(force_terms, system.cell)
     lazy_terms = []
     for term in force_terms:
         topology = getattr(term, "topology", None)
