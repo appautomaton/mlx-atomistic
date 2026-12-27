@@ -170,8 +170,8 @@ def compute_hindered_rotor_thermal(
             sine_kj_mol=[0.0, 1.5],
         )
 
-    Without coefficients the rotor is free. The offset moves U and F and nothing
-    else. All energies are on the scale of the supplied potential, whose zero does
+    Without coefficients the rotor is free. The offset shifts the lowest level, U
+    and F. The gap, S and the heat capacity stay the same. All energies are on the scale of the supplied potential, whose zero does
     not have to be its minimum.
 
     **What is counted.** The levels cover all wells of the potential, so do not add
