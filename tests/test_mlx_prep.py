@@ -2623,6 +2623,71 @@ def test_import_charmm_psf_refuses_only_used_periodic_impropers(tmp_path: Path):
     assert caught.value.code == "charmm_unsupported_improper_multiplicity"
 
 
+def test_import_charmm_psf_accepts_inactive_sites_and_placeholder_records(tmp_path: Path):
+    from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
+
+    fixture_root = Path("tests/fixtures/charmm")
+    source = (fixture_root / "native-mini.prm").read_text()
+    prm = tmp_path / "inactive.prm"
+
+    def imported(*replacements: tuple[str, str]):
+        text = source
+        for old, new in replacements:
+            assert old in text
+            text = text.replace(old, new, 1)
+        prm.write_text(text)
+        return import_charmm_psf(
+            psf_path=fixture_root / "native-mini.psf",
+            params=[prm],
+            coords_path=fixture_root / "native-mini.pdb",
+        )
+
+    hydrogen = "H      0.0  -0.0300  0.2245"
+    placeholder = ("BONDS\n", "BONDS\nLPH  CLGR1    0.00  0.0000\n")
+    prepared = imported((hydrogen, "H 0.0 -0.0 0.0 0.0 -0.0 0.0"), placeholder)
+    assert (prepared.sigma[1], prepared.epsilon[1]) == (1.0, 0.0)
+    exceptions = prepared.nonbonded_exception_pairs
+    assert np.all(prepared.nonbonded_exception_epsilon[np.any(exceptions == 1, axis=1)] == 0.0)
+
+    with pytest.raises(TopologyImportError, match="charmm_malformed_nonbonded_parameters"):
+        imported((hydrogen, "H 0.0 -0.03 0.0"))
+    with pytest.raises(TopologyImportError, match="charmm_invalid_bond_parameters"):
+        imported(("NH1  H      440.0  1.010", "NH1  H      0.0  0.000"))
+
+
+def test_import_charmm_psf_reads_additive_files_with_charge_equilibration_columns(
+    tmp_path: Path,
+):
+    from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
+
+    fixture_root = Path("tests/fixtures/charmm")
+    lines = (fixture_root / "native-mini.psf").read_text().splitlines()
+    psf = tmp_path / "cheq.psf"
+
+    def imported(columns: str, *, header: str = "PSF EXT CMAP CHEQ XPLOR", segid: str = "A"):
+        atoms = [f"{line.replace(' A ', f' {segid} ', 1)}   {columns}" for line in lines[3:11]]
+        psf.write_text("\n".join([header, *lines[1:3], *atoms, *lines[11:]]) + "\n")
+        return import_charmm_psf(
+            psf_path=psf,
+            params=[fixture_root / "native-mini.prm"],
+            coords_path=fixture_root / "native-mini.pdb",
+        )
+
+    # CHARMM writes these values for a fixed-charge topology.
+    additive = "0.00000     -0.301140E-02"
+    for segid in ("A", " "):
+        prepared = imported(additive, segid=segid)
+        np.testing.assert_allclose(prepared.charges[:3], [-0.3, 0.3, 0.1])
+        np.testing.assert_allclose(prepared.masses[:3], [14.007, 1.008, 12.011])
+
+    for columns, header in (
+        ("-1.29800      0.895000", "PSF EXT CMAP CHEQ XPLOR"),
+        (additive, "PSF EXT CMAP CHEQ DRUDE XPLOR"),
+    ):
+        with pytest.raises(TopologyImportError, match="charmm_polarizable_psf"):
+            imported(columns, header=header)
+
+
 def test_import_charmm_psf_refuses_coordinates_in_another_order(tmp_path: Path):
     from mlx_atomistic.prep import TopologyImportError, import_charmm_psf
 
