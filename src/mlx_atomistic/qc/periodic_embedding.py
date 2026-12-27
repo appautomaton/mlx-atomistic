@@ -11,7 +11,7 @@ electrostatics.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -20,6 +20,7 @@ import numpy as np
 import scipy.linalg
 import scipy.special
 
+from mlx_atomistic._nearest_image import prepare_cell, shortest_images
 from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc.embedding import PointChargeField
@@ -43,6 +44,7 @@ _EWALD_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 _COINCIDENT_TOL_BOHR: float = 1e-12
 _COINCIDENT_TOL_SQ: float = _COINCIDENT_TOL_BOHR * _COINCIDENT_TOL_BOHR
 _METAL_CLOSE_PAIR_SQ: float = 1e-10
+_DISTANCE_POINTS_PER_BLOCK: int = 256
 _MIN_SURFACE_CHARGES: int = 32
 _MIN_PROBE_MM_CLEARANCE_BOHR: float = 0.5
 _GOLDEN_ANGLE: float = math.pi * (3.0 - math.sqrt(5.0))
@@ -957,32 +959,43 @@ def _min_distance_to_mm(
     points: np.ndarray,
     near_coords: np.ndarray,
     box_mm_pos: np.ndarray,
-    cell: np.ndarray,
-    inv_cell: np.ndarray,
+    basis: np.ndarray,
+    inverse: np.ndarray,
 ) -> np.ndarray:
-    """Return minimum distance from each point in ``points`` to any MM atom."""
+    """Return the distance from each point to the nearest MM atom.
 
-    n_pts = int(points.shape[0])
-    min_d = np.full((n_pts,), np.inf, dtype=np.float64)
-    if n_pts == 0:
-        return min_d
+    ``near_coords`` are taken as they are and ``box_mm_pos`` with all periodic images.
+    ``basis`` and ``inverse`` come from `prepare_cell`, so the result does not depend on the
+    vectors that describe the lattice.
+    """
 
-    if near_coords.shape[0] > 0:
-        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 96))
-        for m0 in range(0, near_coords.shape[0], m_chunk):
-            m1 = min(near_coords.shape[0], m0 + m_chunk)
-            d_blk = np.linalg.norm(points[:, None, :] - near_coords[None, m0:m1, :], axis=2)
-            np.minimum(min_d, np.min(d_blk, axis=1), out=min_d)
+    nearest = np.full((points.shape[0],), np.inf, dtype=np.float64)
 
-    if box_mm_pos.shape[0] > 0:
-        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 128))
-        for m0 in range(0, box_mm_pos.shape[0], m_chunk):
-            m1 = min(box_mm_pos.shape[0], m0 + m_chunk)
-            wrapped = _minimum_image_base_disp(points, box_mm_pos[m0:m1], cell, inv_cell)
-            d_blk = np.linalg.norm(wrapped, axis=2)
-            np.minimum(min_d, np.min(d_blk, axis=1), out=min_d)
+    def scan(
+        rows: np.ndarray,
+        sources: np.ndarray,
+        displacements: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    ) -> None:
+        for p0 in range(0, rows.size, _DISTANCE_POINTS_PER_BLOCK):
+            block = rows[p0 : p0 + _DISTANCE_POINTS_PER_BLOCK]
+            m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // (block.size * 128))
+            for m0 in range(0, sources.shape[0], m_chunk):
+                vectors = displacements(points[block], sources[m0 : m0 + m_chunk])
+                closest = np.min(np.linalg.norm(vectors, axis=2), axis=1)
+                nearest[block] = np.minimum(nearest[block], closest)
 
-    return min_d
+    every_point = np.arange(points.shape[0])
+    scan(every_point, near_coords, lambda p, m: p[:, None, :] - m[None, :, :])
+    scan(every_point, box_mm_pos, lambda p, m: _minimum_image_base_disp(p, m, basis, inverse))
+    # An image closer than half the smallest cell height has fractional coordinates below 1/2,
+    # so rounding has found it. Only points without a neighbor in that range need the search.
+    half_height = 0.5 / float(np.max(np.linalg.norm(inverse, axis=0)))
+    scan(
+        np.flatnonzero(nearest > half_height),
+        box_mm_pos,
+        lambda p, m: shortest_images(p[:, None, :] - m[None, :, :], basis, inverse),
+    )
+    return nearest
 
 
 @dataclass(frozen=True)
@@ -1228,7 +1241,8 @@ def build_periodic_compensated_embedding(
             when deriving ``surface_radius_bohr``. Defaults to ``2.0``.
         r_probe_max_bohr: Optional maximum radius in Bohr of the concentric
             interior QM probe shells. Derived automatically from the QM extent
-            and nearest MM cavity distance when ``None``.
+            and nearest MM cavity distance when ``None``. Periodic atoms count
+            with their nearest image, whichever vectors describe the cell.
         n_probe_points: Optional number of concentric-shell probe points (in
             addition to ``qm_positions_bohr``). Defaults to
             ``max(3 * n_surface_charges, 192)``.
@@ -1254,7 +1268,8 @@ def build_periodic_compensated_embedding(
 
     Raises:
         ValueError: If any geometric, shell, periodic cell, regularization, or
-            Ewald parameter is invalid.
+            Ewald parameter is invalid, or if the cell vectors are too skewed to
+            find the nearest image in float64.
         RuntimeError: If ``backend="mlx_fp32"`` is requested without an
             available Apple Silicon Metal GPU.
     """
@@ -1263,7 +1278,9 @@ def build_periodic_compensated_embedding(
     if not isinstance(near_shell, EmbeddingShell):
         msg = f"near_shell must be an EmbeddingShell, got {type(near_shell).__name__}"
         raise ValueError(msg)
-    cell, inv_cell, _ = _validate_cell_bohr(cell_bohr)
+    cell = _validate_cell_bohr(cell_bohr)[0]
+    # Distances to the periodic atoms use compact vectors of the same lattice.
+    basis, inverse = prepare_cell(cell)
     box_pos = _validate_coords_2d(box_mm_positions_bohr, "box_mm_positions_bohr", allow_empty=True)
     box_q = _validate_charges_1d(box_mm_charges, int(box_pos.shape[0]), "box_mm_charges")
 
@@ -1286,7 +1303,7 @@ def build_periodic_compensated_embedding(
     )
 
     d_min_mm = float(
-        _min_distance_to_mm(qm_center[None, :], near_coords, box_pos, cell, inv_cell)[0]
+        _min_distance_to_mm(qm_center[None, :], near_coords, box_pos, basis, inverse)[0]
     )
     if r_probe_max_bohr is not None:
         probe_radius = _require_pos_float(r_probe_max_bohr, "r_probe_max_bohr")
@@ -1338,7 +1355,7 @@ def build_periodic_compensated_embedding(
     )
     shell_candidates = np.vstack((shell_inner, shell_outer))
     clear_train = (
-        _min_distance_to_mm(shell_candidates, near_coords, box_pos, cell, inv_cell)
+        _min_distance_to_mm(shell_candidates, near_coords, box_pos, basis, inverse)
         >= _MIN_PROBE_MM_CLEARANCE_BOHR
     )
     kept_shell_train = shell_candidates[clear_train]
@@ -1362,7 +1379,7 @@ def build_periodic_compensated_embedding(
         val_blocks.append(qm_center[None, :] + (frac_r * probe_radius) * unit_v)
     val_candidates = np.vstack(val_blocks)
     clear_val = (
-        _min_distance_to_mm(val_candidates, near_coords, box_pos, cell, inv_cell)
+        _min_distance_to_mm(val_candidates, near_coords, box_pos, basis, inverse)
         >= _MIN_PROBE_MM_CLEARANCE_BOHR
     )
     val_probes = np.ascontiguousarray(val_candidates[clear_val], dtype=np.float64)
