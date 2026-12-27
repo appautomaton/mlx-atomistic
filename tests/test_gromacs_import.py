@@ -273,3 +273,32 @@ def test_import_gromacs_molecule_ids_preserve_internal_bonds_under_npt_scaling()
         before = np.linalg.norm(prepared.positions[left] - prepared.positions[right])
         after = np.linalg.norm(strained[left] - strained[right])
         np.testing.assert_allclose(after, before, atol=1.0e-5)
+
+
+def test_import_gromacs_top_gro_refuses_atoms_in_another_order(tmp_path: Path):
+    from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
+
+    fixture_root = Path("tests/fixtures/gromacs")
+    lines = (fixture_root / "native-mini.gro").read_text().splitlines()
+    gro = tmp_path / "order.gro"
+
+    def imported(records: list[str]):
+        gro.write_text("\n".join(records) + "\n")
+        return import_gromacs_top_gro(top_path=fixture_root / "native-mini.top", gro_path=gro)
+
+    source = imported(lines)
+    assert not any("differently" in warning for warning in source.metadata.warnings)
+
+    # Records 7 and 9 are the two hydrogens of the second molecule, on C1 and on O1.
+    for first, second, atom in ((2, 4, 1), (7, 9, 6)):
+        swapped = list(lines)
+        swapped[first], swapped[second] = swapped[second], swapped[first]
+        with pytest.raises(TopologyImportError, match=f"atom {atom} is ") as caught:
+            imported(swapped)
+        assert caught.value.code == "gromacs_coordinate_atom_order_mismatch"
+        assert caught.value.path == gro
+
+    renamed = imported([line.replace(" C1 ", " CA ").replace(" H2 ", " H3 ") for line in lines])
+    np.testing.assert_array_equal(renamed.positions, source.positions)
+    assert renamed.atom_names.tolist() == source.atom_names.tolist()
+    assert any("names 4 atoms differently" in warning for warning in renamed.metadata.warnings)
