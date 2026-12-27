@@ -1,4 +1,4 @@
-"""Harmonic vibrations and torsional inertia of a free molecule."""
+"""Harmonic vibrations, torsional inertia and external rotation of a free molecule."""
 
 from __future__ import annotations
 
@@ -10,12 +10,15 @@ import numpy as np
 
 from mlx_atomistic import _admission
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
 
 __all__ = [
     "HarmonicModes",
     "NumericalHessian",
+    "RigidRotorThermal",
     "compute_harmonic_modes",
     "compute_numerical_hessian",
+    "compute_rigid_rotor_thermal",
     "compute_torsional_inertia",
 ]
 
@@ -24,6 +27,11 @@ _ELECTRON_MASSES_PER_U = 1822.888486209
 _WAVENUMBER_PER_HARTREE = 219474.6313632
 # Wavenumber in 1/cm of a curvature of 1 hartree/(bohr**2 u).
 _WAVENUMBER_CM1 = _WAVENUMBER_PER_HARTREE / math.sqrt(_ELECTRON_MASSES_PER_U)
+# hbar**2 / (2 kB) for a moment of inertia in Da Angstrom**2, in K. One mole of daltons has a
+# mass of 1 g, as elsewhere in this package.
+_KELVIN_DA_ANGSTROM2 = (
+    0.5e20 * (6.62607015e-34 / (2.0 * math.pi) * 6.02214076e23) ** 2 / BOLTZMANN_CONSTANT_KJ_MOL_K
+)
 
 # Largest accepted difference between the two halves of a Hessian, relative to its largest
 # element. Differences of gradients reach about 1e-6.
@@ -97,6 +105,33 @@ class NumericalHessian:
     step_bohr: float
 
 
+@dataclass(frozen=True)
+class RigidRotorThermal:
+    """Classical rotation of a free molecule at one temperature.
+
+    Attributes:
+        temperature_k: Absolute temperature in K.
+        symmetry_number: Symmetry number that the caller supplied.
+        rotational_temperatures_k: ``hbar**2 / (2 I kB)`` in K for each principal axis
+            with a moment of inertia ``I``, from the largest to the smallest. There are
+            three, or two for a linear molecule.
+        log_partition_function: Natural logarithm of the partition function.
+        internal_energy_kj_mol: Rotational energy U.
+        helmholtz_energy_kj_mol: Free energy F = U - T S.
+        entropy_kj_mol_k: Rotational entropy S in kJ/(mol K).
+        heat_capacity_kj_mol_k: Heat capacity at constant volume in kJ/(mol K).
+    """
+
+    temperature_k: float
+    symmetry_number: int
+    rotational_temperatures_k: tuple[float, ...]
+    log_partition_function: float
+    internal_energy_kj_mol: float
+    helmholtz_energy_kj_mol: float
+    entropy_kj_mol_k: float
+    heat_capacity_kj_mol_k: float
+
+
 def _require_molecule(system: MolecularSystem) -> None:
     if not isinstance(system, MolecularSystem):
         raise TypeError(f"system must be a MolecularSystem, got {type(system).__name__}")
@@ -132,24 +167,36 @@ def _asymmetry(matrix: np.ndarray) -> float:
     return float(np.max(matrix - matrix.T))
 
 
+def _principal_axes(
+    positions: np.ndarray, masses: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return mass-weighted positions around the center of mass, moments of inertia and axes.
+
+    The moments ascend, and each row of the last array is the axis of one of them. The rotation
+    of a linear molecule about its own axis has no moment and is left out.
+    """
+
+    arms = positions - positions[0]
+    arms -= masses @ arms / np.sum(masses)
+    weighted = np.sqrt(masses)[:, None] * arms
+    moments, axes = np.linalg.eigh(np.sum(weighted**2) * np.eye(3) - weighted.T @ weighted)
+    active = moments > _LINEAR_MOMENT * moments[-1]
+    return weighted, moments[active], axes.T[active]
+
+
 def _rigid_directions(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
     """Return orthonormal translations and rotations in mass-weighted coordinates as columns.
 
     Rotations about the principal axes through the center of mass are orthogonal to each other
-    and to the translations. The squared length of each is its moment of inertia, so the
-    rotation of a linear molecule about its own axis has none and is left out.
+    and to the translations. The squared length of each is its moment of inertia.
     """
 
     roots = np.sqrt(masses)
-    arms = positions - positions[0]
-    arms -= masses @ arms / np.sum(masses)
-    weighted = roots[:, None] * arms
-    moments, axes = np.linalg.eigh(np.sum(weighted**2) * np.eye(3) - weighted.T @ weighted)
+    weighted, _, axes = _principal_axes(positions, masses)
     directions = [np.outer(roots, axis) / np.linalg.norm(roots) for axis in np.eye(3)]
-    for moment, axis in zip(moments, axes.T, strict=True):
-        if moment > _LINEAR_MOMENT * moments[-1]:
-            rotation = np.cross(axis, weighted)
-            directions.append(rotation / np.linalg.norm(rotation))
+    for axis in axes:
+        rotation = np.cross(axis, weighted)
+        directions.append(rotation / np.linalg.norm(rotation))
     return np.stack(directions).reshape(len(directions), -1).T
 
 
@@ -451,3 +498,108 @@ def compute_torsional_inertia(
             "molecule as a whole"
         )
     return inertia
+
+
+def compute_rigid_rotor_thermal(
+    system: MolecularSystem,
+    *,
+    masses_u: Sequence[float] | np.ndarray,
+    symmetry_number: int,
+    temperature_k: float,
+) -> RigidRotorThermal:
+    """Calculate the thermal quantities of the rotation of a whole molecule.
+
+    The molecule is a rigid body at the supplied geometry, isolated and free to rotate. With
+    the rotational temperatures ``theta = hbar**2 / (2 I kB)`` of its principal axes, the
+    partition function is ``sqrt(pi) * prod(sqrt(T / theta)) / symmetry_number``. A linear
+    molecule has two such axes and no factor ``sqrt(pi)``. For water at room temperature::
+
+        rotation = compute_rigid_rotor_thermal(
+            water,
+            masses_u=[15.99491462, 1.00782503, 1.00782503],
+            symmetry_number=2,
+            temperature_k=298.15,
+        )
+        largest = rotation.rotational_temperatures_k[0]
+
+    **High temperature only.** This is the classical limit. It needs a temperature far above
+    every rotational temperature, so compare it with the largest one. The function neither
+    checks this nor switches to quantum levels. Near and below the rotational temperatures the
+    result is wrong, and the entropy can become negative.
+
+    **Symmetry number.** Count the proper rotations that turn the molecule into itself,
+    including the one that does nothing. Reflections and the inversion do not count. The
+    number is 2 for water, 1 for HDO, 12 for methane and 2 for a homonuclear diatomic
+    molecule. It depends on the isotopes and is never derived from the geometry.
+
+    It does not count conformers. Trans and gauche n-butane both have the number 2. That
+    there are two gauche wells, which are mirror images, is a separate factor of 2 in their
+    population. A torsional potential over the full turn already holds both wells.
+
+    **What is missing.** Translation, vibration, internal rotation, electronic states, nuclear
+    spin, centrifugal stretching and the coupling between rotation and vibration are not
+    included. A molecule in a liquid or a crystal does not rotate freely.
+
+    Args:
+        system: Molecule with at least two atoms. Only its positions are used.
+        masses_u: Mass of each atom in unified atomic mass units, in the order of the atoms.
+            Choose isotopes explicitly, there is no default.
+        symmetry_number: Number of proper rotations of the molecule with these isotopes, at
+            least 1.
+        temperature_k: Absolute temperature in K, larger than zero.
+
+    Returns:
+        The rotational temperatures, the logarithm of the partition function, and U, F, S and
+        the heat capacity.
+
+    Raises:
+        TypeError: If an input has the wrong type or is not real.
+        ValueError: If a shape does not fit, a value is not finite, a mass, the temperature or
+            the symmetry number is not positive, the molecule is a single atom, or a result
+            exceeds the range of float64.
+        MemoryError: If the shared memory budget refuses the workspace.
+    """
+
+    _require_molecule(system)
+    if isinstance(symmetry_number, (bool, np.bool_)) or not isinstance(
+        symmetry_number, (int, np.integer)
+    ):
+        raise TypeError("symmetry_number must be an integer")
+    if symmetry_number < 1:
+        raise ValueError(f"symmetry_number must be at least 1, got {symmetry_number}")
+    if isinstance(temperature_k, (bool, np.bool_)) or not isinstance(
+        temperature_k, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError("temperature_k must be a real number")
+    temperature = float(temperature_k)
+    if not (math.isfinite(temperature) and temperature > 0.0):
+        raise ValueError(f"temperature_k must be finite and positive, got {temperature:g}")
+    n_atoms = system.n_atoms
+    if n_atoms < 2:
+        raise ValueError("system must have at least two atoms, because one atom does not rotate")
+    # The masses and the positions around the center of mass with their squares.
+    _admission.admit(additional_bytes=160 * n_atoms + _SMALL_ARRAYS)
+    masses = _real_masses(masses_u, n_atoms)
+
+    moments = _principal_axes(system.positions_bohr, masses)[1] * BOHR_TO_ANGSTROM**2
+    temperatures = tuple(_KELVIN_DA_ANGSTROM2 / moment for moment in moments.tolist())
+    if not all(0.0 < theta < math.inf for theta in temperatures):
+        raise ValueError("the rotational temperatures exceed the range of float64")
+    half = 0.5 * len(temperatures)
+    log_partition = sum(0.5 * (math.log(temperature) - math.log(theta)) for theta in temperatures)
+    log_partition -= math.log(symmetry_number)
+    if len(temperatures) == 3:
+        log_partition += 0.5 * math.log(math.pi)
+    thermal = BOLTZMANN_CONSTANT_KJ_MOL_K * temperature
+    if not (thermal > 0.0 and math.isfinite(thermal * log_partition)):
+        raise ValueError("the thermal quantities exceed the range of float64")
+    return RigidRotorThermal(
+        temperature_k=temperature,
+        symmetry_number=int(symmetry_number),
+        rotational_temperatures_k=temperatures,
+        log_partition_function=log_partition,
+        internal_energy_kj_mol=half * thermal,
+        helmholtz_energy_kj_mol=-thermal * log_partition,
+        entropy_kj_mol_k=BOLTZMANN_CONSTANT_KJ_MOL_K * (half + log_partition),
+        heat_capacity_kj_mol_k=BOLTZMANN_CONSTANT_KJ_MOL_K * half,
+    )
