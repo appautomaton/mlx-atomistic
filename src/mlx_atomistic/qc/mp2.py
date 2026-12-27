@@ -306,6 +306,20 @@ def _resolve_b_tensor(
     return selected, False
 
 
+def _require_hartree_fock_reference(rhf: object) -> None:
+    """Refuse a record that is not a converged RHF state with a finite energy."""
+
+    if not isinstance(rhf, RHFResult):
+        msg = f"rhf must be an RHFResult instance, got {type(rhf).__name__}"
+        raise ValueError(msg)
+    if not isinstance(rhf.converged, bool | np.bool_) or not rhf.converged:
+        msg = "RI-MP2 requires a converged RHFResult"
+        raise ValueError(msg)
+    if np.iscomplexobj(rhf.total_energy) or not np.isfinite(rhf.total_energy):
+        msg = f"rhf.total_energy must be finite and real, got {rhf.total_energy!r}"
+        raise ValueError(msg)
+
+
 def _run_rimp2_impl(
     rhf: RHFResult,
     integrals: RIIntegrals | None = None,
@@ -315,6 +329,7 @@ def _run_rimp2_impl(
     config: RIMP2Config | None = None,
     profile: dict[str, object] | None = None,
 ) -> RIMP2Result:
+    _require_hartree_fock_reference(rhf)
     cfg = RIMP2Config() if config is None else config
     host = None
     fp32_working_set: int | None = None
@@ -694,8 +709,10 @@ def run_rimp2(
             together with GEMM routing metadata.
 
     Raises:
-        ValueError: If frozen-core settings, integral shapes, electron counts,
-            orbital counts, or HOMO-LUMO energy denominators are invalid.
+        ValueError: If ``rhf`` is not a converged `RHFResult` with a finite
+            energy, or if frozen-core settings, integral shapes, electron
+            counts, orbital counts, or HOMO-LUMO energy denominators are
+            invalid. Kohn-Sham results are not a Hartree-Fock reference.
         RuntimeError: If ``backend="ozaki"`` or ``backend="mlx_fp32"`` is
             requested on an unsupported host.
     """
