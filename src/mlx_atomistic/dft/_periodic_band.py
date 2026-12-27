@@ -39,14 +39,21 @@ from mlx_atomistic.dft._periodic_models import (
 )
 from mlx_atomistic.dft._periodic_orthonormalization import _DAVIDSON_RANK_POLICY
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _has_upf_nlcc,
     _periodic_local_potential_grid,
     _periodic_nonlocal_operator,
+    _validate_periodic_upf_nlcc_execution,
 )
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.kpoints import BandPath, KPoint
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.periodic_upf import (
+    _build_frozen_nlcc_core_admitted,
+    _FrozenNLCCCore,
+    _nlcc_core_density_plan,
+)
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
@@ -126,6 +133,12 @@ def _validated_band_source(
     source: _PeriodicBandSource,
 ) -> _PeriodicBandSource:
     if source.system_fingerprint is None:
+        if _has_upf_nlcc(system.pseudopotentials):
+            msg = (
+                "periodic UPF NLCC band structure requires an exact "
+                "system_fingerprint on frozen density"
+            )
+            raise ValueError(msg)
         if not system.is_homogeneous:
             msg = "multi-element frozen density requires an exact system fingerprint"
             raise ValueError(msg)
@@ -199,6 +212,8 @@ class _PeriodicBandRequest:
     solver_config: PeriodicDavidsonConfig
     xc: ExchangeCorrelationFunctional
     observer: RuntimeObserver | None
+    has_nlcc: bool = False
+    retained_nlcc_core: _FrozenNLCCCore | None = None
 
 
 def _validated_band_request(
@@ -216,6 +231,25 @@ def _validated_band_request(
         if point.coordinate_system != "reduced":
             msg = "periodic band structure requires reduced-coordinate k-points"
             raise ValueError(msg)
+    xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
+    has_nlcc = _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=isinstance(source, PeriodicSCFResult) and bool(source.spin_channels),
+        smearing=(
+            isinstance(source, PeriodicSCFResult)
+            and source.smearing_width_hartree is not None
+        ),
+        xc_functional=xc,
+        xc_functional_name=(
+            source._xc_functional_name
+            if isinstance(source, PeriodicSCFResult)
+            else None
+        ),
+        point_group_symmetry_reduced=(
+            isinstance(source, PeriodicSCFResult)
+            and source.point_group_symmetry_reduced
+        ),
+    )
     normalized = _normalized_band_source(system, source)
     physical_electron_count = float(system.electron_count)
     occupied_bands = int(round(physical_electron_count / 2.0))
@@ -229,6 +263,19 @@ def _validated_band_request(
     if type(guard_bands) is not int or guard_bands < 0:
         msg = "guard_bands must be a nonnegative integer"
         raise ValueError(msg)
+    retained_core: _FrozenNLCCCore | None = None
+    if (
+        has_nlcc
+        and isinstance(source, PeriodicSCFResult)
+        and source._retained_nlcc_core is not None
+        and source._retained_nlcc_core.matches(
+            system.pseudopotentials,
+            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+            grid_shape=system.grid.shape,
+            positions=system.positions,
+        )
+    ):
+        retained_core = source._retained_nlcc_core
     return _PeriodicBandRequest(
         system=system,
         source=normalized,
@@ -238,8 +285,10 @@ def _validated_band_request(
         guard_bands=guard_bands,
         solved_bands=requested_bands + guard_bands,
         solver_config=PeriodicDavidsonConfig() if config is None else config,
-        xc=(ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional),
+        xc=xc,
         observer=observer,
+        has_nlcc=has_nlcc,
+        retained_nlcc_core=retained_core,
     )
 
 
@@ -292,11 +341,22 @@ class _PeriodicBandController:
                 reuse_source_by_index[point_index] = first
 
         grid = request.system.grid
+        nlcc_groups: list[tuple[object, list[int], np.ndarray]] | None = None
+        nlcc_bytes = 0
+        if request.has_nlcc:
+            if request.retained_nlcc_core is None:
+                nlcc_groups, nlcc_bytes = _nlcc_core_density_plan(
+                    request.system.pseudopotentials,
+                    request.system.positions,
+                    grid_size=grid.size,
+                )
+            nlcc_bytes += 4 * grid.size
         active = _active_plane_wave_bound(grid, request.source.cutoff_hartree)
         wave = (active,) * min(_BAND_WAVE_SIZE, len(unique_indices))
         retained_bytes = active * (56 + 8 * request.solved_bands) * len(unique_indices)
         workspace_bytes = (
             96 * grid.size
+            + nlcc_bytes
             + retained_bytes
             + _compact_davidson_bytes(
                 grid.size,
@@ -315,7 +375,9 @@ class _PeriodicBandController:
         )
         _admission.admit(additional_bytes=workspace_bytes)
         with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
-            reciprocal, effective_potential = self._build_effective_potential()
+            reciprocal, effective_potential = self._build_effective_potential(
+                nlcc_groups=nlcc_groups
+            )
             solved_by_index: dict[int, PeriodicBandPointResult] = {}
             warm_states: list[tuple[np.ndarray, _CompactLaneState]] = []
             for wave_start in range(0, len(unique_indices), _BAND_WAVE_SIZE):
@@ -346,7 +408,11 @@ class _PeriodicBandController:
                 points.append(result)
         return self._finalize(tuple(points), total_start=total_start)
 
-    def _build_effective_potential(self) -> tuple[ReciprocalGrid, mx.array]:
+    def _build_effective_potential(
+        self,
+        *,
+        nlcc_groups: list[tuple[object, list[int], np.ndarray]] | None = None,
+    ) -> tuple[ReciprocalGrid, mx.array]:
         start = perf_counter()
         request = self.request
         reciprocal = ReciprocalGrid.from_real_space(request.system.grid)
@@ -360,9 +426,23 @@ class _PeriodicBandController:
             request.system.pseudopotentials,
             gamma_basis,
             request.system.positions,
+            allow_nlcc=request.has_nlcc,
         )
         hartree = hartree_potential(request.source.density, request.system.grid)
-        xc_result = request.xc.evaluate(request.source.density, request.system.grid)
+        xc_density = request.source.density
+        if request.has_nlcc:
+            core = request.retained_nlcc_core
+            if core is None:
+                core = _build_frozen_nlcc_core_admitted(
+                    request.system.pseudopotentials,
+                    gamma_basis,
+                    request.system.positions,
+                    groups=nlcc_groups,
+                )
+            xc_density = (request.source.density + core.core_density_f32).astype(
+                mx.float32
+            )
+        xc_result = request.xc.evaluate(xc_density, request.system.grid)
         effective = mx.array(local_potential + hartree + xc_result.potential)
         finite = (
             mx.all(mx.isfinite(xc_result.energy_density))
@@ -445,6 +525,7 @@ class _PeriodicBandController:
                 basis,
                 request.system.positions,
                 cache=projector_cache,
+                allow_nlcc=request.has_nlcc,
             )
             operator = PeriodicKohnShamOperator._from_shared_potential(
                 basis,

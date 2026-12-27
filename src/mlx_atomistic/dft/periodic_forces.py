@@ -10,6 +10,7 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import _CompactLaneState
 from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_models import (
@@ -21,9 +22,18 @@ from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_local_forces,
     _periodic_nonlocal_operator,
     _periodic_pseudopotential_format,
+    _validate_periodic_upf_nlcc_execution,
 )
+from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_forces
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.periodic_upf import (
+    _build_frozen_nlcc_core_admitted,
+    _nlcc_workspace_bytes,
+    _periodic_upf_nlcc_forces_impl,
+    _upf_core_species_groups,
+    _validated_upf_nlcc_ions,
+)
 from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _FORCE_KPOINT_MATERIALIZATION_BATCH_SIZE = 8
@@ -40,6 +50,8 @@ class PeriodicForceResult:
         ion_ewald: Periodic ion-ion Ewald contribution.
         timings: Wall-clock phase timings in milliseconds.
         provenance: Method and stationarity metadata.
+        nlcc: Optional UPF nonlinear core correction contribution in
+            Hartree/bohr, or ``None`` when no ion carries NLCC.
     """
 
     forces: mx.array
@@ -48,6 +60,7 @@ class PeriodicForceResult:
     ion_ewald: mx.array
     timings: dict[str, float]
     provenance: dict[str, str]
+    nlcc: mx.array | None = None
 
     @property
     def max_force(self) -> float:
@@ -70,15 +83,18 @@ class PeriodicForceResult:
             "pseudopotential_format",
             "gth",
         )
+        force_by_term: dict[str, object] = {
+            f"local_{pseudopotential_format}": np.asarray(self.local).tolist(),
+            f"nonlocal_{pseudopotential_format}": np.asarray(
+                self.nonlocal_force
+            ).tolist(),
+            "ion_ewald": np.asarray(self.ion_ewald).tolist(),
+        }
+        if self.nlcc is not None:
+            force_by_term["nlcc_upf"] = np.asarray(self.nlcc).tolist()
         return {
             "forces_hartree_per_bohr": np.asarray(self.forces).tolist(),
-            "force_by_term_hartree_per_bohr": {
-                f"local_{pseudopotential_format}": np.asarray(self.local).tolist(),
-                f"nonlocal_{pseudopotential_format}": np.asarray(
-                    self.nonlocal_force
-                ).tolist(),
-                "ion_ewald": np.asarray(self.ion_ewald).tolist(),
-            },
+            "force_by_term_hartree_per_bohr": force_by_term,
             "max_force_hartree_per_bohr": self.max_force,
             "net_force_hartree_per_bohr": list(self.net_force),
             "timings_ms": dict(self.timings),
@@ -156,6 +172,7 @@ def _periodic_nonlocal_forces(
     *,
     projector_cache: _ProjectorCache,
     retained_operators: Mapping[tuple[str, str], object] | None = None,
+    allow_nlcc: bool = False,
 ) -> mx.array:
     force = mx.zeros((system.ion_count, 3), dtype=mx.float32)
     for point_index, point in enumerate(owned, start=1):
@@ -180,6 +197,14 @@ def _periodic_nonlocal_forces(
                 candidate
                 if candidate.basis is point.basis
                 else candidate._rebind_identical_basis(point.basis)
+            )
+        elif allow_nlcc:
+            operator = _periodic_nonlocal_operator(
+                system.pseudopotentials,
+                point.basis,
+                system.positions,
+                cache=projector_cache,
+                allow_nlcc=True,
             )
         else:
             operator = _periodic_nonlocal_operator(
@@ -212,6 +237,7 @@ def _validated_force_sum(
     local: mx.array,
     nonlocal_force: mx.array,
     ion_ewald: np.ndarray | mx.array,
+    nlcc: np.ndarray | mx.array | None = None,
 ) -> mx.array:
     """Accumulate opposing force terms in float64 before float32 output."""
 
@@ -219,12 +245,22 @@ def _validated_force_sum(
     nonlocal_f64 = np.asarray(nonlocal_force, dtype=np.float64)
     ewald_f64 = np.asarray(ion_ewald, dtype=np.float64)
     ewald_f32 = ewald_f64.astype(np.float32)
-    forces_f32 = (local_f64 + nonlocal_f64 + ewald_f64).astype(np.float32)
+    total_f64 = local_f64 + nonlocal_f64 + ewald_f64
+    nlcc_valid = True
+    if nlcc is not None:
+        nlcc_f64 = np.asarray(nlcc, dtype=np.float64)
+        nlcc_f32 = nlcc_f64.astype(np.float32)
+        nlcc_valid = bool(
+            np.all(np.isfinite(nlcc_f64)) and np.all(np.isfinite(nlcc_f32))
+        )
+        total_f64 = total_f64 + nlcc_f64
+    forces_f32 = total_f64.astype(np.float32)
     if (
         not np.all(np.isfinite(local_f64))
         or not np.all(np.isfinite(nonlocal_f64))
         or not np.all(np.isfinite(ewald_f64))
         or not np.all(np.isfinite(ewald_f32))
+        or not nlcc_valid
         or not np.all(np.isfinite(forces_f32))
     ):
         msg = "periodic force evaluation produced a non-finite value"
@@ -244,7 +280,9 @@ def periodic_scf_forces(
 
     The local and nonlocal electron-ion terms use analytic derivatives of the
     pseudopotential phase factors. The ion-ion term uses the analytic Ewald
-    derivative.
+    derivative. Scalar norm-conserving UPF systems with nonlinear core
+    correction also include the analytic core-density exchange-correlation
+    force on CPU for spin-unpolarized fixed-occupation production PBE states.
     There is no ionic Pulay term because the fixed-cell plane-wave basis does
     not depend on ion positions. Finite-temperature results use their resolved
     occupations, yielding the stationary electronic free-energy force.
@@ -270,7 +308,54 @@ def periodic_scf_forces(
     if not isinstance(result, PeriodicSCFResult):
         msg = "result must be PeriodicSCFResult"
         raise TypeError(msg)
+    has_nlcc = _validate_periodic_upf_nlcc_execution(
+        system.pseudopotentials,
+        spin=bool(result.spin_channels),
+        smearing=result.smearing_width_hartree,
+        xc_functional_name=result._xc_functional_name,
+        require_xc_functional_name=True,
+        point_group_symmetry_reduced=result.point_group_symmetry_reduced,
+    )
     density, owned = _validated_periodic_force_state(system, result)
+    nlcc_centers: np.ndarray | None = None
+    nlcc_groups: list[tuple[object, list[int], np.ndarray]] = []
+    nlcc_core = None
+    if has_nlcc:
+        nlcc_centers, per_ion, core_grids = _validated_upf_nlcc_ions(
+            system.pseudopotentials,
+            system.positions,
+        )
+        nlcc_groups = _upf_core_species_groups(per_ion, core_grids, nlcc_centers)
+        retained_core = result._retained_nlcc_core
+        if retained_core is not None and retained_core.matches(
+            system.pseudopotentials,
+            cell_matrix=np.asarray(system.grid.cell.matrix, dtype=np.float64),
+            grid_shape=system.grid.shape,
+            positions=system.positions,
+        ):
+            nlcc_core = retained_core
+        grid_size = int(system.grid.size)
+        forces_bytes = _nlcc_workspace_bytes(
+            n_grid=grid_size,
+            groups=nlcc_groups,
+            mode="forces",
+            spin_polarized=False,
+        )
+        core_bytes = (
+            _nlcc_workspace_bytes(
+                n_grid=grid_size,
+                groups=nlcc_groups,
+                mode="density",
+            )
+            + 12 * grid_size
+            if nlcc_core is None
+            else 0
+        )
+        xc_bytes = 112 * grid_size
+        _admission.ensure_workspace(
+            max(forces_bytes, xc_bytes, core_bytes)
+            + (12 * grid_size if nlcc_core is None else 0)
+        )
     timings = {
         "local": 0.0,
         "nonlocal": 0.0,
@@ -279,7 +364,8 @@ def periodic_scf_forces(
     }
     total_start = perf_counter()
     pseudopotential_format = _periodic_pseudopotential_format(
-        system.pseudopotentials
+        system.pseudopotentials,
+        allow_nlcc=has_nlcc,
     ).value
     retained_cache = result._retained_projector_cache
     retained_operators = result._retained_nonlocal_operators
@@ -289,12 +375,21 @@ def periodic_scf_forces(
     )
     with _bounded_dft_allocator(), cache_context as projector_cache:
         phase_start = perf_counter()
-        local = _periodic_local_forces(
-            density,
-            system.pseudopotentials,
-            owned[0].basis,
-            system.positions,
-        )
+        if has_nlcc:
+            local = _periodic_local_forces(
+                density,
+                system.pseudopotentials,
+                owned[0].basis,
+                system.positions,
+                allow_nlcc=True,
+            )
+        else:
+            local = _periodic_local_forces(
+                density,
+                system.pseudopotentials,
+                owned[0].basis,
+                system.positions,
+            )
         timings["local"] = (perf_counter() - phase_start) * 1000.0
 
         phase_start = perf_counter()
@@ -303,6 +398,7 @@ def periodic_scf_forces(
             owned,
             projector_cache=projector_cache,
             retained_operators=retained_operators if use_retained else None,
+            allow_nlcc=has_nlcc,
         )
         timings["nonlocal"] = (perf_counter() - phase_start) * 1000.0
 
@@ -321,24 +417,62 @@ def periodic_scf_forces(
     mx.eval(ion_ewald)
     timings["ion_ewald"] = (perf_counter() - phase_start) * 1000.0
 
-    forces = _validated_force_sum(local, nonlocal_force, ion_ewald_f64)
+    nlcc: mx.array | None = None
+    nlcc_f64: np.ndarray | None = None
+    if has_nlcc:
+        phase_start = perf_counter()
+        if nlcc_core is None:
+            nlcc_core = _build_frozen_nlcc_core_admitted(
+                system.pseudopotentials,
+                owned[0].basis,
+                system.positions,
+                groups=nlcc_groups,
+            )
+        total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
+        xc_result = ProductionPBEExchangeCorrelation().evaluate(
+            total_density,
+            system.grid,
+        )
+        xc_finite = mx.all(mx.isfinite(xc_result.potential))
+        mx.eval(xc_result.potential, xc_finite)
+        if not bool(xc_finite):
+            msg = "periodic NLCC force XC potential is non-finite"
+            raise ValueError(msg)
+        vxc_f64 = np.asarray(xc_result.potential, dtype=np.float64)
+        nlcc_f64 = _periodic_upf_nlcc_forces_impl(
+            vxc_f64,
+            nlcc_groups,
+            ion_count=int(nlcc_centers.shape[0]) if nlcc_centers is not None else system.ion_count,
+            basis=owned[0].basis,
+        )
+        nlcc = mx.array(nlcc_f64.astype(np.float32), dtype=mx.float32)
+        mx.eval(nlcc)
+        timings["nlcc"] = (perf_counter() - phase_start) * 1000.0
+
+    forces = _validated_force_sum(local, nonlocal_force, ion_ewald_f64, nlcc_f64)
     timings["total"] = (perf_counter() - total_start) * 1000.0
+    provenance = {
+        "pseudopotential_format": pseudopotential_format,
+        f"local_{pseudopotential_format}": (
+            "analytic_reciprocal_density_phase_derivative"
+        ),
+        f"nonlocal_{pseudopotential_format}": (
+            "analytic_projector_phase_derivative"
+        ),
+        "ion_ewald": "analytic_ewald_derivative",
+        "pulay": "zero_for_fixed_cell_plane_wave_basis",
+        "stationarity": "converged_scf_required",
+    }
+    if has_nlcc:
+        provenance["nlcc_upf"] = "analytic_xc_potential_core_phase_derivative"
+        provenance["nlcc_xc_functional"] = ProductionPBEExchangeCorrelation.name
+        provenance["nlcc_device"] = "cpu"
     return PeriodicForceResult(
         forces=forces,
         local=local,
         nonlocal_force=nonlocal_force,
         ion_ewald=ion_ewald,
         timings=timings,
-        provenance={
-            "pseudopotential_format": pseudopotential_format,
-            f"local_{pseudopotential_format}": (
-                "analytic_reciprocal_density_phase_derivative"
-            ),
-            f"nonlocal_{pseudopotential_format}": (
-                "analytic_projector_phase_derivative"
-            ),
-            "ion_ewald": "analytic_ewald_derivative",
-            "pulay": "zero_for_fixed_cell_plane_wave_basis",
-            "stationarity": "converged_scf_required",
-        },
+        provenance=provenance,
+        nlcc=nlcc,
     )

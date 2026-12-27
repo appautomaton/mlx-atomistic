@@ -95,7 +95,12 @@ def run_periodic_scf(
     """Run weighted self-consistent periodic plane-wave DFT.
 
     Args:
-        system: Periodic GTH system.
+        system: Periodic GTH or scalar norm-conserving UPF system. Scalar
+            norm-conserving UPF inputs with nonlinear core correction are
+            supported on CPU for spin-unpolarized fixed-occupation
+            `ProductionPBEExchangeCorrelation` calculations without
+            point-group-reduced k-point meshes, pause continuation, or
+            durable checkpoints.
         cutoff_hartree: Kinetic cutoff in Hartree.
         kpoint_mesh: Weighted reduced-coordinate k-point mesh.
         n_bands: Number of computed bands. Fixed occupations default to half
@@ -266,7 +271,10 @@ def run_periodic_band_structure(
     from ``source`` and reused unchanged at every path point.
 
     Args:
-        system: Periodic GTH system matching the source SCF calculation.
+        system: Periodic GTH or scalar norm-conserving UPF system matching the
+            source SCF calculation. Scalar UPF inputs with nonlinear core
+            correction require CPU execution, `ProductionPBEExchangeCorrelation`,
+            and an exact `system_fingerprint` on `PeriodicFrozenDensity`.
         source: Converged periodic SCF result or validated portable density.
         band_path: Explicit reduced-coordinate k-point path.
         n_bands: Lowest bands to return. Defaults to occupied bands plus eight.

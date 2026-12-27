@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import mlx.core as mx
 
+from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.periodic_gth import (
     PeriodicGTHNonlocalOperator,
     _ProjectorCache,
@@ -30,8 +31,25 @@ _PERIODIC_NONLOCAL_TYPES = (
 )
 
 
+def _has_upf_nlcc(
+    pseudopotentials: Sequence[PseudopotentialData],
+) -> bool:
+    """Return whether any ion declares or carries UPF nonlinear core correction."""
+
+    return any(
+        pseudopotential.format == PseudopotentialFormat.UPF
+        and (
+            (pseudopotential.metadata or {}).get("core_correction") is True
+            or pseudopotential.core_charge_grid is not None
+        )
+        for pseudopotential in pseudopotentials
+    )
+
+
 def _periodic_pseudopotential_format(
     pseudopotentials: Sequence[PseudopotentialData],
+    *,
+    allow_nlcc: bool = False,
 ) -> PseudopotentialFormat:
     """Return the single executable format assigned to a periodic system."""
 
@@ -41,15 +59,105 @@ def _periodic_pseudopotential_format(
             "periodic execution requires one pseudopotential format per system"
         )
     format_value = next(iter(formats))
-    if format_value == PseudopotentialFormat.UPF and any(
-        not pseudopotential.periodic_upf_compatible
-        for pseudopotential in pseudopotentials
+    if format_value == PseudopotentialFormat.UPF:
+        if allow_nlcc:
+            if any(
+                not (
+                    pseudopotential.periodic_upf_compatible
+                    or pseudopotential.periodic_upf_nlcc_compatible
+                )
+                for pseudopotential in pseudopotentials
+            ):
+                raise ValueError(
+                    "periodic UPF execution requires scalar norm-conserving input "
+                    "without augmentation or SOC and a matching PP_NLCC grid when "
+                    "core_correction is enabled"
+                )
+            if (
+                _has_upf_nlcc(pseudopotentials)
+                and mx.default_device().type != mx.DeviceType.cpu
+            ):
+                raise ValueError(
+                    "periodic UPF nonlinear core correction currently supports "
+                    "CPU execution only"
+                )
+        elif any(
+            not pseudopotential.periodic_upf_compatible
+            for pseudopotential in pseudopotentials
+        ):
+            raise ValueError(
+                "periodic UPF execution requires scalar norm-conserving input "
+                "without augmentation, SOC, or nonlinear core correction"
+            )
+    return format_value
+
+
+def _validate_periodic_upf_nlcc_execution(
+    pseudopotentials: Sequence[PseudopotentialData],
+    *,
+    spin: object = None,
+    smearing: object = None,
+    xc_functional: object = None,
+    xc_functional_name: str | None = None,
+    require_xc_functional_name: bool = False,
+    hpsi_precision: str = "standard",
+    point_group_symmetry_reduced: bool = False,
+) -> bool:
+    """Validate the supported CPU scalar norm-conserving UPF NLCC route.
+
+    Returns ``True`` when at least one ion uses a verified UPF nonlinear core
+    correction and every route constraint holds, and ``False`` for non-NLCC
+    systems after validating their format. Raises ``ValueError`` before large
+    allocations whenever an NLCC system requests an unsupported route.
+    """
+
+    if not _has_upf_nlcc(pseudopotentials):
+        _periodic_pseudopotential_format(pseudopotentials, allow_nlcc=False)
+        return False
+    _periodic_pseudopotential_format(pseudopotentials, allow_nlcc=True)
+    if mx.default_device().type != mx.DeviceType.cpu:
+        raise ValueError(
+            "periodic UPF nonlinear core correction currently supports CPU execution only"
+        )
+    if spin is not None and spin is not False:
+        raise ValueError(
+            "periodic UPF nonlinear core correction currently supports "
+            "spin-unpolarized calculations only"
+        )
+    if smearing is not None and smearing is not False:
+        raise ValueError(
+            "periodic UPF nonlinear core correction currently supports "
+            "fixed occupations only"
+        )
+    if hpsi_precision != "standard":
+        raise ValueError(
+            "periodic UPF nonlinear core correction requires standard CPU Hpsi precision"
+        )
+    if point_group_symmetry_reduced:
+        raise ValueError(
+            "periodic UPF nonlinear core correction does not support "
+            "point-group-reduced k-point meshes"
+        )
+    if (
+        xc_functional is not None
+        and type(xc_functional) is not ProductionPBEExchangeCorrelation
     ):
         raise ValueError(
-            "periodic UPF execution requires scalar norm-conserving input "
-            "without augmentation, SOC, or nonlinear core correction"
+            "periodic UPF nonlinear core correction currently supports "
+            "ProductionPBEExchangeCorrelation only"
         )
-    return format_value
+    if (
+        (require_xc_functional_name and xc_functional_name is None)
+        or (
+            xc_functional_name is not None
+            and xc_functional_name != ProductionPBEExchangeCorrelation.name
+        )
+    ):
+        raise ValueError(
+            "periodic UPF nonlinear core correction currently supports "
+            "ProductionPBEExchangeCorrelation only"
+        )
+    return True
 
 
 def _periodic_nonlocal_operator(
@@ -58,10 +166,14 @@ def _periodic_nonlocal_operator(
     positions: Sequence[Sequence[float]],
     *,
     cache: _ProjectorCache,
+    allow_nlcc: bool = False,
 ) -> _PeriodicNonlocalOperator:
     """Build the format-specific compact nonlocal operator."""
 
-    format_value = _periodic_pseudopotential_format(pseudopotentials)
+    format_value = _periodic_pseudopotential_format(
+        pseudopotentials,
+        allow_nlcc=allow_nlcc,
+    )
     operator_type = (
         PeriodicGTHNonlocalOperator
         if format_value == PseudopotentialFormat.GTH
@@ -74,10 +186,15 @@ def _periodic_local_potential_grid(
     pseudopotentials: Sequence[PseudopotentialData],
     basis: PlaneWaveBasis,
     positions: Sequence[Sequence[float]],
+    *,
+    allow_nlcc: bool = False,
 ) -> mx.array:
     """Build the format-specific periodic local potential."""
 
-    format_value = _periodic_pseudopotential_format(pseudopotentials)
+    format_value = _periodic_pseudopotential_format(
+        pseudopotentials,
+        allow_nlcc=allow_nlcc,
+    )
     if format_value == PseudopotentialFormat.GTH:
         return gth_local_potential_grid(pseudopotentials, basis, positions)
     return upf_local_potential_grid(pseudopotentials, basis, positions)
@@ -88,10 +205,15 @@ def _periodic_local_forces(
     pseudopotentials: Sequence[PseudopotentialData],
     basis: PlaneWaveBasis,
     positions: Sequence[Sequence[float]],
+    *,
+    allow_nlcc: bool = False,
 ) -> mx.array:
     """Evaluate the format-specific analytic local ionic forces."""
 
-    format_value = _periodic_pseudopotential_format(pseudopotentials)
+    format_value = _periodic_pseudopotential_format(
+        pseudopotentials,
+        allow_nlcc=allow_nlcc,
+    )
     if format_value == PseudopotentialFormat.GTH:
         return periodic_gth_local_forces(
             density,

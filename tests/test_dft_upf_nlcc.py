@@ -188,20 +188,24 @@ def test_upf_nlcc_parsing_metadata_and_strict_boundaries(tmp_path: Path):
     assert pseudo.metadata is not None
     assert pseudo.metadata["core_correction"] is True
     assert pseudo.periodic_upf_nlcc_compatible is True
-    # Production periodic_upf_compatible must stay strictly closed for NLCC UPFs.
+    # Production periodic_upf_compatible stays strictly closed for non-NLCC-only boundaries.
     assert pseudo.periodic_upf_compatible is False
 
     cell = np.diag([8.0, 8.0, 8.0])
     basis = _make_basis(cell, shape=(10, 10, 10))
     system = PeriodicDFTSystem(cell, (10, 10, 10), [[0.0, 0.0, 0.0]], pseudo, electron_count=8)
-    with pytest.raises(ValueError, match="nonlinear core correction"):
+    # Nonlocal operator accepts scalar norm-conserving NLCC UPFs on CPU.
+    with mx.stream(mx.cpu):
+        op = PeriodicUPFNonlocalOperator(pseudo, basis, [[0.0, 0.0, 0.0]])
+        op.close()
+    # Unsupported routes (non-ProductionPBE XC) and checkpoint contracts remain closed.
+    with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
         run_periodic_scf(
             system,
             cutoff_hartree=6.0,
             kpoint_mesh=GammaCenteredGrid((1, 1, 1)),
+            xc_functional=LDAExchangeCorrelation(),
         )
-    with pytest.raises(ValueError, match="scalar norm-conserving"):
-        PeriodicUPFNonlocalOperator(pseudo, basis, [[0.0, 0.0, 0.0]])
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
         periodic_scf_calculation_contract(
             system,
