@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -1511,3 +1512,305 @@ def test_review_blocker_regressions_multichain_unwrap_containers_and_triclinic_a
     valid_7 = np.vstack([ref_coords[:3], ref_coords[7:9], np.zeros((2, 3))])
     acc_atomic.observe_frame(valid_7)
     assert acc_atomic.n_frames == 1
+
+
+def test_blind_candidate_metadata_immutability_and_anti_leak_hardening():
+    """Blind metadata must freeze bytearray and reject object arrays and arbitrary objects."""
+
+    coords = np.zeros((2, 3), dtype=np.float64)
+
+    # bytearray is copied into immutable bytes so post-init mutation has no effect.
+    raw_bytes = bytearray(b"pose-tag")
+    cand = BlindPoseCandidate(
+        "bytes_cand",
+        coords,
+        metadata={
+            "blob": raw_bytes,
+            "np_i": np.int64(7),
+            "np_f": np.float64(2.5),
+            "np_b": np.bool_(True),
+            "np_s": np.str_("ok"),
+            "empty": None,
+        },
+    )
+    raw_bytes[:] = b"MUTATED!"
+    assert type(cand.metadata["blob"]) is bytes
+    assert cand.metadata["blob"] == b"pose-tag"
+    assert cand.metadata["np_i"] == 7
+    assert cand.metadata["np_f"] == pytest.approx(2.5)
+    assert cand.metadata["np_b"] == np.bool_(True)
+    assert cand.metadata["np_s"] == "ok"
+    assert cand.metadata["empty"] is None
+
+    # Object-dtype and void/structured NumPy arrays and scalars must be rejected.
+    obj_arr = np.array([{"native": True}], dtype=object)
+    struct_obj_arr = np.array(
+        [(1, {"reference": coords})],
+        dtype=[("id", "i4"), ("payload", "O")],
+    )
+    struct_void_arr = np.array([(1.0,)], dtype=[("native", "f8")])
+
+    class _DuckMapping:
+        def __getitem__(self, key: str):
+            return key
+
+        def keys(self):
+            return ["native"]
+
+    class _SneakyStr(str):
+        pass
+
+    class _CustomObj:
+        def __init__(self, hidden):
+            self.hidden = hidden
+
+    rejected_values = [
+        obj_arr,
+        struct_obj_arr,
+        struct_obj_arr[0],
+        struct_void_arr,
+        struct_void_arr[0],
+        SimpleNamespace(native=True),
+        _CustomObj(coords),
+        _DuckMapping(),
+        lambda: coords,
+        memoryview(bytearray(b"abc")),
+        _SneakyStr("clean"),
+    ]
+    for bad_val in rejected_values:
+        with pytest.raises(TypeError):
+            BlindPoseCandidate("bad_val", coords, metadata={"payload": bad_val})
+        with pytest.raises(TypeError):
+            BlindPoseCandidate("bad_nested", coords, metadata={"wrap": [bad_val]})
+
+
+def test_blind_metadata_allows_benign_substring_keys_and_blocks_native_tokens():
+    """Whole-token matching must accept alternative* keys while rejecting native tokens."""
+
+    coords = np.zeros((2, 3), dtype=np.float64)
+    benign = {
+        "alternative": True,
+        "alternative_conformer": 2,
+        "alternativeConformer": "rotamer_b",
+        "alternative2": 1.0,
+        "combinative_score": -3.2,
+        "refined": True,
+    }
+    cand = BlindPoseCandidate("benign_meta", coords, metadata=benign)
+    assert cand.metadata["alternative"] is True
+    assert cand.metadata["alternative_conformer"] == 2
+    assert cand.metadata["alternativeConformer"] == "rotamer_b"
+
+    for bad_key in (
+        "native",
+        "native_pose",
+        "is_native",
+        "nativePose",
+        "isNative",
+        "native2",
+        "RMSDValue",
+        "refcoords",
+        "truepose",
+    ):
+        with pytest.raises(ValueError, match="forbidden reference-leak metadata key"):
+            BlindPoseCandidate("bad_key", coords, metadata={bad_key: 1})
+
+
+def test_array_bearing_dataclasses_support_safe_equality():
+    """Array-bearing public dataclasses must compare cleanly with == and !=."""
+
+    fix = _make_pocket_fixture()
+    rec = fix["receptor_coords"]
+    lig = fix["ligand_coords"]
+    meta_a = {
+        "weights": np.array([1.0, 2.0], dtype=np.float64),
+        "nested": {"arr": np.array([3, 4], dtype=np.int64)},
+        "pair": (np.array([5.0], dtype=np.float64), "ok"),
+    }
+    meta_b = {
+        "weights": np.array([1.0, 2.0], dtype=np.float64),
+        "nested": {"arr": np.array([3, 4], dtype=np.int64)},
+        "pair": (np.array([5.0], dtype=np.float64), "ok"),
+    }
+    meta_diff = {
+        "weights": np.array([1.0, 9.0], dtype=np.float64),
+        "nested": {"arr": np.array([3, 4], dtype=np.int64)},
+        "pair": (np.array([5.0], dtype=np.float64), "ok"),
+    }
+
+    cand1 = BlindPoseCandidate("c1", lig, receptor_coordinates=rec, metadata=meta_a)
+    cand2 = BlindPoseCandidate("c1", lig.copy(), receptor_coordinates=rec.copy(), metadata=meta_b)
+    cand_diff_meta = BlindPoseCandidate(
+        "c1", lig.copy(), receptor_coordinates=rec.copy(), metadata=meta_diff
+    )
+    cand_diff_coords = BlindPoseCandidate("c1", lig + 0.5, receptor_coordinates=rec)
+    assert cand1 == cand2
+    assert cand1 != cand_diff_meta
+    assert cand1 != cand_diff_coords
+    assert (cand1 == "other") is False
+
+    anchors = np.array([0, 2, 4, 6], dtype=np.int64)
+    panel1 = BlindPosePanel(
+        receptor_coordinates=rec,
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        candidates=(cand1,),
+        handed_centers=fix["handed_centers"],
+        receptor_anchor_indices=anchors,
+    )
+    panel2 = BlindPosePanel(
+        receptor_coordinates=rec.copy(),
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        candidates=(cand2,),
+        handed_centers=fix["handed_centers"],
+        receptor_anchor_indices=anchors.copy(),
+    )
+    panel_diff = BlindPosePanel(
+        receptor_coordinates=rec + 0.1,
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        candidates=(cand2,),
+        handed_centers=fix["handed_centers"],
+        receptor_anchor_indices=anchors.copy(),
+    )
+    assert panel1 == panel2
+    assert panel1 != panel_diff
+    assert (panel1 == "other") is False
+
+    ctx1 = BlindScoringContext(
+        receptor_coordinates=rec,
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        handed_centers=fix["handed_centers"],
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    ctx2 = BlindScoringContext(
+        receptor_coordinates=rec.copy(),
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        handed_centers=fix["handed_centers"],
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    ctx_diff = BlindScoringContext(
+        receptor_coordinates=rec + 1.0,
+        receptor_residue_keys=fix["residue_keys"],
+        receptor_elements=fix["receptor_elements"],
+        ligand_elements=fix["ligand_elements"],
+        handed_centers=fix["handed_centers"],
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    assert ctx1 == ctx2
+    assert ctx1 != ctx_diff
+    assert (ctx1 == "other") is False
+
+    report1 = score_blind_pose_panel(panel1, contact_cutoff=4.0, clash_cutoff=1.5)
+    view1 = evaluate_pose_decision_view(
+        panel1,
+        reference_receptor_coordinates=rec,
+        reference_ligand_coordinates=lig,
+        screening_report=report1,
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    view2 = evaluate_pose_decision_view(
+        panel2,
+        reference_receptor_coordinates=rec.copy(),
+        reference_ligand_coordinates=lig.copy(),
+        screening_report=report1,
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    view_shifted = evaluate_pose_decision_view(
+        panel2,
+        reference_receptor_coordinates=rec.copy(),
+        reference_ligand_coordinates=lig + 0.5,
+        screening_report=report1,
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    assert view1.entries[0] == view2.entries[0]
+    assert view1.entries[0] != view_shifted.entries[0]
+    assert (view1.entries[0] == "other") is False
+    assert view1 == view2
+    assert view1 != view_shifted
+    assert (view1 == "other") is False
+
+    combined = np.vstack([rec, lig])
+    n_rec = rec.shape[0]
+    n_lig = lig.shape[0]
+    acc1 = OnlineContactAccumulator(
+        ligand_indices=list(range(n_rec, n_rec + n_lig)),
+        receptor_indices=list(range(n_rec)),
+        receptor_residue_keys=fix["residue_keys"],
+        window_size=2,
+    )
+    acc2 = OnlineContactAccumulator(
+        ligand_indices=list(range(n_rec, n_rec + n_lig)),
+        receptor_indices=list(range(n_rec)),
+        receptor_residue_keys=fix["residue_keys"],
+        window_size=2,
+    )
+    acc1.observe_frame(combined)
+    acc2.observe_frame(combined.copy())
+    sum1 = acc1.summary()
+    sum2 = acc2.summary()
+    assert sum1 == sum2
+    acc2.observe_frame(combined + 0.5)
+    assert sum1 != acc2.summary()
+    assert (sum1 == "other") is False
+
+
+def test_online_accumulator_admits_relative_pose_workspace_upfront(monkeypatch):
+    """Upfront admission must include measure_relative_pose workspace when anchors are given."""
+
+    from mlx_atomistic import _admission
+
+    fix = _make_pocket_fixture()
+    rec = fix["receptor_coords"]
+    lig = fix["ligand_coords"]
+    n_rec = rec.shape[0]
+    n_lig = lig.shape[0]
+    anchor_indices = [0, 2, 4, 6]
+    n_anchors = len(anchor_indices)
+    handed = fix["handed_centers"]
+    n_centers = len(handed)
+
+    admit_calls: list[int] = []
+    real_admit = _admission.admit
+
+    def spy_admit(planned_bytes: int = 0, *, additional_bytes: int = 0, **kwargs):
+        admit_calls.append(int(additional_bytes))
+        return real_admit(planned_bytes, additional_bytes=additional_bytes, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", spy_admit)
+
+    OnlineContactAccumulator(
+        ligand_indices=list(range(n_rec, n_rec + n_lig)),
+        receptor_indices=list(range(n_rec)),
+        receptor_residue_keys=fix["residue_keys"],
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    OnlineContactAccumulator(
+        ligand_indices=list(range(n_rec, n_rec + n_lig)),
+        receptor_indices=list(range(n_rec)),
+        receptor_residue_keys=fix["residue_keys"],
+        anchor_indices=anchor_indices,
+        reference_anchors=rec[anchor_indices],
+        reference_ligand=lig,
+        handed_centers=handed,
+        contact_cutoff=4.0,
+        clash_cutoff=1.5,
+    )
+    assert len(admit_calls) == 2
+    expected_pose_bytes = 8 * (30 * n_anchors + 24 * n_lig + 64 * n_centers)
+    assert admit_calls[1] - admit_calls[0] == expected_pose_bytes

@@ -857,3 +857,109 @@ def test_bundled_4dw1_trimer_assembly_and_atp_interface_contacts():
         ("LEU", 217),
         ("ILE", 232),
     }
+
+
+def test_remark_350_semicolon_chain_lists_and_prose_biomt_word():
+    """Semicolon chain delimiters expand all chains and bare BIOMT prose is ignored."""
+
+    identity_rows = (
+        "REMARK 350   BIOMT1   1  1.000000  0.000000  0.000000        0.00000",
+        "REMARK 350   BIOMT2   1  0.000000  1.000000  0.000000        0.00000",
+        "REMARK 350   BIOMT3   1  0.000000  0.000000  1.000000        0.00000",
+    )
+    atoms_text = "\n".join(
+        [
+            _pdb_atom_line(serial=1, chain="A", resnum=1, x=1.0, y=0.0, z=0.0),
+            _pdb_atom_line(serial=2, chain="B", resnum=2, x=2.0, y=0.0, z=0.0),
+        ]
+    )
+
+    for chain_expr in ("A; B", "A;B", "A, B;"):
+        pdb_text = "\n".join(
+            [
+                "REMARK 350 BIOMOLECULE: 1",
+                "REMARK 350 BIOMT MATRICES COMPUTED BY PISA",
+                f"REMARK 350 APPLY THE FOLLOWING TO CHAINS: {chain_expr}",
+                *identity_rows,
+                atoms_text,
+                "END",
+            ]
+        )
+        specs = parse_remark_350(pdb_text)
+        assert len(specs) == 1
+        assert specs[0].operators[0].chains == ("A", "B")
+        assembly = expand_biological_assembly_from_text(pdb_text)
+        assert [atom.chain_id for atom in assembly.atoms] == ["A", "B"]
+
+    for bad_expr in ("A;;B", "A, B;;", "A, B,,", "A B", ";"):
+        bad_pdb = "\n".join(
+            [
+                "REMARK 350 BIOMOLECULE: 1",
+                f"REMARK 350 APPLY THE FOLLOWING TO CHAINS: {bad_expr}",
+                *identity_rows,
+                atoms_text,
+            ]
+        )
+        with pytest.raises(ValueError):
+            parse_remark_350(bad_pdb)
+
+    for bad_tag in ("BIOMT4", "BIOMT0"):
+        bad_tag_pdb = "\n".join(
+            [
+                "REMARK 350 BIOMOLECULE: 1",
+                "REMARK 350 APPLY THE FOLLOWING TO CHAINS: A",
+                f"REMARK 350   {bad_tag}   1  1.000000  0.000000  0.000000        0.00000",
+                *identity_rows,
+            ]
+        )
+        with pytest.raises(ValueError, match="unrecognized BIOMT tag"):
+            parse_remark_350(bad_tag_pdb)
+
+
+def test_biological_assembly_coerces_mutable_lists_to_tuples():
+    """Caller-supplied mutable lists must be copied to tuples on BiologicalAssembly."""
+
+    op = BiomtOperator(1, ("A",), np.eye(3), np.zeros(3))
+    atom = AssemblyAtom(
+        operator_index=1,
+        serial=1,
+        record_type="ATOM",
+        atom_name="CA",
+        altloc="",
+        residue_name="ALA",
+        chain_id="A",
+        residue_number=1,
+        insertion_code="",
+        element="C",
+        is_hydrogen=False,
+    )
+    ops_list = [op]
+    atoms_list = [atom]
+    keys_list = [atom.residue_key]
+    coords = np.array([[1.0, 2.0, 3.0]], dtype=np.float64)
+
+    assembly = BiologicalAssembly(
+        biomolecule_id="1",
+        operators=ops_list,  # type: ignore[arg-type]
+        atoms=atoms_list,  # type: ignore[arg-type]
+        coordinates=coords,
+        residue_keys=keys_list,  # type: ignore[arg-type]
+    )
+    ops_list.clear()
+    atoms_list.clear()
+    keys_list.clear()
+    coords[0, 0] = 999.0
+
+    assert isinstance(assembly.operators, tuple)
+    assert isinstance(assembly.atoms, tuple)
+    assert isinstance(assembly.residue_keys, tuple)
+    assert len(assembly.operators) == 1
+    assert len(assembly.atoms) == 1
+    assert len(assembly.residue_keys) == 1
+    assert assembly.coordinates[0, 0] == pytest.approx(1.0)
+    assert assembly.coordinates.flags.writeable is False
+
+    with pytest.raises(TypeError, match="operators"):
+        BiologicalAssembly("1", "bad", [atom], np.zeros((1, 3)), [atom.residue_key])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="atoms entries"):
+        BiologicalAssembly("1", [op], ["not_an_atom"], np.zeros((1, 3)), [atom.residue_key])  # type: ignore[list-item]

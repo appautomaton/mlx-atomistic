@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,8 @@ __all__ = [
 # and 5-decimal matrices stay below 1e-4 while scaled, sheared, singular, and
 # improper reflection matrices fail cleanly.
 _BIOMT_ORTHO_ATOL = 1e-4
+_BIOMT_TAG_RE = re.compile(r"BIOMT\d+")
+_CHAIN_DELIM_RE = re.compile(r"[,;]")
 
 _VALID_RECORD_TYPES = frozenset({"ATOM", "HETATM"})
 
@@ -404,10 +407,36 @@ class BiologicalAssembly:
     residue_keys: tuple[AssemblyResidueKey, ...]
 
     def __post_init__(self) -> None:
-        n_atoms = len(self.atoms)
-        if len(self.residue_keys) != n_atoms:
+        if not isinstance(self.biomolecule_id, str):
+            raise TypeError("biomolecule_id must be a string")
+        biomol_id = self.biomolecule_id.strip()
+        if not biomol_id:
+            raise ValueError("biomolecule_id must be non-empty")
+        if isinstance(self.operators, (str, bytes, bytearray)) or not isinstance(
+            self.operators, Sequence
+        ):
+            raise TypeError("operators must be a sequence of BiomtOperator instances")
+        if isinstance(self.atoms, (str, bytes, bytearray)) or not isinstance(
+            self.atoms, Sequence
+        ):
+            raise TypeError("atoms must be a sequence of AssemblyAtom instances")
+        if isinstance(self.residue_keys, (str, bytes, bytearray)) or not isinstance(
+            self.residue_keys, Sequence
+        ):
+            raise TypeError("residue_keys must be a sequence of AssemblyResidueKey instances")
+        operators = tuple(self.operators)
+        atoms = tuple(self.atoms)
+        residue_keys = tuple(self.residue_keys)
+        if any(not isinstance(op, BiomtOperator) for op in operators):
+            raise TypeError("operators entries must be BiomtOperator instances")
+        if any(not isinstance(atom, AssemblyAtom) for atom in atoms):
+            raise TypeError("atoms entries must be AssemblyAtom instances")
+        if any(not isinstance(key, AssemblyResidueKey) for key in residue_keys):
+            raise TypeError("residue_keys entries must be AssemblyResidueKey instances")
+        n_atoms = len(atoms)
+        if len(residue_keys) != n_atoms:
             raise ValueError(
-                f"residue_keys length {len(self.residue_keys)} does not match "
+                f"residue_keys length {len(residue_keys)} does not match "
                 f"atoms length {n_atoms}"
             )
         coords = _validate_real_array(
@@ -418,7 +447,11 @@ class BiologicalAssembly:
         )
         if coords.flags.writeable:
             coords.setflags(write=False)
+        object.__setattr__(self, "biomolecule_id", biomol_id)
+        object.__setattr__(self, "operators", operators)
+        object.__setattr__(self, "atoms", atoms)
         object.__setattr__(self, "coordinates", coords)
+        object.__setattr__(self, "residue_keys", residue_keys)
 
     def select_indices(
         self,
@@ -523,12 +556,12 @@ class BiologicalAssembly:
 
 def _parse_chain_list(raw_chains: str, *, line_number: int) -> list[str]:
     text = raw_chains.strip()
-    if text.endswith(","):
+    if text and text[-1] in (",", ";"):
         text = text[:-1].rstrip()
     if not text:
         raise ValueError(f"REMARK 350 line {line_number} specifies no chain identifiers")
     chains: list[str] = []
-    for raw_part in text.split(","):
+    for raw_part in _CHAIN_DELIM_RE.split(text):
         chain = raw_part.strip()
         if not chain:
             raise ValueError(
@@ -536,7 +569,8 @@ def _parse_chain_list(raw_chains: str, *, line_number: int) -> list[str]:
             )
         if any(ch.isspace() for ch in chain):
             raise ValueError(
-                f"REMARK 350 line {line_number} chain entry {chain!r} must be comma-separated"
+                f"REMARK 350 line {line_number} chain entry {chain!r} must be "
+                "separated by commas or semicolons"
             )
         chains.append(chain)
     return chains
@@ -745,7 +779,7 @@ def parse_remark_350(pdb_text: str) -> tuple[BiologicalAssemblySpec, ...]:
             continue
 
         first_token = body.split()[0]
-        if first_token.startswith("BIOMT"):
+        if _BIOMT_TAG_RE.fullmatch(first_token):
             if current_biomol_id is None:
                 raise ValueError(
                     f"REMARK 350 line {line_number} has {first_token} outside a BIOMOLECULE block"

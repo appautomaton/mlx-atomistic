@@ -85,8 +85,12 @@ FORBIDDEN_BLIND_METADATA_KEYS: frozenset[str] = frozenset(
 
 _FORBIDDEN_EXACT_TOKENS: frozenset[str] = frozenset({"ref"})
 _HYDROGEN_SYMBOLS: frozenset[str] = frozenset({"H", "D", "T"})
+_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+")
+_FORBIDDEN_TOKEN_SEQUENCES: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    sorted((entry, tuple(entry.split("_"))) for entry in FORBIDDEN_BLIND_METADATA_KEYS)
+)
 
 _BLOCK_PAIRS_ORTHO = 16_384
 _BLOCK_PAIRS_TRICLINIC = 4_096
@@ -133,6 +137,32 @@ class _BondComponentPlan:
     cycle_edges: tuple[tuple[int, int], ...]
 
 
+def _array_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    return bool(np.array_equal(a, b))
+
+
+def _optional_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return _array_equal(a, b)
+
+
+def _blind_value_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and _array_equal(a, b)
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if len(a) != len(b) or a.keys() != b.keys():
+            return False
+        return all(_blind_value_equal(a[key], b[key]) for key in a)
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(
+            _blind_value_equal(left, right) for left, right in zip(a, b, strict=True)
+        )
+    return bool(a == b)
+
+
 @dataclass(frozen=True)
 class BlindPoseCandidate:
     """One blind candidate ligand pose without reference or answer fields.
@@ -169,6 +199,16 @@ class BlindPoseCandidate:
         object.__setattr__(self, "ligand_coordinates", lig)
         object.__setattr__(self, "receptor_coordinates", rec)
         object.__setattr__(self, "metadata", frozen_meta)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BlindPoseCandidate):
+            return NotImplemented
+        return (
+            self.candidate_id == other.candidate_id
+            and _array_equal(self.ligand_coordinates, other.ligand_coordinates)
+            and _optional_array_equal(self.receptor_coordinates, other.receptor_coordinates)
+            and _blind_value_equal(self.metadata, other.metadata)
+        )
 
 
 @dataclass(frozen=True)
@@ -334,6 +374,23 @@ class BlindPosePanel:
             receptor_anchor_indices=self.receptor_anchor_indices,
         )
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BlindPosePanel):
+            return NotImplemented
+        return (
+            _array_equal(self.receptor_coordinates, other.receptor_coordinates)
+            and self.receptor_residue_keys == other.receptor_residue_keys
+            and self.receptor_elements == other.receptor_elements
+            and self.ligand_elements == other.ligand_elements
+            and self.candidates == other.candidates
+            and self.correspondences == other.correspondences
+            and self.handed_centers == other.handed_centers
+            and _optional_array_equal(
+                self.receptor_anchor_indices,
+                other.receptor_anchor_indices,
+            )
+        )
+
 
 @dataclass(frozen=True)
 class BlindScoringContext:
@@ -361,6 +418,19 @@ class BlindScoringContext:
     handed_centers: tuple[tuple[int, int, int, int], ...]
     contact_cutoff: float
     clash_cutoff: float
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BlindScoringContext):
+            return NotImplemented
+        return (
+            _array_equal(self.receptor_coordinates, other.receptor_coordinates)
+            and self.receptor_residue_keys == other.receptor_residue_keys
+            and self.receptor_elements == other.receptor_elements
+            and self.ligand_elements == other.ligand_elements
+            and self.handed_centers == other.handed_centers
+            and self.contact_cutoff == other.contact_cutoff
+            and self.clash_cutoff == other.clash_cutoff
+        )
 
 
 @dataclass(frozen=True)
@@ -563,6 +633,24 @@ class PoseDecisionEntry:
     meets_rmsd_threshold: bool
     clash_free: bool
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PoseDecisionEntry):
+            return NotImplemented
+        return (
+            self.candidate_id == other.candidate_id
+            and self.rank == other.rank
+            and self.blind_score == other.blind_score
+            and self.anchor_rmsd == other.anchor_rmsd
+            and self.placement_rmsd == other.placement_rmsd
+            and self.stereochemistry_valid == other.stereochemistry_valid
+            and self.stereochemistry_error == other.stereochemistry_error
+            and _optional_array_equal(self.correspondence, other.correspondence)
+            and _array_equal(self.placed_ligand, other.placed_ligand)
+            and self.contacts == other.contacts
+            and self.meets_rmsd_threshold == other.meets_rmsd_threshold
+            and self.clash_free == other.clash_free
+        )
+
 
 @dataclass(frozen=True)
 class PoseDecisionView:
@@ -588,6 +676,19 @@ class PoseDecisionView:
     rmsd_threshold: float
     top_ranked_entry: PoseDecisionEntry | None
     best_rmsd_entry: PoseDecisionEntry | None
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PoseDecisionView):
+            return NotImplemented
+        return (
+            self.entries == other.entries
+            and self.reference_contacts == other.reference_contacts
+            and self.contact_cutoff == other.contact_cutoff
+            and self.clash_cutoff == other.clash_cutoff
+            and self.rmsd_threshold == other.rmsd_threshold
+            and self.top_ranked_entry == other.top_ranked_entry
+            and self.best_rmsd_entry == other.best_rmsd_entry
+        )
 
 
 @dataclass(frozen=True)
@@ -642,6 +743,31 @@ class OnlineContactSummary:
     retained_steps: tuple[int, ...]
     retained_ligand_frames: np.ndarray | None
     stereochemistry_failure_count: int = 0
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, OnlineContactSummary):
+            return NotImplemented
+        return (
+            self.n_frames == other.n_frames
+            and self.contact_cutoff == other.contact_cutoff
+            and self.clash_cutoff == other.clash_cutoff
+            and self.residue_contact_counts == other.residue_contact_counts
+            and self.residue_contact_fractions == other.residue_contact_fractions
+            and self.residue_clash_counts == other.residue_clash_counts
+            and self.residue_min_distances == other.residue_min_distances
+            and self.global_min_distance == other.global_min_distance
+            and self.mean_contact_residue_count == other.mean_contact_residue_count
+            and self.mean_clash_pair_count == other.mean_clash_pair_count
+            and self.mean_anchor_rmsd == other.mean_anchor_rmsd
+            and self.mean_placement_rmsd == other.mean_placement_rmsd
+            and self.max_placement_rmsd == other.max_placement_rmsd
+            and self.retained_steps == other.retained_steps
+            and _optional_array_equal(
+                self.retained_ligand_frames,
+                other.retained_ligand_frames,
+            )
+            and self.stereochemistry_failure_count == other.stereochemistry_failure_count
+        )
 
 
 def _validate_real_scalar(
@@ -730,19 +856,29 @@ def _as_readonly_coords(value: Any, *, name: str) -> np.ndarray:
     return arr
 
 
+def _has_token_subsequence(
+    tokens: tuple[str, ...],
+    target: tuple[str, ...],
+) -> bool:
+    width = len(target)
+    if width == 0 or width > len(tokens):
+        return False
+    return any(tokens[idx : idx + width] == target for idx in range(len(tokens) - width + 1))
+
+
 def _check_blind_metadata_key(key: Any, *, path: str) -> str:
     if not isinstance(key, str):
         raise TypeError(f"{path} metadata keys must be strings, got {type(key).__name__}")
-    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key).strip().lower()
+    expanded = _ACRONYM_BOUNDARY_RE.sub(r"\1_\2", key)
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", expanded).strip().lower()
     tokens = tuple(_TOKEN_RE.findall(snake))
-    joined = "_".join(tokens)
-    compact = "".join(tokens)
-    for forbidden in FORBIDDEN_BLIND_METADATA_KEYS:
-        if (
-            forbidden in snake
-            or forbidden in joined
-            or forbidden.replace("_", "") in compact
-        ):
+    for forbidden, forbidden_tokens in _FORBIDDEN_TOKEN_SEQUENCES:
+        if _has_token_subsequence(tokens, forbidden_tokens):
+            raise ValueError(
+                f"forbidden reference-leak metadata key {key!r} at {path} "
+                f"(matched {forbidden!r})"
+            )
+        if len(forbidden_tokens) > 1 and "".join(forbidden_tokens) in tokens:
             raise ValueError(
                 f"forbidden reference-leak metadata key {key!r} at {path} "
                 f"(matched {forbidden!r})"
@@ -757,6 +893,16 @@ def _check_blind_metadata_key(key: Any, *, path: str) -> str:
 
 
 def _freeze_blind_value(value: Any, *, path: str) -> Any:
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return value
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, np.generic):
+        if value.dtype.hasobject or isinstance(value, np.void) or value.dtype.kind == "V":
+            raise TypeError(
+                f"{path} cannot contain object or void NumPy scalars in blind metadata"
+            )
+        return value
     if isinstance(value, Mapping):
         frozen: dict[str, Any] = {}
         for key, item in value.items():
@@ -764,18 +910,27 @@ def _freeze_blind_value(value: Any, *, path: str) -> Any:
             frozen[checked] = _freeze_blind_value(item, path=f"{path}.{checked}")
         return MappingProxyType(frozen)
     if isinstance(value, np.ndarray):
+        if value.dtype.hasobject or value.dtype.kind == "V":
+            raise TypeError(
+                f"{path} cannot contain object or void NumPy arrays in blind metadata"
+            )
         arr = np.array(value, copy=True)
         arr.setflags(write=False)
         return arr
-    if isinstance(value, (str, bytes, bytearray)):
-        return value
+    if isinstance(value, (str, bytes, memoryview)):
+        raise TypeError(
+            f"{path} contains unsupported blind metadata value of type {type(value).__name__}"
+        )
     if isinstance(value, (Sequence, deque)):
         return tuple(_freeze_blind_value(item, path=f"{path}[{i}]") for i, item in enumerate(value))
     if isinstance(value, (set, frozenset)):
         return frozenset(
             _freeze_blind_value(item, path=f"{path}[{i}]") for i, item in enumerate(value)
         )
-    return value
+    raise TypeError(
+        f"{path} contains unsupported blind metadata value of type {type(value).__name__}, "
+        "expected an immutable scalar, non-object NumPy array, mapping, sequence, or set"
+    )
 
 
 def _validate_and_freeze_blind_metadata(metadata: Any) -> Mapping[str, Any]:
@@ -2120,12 +2275,23 @@ class OnlineContactAccumulator:
                 is_triclinic=False,
             ),
         )
+        pose_workspace_bytes = (
+            8
+            * (
+                30 * int(self._reference_anchors.shape[0])
+                + 24 * int(lig_idx.size)
+                + 64 * len(self._handed_centers)
+            )
+            if self._reference_anchors is not None
+            else 0
+        )
         workspace_bytes = (
             _contact_workspace_bytes(
                 int(lig_idx.size),
                 int(rec_idx.size),
                 is_triclinic=is_triclinic,
             )
+            + pose_workspace_bytes
             + 24 * int(self._needed_atoms.size)
             + 24 * self._window_size * int(lig_idx.size)
         )
