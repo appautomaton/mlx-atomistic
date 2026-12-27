@@ -733,86 +733,25 @@ class _PeriodicAnalyticStressGraph:
                     "collinear spin analytic stress supports "
                     "ProductionSpinPBEExchangeCorrelation only"
                 )
-            self.has_nlcc = False
-            self.pseudopotential_format = PseudopotentialFormat.GTH
-            if spin_owned_by_channel is None:
-                spin_owned_by_channel = (
-                    tuple(
-                        point
-                        for point in result.spin_channels[0].kpoints
-                        if not point.eigen.is_time_reversal_view
-                    ),
-                    tuple(
-                        point
-                        for point in result.spin_channels[1].kpoints
-                        if not point.eigen.is_time_reversal_view
-                    ),
-                )
-            if spin_occupied_band_counts is None:
-                spin_occupied_band_counts = (
-                    int(round(result.spin_channels[0].electron_count)),
-                    int(round(result.spin_channels[1].electron_count)),
+            if (
+                frozen_reference is None
+                or frozen_reference.density is None
+                or frozen_reference.spin_densities is None
+                or spin_owned_by_channel is None
+                or spin_occupied_band_counts is None
+            ):
+                raise ValueError(
+                    "analytic spin stress requires validated spin metadata and "
+                    "retained zero-strain densities"
                 )
             owned_up, owned_down = spin_owned_by_channel
             if not owned_up or len(owned_up) != len(owned_down):
                 raise ValueError("analytic spin stress requires matching owned k-points")
-            first_state = owned_up[0].eigen._compact_coefficients
-            if not isinstance(first_state, _CompactLaneState):
-                raise ValueError("analytic stress requires retained compact orbitals")
-            _admission.ensure_workspace(
-                _spin_analytic_stress_workspace_bytes(
-                    system,
-                    owned_up,
-                    band_count=first_state.vector_count,
-                )
-            )
-            if frozen_reference is not None:
-                if (
-                    frozen_reference.density is None
-                    or frozen_reference.spin_densities is None
-                ):
-                    raise ValueError(
-                        "analytic spin stress requires retained zero-strain densities"
-                    )
-                self.base_density = frozen_reference.density
-                self.base_spin_densities = frozen_reference.spin_densities
-                self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
-            else:
-                channel_densities: list[mx.array] = []
-                for channel_owned, occ_count in zip(
-                    (owned_up, owned_down),
-                    spin_occupied_band_counts,
-                    strict=True,
-                ):
-                    if occ_count == 0:
-                        channel_densities.append(
-                            mx.zeros(system.grid.shape, dtype=mx.float32)
-                        )
-                        continue
-                    density_c = _density_from_kpoints(
-                        channel_owned,
-                        occupation=None,
-                    )
-                    count_c = _float64_grid_integral(density_c, system.grid.dv)
-                    if not np.isfinite(count_c) or count_c <= 0.0:
-                        raise ValueError(
-                            "analytic spin orbital density is non-finite or empty"
-                        )
-                    channel_densities.append(
-                        (density_c * (float(occ_count) / count_c)).astype(mx.float32)
-                    )
-                self.base_spin_densities = (
-                    channel_densities[0],
-                    channel_densities[1],
-                )
-                self.base_density = (
-                    channel_densities[0] + channel_densities[1]
-                ).astype(mx.float32)
-                self.ewald_energy = periodic_ewald_energy(
-                    system.charges,
-                    system.positions,
-                    system.grid.cell,
-                )
+            self.has_nlcc = False
+            self.pseudopotential_format = PseudopotentialFormat.GTH
+            self.base_density = frozen_reference.density
+            self.base_spin_densities = frozen_reference.spin_densities
+            self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
         else:
             self.has_nlcc = _validate_periodic_upf_nlcc_execution(
                 system.pseudopotentials,

@@ -504,12 +504,65 @@ def test_spin_frozen_stress_matches_scalar_at_equal_filling():
     np.testing.assert_allclose(stress_spin_an.stress, stress_spin.stress, atol=3.0e-6)
 
 
-def test_spin_analytic_xc_strained_gradient_and_empty_minority_floor(_spin_stress_fixtures):
+def test_spin_analytic_xc_strained_gradient_and_empty_minority_floor(
+    _spin_stress_fixtures,
+    monkeypatch,
+):
     fx = _spin_stress_fixtures
     spin_xc = ProductionSpinPBEExchangeCorrelation()
     h = 1.0e-3
-    for system, scf in ((fx["sys3"], fx["scf_pos"]), (fx["sys1"], fx["scf_empty_tr"])):
-        graph = analytic_module._PeriodicAnalyticStressGraph(system, scf, spin_xc)
+    orig_graph_cls = analytic_module._PeriodicAnalyticStressGraph
+    orig_forecast = stress_module._spin_analytic_stress_workspace_bytes
+    orig_admit = _admission.admit
+
+    with pytest.raises(ValueError, match="validated spin metadata"):
+        orig_graph_cls(fx["sys3"], fx["scf_pos"], spin_xc)
+
+    captured: list[analytic_module._PeriodicAnalyticStressGraph] = []
+    admit_calls = 0
+    forecast_calls = 0
+
+    def capture_graph(*args, **kwargs):
+        graph = orig_graph_cls(*args, **kwargs)
+        captured.append(graph)
+        return graph
+
+    def counted_forecast(*args, **kwargs):
+        nonlocal forecast_calls
+        forecast_calls += 1
+        return orig_forecast(*args, **kwargs)
+
+    def counted_admit(*args, **kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        return orig_admit(*args, **kwargs)
+
+    for system, scf, mesh, cutoff, n_bands in (
+        (fx["sys3"], fx["scf_pos"], fx["mesh_g"], 3.0, 3),
+        (fx["sys1"], fx["scf_empty_tr"], fx["mesh_tr"], 2.0, 2),
+    ):
+        captured.clear()
+        admit_calls = 0
+        forecast_calls = 0
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(analytic_module, "_PeriodicAnalyticStressGraph", capture_graph)
+            scoped.setattr(
+                stress_module, "_spin_analytic_stress_workspace_bytes", counted_forecast
+            )
+            scoped.setattr(_admission, "admit", counted_admit)
+            periodic_analytic_stress(
+                system,
+                cutoff_hartree=cutoff,
+                kpoint_mesh=mesh,
+                n_bands=n_bands,
+                config=PeriodicStressConfig(mode="isotropic"),
+                scf_config=fx["cfg_pos"],
+                base_result=scf,
+            )
+
+        assert admit_calls == 1 and forecast_calls == 1 and len(captured) == 1
+        graph = captured[0]
         assert graph.base_spin_densities is not None
         up0, dn0 = graph.base_spin_densities
         base_cell = np.asarray(system.grid.cell.matrix, dtype=np.float64)

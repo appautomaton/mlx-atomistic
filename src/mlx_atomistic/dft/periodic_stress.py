@@ -775,36 +775,34 @@ def periodic_analytic_stress(
             band_count=prepared.resolved_n_bands,
         )
         peak_bytes = max(frozen_bytes, analytic_bytes)
-        with _admission.workspace_scope():
-            _admission.admit(additional_bytes=peak_bytes)
-            _admission.cover_workspace(peak_bytes)
-            _validate_compact_orbital_finiteness(
-                prepared.spin_owned_by_channel,
-                context="collinear spin periodic stress",
-            )
-            frozen_reference = _evaluate_periodic_spin_frozen_energy(
-                system,
-                prepared.base_result,
-                cutoff_hartree=cutoff_hartree,
-                kpoint_mesh=kpoint_mesh,
-                config=prepared.resolved_scf,
-                spin_xc=prepared.functional,
-                observer=observer,
-                occupied_band_counts=prepared.spin_occupied_counts,
-                owned_by_channel=prepared.spin_owned_by_channel,
-                check_base_channel_densities=True,
-                retain_densities=True,
-            )
-            evaluation = _evaluate_periodic_analytic_stress(
-                system,
-                prepared.base_result,
-                xc_functional=prepared.functional,
-                mode=prepared.resolved.mode,
-                variational_energy_tolerance=prepared.resolved.variational_energy_tolerance,
-                frozen_reference=frozen_reference,
-                spin_owned_by_channel=prepared.spin_owned_by_channel,
-                spin_occupied_band_counts=prepared.spin_occupied_counts,
-            )
+        _admission.admit(additional_bytes=peak_bytes)
+        _validate_compact_orbital_finiteness(
+            prepared.spin_owned_by_channel,
+            context="collinear spin periodic stress",
+        )
+        frozen_reference = _evaluate_periodic_spin_frozen_energy(
+            system,
+            prepared.base_result,
+            cutoff_hartree=cutoff_hartree,
+            kpoint_mesh=kpoint_mesh,
+            config=prepared.resolved_scf,
+            spin_xc=prepared.functional,
+            observer=observer,
+            occupied_band_counts=prepared.spin_occupied_counts,
+            owned_by_channel=prepared.spin_owned_by_channel,
+            check_base_channel_densities=True,
+            retain_densities=True,
+        )
+        evaluation = _evaluate_periodic_analytic_stress(
+            system,
+            prepared.base_result,
+            xc_functional=prepared.functional,
+            mode=prepared.resolved.mode,
+            variational_energy_tolerance=prepared.resolved.variational_energy_tolerance,
+            frozen_reference=frozen_reference,
+            spin_owned_by_channel=prepared.spin_owned_by_channel,
+            spin_occupied_band_counts=prepared.spin_occupied_counts,
+        )
     else:
         frozen_reference = _evaluate_periodic_frozen_energy(
             system,
