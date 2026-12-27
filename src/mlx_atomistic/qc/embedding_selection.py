@@ -41,6 +41,13 @@ def _group_labels(values: Sequence[int] | np.ndarray, name: str) -> tuple[int, .
         raise ValueError(error) from exc
 
 
+def _row_mask(values: Sequence[bool] | np.ndarray, n_rows: int) -> np.ndarray:
+    mask = np.asarray(values, dtype=object)
+    if mask.shape != (n_rows,) or not all(isinstance(value, (bool, np.bool_)) for value in mask):
+        raise ValueError("contact_mask must contain one boolean per field row")
+    return mask.astype(bool)
+
+
 def _within_cutoff(positions: np.ndarray, anchors: np.ndarray, cutoff: float) -> np.ndarray:
     if not len(positions) or not len(anchors):
         return np.zeros(len(positions), dtype=bool)
@@ -66,11 +73,17 @@ def select_embedding_shell(
     cutoff_bohr: float,
     *,
     required_groups: Sequence[int] | np.ndarray = (),
+    contact_mask: Sequence[bool] | np.ndarray | None = None,
 ) -> EmbeddingShell:
-    """Keep complete MM groups based on their nearest member to any anchor.
+    """Keep complete MM groups based on the distance of their members to any anchor.
 
-    The group qualifies when any member's Euclidean distance to any anchor
-    is at most the cutoff. A group centroid cutoff can produce a different mask.
+    By default, a group qualifies when any member's Euclidean distance to any
+    anchor is at most the cutoff. With ``contact_mask``, only the marked members
+    can qualify their group. Marking the water oxygens, for example, leaves out
+    a water that has only a hydrogen within the cutoff. Every member of a
+    qualifying group is kept under both rules. The rules, and a group centroid
+    cutoff, can select different groups at the same distance.
+
     The input field and anchors must describe the same frame. Exclude QM atoms
     from the input field and complete any periodic imaging and boundary charge
     shifts before selection. The result defines a finite point-charge field.
@@ -85,6 +98,10 @@ def select_embedding_shell(
         cutoff_bohr: Finite, nonnegative distance in Bohr. The cutoff is inclusive.
         required_groups: Group labels to keep regardless of distance. Each must
             occur in ``group_ids``.
+        contact_mask: One boolean per field row, in field order. True marks a row
+            whose distance can qualify its group. A group without a marked row is
+            kept only through ``required_groups``. The default marks every row.
+            Row indices and 0/1 integers are rejected.
 
     Returns:
         Selected field, original row indices, and net charge.
@@ -121,9 +138,12 @@ def select_embedding_shell(
     missing = selected_groups.difference(labels)
     if missing:
         raise ValueError(f"required_groups labels absent from group_ids: {sorted(missing)}")
+    contacts = None if contact_mask is None else _row_mask(contact_mask, field.n_charges)
 
-    nearby_rows = np.flatnonzero(_within_cutoff(field.coords_bohr, anchors, cutoff))
-    selected_groups.update(labels[row] for row in nearby_rows)
+    nearby = _within_cutoff(field.coords_bohr, anchors, cutoff)
+    if contacts is not None:
+        nearby &= contacts
+    selected_groups.update(labels[row] for row in np.flatnonzero(nearby))
     indices = tuple(row for row, label in enumerate(labels) if label in selected_groups)
     rows = np.asarray(indices, dtype=np.intp)
     selected_field = PointChargeField(
