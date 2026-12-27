@@ -1,4 +1,4 @@
-"""Fixed-geometry two-field electrostatic embedding comparison for PBE0 RI-TDA."""
+"""Fixed-geometry two-field electrostatic embedding comparison for PBE0 and CAM-B3LYP RI-TDA."""
 
 from __future__ import annotations
 
@@ -14,21 +14,24 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic.qc._ks_identity import recorded_ks_model
 from mlx_atomistic.qc._validation import compute_basis_fingerprint
-from mlx_atomistic.qc.basis import BasisSet, load_basis
+from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell
+from mlx_atomistic.qc.excited_grad import _FP32_CLOSEROOT_REFINEMENT_GAP_HA, _min_root_gap
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
 from mlx_atomistic.qc.mol_grids import GridLevel, MolecularGrid, build_molecular_grid
-from mlx_atomistic.qc.mol_ks import RKSConfig, RKSResult, run_rks
+from mlx_atomistic.qc.mol_ks import RKSConfig, RKSResult, build_ri_b_lr_tensor, run_rks
 from mlx_atomistic.qc.mol_tda_grad import RITDAGradientResult, run_ri_tda_gradient
 from mlx_atomistic.qc.mol_tddft import (
     TDDFTResult,
     _require_nonneg_int,
     _require_pos_int,
     _require_spin_state,
+    _ValidatedLRTensor,
+    _wrap_trusted_b_lr_tensor,
     run_ri_tda,
 )
-from mlx_atomistic.qc.mol_xc import resolve_functional
+from mlx_atomistic.qc.mol_xc import FunctionalSpec, resolve_functional
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import (
     StateTrackingError,
@@ -51,12 +54,21 @@ __all__ = [
     "compare_pbe0_tda_embedding_bases",
     "compare_pbe0_tda_embedding_subspace",
     "compare_pbe0_tda_embeddings",
+    "compare_tda_embedding_bases",
+    "compare_tda_embedding_subspace",
+    "compare_tda_embeddings",
     "compute_pbe0_tda_embedding_shift_gradient",
+    "compute_tda_embedding_shift_gradient",
 ]
 
 _HARTREE_TO_EV: float = 27.211386245988
 _HARD_DEGENERACY_TOL_HA: float = 1e-6
 _CLUSTER_MIXING_WEIGHT_TOL: float = 0.2
+# The methods whose two-field shifts and shift gradients are tested here.
+_METHODS: tuple[FunctionalSpec, ...] = (
+    resolve_functional("pbe0"),
+    resolve_functional("cam-b3lyp"),
+)
 
 
 @dataclass(frozen=True)
@@ -178,7 +190,7 @@ class EmbeddingSubspaceComparisonResult:
 
 @dataclass(frozen=True)
 class EmbeddingShiftGradientResult:
-    """Analytical QM nuclear derivative of a matched PBE0 RI-TDA excitation shift.
+    """Analytical QM nuclear derivative of a matched RI-TDA excitation shift.
 
     Differences follow ``target - reference`` at fixed external charge
     coordinates, with ground-state RKS nuclear gradients subtracted from the
@@ -202,7 +214,10 @@ class EmbeddingShiftGradientResult:
 
 @dataclass(frozen=True)
 class _TwoFieldPairSolve:
+    method: FunctionalSpec
     orb_basis: BasisSet
+    aux_basis: str | BasisSet | None
+    lr_tensor: _ValidatedLRTensor | None
     mol_grid: MolecularGrid
     n_frozen: int
     spin_state: Literal["singlet", "triplet"]
@@ -219,6 +234,42 @@ class _TwoFieldPairSolve:
     ref_tda: TDDFTResult
     tgt_rks: RKSResult
     tgt_tda: TDDFTResult
+
+
+def _require_method(functional: str | FunctionalSpec) -> FunctionalSpec:
+    """Resolve a functional and refuse all but the supported ones with their own parameters."""
+
+    method = resolve_functional(functional)
+    if method not in _METHODS:
+        names = " and ".join(repr(item.name) for item in _METHODS)
+        raise ValueError(
+            f"two-field TDA comparison supports {names} with their canonical parameters, "
+            f"got {method!r}"
+        )
+    return method
+
+
+def _build_shared_lr_tensor(
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    aux_basis: str | BasisSet | None,
+    method: FunctionalSpec,
+) -> tuple[str | BasisSet | None, _ValidatedLRTensor | None]:
+    """Build the long-range exchange tensor that both fields share, if ``method`` has one.
+
+    Point charges do not change it. The auxiliary basis is resolved as `build_ri_integrals`
+    resolves it, and the solver compares its fingerprint with the one of the integrals.
+    """
+
+    if method.lr_exchange_beta == 0.0:
+        return aux_basis, None
+    if aux_basis is None:
+        aux_basis = default_aux_basis(orb_basis.name, role="jkfit")
+    if isinstance(aux_basis, str):
+        aux_basis = load_basis(system, aux_basis)
+    omega = method.range_sep_omega_bohr_inv
+    tensor = build_ri_b_lr_tensor(orb_basis, aux_basis, omega)
+    return aux_basis, _wrap_trusted_b_lr_tensor(tensor, orb_basis, aux_basis, omega)
 
 
 def _validate_shell(shell: object, name: str) -> tuple[tuple[int, ...], float]:
@@ -264,6 +315,7 @@ def _solve_tda_window(
     system: MolecularSystem,
     orb_basis: BasisSet,
     aux_basis: str | BasisSet | None,
+    lr_tensor: _ValidatedLRTensor | None,
     mol_grid: MolecularGrid,
     n_solve: int,
     spin_state: Literal["singlet", "triplet"],
@@ -276,6 +328,7 @@ def _solve_tda_window(
         embedded,
         system=system,
         basis=orb_basis,
+        b_lr_tensor=lr_tensor,
         aux_basis=aux_basis,
         grid=mol_grid,
         n_roots=n_solve,
@@ -296,6 +349,7 @@ def _solve_two_field_pair(
     reference_shell: EmbeddingShell,
     target_shell: EmbeddingShell,
     *,
+    method: FunctionalSpec,
     reference_label: str,
     target_label: str,
     top_state_index: int,
@@ -331,7 +385,7 @@ def _solve_two_field_pair(
     if not isinstance(system, MolecularSystem):
         raise ValueError(f"system must be a MolecularSystem, got {type(system).__name__}")
     if system.spin != 0 or system.n_electrons % 2 or system.n_electrons < 2:
-        raise ValueError("PBE0 RI-TDA comparison requires a closed-shell system")
+        raise ValueError(f"{method.name.upper()} RI-TDA comparison requires a closed-shell system")
     if n_frz >= system.n_electrons // 2:
         raise ValueError("n_frozen must leave at least one active occupied orbital")
     if grid is not None and grid_level is not None:
@@ -355,9 +409,10 @@ def _solve_two_field_pair(
     )
     ref_ints = vacuum.with_point_charges(system, orb_basis, reference_shell.field)
     tgt_ints = vacuum.with_point_charges(system, orb_basis, target_shell.field)
+    aux_basis, lr_tensor = _build_shared_lr_tensor(system, orb_basis, aux_basis, method)
     rks_cfg = (
         RKSConfig(
-            functional="pbe0",
+            functional=method,
             grid_level=mol_grid.level,
             energy_tol=1e-12,
             density_tol=1e-10,
@@ -367,7 +422,7 @@ def _solve_two_field_pair(
         )
         if tight_for_gradient
         else RKSConfig(
-            functional="pbe0",
+            functional=method,
             grid_level=mol_grid.level,
             backend="cpu",
             grid_backend="cpu",
@@ -376,7 +431,14 @@ def _solve_two_field_pair(
     tda_tol = 1e-10 if tight_for_gradient else 1e-7
 
     def _solve_side(embedded: RIIntegrals, label: str) -> tuple[RKSResult, TDDFTResult]:
-        rks = run_rks(embedded, orb_basis, mol_grid, functional="pbe0", config=rks_cfg)
+        rks = run_rks(
+            embedded,
+            orb_basis,
+            mol_grid,
+            functional=method,
+            b_tensor_lr=None if lr_tensor is None else lr_tensor.tensor,
+            config=rks_cfg,
+        )
         if not rks.converged:
             raise ValueError(f"RI-RKS failed to converge for selection {label!r}")
         n_dim = (rks.n_occ - n_frz) * (rks.n_mo - rks.n_occ)
@@ -389,6 +451,7 @@ def _solve_two_field_pair(
             system=system,
             orb_basis=orb_basis,
             aux_basis=aux_basis,
+            lr_tensor=lr_tensor,
             mol_grid=mol_grid,
             n_solve=n_solve,
             spin_state=spin_norm,
@@ -401,7 +464,10 @@ def _solve_two_field_pair(
     ref_rks, ref_tda = _solve_side(ref_ints, ref_lbl)
     tgt_rks, tgt_tda = _solve_side(tgt_ints, tgt_lbl)
     return _TwoFieldPairSolve(
+        method=method,
         orb_basis=orb_basis,
+        aux_basis=aux_basis,
+        lr_tensor=lr_tensor,
         mol_grid=mol_grid,
         n_frozen=n_frz,
         spin_state=spin_norm,
@@ -534,12 +600,13 @@ def _match_single_state(
     )
 
 
-def compare_pbe0_tda_embeddings(
+def compare_tda_embeddings(
     system: MolecularSystem,
     basis: str | BasisSet,
     reference_shell: EmbeddingShell,
     target_shell: EmbeddingShell,
     *,
+    functional: str | FunctionalSpec,
     reference_label: str,
     target_label: str,
     state_index: int = 1,
@@ -556,8 +623,8 @@ def compare_pbe0_tda_embeddings(
     """Compare one excited state across two point-charge selections at fixed geometry.
 
     Builds the vacuum CPU float64 RI factors once, embeds each selection with
-    `RIIntegrals.with_point_charges`, solves PBE0 RI-RKS and RI-TDA separately
-    on a shared quadrature grid, and matches the requested state by overlap in
+    `RIIntegrals.with_point_charges`, solves RI-RKS and RI-TDA with one functional
+    separately on a shared quadrature grid, and matches the requested state by overlap in
     the common AO metric ``vacuum.overlap``.
 
     Degeneracy and competing-state checks assess only the solved root window on
@@ -570,6 +637,8 @@ def compare_pbe0_tda_embeddings(
         basis: Orbital basis name or `BasisSet` matching ``system``.
         reference_shell: Reference charge selection from `select_embedding_shell`.
         target_shell: Target charge selection from `select_embedding_shell`.
+        functional: Method of both fields, ``"pbe0"`` or ``"cam-b3lyp"``, with its
+            canonical parameters.
         reference_label: Nonempty identifier for ``reference_shell``.
         target_label: Distinct nonempty identifier for ``target_shell``.
         state_index: One-based state index in ``reference_shell`` to track.
@@ -604,6 +673,7 @@ def compare_pbe0_tda_embeddings(
             below ``min_overlap``, or has an ambiguous target assignment.
     """
 
+    method = _require_method(functional)
     state_idx = _require_pos_int(state_index, "state_index")
     min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
     if min_ovlp == 0.0:
@@ -616,6 +686,7 @@ def compare_pbe0_tda_embeddings(
         basis,
         reference_shell,
         target_shell,
+        method=method,
         reference_label=reference_label,
         target_label=target_label,
         top_state_index=state_idx,
@@ -637,12 +708,13 @@ def compare_pbe0_tda_embeddings(
     )
 
 
-def compare_pbe0_tda_embedding_subspace(
+def compare_tda_embedding_subspace(
     system: MolecularSystem,
     basis: str | BasisSet,
     reference_shell: EmbeddingShell,
     target_shell: EmbeddingShell,
     *,
+    functional: str | FunctionalSpec,
     reference_label: str,
     target_label: str,
     reference_state_indices: Sequence[int],
@@ -670,6 +742,8 @@ def compare_pbe0_tda_embedding_subspace(
         basis: Orbital basis name or `BasisSet` matching ``system``.
         reference_shell: Reference charge selection from `select_embedding_shell`.
         target_shell: Target charge selection from `select_embedding_shell`.
+        functional: Method of both fields, ``"pbe0"`` or ``"cam-b3lyp"``, with its
+            canonical parameters.
         reference_label: Nonempty identifier for ``reference_shell``.
         target_label: Distinct nonempty identifier for ``target_shell``.
         reference_state_indices: Nonempty sequence of distinct one-based state
@@ -705,6 +779,7 @@ def compare_pbe0_tda_embedding_subspace(
             truncated root window.
     """
 
+    method = _require_method(functional)
     if isinstance(reference_state_indices, (str, bytes)) or not isinstance(
         reference_state_indices, (Sequence, np.ndarray)
     ):
@@ -730,6 +805,7 @@ def compare_pbe0_tda_embedding_subspace(
         basis,
         reference_shell,
         target_shell,
+        method=method,
         reference_label=reference_label,
         target_label=target_label,
         top_state_index=ref_1based[-1],
@@ -766,7 +842,8 @@ def compare_pbe0_tda_embedding_subspace(
                 pair.tgt_ints,
                 system=system,
                 orb_basis=pair.orb_basis,
-                aux_basis=aux_basis,
+                aux_basis=pair.aux_basis,
+                lr_tensor=pair.lr_tensor,
                 mol_grid=pair.mol_grid,
                 n_solve=n_tgt_needed,
                 spin_state=pair.spin_state,
@@ -889,12 +966,29 @@ def compare_pbe0_tda_embedding_subspace(
     )
 
 
-def compute_pbe0_tda_embedding_shift_gradient(
+def _gradient_lr_tensor(
+    pair: _TwoFieldPairSolve, tda: TDDFTResult, state_index: int
+) -> np.ndarray | None:
+    """Return the shared long-range tensor, or ``None`` where the gradient has to build its own.
+
+    With another root close to the selected one, the gradient refuses a tensor that it cannot
+    verify, although this one is exact.
+    """
+
+    if pair.lr_tensor is None or (
+        _min_root_gap(tda.excitation_energies, state_index - 1) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+    ):
+        return None
+    return pair.lr_tensor.tensor
+
+
+def compute_tda_embedding_shift_gradient(
     system: MolecularSystem,
     basis: str | BasisSet,
     reference_shell: EmbeddingShell,
     target_shell: EmbeddingShell,
     *,
+    functional: str | FunctionalSpec,
     reference_label: str,
     target_label: str,
     state_index: int = 1,
@@ -910,7 +1004,7 @@ def compute_pbe0_tda_embedding_shift_gradient(
     cpks_tol: float = 1e-10,
     cpks_max_iter: int = 80,
 ) -> EmbeddingShiftGradientResult:
-    """Compute the analytical QM nuclear gradient of a matched PBE0 RI-TDA shift.
+    """Compute the analytical QM nuclear gradient of a matched RI-TDA shift.
 
     Evaluates ``d(omega_target_ev - omega_reference_ev) / dR`` at fixed external
     point-charge coordinates in CPU float64, reusing one vacuum RI build and the
@@ -924,6 +1018,8 @@ def compute_pbe0_tda_embedding_shift_gradient(
         basis: Orbital basis name or `BasisSet` matching ``system``.
         reference_shell: Reference charge selection from `select_embedding_shell`.
         target_shell: Target charge selection from `select_embedding_shell`.
+        functional: Method of both fields, ``"pbe0"`` or ``"cam-b3lyp"``, with its
+            canonical parameters.
         reference_label: Nonempty identifier for ``reference_shell``.
         target_label: Distinct nonempty identifier for ``target_shell``.
         state_index: One-based state index in ``reference_shell`` to differentiate.
@@ -957,6 +1053,7 @@ def compute_pbe0_tda_embedding_shift_gradient(
             or truncated at the top of the solved root window.
     """
 
+    method = _require_method(functional)
     state_idx = _require_pos_int(state_index, "state_index")
     min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
     if min_ovlp == 0.0:
@@ -973,6 +1070,7 @@ def compute_pbe0_tda_embedding_shift_gradient(
         basis,
         reference_shell,
         target_shell,
+        method=method,
         reference_label=reference_label,
         target_label=target_label,
         top_state_index=state_idx,
@@ -1003,7 +1101,8 @@ def compute_pbe0_tda_embedding_shift_gradient(
                 pair.tgt_ints,
                 system=system,
                 orb_basis=pair.orb_basis,
-                aux_basis=aux_basis,
+                aux_basis=pair.aux_basis,
+                lr_tensor=pair.lr_tensor,
                 mol_grid=pair.mol_grid,
                 n_solve=n_tgt_needed,
                 spin_state=pair.spin_state,
@@ -1030,16 +1129,19 @@ def compute_pbe0_tda_embedding_shift_gradient(
     ref_grad = run_ri_tda_gradient(
         system,
         pair.orb_basis,
-        functional="pbe0",
+        functional=pair.method,
         spin_state=pair.spin_state,
         state_index=comparison.reference_state_index,
         n_frozen=pair.n_frozen,
-        aux_basis=aux_basis,
+        aux_basis=pair.aux_basis,
         grid=pair.mol_grid,
         point_charges=reference_shell.field,
         rks_result=comparison.reference_rks,
         tda_result=comparison.reference_tda,
         integrals=pair.ref_ints,
+        b_tensor_lr=_gradient_lr_tensor(
+            pair, comparison.reference_tda, comparison.reference_state_index
+        ),
         cpks_tol=cpks_tol_val,
         cpks_max_iter=cpks_max_iter_val,
         backend="cpu",
@@ -1048,16 +1150,19 @@ def compute_pbe0_tda_embedding_shift_gradient(
     tgt_grad = run_ri_tda_gradient(
         system,
         pair.orb_basis,
-        functional="pbe0",
+        functional=pair.method,
         spin_state=pair.spin_state,
         state_index=comparison.matched_target_state_index,
         n_frozen=pair.n_frozen,
-        aux_basis=aux_basis,
+        aux_basis=pair.aux_basis,
         grid=pair.mol_grid,
         point_charges=target_shell.field,
         rks_result=comparison.target_rks,
         tda_result=comparison.target_tda,
         integrals=pair.tgt_ints,
+        b_tensor_lr=_gradient_lr_tensor(
+            pair, comparison.target_tda, comparison.matched_target_state_index
+        ),
         cpks_tol=cpks_tol_val,
         cpks_max_iter=cpks_max_iter_val,
         backend="cpu",
@@ -1137,7 +1242,7 @@ class EmbeddingBasisFieldMatch:
 
 @dataclass(frozen=True)
 class EmbeddingBasisComparisonResult:
-    """Solver-free comparison of two-field PBE0 RI-TDA shifts across two bases.
+    """Solver-free comparison of two-field RI-TDA shifts across two bases.
 
     Basis differences follow ``target_basis - reference_basis`` on top of each
     side's ``target_field - reference_field`` shift without assuming a meV
@@ -1414,55 +1519,19 @@ def _verify_cross_basis_field(
     )
 
 
-def compare_pbe0_tda_embedding_bases(
+def _compare_embedding_bases(
     reference_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
     reference_basis: BasisSet,
     target_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
     target_basis: BasisSet,
     *,
-    min_overlap: float = 0.7,
-    min_retention: float | None = None,
-    ambiguity_margin: float = 0.05,
-    degeneracy_tol_ev: float = 1e-3,
+    method: FunctionalSpec | None,
+    min_overlap: float,
+    min_retention: float | None,
+    ambiguity_margin: float,
+    degeneracy_tol_ev: float,
 ) -> EmbeddingBasisComparisonResult:
-    """Compare already-solved two-field PBE0 RI-TDA shifts across two basis sets.
-
-    Verifies shared geometry, charge selections, embedding, spin, frozen/active
-    partitioning, functional, and quadrature grid. Builds the rectangular
-    cross-AO overlap once via `compute_cross_ao_overlap` and projects only the
-    selected state or subspace rows in each direction without running SCF, TDA,
-    gradient, or three-center integral calculations.
-
-    Overlap singular values (gated by ``min_overlap``) remain separate from
-    squared retentions (optionally gated by ``min_retention``), and no meV
-    acceptance limit is assumed on ``shift_difference_ev``.
-
-    Args:
-        reference_result: Solved `EmbeddingComparisonResult` or
-            `EmbeddingSubspaceComparisonResult` in ``reference_basis``.
-        reference_basis: Orbital `BasisSet` bound to ``reference_result``.
-        target_result: Solved `EmbeddingComparisonResult` or
-            `EmbeddingSubspaceComparisonResult` of matching rank in ``target_basis``.
-        target_basis: Orbital `BasisSet` bound to ``target_result``.
-        min_overlap: Minimum physical singular value in ``(0.0, 1.0]``. Defaults to ``0.7``.
-        min_retention: Optional minimum squared retention in ``(0.0, 1.0]``.
-        ambiguity_margin: Nonnegative margin between minimum singular value and
-            outside leakage. Defaults to ``0.05``.
-        degeneracy_tol_ev: Nonnegative energy window in eV for split-cluster checks.
-            Defaults to ``1e-3``.
-
-    Returns:
-        `EmbeddingBasisComparisonResult` with per-field physical singular values,
-        bidirectional squared retentions, leakage bounds, and signed
-        ``target_basis - reference_basis`` shift difference in eV.
-
-    Raises:
-        ValueError: If basis roles, conventions, ranks, or provenance records disagree.
-        StateTrackingError: If either field's selection hits a truncated window top,
-            splits a degenerate or mixed cluster, falls below ``min_overlap`` or
-            ``min_retention``, or leaks ambiguously outside the matched cluster.
-        MemoryError: If the shared compute budget refuses the overlap or projections.
-    """
+    """Compare solved pairs. Without ``method``, the first solve names the one that all must use."""
 
     min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
     if min_ovlp == 0.0:
@@ -1529,6 +1598,8 @@ def compare_pbe0_tda_embedding_bases(
     ) > 1e-12 * max(1.0, abs(tgt_q)):
         raise ValueError("reference_result and target_result net MM charges do not match")
 
+    if method is None:
+        method = _require_method(reference_result.reference_rks.functional)
     solves = []
     for side_name, res, basis in (
         ("reference_result", reference_result, reference_basis),
@@ -1548,8 +1619,8 @@ def compare_pbe0_tda_embedding_bases(
             tag = f"{side_name}.{field_name}"
             if not rks.converged or not tda.converged:
                 raise ValueError(f"{tag} solve is not converged")
-            if rks.functional != "pbe0" or tda.functional != "pbe0" or tda.method != "tda":
-                raise ValueError(f"{tag} must be a converged PBE0 TDA solve")
+            if {rks.functional, tda.functional} != {method.name} or tda.method != "tda":
+                raise ValueError(f"{tag} must be a converged {method.name.upper()} TDA solve")
             if float(tda.ground_energy) != float(rks.total_energy):
                 raise ValueError(f"{tag} TDDFTResult.ground_energy disagrees with RKSResult")
             if rks.basis_fingerprint != expected_basis_fp:
@@ -1587,8 +1658,10 @@ def compare_pbe0_tda_embedding_bases(
             "all four solves must share identical n_occ, n_frozen, n_occ_active, and spin_state"
         )
     anchor_rks, _, anchor_model = solves[0]
-    if anchor_model.functional != resolve_functional("pbe0"):
-        raise ValueError("recorded ks_model functional parameters do not match canonical 'pbe0'")
+    if anchor_model.functional != method:
+        raise ValueError(
+            f"recorded ks_model functional parameters do not match canonical {method.name!r}"
+        )
     for rks, _, model in solves[1:]:
         if (
             rks.grid_points != anchor_rks.grid_points
@@ -1664,4 +1737,239 @@ def compare_pbe0_tda_embedding_bases(
         reference_basis_shift_ev=shift_ev_a,
         target_basis_shift_ev=shift_ev_b,
         shift_difference_ev=shift_ev_b - shift_ev_a,
+    )
+
+
+def compare_tda_embedding_bases(
+    reference_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    reference_basis: BasisSet,
+    target_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    target_basis: BasisSet,
+    *,
+    min_overlap: float = 0.7,
+    min_retention: float | None = None,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+) -> EmbeddingBasisComparisonResult:
+    """Compare already-solved two-field RI-TDA shifts across two basis sets.
+
+    Verifies shared geometry, charge selections, embedding, spin, frozen/active
+    partitioning, functional, and quadrature grid. All four solves must use the same
+    functional, PBE0 or CAM-B3LYP, with its canonical parameters. Builds the rectangular
+    cross-AO overlap once via `compute_cross_ao_overlap` and projects only the
+    selected state or subspace rows in each direction without running SCF, TDA,
+    gradient, or three-center integral calculations.
+
+    Overlap singular values (gated by ``min_overlap``) remain separate from
+    squared retentions (optionally gated by ``min_retention``), and no meV
+    acceptance limit is assumed on ``shift_difference_ev``.
+
+    Args:
+        reference_result: Solved `EmbeddingComparisonResult` or
+            `EmbeddingSubspaceComparisonResult` in ``reference_basis``.
+        reference_basis: Orbital `BasisSet` bound to ``reference_result``.
+        target_result: Solved `EmbeddingComparisonResult` or
+            `EmbeddingSubspaceComparisonResult` of matching rank in ``target_basis``.
+        target_basis: Orbital `BasisSet` bound to ``target_result``.
+        min_overlap: Minimum physical singular value in ``(0.0, 1.0]``. Defaults to ``0.7``.
+        min_retention: Optional minimum squared retention in ``(0.0, 1.0]``.
+        ambiguity_margin: Nonnegative margin between minimum singular value and
+            outside leakage. Defaults to ``0.05``.
+        degeneracy_tol_ev: Nonnegative energy window in eV for split-cluster checks.
+            Defaults to ``1e-3``.
+
+    Returns:
+        `EmbeddingBasisComparisonResult` with per-field physical singular values,
+        bidirectional squared retentions, leakage bounds, and signed
+        ``target_basis - reference_basis`` shift difference in eV.
+
+    Raises:
+        ValueError: If basis roles, conventions, ranks, or provenance records disagree.
+        StateTrackingError: If either field's selection hits a truncated window top,
+            splits a degenerate or mixed cluster, falls below ``min_overlap`` or
+            ``min_retention``, or leaks ambiguously outside the matched cluster.
+        MemoryError: If the shared compute budget refuses the overlap or projections.
+    """
+
+    return _compare_embedding_bases(
+        reference_result,
+        reference_basis,
+        target_result,
+        target_basis,
+        method=None,
+        min_overlap=min_overlap,
+        min_retention=min_retention,
+        ambiguity_margin=ambiguity_margin,
+        degeneracy_tol_ev=degeneracy_tol_ev,
+    )
+
+
+def compare_pbe0_tda_embedding_bases(
+    reference_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    reference_basis: BasisSet,
+    target_result: EmbeddingComparisonResult | EmbeddingSubspaceComparisonResult,
+    target_basis: BasisSet,
+    *,
+    min_overlap: float = 0.7,
+    min_retention: float | None = None,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+) -> EmbeddingBasisComparisonResult:
+    """Compare already-solved two-field PBE0 RI-TDA shifts across two basis sets.
+
+    Same as `compare_tda_embedding_bases`, but refuses every other functional.
+    """
+
+    return _compare_embedding_bases(
+        reference_result,
+        reference_basis,
+        target_result,
+        target_basis,
+        method=_METHODS[0],
+        min_overlap=min_overlap,
+        min_retention=min_retention,
+        ambiguity_margin=ambiguity_margin,
+        degeneracy_tol_ev=degeneracy_tol_ev,
+    )
+
+
+def compare_pbe0_tda_embeddings(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    reference_shell: EmbeddingShell,
+    target_shell: EmbeddingShell,
+    *,
+    reference_label: str,
+    target_label: str,
+    state_index: int = 1,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    grid: MolecularGrid | None = None,
+    grid_level: GridLevel | None = None,
+    min_overlap: float = 0.7,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+) -> EmbeddingComparisonResult:
+    """Compare one PBE0 excited state across two point-charge selections.
+
+    Same as `compare_tda_embeddings` with ``functional="pbe0"``.
+    See there for the arguments, the result and the errors.
+    """
+
+    return compare_tda_embeddings(
+        system,
+        basis,
+        reference_shell,
+        target_shell,
+        functional="pbe0",
+        reference_label=reference_label,
+        target_label=target_label,
+        state_index=state_index,
+        spin_state=spin_state,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        aux_basis=aux_basis,
+        grid=grid,
+        grid_level=grid_level,
+        min_overlap=min_overlap,
+        ambiguity_margin=ambiguity_margin,
+        degeneracy_tol_ev=degeneracy_tol_ev,
+    )
+
+
+def compare_pbe0_tda_embedding_subspace(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    reference_shell: EmbeddingShell,
+    target_shell: EmbeddingShell,
+    *,
+    reference_label: str,
+    target_label: str,
+    reference_state_indices: Sequence[int],
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    grid: MolecularGrid | None = None,
+    grid_level: GridLevel | None = None,
+    min_overlap: float = 0.7,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+) -> EmbeddingSubspaceComparisonResult:
+    """Compare a PBE0 excited-state cluster across two point-charge selections.
+
+    Same as `compare_tda_embedding_subspace` with ``functional="pbe0"``.
+    See there for the arguments, the result and the errors.
+    """
+
+    return compare_tda_embedding_subspace(
+        system,
+        basis,
+        reference_shell,
+        target_shell,
+        functional="pbe0",
+        reference_label=reference_label,
+        target_label=target_label,
+        reference_state_indices=reference_state_indices,
+        spin_state=spin_state,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        aux_basis=aux_basis,
+        grid=grid,
+        grid_level=grid_level,
+        min_overlap=min_overlap,
+        ambiguity_margin=ambiguity_margin,
+        degeneracy_tol_ev=degeneracy_tol_ev,
+    )
+
+
+def compute_pbe0_tda_embedding_shift_gradient(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    reference_shell: EmbeddingShell,
+    target_shell: EmbeddingShell,
+    *,
+    reference_label: str,
+    target_label: str,
+    state_index: int = 1,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    grid: MolecularGrid | None = None,
+    grid_level: GridLevel | None = None,
+    min_overlap: float = 0.7,
+    ambiguity_margin: float = 0.05,
+    degeneracy_tol_ev: float = 1e-3,
+    cpks_tol: float = 1e-10,
+    cpks_max_iter: int = 80,
+) -> EmbeddingShiftGradientResult:
+    """Compute the analytical QM nuclear gradient of a matched PBE0 RI-TDA shift.
+
+    Same as `compute_tda_embedding_shift_gradient` with ``functional="pbe0"``.
+    See there for the arguments, the result and the errors.
+    """
+
+    return compute_tda_embedding_shift_gradient(
+        system,
+        basis,
+        reference_shell,
+        target_shell,
+        functional="pbe0",
+        reference_label=reference_label,
+        target_label=target_label,
+        state_index=state_index,
+        spin_state=spin_state,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        aux_basis=aux_basis,
+        grid=grid,
+        grid_level=grid_level,
+        min_overlap=min_overlap,
+        ambiguity_margin=ambiguity_margin,
+        degeneracy_tol_ev=degeneracy_tol_ev,
+        cpks_tol=cpks_tol,
+        cpks_max_iter=cpks_max_iter,
     )

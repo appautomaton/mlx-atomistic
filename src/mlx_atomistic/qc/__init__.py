@@ -53,7 +53,11 @@ if TYPE_CHECKING:
         compare_pbe0_tda_embedding_bases,
         compare_pbe0_tda_embedding_subspace,
         compare_pbe0_tda_embeddings,
+        compare_tda_embedding_bases,
+        compare_tda_embedding_subspace,
+        compare_tda_embeddings,
         compute_pbe0_tda_embedding_shift_gradient,
+        compute_tda_embedding_shift_gradient,
     )
     from mlx_atomistic.qc.embedding_selection import (
         EmbeddingShell,
@@ -651,6 +655,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.embedding_comparison",
         "compare_pbe0_tda_embeddings",
     ),
+    "compare_tda_embedding_bases": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_tda_embedding_bases",
+    ),
+    "compare_tda_embedding_subspace": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_tda_embedding_subspace",
+    ),
+    "compare_tda_embeddings": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compare_tda_embeddings",
+    ),
     "compare_triplet_references": (
         "mlx_atomistic.qc.rohf_excited",
         "compare_triplet_references",
@@ -718,6 +734,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "compute_state_specific_polarization_shift": (
         "mlx_atomistic.qc.polarizable_embedding",
         "compute_state_specific_polarization_shift",
+    ),
+    "compute_tda_embedding_shift_gradient": (
+        "mlx_atomistic.qc.embedding_comparison",
+        "compute_tda_embedding_shift_gradient",
     ),
     "compute_time_derivative_nac": (
         "mlx_atomistic.qc.nonadiabatic",
@@ -1113,6 +1133,9 @@ __all__ = [
     "compare_pbe0_tda_embedding_bases",
     "compare_pbe0_tda_embedding_subspace",
     "compare_pbe0_tda_embeddings",
+    "compare_tda_embedding_bases",
+    "compare_tda_embedding_subspace",
+    "compare_tda_embeddings",
     "compare_triplet_references",
     "compute_aux_schwarz_bounds",
     "compute_cis_soc",
@@ -1142,6 +1165,7 @@ __all__ = [
     "compute_schwarz_shell_pair_bounds",
     "compute_soc_1e_integrals",
     "compute_state_specific_polarization_shift",
+    "compute_tda_embedding_shift_gradient",
     "compute_time_derivative_nac",
     "compute_weighted_block_stats",
     "contract_becke_weight_gradient",
