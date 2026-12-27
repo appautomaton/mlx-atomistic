@@ -448,7 +448,8 @@ class _SteeredSegmentCarry:
 
     prng_key: mx.array | None = None
     rng_step_offset: int | None = None
-    accumulated_work: mx.array | None = None
+    accumulated_work: mx.array | float | None = None
+    accumulated_work_f64: float | None = None
     previous_target: float | None = None
     protocol_time: float = 0.0
     boundary_constraint_error: mx.array | None = None
@@ -645,9 +646,29 @@ def _simulate_steered_nvt(
     )
 
     if segment_carry is not None and segment_carry.accumulated_work is not None:
-        accumulated_work = as_mx_array(segment_carry.accumulated_work)
+        raw_work = segment_carry.accumulated_work
+        if isinstance(raw_work, (int, float, np.integer, np.floating)):
+            accumulated_work_f64 = float(raw_work)
+        else:
+            carry_work_np = np.asarray(as_mx_array(raw_work))
+            carry_work_val = float(carry_work_np.item())
+            if (
+                segment_carry.accumulated_work_f64 is not None
+                and float(
+                    np.asarray(
+                        segment_carry.accumulated_work_f64,
+                        dtype=carry_work_np.dtype,
+                    )
+                )
+                == carry_work_val
+            ):
+                accumulated_work_f64 = float(segment_carry.accumulated_work_f64)
+            else:
+                accumulated_work_f64 = carry_work_val
+    elif segment_carry is not None and segment_carry.accumulated_work_f64 is not None:
+        accumulated_work_f64 = float(segment_carry.accumulated_work_f64)
     else:
-        accumulated_work = mx.array(0.0, dtype=positions.dtype)
+        accumulated_work_f64 = 0.0
 
     if segment_carry is not None and segment_carry.rng_step_offset is not None:
         rng_step_offset = int(segment_carry.rng_step_offset)
@@ -687,13 +708,51 @@ def _simulate_steered_nvt(
     sampled_cv: list[mx.array] = []
     sampled_target: list[mx.array] = []
     sampled_bias_energy: list[mx.array] = []
-    sampled_work: list[mx.array] = []
+    sampled_work: list[float] = []
     diagnostic_steps: list[int] = []
     diagnostic_times: list[float] = []
     diagnostic_cv: list[mx.array] = []
     diagnostic_target: list[mx.array] = []
     diagnostic_bias_energy: list[mx.array] = []
-    diagnostic_work: list[mx.array] = []
+    diagnostic_work: list[float] = []
+    pending_work_cvs: list[mx.array] = []
+    pending_work_targets: list[float] = []
+    pending_work_deltas: list[float] = []
+    pending_sampled_slots: list[tuple[int, int]] = []
+    pending_diagnostic_slots: list[tuple[int, int]] = []
+
+    def _flush_pending_work(*extra_eval: mx.array) -> None:
+        nonlocal accumulated_work_f64
+        if not pending_work_cvs:
+            if extra_eval:
+                mx.eval(*extra_eval)
+            return
+        if len(pending_work_cvs) == 1:
+            batch = pending_work_cvs[0]
+            mx.eval(*extra_eval, batch)
+            cv_values: Sequence[float] = (float(np.asarray(batch)),)
+        else:
+            batch = mx.stack(pending_work_cvs)
+            mx.eval(*extra_eval, batch)
+            cv_values = np.asarray(batch, dtype=np.float64).tolist()
+        cumulative_after: list[float] = []
+        for cv_val, step_target, step_delta in zip(
+            cv_values,
+            pending_work_targets,
+            pending_work_deltas,
+            strict=True,
+        ):
+            accumulated_work_f64 += (-k * (float(cv_val) - step_target)) * step_delta
+            cumulative_after.append(accumulated_work_f64)
+        for slot_idx, step_offset in pending_sampled_slots:
+            sampled_work[slot_idx] = cumulative_after[step_offset]
+        for slot_idx, step_offset in pending_diagnostic_slots:
+            diagnostic_work[slot_idx] = cumulative_after[step_offset]
+        pending_work_cvs.clear()
+        pending_work_targets.clear()
+        pending_work_deltas.clear()
+        pending_sampled_slots.clear()
+        pending_diagnostic_slots.clear()
     potential_energies: list[mx.array] = []
     potential_energy_by_term: dict[str, list[mx.array]] = {}
     kinetic_energies: list[mx.array] = []
@@ -716,13 +775,13 @@ def _simulate_steered_nvt(
             sampled_cv.append(cv)
             sampled_target.append(initial_target_arr)
             sampled_bias_energy.append(bias_energy)
-            sampled_work.append(accumulated_work)
+            sampled_work.append(accumulated_work_f64)
         _record_diagnostic_value(diagnostic_steps, config.initial_step, retain=keep_diagnostics)
         _record_diagnostic_value(diagnostic_times, config.initial_time, retain=keep_diagnostics)
         _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
         _record_diagnostic_value(diagnostic_target, initial_target_arr, retain=keep_diagnostics)
         _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
-        _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
+        _record_diagnostic_value(diagnostic_work, accumulated_work_f64, retain=keep_diagnostics)
         assert potential_energy is not None
         _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
         if keep_diagnostics and energy_by_term is not None:
@@ -857,7 +916,9 @@ def _simulate_steered_nvt(
         cv = bias.collective_variable(next_positions, cell=cell)
         bias_energy = bias.potential_energy(next_positions, cell=cell)
         target_delta = target - previous_target
-        accumulated_work = accumulated_work + (-k * (cv - target)) * target_delta
+        pending_work_cvs.append(cv)
+        pending_work_targets.append(target)
+        pending_work_deltas.append(target_delta)
         previous_target = target
 
         next_acceleration = config.force_to_acceleration_scale * next_forces / masses[:, None]
@@ -895,6 +956,7 @@ def _simulate_steered_nvt(
             if (sample_step or diagnostic_step)
             else None
         )
+        eval_step = current_step % config.evaluation_interval == 0 or local_step == config.steps
         if sample_step:
             if keep_samples or reporters_tuple or is_final_local:
                 mx.eval(state.positions, state.velocities, frame.positions)
@@ -907,7 +969,8 @@ def _simulate_steered_nvt(
                 sampled_cv.append(cv)
                 sampled_target.append(target_arr)
                 sampled_bias_energy.append(bias_energy)
-                sampled_work.append(accumulated_work)
+                pending_sampled_slots.append((len(sampled_work), len(pending_work_cvs) - 1))
+                sampled_work.append(0.0)
             if reporters_tuple:
                 _notify_reporters(
                     reporters_tuple,
@@ -940,7 +1003,11 @@ def _simulate_steered_nvt(
             _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_target, target_arr, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
-            _record_diagnostic_value(diagnostic_work, accumulated_work, retain=keep_diagnostics)
+            if not keep_diagnostics:
+                diagnostic_work.clear()
+                pending_diagnostic_slots.clear()
+            pending_diagnostic_slots.append((len(diagnostic_work), len(pending_work_cvs) - 1))
+            diagnostic_work.append(0.0)
             _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
             if keep_diagnostics and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
@@ -979,22 +1046,22 @@ def _simulate_steered_nvt(
                         cell=cell,
                     ),
                 )
-        if current_step % config.evaluation_interval == 0 or local_step == config.steps:
-            mx.eval(
+        if eval_step:
+            _flush_pending_work(
                 state.positions,
                 state.velocities,
                 state.forces,
                 potential_energy,
                 cv,
-                accumulated_work,
                 key,
             )
 
     if segment_carry is not None:
-        segment_carry.boundary_finite = _finite_boundary(state, accumulated_work)
+        accumulated_work_mx = mx.array(accumulated_work_f64, dtype=positions.dtype)
+        segment_carry.boundary_finite = _finite_boundary(state, accumulated_work_mx)
         mx.eval(
             key,
-            accumulated_work,
+            accumulated_work_mx,
             constraint_error,
             state.positions,
             state.velocities,
@@ -1003,7 +1070,8 @@ def _simulate_steered_nvt(
         )
         segment_carry.prng_key = key
         segment_carry.rng_step_offset = int(rng_step_offset) + int(config.steps)
-        segment_carry.accumulated_work = accumulated_work
+        segment_carry.accumulated_work = accumulated_work_mx
+        segment_carry.accumulated_work_f64 = accumulated_work_f64
         segment_carry.previous_target = float(previous_target)
         segment_carry.protocol_time = float(protocol_time + config.steps * config.dt)
         segment_carry.boundary_constraint_error = constraint_error
@@ -1058,7 +1126,7 @@ def _simulate_steered_nvt(
             tail_shape=(),
             dtype=positions.dtype,
         ),
-        sampled_work=_stack_or_empty(sampled_work, tail_shape=(), dtype=positions.dtype),
+        sampled_work=_array_or_empty(sampled_work, dtype=positions.dtype),
         diagnostic_cv=_stack_or_empty(diagnostic_cv, tail_shape=(), dtype=positions.dtype),
         diagnostic_target=_stack_or_empty(
             diagnostic_target,
@@ -1070,11 +1138,7 @@ def _simulate_steered_nvt(
             tail_shape=(),
             dtype=positions.dtype,
         ),
-        diagnostic_work=_stack_or_empty(
-            diagnostic_work,
-            tail_shape=(),
-            dtype=positions.dtype,
-        ),
+        diagnostic_work=_array_or_empty(diagnostic_work, dtype=positions.dtype),
         final_state=state,
         target_temperature=thermostat.temperature,
     )

@@ -10,7 +10,12 @@ from mlx_atomistic.lj import LennardJonesPotential
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.simulation import Simulation
-from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
+from mlx_atomistic.steering import (
+    SteeredCOMBiasPotential,
+    _simulate_steered_nvt,
+    _SteeredSegmentCarry,
+    simulate_steered_nvt,
+)
 from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
 
 
@@ -403,3 +408,257 @@ def test_steered_session_keeps_its_image_through_segments_minimization_and_resta
         resumed.run(10)
         # A lost image would add about 50 * 12 * 2 * 0.02 = 24.
         assert resumed.summary()["steering"]["accumulated_work"] == pytest.approx(work, abs=1.0)
+
+
+def test_steered_work_accumulates_in_float64_without_fp32_swallowing(monkeypatch):
+    """Tiny work increments starting at 100.0 must not vanish to FP32 rounding."""
+
+    positions = np.zeros((1, 3), dtype=np.float32)
+    velocities = np.zeros((1, 3), dtype=np.float32)
+    # Heavy particle keeps cv near zero so each step adds ~2e-6 work.
+    masses = np.array([1.0e6], dtype=np.float32)
+    target_start = 1.0
+    target_velocity = 1.0e-3
+    k = 2.0
+    dt = 1.0e-3
+    steps = 1000
+    initial_work = 100.0
+
+    # Verify a naive FP32 running sum from 100.0 loses >80% (in fact 100%) of the increment.
+    fp32_work = np.float32(initial_work)
+    fp64_expected_increment = 0.0
+    prev_target = target_start
+    for step in range(1, steps + 1):
+        target = target_start + target_velocity * (step * dt)
+        delta = target - prev_target
+        inc = (-k * (0.0 - target)) * delta
+        fp64_expected_increment += inc
+        fp32_work = np.float32(fp32_work + np.float32(inc))
+        prev_target = target
+    assert float(fp32_work) - initial_work == 0.0
+    assert fp64_expected_increment == pytest.approx(0.002001, rel=1e-4)
+
+    carry = _SteeredSegmentCarry(accumulated_work=mx.array(initial_work, dtype=mx.float32))
+    result = _simulate_steered_nvt(
+        positions,
+        velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        k=k,
+        force_terms=[_ZeroForce()],
+        config=SimulationConfig(
+            dt=dt,
+            steps=steps,
+            sample_interval=250,
+            diagnostic_interval=250,
+            evaluation_interval=50,
+        ),
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+        segment_carry=carry,
+    )
+
+    assert carry.accumulated_work_f64 is not None
+    assert carry.accumulated_work_f64 - initial_work == pytest.approx(
+        fp64_expected_increment, rel=1e-3
+    )
+    assert result.sampled_work.dtype == mx.float32
+    assert result.diagnostic_work.dtype == mx.float32
+    sampled_increment = float(result.sampled_work[-1]) - initial_work
+    diagnostic_increment = float(result.diagnostic_work[-1]) - initial_work
+    assert sampled_increment == pytest.approx(fp64_expected_increment, rel=1e-2)
+    assert diagnostic_increment == pytest.approx(fp64_expected_increment, rel=1e-2)
+
+    # Multi-segment continuation preserves float64 precision across sub-ULP segments.
+    split_carry = _SteeredSegmentCarry(accumulated_work=initial_work)
+    state = None
+    for seg_idx in range(10):
+        seg_res = _simulate_steered_nvt(
+            positions if state is None else state.positions,
+            velocities if state is None else state.velocities,
+            masses=masses,
+            ligand_indices=[0],
+            direction=[1.0, 0.0, 0.0],
+            target_start=target_start,
+            target_velocity=target_velocity,
+            k=k,
+            force_terms=[_ZeroForce()],
+            config=SimulationConfig(
+                dt=dt,
+                steps=100,
+                initial_step=seg_idx * 100,
+                initial_time=seg_idx * 100 * dt,
+                sample_interval=100,
+                diagnostic_interval=100,
+                evaluation_interval=50,
+            ),
+            thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+            initial_forces=None if state is None else state.forces,
+            resumed_boundary=state is not None,
+            record_initial_frame=state is None,
+            segment_carry=split_carry,
+        )
+        state = seg_res.final_state
+    assert split_carry.accumulated_work_f64 is not None
+    assert split_carry.accumulated_work_f64 == pytest.approx(
+        carry.accumulated_work_f64, rel=0.0, abs=1e-10
+    )
+
+    # Work accumulation must not introduce per-step mx.eval synchronizations,
+    # even when diagnostic_interval=1 with evaluation_interval=50.
+    eval_calls = 0
+    original_eval = mx.eval
+
+    def _counting_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return original_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", _counting_eval)
+    diag_res = simulate_steered_nvt(
+        positions,
+        velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        k=k,
+        force_terms=[_ZeroForce()],
+        config=SimulationConfig(
+            dt=dt,
+            steps=200,
+            sample_interval=200,
+            diagnostic_interval=1,
+            evaluation_interval=50,
+        ),
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+    )
+    assert eval_calls <= 6
+    assert diag_res.diagnostic_work.shape == (201,)
+    expected_200 = sum(
+        (-k * (0.0 - (target_start + target_velocity * s * dt))) * (target_velocity * dt)
+        for s in range(1, 201)
+    )
+    assert float(diag_res.diagnostic_work[-1]) == pytest.approx(expected_200, rel=1e-3)
+    assert float(diag_res.sampled_work[-1]) == pytest.approx(expected_200, rel=1e-3)
+
+
+def test_steered_work_retain_diagnostics_false_keeps_latest_work(monkeypatch):
+    """retain_diagnostics=False must keep the latest work on direct and session runs."""
+
+    positions = np.zeros((1, 3), dtype=np.float32)
+    velocities = np.zeros((1, 3), dtype=np.float32)
+    masses = np.array([1.0e6], dtype=np.float32)
+    target_start = 1.0
+    target_velocity = 1.0e-3
+    k = 2.0
+    dt = 1.0e-3
+    # Non-multiple of evaluation_interval=50 to exercise final-step flush.
+    steps = 63
+    expected_work = sum(
+        (-k * (0.0 - (target_start + target_velocity * s * dt))) * (target_velocity * dt)
+        for s in range(1, steps + 1)
+    )
+
+    eval_calls = 0
+    original_eval = mx.eval
+
+    def _counting_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return original_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", _counting_eval)
+    carry = _SteeredSegmentCarry()
+    direct = _simulate_steered_nvt(
+        positions,
+        velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        k=k,
+        force_terms=[_ZeroForce()],
+        config=SimulationConfig(
+            dt=dt,
+            steps=steps,
+            sample_interval=63,
+            diagnostic_interval=1,
+            evaluation_interval=50,
+            retain_diagnostics=False,
+        ),
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+        segment_carry=carry,
+    )
+    assert eval_calls <= 6
+    assert direct.diagnostic_steps.tolist() == [steps]
+    assert direct.diagnostic_work.shape == (1,)
+    assert carry.accumulated_work_f64 is not None
+    assert float(direct.diagnostic_work[-1]) == pytest.approx(
+        carry.accumulated_work_f64, rel=1e-6, abs=1e-7
+    )
+    assert float(direct.diagnostic_work[-1]) == pytest.approx(expected_work, rel=1e-3)
+
+    # Simulation.steered defaults to retain_diagnostics=False across segments.
+    monkeypatch.setattr(mx, "eval", original_eval)
+    session = Simulation.steered(
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        bias_k=k,
+        force_terms=[_ZeroForce()],
+        dt=dt,
+        diagnostic_interval=10,
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+    )
+    session.run(30)
+    session.run(30)
+    seg_result = session._carry.last_result
+    assert seg_result is not None
+    assert seg_result.diagnostic_steps.tolist() == [60]
+    assert seg_result.diagnostic_work.shape == (1,)
+    assert session._carry.segment_carry.accumulated_work_f64 is not None
+    assert float(seg_result.diagnostic_work[-1]) == pytest.approx(
+        session._carry.segment_carry.accumulated_work_f64, rel=1e-6, abs=1e-7
+    )
+    expected_60 = sum(
+        (-k * (0.0 - (target_start + target_velocity * s * dt))) * (target_velocity * dt)
+        for s in range(1, 61)
+    )
+    assert float(seg_result.diagnostic_work[-1]) == pytest.approx(expected_60, rel=1e-3)
+
+    # When a session segment finishes between diagnostic ticks, diagnostic_work still
+    # records the exact work at that last diagnostic tick (step 60), not 0.0 or step 63.
+    session.run(3)
+    session_partial = Simulation.steered(
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=target_start,
+        target_velocity=target_velocity,
+        bias_k=k,
+        force_terms=[_ZeroForce()],
+        dt=dt,
+        diagnostic_interval=10,
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=1),
+    )
+    session_partial.run(30)
+    session_partial.run(33)
+    partial_result = session_partial._carry.last_result
+    assert partial_result is not None
+    assert partial_result.diagnostic_steps.tolist() == [60]
+    assert partial_result.diagnostic_work.shape == (1,)
+    assert float(partial_result.diagnostic_work[-1]) == pytest.approx(expected_60, rel=1e-3)
+    assert session_partial._carry.segment_carry.accumulated_work_f64 == pytest.approx(
+        carry.accumulated_work_f64, rel=1e-6, abs=1e-7
+    )

@@ -3981,6 +3981,55 @@ def _minimum_image_np_f64(
     return displacement + (chosen - base_offset) @ cell_matrix
 
 
+def _validate_fp64_direct_space_pairs(
+    direct_space_pairs: mx.array | NeighborBlocks | np.ndarray,
+    n_atoms: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(direct_space_pairs, NeighborBlocks):
+        valid = np.asarray(direct_space_pairs.valid_mask, dtype=bool)
+        left = np.asarray(direct_space_pairs.left)[valid]
+        right = np.asarray(direct_space_pairs.right)[valid]
+        if left.size > 0 and (
+            np.any(left < 0)
+            or np.any(left >= n_atoms)
+            or np.any(right < 0)
+            or np.any(right >= n_atoms)
+        ):
+            msg = "PME direct-space blocks contain atom indices outside [0, n_atoms)"
+            raise ValueError(msg)
+        return left.astype(np.int64, copy=False), right.astype(np.int64, copy=False)
+
+    raw_pairs = np.asarray(direct_space_pairs)
+    if raw_pairs.ndim != 2 or raw_pairs.shape[1] != 2:
+        msg = "PME direct-space pairs must have shape (n_pairs, 2)"
+        raise ValueError(msg)
+    if raw_pairs.dtype == np.bool_ or not (
+        np.issubdtype(raw_pairs.dtype, np.integer)
+        or np.issubdtype(raw_pairs.dtype, np.floating)
+    ):
+        msg = "PME direct-space pairs must contain integer atom indices"
+        raise ValueError(msg)
+    if np.issubdtype(raw_pairs.dtype, np.floating):
+        if not np.all(np.isfinite(raw_pairs)) or not np.all(raw_pairs == np.floor(raw_pairs)):
+            msg = "PME direct-space pairs must contain integer atom indices"
+            raise ValueError(msg)
+        if raw_pairs.size > 0 and (
+            float(np.min(raw_pairs)) < 0.0 or float(np.max(raw_pairs)) >= float(n_atoms)
+        ):
+            msg = "PME direct-space pairs contain atom indices outside [0, n_atoms)"
+            raise ValueError(msg)
+    elif raw_pairs.size > 0:
+        if np.issubdtype(raw_pairs.dtype, np.signedinteger):
+            out_of_bounds = int(np.min(raw_pairs)) < 0 or int(np.max(raw_pairs)) >= n_atoms
+        else:
+            out_of_bounds = int(np.max(raw_pairs)) >= n_atoms
+        if out_of_bounds:
+            msg = "PME direct-space pairs contain atom indices outside [0, n_atoms)"
+            raise ValueError(msg)
+    pair_arr = raw_pairs.astype(np.int64, copy=False)
+    return pair_arr[:, 0], pair_arr[:, 1]
+
+
 def _pme_coulomb_energy_forces_virial_fp64(
     positions: object,
     charges: object,
@@ -4047,17 +4096,13 @@ def _pme_coulomb_energy_forces_virial_fp64(
     real_energy = 0.0
     real_forces = np.zeros((n_atoms, 3), dtype=np.float64)
     real_virial_atom = np.zeros((3, 3), dtype=np.float64)
-    if direct_space_pairs is not None and _minimum_image_pair_policy_supported(
+    validated_pairs: tuple[np.ndarray, np.ndarray] | None = None
+    if direct_space_pairs is not None:
+        validated_pairs = _validate_fp64_direct_space_pairs(direct_space_pairs, n_atoms)
+    if validated_pairs is not None and _minimum_image_pair_policy_supported(
         real_cutoff, heights
     ):
-        if isinstance(direct_space_pairs, NeighborBlocks):
-            valid = np.asarray(direct_space_pairs.valid_mask, dtype=bool)
-            pair_i = np.asarray(direct_space_pairs.left, dtype=np.int32)[valid]
-            pair_j = np.asarray(direct_space_pairs.right, dtype=np.int32)[valid]
-        else:
-            pair_arr = np.asarray(direct_space_pairs, dtype=np.int32)
-            pair_i = pair_arr[:, 0]
-            pair_j = pair_arr[:, 1]
+        pair_i, pair_j = validated_pairs
         if pair_i.size > 0:
             disp = _minimum_image_np_f64(
                 wrapped_pos[pair_i] - wrapped_pos[pair_j],

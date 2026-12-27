@@ -838,9 +838,9 @@ class RBDihedralPotential:
 class ImproperDihedralPotential(PeriodicDihedralPotential):
     """Periodic or CHARMM-harmonic improper torsion potential.
 
-    A positive periodicity uses the periodic torsion form inherited from
-    :class:`PeriodicDihedralPotential`.  A zero periodicity is the artifact
-    sentinel for the CHARMM harmonic form ``k * wrap(phi + phase)**2``.  The
+    A nonzero periodicity uses the periodic torsion form inherited from
+    :class:`PeriodicDihedralPotential`. A zero periodicity is the artifact
+    sentinel for the CHARMM harmonic form ``k * wrap(phi + phase)**2``. The
     plus sign maps the stored CHARMM/OpenMM equilibrium angle onto this
     runtime's opposite signed dihedral convention.
     """
@@ -858,7 +858,8 @@ class ImproperDihedralPotential(PeriodicDihedralPotential):
         periodic_energy = self.k * (1.0 + mx.cos(periodic_angle))
         harmonic_delta = mx.arctan2(mx.sin(phi + self.phase), mx.cos(phi + self.phase))
         harmonic_energy = self.k * harmonic_delta * harmonic_delta
-        return mx.sum(mx.where(self.periodicity > 0.0, periodic_energy, harmonic_energy))
+        harmonic = self.periodicity == 0.0
+        return mx.sum(mx.where(harmonic, harmonic_energy, periodic_energy))
 
     def energy_forces(
         self,
@@ -5075,12 +5076,16 @@ class NonbondedPotential:
         if self.cutoff is None:
             msg = "cutoff strain pairs require a finite cutoff"
             raise ValueError(msg)
+        pair_cutoff = float(self.cutoff)
+        if self.electrostatics == "pme" and self.pme_config is not None:
+            heights_np = np.asarray(cell.perpendicular_heights, dtype=np.float64)
+            pair_cutoff = max(pair_cutoff, _resolve_real_cutoff(self.pme_config, heights_np))
         shell = float(np.max(np.asarray(cell.lengths, dtype=np.float64))) * strain_epsilon * 1.1
         backend = "mlx_cell_pairs" if cell.is_orthorhombic else "periodic_cell_list"
         pairs = build_neighbor_list(
             positions,
             cell,
-            cutoff=float(self.cutoff),
+            cutoff=pair_cutoff,
             skin=shell,
             backend=backend,
             sort_pairs=False,
@@ -5116,6 +5121,12 @@ class NonbondedPotential:
         if self.cutoff is None:
             msg = "cutoff impulse correction requires a finite cutoff"
             raise ValueError(msg)
+        base_heights = np.asarray(cell.perpendicular_heights, dtype=np.float64)
+        base_coulomb_cutoff = (
+            _resolve_real_cutoff(self.pme_config, base_heights)
+            if needs_coulomb and self.pme_config is not None
+            else float(self.cutoff)
+        )
 
         pairs = (
             self._compact_cutoff_strain_pairs(
@@ -5133,6 +5144,9 @@ class NonbondedPotential:
         base_displacement = cell.minimum_image(positions[left] - positions[right])
         base_r2 = mx.sum(base_displacement * base_displacement, axis=-1)
         base_cutoff_mask = (base_r2 > 0.0) & (base_r2 < self.cutoff * self.cutoff)
+        base_coulomb_mask = (base_r2 > 0.0) & (
+            base_r2 < base_coulomb_cutoff * base_coulomb_cutoff
+        )
         base_lj_mask = topology_mask & base_cutoff_mask
         sigma_ij, epsilon_ij = self._mixed_block_parameters(left, right)
         charge_products = self.charges[left] * self.charges[right]
@@ -5193,10 +5207,26 @@ class NonbondedPotential:
                             )
                         )
                     if needs_coulomb:
-                        distance = mx.sqrt(safe_r2)
-                        coulomb_mask_delta = strained_cutoff_mask.astype(
+                        strained_coulomb_cutoff = (
+                            float(self.pme_config.real_cutoff)
+                            if self.pme_config.real_cutoff is not None
+                            else _resolve_real_cutoff(
+                                self.pme_config,
+                                np.asarray(strained_cell.perpendicular_heights, dtype=np.float64),
+                            )
+                        )
+                        strained_coulomb_mask = (r2 > 0.0) & (
+                            r2 < strained_coulomb_cutoff * strained_coulomb_cutoff
+                        )
+                        coulomb_safe_r2 = mx.where(
+                            strained_coulomb_mask | base_coulomb_mask,
+                            r2,
+                            1.0,
+                        )
+                        distance = mx.sqrt(coulomb_safe_r2)
+                        coulomb_mask_delta = strained_coulomb_mask.astype(
                             positions.dtype
-                        ) - base_cutoff_mask.astype(positions.dtype)
+                        ) - base_coulomb_mask.astype(positions.dtype)
                         coulomb_boundary_energies.append(
                             mx.sum(
                                 coulomb_mask_delta
@@ -5258,12 +5288,15 @@ class NonbondedPotential:
             msg = "component-wise finite-strain virial requires a cutoff"
             raise ValueError(msg)
 
+        heights_np = np.asarray(cell.perpendicular_heights, dtype=np.float64)
+        base_real_cutoff = _resolve_real_cutoff(self.pme_config, heights_np)
+        pair_cutoff = max(float(self.cutoff), base_real_cutoff)
         shell = float(np.max(np.asarray(cell.lengths, dtype=np.float64))) * strain_epsilon * 1.1
         backend = "mlx_cell_pairs" if cell.is_orthorhombic else "periodic_cell_list"
         direct_space_pairs = build_neighbor_list(
             positions,
             cell,
-            cutoff=float(self.cutoff),
+            cutoff=pair_cutoff,
             skin=shell,
             backend=backend,
             sort_pairs=False,
@@ -5343,23 +5376,35 @@ class NonbondedPotential:
                     strained_positions[left] - strained_positions[right]
                 )
                 r2 = mx.sum(displacement * displacement, axis=-1)
-                cutoff_mask = (r2 > 0.0) & (r2 < self.cutoff * self.cutoff)
-                lj_mask = topology_mask & cutoff_mask
-                safe_r2 = mx.where(cutoff_mask, r2, 1.0)
-                distance = mx.sqrt(safe_r2)
-                sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
+                lj_cutoff_mask = (r2 > 0.0) & (r2 < self.cutoff * self.cutoff)
+                lj_mask = topology_mask & lj_cutoff_mask
+                safe_lj_r2 = mx.where(lj_mask, r2, 1.0)
+                sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_lj_r2
                 inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
                 regular_lj = mx.where(
                     lj_mask,
                     4.0 * epsilon_ij * (inv_r6 * inv_r6 - inv_r6) * lj_scales,
                     0.0,
                 )
+                strained_real_cutoff = (
+                    float(self.pme_config.real_cutoff)
+                    if self.pme_config.real_cutoff is not None
+                    else _resolve_real_cutoff(
+                        self.pme_config,
+                        np.asarray(strained_cell.perpendicular_heights, dtype=np.float64),
+                    )
+                )
+                coulomb_cutoff_mask = (r2 > 0.0) & (
+                    r2 < strained_real_cutoff * strained_real_cutoff
+                )
+                safe_coulomb_r2 = mx.where(coulomb_cutoff_mask, r2, 1.0)
+                coulomb_distance = mx.sqrt(safe_coulomb_r2)
                 coulomb_real = mx.where(
-                    cutoff_mask,
+                    coulomb_cutoff_mask,
                     self.coulomb_constant
                     * charge_products
-                    * (1.0 - mx.erf(self.pme_config.alpha * distance))
-                    / distance,
+                    * (1.0 - mx.erf(self.pme_config.alpha * coulomb_distance))
+                    / coulomb_distance,
                     0.0,
                 )
                 pme_components = pme_coulomb_strain_components(

@@ -221,7 +221,132 @@ def test_improper_dihedral_zero_periodicity_uses_charmm_harmonic_form():
     energy, _ = term.energy_forces(positions)
 
     assert float(np.asarray(energy)) == pytest.approx(force_constant * delta**2, abs=1e-6)
+    assert float(np.asarray(term.potential_energy(positions))) == pytest.approx(
+        float(np.asarray(energy)),
+        abs=1e-6,
+    )
     assert_force_matches_finite_difference(term, positions, atol=5e-3)
+
+
+def test_improper_dihedral_negative_periodicity_matches_periodic_energy_forces_and_virial():
+    from mlx_atomistic.md import finite_difference_configurational_virial_oracle
+
+    positions = np.array(
+        [[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [2.2, 2.0, 1.0], [2.4, 2.1, 1.8]],
+        dtype=np.float32,
+    )
+    cell = Cell.cubic(10.0)
+    force_constant = 0.4
+    periodicity = -2.0
+    phase = 0.15
+    term = ImproperDihedralPotential(
+        [(0, 1, 2, 3)],
+        k=force_constant,
+        periodicity=periodicity,
+        phase=phase,
+    )
+
+    phi = reference_periodic_dihedral_angle(positions)
+    expected_periodic = force_constant * (1.0 + np.cos(periodicity * phi + phase))
+    harmonic_delta = np.arctan2(np.sin(phi + phase), np.cos(phi + phase))
+    harmonic_value = force_constant * harmonic_delta**2
+    assert abs(expected_periodic - harmonic_value) > 0.05
+
+    pot_energy = float(np.asarray(term.potential_energy(positions, cell)))
+    ef_energy, ef_forces = term.energy_forces(positions, cell)
+    assert pot_energy == pytest.approx(expected_periodic, abs=1e-6)
+    assert float(np.asarray(ef_energy)) == pytest.approx(expected_periodic, abs=1e-6)
+    assert_force_matches_finite_difference(term, positions, atol=5e-3)
+
+    analytic_virial = np.asarray(
+        term.analytic_virial_tensor(
+            positions,
+            cell=cell,
+            pairs=None,
+            masses=None,
+            molecule_ids=None,
+        )
+    )
+    oracle_virial = np.asarray(
+        finite_difference_configurational_virial_oracle(
+            positions,
+            ef_forces,
+            (term,),
+            cell=cell,
+            pairs=None,
+            strain_epsilon=2.0e-3,
+        )
+    )
+    assert np.max(np.abs(np.diag(analytic_virial))) > 1e-2
+    np.testing.assert_allclose(
+        np.diag(analytic_virial),
+        np.diag(oracle_virial),
+        rtol=5e-3,
+        atol=5e-4,
+    )
+
+
+def test_improper_dihedral_mixed_zero_negative_and_positive_periodicities():
+    from mlx_atomistic.md import finite_difference_configurational_virial_oracle
+
+    positions = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.0, 1.1, 1.0],
+            [2.3, 2.0, 1.1],
+            [2.6, 2.2, 1.9],
+            [3.4, 2.5, 1.7],
+            [3.8, 3.2, 2.4],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.cubic(10.0)
+    quads = [(0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5)]
+    ks = [0.35, 0.45, 0.3]
+    periodicities = [0.0, -2.0, 2.0]
+    phases = [-0.2, 0.25, 0.1]
+
+    mixed = ImproperDihedralPotential(quads, k=ks, periodicity=periodicities, phase=phases)
+    singles = [
+        ImproperDihedralPotential([quad], k=k_val, periodicity=n_val, phase=p_val)
+        for quad, k_val, n_val, p_val in zip(quads, ks, periodicities, phases, strict=True)
+    ]
+
+    expected_energy = sum(
+        float(np.asarray(term.potential_energy(positions, cell))) for term in singles
+    )
+    mixed_pot = float(np.asarray(mixed.potential_energy(positions, cell)))
+    mixed_energy, mixed_forces = mixed.energy_forces(positions, cell)
+    assert mixed_pot == pytest.approx(expected_energy, abs=1e-6)
+    assert float(np.asarray(mixed_energy)) == pytest.approx(expected_energy, abs=1e-6)
+    assert_force_matches_finite_difference(mixed, positions, atol=6e-3)
+
+    analytic_virial = np.asarray(
+        mixed.analytic_virial_tensor(
+            positions,
+            cell=cell,
+            pairs=None,
+            masses=None,
+            molecule_ids=None,
+        )
+    )
+    oracle_virial = np.asarray(
+        finite_difference_configurational_virial_oracle(
+            positions,
+            mixed_forces,
+            (mixed,),
+            cell=cell,
+            pairs=None,
+            strain_epsilon=2.0e-3,
+        )
+    )
+    assert np.max(np.abs(np.diag(analytic_virial))) > 1e-2
+    np.testing.assert_allclose(
+        np.diag(analytic_virial),
+        np.diag(oracle_virial),
+        rtol=5e-3,
+        atol=5e-4,
+    )
 
 
 def test_coulomb_force_matches_finite_difference():
