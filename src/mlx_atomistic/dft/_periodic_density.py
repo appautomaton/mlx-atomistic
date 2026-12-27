@@ -12,6 +12,7 @@ import numpy as np
 from mlx_atomistic.dft._compact import (
     _DEFAULT_COMPACT_BATCH_POLICY,
     _CompactBatch,
+    _CompactBatchPlan,
     _CompactBatchPolicy,
     _CompactLaneState,
 )
@@ -26,16 +27,14 @@ from mlx_atomistic.dft._periodic_models import PeriodicKPointResult
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver, add_observed_work
 
 
-def _density_batch_bytes(batch: _CompactBatch) -> int:
-    return (
-        batch.estimated_transient_bytes
-        + batch.lane_capacity * batch.grid_size * 4
-        + batch.grid_size * 4
-    )
-
-
 def _cached_density_batch_bytes(*, lane_capacity: int, grid_size: int) -> int:
     return (lane_capacity + 1) * grid_size * 4
+
+
+def _density_batch_bytes(batch: _CompactBatch | _CompactBatchPlan, *, grid_size: int) -> int:
+    return batch.estimated_transient_bytes + _cached_density_batch_bytes(
+        lane_capacity=batch.lane_capacity, grid_size=grid_size
+    )
 
 
 def _validated_density_states(
@@ -263,7 +262,9 @@ class _PeriodicDensityBuilder:
         batch: _CompactBatch,
     ) -> int:
         if self.orbital_densities is None:
-            return _density_batch_bytes(batch) + self._symmetry_expansion_bytes(indices)
+            return _density_batch_bytes(
+                batch, grid_size=batch.grid_size
+            ) + self._symmetry_expansion_bytes(indices)
         return (
             _cached_density_batch_bytes(
                 lane_capacity=batch.lane_capacity,
@@ -298,9 +299,9 @@ class _PeriodicDensityBuilder:
             vector_capacity=capacity.vectors,
             active_capacity=capacity.active,
         )
-        estimated_transient_bytes = (
-            _density_batch_bytes(batch) + self._symmetry_expansion_bytes(indices)
-        )
+        estimated_transient_bytes = _density_batch_bytes(
+            batch, grid_size=batch.grid_size
+        ) + self._symmetry_expansion_bytes(indices)
         if estimated_transient_bytes > self.policy.max_transient_bytes:
             msg = "density batch exceeds the complete transient byte budget"
             raise ValueError(msg)

@@ -997,11 +997,20 @@ def test_density_fft_is_no_wider_than_its_states(monkeypatch, kpoints, batch_cap
         with pytest.raises(ValueError, match="transient byte budget"):
             _CompactBatch.from_states(states[-1:], policy=exact, lane_capacity=batch_cap)
 
-    # The SCF chooses its route with the same limit that the density step enforces.
-    for limited, fits in ((exact, True), (short, False)):
-        setup = SimpleNamespace(compact_policy=limited, band_count=2, density_symmetry_plan=None)
-        controller = SimpleNamespace(setup=setup)
-        assert _PeriodicSCFController._separate_density_fits(controller, states) is fits
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a fit check must not pack or evaluate a batch")
+
+    # The SCF chooses its route from the same limit, without building the batch.
+    with monkeypatch.context() as patch:
+        patch.setattr(_CompactBatch, "from_states", unexpected)
+        for name in ("zeros", "stack", "eval"):
+            patch.setattr(mx, name, unexpected)
+        for limited, fits in ((exact, True), (short, False)):
+            setup = SimpleNamespace(
+                compact_policy=limited, band_count=2, density_symmetry_plan=None
+            )
+            controller = SimpleNamespace(setup=setup)
+            assert _PeriodicSCFController._separate_density_fits(controller, states) is fits
 
     captured_observer = RuntimeObserver()
     captured = _density_from_kpoints(
