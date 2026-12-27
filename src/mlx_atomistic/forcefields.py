@@ -1519,7 +1519,11 @@ class NonbondedPotential:
         )
 
     def _openmm_dispersion_coefficient(self) -> float:
-        """Return OpenMM's unswitched long-range LJ correction coefficient."""
+        """Return OpenMM's unswitched long-range LJ correction coefficient.
+
+        Type-pair NBFIX overrides replace the mixed parameters in the average, as
+        in OpenMM's ``CustomNonbondedForce`` long-range correction.
+        """
 
         if not self.use_dispersion_correction:
             return 0.0
@@ -1528,27 +1532,46 @@ class NonbondedPotential:
             raise ValueError(msg)
         sigma = np.asarray(self.sigma, dtype=np.float64)
         epsilon = np.asarray(self.epsilon, dtype=np.float64)
+        override_types = np.zeros_like(sigma)
+        overrides: dict[tuple[int, int], tuple[float, float]] = {}
+        if int(self.nbfix_type_pairs.shape[0]) > 0:
+            override_types = np.asarray(self._nbfix_atom_type_ids, dtype=np.float64)
+            for (left, right), sigma_value, epsilon_value in zip(
+                np.asarray(self._nbfix_type_pair_ids).tolist(),
+                np.asarray(self.nbfix_type_sigma).tolist(),
+                np.asarray(self.nbfix_type_epsilon).tolist(),
+                strict=True,
+            ):
+                overrides[left, right] = overrides[right, left] = (sigma_value, epsilon_value)
         classes, counts = np.unique(
-            np.stack([sigma, epsilon], axis=1),
+            np.stack([sigma, epsilon, override_types], axis=1),
             axis=0,
             return_counts=True,
         )
         sum_sigma12 = 0.0
         sum_sigma6 = 0.0
-        for first_index, ((sigma_i, epsilon_i), count_i) in enumerate(
+        for first_index, ((sigma_i, epsilon_i, type_i), count_i) in enumerate(
             zip(classes, counts, strict=True)
         ):
             same_count = float(count_i * (count_i + 1) // 2)
-            sigma6 = float(sigma_i) ** 6
-            sum_sigma12 += same_count * float(epsilon_i) * sigma6 * sigma6
-            sum_sigma6 += same_count * float(epsilon_i) * sigma6
-            for (sigma_j, epsilon_j), count_j in zip(
+            same_sigma, same_epsilon = overrides.get(
+                (int(type_i), int(type_i)), (float(sigma_i), float(epsilon_i))
+            )
+            sigma6 = same_sigma**6
+            sum_sigma12 += same_count * same_epsilon * sigma6 * sigma6
+            sum_sigma6 += same_count * same_epsilon * sigma6
+            for (sigma_j, epsilon_j, type_j), count_j in zip(
                 classes[:first_index],
                 counts[:first_index],
                 strict=True,
             ):
-                mixed_sigma = 0.5 * (float(sigma_i) + float(sigma_j))
-                mixed_epsilon = float(np.sqrt(float(epsilon_i) * float(epsilon_j)))
+                mixed_sigma, mixed_epsilon = overrides.get(
+                    (int(type_i), int(type_j)),
+                    (
+                        0.5 * (float(sigma_i) + float(sigma_j)),
+                        float(np.sqrt(float(epsilon_i) * float(epsilon_j))),
+                    ),
+                )
                 mixed_count = float(count_i * count_j)
                 mixed_sigma6 = mixed_sigma**6
                 sum_sigma12 += mixed_count * mixed_epsilon * mixed_sigma6 * mixed_sigma6

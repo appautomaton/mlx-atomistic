@@ -34,6 +34,8 @@ one evaluation path. It supports:
 
 - per-atom `σ`, `ε`, and charge
 - Lorentz-Berthelot mixing and CHARMM NBFIX overrides
+- Long-range LJ correction for PME, including type-pair NBFIX overrides. Atom-pair
+  overrides are refused with this correction
 - topology exclusions and explicit nonbonded exceptions
 - independent LJ and Coulomb 1-4 scaling
 - switching functions, cutoffs, and order-2, order-4, or order-5 PME
