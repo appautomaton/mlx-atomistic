@@ -915,6 +915,9 @@ def _charmm_bond_arrays(
                 blocker="unsupported_terms:charmm_missing_bond_parameter",
                 reversible=True,
             )
+            if values[1] <= 0.0:
+                msg = "unsupported_terms:charmm_invalid_bond_parameters"
+                raise TopologyImportError(msg)
             lookup_cache[query] = values
         k, distance = values
         k_values.append(k)

@@ -302,3 +302,66 @@ def test_import_gromacs_top_gro_refuses_atoms_in_another_order(tmp_path: Path):
     np.testing.assert_array_equal(renamed.positions, source.positions)
     assert renamed.atom_names.tolist() == source.atom_names.tolist()
     assert any("names 4 atoms differently" in warning for warning in renamed.metadata.warnings)
+
+
+def test_import_gromacs_accepts_inactive_types_of_distributed_force_fields(tmp_path: Path):
+    from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
+
+    fixture_root = Path("tests/fixtures/gromacs")
+    source = (fixture_root / "native-mini.top").read_text()
+    hydrogen = "H       1.008   0.0     A      0.2500  0.125520\n"
+    top = tmp_path / "types.top"
+
+    def imported(*replacements: tuple[str, str]):
+        text = source
+        for old, new in replacements:
+            assert old in text
+            text = text.replace(old, new)
+        top.write_text(text)
+        return import_gromacs_top_gro(
+            top_path=top, gro_path=fixture_root / "native-mini.gro"
+        )
+
+    # AMBER polar hydrogens have no LJ term. The same files list massless types.
+    inactive = (
+        "H       1       0.0     0.0     A      0.0     0.0\n"
+        "MW      0       0.0     0.0     D      0.0     0.0\n"
+        "MCH3    0       0.0     0.0     A      0.0     0.0\n"
+    )
+    prepared = imported((hydrogen, inactive))
+    assert prepared.symbols.tolist() == ["C", "H", "O", "H"] * 2
+    np.testing.assert_allclose(prepared.masses[:4], [12.011, 1.008, 15.999, 1.008])
+    np.testing.assert_allclose(prepared.sigma[:4], [3.4, 1.0, 3.0, 1.0])
+    np.testing.assert_allclose(prepared.epsilon[:4], [0.276144, 0.0, 0.21, 0.0], rtol=1e-6)
+    pairs = prepared.nonbonded_exception_pairs.tolist()
+    assert prepared.nonbonded_exception_epsilon[pairs.index([0, 3])] == 0.0
+
+    for replacement, code in (
+        (("2 H 1 LIG H1 1  0.05  1.008", "2 MW 1 LIG H1 1  0.05  1.008"), "particle_type_d"),
+        (("2 H 1 LIG H1 1  0.05  1.008", "2 MCH3 1 LIG H1 1  0.05"), "virtual_sites"),
+    ):
+        with pytest.raises(TopologyImportError, match=f"unsupported_terms:gromacs_{code}"):
+            imported((hydrogen, inactive), replacement)
+
+
+@pytest.mark.parametrize(
+    "atomtype",
+    [
+        "H 1.008 0.0 A 0.0 0.125520",
+        "H 1.008 0.0 A -0.25 0.0",
+        "H -1.008 0.0 A 0.25 0.125520",
+        "H 1.008 0.0 X 0.25 0.125520",
+    ],
+)
+def test_import_gromacs_refuses_invalid_atomtypes(tmp_path: Path, atomtype: str):
+    from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
+
+    fixture_root = Path("tests/fixtures/gromacs")
+    top = tmp_path / "invalid.top"
+    top.write_text(
+        (fixture_root / "native-mini.top")
+        .read_text()
+        .replace("H       1.008   0.0     A      0.2500  0.125520", atomtype)
+    )
+    with pytest.raises(TopologyImportError, match="gromacs_malformed_atomtypes"):
+        import_gromacs_top_gro(top_path=top, gro_path=fixture_root / "native-mini.gro")

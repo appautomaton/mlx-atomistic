@@ -277,7 +277,9 @@ def test_water_crosses_the_boundary_without_a_kick(ensemble):
     final = np.asarray(wrapped.final_state.positions, dtype=np.float64)
     difference = final - np.asarray(free.final_state.positions, dtype=np.float64)
     images = np.round(difference / EDGE)
-    np.testing.assert_array_equal(images, -np.ones((3, 3)))
+    # Steering toward an absolute position keeps continuous coordinates.
+    crossed = 0.0 if ensemble == "steered" else -1.0
+    np.testing.assert_array_equal(images, np.full((3, 3), crossed))
     np.testing.assert_allclose(difference, EDGE * images, atol=2.0e-3)
     np.testing.assert_allclose(
         np.asarray(wrapped.final_state.velocities),
