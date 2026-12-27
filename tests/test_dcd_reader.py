@@ -247,12 +247,20 @@ def test_malformed_tail_and_handle_lifetime(monkeypatch):
     next(reader)
     reader.close()
     assert not borrowed.closed and borrowed.tell() == _HEADER + _COORDINATES
+
     path = Path("memory.dcd")
+    real_open = Path.open
+
+    def open_recording(target, *args, **kwargs):
+        if target == path:
+            return stream
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_recording)
     for mode in ("complete", "close", "bad_marker"):
         if mode == "bad_marker":
             data[-1] ^= 1
         stream = io.BytesIO(data)
-        monkeypatch.setattr(Path, "open", lambda *args, stream=stream, **kw: stream)
         reader = iter_dcd_chunks(path, chunk_size=2)
         assert next(reader).n_frames == 2 and not stream.closed
         if mode == "close":
