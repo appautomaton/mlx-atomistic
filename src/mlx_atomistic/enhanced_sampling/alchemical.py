@@ -829,21 +829,20 @@ def assemble_abfe_cycle(
 ) -> ABFECycleResult:
     """Solve complex and solvent MBAR legs and assemble standard ``Delta G_bind``.
 
-    Expects state ``0`` to be the coupled physical state and state ``K - 1`` to
-    be the decoupled end state in both legs, and expects
-    ``restraint_correction_kj_mol`` to follow the release convention
-    ``Delta G_rest_off < 0`` returned by
-    `COMRestraintPotential.standard_state_correction` and
-    `BoreschRestraintPotential.standard_state_correction`:
+    Both legs run from the coupled physical state ``0`` to the decoupled
+    state ``K - 1``. Pass the release free energy returned by
+    `COMRestraintPotential.standard_state_correction` or
+    `BoreschRestraintPotential.standard_state_correction` unchanged. The
+    cycle subtracts this value, which is negative for a tight restraint
+    and can be positive for a loose one.
 
         Delta G_bind = Delta G_solvent - Delta G_complex
                        - Delta G_rest_off + symmetry_correction_kj_mol
 
-    Symmetry accounting: do not double-count rotational symmetry by setting
-    both ``symmetry_number > 1`` in
-    `BoreschRestraintPotential.standard_state_correction` and a nonzero
-    ``symmetry_correction_kj_mol`` here. Apply the symmetry factor in only one
-    place.
+    If only one of ``n`` equivalent, nonoverlapping poses contributed, set
+    ``symmetry_correction_kj_mol`` to ``-kbt * ln(n)`` or use
+    ``symmetry_number=n`` in the Boresch correction. Apply the correction
+    only once. If all equivalent poses contributed, keep both defaults.
 
     Args:
         complex_u_kn: Complex-leg reduced potential matrix of shape
@@ -853,8 +852,7 @@ def assemble_abfe_cycle(
             ``(K_s, N_s)`` with ``K_s >= 2``.
         solvent_n_k: Solvent-leg sample counts per state of shape ``(K_s,)``.
         restraint_correction_kj_mol: Standard-state restraint release free
-            energy ``Delta G_rest_off`` in the energy units of ``kbt``
-            (negative for a tight restraint).
+            energy ``Delta G_rest_off`` in the energy units of ``kbt``.
         kbt: Thermal energy ``k_B * T`` (positive finite scalar).
         complex_g_k: Optional scalar or per-window statistical inefficiencies
             ``g_k >= 1`` for the complex leg. Defaults to ``None``.
