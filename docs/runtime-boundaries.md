@@ -220,9 +220,9 @@ does not compare other conformers or check second derivatives.
 
 ### Interaction, relaxation and binding of two fragments
 
-Two molecules in a finite basis borrow functions from each other, which makes
-a complex look too stable. The counterpoise functions correct this. They answer
-different questions.
+Two molecules in a finite basis borrow functions from each other, which can
+make the complex appear too stable. The counterpoise functions correct this.
+They answer different questions.
 
 | Question | Use | What it leaves out |
 | --- | --- | --- |
@@ -235,7 +235,7 @@ inside each fragment and can point the wrong way along a bond. For the
 subtraction in the last row, keep the functional, basis, auxiliary basis, grid
 level and dispersion the same in all calculations.
 
-This example uses hartree and bohr:
+The example uses hartree and bohr.
 
 ```python
 from mlx_atomistic import qc
@@ -266,15 +266,15 @@ runs on the CPU. A NumPy float64 array becomes float32.
 `QCForceTerm`, `KSForceTerm`, `CISForceTerm`, `TDAForceTerm` and `D3ForceTerm`
 read positions in float64, but the active device decides the type of the
 returned energy and forces. It is float32 on the GPU and float64 on the CPU.
-`minimize_energy` selects the CPU itself in the case above. In a direct call,
-for example for a finite difference, select it explicitly:
+`minimize_energy` selects the CPU itself in the case above. For direct finite
+differences, enter a CPU stream before creating double-precision inputs.
 
 ```python
 import mlx.core as mx
 
 term = qc.D3ForceTerm(["H", "H", "He"], functional="b3lyp", unit="bohr", energy_unit="hartree")
-positions = mx.array([[0, 0, 0], [1.5, 0, 0], [0.7, 0, 5.0]], dtype=mx.float64)
 with mx.stream(mx.cpu):
+    positions = mx.array([[0, 0, 0], [1.5, 0, 0], [0.7, 0, 5.0]], dtype=mx.float64)
     energy, forces = term.energy_forces(positions)
 ```
 
