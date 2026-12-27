@@ -47,6 +47,45 @@ are used only when installed.
   output paths (`--out`, `--dcd-out`, `--thermo-log-out`, `--checkpoint-out`,
   `--topology-out`, `--equilibrated-out`, or `--summary-out`).
 
+### Tell small molecules apart before you rank them
+
+`prepare_molecule_from_file()` keeps a geometry and a net charge. Two
+stereoisomers drawn with opposite wedges then look the same, and so do a
+neutral amino acid and its zwitterion. Before you compare or deduplicate
+ligands, read each record with
+[`read_molfile_record()`](../src/mlx_atomistic/prep/builder/_molfile.py). It
+keeps the formal charge of every atom and the direction of every stereo bond.
+
+```python
+from pathlib import Path
+
+from mlx_atomistic.prep import read_molfile_record
+
+unique = {}
+for text in Path("ligands.sdf").read_text().split("$$$$\n"):
+    if not text.strip():
+        continue
+    try:
+        record = read_molfile_record(text)
+        unique.setdefault(record.comparison_key(), record)
+    except ValueError as error:
+        print("set aside:", text.splitlines()[0], error)
+```
+
+- **Geometry.** `record.molecule` holds the usual input for QC, MLIP and MD,
+  with the same atom order.
+- **Unknowns.** `record.unresolved` lists what the file leaves open or what
+  the reader does not interpret. Examples are an "either" bond, an isotope, a
+  radical or an aromatic bond type. Such a record can be read, but
+  `comparison_key()` refuses it.
+- **Comparison.** Equal keys mean the same charges, bonds, stereo marks and
+  coordinates. Different keys do not prove different molecules, because
+  conformers and other drawings of one molecule differ too. For files with
+  another atom order, pass the known mapping as `atom_order`.
+- **Scope.** Only V2000 records are supported. The reader does not work out
+  chirality, add implicit hydrogens or enumerate tautomers. An unmarked bond
+  means that the file says nothing about its stereochemistry.
+
 ## Interactive In-Memory `Simulation` Runtime
 
 For interactive and multi-segment workflows, `mlx_atomistic.Simulation` (and
