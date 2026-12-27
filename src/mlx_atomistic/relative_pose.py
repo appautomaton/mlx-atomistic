@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.analysis import kabsch_align
+from mlx_atomistic.analysis import _kabsch_rotation
 
 __all__ = ["RelativePose", "measure_relative_pose"]
 
@@ -117,8 +117,7 @@ def _fit_anchors(
     size, reference_size = np.max(np.abs(anchors)), np.max(np.abs(reference))
     if size <= rounding[0] or reference_size <= rounding[1]:
         raise ValueError("the anchors coincide, so they do not determine an orientation")
-    # The size of either set does not affect the best rotation, and the fit assumes values near 1.
-    rotation = kabsch_align(anchors / size, reference / reference_size)[2]
+    rotation = _kabsch_rotation(anchors, reference)
     fitted = anchors @ rotation.T
     # Sums of two of these moments resist a rotation about the third axis. A sum of zero means
     # that turning about it costs nothing, as for a line, or that another rotation fits as well.
@@ -206,8 +205,9 @@ def measure_relative_pose(
     n_points = counts["points"]
     centers = () if handed_centers is None else handed_centers
     n_centers = _count_rows(centers, "handed_centers")
-    # Nothing is read or converted before this request.
-    _admission.admit(8 * (48 * counts["anchors"] + 24 * n_points + 64 * n_centers) + 65_536)
+    # Ten xyz vectors per anchor cover conversion, centering and the normalized
+    # SVD operands. The rotation-only fit needs no aligned trajectory.
+    _admission.admit(8 * (30 * counts["anchors"] + 24 * n_points + 64 * n_centers) + 65_536)
 
     values, sizes = {}, []
     for name, value in named.items():

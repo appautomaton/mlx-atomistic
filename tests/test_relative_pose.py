@@ -264,8 +264,9 @@ def test_malformed_input_is_refused(changes, error, message):
 
 def test_one_fit_and_one_admission_serve_every_correspondence(monkeypatch):
     fits, forecasts = [], []
+    fit = relative_pose._kabsch_rotation
     monkeypatch.setattr(
-        relative_pose, "kabsch_align", lambda *args: fits.append(1) or kabsch_align(*args)
+        relative_pose, "_kabsch_rotation", lambda *args: fits.append(1) or fit(*args)
     )
     monkeypatch.setattr(relative_pose._admission, "admit", forecasts.append)
     n_points = 20_000
