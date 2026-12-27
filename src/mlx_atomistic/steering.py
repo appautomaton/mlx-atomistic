@@ -1003,9 +1003,11 @@ def _simulate_steered_nvt(
             _record_diagnostic_value(diagnostic_cv, cv, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_target, target_arr, retain=keep_diagnostics)
             _record_diagnostic_value(diagnostic_bias_energy, bias_energy, retain=keep_diagnostics)
-            if keep_diagnostics:
-                pending_diagnostic_slots.append((len(diagnostic_work), len(pending_work_cvs) - 1))
-                diagnostic_work.append(0.0)
+            if not keep_diagnostics:
+                diagnostic_work.clear()
+                pending_diagnostic_slots.clear()
+            pending_diagnostic_slots.append((len(diagnostic_work), len(pending_work_cvs) - 1))
+            diagnostic_work.append(0.0)
             _record_diagnostic_value(potential_energies, potential_energy, retain=keep_diagnostics)
             if keep_diagnostics and energy_by_term is not None:
                 for name, energy in energy_by_term.items():
