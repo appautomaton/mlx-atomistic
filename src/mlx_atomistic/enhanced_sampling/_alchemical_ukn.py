@@ -711,7 +711,7 @@ def _reciprocal_ewald_le_ll_fp64(
 def _refuse_contact(frame: int, atom_i: int, atom_j: int, interaction: str) -> NoReturn:
     msg = (
         f"atoms {atom_i} and {atom_j} coincide in frame {frame}, "
-        f"where their {interaction} energy is infinite in at least one state"
+        f"where their {interaction} energy or its derivative is infinite in at least one state"
     )
     raise ValueError(msg)
 
@@ -729,6 +729,19 @@ def _softcore_offset(lambda_lj: float, softcore_alpha: float) -> float:
     return softcore_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
 
 
+def _softcore_shape(u6: np.ndarray, offset: float, chain: float) -> np.ndarray:
+    """Return ``x**2 - x`` for ``x = 1 / (u6 + offset)``, plus ``chain`` times ``x**2 (2 x - 1)``.
+
+    The second part is the change of the first when the offset shrinks. Energies pass zero.
+    """
+
+    inv_x = 1.0 / (u6 + offset)
+    shape = inv_x * inv_x - inv_x
+    if chain != 0.0:
+        shape += chain * (2.0 * inv_x - 1.0) * inv_x * inv_x
+    return shape
+
+
 def _beutler_lj_energy_fp64(
     r2: np.ndarray,
     pair_mask: np.ndarray,
@@ -740,10 +753,15 @@ def _beutler_lj_energy_fp64(
     cutoff: float | None,
     lj_shift: bool,
     switch_distance: float | None,
+    slope: bool = False,
 ) -> float:
-    """Evaluate Beutler soft-core or standard LJ pair energy sum in FP64."""
+    """Evaluate Beutler soft-core or standard LJ pair energy sum in FP64.
 
-    if lambda_lj == 0.0:
+    With ``slope`` the sum is the derivative with respect to ``lambda_lj``, which is finite but
+    not zero for an energy of zero at ``lambda_lj == 0``.
+    """
+
+    if lambda_lj == 0.0 and not slope:
         return 0.0
     offset = _softcore_offset(lambda_lj, softcore_alpha)
     active = pair_mask & (r2 >= 0.0 if offset > 0.0 else r2 > 0.0)
@@ -756,15 +774,15 @@ def _beutler_lj_energy_fp64(
     eps_a = epsilon_ij[active]
     u2 = r2_a * inv_s2_a
     u6 = u2 * u2 * u2
-    inv_x = 1.0 / (u6 + offset)
-    pref = 4.0 * lambda_lj * eps_a
-    u_raw = pref * (inv_x * inv_x - inv_x)
+    # The slope of ``lambda * (x**2 - x)`` includes the change of the offset with lambda.
+    pref = 4.0 * eps_a if slope else 4.0 * lambda_lj * eps_a
+    chain = 2.0 * softcore_alpha * lambda_lj * (1.0 - lambda_lj) if slope else 0.0
+    u_raw = pref * _softcore_shape(u6, offset, chain)
 
     if lj_shift and cutoff is not None:
         rc2_s2 = (cutoff * cutoff) * inv_s2_a
         rc6_s6 = rc2_s2 * rc2_s2 * rc2_s2
-        inv_xc = 1.0 / (rc6_s6 + offset)
-        u_raw = u_raw - pref * (inv_xc * inv_xc - inv_xc)
+        u_raw = u_raw - pref * _softcore_shape(rc6_s6, offset, chain)
 
     if switch_distance is not None and cutoff is not None:
         dist = np.sqrt(r2_a)
@@ -844,8 +862,9 @@ def _eval_sparse_lj_fp64(
     cutoff: float | None,
     lj_shift: bool,
     switch_distance: float | None,
+    slope: bool = False,
 ) -> float:
-    if table is None or lambda_lj == 0.0:
+    if table is None or (lambda_lj == 0.0 and not slope):
         return 0.0
     disp = _minimum_image_fp64(pos[table.atom_i] - pos[table.atom_j], cell_matrix)
     r2 = np.sum(disp * disp, axis=-1)
@@ -863,6 +882,7 @@ def _eval_sparse_lj_fp64(
         cutoff=cutoff,
         lj_shift=lj_shift,
         switch_distance=switch_distance,
+        slope=slope,
     )
 
 
@@ -879,8 +899,14 @@ def _evaluate_alchemical_u_kn_impl(
     annihilate_electrostatics: bool,
     annihilate_sterics: bool,
     ewald_reciprocal_tolerance: float,
+    couplings: tuple[str, ...] | None = None,
 ) -> np.ndarray:
-    """Core FP64 zero-cancellation evaluator for ``evaluate_alchemical_u_kn``."""
+    """Core FP64 zero-cancellation evaluator of reduced energies or their slopes.
+
+    Without ``couplings`` the rows are the energies of ``states``. Otherwise ``states`` holds one
+    state, and the rows are the derivatives of its energy with respect to these couplings. The
+    terms of other couplings are then left out.
+    """
 
     kbt_val = _validate_positive_float(kbt, name="kbt")
     alpha_sc = _validate_non_negative_float(softcore_alpha, name="softcore_alpha")
@@ -911,9 +937,20 @@ def _evaluate_alchemical_u_kn_impl(
     _admission.admit(additional_bytes=_cell_batch_bytes(n_frames))
     cell_mats, _ = _normalize_cells_batch_fp64(frames_cells, n_frames=n_frames, allow_none=False)
     assert cell_mats is not None
-    has_waves = any(s.lambda_electrostatics > 0.0 for s in states) and bool(
+    slope = couplings is not None
+    wants_charges, wants_lj, wants_restraint = (
+        couplings is None or name in couplings
+        for name in ("lambda_electrostatics", "lambda_lj", "lambda_restraints")
+    )
+    # A slope can be finite where the energy vanishes, so it is not left out at zero coupling.
+    needs_scaled_charges = wants_charges and (
+        slope or any(s.lambda_electrostatics > 0.0 for s in states)
+    )
+    has_waves = needs_scaled_charges and bool(
         np.any(np.asarray(base_nonbonded.charges)[list(lig_tuple)] != 0.0)
     )
+    n_rows = len(states) if couplings is None else len(couplings)
+    needs_restraint = restraint is not None and wants_restraint
     assert base_nonbonded.pme_config is not None
     _, wave_limits = _reciprocal_limits(
         cell_mats, alpha=float(base_nonbonded.pme_config.alpha), tolerance=tol
@@ -924,8 +961,8 @@ def _evaluate_alchemical_u_kn_impl(
             base_nonbonded,
             n_frames=n_frames,
             n_lig=len(lig_tuple),
-            n_states=len(states),
-            n_restrained=0 if restraint is None else len(restraint._active_atoms_np),
+            n_states=n_rows,
+            n_restrained=len(restraint._active_atoms_np) if needs_restraint else 0,
             wave_limits=wave_limits if has_waves else None,
         )
     )
@@ -938,7 +975,6 @@ def _evaluate_alchemical_u_kn_impl(
         annihilate_electrostatics=ann_elec,
     )
 
-    k_states = len(states)
     lam_e_arr = np.asarray([float(s.lambda_electrostatics) for s in states], dtype=np.float64)
     lam_lj_arr = np.asarray([float(s.lambda_lj) for s in states], dtype=np.float64)
     lam_rest_arr = np.asarray([float(s.lambda_restraints) for s in states], dtype=np.float64)
@@ -948,17 +984,16 @@ def _evaluate_alchemical_u_kn_impl(
         [lam_lj_to_idx[float(v)] for v in lam_lj_arr.tolist()],
         dtype=np.int64,
     )
-    any_nonzero_lam_e = bool(np.any(lam_e_arr > 0.0))
     has_hard_core = any(
-        val > 0.0 and _softcore_offset(val, alpha_sc) == 0.0 for val in unique_lam_lj
+        (val > 0.0 or slope) and _softcore_offset(val, alpha_sc) == 0.0 for val in unique_lam_lj
     )
 
     # Restraint energies of all frames, from the same coordinates and memory request.
     u_rest_frames = (
-        None if restraint is None else restraint._prepared_energy_fp64(coords_batch, cell_mats)
+        restraint._prepared_energy_fp64(coords_batch, cell_mats) if needs_restraint else None
     )
 
-    u_kn = np.empty((k_states, n_frames), dtype=np.float64)
+    u_kn = np.empty((n_rows, n_frames), dtype=np.float64)
     grid_cell: np.ndarray | None = None
     grid: _ReciprocalGridFP64 | None = None
 
@@ -1007,8 +1042,12 @@ def _evaluate_alchemical_u_kn_impl(
         # 1. Chunked L-E direct-space electrostatics + regular L-E LJ.
         u_dir_le = 0.0
         u_lj_le_by_lam = np.zeros((len(unique_lam_lj),), dtype=np.float64)
-        need_le_coul = tables.has_ligand_charges and any_nonzero_lam_e
-        need_le_lj = any(val > 0.0 for val in unique_lam_lj) and bool(np.any(eps_lig > 0.0))
+        need_le_coul = tables.has_ligand_charges and needs_scaled_charges
+        need_le_lj = (
+            wants_lj
+            and (slope or any(val > 0.0 for val in unique_lam_lj))
+            and bool(np.any(eps_lig > 0.0))
+        )
 
         if n_env > 0 and (need_le_coul or need_le_lj):
             for e_start in range(0, n_env, _ENV_CHUNK_SIZE):
@@ -1075,7 +1114,7 @@ def _evaluate_alchemical_u_kn_impl(
                         safe_sig2 = np.where(lj_mask, sig_chunk * sig_chunk, 1.0)
                         inv_s2_chunk = np.where(lj_mask, 1.0 / safe_sig2, 0.0)
                         for idx_l, lam_lj_val in enumerate(unique_lam_lj):
-                            if lam_lj_val == 0.0:
+                            if lam_lj_val == 0.0 and not slope:
                                 continue
                             u_lj_le_by_lam[idx_l] += _beutler_lj_energy_fp64(
                                 r2,
@@ -1087,14 +1126,15 @@ def _evaluate_alchemical_u_kn_impl(
                                 cutoff=tables.lj_cutoff,
                                 lj_shift=tables.lj_shift,
                                 switch_distance=tables.switch_distance,
+                                slope=slope,
                             )
 
         # 2. Remaining electrostatics: sparse L-E, L-L, reciprocal, self, plasma, vacuum.
         a_elec = 0.0
         b_elec = 0.0
         u_vac_ll = 0.0
-        if tables.has_ligand_charges:
-            if any_nonzero_lam_e:
+        if tables.has_ligand_charges and wants_charges:
+            if needs_scaled_charges:
                 u_corr_le = _eval_sparse_coul_fp64(
                     pos,
                     cmat,
@@ -1201,7 +1241,7 @@ def _evaluate_alchemical_u_kn_impl(
 
         # 3. Remaining LJ: L-L regular, L-E exceptions, L-L exceptions, dispersion tail.
         u_lj_total_by_lam = u_lj_le_by_lam.copy()
-        if not ann_lj:
+        if not ann_lj and not slope:
             u_ll_const = _eval_sparse_lj_fp64(
                 pos,
                 cmat,
@@ -1225,8 +1265,8 @@ def _evaluate_alchemical_u_kn_impl(
             )
             u_lj_total_by_lam += u_ll_const
 
-        for idx_l, lam_lj_val in enumerate(unique_lam_lj):
-            if lam_lj_val > 0.0:
+        for idx_l, lam_lj_val in enumerate(unique_lam_lj if wants_lj else ()):
+            if lam_lj_val > 0.0 or slope:
                 u_lj_total_by_lam[idx_l] += _eval_sparse_lj_fp64(
                     pos,
                     cmat,
@@ -1237,6 +1277,7 @@ def _evaluate_alchemical_u_kn_impl(
                     cutoff=None,
                     lj_shift=False,
                     switch_distance=None,
+                    slope=slope,
                 )
                 if ann_lj:
                     u_lj_total_by_lam[idx_l] += _eval_sparse_lj_fp64(
@@ -1249,6 +1290,7 @@ def _evaluate_alchemical_u_kn_impl(
                         cutoff=tables.lj_cutoff,
                         lj_shift=tables.lj_shift,
                         switch_distance=tables.switch_distance,
+                        slope=slope,
                     ) + _eval_sparse_lj_fp64(
                         pos,
                         cmat,
@@ -1259,16 +1301,34 @@ def _evaluate_alchemical_u_kn_impl(
                         cutoff=None,
                         lj_shift=False,
                         switch_distance=None,
+                        slope=slope,
                     )
             if tables.use_dispersion_correction:
-                c_disp = (
-                    lam_lj_val * (tables.disp_c_le + tables.disp_c_ll)
+                scaled, kept = (
+                    (tables.disp_c_le + tables.disp_c_ll, 0.0)
                     if ann_lj
-                    else lam_lj_val * tables.disp_c_le + tables.disp_c_ll
+                    else (tables.disp_c_le, tables.disp_c_ll)
                 )
+                c_disp = scaled if slope else lam_lj_val * scaled + kept
                 u_lj_total_by_lam[idx_l] += c_disp / grid.volume
 
         # 4. Combine electrostatics, sterics, and restraint across all K states.
+        if couplings is not None:
+            lam_e = float(lam_e_arr[0])
+            slopes = {
+                "lambda_electrostatics": a_elec
+                + 2.0 * lam_e * (b_elec - (0.0 if ann_elec else u_vac_ll)),
+                "lambda_lj": float(u_lj_total_by_lam[0]),
+                "lambda_restraints": (
+                    0.0 if u_rest_frames is None else float(u_rest_frames[frame_idx])
+                ),
+            }
+            u_kn[:, frame_idx] = [slopes[name] / kbt_val for name in couplings]
+            if not np.all(np.isfinite(u_kn[:, frame_idx])):
+                msg = f"frame {frame_idx} has a derivative that float64 cannot represent"
+                raise ValueError(msg)
+            continue
+
         u_elec_states = np.where(
             lam_e_arr > 0.0,
             lam_e_arr * a_elec + (lam_e_arr * lam_e_arr) * b_elec,

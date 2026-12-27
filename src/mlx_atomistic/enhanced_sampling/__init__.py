@@ -12,6 +12,7 @@ if TYPE_CHECKING:
         AlchemicalState,
         assemble_abfe_cycle,
         build_alchemical_force_terms,
+        evaluate_alchemical_derivatives,
         evaluate_alchemical_u_kn,
     )
     from mlx_atomistic.enhanced_sampling.analysis import (
@@ -169,6 +170,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.analysis",
         "count_basin_transitions",
     ),
+    "evaluate_alchemical_derivatives": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "evaluate_alchemical_derivatives",
+    ),
     "evaluate_alchemical_u_kn": (
         "mlx_atomistic.enhanced_sampling.alchemical",
         "evaluate_alchemical_u_kn",
@@ -254,6 +259,7 @@ __all__ = [
     "build_alchemical_force_terms",
     "circular_statistical_inefficiency",
     "count_basin_transitions",
+    "evaluate_alchemical_derivatives",
     "evaluate_alchemical_u_kn",
     "evaluate_umbrella_bias_matrix",
     "metadynamics_time_sliced_convergence",
