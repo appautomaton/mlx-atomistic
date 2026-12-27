@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mlx_atomistic import md
 from mlx_atomistic.prep import cli, runner
 from mlx_atomistic.prep.io import synthetic_prepared_system
 
@@ -299,3 +300,43 @@ def test_explicit_velocity_boundary_never_seeds_or_rescales(initial, monkeypatch
         rescale_initial_velocities=False,
     )
     np.testing.assert_array_equal(result.final_state.velocities, prepared.velocities)
+
+
+def test_heated_molecule_across_a_face_enters_npt_whole(monkeypatch):
+    prepared = _prepared("npt")
+    positions = np.asarray(prepared.positions)
+    # Heating wraps each atom, which splits the molecule at the x face.
+    positions = (positions - positions.mean(axis=0) + [0.0, 6.0, 6.0]).astype(np.float32)
+    prepared = replace(prepared, positions=positions, reference_positions=positions.copy())
+    extents = {"input": [], "move": []}
+    simulate_npt, attempt = cli.simulate_npt, md._attempt_barostat_move
+
+    def record_input(coordinates, velocities, **kwargs):
+        extents["input"].append(np.ptp(np.asarray(coordinates)[:, 0]))
+        return simulate_npt(coordinates, velocities, **kwargs)
+
+    def record_move(state, *args, **kwargs):
+        extents["move"].append(np.ptp(np.asarray(state.positions)[:, 0]))
+        return attempt(state, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "simulate_npt", record_input)
+    monkeypatch.setattr(md, "_attempt_barostat_move", record_move)
+    cli.run_staged_protocol(
+        prepared,
+        config=cli.StagedProtocolConfig(
+            ensemble="npt",
+            minimize_steps=0,
+            heat_steps=2,
+            equil_steps=4,
+            production_steps=0,
+            barostat_interval=2,
+            sample_interval=2,
+            diagnostic_interval=2,
+            restraint_k=0.0,
+            temperature=1.0,
+            dt=1e-4,
+            require_production=False,
+        ),
+    )
+    assert extents["input"][0] > 6.0
+    assert extents["move"] and max(extents["move"]) < 2.0

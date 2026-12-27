@@ -56,6 +56,7 @@ from mlx_atomistic._md_thermodynamics import (
     kinetic_pressure_tensor,
     virial_tensor,
 )
+from mlx_atomistic._molecule_images import molecule_image_offsets
 from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
@@ -80,6 +81,7 @@ from mlx_atomistic.force_runtime import (
     _ExclusiveRouteProfiler,
     _PreparedForcePipeline,
 )
+from mlx_atomistic.forcefields import HarmonicBondPotential
 from mlx_atomistic.lj import LennardJonesPotential, _lj_workspace_bytes
 from mlx_atomistic.metal_kernels import _fused_langevin_baoab_drift
 from mlx_atomistic.neighbors import (
@@ -102,6 +104,7 @@ from mlx_atomistic.runtime import (
     ReadinessReport,
     normalize_virial_support,
 )
+from mlx_atomistic.topology import Topology
 from mlx_atomistic.virtual_sites import VirtualSiteManager
 
 RUNTIME_SYNC_REASONS = (
@@ -2312,6 +2315,43 @@ def _prepare_barostat_topology(
         reduction=None if is_monatomic else _MoleculeReduction.from_ids(labels, dtype=dtype),
         constraint_projection_required=projection_required,
     )
+
+
+def _continuous_molecule_positions(
+    positions: mx.array,
+    *,
+    cell: Cell,
+    force_terms: tuple[ForceTerm, ...],
+    constraints: DistanceConstraints | None,
+    topology: _PreparedBarostatTopology,
+) -> mx.array:
+    """Rejoin molecules that an earlier stage split across the cell.
+
+    Molecular volume moves translate each molecule by its center, which needs
+    continuous coordinates. Bonds come from harmonic bond terms, nonbonded
+    topologies and constraints. The input array is returned when nothing is split.
+    """
+
+    if topology.reduction is None:
+        return positions
+    bonds = [] if constraints is None else [np.asarray(constraints.pairs)]
+    for term in force_terms:
+        if isinstance(term, HarmonicBondPotential):
+            bonds.append(np.asarray(term.bonds))
+        term_topology = getattr(term, "topology", None)
+        if isinstance(term_topology, Topology):
+            bonds.append(np.asarray(term_topology.bonds))
+    if not bonds:
+        return positions
+    edges = np.concatenate([np.asarray(pairs, dtype=np.int64).reshape((-1, 2)) for pairs in bonds])
+    # Topologies can include virtual sites, which NPT rebuilds from their parents.
+    edges = edges[np.all(edges < positions.shape[0], axis=1)]
+    offsets = molecule_image_offsets(
+        np.asarray(positions), edges, cell, molecule_ids=topology.molecule_labels
+    )
+    if offsets is None:
+        return positions
+    return positions + mx.array(offsets, dtype=positions.dtype)
 
 
 def _strained_positions_from_topology(
@@ -5529,6 +5569,8 @@ def simulate_npt(
             Defaults to ``None``.
         molecule_ids: Optional contiguous per-particle molecule identifiers.
             When omitted, each particle is treated as a separate molecule.
+            A molecule that the initial positions split across the cell is
+            rejoined along its bonds and constraints before the first step.
         reporters: Optional runtime reporter(s). Defaults to ``None``.
 
     Returns:
@@ -5636,6 +5678,13 @@ def _simulate_npt(
             particle_count=initial_positions_shape[0],
             dtype=initial_positions.dtype,
             constraints=constraints,
+        )
+        initial_positions = _continuous_molecule_positions(
+            initial_positions,
+            cell=cell,
+            force_terms=terms,
+            constraints=constraints,
+            topology=barostat_topology,
         )
     if isinstance(barostat, CRescaleBarostat) and barostat_topology.constraint_projection_required:
         msg = (
