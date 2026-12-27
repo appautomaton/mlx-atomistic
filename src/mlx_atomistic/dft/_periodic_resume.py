@@ -14,6 +14,7 @@ from mlx_atomistic.dft.grids import RealSpaceGrid
 from mlx_atomistic.dft.kpoints import TimeReversalOwnership, _independent_pair
 from mlx_atomistic.dft.mixing import LinearMixer, PulayDIISMixer
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
+from mlx_atomistic.dft.xc import _float64_grid_integral, _float64_grid_reductions
 
 
 def _owned_device_copy(values: mx.array, *, dtype: mx.Dtype) -> mx.array:
@@ -205,13 +206,12 @@ def _restore_density(
         raise ValueError(msg)
     density_finite = mx.all(mx.isfinite(density))
     density_minimum = mx.min(density)
-    density_count = mx.sum(density) * grid.dv
-    mx.eval(density, density_finite, density_minimum, density_count)
-    if (
-        not bool(density_finite)
-        or float(density_minimum) < -1e-7
-        or abs(float(density_count) - electron_count) > 1e-4
-    ):
+    mx.eval(density, density_finite, density_minimum)
+    if not bool(density_finite) or float(density_minimum) < -1e-7:
+        msg = "periodic resume density is non-finite, negative, or misnormalized"
+        raise ValueError(msg)
+    density_count = _float64_grid_integral(density, grid.dv)
+    if abs(density_count - electron_count) > 1e-4:
         msg = "periodic resume density is non-finite, negative, or misnormalized"
         raise ValueError(msg)
     return _owned_device_copy(density, dtype=mx.float32)
@@ -413,19 +413,19 @@ def _restore_spin_continuation_state(
         & (mx.min(down) >= 0.0)
     )
     total_error = mx.max(mx.abs((up + down) - density))
-    up_count = mx.sum(up) * grid.dv
-    down_count = mx.sum(down) * grid.dv
-    mx.eval(finite, total_error, up_count, down_count)
-    observed_total = float(up_count + down_count)
-    observed_moment = float(up_count - down_count)
-    if (
-        not bool(finite)
-        or float(total_error) > 2.0e-6
-        or abs(observed_total - electron_count) > 1.0e-4
-        or (
-            expected_magnetization is not None
-            and abs(observed_moment - expected_magnetization) > 1.0e-4
-        )
+    mx.eval(finite, total_error)
+    if not bool(finite) or float(total_error) > 2.0e-6:
+        raise ValueError("periodic spin resume densities violate charge or moment")
+    up_count, down_count = _float64_grid_reductions(
+        grid.dv,
+        (up, None),
+        (down, None),
+    )
+    observed_total = up_count + down_count
+    observed_moment = up_count - down_count
+    if abs(observed_total - electron_count) > 1.0e-4 or (
+        expected_magnetization is not None
+        and abs(observed_moment - expected_magnetization) > 1.0e-4
     ):
         raise ValueError("periodic spin resume densities violate charge or moment")
     down_states = _restore_down_owner_states(
