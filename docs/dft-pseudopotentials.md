@@ -50,11 +50,12 @@ inputs without ultrasoft augmentation, PAW or spin-orbit terms run through
 the full periodic surface, including checkpoints. Scalar norm-conserving UPF
 inputs with valid `PP_NLCC` nonlinear core correction are supported on one
 restricted route: spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF, frozen-density bands and analytic
-fixed-cell forces run on CPU or Metal (with host float64 core preprocessing
-and force contractions), while NLCC analytic symmetric stress runs on CPU only.
-Point-group-reduced meshes, pause continuation, and durable checkpoints remain
-closed for NLCC inputs. Parsing an unsupported
+`ProductionPBEExchangeCorrelation` SCF, frozen-density bands, analytic
+fixed-cell forces and analytic or finite-difference stress run on CPU or Metal
+(with host float64 core preprocessing, radial splines, Ewald terms and force
+contractions, plus double-float compensated stress grid reductions on Metal).
+Geometry and cell optimization, point-group-reduced meshes, pause continuation,
+and durable checkpoints remain closed for NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
 or routes before large allocations.
 
@@ -119,9 +120,9 @@ consistency gates do not by themselves establish broad material accuracy.
 - Ultrasoft, PAW and spin-orbit UPF inputs remain unsupported. Scalar
   norm-conserving UPF nonlinear core correction is supported on fixed-occupation
   spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF,
-  frozen-density band and analytic fixed-cell force routes, while NLCC stress
-  remains CPU-only. Spin polarization, smearing, point-group-reduced meshes and
-  checkpoints remain closed.
+  frozen-density band, analytic fixed-cell force and stress routes. Geometry
+  and cell optimization, spin polarization, smearing, point-group-reduced
+  meshes and checkpoints remain closed.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon
   relaxation and one bounded analytic-stress/variable-cell 2H-Silicon path;

@@ -913,7 +913,7 @@ def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays
     mx.eval(grid_total, grid_grad)
     assert len(requests) == 1
 
-    # Non-CPU route stays on float32 without float64 casts and reserves no CPU cast scratch.
+    # Non-CPU route stays on float32 without float64 casts and reserves double-float scratch once.
     monkeypatch.setattr(mod, "_is_cpu_device", lambda: False)
     requests.clear()
     graph_non_cpu = mod._PeriodicAnalyticStressGraph(
@@ -921,7 +921,7 @@ def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays
         base_scf,
         ProductionPBEExchangeCorrelation(),
     )
-    assert requests == []
+    assert requests == [144 * system.grid.size]
     sample = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
     reduced = mod._stable_scaled_real_sum(sample, mx.array(2.0, dtype=mx.float32), factor=0.5)
     mx.eval(reduced)
@@ -929,6 +929,7 @@ def test_analytic_stress_graph_reserves_reduction_scratch_once_and_non_cpu_stays
     assert float(reduced) == pytest.approx(6.0, abs=1.0e-6)
     (grid_non_cpu, _), grad_non_cpu = mx.value_and_grad(graph_non_cpu._grid_terms)(zero)
     mx.eval(grid_non_cpu, grad_non_cpu)
+    assert len(requests) == 1
     assert grid_non_cpu.dtype == mx.float32
     assert grad_non_cpu.dtype == mx.float32
 

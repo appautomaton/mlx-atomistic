@@ -46,14 +46,17 @@ source-matched local transform, compact nonlocal SCF and bands, analytic
 fixed-cell forces, unpolarized analytic stress and content-bound checkpoints.
 Scalar norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction
 have one explicitly bounded route for spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation`. SCF, frozen-density bands and analytic
-fixed-cell forces run on CPU or Metal, while NLCC analytic symmetric stress
-runs on CPU only. The frozen core density is built once per geometry and grid in
-float64 host preprocessing, enters only float32 MLX exchange-correlation
-evaluation on the selected device, and is excluded from valence electron count,
-Hartree electrostatics, double-counting subtraction and Ewald charges.
-Checkpoints, pause continuation, spin polarization, smearing, Metal stress,
-point-group-reduced meshes and other functionals fail closed for NLCC inputs.
+`ProductionPBEExchangeCorrelation`. SCF, frozen-density bands, analytic
+fixed-cell forces and analytic or finite-difference stress run on CPU or Metal.
+The frozen core density is built once per geometry and grid in float64 host
+preprocessing, enters only float32 MLX exchange-correlation evaluation on the
+selected device, and is excluded from valence electron count, Hartree
+electrostatics, double-counting subtraction and Ewald charges. Analytic stress
+retains float64 host spline and Ewald setup, float64 grid reductions on CPU,
+and double-float compensated forward and backward grid reductions on Metal.
+Geometry and cell optimization, checkpoints, pause continuation, spin
+polarization, smearing, point-group-reduced meshes and other functionals fail
+closed for NLCC inputs.
 Synthetic UPF force and stress checks do not establish external material
 accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
 The production periodic GTH path retains its separate analytic radial
