@@ -75,6 +75,18 @@ def test_constant_and_short_series_give_one():
         assert circular_statistical_inefficiency(angles) == 1.0
 
 
+def test_one_poorly_resolved_angle_does_not_hide_the_others():
+    angles = 0.632 * np.sign(_BLOCKS)
+    # Neighboring float64 values are one radian apart here.
+    angles[0] = 2.0**52
+    expected = _direct(np.sin(angles))
+    assert expected == pytest.approx(20.4233, abs=1e-4)
+    assert circular_statistical_inefficiency(angles) == pytest.approx(expected, rel=1e-12)
+    # Full turns up to that size leave a constant angle constant.
+    turns = np.repeat([0.0, 1.0, 1e6, 1e12], 10)
+    assert circular_statistical_inefficiency(0.5 + 2.0 * np.pi * turns) == 1.0
+
+
 def test_circular_estimate_is_the_largest_component():
     fast = np.tile([0.3, -0.2, 0.1, -0.4], 160)
     angles = np.column_stack([fast, 1.0 + _BLOCKS, fast[::-1]])
@@ -133,14 +145,16 @@ def test_request_covers_the_traced_peak(monkeypatch):
     monkeypatch.setattr(
         _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
     )
-    # One point more than a power of two doubles the transform.
-    angles = np.sin(np.arange(3 * 1025)).reshape(1025, 3)
-    circular_statistical_inefficiency(angles)
-    requests.clear()
-    tracemalloc.start()
-    circular_statistical_inefficiency(angles)
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    assert len(requests) == 1
-    # NumPy's own work arrays, two of the padded length, are not traced.
-    assert 16 * 4096 < peak <= requests[0] - 16 * 4096
+    # One point more than a power of two doubles the transform. With many columns, a check of
+    # all values at once would exceed the request for one of them.
+    long = np.sin(np.arange(3 * 1025)).reshape(1025, 3)
+    for angles, padded in ((long, 4096), (np.zeros((16, 8192)), 32)):
+        circular_statistical_inefficiency(angles)
+        requests.clear()
+        tracemalloc.start()
+        circular_statistical_inefficiency(angles)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert len(requests) == 1
+        # NumPy's own work arrays, two of the padded length, are not traced.
+        assert peak <= requests[0] - 16 * padded

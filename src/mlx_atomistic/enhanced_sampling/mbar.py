@@ -1285,8 +1285,9 @@ def circular_statistical_inefficiency(
     dimension (and optional ``bias_energies``) so wraps across ``+-pi`` never
     create artificial jumps. Returns the maximum across components, clamped to
     at least ``1.0``. Each component is treated as in ``statistical_inefficiency``.
-    Changes of a cosine or sine within the rounding of its angle, such as those
-    between ``a`` and ``a + 2 * pi``, count as constant.
+    A cosine or sine is constant if every sample agrees with the one at the
+    smallest angle within the rounding of its own angle, as ``a`` and
+    ``a + 2 * pi`` do.
 
     Args:
         angles: Torsion angle time series in radians, shape ``(N,)`` or
@@ -1319,17 +1320,20 @@ def circular_statistical_inefficiency(
     if n_samples < 1 or dim < 1:
         msg = f"angles must be non-empty, got shape {arr.shape}"
         raise ValueError(msg)
-    if not np.all(np.isfinite(arr)):
+    if not all(np.all(np.isfinite(arr[:, col])) for col in range(dim)):
         msg = "angles must be finite"
         raise ValueError(msg)
 
     g_max = 1.0
     for col in range(dim):
         theta = arr[:, col]
-        rounding = 4.0 * np.finfo(np.float64).eps * float(np.max(np.abs(theta)))
+        # A cosine or sine carries the rounding of its own angle. The smallest angle is resolved
+        # best, so each sample is compared with that one, within its own rounding.
+        rounding = 4.0 * np.finfo(np.float64).eps * np.abs(theta)
+        origin = int(np.argmin(rounding))
         for project in (np.cos, np.sin):
             component = project(theta)
-            if np.ptp(component) > rounding:
+            if np.any(np.abs(component - component[origin]) > rounding):
                 g_max = max(g_max, _geyer_ips_1d(component))
 
     if bias_energies is not None:
