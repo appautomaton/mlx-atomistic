@@ -10,6 +10,13 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._autocorrelation import (
+    autocorrelation,
+    autocorrelation_bytes,
+    conversion_bytes,
+    series_length,
+)
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.photophysics import (
@@ -782,7 +789,9 @@ def estimate_statistical_inefficiency(series: Sequence[float] | np.ndarray) -> f
         g = max(1.0, 1.0 + 2.0 * sum_{t >= 1, C(t) > 0} (1 - t / N) * C_mon(t))
 
     stopping at the first lag ``t >= 1`` where ``C(t) <= 0``. Returns ``1.0``
-    cleanly for constant or short (``N < 4``) series.
+    for constant or short (``N < 4``) series, which does not show that their
+    values are independent. A common offset, the sign and the scale do not matter,
+    as far as float64 represents the fluctuations.
 
     Args:
         series: Nonempty 1D sequence or array of finite real observations.
@@ -793,45 +802,30 @@ def estimate_statistical_inefficiency(series: Sequence[float] | np.ndarray) -> f
     Raises:
         ValueError: If ``series`` is empty, non-1D, non-numeric, or contains
             non-finite values.
+        MemoryError: If the conversion and the transforms exceed the shared
+            memory budget.
     """
 
-    arr = _as_real_f64_1d(series, "series")
-    n = int(arr.shape[0])
-    if n < 4 or bool(np.all(arr == arr[0])):
+    _admission.admit(
+        additional_bytes=conversion_bytes(series) + autocorrelation_bytes(series_length(series))
+    )
+    return _monotone_inefficiency(_as_real_f64_1d(series, "series"))
+
+
+def _monotone_inefficiency(arr: np.ndarray) -> float:
+    """Sum the initial positive monotone sequence of a finite float64 series."""
+
+    rho = autocorrelation(arr)
+    if rho is None:
         return 1.0
-
-    mean_val = float(math.fsum(arr)) / float(n)
-    dx = arr - mean_val
-    scale = float(np.max(np.abs(dx)))
-    if not math.isfinite(scale) or scale <= 0.0:
-        return 1.0
-    dx = dx / scale
-    var_sum = float(np.dot(dx, dx))
-    if not math.isfinite(var_sum) or var_sum <= 0.0:
-        return 1.0
-
-    n_fft = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(dx, n=n_fft)
-    acf_raw = np.fft.irfft(spec.real * spec.real + spec.imag * spec.imag, n=n_fft)[:n]
-
-    denom = float(acf_raw[0])
-    if not math.isfinite(denom) or denom <= 0.0:
-        return 1.0
-
-    c_mon = 1.0
-    terms: list[float] = []
-    inv_n = 1.0 / float(n)
-    for lag in range(1, n):
-        n_pairs = n - lag
-        c_lag = (float(n) / float(n_pairs)) * (float(acf_raw[lag]) / denom)
-        if not math.isfinite(c_lag) or c_lag <= 0.0:
-            break
-        if c_lag < c_mon:
-            c_mon = c_lag
-        terms.append((1.0 - float(lag) * inv_n) * c_mon)
-
-    g_val = 1.0 + 2.0 * math.fsum(terms)
-    return float(min(float(n), max(1.0, g_val)))
+    n = rho.shape[0]
+    ended = np.flatnonzero(rho[1:] <= 0.0)
+    lags = np.arange(1, int(ended[0]) + 1 if ended.size else n)
+    # The share of pairs at each lag turns the biased sums into averages.
+    share = 1.0 - lags / n
+    averages = np.minimum(rho[lags] / share, 1.0)
+    np.minimum.accumulate(averages, out=averages)
+    return float(min(float(n), max(1.0, 1.0 + 2.0 * float(share @ averages))))
 
 
 def select_decorrelated_frames(
@@ -867,6 +861,8 @@ def select_decorrelated_frames(
         ValueError: If ``replicas`` is empty, contains invalid or duplicate
             replica records, has mismatched atom counts, or has out-of-range
             ``burn_in_fraction`` or ``min_stride``.
+        MemoryError: If the transforms of the longest trace exceed the shared
+            memory budget.
     """
 
     if isinstance(replicas, (str, bytes)) or len(replicas) < 1:
@@ -908,10 +904,20 @@ def select_decorrelated_frames(
             )
             raise ValueError(msg)
 
+    burn_ins = [
+        min(rep.n_frames - 1, int(math.floor(burn_frac * float(rep.n_frames)))) for rep in replicas
+    ]
+    # One series at a time and before any frame is copied, so the longest one sets the peak.
+    longest = max(rep.n_frames - burn_in for rep, burn_in in zip(replicas, burn_ins, strict=True))
+    _admission.admit(additional_bytes=autocorrelation_bytes(longest))
+    inefficiencies = [
+        _monotone_inefficiency(rep.observable_trace[burn_in:])
+        for rep, burn_in in zip(replicas, burn_ins, strict=True)
+    ]
+
+    for rep, burn_in, g_r in zip(replicas, burn_ins, inefficiencies, strict=True):
         n_raw = rep.n_frames
-        burn_in = min(n_raw - 1, int(math.floor(burn_frac * float(n_raw))))
         n_eq = n_raw - burn_in
-        g_r = estimate_statistical_inefficiency(rep.observable_trace[burn_in:])
         stride_r = max(stride_floor, int(math.ceil(g_r)))
         selected_indices = tuple(range(burn_in, n_raw, stride_r))
         idx_arr = np.asarray(selected_indices, dtype=np.int64)

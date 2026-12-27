@@ -12,6 +12,8 @@ from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import logsumexp
 
+from mlx_atomistic._autocorrelation import autocorrelation
+
 _EIG_TOL = 1e-12
 _DIGEST_CHUNK_COLS = 8_192
 
@@ -959,41 +961,14 @@ def _scale_mbar_covariance_g_k(
 def _geyer_ips_1d(series: np.ndarray) -> float:
     """Compute Geyer's initial positive sequence statistical inefficiency."""
 
-    x = np.asarray(series, dtype=np.float64)
-    n = x.shape[0]
-    if n < 4:
-        return 1.0
-    x_min = float(np.min(x))
-    x_max = float(np.max(x))
-    if x_min == x_max:
-        return 1.0
-    abs_max = max(abs(x_min), abs(x_max))
-    if abs_max == 0.0 or not np.isfinite(abs_max):
-        return 1.0
-    x_norm = x / abs_max
-    centered = x_norm - float(np.mean(x_norm))
-    max_centered = float(np.max(np.abs(centered)))
-    if max_centered <= 1e-12 or not np.isfinite(max_centered):
-        return 1.0
-    scaled = centered / max_centered
-    variance = float(np.dot(scaled, scaled)) / float(n)
-    if variance <= 1e-24 or not np.isfinite(variance):
-        return 1.0
-
-    fft_size = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(scaled, n=fft_size)
-    acf = np.fft.irfft(spec * np.conj(spec), n=fft_size)[:n]
-    if acf[0] <= 0.0 or not np.isfinite(acf[0]):
-        return 1.0
-
     # Biased positive-semidefinite autocorrelation (Geyer 1992 Theorem 3.1).
-    rho = acf / acf[0]
-
-    max_pairs = n // 2
+    rho = autocorrelation(series)
+    if rho is None:
+        return 1.0
     sum_gamma = 0.0
-    for m in range(max_pairs):
+    for m in range(rho.shape[0] // 2):
         gamma_m = float(rho[2 * m] + rho[2 * m + 1])
-        if gamma_m <= 0.0 or not np.isfinite(gamma_m):
+        if gamma_m <= 0.0:
             break
         sum_gamma += gamma_m
     return max(1.0, 2.0 * sum_gamma - 1.0)

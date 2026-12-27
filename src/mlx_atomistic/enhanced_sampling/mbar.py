@@ -10,6 +10,11 @@ import numpy as np
 from scipy.special import logsumexp
 
 from mlx_atomistic import _admission
+from mlx_atomistic._autocorrelation import (
+    autocorrelation_bytes,
+    conversion_bytes,
+    series_length,
+)
 from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _EIG_TOL,
     _as_real_float64_array,
@@ -1239,6 +1244,9 @@ def statistical_inefficiency(series: np.ndarray) -> float:
 
     Computes Geyer's initial positive sequence estimator ``g = 1 + 2 * tau_int``
     using biased FFT autocorrelation and clamps the result to at least ``1.0``.
+    A common offset, the sign and the scale of the series do not matter, as far as
+    float64 represents the fluctuations. A constant series and one with fewer than
+    four samples give ``1.0``, which does not show that the samples are independent.
 
     Args:
         series: One-dimensional finite real-valued time series with at least
@@ -1250,8 +1258,13 @@ def statistical_inefficiency(series: np.ndarray) -> float:
     Raises:
         ValueError: If ``series`` is empty, not 1D, boolean, complex, or
             contains non-finite values.
+        MemoryError: If the conversion and the transforms exceed the shared
+            memory budget.
     """
 
+    _admission.admit(
+        additional_bytes=conversion_bytes(series) + autocorrelation_bytes(series_length(series))
+    )
     arr = _as_real_float64_array(series, name="series")
     if arr.ndim != 1 or arr.shape[0] < 1:
         msg = f"series must be a non-empty 1D array, got shape {arr.shape}"
@@ -1271,7 +1284,9 @@ def circular_statistical_inefficiency(
     Evaluates autocorrelation on ``(cos(theta), sin(theta))`` for each torsion
     dimension (and optional ``bias_energies``) so wraps across ``+-pi`` never
     create artificial jumps. Returns the maximum across components, clamped to
-    at least ``1.0``.
+    at least ``1.0``. Each component is treated as in ``statistical_inefficiency``.
+    Changes of a cosine or sine within the rounding of its angle, such as those
+    between ``a`` and ``a + 2 * pi``, count as constant.
 
     Args:
         angles: Torsion angle time series in radians, shape ``(N,)`` or
@@ -1284,8 +1299,16 @@ def circular_statistical_inefficiency(
 
     Raises:
         ValueError: If inputs have invalid shapes or non-finite values.
+        MemoryError: If the conversions and the transforms exceed the shared
+            memory budget.
     """
 
+    # One component at a time, so the columns share the arrays of the transforms.
+    _admission.admit(
+        additional_bytes=conversion_bytes(angles)
+        + conversion_bytes(bias_energies)
+        + autocorrelation_bytes(series_length(angles))
+    )
     arr = _as_real_float64_array(angles, name="angles")
     if arr.ndim == 1:
         arr = arr[:, None]
@@ -1303,8 +1326,11 @@ def circular_statistical_inefficiency(
     g_max = 1.0
     for col in range(dim):
         theta = arr[:, col]
-        g_max = max(g_max, _geyer_ips_1d(np.cos(theta)))
-        g_max = max(g_max, _geyer_ips_1d(np.sin(theta)))
+        rounding = 4.0 * np.finfo(np.float64).eps * float(np.max(np.abs(theta)))
+        for project in (np.cos, np.sin):
+            component = project(theta)
+            if np.ptp(component) > rounding:
+                g_max = max(g_max, _geyer_ips_1d(component))
 
     if bias_energies is not None:
         bias = _as_real_float64_array(bias_energies, name="bias_energies")
