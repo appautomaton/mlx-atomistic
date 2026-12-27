@@ -32,6 +32,14 @@ from mlx_atomistic.dft import _periodic_checkpoint_codec as codec
 from mlx_atomistic.dft import _periodic_checkpoint_runner as checkpoint
 from mlx_atomistic.dft import _periodic_davidson as davidson
 from mlx_atomistic.dft import _periodic_scf_engine as engine
+from mlx_atomistic.dft._compact import _CompactBatchPolicy
+from mlx_atomistic.dft._memory import _compact_davidson_bytes
+from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
+from mlx_atomistic.dft._periodic_davidson_scheduler import (
+    _DavidsonApplicationTicket,
+    _DavidsonScheduler,
+)
+from mlx_atomistic.dft._periodic_orthonormalization import _Complex64RankPolicy
 
 
 def _unexpected(*_args, **_kwargs):
@@ -182,3 +190,59 @@ def test_standalone_solves_check_the_budget_before_work(monkeypatch, budget, per
     with pytest.raises(MemoryError, match="test budget"):
         atomic_radial.solve_all_electron_atom(1, {(1, 0): 1.0}, n_grid=50)
     assert len(budget.requests) == 4
+
+
+@pytest.mark.parametrize("shape_policy", ["stable", "finite-buckets"])
+@pytest.mark.parametrize(
+    ("owners", "batch_cap", "lanes"),
+    [(5, 8, 8), (8, 8, 8), (9, 8, 8), (2, 8, 2), (5, 6, 6)],
+    ids=["padded", "full", "split", "exact", "capped"],
+)
+def test_davidson_forecast_covers_the_scheduled_batch(owners, batch_cap, lanes, shape_policy):
+    grid = RealSpaceGrid((5, 5, 5), (8.0, 8.0, 8.0))
+    basis = PlaneWaveBasis(grid, 8.0)
+    operator = PeriodicKohnShamOperator(basis, mx.zeros(grid.shape))
+    config = PeriodicDavidsonConfig(max_subspace_size=2)
+    rank_policy = _Complex64RankPolicy()
+    token = _FixedHamiltonianToken.create(operator, config, 2, rank_policy)
+    tickets = tuple(
+        _DavidsonApplicationTicket(
+            lane_id=f"lane-{index}",
+            operator=operator,
+            config=config,
+            n_bands=2,
+            rank_policy=rank_policy,
+            token=token,
+            vectors=davidson._initial_trial(basis, 2, None),
+            observer=None,
+        )
+        for index in range(owners)
+    )
+    batches = []
+    scheduler = _DavidsonScheduler(
+        policy=_CompactBatchPolicy(batch_cap=batch_cap, shape_policy=shape_policy),
+        submission_callback=lambda _status, _index, submission, batch, _failures: batches.append(
+            (len(submission), batch)
+        ),
+    )
+    scheduler.bind(tickets)
+    assert not scheduler.apply(tickets).failures
+
+    def forecast(count, max_transient_bytes=1 << 30):
+        return _compact_davidson_bytes(
+            grid.size,
+            (basis.active_count,) * count,
+            n_bands=2,
+            max_subspace_size=2,
+            batch_cap=batch_cap,
+            max_transient_bytes=max_transient_bytes,
+        )
+
+    logical, batch = batches[0]
+    assert (logical, batch.lane_capacity) == (min(owners, batch_cap), lanes)
+    # A zero transient limit leaves only the solve states, one set per owner.
+    states = forecast(owners, 0)
+    assert states * lanes == forecast(lanes, 0) * owners
+    transient = forecast(owners) - states
+    assert transient == forecast(lanes) - forecast(lanes, 0)
+    assert transient >= operator._estimated_batch_transient_bytes((operator,) * logical, batch)
