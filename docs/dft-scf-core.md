@@ -45,13 +45,24 @@ initial orbital coefficients (`initial_orbitals` or `initial_coefficients`). A
 supplied starting density is renormalized to the target electron count before
 the first cycle so continuation never drifts total charge.
 
+A collinear spin calculation splits `initial_density` with one ratio for the
+whole grid. Pass `initial_spin_densities=(up, down)` to `run_periodic_scf(...)`
+instead to keep the shape of the spin polarization, for example from the
+`spin_channels` of a converged result at a nearby geometry. A fixed
+magnetization scales each channel to its electron count. An unconstrained
+calculation keeps the ratio between the channels and scales their sum.
+Antiparallel moments with zero net magnetization need this argument, because
+one ratio starts them without spin polarization.
+
 On the periodic path, geometry relaxation (`optimize_periodic_geometry`),
 variable-cell relaxation (`optimize_periodic_cell`), the optional ASE bridge
 (`mlx_atomistic.ase.MLXCalculator.from_periodic_dft`), and Born-Oppenheimer MD
 (`mlx_atomistic.bomd.PeriodicDFTForceTerm`) reuse converged densities and
 orbital continuation coefficients across steps. `PeriodicDFTForceTerm` adds
 clamped, renormalized step-to-step density extrapolation to cut SCF iterations
-during MD trajectories.
+during MD trajectories. With collinear spin it extrapolates the up and down
+densities separately. Its first step still uses one ratio, so an MD run at zero
+net magnetization stays without spin polarization.
 
 ## Forces and Stress
 

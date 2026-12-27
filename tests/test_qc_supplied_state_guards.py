@@ -16,6 +16,7 @@ from mlx_atomistic.qc import (
     RHFConfig,
     RICCSDConfig,
     build_ri_integrals,
+    ccsd,
     compute_riccsd_triples,
     load_basis,
     run_rhf,
@@ -255,6 +256,112 @@ def test_ccsd_refuses_integrals_of_other_point_charges(water, embedded_water):
         run_riccsd(rhf, embedded_water[2])
     with pytest.raises(ValueError, match="point-charge embedding"):
         compute_riccsd_triples(result, rhf, embedded_water[2])
+
+
+def _with_orbitals(rhf, change):
+    """Return the RHF result with changed orbitals. Its energies and Fock matrix stay valid."""
+
+    orbitals = np.array(rhf.mo_coefficients)
+    change(orbitals)
+    return replace(rhf, mo_coefficients=orbitals)
+
+
+def _flip(*columns: int):
+    def change(orbitals):
+        orbitals[:, list(columns)] *= -1.0
+
+    return change
+
+
+@pytest.mark.parametrize("frozen_core", (False, True))
+@pytest.mark.parametrize(
+    "columns",
+    # Orbitals of water in STO-3G: 0 is the core, 1 to 4 are occupied, 5 and 6 are empty.
+    ((3,), (5,), (0, 1, 2, 3, 4), (5, 6)),
+    ids=("one occupied", "one empty", "all occupied", "all empty"),
+)
+def test_triples_refuse_amplitudes_of_other_orbital_signs(
+    water, monkeypatch, columns, frozen_core
+):
+    """Verify a sign change is refused, and accepted once the amplitudes follow it.
+
+    With all occupied orbitals changed, the correlation energy of the amplitudes stays the
+    same, so it cannot serve as the check.
+    """
+
+    system, _, integrals, rhf = water
+    config = RICCSDConfig(frozen_core=frozen_core, include_triples=True)
+    result = run_riccsd(rhf, integrals, system=system, config=config)
+    expected = compute_riccsd_triples(result, rhf, integrals)
+    assert expected == pytest.approx(result.triples_energy, abs=1.0e-14)
+
+    changed = _with_orbitals(rhf, _flip(*columns))
+    with pytest.raises(ValueError, match="does not solve the CCSD equations"):
+        compute_riccsd_triples(result, changed, integrals)
+
+    signs = np.ones(rhf.n_mo)
+    signs[list(columns)] = -1.0
+    occupied, empty = signs[result.n_frozen : rhf.n_occ], signs[rhf.n_occ :]
+    followed = replace(
+        result,
+        t1=np.einsum("ia,i,a->ia", result.t1, occupied, empty),
+        t2=np.einsum("ijab,i,j,a,b->ijab", result.t2, occupied, occupied, empty, empty),
+    )
+    assert compute_riccsd_triples(followed, changed, integrals) == pytest.approx(
+        expected, abs=1.0e-12
+    )
+
+    # Orbital 4 is the only one that is odd across the molecular plane. Its sign is a mirror
+    # image of the same state, so the amplitudes still fit.
+    mirrored = _with_orbitals(rhf, _flip(4))
+    assert compute_riccsd_triples(result, mirrored, integrals) == pytest.approx(
+        expected, abs=1.0e-12
+    )
+
+    # Without the check the energy is wrong, not only different in the last digits.
+    monkeypatch.setattr(ccsd, "_SUPPLIED_AMPLITUDE_RESIDUAL_TOL", np.inf)
+    assert abs(compute_riccsd_triples(result, changed, integrals) - expected) > 1.0e-6
+
+
+def test_triples_refuse_rotated_degenerate_orbitals_and_other_integrals():
+    """Verify a rotation that keeps the RHF state is refused, and a new solution is accepted."""
+
+    _, _, integrals, rhf = _solve(_HYDROGEN_FLUORIDE, "def2-svp")
+    assert rhf.orbital_energies[4] - rhf.orbital_energies[3] < 1.0e-9
+    result = run_riccsd(rhf, integrals)
+
+    def rotate(orbitals):
+        first, second = orbitals[:, 3].copy(), orbitals[:, 4].copy()
+        orbitals[:, 3] = 0.8 * first + 0.6 * second
+        orbitals[:, 4] = 0.8 * second - 0.6 * first
+
+    rotated = _with_orbitals(rhf, rotate)
+    with pytest.raises(ValueError, match="does not solve the CCSD equations"):
+        compute_riccsd_triples(result, rotated, integrals)
+    assert compute_riccsd_triples(
+        run_riccsd(rotated, integrals), rotated, integrals
+    ) == pytest.approx(compute_riccsd_triples(result, rhf, integrals), abs=1.0e-9)
+
+    with pytest.raises(ValueError, match="does not solve the CCSD equations"):
+        compute_riccsd_triples(result, rhf, b_tensor=1.01 * integrals.b_tensor)
+
+
+def test_triples_judge_amplitudes_by_the_residual_they_record(water):
+    """Verify loosely converged and unconverged amplitudes pass only for their own orbitals."""
+
+    _, _, integrals, rhf = water
+    changed = _with_orbitals(rhf, _flip(3))
+    loose = run_riccsd(
+        rhf, integrals, config=RICCSDConfig(energy_tol=1.0e-3, amplitude_tol=1.0e-3)
+    )
+    assert loose.converged
+    assert loose.max_residual > 1.0e-5
+    stopped = run_riccsd(rhf, integrals, config=RICCSDConfig(max_iterations=2))
+    assert not stopped.converged
+    for result, options in ((loose, {}), (stopped, {"allow_unconverged": True})):
+        assert compute_riccsd_triples(result, rhf, integrals, **options) < 0.0
+        with pytest.raises(ValueError, match="does not solve the CCSD equations"):
+            compute_riccsd_triples(result, changed, integrals, **options)
 
 
 def test_ccsd_accepts_the_rhf_state_of_a_polarizable_result():

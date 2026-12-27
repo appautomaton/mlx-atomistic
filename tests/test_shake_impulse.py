@@ -16,6 +16,7 @@ from mlx_atomistic.constraints import (
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_nve
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
+from tests.helpers.metal import metal_device
 
 
 class ZeroForce:
@@ -659,11 +660,10 @@ def test_shake_clusters_degenerate_reference_stays_finite():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("n_clusters", [1, 3, 10])
-def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy(n_clusters: int):
+def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy(
+    n_clusters: int, monkeypatch
+):
     """Verify Metal impulse-form SHAKE and small-cluster kernels match CPU across buffer sizes."""
-
-    if not mx.metal.is_available():
-        pytest.skip("Metal backend unavailable")
 
     base_ref, base_ca, base_pc, base_dist, base_m = _mixed_xh_clusters()
     ref_blocks: list[np.ndarray] = []
@@ -710,27 +710,20 @@ def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy(n_clus
         max_iterations=8,
     )
 
-    prev_device = mx.default_device()
-    try:
-        mx.set_default_device(mx.cpu)
-        cpu_disp = np.asarray(
-            _constraint_step_displacement(shake, reference + shift, predicted + shift, masses)
-        )
-        cpu_vel = np.asarray(shake.apply_velocities(reference, velocities, masses, cell))
-        cpu_small = np.asarray(
-            _constraint_step_displacement(small, reference + shift, predicted + shift, masses)
+    def project():
+        return (
+            np.asarray(
+                _constraint_step_displacement(shake, reference + shift, predicted + shift, masses)
+            ),
+            np.asarray(shake.apply_velocities(reference, velocities, masses, cell)),
+            np.asarray(
+                _constraint_step_displacement(small, reference + shift, predicted + shift, masses)
+            ),
         )
 
-        mx.set_default_device(mx.gpu)
-        gpu_disp = np.asarray(
-            _constraint_step_displacement(shake, reference + shift, predicted + shift, masses)
-        )
-        gpu_vel = np.asarray(shake.apply_velocities(reference, velocities, masses, cell))
-        gpu_small = np.asarray(
-            _constraint_step_displacement(small, reference + shift, predicted + shift, masses)
-        )
-    finally:
-        mx.set_default_device(prev_device)
+    cpu_disp, cpu_vel, cpu_small = project()
+    with metal_device(monkeypatch):
+        gpu_disp, gpu_vel, gpu_small = project()
 
     np.testing.assert_allclose(gpu_disp, cpu_disp, atol=2.0e-6, rtol=1.0e-5)
     np.testing.assert_allclose(gpu_vel, cpu_vel, atol=1.0e-5, rtol=1.0e-5)

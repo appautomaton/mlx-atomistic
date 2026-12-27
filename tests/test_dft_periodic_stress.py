@@ -1160,11 +1160,9 @@ def test_unpolarized_stress_request_covers_the_metal_peak_of_many_bands(monkeypa
 
 
 @pytest.mark.gpu
-def test_analytic_stress_metal_route_matches_cpu():
+def test_analytic_stress_metal_route_matches_cpu(monkeypatch):
     from mlx_atomistic.dft import run_periodic_scf
 
-    if not mx.metal.is_available():
-        pytest.skip("Metal backend unavailable")
     system = _small_silicon_system()
     scf_config = PeriodicSCFConfig(
         max_iterations=30,
@@ -1172,46 +1170,21 @@ def test_analytic_stress_metal_route_matches_cpu():
         energy_tolerance=2.0e-5,
         orbital_tolerance=2.0e-4,
     )
-    previous = mx.default_device()
-    try:
-        mx.set_default_device(mx.cpu)
-        base_cpu = run_periodic_scf(
+    controls = {"cutoff_hartree": 2.0, "kpoint_mesh": _mesh(), "n_bands": 2}
+
+    def stress():
+        base = run_periodic_scf(system, config=scf_config, **controls)
+        return periodic_analytic_stress(
             system,
-            cutoff_hartree=2.0,
-            kpoint_mesh=_mesh(),
-            n_bands=2,
-            config=scf_config,
-        )
-        stress_cpu = periodic_analytic_stress(
-            system,
-            cutoff_hartree=2.0,
-            kpoint_mesh=_mesh(),
-            n_bands=2,
             config=PeriodicStressConfig(mode="symmetric"),
             scf_config=scf_config,
-            base_result=base_cpu,
+            base_result=base,
+            **controls,
         )
 
-        mx.set_default_device(mx.gpu)
-        assert mx.default_device() == mx.gpu
-        base_gpu = run_periodic_scf(
-            system,
-            cutoff_hartree=2.0,
-            kpoint_mesh=_mesh(),
-            n_bands=2,
-            config=scf_config,
-        )
-        stress_gpu = periodic_analytic_stress(
-            system,
-            cutoff_hartree=2.0,
-            kpoint_mesh=_mesh(),
-            n_bands=2,
-            config=PeriodicStressConfig(mode="symmetric"),
-            scf_config=scf_config,
-            base_result=base_gpu,
-        )
-    finally:
-        mx.set_default_device(previous)
+    stress_cpu = stress()
+    with metal_device(monkeypatch):
+        stress_gpu = stress()
 
     np.testing.assert_allclose(stress_gpu.stress, stress_cpu.stress, atol=5.0e-6, rtol=0.0)
     assert stress_gpu.pressure == pytest.approx(stress_cpu.pressure, abs=5.0e-6)

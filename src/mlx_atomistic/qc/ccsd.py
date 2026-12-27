@@ -39,6 +39,9 @@ _DIIS_COLLINEAR_TOL = 1e-12
 _ORTHO_TOL = 1e-8
 _OVERLAP_MATCH_TOL = 1e-10
 _T2_SYMMETRY_TOL = 1e-10
+# Added to the residual that a supplied CCSD result records, in Hartree. Repeated SCF runs
+# differ by far less, and a changed orbital sign gives about 1e-2.
+_SUPPLIED_AMPLITUDE_RESIDUAL_TOL = 1e-6
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -556,6 +559,25 @@ def _require_same_reference(
         )
     elif system is not None:
         validate_scf_identity(rhf, system=system, check_embedding=False, context="rhf")
+
+
+def _require_solved_amplitudes(residual: float, recorded: float) -> None:
+    """Require supplied amplitudes to solve the CCSD equations of the current orbitals.
+
+    Amplitudes refer to the signs, order and mixing of the orbitals they were solved with.
+    The correlation energy does not show every mismatch. It stays the same when all
+    occupied orbitals change sign, but ``E_(T)`` does not.
+    """
+
+    limit = recorded + _SUPPLIED_AMPLITUDE_RESIDUAL_TOL
+    if not residual <= limit:
+        msg = (
+            f"ccsd_result does not solve the CCSD equations for rhf_result and these integrals "
+            f"(residual {residual:.3e} Ha > {limit:.3e} Ha). The orbitals of its RHF result can "
+            "have other signs or another order. Run run_riccsd again with this rhf_result, or "
+            "set include_triples=True there"
+        )
+        raise ValueError(msg)
 
 
 def _half_transform_block_size(n_aux: int, n_ao: int, n_act: int) -> int:
@@ -1271,7 +1293,9 @@ def compute_riccsd_triples(
 
     Args:
         ccsd_result: Converged `RICCSDResult` supplying ``t1``, ``t2``, and
-            orbital partition counts.
+            orbital partition counts. It must come from ``rhf_result`` and the same
+            integrals. Amplitudes that do not solve the CCSD equations for these are
+            refused, for example after another SCF run with other orbital signs.
         rhf_result: Converged closed-shell `RHFResult` matching ``ccsd_result``.
         integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
             or ``b_tensor``.
@@ -1280,16 +1304,17 @@ def compute_riccsd_triples(
         system: Optional `MolecularSystem` that must be the closed-shell molecule
             of ``rhf_result``.
         allow_unconverged: If ``True``, permit evaluating ``E_(T)`` on an
-            unconverged `RICCSDResult` for diagnostics. Defaults to ``False``.
+            unconverged `RICCSDResult` for diagnostics. Its amplitudes must still
+            reproduce the recorded ``max_residual``. Defaults to ``False``.
 
     Returns:
         Perturbative triples correction ``E_(T)`` in Hartree.
 
     Raises:
-        ValueError: If ``integrals`` or ``system`` do not match ``rhf_result``, or
-            if inputs have mismatched orbital dimensions, unconverged RHF or CCSD
-            (unless ``allow_unconverged=True``), open-shell ``system.spin != 0``,
-            asymmetric ``t2``, or non-positive orbital gaps.
+        ValueError: If ``integrals``, ``system`` or the amplitudes do not match
+            ``rhf_result``, or if inputs have mismatched orbital dimensions,
+            unconverged RHF or CCSD (unless ``allow_unconverged=True``), open-shell
+            ``system.spin != 0``, asymmetric ``t2``, or non-positive orbital gaps.
     """
 
     if not isinstance(ccsd_result, RICCSDResult):
@@ -1348,18 +1373,21 @@ def compute_riccsd_triples(
     if n_occ_active > 1 and n_virt > 1:
         # The standalone calculation also creates a symmetrized doubles copy
         # and transforms new MO factors. These stay live through the (T) kernel.
-        transform = _mo_transform_workspace_bytes(
-            n_aux, n_ao, n_occ_active, n_virt, symmetrize=symmetrize_chunks
+        # The check of the amplitudes needs the work of one CCSD iteration without DIIS.
+        residual_bytes = _ccsd_workspace_bytes(
+            n_aux, n_ao, n_occ_active, n_virt, 0, symmetrize=symmetrize_chunks
         )
-        triples = _triples_workspace_bytes(
-            n_aux, n_occ_active, n_virt, has_ovov=False, rotate=True
+        triples = doubles_bytes + _triples_workspace_bytes(
+            n_aux, n_occ_active, n_virt, has_ovov=True, rotate=True
         )
         fock = 8 * (2 * n_ao * (n_occ_active + n_virt) + (n_occ_active + n_virt)**2)
         _memory.admit_mo_blocks(
             ((n_occ_active, n_virt),),
             exchange_aux=n_aux,
             transition_aux=n_aux,
-            extra_bytes=max(3 * doubles_bytes, doubles_bytes + fock + max(transform, triples)),
+            extra_bytes=max(
+                3 * doubles_bytes, doubles_bytes + fock + max(residual_bytes, triples)
+            ),
         )
     elif doubles_bytes:
         # Even for a Pauli-forbidden correction the supplied doubles are validated.
@@ -1403,4 +1431,12 @@ def compute_riccsd_triples(
         symmetrize_chunks=symmetrize_chunks,
     )
     del resolved_b, c_occ, c_vir
-    return compute_triples_from_mo(t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov)
+    b_ov_2d = b_ov.reshape(n_aux, n_occ_active * n_virt)
+    ovov = (b_ov_2d.T @ b_ov_2d).reshape(n_occ_active, n_virt, n_occ_active, n_virt)
+    r1, r2 = _compute_t1_dressed_residuals(
+        t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov, ovov
+    )
+    residual = max(float(np.max(np.abs(r1))), float(np.max(np.abs(r2))))
+    del r1, r2
+    _require_solved_amplitudes(residual, ccsd_result.max_residual)
+    return compute_triples_from_mo(t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov, ovov=ovov)
