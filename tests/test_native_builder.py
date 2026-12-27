@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import itertools
 import tracemalloc
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,7 +37,7 @@ from mlx_atomistic.prep.builder import (
     read_molfile_record,
     solvate_and_ionize,
 )
-from mlx_atomistic.prep.builder._chemistry import nerf_place
+from mlx_atomistic.prep.builder._chemistry import dihedral_iupac_deg, nerf_place
 from mlx_atomistic.prep.builder._structure import CrossLink
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.prepare import MissingPrepDependencyError
@@ -448,6 +449,148 @@ def test_rebuilt_branches_match_the_handedness_of_observed_residues(name, branch
         if len(removed) == 1:
             # The observed branch fixes the rotamer, so the other one returns to its site.
             assert np.linalg.norm(found[removed[0]] - observed[removed[0]]) < 0.25
+
+
+def test_the_charmm_name_of_the_ile_methyl_reaches_the_force_field_as_one_atom(tmp_path) -> None:
+    charmm_names = {"CD1": "CD", "HD11": "HD1", "HD12": "HD2", "HD13": "HD3"}
+    peptide = _build_ideal_peptide_structure(["GLY", "ILE", "GLY"])
+    ff = XMLForceField("amber14/protein.ff14SB.xml")
+    for with_hydrogens in (False, True):
+        source = add_hydrogens(peptide) if with_hydrogens else peptide
+        path = tmp_path / f"charmm_{with_hydrogens}.pdb"
+        renamed = source.copy()
+        for atom in renamed.chains[0].residues[1].atoms:
+            atom.name = charmm_names.get(atom.name, atom.name)
+        renamed.write_pdb(path)
+        loaded = load_structure(path, use_gemmi=False)
+        assert [a.name for a in loaded.atoms()] == [a.name for a in source.atoms()]
+
+        # A structure made in Python follows the same rule, and no atom is added or moved.
+        for candidate in (loaded, renamed):
+            result = clean_structure(candidate)
+            assert result.missing_atoms.missing_by_residue == {}
+            assert [a.name for a in result.structure.atoms()] == [a.name for a in source.atoms()]
+            np.testing.assert_array_equal(result.structure.positions(), candidate.positions())
+
+    typed = [
+        ff.create_prepared_system(add_hydrogens(clean_structure(item).structure))
+        for item in (peptide, renamed)
+    ]
+    np.testing.assert_array_equal(typed[0].charges, typed[1].charges)
+    np.testing.assert_array_equal(typed[0].bonds, typed[1].bonds)
+
+    # CHARMM templates call this atom CD. The bond graph still finds it.
+    ile = next(r for r in add_hydrogens(renamed).residues() if r.name == "ILE")
+    single = Structure(chains=[Chain("A", [ile])])
+    bonds = single.infer_bonds()
+    external = [int(atom.name in {"N", "C"}) for atom in ile.atoms]
+    template, _ = ff.match_residue(ile, bonds, external)
+    charmm = replace(
+        template,
+        atoms=[replace(a, name=charmm_names.get(a.name, a.name)) for a in template.atoms],
+    )
+    charmm.rebuild_index()
+    ff.residues[template.name] = charmm
+    ff._template_buckets = None
+    matched, mapping = ff.match_residue(ile, bonds, external)
+    names = {a.name: matched.atoms[j].name for a, j in zip(ile.atoms, mapping, strict=True)}
+    assert names["CD1"] == "CD" and names["CG1"] == "CG1" and names["CG2"] == "CG2"
+
+
+def test_one_atom_under_two_names_is_refused_unless_alternates_separate_it() -> None:
+    def isoleucine(altlocs: tuple[str, str]) -> Structure:
+        atoms = [
+            AtomRecord(name, name[0], np.array(xyz), altloc=altlocs[0] if name == "CD1" else "")
+            for name, xyz in _OBSERVED_RESIDUES["ILE"].items()
+        ]
+        shifted = np.array(_OBSERVED_RESIDUES["ILE"]["CD1"]) + [0.3, 0.0, 0.0]
+        atoms.append(AtomRecord("CD", "C", shifted, altloc=altlocs[1], occupancy=0.4))
+        return Structure(chains=[Chain("A", [Residue("ILE", 1, atoms=atoms)])])
+
+    with pytest.raises(ValueError, match="two positions for atom CD1 at one alternate location"):
+        clean_structure(isoleucine(("", "")))
+    result = clean_structure(isoleucine(("A", "B")))
+    kept = result.structure.atoms()
+    assert [a.name for a in kept].count("CD1") == 1 and result.removed_altlocs == 1
+    np.testing.assert_array_equal(
+        next(a.position for a in kept if a.name == "CD1"), _OBSERVED_RESIDUES["ILE"]["CD1"]
+    )
+
+
+# Residues 38 and 39 in the first model of PDB entry 1GB1, joined by a peptide bond.
+_OBSERVED_PEPTIDE = {
+    "GLY": {
+        "N": (10.778, 5.401, 1.903),
+        "CA": (11.677, 5.286, 0.718),
+        "C": (11.343, 4.029, -0.088),
+        "O": (12.215, 3.240, -0.398),
+    },
+    "VAL": {
+        "N": (10.082, 3.872, -0.408),
+        "CA": (9.654, 2.674, -1.200),
+        "C": (8.848, 3.117, -2.426),
+        "O": (7.652, 3.318, -2.344),
+        "CB": (8.785, 1.778, -0.316),
+        "CG1": (8.551, 0.443, -1.028),
+        "CG2": (9.510, 1.523, 1.007),
+    },
+}
+
+
+@pytest.mark.parametrize("case", ["peptide", "link", "observed", "gap", "side-chain link", "end"])
+def test_a_missing_carbonyl_oxygen_follows_only_a_bonded_neighbor(case) -> None:
+    def residue(name: str, number: int, *without: str) -> Residue:
+        coordinates = _OBSERVED_PEPTIDE[name].items()
+        atoms = [AtomRecord(k, k[0], np.array(v)) for k, v in coordinates if k not in without]
+        return Residue(name, number, atoms=atoms)
+
+    first = residue("GLY", 1, *(() if case == "observed" else ("O",)))
+    second = residue("VAL", 2)
+    links = []
+    if case == "link":
+        # A modified residue can accept the bond at an atom with another name.
+        second.name = "CR2"
+        second.atoms[0].name = "N1"
+        links = [CrossLink(("A", 1, "", "C"), ("A", 2, "", "N1"))]
+    elif case in ("gap", "side-chain link"):
+        for atom in second.atoms:
+            atom.position = atom.position + [0.0, 9.0, 0.0]
+        if case == "side-chain link":
+            links = [CrossLink(("A", 1, "", "CA"), ("A", 2, "", "CB"))]
+    residues = [first] if case == "end" else [first, second]
+    result = clean_structure(Structure(chains=[Chain("A", residues)], cross_links=links))
+    atoms = result.structure.chains[0].residues[0].atom_map()
+    placed, expected = atoms["O"].position, np.array(_OBSERVED_PEPTIDE["GLY"]["O"])
+    if case == "observed":
+        np.testing.assert_array_equal(placed, expected)
+        assert result.missing_atoms.missing_by_residue.get(("A", 1, "")) is None
+    elif case in ("peptide", "link"):
+        assert np.linalg.norm(placed - expected) < 0.1
+        assert np.linalg.norm(placed - second.atoms[0].position) > 2.1
+    else:
+        # Without a bonded neighbor the rotation about CA-C is free, and N sets it.
+        backbone = (atoms[name].position for name in ("N", "CA", "C", "O"))
+        assert abs(dihedral_iupac_deg(*backbone)) == pytest.approx(180.0, abs=1e-6)
+    assert ("OXT" in atoms) == (case in ("gap", "end"))
+
+
+def test_a_missing_terminal_oxygen_mirrors_the_observed_one() -> None:
+    complete = clean_structure(
+        Structure(chains=[Chain("A", [_build_ideal_peptide_structure(["GLY"]).residues()[0]])])
+    ).structure
+    rebuilt = complete.copy()
+    residue = rebuilt.chains[0].residues[0]
+    residue.atoms = [atom for atom in residue.atoms if atom.name != "O"]
+    # Turn the observed oxygen out of the default plane.
+    carbon, alpha = residue.get_atom("C").position, residue.get_atom("CA").position
+    axis = (carbon - alpha) / np.linalg.norm(carbon - alpha)
+    oxygen = residue.get_atom("OXT")
+    oxygen.position = carbon + Rotation.from_rotvec(0.9 * axis).apply(oxygen.position - carbon)
+    atoms = clean_structure(rebuilt).structure.residues()[0].atom_map()
+    np.testing.assert_array_equal(atoms["OXT"].position, oxygen.position)
+    center = 0.5 * (atoms["O"].position + atoms["OXT"].position) - carbon
+    np.testing.assert_allclose(np.cross(center, axis), 0.0, atol=1e-12)
+    assert np.linalg.norm(atoms["O"].position - atoms["OXT"].position) > 2.0
 
 
 _ALTERNATE_SITE = [

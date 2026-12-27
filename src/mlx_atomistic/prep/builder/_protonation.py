@@ -23,7 +23,13 @@ from mlx_atomistic.prep.builder._chemistry import (
     nerf_place,
     orthonormal_frame,
 )
-from mlx_atomistic.prep.builder._structure import AtomRecord, Residue, ResidueKey, Structure
+from mlx_atomistic.prep.builder._structure import (
+    AtomRecord,
+    Residue,
+    ResidueKey,
+    Structure,
+    _use_pdb_atom_names,
+)
 
 # Standard solution model pKa values for canonical amino acid side chains.
 MODEL_PKA: dict[str, float] = {
@@ -553,7 +559,7 @@ def add_hydrogens(
         hydrogen coordinates, and inferred covalent bonds.
     """
 
-    work = structure.copy()
+    work = _use_pdb_atom_names(structure.copy())
 
     # Strip existing hydrogens unless caller requests preserving them.
     if not keep_existing_hydrogens:

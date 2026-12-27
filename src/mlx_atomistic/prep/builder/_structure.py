@@ -31,6 +31,9 @@ from mlx_atomistic.prep.builder._chemistry import (
 )
 from mlx_atomistic.prep.prepare import MissingPrepDependencyError
 
+# CHARMM spelling of the ILE delta methyl. All tables here use the PDB spelling.
+_ILE_PDB_NAMES = {"CD": "CD1", "HD1": "HD11", "HD2": "HD12", "HD3": "HD13"}
+
 WaterRetentionMode = Literal["none", "all", "buried"]
 ResidueKey = tuple[str, int, str]
 AtomKey = tuple[str, int, str, str]
@@ -1084,6 +1087,16 @@ def _load_structure_gemmi(path: Path, *, model_index: int = 0) -> Structure:
     )
 
 
+def _use_pdb_atom_names(structure: Structure) -> Structure:
+    """Rename the ILE delta methyl of CHARMM files in place, without moving an atom."""
+
+    for residue in structure.residues():
+        if canonical_amino_acid(residue.name) == "ILE":
+            for atom in residue.atoms:
+                atom.name = _ILE_PDB_NAMES.get(atom.name, atom.name)
+    return structure
+
+
 def load_structure(
     path: str | Path,
     *,
@@ -1091,6 +1104,9 @@ def load_structure(
     use_gemmi: bool | None = None,
 ) -> Structure:
     """Load a PDB or mmCIF structure using pure Python or an optional gemmi fast path.
+
+    The CHARMM name ``CD`` of the isoleucine methyl carbon becomes the PDB name
+    ``CD1``, together with its hydrogens. Other names stay as written.
 
     Args:
         path: Path to a ``.pdb``, ``.ent``, ``.cif``, or ``.mmcif`` file.
@@ -1115,17 +1131,19 @@ def load_structure(
         if not gemmi_available:
             msg = "gemmi is required when use_gemmi=True"
             raise MissingPrepDependencyError(msg)
-        return _load_structure_gemmi(file_path, model_index=model_index)
+        return _use_pdb_atom_names(_load_structure_gemmi(file_path, model_index=model_index))
     if use_gemmi is None and gemmi_available:
         try:
-            return _load_structure_gemmi(file_path, model_index=model_index)
+            return _use_pdb_atom_names(
+                _load_structure_gemmi(file_path, model_index=model_index)
+            )
         except Exception:
             pass
 
     suffix = file_path.suffix.lower()
     if suffix in {".cif", ".mmcif"}:
-        return _parse_mmcif(file_path, model_index=model_index)
-    return _parse_pdb(file_path, model_index=model_index)
+        return _use_pdb_atom_names(_parse_mmcif(file_path, model_index=model_index))
+    return _use_pdb_atom_names(_parse_pdb(file_path, model_index=model_index))
 
 
 def _select_alternate_residues(chain: Chain) -> tuple[int, dict[ResidueKey, Residue]]:
@@ -1180,6 +1198,15 @@ def _resolve_altlocs(residue: Residue) -> int:
         if atom.name not in grouped:
             name_order.append(atom.name)
             grouped[atom.name] = []
+        if is_protein_residue(residue.name) and any(
+            other.altloc == atom.altloc and not np.array_equal(other.position, atom.position)
+            for other in grouped[atom.name]
+        ):
+            msg = (
+                f"residue {residue.name} {residue.key} gives two positions for atom {atom.name} "
+                "at one alternate location. Check for one atom under two names."
+            )
+            raise ValueError(msg)
         grouped[atom.name].append(atom)
 
     # Determine preferred altloc for the residue from atoms that have multiple altlocs.
@@ -1240,13 +1267,34 @@ def _observed_branch_turn_deg(
     return 0.0
 
 
+def _carboxylate_partner(
+    ca_pos: np.ndarray, c_pos: np.ndarray, oxygen: np.ndarray
+) -> np.ndarray | None:
+    """Mirror one carboxylate oxygen about the CA-C axis, or return None for a flat angle."""
+
+    v_ca_c = c_pos - ca_pos
+    ca_c_norm = float(np.linalg.norm(v_ca_c))
+    if ca_c_norm <= 1e-8:
+        return None
+    axis = v_ca_c / ca_c_norm
+    v_c_o = oxygen - c_pos
+    reflected = 2.0 * float(np.dot(v_c_o, axis)) * axis - v_c_o
+    ref_norm = float(np.linalg.norm(reflected))
+    return None if ref_norm <= 1e-8 else c_pos + reflected / ref_norm * 1.25
+
+
 def _rebuild_missing_heavy_atoms(
     residue: Residue,
     *,
     is_c_terminus: bool,
     rebuild: bool,
+    acyl_partner: np.ndarray | None = None,
 ) -> tuple[list[str], list[str], bool, bool]:
-    """Audit and optionally rebuild missing heavy atoms and C-terminal OXT."""
+    """Audit and optionally rebuild missing heavy atoms and C-terminal OXT.
+
+    ``acyl_partner`` is the position of the atom bonded to the carbonyl carbon in
+    the next residue. It fixes the plane of a missing oxygen.
+    """
 
     canon = canonical_amino_acid(residue.name)
     if canon is None or canon not in CANONICAL_HEAVY_ATOMS:
@@ -1265,14 +1313,15 @@ def _rebuild_missing_heavy_atoms(
     if rebuild and missing:
         # Rebuild backbone O if N, CA, C exist.
         if "O" in missing and {"N", "CA", "C"}.issubset(present):
-            o_pos = nerf_place(
-                present["N"].position,
-                present["CA"].position,
-                present["C"].position,
-                1.231,
-                120.8,
-                180.0,
-            )
+            ca_pos, c_pos = present["CA"].position, present["C"].position
+            o_pos = None
+            if acyl_partner is None and "OXT" in present:
+                o_pos = _carboxylate_partner(ca_pos, c_pos, present["OXT"].position)
+            if o_pos is None:
+                # The oxygen lies opposite the bonded partner. A free end has no such
+                # plane, and any rotation about CA-C is allowed.
+                reference = present["N"].position if acyl_partner is None else acyl_partner
+                o_pos = nerf_place(reference, ca_pos, c_pos, 1.231, 120.8, 180.0)
             o_atom = AtomRecord(name="O", element="O", position=o_pos)
             residue.atoms.append(o_atom)
             present["O"] = o_atom
@@ -1305,20 +1354,12 @@ def _rebuild_missing_heavy_atoms(
         missing_oxt = True
         ref_o_atom = present.get("O") or present.get("OT1")
         if rebuild and "CA" in present and "C" in present and ref_o_atom is not None:
-            ca_pos = present["CA"].position
-            c_pos = present["C"].position
-            o_pos = ref_o_atom.position
-            v_ca_c = c_pos - ca_pos
-            ca_c_norm = float(np.linalg.norm(v_ca_c))
-            if ca_c_norm > 1e-8:
-                axis = v_ca_c / ca_c_norm
-                v_c_o = o_pos - c_pos
-                reflected = 2.0 * float(np.dot(v_c_o, axis)) * axis - v_c_o
-                ref_norm = float(np.linalg.norm(reflected))
-                if ref_norm > 1e-8:
-                    oxt_pos = c_pos + reflected / ref_norm * 1.25
-                    residue.atoms.append(AtomRecord(name="OXT", element="O", position=oxt_pos))
-                    rebuilt_oxt = True
+            oxt_pos = _carboxylate_partner(
+                present["CA"].position, present["C"].position, ref_o_atom.position
+            )
+            if oxt_pos is not None:
+                residue.atoms.append(AtomRecord(name="OXT", element="O", position=oxt_pos))
+                rebuilt_oxt = True
 
     return missing, rebuilt, missing_oxt, rebuilt_oxt
 
@@ -1413,13 +1454,17 @@ def clean_structure(
 
     Returns:
         ``CleanStructureResult`` with the cleaned structure and diagnostic tables.
+
+    Raises:
+        ValueError: If ``keep_water`` is unknown, or if a protein residue gives
+            two positions for one atom at the same alternate location.
     """
 
     if keep_water not in {"none", "all", "buried"}:
         msg = f"unsupported keep_water policy {keep_water!r}, expected 'none', 'all', or 'buried'"
         raise ValueError(msg)
 
-    work = structure.copy()
+    work = _use_pdb_atom_names(structure.copy())
     selected_chains = set(chains) if chains is not None else None
     if selected_chains is not None:
         work.chains = [c for c in work.chains if c.chain_id in selected_chains]
@@ -1634,6 +1679,19 @@ def clean_structure(
         linked_res_pairs.add((rk1, rk2))
         linked_res_pairs.add((rk2, rk1))
 
+    # Atoms linked to a carbonyl carbon by a record or by the search above.
+    solute_residues: dict[ResidueKey, Residue] = {}
+    for res in work.residues():
+        if not is_water_residue(res.name):
+            solute_residues.setdefault(res.key, res)
+    linked_acyl_atoms: dict[ResidueKey, AtomRecord] = {}
+    for link in covalent_links:
+        for carbon, partner in ((link.atom1, link.atom2), (link.atom2, link.atom1)):
+            partner_residue = solute_residues.get(partner[:3])
+            atom = None if partner_residue is None else partner_residue.get_atom(partner[3])
+            if carbon[3] == "C" and atom is not None:
+                linked_acyl_atoms[carbon[:3]] = atom
+
     # Step 5: Detect polymer segments, chain breaks (missing loops), audit/rebuild
     # missing heavy atoms, and optionally cap termini.
     missing_by_res: dict[ResidueKey, list[str]] = {}
@@ -1707,13 +1765,29 @@ def clean_structure(
                 c_term_indices.add(seg[-1])
 
         # Audit and rebuild missing heavy atoms (and OXT when not capping C-terminus).
-        for idx in polymer_indices:
+        for pos, idx in enumerate(polymer_indices):
             res = chain.residues[idx]
             needs_oxt = (idx in c_term_indices) and not cap_termini
+            # The next residue counts only when it is within bonding distance.
+            carbonyl = res.get_atom("C")
+            neighbors = [linked_acyl_atoms.get(res.key)]
+            if pos + 1 < len(polymer_indices):
+                neighbors.append(chain.residues[polymer_indices[pos + 1]].get_atom("N"))
+            acyl_partner = next(
+                (
+                    atom.position
+                    for atom in neighbors
+                    if atom is not None
+                    and carbonyl is not None
+                    and np.linalg.norm(atom.position - carbonyl.position) <= peptide_bond_cutoff
+                ),
+                None,
+            )
             miss, reb, m_oxt, r_oxt = _rebuild_missing_heavy_atoms(
                 res,
                 is_c_terminus=needs_oxt,
                 rebuild=rebuild_missing_atoms,
+                acyl_partner=acyl_partner,
             )
             if miss:
                 missing_by_res[res.key] = miss
