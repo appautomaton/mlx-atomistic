@@ -53,8 +53,17 @@ def _pseudopotential_fingerprint(pseudopotential: PseudopotentialData) -> str:
     if str(pseudopotential.format) == "upf":
         # v2 length-frames variable fields and hashes each projector's radial
         # quadrature (radii and integration weights) so unverifiable v1 digests
-        # cannot silently match a different projector grid.
-        digest.update(b"mlx-atomistic.upf-nonlocal.v2\0")
+        # cannot silently match a different projector grid. When PP_NLCC core
+        # charge data is attached, use an explicit NLCC-tagged digest that also
+        # hashes the core radial density and quadrature while keeping non-NLCC
+        # v2 digests byte-identical.
+        core_grid = pseudopotential.core_charge_grid
+        if core_grid is None:
+            digest.update(b"mlx-atomistic.upf-nonlocal.v2\0")
+        else:
+            if core_grid.integration_weights is None:
+                raise ValueError("UPF NLCC identity requires radial weights")
+            digest.update(b"mlx-atomistic.upf-nonlocal-nlcc.v1\0")
         _update_bytes(digest, pseudopotential.element.encode("utf-8"))
         _update_bytes(digest, str(pseudopotential.format).encode("utf-8"))
         digest.update(struct.pack("<d", float(pseudopotential.valence_charge)))
@@ -98,6 +107,14 @@ def _pseudopotential_fingerprint(pseudopotential: PseudopotentialData) -> str:
         for name in _UPF_METADATA_FIELDS:
             _update_bytes(digest, name.encode("ascii"))
             _update_bytes(digest, repr(metadata.get(name)).encode("utf-8"))
+        if core_grid is not None:
+            core_key = id(core_grid)
+            core_digest = quadrature_digests.get(core_key)
+            if core_digest is None:
+                core_digest = _radial_quadrature_digest(core_grid)
+                quadrature_digests[core_key] = core_digest
+            digest.update(core_digest)
+            _update_f64_array(digest, core_grid.values)
         return digest.hexdigest()
 
     digest.update(b"mlx-atomistic.gth-nonlocal.v1\0")

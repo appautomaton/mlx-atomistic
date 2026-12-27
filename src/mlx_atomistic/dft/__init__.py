@@ -204,8 +204,14 @@ if TYPE_CHECKING:
         periodic_finite_difference_stress,
     )
     from mlx_atomistic.dft.periodic_upf import (
+        PeriodicNLCCXCResult,
         PeriodicUPFNonlocalOperator,
         periodic_upf_local_forces,
+        periodic_upf_nlcc_forces,
+        periodic_upf_nlcc_stress,
+        periodic_upf_nlcc_xc,
+        upf_core_charge_density_grid,
+        upf_core_charge_reciprocal_coefficients,
         upf_local_potential_grid,
         upf_local_reciprocal_coefficients,
     )
@@ -414,6 +420,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "PeriodicKPointResult": ("mlx_atomistic.dft.periodic_scf", "PeriodicKPointResult"),
     "PeriodicKohnShamOperator": ("mlx_atomistic.dft.periodic_scf", "PeriodicKohnShamOperator"),
+    "PeriodicNLCCXCResult": ("mlx_atomistic.dft.periodic_upf", "PeriodicNLCCXCResult"),
     "PeriodicPhononConfig": ("mlx_atomistic.dft.periodic_phonons", "PeriodicPhononConfig"),
     "PeriodicPhononConvergenceResult": (
         "mlx_atomistic.dft.periodic_phonons",
@@ -589,6 +596,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "periodic_scf_initialization_identity",
     ),
     "periodic_upf_local_forces": ("mlx_atomistic.dft.periodic_upf", "periodic_upf_local_forces"),
+    "periodic_upf_nlcc_forces": ("mlx_atomistic.dft.periodic_upf", "periodic_upf_nlcc_forces"),
+    "periodic_upf_nlcc_stress": ("mlx_atomistic.dft.periodic_upf", "periodic_upf_nlcc_stress"),
+    "periodic_upf_nlcc_xc": ("mlx_atomistic.dft.periodic_upf", "periodic_upf_nlcc_xc"),
     "plan_periodic_phonon_displacements": (
         "mlx_atomistic.dft.periodic_phonons",
         "plan_periodic_phonon_displacements",
@@ -640,6 +650,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "unfold_periodic_band_structure": (
         "mlx_atomistic.dft.band_unfolding",
         "unfold_periodic_band_structure",
+    ),
+    "upf_core_charge_density_grid": (
+        "mlx_atomistic.dft.periodic_upf",
+        "upf_core_charge_density_grid",
+    ),
+    "upf_core_charge_reciprocal_coefficients": (
+        "mlx_atomistic.dft.periodic_upf",
+        "upf_core_charge_reciprocal_coefficients",
     ),
     "upf_local_potential_grid": ("mlx_atomistic.dft.periodic_upf", "upf_local_potential_grid"),
     "upf_local_reciprocal_coefficients": (
@@ -737,6 +755,7 @@ __all__ = [
     "PeriodicGeometryOptimizationStep",
     "PeriodicKPointResult",
     "PeriodicKohnShamOperator",
+    "PeriodicNLCCXCResult",
     "PeriodicPhononConfig",
     "PeriodicPhononConvergenceResult",
     "PeriodicPhononResult",
@@ -834,6 +853,9 @@ __all__ = [
     "periodic_scf_forces",
     "periodic_scf_initialization_identity",
     "periodic_upf_local_forces",
+    "periodic_upf_nlcc_forces",
+    "periodic_upf_nlcc_stress",
+    "periodic_upf_nlcc_xc",
     "plan_periodic_phonon_displacements",
     "publish_periodic_scf_checkpoint",
     "read_gth",
@@ -856,6 +878,8 @@ __all__ = [
     "solve_periodic_eigenproblem",
     "spin_density_from_orbitals",
     "unfold_periodic_band_structure",
+    "upf_core_charge_density_grid",
+    "upf_core_charge_reciprocal_coefficients",
     "upf_local_potential_grid",
     "upf_local_reciprocal_coefficients",
     "write_periodic_density_volume",
