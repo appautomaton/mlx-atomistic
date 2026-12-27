@@ -26,6 +26,7 @@ from mlx_atomistic.force_evaluation import (
     _energy_forces_by_term,
     _energy_forces_from_terms,
     _named_force_terms,
+    _validate_neighbor_coverage,
 )
 from mlx_atomistic.md import (
     LangevinThermostat,
@@ -551,6 +552,7 @@ def _simulate_steered_nvt(
     wrap_positions = wrap_requested and reference_indices is not None
     wrap_frames = wrap_requested and reference_indices is None
     base_terms = _as_force_terms(force_terms)
+    _validate_neighbor_coverage(base_terms, cell=cell, neighbor_manager=neighbor_manager)
     named_base_terms = _named_force_terms(base_terms)
     reporters_tuple = _normalize_reporters(reporters)
     if _admit_public:

@@ -390,6 +390,7 @@ def test_build_alchemical_force_terms_validation_and_ordering():
         nbfix_pairs=[(0, 1)],
         nbfix_sigma=[3.2],
         nbfix_epsilon=[0.3],
+        use_dispersion_correction=False,
     )
     with pytest.raises(ValueError, match="NBFIX"):
         build_alchemical_force_terms([nbfix_nb], alchemical_atoms=[0], state=state)

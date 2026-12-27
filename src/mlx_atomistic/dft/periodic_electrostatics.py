@@ -15,6 +15,8 @@ from mlx_atomistic.core import Cell
 _EWALD_LATTICE_CACHE_LIMIT = 32
 _REAL_PAIR_CHUNK_BUDGET = 250_000
 _RECIPROCAL_PHASE_CHUNK_BUDGET = 2_000_000
+_COINCIDENT_SITE_TOL_BOHR = 1.0e-10
+_COINCIDENT_PAIR_ROW_BLOCK = 256
 _CORNER_SIGNS = np.asarray(
     (
         (1.0, 1.0, 1.0),
@@ -33,6 +35,89 @@ def _positions(positions: Sequence[Sequence[float]]) -> np.ndarray:
         raise ValueError(msg)
     values.setflags(write=False)
     return values
+
+
+def _validate_non_coincident_periodic_sites(
+    positions: np.ndarray,
+    direct_matrix: np.ndarray,
+    *,
+    is_orthorhombic: bool,
+    tol_bohr: float = _COINCIDENT_SITE_TOL_BOHR,
+    reference_direct_matrix: np.ndarray | None = None,
+    reference_is_orthorhombic: bool = False,
+) -> None:
+    """Reject identical or periodic-image-coincident ionic sites in bohr."""
+
+    n_ions = int(positions.shape[0])
+    if n_ions < 2:
+        return
+    if is_orthorhombic:
+        lengths = np.diag(direct_matrix)
+        fractional = positions / lengths[None, :]
+    else:
+        fractional = np.linalg.solve(direct_matrix.T, positions.T).T
+    ref_direct = (
+        None
+        if (
+            reference_direct_matrix is None
+            or np.array_equal(reference_direct_matrix, direct_matrix)
+        )
+        else reference_direct_matrix
+    )
+    if ref_direct is None:
+        ref_fractional = None
+    elif reference_is_orthorhombic:
+        ref_lengths = np.diag(ref_direct)
+        ref_fractional = positions / ref_lengths[None, :]
+    else:
+        ref_fractional = np.linalg.solve(ref_direct.T, positions.T).T
+    tol2 = float(tol_bohr) * float(tol_bohr)
+    for start in range(0, n_ions - 1, _COINCIDENT_PAIR_ROW_BLOCK):
+        stop = min(n_ions - 1, start + _COINCIDENT_PAIR_ROW_BLOCK)
+        block_frac = fractional[start:stop]
+        ref_block_frac = None if ref_fractional is None else ref_fractional[start:stop]
+        for j_start in range(start + 1, n_ions, _COINCIDENT_PAIR_ROW_BLOCK):
+            j_stop = min(n_ions, j_start + _COINCIDENT_PAIR_ROW_BLOCK)
+            upper_mask = None
+            if j_start < stop:
+                row_idx = np.arange(start, stop)[:, None]
+                col_idx = np.arange(j_start, j_stop)[None, :]
+                upper_mask = col_idx > row_idx
+            delta_frac = block_frac[:, None, :] - fractional[None, j_start:j_stop, :]
+            delta_frac -= np.rint(delta_frac)
+            diff = delta_frac @ direct_matrix
+            dist2 = np.sum(diff * diff, axis=-1)
+            if upper_mask is not None:
+                dist2 = np.where(upper_mask, dist2, np.inf)
+            if np.any(dist2 <= tol2):
+                flat_min = int(np.argmin(dist2))
+                local_i, local_j = divmod(flat_min, j_stop - j_start)
+                ion_i = start + local_i
+                ion_j = j_start + local_j
+                distance = sqrt(float(dist2[local_i, local_j]))
+                msg = (
+                    "periodic ionic sites must not coincide modulo the lattice "
+                    f"(ions {ion_i} and {ion_j} are separated by {distance:.3e} bohr)"
+                )
+                raise ValueError(msg)
+            if ref_block_frac is not None and ref_direct is not None and ref_fractional is not None:
+                ref_delta = ref_block_frac[:, None, :] - ref_fractional[None, j_start:j_stop, :]
+                ref_delta -= np.rint(ref_delta)
+                ref_diff = ref_delta @ ref_direct
+                ref_dist2 = np.sum(ref_diff * ref_diff, axis=-1)
+                if upper_mask is not None:
+                    ref_dist2 = np.where(upper_mask, ref_dist2, np.inf)
+                if np.any(ref_dist2 <= tol2):
+                    flat_min = int(np.argmin(ref_dist2))
+                    local_i, local_j = divmod(flat_min, j_stop - j_start)
+                    ion_i = start + local_i
+                    ion_j = j_start + local_j
+                    distance = sqrt(float(ref_dist2[local_i, local_j]))
+                    msg = (
+                        "periodic ionic sites must not coincide modulo the lattice "
+                        f"(ions {ion_i} and {ion_j} are separated by {distance:.3e} bohr)"
+                    )
+                    raise ValueError(msg)
 
 
 def _cell_matrix_and_orthorhombic(
@@ -288,18 +373,35 @@ def _validated_ewald_parameters(
 
 def _minimum_image_pair_displacements(
     parameters: _EwaldParameters,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return upper-triangle pair indices and minimum-image Cartesian vectors."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return upper-triangle pair indices, minimum-image vectors and squared distances."""
 
     n_ions = int(parameters.centers.shape[0])
     i_upper, j_upper = np.triu_indices(n_ions, k=1)
     if i_upper.size == 0:
-        return i_upper, j_upper, np.empty((0, 3), dtype=np.float64)
+        return (
+            i_upper,
+            j_upper,
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0,), dtype=np.float64),
+        )
     delta_frac = (
         parameters.wrapped_fractional[i_upper] - parameters.wrapped_fractional[j_upper]
     )
     delta_frac -= np.rint(delta_frac)
-    return i_upper, j_upper, delta_frac @ parameters.direct_matrix
+    diff_upper = delta_frac @ parameters.direct_matrix
+    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
+    tol2 = _COINCIDENT_SITE_TOL_BOHR * _COINCIDENT_SITE_TOL_BOHR
+    if np.any(norm2_upper <= tol2):
+        idx = int(np.argmin(norm2_upper))
+        distance = sqrt(float(norm2_upper[idx]))
+        msg = (
+            "periodic ionic sites must not coincide modulo the lattice "
+            f"(ions {int(i_upper[idx])} and {int(j_upper[idx])} are separated by "
+            f"{distance:.3e} bohr)"
+        )
+        raise ValueError(msg)
+    return i_upper, j_upper, diff_upper, norm2_upper
 
 
 def _ewald_real_energy(parameters: _EwaldParameters) -> float:
@@ -308,12 +410,13 @@ def _ewald_real_energy(parameters: _EwaldParameters) -> float:
     cutoff2 = parameters.real_cutoff * parameters.real_cutoff
     energy = float(np.dot(charge, charge)) * parameters.lattice.self_image_energy_factor
 
-    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
+        parameters
+    )
     n_pairs = int(i_upper.size)
     if n_pairs == 0:
         return energy
     q_upper = charge[i_upper] * charge[j_upper]
-    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
 
     mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
     if np.any(mask0):
@@ -383,7 +486,9 @@ def _ewald_real_forces(parameters: _EwaldParameters) -> np.ndarray:
     charge = parameters.charge
     n_ions = int(parameters.centers.shape[0])
     forces = np.zeros_like(parameters.centers)
-    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
+        parameters
+    )
     n_pairs = int(i_upper.size)
     if n_pairs == 0:
         return forces
@@ -392,7 +497,6 @@ def _ewald_real_forces(parameters: _EwaldParameters) -> np.ndarray:
     eta_coeff = 2.0 * eta / sqrt(pi)
     cutoff2 = parameters.real_cutoff * parameters.real_cutoff
     q_upper = charge[i_upper] * charge[j_upper]
-    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
 
     mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
     if np.any(mask0):
@@ -493,11 +597,12 @@ def _ewald_analytic_stress(parameters: _EwaldParameters) -> np.ndarray:
     cutoff2 = parameters.real_cutoff * parameters.real_cutoff
     stress = float(np.dot(charge, charge)) * parameters.lattice.self_image_stress_matrix
 
-    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
+        parameters
+    )
     n_pairs = int(i_upper.size)
     if n_pairs > 0:
         q_upper = charge[i_upper] * charge[j_upper]
-        norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
 
         mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
         if np.any(mask0):
@@ -679,6 +784,12 @@ def periodic_ewald_forces(
         raise ValueError(msg)
     centers = _positions(positions)
     if method == "finite_difference":
+        direct, is_orthorhombic = _cell_matrix_and_orthorhombic(cell_lengths)
+        _validate_non_coincident_periodic_sites(
+            centers,
+            direct,
+            is_orthorhombic=is_orthorhombic,
+        )
         return _ewald_finite_difference_forces(
             charges,
             centers,

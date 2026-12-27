@@ -295,6 +295,9 @@ def run_periodic_band_structure(
         guard_bands: Extra unpublished states around the requested boundary.
         config: Davidson controls. Defaults to ``PeriodicDavidsonConfig``.
         xc_functional: Exchange-correlation functional. Defaults to production PBE.
+            When ``source`` is a `PeriodicSCFResult`, the requested functional must
+            match the verified SCF functional provenance. Pass a
+            `PeriodicFrozenDensity` for an explicit cross-functional comparison.
         observer: Optional progress and work observer.
 
     Returns:

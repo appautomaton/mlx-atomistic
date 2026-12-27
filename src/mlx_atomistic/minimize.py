@@ -18,6 +18,7 @@ from mlx_atomistic.force_evaluation import (
     _as_force_terms,
     _energy_forces_from_terms,
     _redistribute_virtual_site_forces,
+    _validate_neighbor_coverage,
     _virtual_site_evaluation_positions,
 )
 from mlx_atomistic.lj import _lj_workspace_bytes
@@ -548,7 +549,8 @@ def minimize_energy(
             component.
         backtracking: Backtracking contraction factor in ``(0, 1)``.
         min_step_size: Minimum line-search step floor.
-        neighbor_manager: Optional periodic neighbor-list manager.
+        neighbor_manager: Optional periodic neighbor-list manager. It must
+            share ``cell`` and cover the interaction cutoff of every term.
         virtual_sites: Reconstruct sites for force and neighbor evaluation.
             Inputs and optimized coordinates contain only real atoms.
         method: Optimizer name (``"steepest_descent"``, ``"conjugate_gradient"``,
@@ -566,7 +568,8 @@ def minimize_energy(
     Raises:
         TypeError: If ``record_trajectory`` is not a boolean.
         ValueError: If numeric controls, ``positions`` shape, ``force_terms``,
-            or ``method`` are invalid.
+            or ``method`` are invalid, or if ``neighbor_manager`` cannot cover
+            every term.
     """
 
     if (
@@ -605,6 +608,7 @@ def minimize_energy(
     lbfgs_history = int(history_size)
     method_name = _normalize_method(method)
     terms = _as_force_terms(force_terms)
+    _validate_neighbor_coverage(terms, cell=cell, neighbor_manager=neighbor_manager)
     explicit_fp64 = (
         isinstance(positions, mx.array)
         and positions.dtype == mx.float64

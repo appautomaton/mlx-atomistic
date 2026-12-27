@@ -8,7 +8,9 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic._molecule_images import molecule_image_offsets
 from mlx_atomistic.artifacts import hmr_mass_array_sha256
+from mlx_atomistic.core import Cell
 from mlx_atomistic.pme import normalize_pme_background_policy
 from mlx_atomistic.prep.schema import ARTIFACT_VERSION, PreparedSystem
 
@@ -134,7 +136,9 @@ def replicate_prepared_system(
     """Replicate a prepared system over an orthorhombic integer supercell.
 
     Args:
-        prepared: Valid source prepared system. It is never mutated.
+        prepared: Valid source prepared system. It is never mutated. Molecules
+            split across its cell are rejoined along their bonds, constraints and
+            virtual sites before translation.
         replicas: Three positive integer counts ``(nx, ny, nz)``.
         assignment_order: Optional PME assignment-order override.
         background_policy: Optional PME background-charge policy override.
@@ -145,7 +149,8 @@ def replicate_prepared_system(
 
     Raises:
         PreparedSupercellError: If the source is non-periodic, non-orthorhombic,
-            contains an unsupported populated field, or receives an invalid PME override.
+            contains an unsupported populated field, bonds a molecule to its own
+            periodic image, or receives an invalid PME override.
     """
 
     if not isinstance(prepared, PreparedSystem):
@@ -165,9 +170,10 @@ def replicate_prepared_system(
             replica_count=replica_count,
             name=name,
         )
+    coordinates = _continuous_coordinates(prepared, cell_lengths, replica_count)
     for name in _TRANSLATED_ATOM_FIELDS:
         payload[name] = _replicate_translated_coordinates(
-            getattr(prepared, name),
+            coordinates[name],
             translations,
             atom_count=atom_count,
             name=name,
@@ -308,6 +314,42 @@ def _replica_layout(
                 )
                 replica_index += 1
     return replica_offsets, translations, lengths
+
+
+def _continuous_coordinates(
+    prepared: PreparedSystem,
+    cell_lengths: np.ndarray,
+    replica_count: int,
+) -> dict[str, np.ndarray]:
+    """Return source coordinates that keep their distances in a larger cell."""
+
+    positions = np.asarray(prepared.positions)
+    reference = np.asarray(prepared.reference_positions)
+    if replica_count == 1:
+        return {"positions": positions, "reference_positions": reference}
+    sites = np.asarray(prepared.virtual_site_parent_atoms, dtype=np.int64).reshape((-1, 4))
+    edges = np.concatenate(
+        [
+            np.asarray(prepared.bonds, dtype=np.int64).reshape((-1, 2)),
+            np.asarray(prepared.constraints, dtype=np.int64).reshape((-1, 2)),
+            *(sites[:, [0, column]] for column in (1, 2, 3)),
+        ]
+    )
+    edges = edges[np.all(edges >= 0, axis=1)]
+    try:
+        # Separate parts may move independently, because no bonded term joins them.
+        offsets = molecule_image_offsets(positions, edges, Cell(cell_lengths))
+    except ValueError as exc:
+        raise PreparedSupercellError(str(exc)) from exc
+    if offsets is None:
+        offsets = np.zeros(positions.shape, dtype=np.float64)
+    # The nearest image of each reference is only equivalent in the source cell.
+    displacement = reference.astype(np.float64) - positions.astype(np.float64)
+    reference_offsets = offsets - cell_lengths * np.rint(displacement / cell_lengths)
+    return {
+        "positions": (positions + offsets).astype(positions.dtype),
+        "reference_positions": (reference + reference_offsets).astype(reference.dtype),
+    }
 
 
 def _repeat_optional_atom_array(

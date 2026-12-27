@@ -485,7 +485,12 @@ class HarmonicAnglePotential:
 
 @dataclass(frozen=True)
 class PositionalRestraintPotential:
-    """Harmonic positional restraint for selected atoms."""
+    """Harmonic positional restraint for selected atoms.
+
+    With a periodic cell, each atom is held to the nearest image of its
+    reference, so wrapping its coordinates does not change energy or force.
+    Without a cell, the spring acts on absolute positions.
+    """
 
     _neighbor_tile_diagnostic_policy = "ignore"
 
@@ -511,21 +516,23 @@ class PositionalRestraintPotential:
         object.__setattr__(self, "reference_positions", reference)
         object.__setattr__(self, "mask", as_mx_array(mask.astype(np.float32)))
 
+    def _displacement(self, positions: mx.array, cell: Cell | None) -> mx.array:
+        displacement = as_mx_array(positions) - self.reference_positions
+        return displacement if cell is None else cell.minimum_image(displacement)
+
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
         """Return the positional-restraint energy ``0.5 * k * sum(mask * |x - x_ref|**2)``.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused; restraints act on
-                absolute positions. Defaults to ``None``.
+            cell: Optional periodic cell. When given, displacements from the
+                reference use the minimum-image convention. Defaults to ``None``.
 
         Returns:
             Total restraint energy as a scalar array.
         """
 
-        del cell
-        positions = as_mx_array(positions)
-        displacement = positions - self.reference_positions
+        displacement = self._displacement(positions, cell)
         squared = mx.sum(displacement * displacement, axis=-1)
         return 0.5 * self.k * mx.sum(squared * self.mask)
 
@@ -539,8 +546,8 @@ class PositionalRestraintPotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused; restraints act on
-                absolute positions. Defaults to ``None``.
+            cell: Optional periodic cell. When given, displacements from the
+                reference use the minimum-image convention. Defaults to ``None``.
             pairs: Accepted for interface uniformity and ignored; the term uses its
                 stored index list. Defaults to ``None``.
 
@@ -550,10 +557,10 @@ class PositionalRestraintPotential:
         """
 
         del pairs
-        positions = as_mx_array(positions)
-        energy = self.potential_energy(positions, cell)
-        forces = -self.k * self.mask[:, None] * (positions - self.reference_positions)
-        return energy, forces
+        displacement = self._displacement(positions, cell)
+        squared = mx.sum(displacement * displacement, axis=-1)
+        energy = 0.5 * self.k * mx.sum(squared * self.mask)
+        return energy, -self.k * self.mask[:, None] * displacement
 
 
 @dataclass(frozen=True)
@@ -1241,6 +1248,12 @@ class CoulombPotential:
             raise ValueError(msg)
         object.__setattr__(self, "charges", charges)
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the radius a neighbor list must cover, or infinity without a cutoff."""
+
+        return float("inf") if self.cutoff is None else float(self.cutoff)
+
     def _pairs_and_scales(
         self,
         positions: mx.array,
@@ -1513,7 +1526,11 @@ class NonbondedPotential:
         )
 
     def _openmm_dispersion_coefficient(self) -> float:
-        """Return OpenMM's unswitched long-range LJ correction coefficient."""
+        """Return OpenMM's unswitched long-range LJ correction coefficient.
+
+        Type-pair NBFIX overrides replace the mixed parameters in the average, as
+        in OpenMM's ``CustomNonbondedForce`` long-range correction.
+        """
 
         if not self.use_dispersion_correction:
             return 0.0
@@ -1522,27 +1539,46 @@ class NonbondedPotential:
             raise ValueError(msg)
         sigma = np.asarray(self.sigma, dtype=np.float64)
         epsilon = np.asarray(self.epsilon, dtype=np.float64)
+        override_types = np.zeros_like(sigma)
+        overrides: dict[tuple[int, int], tuple[float, float]] = {}
+        if int(self.nbfix_type_pairs.shape[0]) > 0:
+            override_types = np.asarray(self._nbfix_atom_type_ids, dtype=np.float64)
+            for (left, right), sigma_value, epsilon_value in zip(
+                np.asarray(self._nbfix_type_pair_ids).tolist(),
+                np.asarray(self.nbfix_type_sigma).tolist(),
+                np.asarray(self.nbfix_type_epsilon).tolist(),
+                strict=True,
+            ):
+                overrides[left, right] = overrides[right, left] = (sigma_value, epsilon_value)
         classes, counts = np.unique(
-            np.stack([sigma, epsilon], axis=1),
+            np.stack([sigma, epsilon, override_types], axis=1),
             axis=0,
             return_counts=True,
         )
         sum_sigma12 = 0.0
         sum_sigma6 = 0.0
-        for first_index, ((sigma_i, epsilon_i), count_i) in enumerate(
+        for first_index, ((sigma_i, epsilon_i, type_i), count_i) in enumerate(
             zip(classes, counts, strict=True)
         ):
             same_count = float(count_i * (count_i + 1) // 2)
-            sigma6 = float(sigma_i) ** 6
-            sum_sigma12 += same_count * float(epsilon_i) * sigma6 * sigma6
-            sum_sigma6 += same_count * float(epsilon_i) * sigma6
-            for (sigma_j, epsilon_j), count_j in zip(
+            same_sigma, same_epsilon = overrides.get(
+                (int(type_i), int(type_i)), (float(sigma_i), float(epsilon_i))
+            )
+            sigma6 = same_sigma**6
+            sum_sigma12 += same_count * same_epsilon * sigma6 * sigma6
+            sum_sigma6 += same_count * same_epsilon * sigma6
+            for (sigma_j, epsilon_j, type_j), count_j in zip(
                 classes[:first_index],
                 counts[:first_index],
                 strict=True,
             ):
-                mixed_sigma = 0.5 * (float(sigma_i) + float(sigma_j))
-                mixed_epsilon = float(np.sqrt(float(epsilon_i) * float(epsilon_j)))
+                mixed_sigma, mixed_epsilon = overrides.get(
+                    (int(type_i), int(type_j)),
+                    (
+                        0.5 * (float(sigma_i) + float(sigma_j)),
+                        float(np.sqrt(float(epsilon_i) * float(epsilon_j))),
+                    ),
+                )
                 mixed_count = float(count_i * count_j)
                 mixed_sigma6 = mixed_sigma**6
                 sum_sigma12 += mixed_count * mixed_epsilon * mixed_sigma6 * mixed_sigma6
@@ -1638,6 +1674,23 @@ class NonbondedPotential:
         """Diagnostics for the bound PME plan, or ``None`` when unbound."""
 
         return None if self.pme_plan is None else self.pme_plan.diagnostics
+
+    @property
+    def required_neighbor_cutoff(self) -> float | None:
+        """Return the radius a neighbor list must cover, or infinity without a cutoff.
+
+        PME also needs its configured direct-space radius. Returns ``None`` for
+        Ewald reference electrostatics, which refuses pair lists itself.
+        """
+
+        if self.electrostatics == "ewald_reference":
+            return None
+        if self.cutoff is None:
+            return float("inf")
+        real_cutoff = None if self.pme_config is None else self.pme_config.real_cutoff
+        if self.electrostatics != "pme" or real_cutoff is None:
+            return float(self.cutoff)
+        return max(float(self.cutoff), float(real_cutoff))
 
     @property
     def has_exceptions(self) -> bool:
