@@ -10,20 +10,17 @@ from math import isfinite
 
 import numpy as np
 
+from mlx_atomistic._nearest_image import prepare_cell, shortest_images
 from mlx_atomistic.core import Cell
 
 _INT_BYTES = np.dtype(np.int32).itemsize
 _FLOAT_BYTES = np.dtype(np.float32).itemsize
-_TRICLINIC_OFFSETS_NP = np.asarray(
-    tuple(product((-1.0, 0.0, 1.0), repeat=3)),
-    dtype=np.float64,
-)
 
 
 def _triclinic_cell_geometry(
     cell: Cell,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return FP64 matrix, inverse, perpendicular heights, and 27 image shifts."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return FP64 matrix, inverse, and perpendicular heights."""
 
     matrix = np.asarray(cell.matrix, dtype=np.float64)
     if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
@@ -38,8 +35,7 @@ def _triclinic_cell_geometry(
     if not np.all(np.isfinite(heights)) or np.any(heights <= 0.0):
         msg = "cell perpendicular heights must be finite and positive"
         raise ValueError(msg)
-    image_shifts = _TRICLINIC_OFFSETS_NP @ matrix
-    return matrix, inv_matrix, heights, image_shifts
+    return matrix, inv_matrix, heights
 
 
 @dataclass(frozen=True)
@@ -120,7 +116,10 @@ def build_periodic_cell_list(
         msg = "search_radius must be finite and positive"
         raise ValueError(msg)
 
-    positions_np = np.asarray(positions, dtype=np.float32)
+    positions_np = np.asarray(
+        positions,
+        dtype=np.float32 if cell.is_orthorhombic else np.float64,
+    )
     if positions_np.ndim != 2 or positions_np.shape[1] != 3:
         msg = "positions must have shape (n_particles, 3)"
         raise ValueError(msg)
@@ -139,9 +138,9 @@ def build_periodic_cell_list(
         cell_indices = np.floor(wrapped / lengths * n_cells_array).astype(np.int32)
         cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
     else:
-        _, inv_matrix, heights, _ = _triclinic_cell_geometry(cell)
+        _, inv_matrix, heights = _triclinic_cell_geometry(cell)
         n_cells_array = np.maximum(np.floor(heights / float(search_radius)).astype(np.int32), 1)
-        fractional = positions_np.astype(np.float64) @ inv_matrix
+        fractional = positions_np @ inv_matrix
         fractional = fractional - np.floor(fractional)
         cell_indices = np.floor(fractional * n_cells_array.astype(np.float64)).astype(np.int32)
         cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
@@ -193,19 +192,16 @@ def build_periodic_pair_list(
     """
 
     cell_list = build_periodic_cell_list(positions, cell, search_radius=search_radius)
-    positions_np = np.asarray(positions, dtype=np.float32)
-    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None
     if cell.is_orthorhombic:
+        positions_np = np.asarray(positions, dtype=np.float32)
         positions_np = positions_np - np.floor(positions_np / cell_list.cell_lengths) * (
             cell_list.cell_lengths
         )
     else:
-        matrix, inv_matrix, _, image_shifts = _triclinic_cell_geometry(cell)
-        fractional = positions_np.astype(np.float64) @ inv_matrix
-        positions_np = (positions_np.astype(np.float64) - np.floor(fractional) @ matrix).astype(
-            np.float32
-        )
-        triclinic_geometry = (matrix, inv_matrix, image_shifts)
+        # Keep float64 coordinates without rewrapping into a long declared cell vector.
+        positions_np = np.asarray(positions, dtype=np.float64)
+        triclinic_geometry = prepare_cell(np.asarray(cell.matrix, dtype=np.float64))
     search_radius2 = float(search_radius) * float(search_radius)
     offsets = tuple(product((-1, 0, 1), repeat=3))
     pair_chunks: list[np.ndarray] = []
@@ -273,7 +269,7 @@ def _pair_chunks_for_cell(
     search_radius2: float,
     offsets: tuple[tuple[int, int, int], ...],
     *,
-    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> list[np.ndarray]:
     pair_chunks: list[np.ndarray] = []
     neighbor_indices = sorted(
@@ -320,7 +316,7 @@ def _append_same_cell_pairs(
     lengths: np.ndarray,
     search_radius2: float,
     *,
-    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     if members.shape[0] < 2:
         return
@@ -344,7 +340,7 @@ def _append_cross_cell_pairs(
     lengths: np.ndarray,
     search_radius2: float,
     *,
-    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     if members.shape[0] == 0 or neighbors.shape[0] == 0:
         return
@@ -369,19 +365,16 @@ def _append_index_pairs_within_radius(
     lengths: np.ndarray,
     search_radius2: float,
     *,
-    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     displacement = positions[left] - positions[right]
     if triclinic_geometry is None:
         displacement = displacement - lengths * np.round(displacement / lengths)
         dist_sq = np.sum(displacement * displacement, axis=1)
     else:
-        matrix, inv_matrix, image_shifts = triclinic_geometry
-        disp_f64 = displacement.astype(np.float64, copy=False)
-        base_offset = np.round(disp_f64 @ inv_matrix)
-        base_disp = disp_f64 - base_offset @ matrix
-        candidates = base_disp[:, None, :] + image_shifts[None, :, :]
-        dist_sq = np.min(np.sum(candidates * candidates, axis=-1), axis=1)
+        compact_basis, compact_inverse = triclinic_geometry
+        images = shortest_images(displacement, compact_basis, compact_inverse)
+        dist_sq = np.sum(images * images, axis=1)
     close = dist_sq < search_radius2
     if not np.any(close):
         return
