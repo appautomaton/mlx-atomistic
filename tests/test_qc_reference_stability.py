@@ -35,7 +35,11 @@ from mlx_atomistic.qc import (
     run_uks,
 )
 from mlx_atomistic.qc import excited as excited_module
-from mlx_atomistic.qc._reference_stability import is_reference_stable, require_stable_reference
+from mlx_atomistic.qc._reference_stability import (
+    is_reference_stable,
+    require_roots_above_mp2,
+    require_stable_reference,
+)
 
 _REFUSED = "at or below the {} reference: the lowest root is"
 
@@ -172,9 +176,13 @@ def test_a_reference_without_roots_is_not_stable() -> None:
     """An empty list of roots proves nothing."""
 
     assert is_reference_stable(np.array([])) is False
-    with pytest.raises(ValueError, match="has no excitation energy") as caught:
-        require_stable_reference(np.array([]), "RI-CIS", "RHF")
-    assert not isinstance(caught.value, UnstableReferenceError)
+    for check, labels in (
+        (require_stable_reference, ("RI-CIS", "RHF")),
+        (require_roots_above_mp2, ("RI-ADC(2)", "MP2")),
+    ):
+        with pytest.raises(ValueError, match="has no excitation energy") as caught:
+            check(np.array([]), *labels)
+        assert not isinstance(caught.value, UnstableReferenceError)
 
 
 def test_tda_refuses_the_saddle_point(nitrogen) -> None:

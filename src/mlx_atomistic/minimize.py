@@ -1307,8 +1307,10 @@ def _minimize_with_scipy(
     last_result: (
         tuple[float, np.ndarray, mx.array, mx.array, mx.array, mx.array] | None
     ) = None
-    # Position, energy and gradient of an accepted iterate. No later iterate is higher in energy.
-    accepted: tuple[np.ndarray, float, np.ndarray] | None = None
+    # Position and evaluation of an accepted iterate. No later iterate is higher in energy.
+    accepted: (
+        tuple[np.ndarray, tuple[float, np.ndarray, mx.array, mx.array, mx.array, mx.array]] | None
+    ) = None
 
     def evaluate(flat_positions: np.ndarray) -> tuple[float, np.ndarray]:
         nonlocal last_flat, last_result
@@ -1326,8 +1328,10 @@ def _minimize_with_scipy(
                 raise
             # SciPy interpolates between trial energies and needs finite ones. An uphill mirror
             # image of the accepted slope fails its decrease test and shortens the step.
-            origin, origin_energy, origin_gradient = accepted
+            origin, (origin_energy, origin_gradient, *_) = accepted
             rise = abs(float(np.dot(origin_gradient, flat_f64 - origin)))
+            # A smaller rise can vanish when it is added to the total energy of a molecule.
+            rise = max(rise, 1e-10 * max(1.0, abs(origin_energy)))
             return origin_energy + rise, -origin_gradient
         max_force = mx.max(mx.abs(forces))
         energy_history.append(energy)
@@ -1339,7 +1343,7 @@ def _minimize_with_scipy(
         return energy_value, gradient.copy()
 
     initial_flat = np.asarray(initial_positions, dtype=np.float64).reshape(-1)
-    initial_energy, initial_gradient = evaluate(initial_flat)
+    _, initial_gradient = evaluate(initial_flat)
     if last_result is None or not _is_finite_state(
         last_result[2],
         last_result[3],
@@ -1371,13 +1375,13 @@ def _minimize_with_scipy(
             convergence_reason="force_tolerance" if converged0 else "max_steps",
         )
 
-    accepted = (initial_flat.copy(), initial_energy, initial_gradient)
+    accepted = (initial_flat.copy(), last_result)
 
     def record_accepted(flat_positions: np.ndarray) -> None:
         nonlocal accepted
         # SciPy can accept an earlier trial than the last one. The older iterate then stays valid.
         if last_result is not None and np.array_equal(flat_positions, last_flat):
-            accepted = (last_flat, last_result[0], last_result[1])
+            accepted = (last_flat, last_result)
 
     scipy_method = "L-BFGS-B" if method == "l-bfgs" else "CG"
     result = scipy_minimize(
@@ -1390,6 +1394,7 @@ def _minimize_with_scipy(
     )
 
     result_flat = np.asarray(result.x, dtype=np.float64)
+    ended_on_refused = False
     if last_flat is not None and last_result is not None and np.array_equal(
         result_flat,
         last_flat,
@@ -1403,7 +1408,13 @@ def _minimize_with_scipy(
         if cell is not None and np.isfinite(result_flat).all():
             final_positions = cell.wrap(final_positions)
         if np.isfinite(result_flat).all():
-            final_energy, final_forces = energy_forces(final_positions)
+            try:
+                final_energy, final_forces = energy_forces(final_positions)
+            except ValueError as error:
+                if not _only_rejects_geometry(error):
+                    raise
+                ended_on_refused = True
+                _, _, final_positions, final_energy, final_forces, _ = accepted[1]
             final_max_force = mx.max(mx.abs(final_forces))
         else:
             final_energy = mx.array(float("nan"), dtype=dtype)
@@ -1412,9 +1423,15 @@ def _minimize_with_scipy(
         energy_history.append(final_energy)
         max_force_history.append(final_max_force)
     final_finite = _is_finite_state(final_positions, final_energy, final_forces)
-    converged = final_finite and bool(float(np.asarray(final_max_force)) <= force_tolerance)
+    converged = (
+        final_finite
+        and not ended_on_refused
+        and bool(float(np.asarray(final_max_force)) <= force_tolerance)
+    )
     if not final_finite:
         convergence_reason = "non_finite"
+    elif ended_on_refused:
+        convergence_reason = "line_search_failed"
     elif converged:
         convergence_reason = "force_tolerance"
     elif result.success:

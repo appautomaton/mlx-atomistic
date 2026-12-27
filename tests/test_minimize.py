@@ -1,11 +1,13 @@
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlx_atomistic import _admission, _lbfgs_math
+from mlx_atomistic import minimize as minimize_module
 from mlx_atomistic.core import Cell
 from mlx_atomistic.dft import _geometry_math
 from mlx_atomistic.md import LennardJonesPotential
@@ -873,6 +875,60 @@ def test_only_a_refused_trial_is_forgiven(method):
     with pytest.raises(ValueError, match="outside of the region"):
         minimize_energy(_NEAR_THE_EDGE, other, method=method, step_size=0.5)
     assert other.calls > 1
+
+
+class _SlopeWithNearbyWall:
+    """A constant force of 0.01 kJ/mol/Angstrom toward a wall 1e-10 Angstrom away.
+
+    The offset is the total energy of a molecule. Its float64 spacing of 6e-11 kJ/mol hides the
+    energy change of a step that ends just behind the wall.
+    """
+
+    name = "slope_with_wall"
+    limit = 1e-10
+    offset = -294581.0
+    force = 0.01
+
+    def __init__(self):
+        self.refused = 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        x = positions[0, 0]
+        if float(x.item()) > self.limit:
+            self.refused += 1
+            raise _RefusedGeometryError("behind the wall")
+        forces = mx.array([[self.force, 0.0, 0.0]], dtype=positions.dtype)
+        return self.offset - self.force * x, forces
+
+
+@pytest.mark.parametrize("method", _ALL_METHODS)
+def test_a_large_total_energy_does_not_hide_a_refused_trial(method):
+    """The optimizer stays in front of the wall although it cannot see any energy change."""
+    term = _SlopeWithNearbyWall()
+    result = minimize_energy(mx.zeros((1, 3), dtype=mx.float64), term, method=method, step_size=1.0)
+    assert term.refused > 0
+    assert not result.converged
+    assert float(np.asarray(result.positions)[0, 0]) <= term.limit
+    assert float(np.asarray(result.energy)) == pytest.approx(term.offset, abs=1e-9)
+
+
+@pytest.mark.parametrize("method", ["conjugate-gradient", "l-bfgs"])
+def test_a_refused_final_point_falls_back_to_the_accepted_one(method, monkeypatch):
+    """No result of SciPy can turn a refused geometry into the answer or into a crash."""
+
+    def accept_a_refused_point(fun, x0, callback, **_):
+        fun(x0 + [0.0, 0.0, 0.01])
+        callback(x0 + [0.0, 0.0, 0.01])
+        return SimpleNamespace(x=x0 + [1.0, 0.0, 0.0], success=True, nit=1, message="")
+
+    monkeypatch.setattr(minimize_module, "scipy_minimize", accept_a_refused_point)
+    result = minimize_energy(_NEAR_THE_EDGE, _WellWithForbiddenRegion(), method=method)
+    accepted = np.asarray(_NEAR_THE_EDGE) + [0.0, 0.0, 0.01]
+    np.testing.assert_allclose(np.asarray(result.positions), accepted, atol=1e-15)
+    assert (result.converged, result.convergence_reason) == (False, "line_search_failed")
+    energy, forces = _WellWithForbiddenRegion().energy_forces(result.positions)
+    assert float(np.asarray(result.energy)) == float(np.asarray(energy))
+    assert float(np.asarray(result.max_force_history)[-1]) == np.max(np.abs(np.asarray(forces)))
 
 
 def test_minimizer_rejects_non_finite_bool_and_empty_inputs():

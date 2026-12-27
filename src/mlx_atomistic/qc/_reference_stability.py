@@ -99,10 +99,13 @@ def require_roots_above_mp2(excitation_energies: np.ndarray, solver: str, ground
 
     Raises:
         UnstableReferenceError: If a root is not above the ground state.
+        ValueError: If there is no root.
     """
 
     if is_reference_stable(excitation_energies):
         return
+    if np.size(excitation_energies) == 0:
+        raise ValueError(f"{solver} has no excitation energy to compare with {ground}")
     msg = (
         f"{solver} found a state at or below the {ground} ground state: the lowest root is "
         f"{float(np.min(excitation_energies)):.6g} Ha, although all states of single excitations "
