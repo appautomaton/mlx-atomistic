@@ -13,7 +13,12 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic._nearest_image import prepare_cell, shortest_images
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
+from mlx_atomistic.force_evaluation import (
+    ForceTerm,
+    _as_force_terms,
+    _energy_forces_from_terms,
+    _validate_neighbor_coverage,
+)
 from mlx_atomistic.lj import _lj_workspace_bytes
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
 
@@ -913,7 +918,8 @@ def run_neb(
     Raises:
         TypeError: If ``config`` is neither ``None`` nor an ``NEBConfig``.
         ValueError: If ``initial_images`` or ``force_terms`` are invalid, or
-            if ``neighbor_manager`` is provided with ``cell=None``.
+            if ``neighbor_manager`` is provided with ``cell=None``, uses
+            another cell, or does not cover the cutoff of every term.
     """
 
     if config is None:
@@ -927,6 +933,7 @@ def run_neb(
 
     images_mx = _validated_initial_images(initial_images)
     terms = _as_force_terms(force_terms)
+    _validate_neighbor_coverage(terms, cell=cell, neighbor_manager=neighbor_manager)
     dtype = images_mx.dtype
     n_images, n_atoms, _ = images_mx.shape
     n_interior = n_images - 2

@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import mlx.core as mx
+import numpy as np
 
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.virtual_sites import VirtualSiteManager
 
+if TYPE_CHECKING:
+    from mlx_atomistic.neighbors import NeighborListManager
+
+# Relative rounding allowed when a radius or cell length was converted between units.
+_COVERAGE_TOLERANCE = 1e-6
+
 
 class ForceTerm(Protocol):
-    """Protocol for composable force terms."""
+    """Protocol for composable force terms.
+
+    A term that sums over a supplied pair list can define
+    ``required_neighbor_cutoff``. This is the interaction radius that a shared
+    neighbor manager must cover, or infinity when every pair contributes.
+    Terms that omit it, or return ``None``, are not checked.
+    """
 
     def energy_forces(
         self,
@@ -39,6 +52,55 @@ def _as_force_terms(force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, 
             raise ValueError(msg)
         return tuple(force_terms)
     return (force_terms,)
+
+
+def _validate_neighbor_coverage(
+    force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None,
+    neighbor_manager: NeighborListManager | None,
+) -> None:
+    """Refuse a shared pair list that would omit interactions of any term."""
+
+    checked_cell = False
+    for term in force_terms:
+        required = getattr(term, "required_neighbor_cutoff", None)
+        if required is None:
+            continue
+        name = getattr(term, "name", type(term).__name__)
+        needs_list = getattr(term, "uses_neighbor_list", None) is True
+        if neighbor_manager is None:
+            if needs_list:
+                raise ValueError(f"{name} requires a neighbor manager with cutoff >= {required}")
+            continue
+        if not np.isfinite(required):
+            raise ValueError(
+                f"{name} has no finite interaction cutoff, so a neighbor list would omit "
+                "pairs. Set a cutoff or evaluate without a neighbor manager."
+            )
+        # Skin protects a list between rebuilds and cannot extend its physical reach.
+        if neighbor_manager.cutoff < required * (1.0 - _COVERAGE_TOLERANCE):
+            raise ValueError(
+                f"{name} requires a neighbor manager with cutoff >= {required}, "
+                f"got {neighbor_manager.cutoff}"
+            )
+        # A periodic search covers open boundaries too, because no nearest-image
+        # distance exceeds the direct distance. Graph terms still need image shifts.
+        if checked_cell or (cell is None and not needs_list):
+            continue
+        listed = neighbor_manager.cell
+        if listed is not cell and (
+            cell is None
+            or listed is None
+            or not np.allclose(
+                np.asarray(listed.matrix),
+                np.asarray(cell.matrix),
+                rtol=_COVERAGE_TOLERANCE,
+                atol=_COVERAGE_TOLERANCE,
+            )
+        ):
+            raise ValueError("neighbor manager and force term must share a periodic cell")
+        checked_cell = True
 
 
 def _named_force_terms(force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...]):

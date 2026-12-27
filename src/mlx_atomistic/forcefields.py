@@ -1241,6 +1241,12 @@ class CoulombPotential:
             raise ValueError(msg)
         object.__setattr__(self, "charges", charges)
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the radius a neighbor list must cover, or infinity without a cutoff."""
+
+        return float("inf") if self.cutoff is None else float(self.cutoff)
+
     def _pairs_and_scales(
         self,
         positions: mx.array,
@@ -1638,6 +1644,23 @@ class NonbondedPotential:
         """Diagnostics for the bound PME plan, or ``None`` when unbound."""
 
         return None if self.pme_plan is None else self.pme_plan.diagnostics
+
+    @property
+    def required_neighbor_cutoff(self) -> float | None:
+        """Return the radius a neighbor list must cover, or infinity without a cutoff.
+
+        PME also needs its configured direct-space radius. Returns ``None`` for
+        Ewald reference electrostatics, which refuses pair lists itself.
+        """
+
+        if self.electrostatics == "ewald_reference":
+            return None
+        if self.cutoff is None:
+            return float("inf")
+        real_cutoff = None if self.pme_config is None else self.pme_config.real_cutoff
+        if self.electrostatics != "pme" or real_cutoff is None:
+            return float(self.cutoff)
+        return max(float(self.cutoff), float(real_cutoff))
 
     @property
     def has_exceptions(self) -> bool:

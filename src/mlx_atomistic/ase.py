@@ -36,7 +36,12 @@ from mlx_atomistic.dft import (
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _validate_periodic_upf_nlcc_execution,
 )
-from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms, _energy_forces_from_terms
+from mlx_atomistic.force_evaluation import (
+    ForceTerm,
+    _as_force_terms,
+    _energy_forces_from_terms,
+    _validate_neighbor_coverage,
+)
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.units import (
     DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
@@ -585,8 +590,9 @@ class MLXCalculator(_ASECalculatorBase):
         Raises:
             ImportError: If optional dependency ``ase`` is not installed.
             ValueError: If ``stress_method`` or ``finite_difference_strain`` is
-                invalid, or if a term needs another length unit than
-                ``unit_system`` has.
+                invalid, if a term needs another length unit than
+                ``unit_system`` has, or if ``neighbor_manager`` does not cover
+                the cutoff of every term.
         """
 
         _require_ase()
@@ -603,6 +609,11 @@ class MLXCalculator(_ASECalculatorBase):
         if not np.isfinite(finite_difference_strain) or not 0.0 < finite_difference_strain < 0.1:
             msg = "finite_difference_strain must be finite and lie in (0, 0.1)"
             raise ValueError(msg)
+        if neighbor_manager is not None:
+            # A different ASE cell falls back to all pairs, so only the radius is fixed here.
+            _validate_neighbor_coverage(
+                terms, cell=neighbor_manager.cell, neighbor_manager=neighbor_manager
+            )
         return cls(
             _mode="force_terms",
             _config={

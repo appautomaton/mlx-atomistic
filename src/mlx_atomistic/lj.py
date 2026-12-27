@@ -91,6 +91,12 @@ class LennardJonesPotential:
         object.__setattr__(self, "memory_budget_bytes", config.memory_budget_bytes)
         object.__setattr__(self, "_pair_scale_cache", None)
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the radius a neighbor list must cover, or infinity without a cutoff."""
+
+        return float("inf") if self.cutoff is None else float(self.cutoff)
+
     def energy_forces(
         self,
         positions: mx.array,
