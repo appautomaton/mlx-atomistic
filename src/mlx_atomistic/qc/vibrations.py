@@ -1,0 +1,355 @@
+"""Harmonic vibrations of a free molecule and the Hessian they need."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from mlx_atomistic import _admission
+from mlx_atomistic.qc.molecule import MolecularSystem
+
+__all__ = [
+    "HarmonicModes",
+    "NumericalHessian",
+    "compute_harmonic_modes",
+    "compute_numerical_hessian",
+]
+
+# The same values as in the periodic phonons, which this module does not import.
+_ELECTRON_MASSES_PER_U = 1822.888486209
+_WAVENUMBER_PER_HARTREE = 219474.6313632
+# Wavenumber in 1/cm of a curvature of 1 hartree/(bohr**2 u).
+_WAVENUMBER_CM1 = _WAVENUMBER_PER_HARTREE / math.sqrt(_ELECTRON_MASSES_PER_U)
+
+# Largest accepted difference between the two halves of a Hessian, relative to its largest
+# element. Differences of gradients reach about 1e-6.
+_MAX_ASYMMETRY = 1e-4
+# A molecule counts as linear if its smallest moment of inertia is at most this fraction of the
+# largest. The atoms are then within about 1e-4 of the length of the molecule from the axis.
+_LINEAR_MOMENT = 1e-8
+# Largest accepted rounding error of a displacement, relative to the step. The derivatives have
+# the same relative error.
+_MAX_STEP_ERROR = 1e-6
+# NumPy reads a transposed matrix through a buffer of up to 64 KiB.
+_SMALL_ARRAYS = 98_304
+
+
+@dataclass(frozen=True)
+class HarmonicModes:
+    """Harmonic vibrations of a free molecule. All arrays are read-only and use float64.
+
+    Attributes:
+        wavenumbers_cm1: Wavenumbers in 1/cm in ascending order, with shape
+            ``(n_modes,)``. A negative value ``-w`` stands for the imaginary
+            wavenumber ``i w`` of a direction in which the energy curves down.
+        modes: Cartesian displacements with shape ``(n_modes, n_atoms, 3)`` in
+            ``u**-0.5``. They are orthonormal in the metric of the masses:
+            ``sum(masses_u[:, None] * modes[p] * modes[q])`` is 1 for ``p == q``
+            and 0 otherwise. The sign of a mode is arbitrary, and so is the choice
+            of modes that share a wavenumber.
+        rigid_directions: Number of removed directions: three translations and
+            three rotations, two for a linear molecule or none for an atom.
+        rigid_residual_cm1: Largest force response of the Hessian to a removed
+            direction, as a wavenumber. It vanishes for the exact Hessian of a
+            free molecule at a stationary point. Differences of gradients leave a
+            few 1/cm, and a larger value shows what the projection has hidden.
+        hessian_asymmetry: Largest element of ``abs(H - H.T)`` in hartree/bohr**2,
+            before the two halves were averaged.
+    """
+
+    wavenumbers_cm1: np.ndarray
+    modes: np.ndarray
+    rigid_directions: int
+    rigid_residual_cm1: float
+    hessian_asymmetry: float
+
+
+@dataclass(frozen=True)
+class NumericalHessian:
+    """Second derivatives from differences of gradients.
+
+    Attributes:
+        hessian: Read-only float64 array with shape ``(3 n_atoms, 3 n_atoms)`` in
+            hartree/bohr**2. Row ``3 i + a`` is the change of the gradient when
+            atom ``i`` moves along axis ``a``. The two halves are not averaged.
+        asymmetry: Largest element of ``abs(hessian - hessian.T)``. It estimates
+            the error of the differences.
+        energy: Energy of the undisplaced molecule in hartree.
+        gradient_max: Largest absolute component of its gradient in hartree/bohr.
+            The harmonic picture needs a stationary point, where it vanishes.
+        step_bohr: Displacement to either side in bohr.
+    """
+
+    hessian: np.ndarray
+    asymmetry: float
+    energy: float
+    gradient_max: float
+    step_bohr: float
+
+
+def _require_molecule(system: MolecularSystem) -> None:
+    if not isinstance(system, MolecularSystem):
+        raise TypeError(f"system must be a MolecularSystem, got {type(system).__name__}")
+
+
+def _real_array(value: object, shape: tuple[int, ...], name: str) -> np.ndarray:
+    """Return finite real values in float64, without a copy if they already are."""
+
+    raw = np.asarray(value)
+    # NumPy turns a truth value among numbers into 0 or 1.
+    has_flags = not hasattr(value, "dtype") and any(
+        isinstance(item, (bool, np.bool_)) for item in np.asarray(value, dtype=object).flat
+    )
+    if raw.dtype.kind not in "iuf" or has_flags:
+        raise TypeError(f"{name} must contain real numbers")
+    if raw.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {raw.shape}")
+    values = np.asarray(raw, dtype=np.float64)
+    if not (np.isfinite(np.min(values)) and np.isfinite(np.max(values))):
+        raise ValueError(f"{name} must contain only finite values")
+    return values
+
+
+def _asymmetry(matrix: np.ndarray) -> float:
+    # The difference changes sign when transposed, so its maximum is its largest magnitude.
+    return float(np.max(matrix - matrix.T))
+
+
+def _rigid_directions(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
+    """Return orthonormal translations and rotations in mass-weighted coordinates as columns.
+
+    Rotations about the principal axes through the center of mass are orthogonal to each other
+    and to the translations. The squared length of each is its moment of inertia, so the
+    rotation of a linear molecule about its own axis has none and is left out.
+    """
+
+    roots = np.sqrt(masses)
+    arms = positions - positions[0]
+    arms -= masses @ arms / np.sum(masses)
+    weighted = roots[:, None] * arms
+    moments, axes = np.linalg.eigh(np.sum(weighted**2) * np.eye(3) - weighted.T @ weighted)
+    directions = [np.outer(roots, axis) / np.linalg.norm(roots) for axis in np.eye(3)]
+    for moment, axis in zip(moments, axes.T, strict=True):
+        if moment > _LINEAR_MOMENT * moments[-1]:
+            rotation = np.cross(axis, weighted)
+            directions.append(rotation / np.linalg.norm(rotation))
+    return np.stack(directions).reshape(len(directions), -1).T
+
+
+def compute_harmonic_modes(
+    system: MolecularSystem,
+    *,
+    masses_u: Sequence[float] | np.ndarray,
+    hessian: np.ndarray,
+) -> HarmonicModes:
+    """Calculate the harmonic wavenumbers and modes of a free molecule.
+
+    The translations and rotations are built from the geometry and the masses and
+    projected out of the mass-weighted Hessian. What remains are ``3 n - 6`` modes,
+    or ``3 n - 5`` for a linear molecule. No mode is dropped because its wavenumber
+    is small, and negative curvature is kept.
+
+    The result describes the supplied Hessian. It has a physical meaning only at a
+    stationary point of a molecule without external field, fixed atoms or
+    constraints. The function returns the spectrum and does not decide whether the
+    point is a minimum. A wavenumber near zero can have either sign because of the
+    errors in the Hessian.
+
+    Args:
+        system: Molecule at the geometry of the Hessian. Only its positions are used.
+        masses_u: Mass of each atom in unified atomic mass units, in the order of
+            the atoms. Choose isotopes explicitly, there is no default.
+        hessian: Second derivatives of the energy in hartree/bohr**2 as an array of
+            shape ``(3 n_atoms, 3 n_atoms)``. Row and column ``3 i + a`` belong to
+            axis ``a`` of atom ``i``. The array is not weighted by the masses. Its
+            two halves are averaged if they differ by at most 1e-4 of the largest
+            element.
+
+    Returns:
+        A `HarmonicModes` with the spectrum and the residuals of both corrections.
+
+    Raises:
+        TypeError: If an input has the wrong type or is not real.
+        ValueError: If a shape does not fit, a value is not finite, a mass is not
+            positive or the Hessian is not symmetric.
+        MemoryError: If the shared memory budget refuses the workspace.
+    """
+
+    _require_molecule(system)
+    n_atoms = system.n_atoms
+    size = 3 * n_atoms
+    if not isinstance(hessian, np.ndarray):
+        raise TypeError("hessian must be a NumPy array")
+    if hessian.shape != (size, size):
+        raise ValueError(
+            f"hessian must have shape {(size, size)} with the three axes of each atom side by "
+            f"side, got {hessian.shape}"
+        )
+    masses = _real_array(masses_u, (n_atoms,), "masses_u")
+    if not np.min(masses) > 0.0:
+        raise ValueError("masses_u must be positive")
+    # The copy, the weighted matrix, the basis, its projection, and the vectors of the
+    # eigensolver with its workspace take at most ten matrices.
+    _admission.admit(additional_bytes=80 * size * size + 512 * size + _SMALL_ARRAYS)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = _real_array(hessian, (size, size), "hessian")
+        asymmetry = _asymmetry(values)
+        largest = max(float(np.max(values)), -float(np.min(values)))
+        if not asymmetry <= _MAX_ASYMMETRY * largest:
+            raise ValueError(
+                f"hessian must be symmetric, but its halves differ by {asymmetry:.3g} with a "
+                f"largest element of {largest:.3g}"
+            )
+        roots = np.repeat(np.sqrt(masses), 3)
+        weighted = values + values.T
+        weighted *= 0.5
+        weighted /= roots[:, None]
+        weighted /= roots
+
+        rigid = _rigid_directions(system.positions_bohr, masses)
+        n_rigid = rigid.shape[1]
+        residual = float(np.linalg.norm(weighted @ rigid, 2))
+        # The remaining columns of the full basis span everything but the rigid motion.
+        internal = np.linalg.qr(rigid, mode="complete")[0][:, n_rigid:]
+        projected = internal.T @ weighted @ internal
+        del weighted
+        if not (math.isfinite(residual) and np.all(np.isfinite(projected))):
+            raise ValueError("the mass-weighted hessian exceeds the range of float64")
+    curvatures, vectors = np.linalg.eigh(projected)
+    wavenumbers = np.sign(curvatures) * np.sqrt(np.abs(curvatures)) * _WAVENUMBER_CM1
+    modes = (internal @ vectors).T
+    modes /= roots
+    modes = modes.reshape(-1, n_atoms, 3)
+    for array in (wavenumbers, modes):
+        array.setflags(write=False)
+    return HarmonicModes(
+        wavenumbers_cm1=wavenumbers,
+        modes=modes,
+        rigid_directions=n_rigid,
+        rigid_residual_cm1=math.sqrt(residual) * _WAVENUMBER_CM1,
+        hessian_asymmetry=asymmetry,
+    )
+
+
+def _evaluate(
+    energy_gradient: Callable[[MolecularSystem], tuple[float, np.ndarray]],
+    system: MolecularSystem,
+    place: str,
+) -> tuple[float, np.ndarray]:
+    """Call the function once and return its checked energy and flat gradient."""
+
+    returned = energy_gradient(system)
+    if not isinstance(returned, tuple) or len(returned) != 2:
+        raise TypeError(
+            f"energy_gradient must return (energy, gradient), got {type(returned).__name__}"
+        )
+    energy = _real_array(returned[0], (), f"the energy {place}")
+    gradient = _real_array(returned[1], (system.n_atoms, 3), f"the gradient {place}")
+    return float(energy), gradient.reshape(-1)
+
+
+def compute_numerical_hessian(
+    system: MolecularSystem,
+    energy_gradient: Callable[[MolecularSystem], tuple[float, np.ndarray]],
+    *,
+    step_bohr: float = 1e-3,
+) -> NumericalHessian:
+    """Calculate a Hessian from central differences of an analytical gradient.
+
+    The function is called once for the given geometry and then twice for each of
+    the ``3 n_atoms`` coordinates, one call after the other. The result can be
+    passed on to `compute_harmonic_modes`::
+
+        def energy_gradient(molecule):
+            result = run_rhf_gradient(molecule, "sto-3g")
+            return result.total_energy, result.gradient
+
+        second = compute_numerical_hessian(molecule, energy_gradient)
+        modes = compute_harmonic_modes(
+            molecule, masses_u=[15.99491462, 1.00782503, 1.00782503], hessian=second.hessian
+        )
+
+    All calls must describe the same electronic state with settings that do not
+    change. A jump to another state gives a wrong Hessian, often with a large
+    ``asymmetry``.
+
+    Choose the step for the noise of the gradient. The error of the differences
+    falls with the square of the step until that noise divided by the step takes
+    over, so two steps show which one dominates. Between 1e-3 and 1e-2 bohr is
+    usual. The step must also be large against the rounding of the coordinates.
+    A molecule far from the origin is refused if they cannot hold the step.
+
+    Args:
+        system: Molecule to displace. It is not changed, and each displaced molecule
+            keeps its atoms, charge and spin.
+        energy_gradient: Function that returns the energy in hartree and its gradient
+            of shape ``(n_atoms, 3)`` in hartree/bohr, as for `relax_at_dihedral`. It
+            may reuse the array of the gradient. Its exceptions are passed on, and
+            nothing is tried again.
+        step_bohr: Displacement to either side in bohr.
+
+    Returns:
+        A `NumericalHessian` with the matrix, its asymmetry and the gradient at the
+        given geometry.
+
+    Raises:
+        TypeError: If an input or a returned value has the wrong type or is not real.
+        ValueError: If the step is not positive, the coordinates cannot hold it, or a
+            returned value has the wrong shape or is not finite.
+        MemoryError: If the shared memory budget refuses the Hessian, before the
+            first call. ``energy_gradient`` has to reserve its own memory.
+    """
+
+    _require_molecule(system)
+    if not callable(energy_gradient):
+        raise TypeError("energy_gradient must be callable")
+    step = float(_real_array(step_bohr, (), "step_bohr"))
+    if not step > 0.0:
+        raise ValueError(f"step_bohr must be positive, got {step:g}")
+    start = system.positions_bohr
+    for moved in ((start + step) - start, start - (start - step)):
+        if not np.max(np.abs(moved - step)) <= _MAX_STEP_ERROR * step:
+            raise ValueError(
+                f"step_bohr is {step:g}, but rounding of the coordinates changes it by more than "
+                f"a fraction of {_MAX_STEP_ERROR:g}. Move the molecule to the origin or use a "
+                "larger step"
+            )
+    size = 3 * system.n_atoms
+    # The Hessian and its difference from the transpose. Each displaced molecule also lists
+    # its pairs of atoms with 64 bytes per pair and direction.
+    _admission.admit(additional_bytes=16 * size * size + 64 * system.n_atoms**2 + _SMALL_ARRAYS)
+
+    energy, gradient = _evaluate(energy_gradient, system, "of the given geometry")
+    gradient_max = float(np.max(np.abs(gradient)))
+    hessian = np.empty((size, size))
+    for coordinate in range(size):
+        atom, axis = divmod(coordinate, 3)
+        for sign in (1.0, -1.0):
+            positions = start.copy()
+            positions[atom, axis] += sign * step
+            place = f"with atom {atom} moved by {sign * step:g} bohr along {'xyz'[axis]}"
+            gradient = _evaluate(energy_gradient, replace(system, positions_bohr=positions), place)[
+                1
+            ]
+            # The first gradient is copied, so the function may reuse its array.
+            if sign > 0.0:
+                hessian[coordinate] = gradient
+            else:
+                hessian[coordinate] -= gradient
+    with np.errstate(over="ignore", invalid="ignore"):
+        hessian /= 2.0 * step
+        asymmetry = _asymmetry(hessian)
+    if not math.isfinite(asymmetry):
+        raise ValueError("the differences of the gradients exceed the range of float64")
+    hessian.setflags(write=False)
+    return NumericalHessian(
+        hessian=hessian,
+        asymmetry=asymmetry,
+        energy=energy,
+        gradient_max=gradient_max,
+        step_bohr=step,
+    )

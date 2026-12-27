@@ -390,6 +390,12 @@ if TYPE_CHECKING:
         run_ri_ump2,
         run_riump2,
     )
+    from mlx_atomistic.qc.vibrations import (
+        HarmonicModes,
+        NumericalHessian,
+        compute_harmonic_modes,
+        compute_numerical_hessian,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ADC2Result": ("mlx_atomistic.qc.excited", "ADC2Result"),
@@ -461,6 +467,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.prediction_protocol",
         "FrozenPredictionProtocol",
     ),
+    "HarmonicModes": ("mlx_atomistic.qc.vibrations", "HarmonicModes"),
     "HoldoutSettings": (
         "mlx_atomistic.qc.prediction_protocol",
         "HoldoutSettings",
@@ -489,6 +496,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ModelDomainSpec": ("mlx_atomistic.qc.model_eval", "ModelDomainSpec"),
     "MolecularGrid": ("mlx_atomistic.qc.mol_grids", "MolecularGrid"),
     "MolecularSystem": ("mlx_atomistic.qc.molecule", "MolecularSystem"),
+    "NumericalHessian": ("mlx_atomistic.qc.vibrations", "NumericalHessian"),
     "OADFGateResult": ("mlx_atomistic.qc.photophysics", "OADFGateResult"),
     "OADFIntensityFit": ("mlx_atomistic.qc.oadf_inference", "OADFIntensityFit"),
     "ObservableKind": ("mlx_atomistic.qc.model_eval", "ObservableKind"),
@@ -709,9 +717,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "compute_eri_3c_lr": ("mlx_atomistic.qc.mol_ks", "compute_eri_3c_lr"),
     "compute_eri_3c_metal": ("mlx_atomistic.qc._eri_metal", "compute_eri_3c_metal"),
     "compute_excited_soc": ("mlx_atomistic.qc.soc", "compute_excited_soc"),
+    "compute_harmonic_modes": ("mlx_atomistic.qc.vibrations", "compute_harmonic_modes"),
     "compute_isc_channel_rates": ("mlx_atomistic.qc.isc_channels", "compute_isc_channel_rates"),
     "compute_kinetic": ("mlx_atomistic.qc.integrals", "compute_kinetic"),
     "compute_nuclear_attraction": ("mlx_atomistic.qc.integrals", "compute_nuclear_attraction"),
+    "compute_numerical_hessian": ("mlx_atomistic.qc.vibrations", "compute_numerical_hessian"),
     "compute_optical_modulation_curve": (
         "mlx_atomistic.qc.photophysics",
         "compute_optical_modulation_curve",
@@ -1003,6 +1013,7 @@ __all__ = [
     "HARTREE_TO_CM_INV",
     "HARTREE_TO_EV",
     "HARTREE_TO_MEV",
+    "HarmonicModes",
     "HoldoutSettings",
     "ISCChannelCoupling",
     "ISCChannelRate",
@@ -1018,6 +1029,7 @@ __all__ = [
     "ModelDomainSpec",
     "MolecularGrid",
     "MolecularSystem",
+    "NumericalHessian",
     "OADFGateResult",
     "OADFIntensityFit",
     "ObservableKind",
@@ -1166,9 +1178,11 @@ __all__ = [
     "compute_eri_3c_lr",
     "compute_eri_3c_metal",
     "compute_excited_soc",
+    "compute_harmonic_modes",
     "compute_isc_channel_rates",
     "compute_kinetic",
     "compute_nuclear_attraction",
+    "compute_numerical_hessian",
     "compute_optical_modulation_curve",
     "compute_overlap",
     "compute_pbe0_tda_embedding_shift_gradient",

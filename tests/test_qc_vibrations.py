@@ -1,0 +1,436 @@
+"""Harmonic modes and numerical Hessians against springs, valence coordinates and energies."""
+
+from __future__ import annotations
+
+import math
+import tracemalloc
+
+import numpy as np
+import pytest
+import scipy.linalg
+
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import (
+    HarmonicModes,
+    MolecularSystem,
+    build_ri_integrals,
+    compute_harmonic_modes,
+    compute_numerical_hessian,
+    load_basis,
+    run_rhf,
+    run_rhf_gradient,
+)
+from mlx_atomistic.qc import vibrations as module
+
+# Wavenumber in 1/cm of a curvature of 1 hartree/(bohr**2 u), from CODATA 2018 in SI units.
+_HARTREE_J, _BOHR_M, _U_KG, _LIGHT_CM_S = (
+    4.3597447222071e-18, 5.29177210903e-11, 1.66053906660e-27, 2.99792458e10
+)  # fmt: skip
+_WAVENUMBER = math.sqrt(_HARTREE_J / _U_KG) / _BOHR_M / (2.0 * math.pi * _LIGHT_CM_S)
+
+# A bent molecule and one without any symmetry, in bohr.
+_BENT = np.array([[0.0, 0.1, 0.0], [1.4, 1.2, 0.2], [-1.5, 1.1, -0.1]])
+_TWISTED = np.array([[0.0, 0.0, 0.0], [2.6, 0.1, 0.0], [3.3, 1.7, 0.4], [-0.8, 0.9, 1.5]])
+_MASSES = np.array([16.0, 1.0, 2.0, 12.0])
+
+
+def _molecule(positions: np.ndarray, symbols: str = "") -> MolecularSystem:
+    names = list(symbols) or ["He"] * len(positions)
+    return MolecularSystem.from_positions(names, positions, unit="bohr")
+
+
+def _stretches(positions: np.ndarray, pairs: list[tuple[int, int]]) -> np.ndarray:
+    """Return the derivative of each distance with respect to all coordinates."""
+
+    rows = np.zeros((len(pairs), *positions.shape))
+    for row, (i, j) in zip(rows, pairs, strict=True):
+        row[i] = (positions[i] - positions[j]) / np.linalg.norm(positions[i] - positions[j])
+        row[j] = -row[i]
+    return rows.reshape(len(pairs), -1)
+
+
+def _spring_hessian(positions: np.ndarray, constants: list[float]) -> tuple[np.ndarray, np.ndarray]:
+    """Return the Hessian of springs at rest between all pairs, and their derivatives."""
+
+    pairs = [(i, j) for i in range(len(positions)) for j in range(i)]
+    rows = _stretches(positions, pairs)
+    return rows.T @ np.diag(constants) @ rows, rows
+
+
+def _expected(rows: np.ndarray, constants: list[float], masses: np.ndarray) -> np.ndarray:
+    """Return wavenumbers from Wilson's equation in the distances, without rigid motion."""
+
+    inverse_kinetic = rows / np.repeat(masses, 3) @ rows.T
+    curvatures = scipy.linalg.eigh(
+        np.diag(constants), np.linalg.inv(inverse_kinetic), eigvals_only=True
+    )
+    return np.sign(curvatures) * np.sqrt(np.abs(curvatures)) * _WAVENUMBER
+
+
+def _metric(result: HarmonicModes, masses: np.ndarray) -> np.ndarray:
+    return np.einsum("pia,i,qia->pq", result.modes, masses, result.modes)
+
+
+@pytest.mark.parametrize("masses", [(1.0, 1.0), (1.0, 2.0), (12.0, 15.99491462)])
+def test_diatomic_scales_with_its_reduced_mass(masses):
+    positions = np.array([[0.3, -0.2, 0.5], [1.5, 1.4, 0.2]])
+    hessian, _ = _spring_hessian(positions, [0.4])
+    result = compute_harmonic_modes(_molecule(positions), masses_u=masses, hessian=hessian)
+    reduced = masses[0] * masses[1] / sum(masses)
+    assert result.rigid_directions == 5
+    np.testing.assert_allclose(
+        result.wavenumbers_cm1, [math.sqrt(0.4 / reduced) * _WAVENUMBER], rtol=1e-8
+    )
+    # In this metric the bond changes by the inverse root of the reduced mass.
+    change = result.modes[0, 0] - result.modes[0, 1]
+    assert np.sum(change**2) == pytest.approx(1.0 / reduced, rel=1e-12)
+    assert result.rigid_residual_cm1 < 1e-2
+
+
+def test_linear_triatomic_has_a_degenerate_bend():
+    length, stretch, bend = 2.2, 0.9, 0.12
+    masses = np.array([16.0, 12.0, 16.0])
+    along, across, turned = np.linalg.qr(np.random.default_rng(1).normal(size=(3, 3)))[0]
+    positions = np.outer([-length, 0.0, length], along)
+    hessian = _spring_hessian(positions, [stretch, 0.0, stretch])[0]
+    bends = [np.outer([1.0, -2.0, 1.0], axis).ravel() / length for axis in (across, turned)]
+    hessian += bend * sum(np.outer(row, row) for row in bends)
+    result = compute_harmonic_modes(_molecule(positions), masses_u=masses, hessian=hessian)
+    assert result.rigid_directions == 5
+    # Textbook expressions for a symmetric linear molecule.
+    expected = [
+        bend / length**2 * (2.0 / 16.0 + 4.0 / 12.0),
+        bend / length**2 * (2.0 / 16.0 + 4.0 / 12.0),
+        stretch / 16.0,
+        stretch * (1.0 / 16.0 + 2.0 / 12.0),
+    ]
+    np.testing.assert_allclose(result.wavenumbers_cm1, np.sqrt(expected) * _WAVENUMBER, rtol=1e-8)
+    # Any two orthogonal bends may come back, so compare the plane that they span.
+    roots = np.repeat(np.sqrt(masses), 3)
+    plane = np.array(bends) / roots
+    plane /= np.linalg.norm(plane, axis=1, keepdims=True)
+    found = result.modes[:2].reshape(2, -1) * roots
+    np.testing.assert_allclose(found.T @ found, plane.T @ plane, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("positions", "constants"),
+    [
+        pytest.param(_BENT, [0.5, 0.4, -0.05], id="three-atoms"),
+        pytest.param(_TWISTED, [0.5, 0.3, 0.6, 0.45, -0.1, 0.02], id="four-atoms"),
+    ],
+)
+def test_saddle_of_a_bent_molecule_keeps_its_negative_mode(positions, constants):
+    masses = _MASSES[: len(positions)]
+    hessian, rows = _spring_hessian(positions, constants)
+    result = compute_harmonic_modes(_molecule(positions), masses_u=masses, hessian=hessian)
+    expected = _expected(rows, constants, masses)
+    assert expected[0] < -100.0 < 100.0 < expected[1]
+    assert result.rigid_directions == 6
+    np.testing.assert_allclose(result.wavenumbers_cm1, expected, rtol=1e-8)
+    np.testing.assert_allclose(_metric(result, masses), np.eye(len(constants)), atol=1e-12)
+    # The modes carry the curvature that their wavenumbers state.
+    flat = result.modes.reshape(len(constants), -1)
+    curvatures = np.sign(expected) * (expected / _WAVENUMBER) ** 2
+    np.testing.assert_allclose(flat @ hessian @ flat.T, np.diag(curvatures), atol=1e-8)
+    # No mode moves the center of mass or turns the molecule.
+    np.testing.assert_allclose(masses @ result.modes, 0.0, atol=1e-12)
+    turning = np.cross(positions, masses[:, None] * result.modes)
+    np.testing.assert_allclose(np.sum(turning, axis=1), 0.0, atol=1e-11)
+
+
+def test_soft_modes_survive_although_rigid_motion_costs_more():
+    constants = [0.5, 0.4, 1e-9]
+    masses = _MASSES[:3]
+    hessian, rows = _spring_hessian(_BENT, constants)
+    # An external field holds the atoms in place with a force that grows with their mass.
+    held = hessian + np.diag(np.repeat(masses, 3)) * 1e-5
+    held -= 1e-5 * rows.T @ np.linalg.solve(rows / np.repeat(masses, 3) @ rows.T, rows)
+    molecule = _molecule(_BENT)
+    free = compute_harmonic_modes(molecule, masses_u=masses, hessian=hessian)
+    kept = compute_harmonic_modes(molecule, masses_u=masses, hessian=held)
+    expected = _expected(rows, constants, masses)
+    assert 0.1 < expected[0] < 1.0
+    for result in (free, kept):
+        np.testing.assert_allclose(result.wavenumbers_cm1, expected, rtol=1e-5)
+    assert free.rigid_residual_cm1 < 0.02
+    assert kept.rigid_residual_cm1 == pytest.approx(math.sqrt(1e-5) * _WAVENUMBER, rel=1e-6)
+
+
+def test_modes_follow_the_molecule_when_it_moves_turns_or_is_relabeled():
+    masses = _MASSES
+    constants = [0.5, 0.3, 0.6, 0.45, -0.1, 0.02]
+    hessian, _ = _spring_hessian(_TWISTED, constants)
+    before = compute_harmonic_modes(_molecule(_TWISTED), masses_u=masses, hessian=hessian)
+    turn = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))[0]
+    turn *= np.sign(np.linalg.det(turn))
+    order = np.array([2, 0, 3, 1])
+    blocks = hessian.reshape(4, 3, 4, 3)
+    turned = np.einsum("ab,ibjc,dc->iajd", turn, blocks, turn)[order][:, :, order]
+    positions = (_TWISTED @ turn.T + [40.0, -70.0, 90.0])[order]
+    after = compute_harmonic_modes(
+        _molecule(positions), masses_u=masses[order], hessian=turned.reshape(12, 12)
+    )
+    np.testing.assert_allclose(after.wavenumbers_cm1, before.wavenumbers_cm1, rtol=1e-9)
+    overlaps = np.einsum(
+        "pia,i,pia->p", after.modes, masses[order], (before.modes @ turn.T)[:, order]
+    )
+    np.testing.assert_allclose(np.abs(overlaps), 1.0, atol=1e-10)
+
+
+@pytest.mark.parametrize(("offset", "n_rigid"), [(0.0, 5), (1e-5, 5), (1e-2, 6), (1.0, 6)])
+def test_nearly_linear_molecules_count_as_linear(offset, n_rigid):
+    positions = np.array([[-2.0, 0.0, 0.0], [0.0, offset, 0.0], [2.0, 0.0, 0.0]])
+    hessian, _ = _spring_hessian(positions, [0.4, 0.1, 0.4])
+    result = compute_harmonic_modes(_molecule(positions), masses_u=[1.0, 1.0, 1.0], hessian=hessian)
+    assert result.rigid_directions == n_rigid
+    assert result.wavenumbers_cm1.shape == (9 - n_rigid,)
+
+
+def test_single_atom_has_no_vibration():
+    result = compute_harmonic_modes(
+        _molecule(np.zeros((1, 3))), masses_u=[4.0], hessian=np.zeros((3, 3))
+    )
+    assert result.rigid_directions == 3
+    assert result.wavenumbers_cm1.shape == (0,)
+    assert result.modes.shape == (0, 1, 3)
+
+
+def test_noise_is_averaged_and_reported_and_the_input_stays():
+    hessian, _ = _spring_hessian(_BENT, [0.5, 0.4, 0.05])
+    noisy = hessian.copy()
+    noisy[7, 2] += 2e-6
+    noisy[2, 7] -= 1e-6
+    halved = hessian.copy()
+    halved[7, 2] = halved[2, 7] = hessian[2, 7] + 0.5e-6
+    copy = noisy.copy()
+    molecule, masses = _molecule(_BENT), [16.0, 1.0, 2.0]
+    result = compute_harmonic_modes(molecule, masses_u=masses, hessian=noisy)
+    assert result.hessian_asymmetry == pytest.approx(3e-6, rel=1e-9)
+    symmetric = compute_harmonic_modes(molecule, masses_u=masses, hessian=halved)
+    np.testing.assert_allclose(result.wavenumbers_cm1, symmetric.wavenumbers_cm1, rtol=1e-12)
+    np.testing.assert_array_equal(noisy, copy)
+    assert noisy.flags.writeable
+    assert not result.wavenumbers_cm1.flags.writeable
+    assert not result.modes.flags.writeable
+
+
+def _with(value: float) -> np.ndarray:
+    matrix = np.eye(9)
+    matrix[0, 0] = value
+    return matrix
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "message"),
+    [
+        ({"hessian": np.eye(9).reshape(3, 3, 3, 3)}, ValueError, r"shape \(9, 9\)"),
+        ({"hessian": np.eye(9).ravel()}, ValueError, r"shape \(9, 9\)"),
+        ({"hessian": np.eye(6)}, ValueError, r"shape \(9, 9\)"),
+        ({"hessian": np.eye(9).tolist()}, TypeError, "NumPy array"),
+        ({"hessian": np.eye(9) * 1j}, TypeError, "real numbers"),
+        ({"hessian": _with(np.nan)}, ValueError, "finite"),
+        ({"hessian": _with(np.inf)}, ValueError, "finite"),
+        ({"hessian": np.eye(9) + np.eye(9, k=1) * 1e-3}, ValueError, "differ by 0.001"),
+        ({"masses_u": [16.0, 1.0]}, ValueError, r"masses_u must have shape \(3,\)"),
+        ({"masses_u": [16.0, 1.0, 0.0]}, ValueError, "positive"),
+        ({"masses_u": [16.0, 1.0, -1.0]}, ValueError, "positive"),
+        ({"masses_u": [16.0, 1.0, np.nan]}, ValueError, "finite"),
+        ({"masses_u": ["O", "H", "H"]}, TypeError, "real numbers"),
+        ({"masses_u": [True, 1.0, 1.0]}, TypeError, "real numbers"),
+        ({"masses_u": (16, np.True_, 1)}, TypeError, "real numbers"),
+        ({"masses_u": np.array([True, True, True])}, TypeError, "real numbers"),
+        ({"system": _BENT}, TypeError, "MolecularSystem"),
+    ],
+)
+def test_unsuitable_hessians_and_masses_are_refused(changes, error, message):
+    inputs = {"system": _molecule(_BENT), "masses_u": [16.0, 1.0, 1.0], "hessian": np.eye(9)}
+    inputs.update(changes)
+    with pytest.raises(error, match=message):
+        compute_harmonic_modes(inputs.pop("system"), **inputs)
+
+
+def test_units_agree_with_si_constants():
+    planck_j_s, electron_kg = 6.62607015e-34, 9.1093837015e-31
+    wavenumber = _HARTREE_J / (planck_j_s * _LIGHT_CM_S)
+    assert pytest.approx(wavenumber, rel=1e-9) == module._WAVENUMBER_PER_HARTREE
+    assert pytest.approx(_U_KG / electron_kg, rel=1e-9) == module._ELECTRON_MASSES_PER_U
+    assert pytest.approx(_WAVENUMBER, rel=1e-9) == module._WAVENUMBER_CM1
+
+
+def _quadratic(center: np.ndarray, curvature: np.ndarray, slope: np.ndarray):
+    """Return a callback with one reused gradient array, and the geometries it has seen."""
+
+    seen: list[MolecularSystem] = []
+    buffer = np.empty_like(center)
+
+    def energy_gradient(molecule: MolecularSystem) -> tuple[float, np.ndarray]:
+        seen.append(molecule)
+        move = (molecule.positions_bohr - center).ravel()
+        buffer[:] = (slope + curvature @ move).reshape(-1, 3)
+        return float(slope @ move + 0.5 * move @ curvature @ move) - 3.0, buffer
+
+    return energy_gradient, seen
+
+
+def test_quadratic_energy_gives_its_own_hessian_from_two_calls_per_coordinate():
+    raw = np.random.default_rng(6).normal(size=(9, 9))
+    curvature = 0.1 * (raw + raw.T)
+    assert np.linalg.eigvalsh(curvature)[0] < 0.0
+    slope = np.linspace(-0.02, 0.03, 9)
+    molecule = MolecularSystem.from_positions(["O", "H", "H"], _BENT, unit="bohr", charge=1, spin=1)
+    energy_gradient, seen = _quadratic(_BENT, curvature, slope)
+    result = compute_numerical_hessian(molecule, energy_gradient, step_bohr=2e-3)
+    np.testing.assert_allclose(result.hessian, curvature, atol=1e-12)
+    assert result.asymmetry < 1e-12
+    assert result.energy == -3.0
+    assert result.gradient_max == pytest.approx(0.03, rel=1e-14)
+    assert result.step_bohr == 2e-3
+    assert not result.hessian.flags.writeable
+    # The given geometry comes first, then each coordinate on both sides.
+    assert len(seen) == 19
+    moves = np.array([(m.positions_bohr - _BENT).ravel() for m in seen])
+    expected = np.zeros((19, 9))
+    for coordinate in range(9):
+        expected[2 * coordinate + 1 : 2 * coordinate + 3, coordinate] = 2e-3, -2e-3
+    np.testing.assert_allclose(moves, expected, atol=1e-15)
+    assert {(m.symbols, m.charge, m.spin) for m in seen} == {(("O", "H", "H"), 1, 1)}
+    np.testing.assert_array_equal(molecule.positions_bohr, _BENT)
+
+
+def test_rows_hold_the_response_to_one_displaced_coordinate():
+    # A gradient that is no derivative of an energy shows which index is which.
+    response = np.zeros((9, 9))
+    response[5, 1] = 0.25
+    energy_gradient, _ = _quadratic(_BENT, response.T, np.zeros(9))
+    result = compute_numerical_hessian(_molecule(_BENT), energy_gradient)
+    np.testing.assert_allclose(result.hessian, response, atol=1e-13)
+    assert result.asymmetry == pytest.approx(0.25, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("reply", "error", "message"),
+    [
+        ((0.0, np.zeros(9)), ValueError, r"the gradient with atom 0 .* x must have shape \(3, 3\)"),
+        ((0.0, np.full((3, 3), np.nan)), ValueError, "the gradient with atom 0 .* finite"),
+        ((0.0, np.zeros((3, 3)) * 1j), TypeError, "the gradient with atom 0 .* real"),
+        ((np.nan, np.zeros((3, 3))), ValueError, "the energy with atom 0 .* finite"),
+        ((None, np.zeros((3, 3))), TypeError, "the energy with atom 0 .* real"),
+        (np.zeros((3, 3)), TypeError, r"return \(energy, gradient\), got ndarray"),
+        (RuntimeError("no convergence"), RuntimeError, "no convergence"),
+    ],
+)
+def test_failed_evaluation_ends_the_calculation(reply, error, message):
+    calls = []
+
+    def energy_gradient(molecule: MolecularSystem):
+        calls.append(molecule)
+        if len(calls) < 3:
+            return 0.0, np.zeros((3, 3))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    with pytest.raises(error, match=message):
+        compute_numerical_hessian(_molecule(_BENT), energy_gradient)
+    assert len(calls) == 3
+
+
+def _uncalled(molecule: MolecularSystem):
+    raise AssertionError("called")
+
+
+@pytest.mark.parametrize("step", [0.0, -1e-3, math.nan, math.inf])
+def test_steps_that_are_not_positive_are_refused_before_a_call(step):
+    with pytest.raises(ValueError, match="step_bohr"):
+        compute_numerical_hessian(_molecule(_BENT), _uncalled, step_bohr=step)
+
+
+@pytest.mark.parametrize("distance", [2.0**42, 2.0**46, -(2.0**46)])
+def test_coordinates_that_cannot_hold_the_step_are_refused_before_a_call(distance):
+    # At 2**42 the step of 0.001 would become 1/1024, and at 2**46 it would vanish.
+    far = _molecule(np.array([[distance, 0.0, 0.0], [distance + 2.0, 0.0, 0.0]]))
+    with pytest.raises(ValueError, match="rounding of the coordinates"):
+        compute_numerical_hessian(far, _uncalled)
+
+
+@pytest.mark.parametrize(("distance", "step"), [(1e5, 1e-3), (2.0**42, 1024.0), (0.0, 1e-7)])
+def test_any_step_that_the_coordinates_hold_is_used(distance, step):
+    positions = np.array([[distance, 0.0, 0.0], [distance + 2.0, 0.0, 0.0]])
+    curvature = np.kron([[1.0, -1.0], [-1.0, 1.0]], np.diag([1.0, 0.0, 0.0]))
+    energy_gradient, _ = _quadratic(positions, curvature, np.zeros(6))
+    result = compute_numerical_hessian(_molecule(positions), energy_gradient, step_bohr=step)
+    np.testing.assert_allclose(result.hessian, curvature, atol=1e-6)
+
+
+def test_refused_memory_comes_before_any_work(monkeypatch):
+    def refuse(*, additional_bytes: int) -> None:
+        raise MemoryError("refused")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("worked before the memory request")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    with pytest.raises(MemoryError, match="refused"):
+        compute_numerical_hessian(_molecule(_BENT), fail)
+    monkeypatch.setattr(module, "_asymmetry", fail)
+    monkeypatch.setattr(module, "_rigid_directions", fail)
+    with pytest.raises(MemoryError, match="refused"):
+        compute_harmonic_modes(
+            _molecule(_BENT), masses_u=[16.0, 1.0, 1.0], hessian=np.eye(9, dtype=np.float32)
+        )
+
+
+def test_memory_requests_cover_the_measured_peak(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    positions = 3.0 * np.random.default_rng(7).normal(size=(40, 3))
+    molecule = _molecule(positions)
+    buffer = np.zeros((40, 3))
+    hessian = np.eye(120, dtype=np.float32)
+
+    def modes() -> HarmonicModes:
+        return compute_harmonic_modes(molecule, masses_u=np.ones(40), hessian=hessian)
+
+    for work in (
+        modes,
+        lambda: compute_numerical_hessian(molecule, lambda moved: (0.0, buffer)),
+    ):
+        work()
+        tracemalloc.start()
+        work()
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert peak < requests[-1] < 4 * peak
+
+
+def test_hydrogen_stretch_agrees_with_the_curvature_of_its_energy():
+    length = 1.4
+
+    def molecule(distance: float) -> MolecularSystem:
+        return _molecule(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, distance]]), "HH")
+
+    def energy_gradient(system: MolecularSystem) -> tuple[float, np.ndarray]:
+        result = run_rhf_gradient(system, "sto-3g")
+        return result.total_energy, result.gradient
+
+    def energy(distance: float) -> float:
+        system = molecule(distance)
+        return run_rhf(build_ri_integrals(system, load_basis(system, "sto-3g"))).total_energy
+
+    second = compute_numerical_hessian(molecule(length), energy_gradient)
+    result = compute_harmonic_modes(
+        molecule(length), masses_u=[1.00782503, 1.00782503], hessian=second.hessian
+    )
+    # Five total energies give the curvature along the bond without any gradient.
+    h = 0.02
+    samples = [energy(length + k * h) for k in (-2, -1, 0, 1, 2)]
+    curvature = np.dot([-1.0, 16.0, -30.0, 16.0, -1.0], samples) / (12.0 * h * h)
+    expected = math.sqrt(curvature / (0.5 * 1.00782503)) * _WAVENUMBER
+    np.testing.assert_allclose(result.wavenumbers_cm1, [expected], rtol=1e-5)
+    assert second.energy == pytest.approx(samples[2], abs=1e-10)
+    assert second.asymmetry < 1e-6
+    # The bond is slightly longer than the relaxed one, which leaves a small residual.
+    assert result.rigid_directions == 5
