@@ -11,6 +11,8 @@ from typing import Literal
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from mlx_atomistic import _admission
+
 HARTREE_TO_EV: float = 27.211386245988
 EV_TO_MEV: float = 1000.0
 HARTREE_TO_MEV: float = HARTREE_TO_EV * EV_TO_MEV
@@ -436,6 +438,12 @@ class WeightedBlockStats:
     total_weight: float
 
 
+def _series_length(value: object) -> int:
+    """Return the length of a one-dimensional input without converting it, otherwise 0."""
+    shape = value.shape if hasattr(value, "shape") else (len(value),)
+    return int(shape[0]) if len(shape) == 1 else 0
+
+
 def compute_weighted_block_stats(
     values: Sequence[float] | np.ndarray,
     weights: Sequence[float] | np.ndarray,
@@ -453,6 +461,10 @@ def compute_weighted_block_stats(
     ``s_w^2 = sum(p_b * (x_b - mean)^2) / (1 - sum(p_b^2))`` and the standard
     error of the weighted grand mean is ``sqrt(s_w^2 / K_eff)``.
 
+    The variance and the standard error come from differences between
+    observations. Moving the zero of the values does not change them as long as
+    float64 holds the moved values exactly. The mean is rounded at its own size.
+
     Args:
         values: One-dimensional finite real observations.
         weights: Strictly positive finite sampling weights matching ``values``.
@@ -464,145 +476,105 @@ def compute_weighted_block_stats(
 
     Raises:
         ValueError: If inputs are empty, mismatched, nonfinite, or have
-            nonpositive weights or block size.
+            nonpositive weights or block size, or if a result exceeds float64.
+        MemoryError: If the shared memory budget refuses the workspace.
     """
     bsize = _require_strict_int(block_size, "block_size")
     if bsize < 1:
         msg = f"block_size must be >= 1, got {bsize}"
         raise ValueError(msg)
 
+    # Only the conversion tells the size of an object without a length.
+    values, weights = (
+        item if hasattr(item, "__len__") else _as_cpu_f64_array(item, name)
+        for item, name in ((values, "values"), (weights, "weights"))
+    )
+    shape_msg = "values and weights must be non-empty 1D arrays of identical length"
+    n_obs = _series_length(values)
+    if n_obs == 0 or _series_length(weights) != n_obs:
+        raise ValueError(shape_msg)
+    bsize = min(bsize, n_obs)
+    n_blocks = -(-n_obs // bsize)
+    # Both inputs, their conversion and the expanded block values, then the block arrays.
+    _admission.ensure_workspace(48 * n_obs + 64 * n_blocks + 65_536)
+
     vals = _as_cpu_f64_array(values, "values", readonly=False)
     wts = _as_cpu_f64_array(weights, "weights", readonly=False)
-    if vals.ndim != 1 or wts.ndim != 1 or vals.size != wts.size or vals.size == 0:
-        msg = "values and weights must be non-empty 1D arrays of identical length"
-        raise ValueError(msg)
-    if np.any(wts <= 0.0):
+    if vals.shape != (n_obs,) or wts.shape != (n_obs,):
+        raise ValueError(shape_msg)
+    if np.min(wts) <= 0.0:
         msg = "weights must be strictly positive"
         raise ValueError(msg)
 
-    n_obs = int(vals.size)
-    block_means_list: list[float] = []
-    block_weights_list: list[float] = []
-    for start in range(0, n_obs, bsize):
-        end = min(start + bsize, n_obs)
-        w_slice = wts[start:end]
-        v_slice = vals[start:end]
-        w_max = float(np.max(w_slice))
-        w_rel = w_slice / w_max
-        w_rel_sum = math.fsum(w_rel.tolist())
-        try:
-            w_block = math.fsum(w_slice.tolist())
-        except OverflowError as exc:
-            msg = "block weight sum must be finite and positive"
-            raise ValueError(msg) from exc
-        if not math.isfinite(w_block) or w_block <= 0.0:
-            msg = "block weight sum must be finite and positive"
-            raise ValueError(msg)
-        v_anchor = float(v_slice[int(np.argmax(w_rel))])
-        with np.errstate(over="ignore", invalid="ignore"):
-            v_shifted = v_slice - v_anchor
-        if np.all(np.isfinite(v_shifted)):
-            try:
-                weighted_shift = math.fsum((w_rel * v_shifted).tolist())
-            except OverflowError as exc:
-                msg = "weighted observation sum overflowed float64"
-                raise ValueError(msg) from exc
-            block_mean = v_anchor + weighted_shift / w_rel_sum
-        else:
-            try:
-                weighted_sum = math.fsum((w_rel * v_slice).tolist())
-            except OverflowError as exc:
-                msg = "weighted observation sum overflowed float64"
-                raise ValueError(msg) from exc
-            block_mean = weighted_sum / w_rel_sum
-        if not math.isfinite(block_mean):
-            msg = "weighted observation sum overflowed float64"
-            raise ValueError(msg)
-        block_means_list.append(block_mean)
-        block_weights_list.append(w_block)
-
+    starts = np.arange(0, n_obs, bsize)
+    lengths = np.full(n_blocks, bsize)
+    lengths[-1] = n_obs - starts[-1]
+    with np.errstate(over="ignore"):
+        shares = np.add.reduceat(wts, starts)
     try:
-        total_weight = math.fsum(block_weights_list)
-    except OverflowError as exc:
-        msg = "total weight must be finite and positive"
-        raise ValueError(msg) from exc
-    if not math.isfinite(total_weight) or total_weight <= 0.0:
+        total_weight = math.fsum(shares.data)
+    except OverflowError:
+        total_weight = math.inf
+    if not math.isfinite(total_weight):
         msg = "total weight must be finite and positive"
         raise ValueError(msg)
+    shares /= total_weight
 
-    block_means = np.asarray(block_means_list, dtype=np.float64)
-    block_weights = np.asarray(block_weights_list, dtype=np.float64)
-    norm_weights = block_weights / total_weight
+    # A power of two brings the values below 2 without rounding, so no difference overflows.
+    exponent = math.frexp(max(float(np.max(vals)), -float(np.min(vals))))[1] - 1
+    unit = math.ldexp(1.0, exponent)
+    np.ldexp(vals, -exponent, out=vals)
+    # The mean of a block is its heaviest observation plus the mean difference from it. The two
+    # parts stay separate, because their sum would round at the size of the values.
+    wts /= np.repeat(np.maximum.reduceat(wts, starts), lengths)
+    heaviest = np.flatnonzero(wts == 1.0)
+    origins = vals[heaviest[np.searchsorted(heaviest, starts)]]
+    del heaviest
+    vals -= np.repeat(origins, lengths)
+    vals *= wts
+    offsets = np.add.reduceat(vals, starts) / np.add.reduceat(wts, starts)
+    del vals, wts
 
-    k_max = int(np.argmax(norm_weights))
-    mean_anchor = float(block_means[k_max])
-    with np.errstate(over="ignore", invalid="ignore"):
-        shifted = block_means - mean_anchor
-    use_shifted = bool(np.all(np.isfinite(shifted)))
-    mean_shift = 0.0
-    if use_shifted:
-        try:
-            mean_shift = math.fsum((norm_weights * shifted).tolist())
-        except OverflowError as exc:
-            msg = "weighted grand mean overflowed float64"
-            raise ValueError(msg) from exc
-        grand_mean = mean_anchor + mean_shift
-    else:
-        try:
-            grand_mean = math.fsum((norm_weights * block_means).tolist())
-        except OverflowError as exc:
-            msg = "weighted grand mean overflowed float64"
-            raise ValueError(msg) from exc
-    if not math.isfinite(grand_mean):
+    # Block means relative to the block with the largest weight, each rounded once.
+    top = int(np.argmax(shares))
+    origin, offset = float(origins[top]), float(offsets[top])
+    relative = np.fromiter(
+        (
+            math.fsum((first, second, -origin, -offset))
+            for first, second in zip(origins.data, offsets.data, strict=True)
+        ),
+        dtype=np.float64,
+        count=n_blocks,
+    )
+    mean_shift = math.fsum((shares * relative).data)
+    mean = math.fsum((origin, offset, mean_shift)) * unit
+    if not math.isfinite(mean):
         msg = "weighted grand mean overflowed float64"
         raise ValueError(msg)
 
-    sum_p2 = math.fsum((norm_weights * norm_weights).tolist())
-    effective_blocks = 1.0 / sum_p2
-    n_blocks = len(block_means_list)
-
-    p_max = float(norm_weights[k_max])
-    other_weights = norm_weights[np.arange(n_blocks) != k_max]
-    denom = math.fsum((other_weights * (1.0 + p_max - other_weights)).tolist())
-    if n_blocks < 2 or denom <= 0.0 or not math.isfinite(denom):
-        return WeightedBlockStats(
-            mean=float(grand_mean),
-            block_variance=None,
-            standard_error=None,
-            n_observations=n_obs,
-            n_blocks=n_blocks,
-            effective_blocks=float(effective_blocks),
-            total_weight=float(total_weight),
-        )
-
-    with np.errstate(over="ignore", invalid="ignore"):
-        deviations = (shifted - mean_shift) if use_shifted else (block_means - grand_mean)
-        sq_terms = norm_weights * deviations * deviations
-    if not np.all(np.isfinite(sq_terms)):
-        msg = "weighted block variance overflowed float64"
-        raise ValueError(msg)
-    try:
-        weighted_sq_dev = math.fsum(sq_terms.tolist())
-    except OverflowError as exc:
-        msg = "weighted block variance overflowed float64"
-        raise ValueError(msg) from exc
-    if not math.isfinite(weighted_sq_dev):
-        msg = "weighted block variance overflowed float64"
-        raise ValueError(msg)
-
-    block_var = max(0.0, weighted_sq_dev / denom)
-    if not math.isfinite(block_var):
-        msg = "weighted block variance overflowed float64"
-        raise ValueError(msg)
-    se = math.sqrt(max(0.0, block_var * sum_p2))
+    sum_p2 = math.fsum((shares * shares).data)
+    # 1 - sum(p_b^2) without the cancellation that one dominant block would cause.
+    others = shares.copy()
+    others[top] = 0.0
+    denom = math.fsum((others * (1.0 + float(shares[top]) - others)).data)
+    block_var: float | None = None
+    standard_error: float | None = None
+    if denom > 0.0:
+        relative -= mean_shift
+        scaled_var = math.fsum((shares * relative * relative).data) / denom
+        block_var = scaled_var * unit * unit
+        standard_error = math.sqrt(scaled_var * sum_p2) * unit
+        if not math.isfinite(block_var):
+            msg = "weighted block variance overflowed float64"
+            raise ValueError(msg)
     return WeightedBlockStats(
-        mean=float(grand_mean),
-        block_variance=float(block_var),
-        standard_error=float(se),
+        mean=mean,
+        block_variance=block_var,
+        standard_error=standard_error,
         n_observations=n_obs,
         n_blocks=n_blocks,
-        effective_blocks=float(effective_blocks),
-        total_weight=float(total_weight),
+        effective_blocks=1.0 / sum_p2,
+        total_weight=total_weight,
     )
 
 
