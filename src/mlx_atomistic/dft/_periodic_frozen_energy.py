@@ -431,8 +431,10 @@ def _spin_frozen_energy_workspace_bytes(
         _ProjectorCache.DEFAULT_BUDGET_BYTES,
     )
     # Sequential peak: either spin-PBE value_and_grad (batched 2-ch FFT, 6-ch IFFT,
-    # forward+VJP tape, and prime-length FFT scratch) or owner-bounded density/Hpsi batch.
-    spin_xc_bytes = 128 * 4 * grid_size
+    # forward+VJP tape, and prime-length or Metal FFT scratch) or density/Hpsi batch.
+    spin_xc_bytes = (
+        128 if mx.default_device().type == mx.DeviceType.cpu else 280
+    ) * 4 * grid_size
     batch_bytes = min(
         policy.max_transient_bytes,
         batch_lanes
@@ -468,10 +470,6 @@ def _evaluate_periodic_spin_frozen_energy(
 ) -> _PeriodicFrozenEnergyResult:
     """Evaluate a fixed-moment collinear GTH spin state on a replacement cell."""
 
-    if mx.default_device().type != mx.DeviceType.cpu:
-        raise ValueError(
-            "collinear spin frozen finite-difference stress supports CPU execution only"
-        )
     if any(
         pseudo.format != PseudopotentialFormat.GTH
         for pseudo in system.pseudopotentials

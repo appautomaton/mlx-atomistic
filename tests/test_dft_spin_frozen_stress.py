@@ -927,19 +927,6 @@ def test_spin_frozen_stress_rejects_substituted_channel_and_closed_routes(
         )
         with pytest.raises(ValueError, match="point-group-reduced"):
             stress_fn(sys3, cutoff_hartree=3.0, kpoint_mesh=pg_mesh, n_bands=3, scf_config=cfg_pos)
-        # Non-CPU (simulated Metal) fails closed and never redirects to CPU.
-        gpu_dev = mx.Device(mx.DeviceType.gpu, 0)
-        scoped.setattr(mx, "default_device", lambda: gpu_dev)
-        with pytest.raises(ValueError, match="CPU execution only"):
-            stress_fn(
-                sys3,
-                cutoff_hartree=3.0,
-                kpoint_mesh=mesh_g,
-                n_bands=3,
-                config=iso_cfg,
-                scf_config=cfg_pos,
-                base_result=scf_pos,
-            )
 
     # 3. Denied memory admission fails before compact-array finiteness scan or frozen/analytic work.
     isfinite_scans = 0
@@ -968,3 +955,150 @@ def test_spin_frozen_stress_rejects_substituted_channel_and_closed_routes(
                 base_result=scf_pos,
             )
     assert isfinite_scans == 0
+
+
+@pytest.mark.gpu
+def test_spin_gth_stress_metal_matches_cpu_and_restores_cache_limit(
+    _spin_stress_fixtures,
+    monkeypatch,
+):
+    if not mx.metal.is_available():
+        pytest.skip("Metal backend unavailable")
+
+    fx = _spin_stress_fixtures
+    sys3, mesh_g, cfg_pos, scf_cpu = fx["sys3"], fx["mesh_g"], fx["cfg_pos"], fx["scf_pos"]
+    sym_cfg = PeriodicStressConfig(
+        mode="symmetric",
+        strain_step=1.0e-3,
+        electronic_response="frozen_variational",
+    )
+    iso_cfg = PeriodicStressConfig(
+        mode="isotropic",
+        strain_step=1.0e-3,
+        electronic_response="frozen_variational",
+    )
+
+    previous_device = mx.default_device()
+    strict_cache_limit = 32 << 20
+    old_cache_limit = mx.set_cache_limit(strict_cache_limit)
+    try:
+        mx.set_default_device(mx.cpu)
+        cpu_an = periodic_analytic_stress(
+            sys3,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=3,
+            config=sym_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_cpu,
+        )
+        cpu_fd_iso = periodic_finite_difference_stress(
+            sys3,
+            cutoff_hartree=3.0,
+            kpoint_mesh=mesh_g,
+            n_bands=3,
+            config=iso_cfg,
+            scf_config=cfg_pos,
+            base_result=scf_cpu,
+        )
+
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+        mx.set_default_device(mx.gpu)
+        assert mx.default_device() == mx.gpu
+        scf_gpu = run_periodic_scf(
+            sys3, cutoff_hartree=3.0, kpoint_mesh=mesh_g, n_bands=3, config=cfg_pos
+        )
+        assert scf_gpu.converged
+
+        counts = {"xc": 0, "hpsi": 0, "df_apply": 0, "df_scale": 0, "df_sum": 0, "admit": 0}
+        orig_admit = _admission.admit
+
+        def _gpu_spy(key: str, fn):
+            def wrapped(*args, **kwargs):
+                assert mx.default_device().type == mx.DeviceType.gpu
+                assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
+                counts[key] += 1
+                return fn(*args, **kwargs)
+
+            return wrapped
+
+        def spy_admit(*args, **kwargs):
+            counts["admit"] += 1
+            return orig_admit(*args, **kwargs)
+
+        def _forbid_scf(*_args, **_kwargs):
+            pytest.fail("Metal spin stress must not launch SCF when base_result is supplied")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                ProductionSpinPBEExchangeCorrelation,
+                "evaluate",
+                _gpu_spy("xc", ProductionSpinPBEExchangeCorrelation.evaluate),
+            )
+            scoped.setattr(
+                PeriodicKohnShamOperator,
+                "_apply_compact_batch",
+                staticmethod(_gpu_spy("hpsi", PeriodicKohnShamOperator._apply_compact_batch)),
+            )
+            for key, attr in (
+                ("df_apply", "_df_apply_3x3_metal"),
+                ("df_scale", "_df_scale_real_by_inv_volume_metal"),
+                ("df_sum", "_df_sum_metal"),
+            ):
+                scoped.setattr(analytic_module, attr, _gpu_spy(key, getattr(analytic_module, attr)))
+            scoped.setattr(_admission, "admit", spy_admit)
+            scoped.setattr(stress_module, "run_periodic_scf", _forbid_scf)
+            scoped.setattr(stress_module, "_run_periodic_scf_fixed_topology", _forbid_scf)
+
+            gpu_an = periodic_analytic_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=sym_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_gpu,
+            )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            gpu_fd_iso = periodic_finite_difference_stress(
+                sys3,
+                cutoff_hartree=3.0,
+                kpoint_mesh=mesh_g,
+                n_bands=3,
+                config=iso_cfg,
+                scf_config=cfg_pos,
+                base_result=scf_gpu,
+            )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+            # Outer cache cap is also preserved after an injected Metal failure.
+            def fail_grid(self, _strain):
+                raise RuntimeError("injected Metal spin stress failure")
+
+            scoped.setattr(analytic_module._PeriodicAnalyticStressGraph, "_grid_terms", fail_grid)
+            with pytest.raises(RuntimeError, match="injected Metal spin stress failure"):
+                periodic_analytic_stress(
+                    sys3,
+                    cutoff_hartree=3.0,
+                    kpoint_mesh=mesh_g,
+                    n_bands=3,
+                    config=sym_cfg,
+                    scf_config=cfg_pos,
+                    base_result=scf_gpu,
+                )
+            assert mx.set_cache_limit(strict_cache_limit) == strict_cache_limit
+
+        assert counts["admit"] == 3
+        assert counts["xc"] >= 6
+        assert counts["hpsi"] >= 12
+        assert counts["df_apply"] >= 2
+        assert counts["df_scale"] >= 2
+        assert counts["df_sum"] >= 3
+        assert gpu_an.scf_evaluations == 0 and gpu_fd_iso.scf_evaluations == 0
+        np.testing.assert_allclose(gpu_an.stress, cpu_an.stress, atol=2.0e-6, rtol=0.0)
+        np.testing.assert_allclose(gpu_fd_iso.stress, cpu_fd_iso.stress, atol=3.0e-6, rtol=0.0)
+        assert gpu_an.pressure == pytest.approx(gpu_fd_iso.pressure, abs=3.0e-6)
+    finally:
+        mx.set_cache_limit(old_cache_limit)
+        mx.set_default_device(previous_device)
