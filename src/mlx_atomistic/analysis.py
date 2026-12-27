@@ -2052,6 +2052,8 @@ def compute_hbonds(
             mat_f64 = matrices[fi]
             inv_f64 = inv_matrices[fi]
             is_ortho = bool(ortho_flags[fi])
+            half_height = 0.5 * float(np.min(_cell_perpendicular_heights(inv_f64)))
+            safe_radius = max(0.0, half_height - _HBOND_DIST_REFINE_MARGIN)
             if is_ortho:
                 lengths_f64 = np.diag(mat_f64)
                 wrapped_f64 = (
@@ -2121,6 +2123,13 @@ def compute_hbonds(
                 | (~mx.isfinite(dist_mx))
                 | (~mx.isfinite(ang_deg_mx))
             )
+            if cells is not None:
+                # Near an image boundary FP32 can reverse a vector without
+                # changing its length. Either imaged leg can change the angle.
+                image_risk = hd_r2_mx >= safe_radius * safe_radius
+                if dist_cut >= safe_radius:
+                    image_risk = image_risk | (dist_mx >= safe_radius)
+                borderline_mx = borderline_mx | ((dist_mx <= dist_cut) & image_risk)
             any_borderline_mx = mx.any(borderline_mx)
             mx.eval(chunk_contacts_mx, any_borderline_mx)
 

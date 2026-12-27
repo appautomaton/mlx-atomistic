@@ -730,6 +730,28 @@ def _check_hbond_images() -> None:
             np.testing.assert_array_equal(result.contacts, [expected, expected])
             np.testing.assert_array_equal(result.counts_per_frame, [sum(expected)] * 2)
 
+    # The two sides of an image boundary coincide in float32. Their angles
+    # differ by 180 degrees, even though both distances pass the cutoff.
+    for width, tilt, cutoff in ((8.0, 0, 4.5), (6.5, 1, 3.5)):
+        box = np.array([[width, 0, 0], [tilt, 10, 0], [0, 0, 10]])
+        for mode, origin in (("donor_acceptor", 0), ("hydrogen_acceptor", 1)):
+            points = np.zeros((4, 3))
+            points[1, 0] = 1
+            points[2:, 0] = origin + width / 2 + np.array([-1e-8, 1e-8])
+            result = compute_hbonds(
+                points, [[0, 1]], [2, 3], cell=box, distance_mode=mode, distance_cutoff=cutoff
+            )
+            assert result.contacts.tolist() == [[True, False]]
+
+    # Only D-H is near the boundary. The chosen H-A distance is always one.
+    frames = np.zeros((2, 3, 3))
+    frames[:, 1, 0] = [4 - 1e-8, 4 + 1e-8]
+    frames[:, 2, 0] = frames[:, 1, 0] + 1
+    result = compute_hbonds(
+        frames, [[0, 1]], [2], cell=[8, 10, 10], distance_mode="hydrogen_acceptor"
+    )
+    assert result.counts_per_frame.tolist() == [1, 0]
+
 
 def test_hbond_distance_and_angle_use_the_same_acceptor_image() -> None:
     _check_hbond_images()
@@ -746,7 +768,7 @@ def test_hbond_images_on_metal(monkeypatch) -> None:
 
     def observe(*arrays):
         real_eval(*arrays)
-        if len(arrays) == 2 and arrays[0].shape == (3,) and arrays[1].shape == ():
+        if len(arrays) == 2 and arrays[0].ndim == 1 and arrays[1].shape == ():
             assert mx.default_stream(mx.default_device()).device.type == mx.DeviceType.gpu
             samples.append((bool(arrays[1].item()), mx.get_active_memory() + mx.get_cache_memory()))
 
@@ -758,8 +780,8 @@ def test_hbond_images_on_metal(monkeypatch) -> None:
         finally:
             mx.set_cache_limit(previous)
         assert mx.set_cache_limit(previous) == previous
-    assert len(samples) == 18
-    assert sum(refine for refine, _ in samples) == 12
+    assert len(samples) == 24
+    assert sum(refine for refine, _ in samples) == 18
     assert max(size for _, size in samples) > 0
     print(f"Metal batches={len(samples)}, max active+cache={max(s for _, s in samples)} bytes")
 
