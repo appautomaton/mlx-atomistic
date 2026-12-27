@@ -9,6 +9,7 @@ import mlx.core as mx
 import numpy as np
 from scipy.integrate import quad
 
+from mlx_atomistic import _admission
 from mlx_atomistic._dihedral_geometry import (
     _DEFAULT_COLLINEAR_EPS,
     _cross,
@@ -167,6 +168,74 @@ def _validate_restraint_masses(
     return masses, weights_rec, weights_lig
 
 
+def _batch_shape(values: object) -> tuple[int, ...]:
+    """Return the shape of an array or nested sequence without reading its values."""
+
+    if hasattr(values, "shape"):
+        return tuple(int(size) for size in values.shape)
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+        return (len(values), *(_batch_shape(values[0]) if len(values) else ()))
+    return np.shape(values)
+
+
+def _cast_bytes(values: object, shape: tuple[int, ...]) -> int:
+    """Forecast a float64 copy of ``values`` and the check that it is finite."""
+
+    if not isinstance(values, np.ndarray):
+        # A sequence is first stacked in its own precision.
+        item_bytes = 16
+    else:
+        item_bytes = 0 if values.dtype == np.float64 else 8
+    return (item_bytes + 1) * math.prod(shape)
+
+
+def _cell_batch_bytes(n_frames: int) -> int:
+    """Forecast one float64 matrix per frame, kept separately and then stacked."""
+
+    return 512 * n_frames + 4096
+
+
+def _image_search_bytes(n_vectors: int) -> int:
+    """Forecast a nearest-image search and the squared lengths of its result."""
+
+    # Four copies of the vectors, and tables of 27 candidates for up to 4096 of them.
+    return 128 * n_vectors + 1800 * min(n_vectors, 4096)
+
+
+def _check_positions_shape(
+    shape: tuple[int, ...],
+    *,
+    min_atoms: int,
+    exact_atoms: int | None = None,
+    allow_2d: bool = True,
+    allow_empty: bool = False,
+) -> tuple[int, int]:
+    """Return the number of frames and atoms, or refuse the shape."""
+
+    if len(shape) == 2 and allow_2d:
+        if shape[1] != 3:
+            msg = f"positions must have shape (n_atoms, 3), got {shape}"
+            raise ValueError(msg)
+        shape = (1, *shape)
+    elif len(shape) != 3 or shape[2] != 3:
+        expected = (
+            "(n_frames, n_atoms, 3) or (n_atoms, 3)" if allow_2d else "(n_frames, n_atoms, 3)"
+        )
+        msg = f"positions_batch must have shape {expected}, got {shape}"
+        raise ValueError(msg)
+    n_frames, n_atoms, _ = shape
+    if not allow_empty and n_frames == 0:
+        msg = "positions_batch must contain at least one frame"
+        raise ValueError(msg)
+    if exact_atoms is not None and n_atoms != exact_atoms:
+        msg = f"positions_batch must have {exact_atoms} atoms, got {n_atoms}"
+        raise ValueError(msg)
+    if n_atoms < min_atoms:
+        msg = f"positions_batch contain {n_atoms} atoms, but at least {min_atoms} are required"
+        raise ValueError(msg)
+    return n_frames, n_atoms
+
+
 def _normalize_positions_batch_fp64(
     positions_batch: object,
     *,
@@ -188,30 +257,14 @@ def _normalize_positions_batch_fp64(
     ):
         msg = "positions_batch must contain finite real numbers"
         raise ValueError(msg)
-    coords = np.asarray(raw, dtype=np.float64)
-    if coords.ndim == 2 and allow_2d:
-        if coords.shape[1] != 3:
-            msg = f"positions must have shape (n_atoms, 3), got {coords.shape}"
-            raise ValueError(msg)
-        coords = coords[None, :, :]
-    elif coords.ndim != 3 or coords.shape[2] != 3:
-        expected = (
-            "(n_frames, n_atoms, 3) or (n_atoms, 3)"
-            if allow_2d
-            else "(n_frames, n_atoms, 3)"
-        )
-        msg = f"positions_batch must have shape {expected}, got {coords.shape}"
-        raise ValueError(msg)
-    if not allow_empty and coords.shape[0] == 0:
-        msg = "positions_batch must contain at least one frame"
-        raise ValueError(msg)
-    n_atoms = int(coords.shape[1])
-    if exact_atoms is not None and n_atoms != exact_atoms:
-        msg = f"positions_batch must have {exact_atoms} atoms, got {n_atoms}"
-        raise ValueError(msg)
-    if n_atoms < min_atoms:
-        msg = f"positions_batch contain {n_atoms} atoms, but at least {min_atoms} are required"
-        raise ValueError(msg)
+    n_frames, n_atoms = _check_positions_shape(
+        raw.shape,
+        min_atoms=min_atoms,
+        exact_atoms=exact_atoms,
+        allow_2d=allow_2d,
+        allow_empty=allow_empty,
+    )
+    coords = np.asarray(raw, dtype=np.float64).reshape(n_frames, n_atoms, 3)
     if not np.all(np.isfinite(coords)):
         msg = "positions_batch must contain only finite values"
         raise ValueError(msg)
@@ -832,11 +885,39 @@ def _analytic_restraint_virial_tensor(
     return virial
 
 
-def _unscaled_com_energy_fp64(
+def _prepare_restraint_batch(
     positions_batch: object,
     cells: object,
     *,
     max_atom_index: int,
+    n_selected: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Reserve the memory of a restraint evaluation, then convert its frames and cells once."""
+
+    shape = _batch_shape(positions_batch)
+    n_frames, _ = _check_positions_shape(shape, min_atoms=max_atom_index + 1, allow_empty=True)
+    _admission.admit(
+        additional_bytes=_cast_bytes(positions_batch, shape)
+        + (0 if cells is None else _cell_batch_bytes(n_frames))
+        + 8 * n_frames
+        + _image_search_bytes(n_selected)
+    )
+    coords = _normalize_positions_batch_fp64(
+        positions_batch,
+        min_atoms=max_atom_index + 1,
+        allow_2d=True,
+        allow_empty=True,
+    )
+    cell_mats, _ = _normalize_cells_batch_fp64(cells, n_frames=n_frames, allow_none=True)
+    if cell_mats is not None:
+        cell_mats = np.broadcast_to(cell_mats, (n_frames, 3, 3))
+    return coords, cell_mats
+
+
+def _unscaled_com_energy_fp64(
+    coords: np.ndarray,
+    cell_mats: np.ndarray | None,
+    *,
     receptor_atoms_np: np.ndarray,
     ligand_atoms_np: np.ndarray,
     weights_rec_np: np.ndarray,
@@ -845,27 +926,12 @@ def _unscaled_com_energy_fp64(
     flat_bottom_radius: float,
     spring_constant: float,
 ) -> np.ndarray:
-    """Evaluate unscaled COM restraint energies across frames in FP64."""
+    """Evaluate unscaled COM restraint energies of a prepared batch in FP64."""
 
-    coords = _normalize_positions_batch_fp64(
-        positions_batch,
-        min_atoms=max_atom_index + 1,
-        allow_2d=True,
-        allow_empty=True,
-    )
     n_frames = int(coords.shape[0])
-    cell_mats, is_broadcast = _normalize_cells_batch_fp64(
-        cells,
-        n_frames=n_frames,
-        allow_none=True,
-    )
     energies = np.empty((n_frames,), dtype=np.float64)
     for frame_idx in range(n_frames):
-        cmat = (
-            None
-            if cell_mats is None
-            else (cell_mats[0] if is_broadcast else cell_mats[frame_idx])
-        )
+        cmat = None if cell_mats is None else cell_mats[frame_idx]
         com_rec = _group_com_fp64(coords[frame_idx], receptor_atoms_np, weights_rec_np, cmat)
         com_lig = _group_com_fp64(coords[frame_idx], ligand_atoms_np, weights_lig_np, cmat)
         dr = _minimum_image_fp64(com_lig - com_rec, cmat)
@@ -876,10 +942,9 @@ def _unscaled_com_energy_fp64(
 
 
 def _unscaled_boresch_energy_fp64(
-    positions_batch: object,
-    cells: object,
+    coords: np.ndarray,
+    cell_mats: np.ndarray | None,
     *,
-    max_atom_index: int,
     anchor_atoms: tuple[int, int, int, int, int, int],
     r0: float,
     theta_a0: float,
@@ -894,29 +959,14 @@ def _unscaled_boresch_energy_fp64(
     k_phi_b: float,
     k_phi_c: float,
 ) -> np.ndarray:
-    """Evaluate unscaled Boresch restraint energies across frames in FP64."""
+    """Evaluate unscaled Boresch restraint energies of a prepared batch in FP64."""
 
-    coords = _normalize_positions_batch_fp64(
-        positions_batch,
-        min_atoms=max_atom_index + 1,
-        allow_2d=True,
-        allow_empty=True,
-    )
     n_frames = int(coords.shape[0])
-    cell_mats, is_broadcast = _normalize_cells_batch_fp64(
-        cells,
-        n_frames=n_frames,
-        allow_none=True,
-    )
     p1, p2, p3, l1, l2, l3 = anchor_atoms
     energies = np.empty((n_frames,), dtype=np.float64)
     for frame_idx in range(n_frames):
         pos = coords[frame_idx]
-        cmat = (
-            None
-            if cell_mats is None
-            else (cell_mats[0] if is_broadcast else cell_mats[frame_idx])
-        )
+        cmat = None if cell_mats is None else cell_mats[frame_idx]
         dr = _minimum_image_fp64(pos[l1] - pos[p3], cmat)
         dist = float(np.linalg.norm(dr))
         theta_a = _angle_fp64(_minimum_image_fp64(pos[p2] - pos[p3], cmat), dr)

@@ -594,6 +594,7 @@ def evaluate_alchemical_u_kn(
         ValueError: If any input shape, cell matrix, atom index, force term, or
             scalar parameter is invalid, or if a frame has an infinite energy
             in one of the states or one that float64 cannot represent.
+        MemoryError: If shared compute admission refuses the workspace.
     """
 
     _, _, base_nonbonded = _locate_base_nonbonded(base_force_terms)
