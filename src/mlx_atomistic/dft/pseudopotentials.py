@@ -208,9 +208,24 @@ class PseudopotentialData:
         if type(self.gth_local_only) is not bool:
             msg = "gth_local_only must be a boolean"
             raise TypeError(msg)
+        if self.format == PseudopotentialFormat.GTH:
+            if len(self.gth_coefficients) > _MAX_GTH_LOCAL_COEFFICIENTS:
+                msg = f"GTH supports at most {_MAX_GTH_LOCAL_COEFFICIENTS} local coefficients"
+                raise ValueError(msg)
+            if any(not np.isfinite(float(value)) for value in self.gth_coefficients):
+                msg = "GTH local coefficients must be finite"
+                raise ValueError(msg)
+            if self.gth_rloc is not None and (
+                not np.isfinite(float(self.gth_rloc)) or float(self.gth_rloc) <= 0.0
+            ):
+                msg = "GTH local radius must be positive and finite"
+                raise ValueError(msg)
         if self.gth_local_only:
             if self.format != PseudopotentialFormat.GTH:
                 msg = "gth_local_only is valid only for GTH pseudopotentials"
+                raise ValueError(msg)
+            if not np.isfinite(float(self.valence_charge)) or float(self.valence_charge) <= 0.0:
+                msg = "gth_local_only GTH pseudopotential requires positive finite valence charge"
                 raise ValueError(msg)
             if (
                 self.gth_channels
@@ -825,6 +840,7 @@ def _gth_payload(lines: Sequence[str]) -> list[str]:
     ]
 
 
+_MAX_GTH_LOCAL_COEFFICIENTS = 4
 _SUPPORTED_GTH_PROJECTOR_COUNTS = {0: 3, 1: 3, 2: 2, 3: 1}
 
 
@@ -974,6 +990,33 @@ def _parse_channels(
     return tuple(channels), cursor
 
 
+def _parse_gth_local_line(parts: Sequence[str], *, label: str) -> tuple[float, tuple[float, ...]]:
+    if len(parts) < 2:
+        msg = f"{label} local parameter line is incomplete"
+        raise ValueError(msg)
+    rloc = _parse_gth_float(parts[0])
+    if not np.isfinite(rloc) or rloc <= 0.0:
+        msg = "GTH local radius must be positive and finite"
+        raise ValueError(msg)
+    local_count = _parse_gth_int(parts[1], "local coefficient count")
+    if local_count < 0:
+        msg = "GTH local coefficient count must be non-negative"
+        raise ValueError(msg)
+    if local_count > _MAX_GTH_LOCAL_COEFFICIENTS:
+        msg = f"GTH supports at most {_MAX_GTH_LOCAL_COEFFICIENTS} local coefficients"
+        raise ValueError(msg)
+    coefficients = tuple(_leading_floats(parts[2:]))
+    if len(coefficients) != local_count or any(
+        _is_numeric_token(token) for token in parts[2 + local_count :]
+    ):
+        msg = "GTH local coefficient count does not match its declaration"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(coefficients)):
+        msg = "GTH local coefficients must be finite"
+        raise ValueError(msg)
+    return rloc, coefficients
+
+
 def _parse_standalone_gth(
     path: Path,
     payload: Sequence[str],
@@ -984,14 +1027,22 @@ def _parse_standalone_gth(
         msg = "standalone GTH entry is incomplete"
         raise ValueError(msg)
     parsed_element = element or _element_from_filename(path)
-    charge_line = _numbers(payload[1])
-    if charge_line.size < 2:
+    charge_parts = payload[1].split()
+    if len(charge_parts) < 2:
         msg = "standalone GTH charge line is incomplete"
         raise ValueError(msg)
-    valence = float(charge_line[1])
+    zatom = _parse_gth_float(charge_parts[0])
+    valence = _parse_gth_float(charge_parts[1])
+    if not np.isfinite(zatom) or zatom <= 0.0 or not np.isfinite(valence) or valence <= 0.0:
+        msg = "standalone GTH atomic and valence charges must be positive and finite"
+        raise ValueError(msg)
     metadata_parts = payload[2].split()
-    if len(metadata_parts) < 2:
+    if len(metadata_parts) < 3:
         msg = "standalone GTH metadata line is incomplete"
+        raise ValueError(msg)
+    pspcod = _parse_gth_int(metadata_parts[0], "pspcod")
+    if pspcod != 10:
+        msg = f"unsupported standalone GTH pspcod {pspcod}"
         raise ValueError(msg)
     functional = {
         1: "PZ",
@@ -1000,28 +1051,18 @@ def _parse_standalone_gth(
         18: "BLYP",
         -101130: "PBE",
     }.get(_parse_gth_int(metadata_parts[1], "functional code"), "unknown")
-    local_parts = payload[3].split()
-    if len(local_parts) < 2:
-        msg = "standalone GTH local parameter line is incomplete"
+    lmax = _parse_gth_int(metadata_parts[2], "lmax")
+    if lmax < -1 or lmax >= len(_SUPPORTED_GTH_PROJECTOR_COUNTS):
+        msg = f"unsupported standalone GTH lmax {lmax}"
         raise ValueError(msg)
-    rloc = _parse_gth_float(local_parts[0])
-    if not np.isfinite(rloc) or rloc <= 0.0:
-        msg = "GTH local radius must be positive and finite"
-        raise ValueError(msg)
-    local_count = _parse_gth_int(local_parts[1], "local coefficient count")
-    if local_count < 0:
-        msg = "GTH local coefficient count must be non-negative"
-        raise ValueError(msg)
-    coefficients = tuple(_leading_floats(local_parts[2:]))
-    if len(coefficients) != local_count or any(
-        _is_numeric_token(token) for token in local_parts[2 + local_count :]
-    ):
-        msg = "GTH local coefficient count does not match its declaration"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(coefficients)):
-        msg = "GTH local coefficients must be finite"
-        raise ValueError(msg)
+    rloc, coefficients = _parse_gth_local_line(payload[3].split(), label="standalone GTH")
     channel_count = _parse_nonlocal_channel_count(payload[4])
+    if channel_count != lmax + 1:
+        msg = (
+            f"standalone GTH nonlocal channel count {channel_count} does not match "
+            f"header lmax {lmax}"
+        )
+        raise ValueError(msg)
     channels, next_cursor = _parse_channels(payload, 5, channel_count, standalone=True)
     if next_cursor < len(payload):
         msg = "standalone GTH entry contains unexpected trailing data after nonlocal block"
@@ -1062,32 +1103,18 @@ def _parse_database_gth(
         charge_shells = tuple(
             _parse_gth_int(value, "valence shell count") for value in payload[cursor].split()
         )
-        if not charge_shells or any(shell < 0 for shell in charge_shells):
-            msg = "GTH valence shell counts must be non-negative integers"
-            raise ValueError(msg)
-        cursor += 1
-        local_parts = payload[cursor].split()
-        cursor += 1
-        if len(local_parts) < 2:
-            msg = "GTH database local parameter line is incomplete"
-            raise ValueError(msg)
-        rloc = _parse_gth_float(local_parts[0])
-        if not np.isfinite(rloc) or rloc <= 0.0:
-            msg = "GTH local radius must be positive and finite"
-            raise ValueError(msg)
-        local_count = _parse_gth_int(local_parts[1], "local coefficient count")
-        if local_count < 0:
-            msg = "GTH local coefficient count must be non-negative"
-            raise ValueError(msg)
-        coefficients = tuple(_leading_floats(local_parts[2:]))
-        if len(coefficients) != local_count or any(
-            _is_numeric_token(token) for token in local_parts[2 + local_count :]
+        if (
+            not charge_shells
+            or any(shell < 0 for shell in charge_shells)
+            or sum(charge_shells) <= 0
         ):
-            msg = "GTH local coefficient count does not match its declaration"
+            msg = "GTH valence shell counts must be non-negative integers with positive sum"
             raise ValueError(msg)
-        if not np.all(np.isfinite(coefficients)):
-            msg = "GTH local coefficients must be finite"
-            raise ValueError(msg)
+        cursor += 1
+        rloc, coefficients = _parse_gth_local_line(
+            payload[cursor].split(), label="GTH database"
+        )
+        cursor += 1
         channel_count = _parse_nonlocal_channel_count(payload[cursor])
         cursor += 1
         channels, next_cursor = _parse_channels(payload, cursor, channel_count, standalone=False)
