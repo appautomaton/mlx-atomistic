@@ -8,7 +8,11 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pytest
 
-from mlx_atomistic.prep.builder._chemistry import HEAVY_INTERNAL_COORDS, nerf_place
+from mlx_atomistic.prep.builder._chemistry import (
+    HEAVY_INTERNAL_COORDS,
+    dihedral_iupac_deg,
+    nerf_place,
+)
 from mlx_atomistic.prep.builder._protonation import add_hydrogens
 from mlx_atomistic.prep.builder._structure import AtomRecord, Chain, CrossLink, Residue, Structure
 from mlx_atomistic.prep.paired_variants import (
@@ -16,7 +20,6 @@ from mlx_atomistic.prep.paired_variants import (
     MVENUS_7PNN_CHAIN_A_MAP,
     NestedQMRegionSpec,
     ResidueNumberMap,
-    _dihedral_iupac_deg,
     _intra_residue_nonbonded_backbone_pairs,
     audit_chromophore_linkages,
     build_paired_point_variant,
@@ -732,7 +735,7 @@ def test_paired_h148s_variant_backbone_identity_and_rotamer_ranking() -> None:
     # Verify exact IUPAC chi1 angle and canonical CB-OG bond length for every proposal.
     for proposal in bundle.rotamer_proposals:
         amap = next(r for r in proposal.structure.residues() if r.resid == 147).atom_map()
-        measured_chi1 = _dihedral_iupac_deg(
+        measured_chi1 = dihedral_iupac_deg(
             amap["N"].position, amap["CA"].position, amap["CB"].position, amap["OG"].position
         )
         expected_chi1 = proposal.chi_angles_deg[0]
@@ -799,10 +802,10 @@ def test_paired_variant_chi1_chi2_and_zero_chi_targets() -> None:
     assert len(tyr_bundle.rotamer_proposals) == 4
     for proposal in tyr_bundle.rotamer_proposals:
         amap = next(r for r in proposal.structure.residues() if r.resid == 204).atom_map()
-        chi1 = _dihedral_iupac_deg(
+        chi1 = dihedral_iupac_deg(
             amap["N"].position, amap["CA"].position, amap["CB"].position, amap["CG"].position
         )
-        chi2 = _dihedral_iupac_deg(
+        chi2 = dihedral_iupac_deg(
             amap["CA"].position, amap["CB"].position, amap["CG"].position, amap["CD1"].position
         )
         d1 = ((chi1 - proposal.chi_angles_deg[0] + 180.0) % 360.0) - 180.0
@@ -818,6 +821,25 @@ def test_paired_variant_chi1_chi2_and_zero_chi_targets() -> None:
     )
     assert len(gly_bundle.rotamer_proposals) == 1
     assert gly_bundle.selected_rotamer.chi_angles_deg == ()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "branches", "sign"),
+    [("S205I", ("CG1", "CG2"), 1), ("S205T", ("OG1", "CG2"), 1), ("S205V", ("CG1", "CG2"), -1)],
+)
+def test_every_rotamer_of_a_branched_target_has_the_natural_handedness(
+    mutation, branches, sign
+) -> None:
+    # The signs come from observed ILE, THR and VAL residues in PDB entry 1GB1.
+    bundle = build_paired_point_variant(
+        _build_mini_7pnn_pocket(), mutation, residue_map=MVENUS_7PNN_CHAIN_A_MAP
+    )
+    assert len(bundle.rotamer_proposals) == (9 if mutation == "S205I" else 3)
+    for proposal in bundle.rotamer_proposals:
+        amap = next(r for r in proposal.structure.residues() if r.resid == 204).atom_map()
+        center = amap["CB"].position
+        volume = np.linalg.det([amap[n].position - center for n in ("CA", *branches)])
+        assert 2.5 < sign * volume < 2.8
 
 
 def test_paired_variant_single_template_cloning_isolation_and_cache(

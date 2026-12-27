@@ -372,6 +372,8 @@ uv run --locked python -m pytest --run-gpu -ra tests/test_ozaki_precision.py \
   steps of `2^-56` and `2^-63`. Only one term can change, so the absolute
   error limits are half a step, `2^-57` and `2^-64` respectively. These bounds
   apply to this fixture only. Keep them independent of the implementation.
+  A dot that cancels almost completely in a single-column product goes to
+  float64 BLAS instead, with the reason `dynamic range exceeds ozaki headroom`.
 - **Water energies** (`historical-frozen`). The Metal integration test feeds
   the restricted Hartree-Fock orbitals into second-order Møller–Plesset
   perturbation theory (MP2). It checks convergence, actual GPU dispatch and

@@ -37,6 +37,7 @@ from mlx_atomistic.prep.builder import (
     solvate_and_ionize,
 )
 from mlx_atomistic.prep.builder._chemistry import nerf_place
+from mlx_atomistic.prep.builder._structure import CrossLink
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.prepare import MissingPrepDependencyError
 from mlx_atomistic.prep.runner import (
@@ -380,6 +381,156 @@ def test_clean_structure_altlocs_waters_disulfide_missing_atoms_and_caps() -> No
         require_production=True,
         arrays={k: np.asarray(getattr(prepared_capped, k)) for k in array_fields},
     )
+
+
+# Heavy atoms of three residues in the first model of PDB entry 1GB1, with CD of ILE named CD1.
+_OBSERVED_RESIDUES = {
+    "ILE": {
+        "N": (1.219, -4.142, 1.941),
+        "CA": (2.351, -5.066, 2.198),
+        "C": (3.620, -4.487, 1.568),
+        "O": (3.820, -4.572, 0.372),
+        "CB": (2.044, -6.433, 1.589),
+        "CG1": (0.893, -7.076, 2.368),
+        "CG2": (3.288, -7.319, 1.691),
+        "CD1": (0.199, -8.110, 1.481),
+    },
+    "THR": {
+        "N": (-0.429, -3.891, -1.950),
+        "CA": (0.953, -4.434, -1.924),
+        "C": (1.851, -3.649, -2.875),
+        "O": (1.457, -3.322, -3.971),
+        "CB": (0.917, -5.899, -2.352),
+        "OG1": (0.195, -6.561, -1.318),
+        "CG2": (2.309, -6.523, -2.335),
+    },
+    "VAL": {
+        "N": (-11.978, 5.402, 0.852),
+        "CA": (-13.357, 5.212, 0.315),
+        "C": (-13.311, 4.475, -1.028),
+        "O": (-14.244, 3.788, -1.393),
+        "CB": (-14.011, 6.579, 0.122),
+        "CG1": (-12.975, 7.556, -0.439),
+        "CG2": (-15.169, 6.449, -0.869),
+    },
+}
+
+
+def _branch_volume(atoms: dict[str, np.ndarray], branches: tuple[str, str]) -> float:
+    return float(np.linalg.det([atoms[name] - atoms["CB"] for name in ("CA", *branches)]))
+
+
+@pytest.mark.parametrize(
+    ("name", "branches"),
+    [("ILE", ("CG1", "CG2")), ("THR", ("OG1", "CG2")), ("VAL", ("CG1", "CG2"))],
+)
+def test_rebuilt_branches_match_the_handedness_of_observed_residues(name, branches) -> None:
+    observed = {key: np.array(value) for key, value in _OBSERVED_RESIDUES[name].items()}
+
+    def complete(*removed: str) -> dict[str, np.ndarray]:
+        atoms = [AtomRecord(k, k[0], v) for k, v in observed.items() if k not in removed]
+        source = Structure(chains=[Chain("A", [Residue(name, 1, atoms=atoms)])])
+        result = clean_structure(source)
+        rebuilt = result.missing_atoms.rebuilt_by_residue.get(("A", 1, ""), [])
+        assert set(rebuilt) == set(removed)
+        found = {atom.name: atom.position for atom in result.structure.atoms()}
+        for key in observed.keys() - set(removed):
+            np.testing.assert_array_equal(found[key], observed[key])
+        return found
+
+    complete()
+    expected_volume = _branch_volume(observed, branches)
+    for removed in (branches[:1], branches[1:], tuple(observed.keys() - {"N", "CA", "C", "O"})):
+        found = complete(*removed)
+        # Each volume lies between 2.5 and 2.8 cubic angstrom, with the sign of the residue.
+        assert _branch_volume(found, branches) == pytest.approx(expected_volume, abs=0.3)
+        assert np.linalg.norm(found[branches[0]] - found[branches[1]]) > 2.3
+        if len(removed) == 1:
+            # The observed branch fixes the rotamer, so the other one returns to its site.
+            assert np.linalg.norm(found[removed[0]] - observed[removed[0]]) < 0.25
+
+
+_ALTERNATE_SITE = [
+    # name, altloc, residue name, x coordinate
+    ("N", "A", "SER", 0.00),
+    ("N", "B", "ALA", 0.10),
+    ("CA", "A", "SER", 1.40),
+    ("CA", "B", "ALA", 1.50),
+    ("CB", "A", "SER", 2.80),
+    ("CB", "B", "ALA", 2.90),
+    ("OG", "A", "SER", 4.20),
+]
+
+
+def _write_alternate_site(path: Path, layout: str, serine_occupancy: float) -> None:
+    """Write residue 10 as SER or ALA and residue 10A as an unambiguous GLY."""
+
+    records = [
+        (name, alt, res, 10, "", x, serine_occupancy if res == "SER" else 1.0 - serine_occupancy)
+        for name, alt, res, x in _ALTERNATE_SITE
+    ]
+    if layout == "blocks":
+        records.sort(key=lambda record: record[1])
+    records.append(("CA", "", "GLY", 10, "A", 9.0, 1.0))
+    if layout == "mmcif":
+        columns = ["id", "type_symbol", "auth_atom_id", "label_alt_id", "auth_comp_id"]
+        columns += ["auth_asym_id", "auth_seq_id", "pdbx_PDB_ins_code"]
+        columns += ["Cartn_x", "Cartn_y", "Cartn_z", "occupancy"]
+        lines = ["data_site", "loop_", *(f"_atom_site.{column}" for column in columns)]
+        lines += [
+            f"{i} {n[0]} {n} {alt or '.'} {res} A {number} {code or '?'} {x} 0.0 0.0 {occupancy}"
+            for i, (n, alt, res, number, code, x, occupancy) in enumerate(records, start=1)
+        ]
+    else:
+        lines = [
+            f"ATOM  {i:5d}  {n:<3s}{alt or ' '}{res} A{number:4d}{code or ' '}   "
+            f"{x:8.3f}{0.0:8.3f}{0.0:8.3f}{occupancy:6.2f}{0.0:6.2f}          {n[0]:>2s}"
+            for i, (n, alt, res, number, code, x, occupancy) in enumerate(records, start=1)
+        ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("layout", ["blocks", "interleaved", "mmcif"])
+@pytest.mark.parametrize(("serine_occupancy", "kept"), [(0.6, "SER"), (0.4, "ALA")])
+def test_alternates_with_two_residue_names_leave_one_coherent_residue(
+    tmp_path: Path, layout, serine_occupancy, kept
+) -> None:
+    path = tmp_path / ("site.cif" if layout == "mmcif" else "site.pdb")
+    _write_alternate_site(path, layout, serine_occupancy)
+    loaded = load_structure(path, use_gemmi=False)
+    assert loaded.atom_count == len(_ALTERNATE_SITE) + 1
+
+    result = clean_structure(loaded, rebuild_missing_atoms=False)
+    site, inserted = result.structure.residues()
+    assert (site.key, site.name) == (("A", 10, ""), kept)
+    assert (inserted.key, inserted.name) == (("A", 10, "A"), "GLY")
+    assert {atom.name: float(atom.position[0]) for atom in site.atoms} == {
+        name: x for name, _, residue, x in _ALTERNATE_SITE if residue == kept
+    }
+    assert result.removed_altlocs == len(_ALTERNATE_SITE) - len(site.atoms)
+
+
+def test_only_exclusive_alternates_share_one_site() -> None:
+    def residue(name: str, atom: str, altloc: str, occupancy: float, resid: int = 1) -> Residue:
+        record = AtomRecord(atom, atom[0], np.zeros(3), altloc=altloc, occupancy=occupancy)
+        return Residue(name, resid, atoms=[record])
+
+    # A disulfide of the removed cysteine must not rename the serine that stays.
+    partner = residue("CYS", "SG", "", 1.0, resid=9)
+    partner.atoms[0].position = np.array([20.0, 0.0, 0.0])
+    site = [residue("CYS", "SG", "A", 0.3), residue("SER", "OG", "B", 0.7), partner]
+    bond = CrossLink(("A", 1, "", "SG"), ("A", 9, "", "SG"), kind="disulfide")
+    result = clean_structure(
+        Structure(chains=[Chain("A", site)], cross_links=[bond]), rebuild_missing_atoms=False
+    )
+    assert [r.name for r in result.structure.residues()] == ["SER", "CYS"]
+    assert result.disulfides == [] and result.covalent_links == []
+
+    # Residues with one number but no exclusive alternates are different molecules.
+    for altlocs in (("", ""), ("A", ""), ("A", "A")):
+        pair = [residue("SER", "OG", altlocs[0], 0.5), residue("ALA", "CB", altlocs[1], 0.5)]
+        kept = clean_structure(Structure(chains=[Chain("A", pair)]), rebuild_missing_atoms=False)
+        assert [r.name for r in kept.structure.residues()] == ["SER", "ALA"]
 
 
 def test_protonation_variants_and_his_tautomer_selection() -> None:
