@@ -136,7 +136,11 @@ if TYPE_CHECKING:
         ISCChannelRates,
         compute_isc_channel_rates,
     )
-    from mlx_atomistic.qc.ks_stability import analyze_rks_stability, analyze_uks_stability
+    from mlx_atomistic.qc.ks_stability import (
+        analyze_rks_stability,
+        analyze_uks_stability,
+        rotate_ks_density,
+    )
     from mlx_atomistic.qc.model_eval import (
         CANONICAL_CANDIDATE_SPECS,
         DEFAULT_QUANTUM_FALLBACK_POLICY,
@@ -863,6 +867,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ri_uhf_gradient": ("mlx_atomistic.qc.grad", "ri_uhf_gradient"),
     "ri_uks_gradient": ("mlx_atomistic.qc.mol_ks_grad", "ri_uks_gradient"),
     "ri_ump2_gradient": ("mlx_atomistic.qc.grad", "ri_ump2_gradient"),
+    "rotate_ks_density": ("mlx_atomistic.qc.ks_stability", "rotate_ks_density"),
     "rotate_rohf_orbitals": ("mlx_atomistic.qc.stability", "rotate_rohf_orbitals"),
     "rotate_to_dihedral": ("mlx_atomistic.qc.torsion", "rotate_to_dihedral"),
     "rotate_uhf_orbitals": ("mlx_atomistic.qc.stability", "rotate_uhf_orbitals"),
@@ -1221,6 +1226,7 @@ __all__ = [
     "ri_uhf_gradient",
     "ri_uks_gradient",
     "ri_ump2_gradient",
+    "rotate_ks_density",
     "rotate_rohf_orbitals",
     "rotate_to_dihedral",
     "rotate_uhf_orbitals",

@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model
 from mlx_atomistic.qc._supplied_results import validate_supplied_density, validate_supplied_fock
 from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, load_basis
-from mlx_atomistic.qc.integrals import RIIntegrals, _scf_eri_precision
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _scf_eri_precision,
+)
 from mlx_atomistic.qc.mol_grids import (
     _AO_CACHE_BUDGET_BYTES,
     _GRID_SCRATCH_CAP_BYTES,
@@ -49,13 +55,15 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.stability import (
     OrbitalStabilityResult,
     StabilityChannel,
+    _apply_expm_ov_rotation,
+    _require_finite_real_scalar,
     _require_nonneg_float,
     _require_pos_float,
     _require_pos_int,
     _solve_stability_channel,
 )
 
-__all__ = ["analyze_rks_stability", "analyze_uks_stability"]
+__all__ = ["analyze_rks_stability", "analyze_uks_stability", "rotate_ks_density"]
 
 # Largest element of the rebuilt Fock matrix that may disagree with the orbitals, in Hartree.
 # It stays well below the default stability thresholds, so it cannot decide a verdict.
@@ -68,6 +76,9 @@ _IDENTITY_FIELDS = (
     "aux_basis_fingerprint",
     "core_hamiltonian_fingerprint",
 )
+
+# Largest error of the overlap between rotated orbitals before a density is returned.
+_MAX_ORTHONORMALITY_ERROR = 1e-8
 
 _Operator = tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]
 
@@ -721,3 +732,113 @@ def analyze_uks_stability(
     return _solve_stability_channel(
         *operator, reference_kind="uks", stability_channel="uks_internal", **options
     )
+
+
+def rotate_ks_density(
+    result: RKSResult | UKSResult,
+    rotation_vector: np.ndarray,
+    *,
+    stability_channel: Literal["rks_internal_singlet", "rks_to_uks_triplet", "uks_internal"],
+    step_size: float,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Turn the occupied orbitals of a Kohn-Sham state and return the density as a new start.
+
+    Use it to leave a state that `analyze_rks_stability` or `analyze_uks_stability` found
+    unstable. Pass the density as ``initial_density`` to a new SCF. This function builds no
+    integrals and solves nothing, and it does not change ``result``.
+
+    The orbitals become ``C @ expm(step_size * K)`` with ``K_ia = -K_ai = x_ia``, as in the
+    stability analysis. The vector ``x`` has meaning only for the orbitals of the very result
+    that was analyzed. A repeated SCF can return other signs or mix orbitals of equal energy.
+    This function cannot detect a vector of the right length that belongs to another result or
+    to the other restricted channel.
+
+    The step is the length of the rotation in radians if the vector has unit length, as in
+    ``unstable_rotation_vector``. No step suits every state. After a small one the SCF can
+    return to the state that it started from. The energy can also differ between a step and
+    its negative. Neither choice guarantees the lowest state, so repeat the stability
+    analysis for the new result.
+
+    Args:
+        result: Converged result of a Kohn-Sham SCF.
+        rotation_vector: Real occupied-virtual rotation, row by row with the occupied index
+            first. For `UKSResult` the alpha block comes before the beta block.
+        stability_channel: Channel that the vector belongs to. ``"rks_internal_singlet"``
+            turns both spins together. ``"rks_to_uks_triplet"`` turns alpha by the step and
+            beta by its negative. ``"uks_internal"`` turns each spin by its own block.
+        step_size: Signed factor on the vector.
+
+    Returns:
+        Read-only float64 density for the SCF that fits the channel. The singlet channel gives
+        the spin-summed density for `run_rks`. The others give the pair of alpha and beta
+        densities for `run_uks`.
+
+    Raises:
+        ValueError: If the result is not converged, or its orbitals do not give its density.
+            Also if the channel does not belong to the result, the vector has another length,
+            a value is not finite, or the step is too large for an accurate rotation.
+        MemoryError: If the work arrays do not fit the shared compute budget.
+    """
+
+    channels: tuple[str, ...]
+    if isinstance(result, RKSResult):
+        channels = ("rks_internal_singlet", "rks_to_uks_triplet")
+        spins = [(result.mo_coefficients, int(result.n_occ), result.density_matrix)]
+    elif isinstance(result, UKSResult):
+        channels = ("uks_internal",)
+        spins = [
+            (result.mo_coefficients_alpha, int(result.n_alpha), result.density_matrix_alpha),
+            (result.mo_coefficients_beta, int(result.n_beta), result.density_matrix_beta),
+        ]
+    else:
+        msg = f"result must be an RKSResult or UKSResult, got {type(result).__name__}"
+        raise ValueError(msg)
+    # A restricted density counts two electrons in each orbital.
+    electrons = 2.0 if len(spins) == 1 else 1.0
+    if stability_channel not in channels:
+        msg = (
+            f"stability_channel of an {type(result).__name__} must be one of "
+            f"{', '.join(channels)}, got {stability_channel!r}"
+        )
+        raise ValueError(msg)
+    if not result.converged:
+        raise ValueError("result must be converged, or its orbitals are not a stationary state")
+    step = _require_finite_real_scalar(step_size, "step_size")
+    vector = _as_real_f64_contiguous(rotation_vector, "rotation_vector")
+    n_ao, n_mo = spins[0][0].shape
+    sizes = [n_occ * (n_mo - n_occ) for _, n_occ, _ in spins]
+    if vector.shape != (sum(sizes),) or not np.all(np.isfinite(vector)):
+        msg = (
+            f"rotation_vector must hold {sum(sizes)} finite values for stability_channel "
+            f"{stability_channel!r}, got shape {vector.shape}"
+        )
+        raise ValueError(msg)
+
+    # The generator, its exponential with work space, the turned orbitals and the densities.
+    _admission.admit(additional_bytes=8 * (12 * n_mo**2 + 8 * n_ao**2))
+    blocks = np.split(vector, np.cumsum(sizes)[:-1])
+    turns = [(*spin, block, step) for spin, block in zip(spins, blocks, strict=True)]
+    if stability_channel == "rks_to_uks_triplet":
+        turns.append((*turns[0][:-1], -step))
+    densities = []
+    for c_mo, n_occ, recorded, block, angle in turns:
+        c_occ = c_mo[:, :n_occ]
+        validate_supplied_density(electrons * (c_occ @ c_occ.T), recorded, "result")
+        with np.errstate(over="ignore", invalid="ignore"):
+            x_mat = block.reshape(n_occ, n_mo - n_occ)
+            c_occ = _apply_expm_ov_rotation(c_mo, x_mat, n_occ, angle)[:, :n_occ]
+            overlap = c_occ.T @ result.overlap_matrix @ c_occ
+        error = float(np.max(np.abs(overlap - np.eye(n_occ)), initial=0.0))
+        if not error <= _MAX_ORTHONORMALITY_ERROR:
+            msg = (
+                f"the rotated orbitals are not orthonormal (max error {error:.1e}). Pass the "
+                "orbitals as returned by the SCF and a smaller step_size"
+            )
+            raise ValueError(msg)
+        density = c_occ @ c_occ.T
+        if stability_channel != "rks_internal_singlet":
+            density *= 0.5
+        density = density + density.T
+        density.setflags(write=False)
+        densities.append(density)
+    return densities[0] if len(densities) == 1 else (densities[0], densities[1])
