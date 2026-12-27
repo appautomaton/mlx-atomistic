@@ -81,8 +81,10 @@ def run_periodic_scf_checkpointed(
         ArtifactIntegrityError: If explicit resume validation fails.
     """
 
-    identity = _coerce_identity(execution_context)
     scf_config = PeriodicSCFConfig() if config is None else config
+    if checkpoint_to is not None or resume_from is not None:
+        scf_config._require_durable_mixer()
+    identity = _coerce_identity(execution_context)
     calculation = periodic_scf_calculation_contract(
         system,
         cutoff_hartree=cutoff_hartree,

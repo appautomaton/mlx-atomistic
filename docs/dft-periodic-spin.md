@@ -78,9 +78,47 @@ k-point symmetry, compact batching, and Davidson code remain shared. Each spin
 channel receives `V_local + V_H[n_up+n_down] + V_xc,spin`; no spin-specific
 copy of kinetic or pseudopotential code is allowed.
 
-The mixer acts on charge and magnetization channels, not on two unrelated
-densities. This makes the unpolarized subspace explicit and permits separate
-bounded damping of magnetic oscillations.
+By default the charge and the magnetization have separate mixers. The charge
+uses the selected `mixer` with `mixing_beta`, and the magnetization uses linear
+mixing with `magnetization_mixing_beta`. This makes the unpolarized subspace
+explicit and permits separate bounded damping of magnetic oscillations.
+
+### One history for both spin densities
+
+`PeriodicSCFConfig(mixer="spin_diis")` is an option for `fixed_magnetization`
+runs without smearing. It keeps one Pulay history of the spin-up and spin-down
+densities, so both channels use the same coefficients in every step:
+
+```python
+from mlx_atomistic.dft import PeriodicCollinearSpinConfig, PeriodicSCFConfig
+
+config = PeriodicSCFConfig(
+    mixer="spin_diis",
+    mixing_beta=0.6,
+    spin=PeriodicCollinearSpinConfig(magnetization=1.0, magnetization_mixing_beta=0.2),
+)
+```
+
+Each step first changes the charge by `mixing_beta` times its difference and
+the magnetization by `magnetization_mixing_beta` times its difference. The
+resulting pair of densities and its change then enter the shared history, with
+no further damping. Unequal factors can push one channel below zero or into a
+channel without electrons. Such values are set to zero before the pair is
+stored, and each channel is then scaled to its fixed electron count.
+
+Consider this option when separate mixing converges slowly for a system with a
+gap in both channels. It changes the path to a solution and none of the
+convergence thresholds. When several magnetic solutions exist, another path
+can reach another one, so compare energies and densities. The evidence covers
+a few small molecules, which is not enough to recommend it as a default or to
+choose the two factors for other systems.
+
+A run can pause and continue in the same process with
+`pause_after_iteration` and `continue_from`. The continuation keeps the shared
+history and rejects another mixer or other factors. Durable checkpoints do not
+support this option and are refused before the calculation starts. The history
+holds twice as many densities as `mixer="diis"`, and the memory request
+includes them.
 
 The float32 spin-PBE graph applies a `1e-7 bohr^-3` per-channel numerical floor
 before differentiation and evaluates `(1 + zeta)` and `(1 - zeta)` directly from

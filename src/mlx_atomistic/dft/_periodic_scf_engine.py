@@ -823,8 +823,13 @@ class _PeriodicSCFController:
                 # Resident float64 + float32 frozen core, per-channel XC densities,
                 # and host float64 integral overlap across both channels.
                 density_fields += 4 if spin is None else 8
-            if scf_config.mixer == "diis":
-                density_fields += 2 * PulayDIISMixer.history_size
+            pair_mixing = scf_config.mixer == "spin_diis"
+            history_channels = {"linear": 0, "diis": 1, "spin_diis": 2}[scf_config.mixer]
+            density_fields += 2 * history_channels * PulayDIISMixer.history_size
+            if pair_mixing:
+                # Work of one paired step beyond the kept history: the stacked history of
+                # both channels, its weighted copy, and up to twelve intermediate pairs.
+                density_fields += 4 * PulayDIISMixer.history_size + 24
             if density_symmetry_plan is not None:
                 density_fields += density_symmetry_plan.bucket_count
             if scf_config.smearing is None:
@@ -835,19 +840,20 @@ class _PeriodicSCFController:
                 # Owned boundary copies live simultaneously with active densities
                 # and DIIS history during capture (an upper bound if DIIS restarts).
                 save_snapshot_fields = 1 if spin is None else 3
-                if scf_config.mixer == "diis":
+                if history_channels:
                     diis_snapshot = (
                         PulayDIISMixer.history_size
                         if checkpoint_callback is not None
                         else min(PulayDIISMixer.history_size, pause.iteration)
                     )
-                    save_snapshot_fields += 2 * diis_snapshot
+                    save_snapshot_fields += 2 * history_channels * diis_snapshot
             restore_transient_fields = (
-                min(
+                history_channels
+                * min(
                     PulayDIISMixer.history_size,
                     len(getattr(resume_state.mixer_state, "residuals", ())),
                 )
-                if resume_state is not None and scf_config.mixer == "diis"
+                if resume_state is not None and history_channels
                 else 0
             )
             # Restore completes before SCF iterations and boundary capture, so
@@ -990,11 +996,13 @@ class _PeriodicSCFController:
                 if has_nlcc
                 else None
             )
-            mixer = (
-                PulayDIISMixer(beta=scf_config.mixing_beta)
-                if scf_config.mixer == "diis"
-                else LinearMixer(beta=scf_config.mixing_beta)
-            )
+            if pair_mixing:
+                # The provisional densities are already damped, so the mixer adds nothing.
+                mixer = PulayDIISMixer(beta=1.0, name="spin-pulay-diis")
+            elif scf_config.mixer == "diis":
+                mixer = PulayDIISMixer(beta=scf_config.mixing_beta)
+            else:
+                mixer = LinearMixer(beta=scf_config.mixing_beta)
             magnetization_mixer = (
                 None
                 if spin is None
@@ -1051,6 +1059,7 @@ class _PeriodicSCFController:
                         ),
                         mixer=mixer,
                         magnetization_mixer=magnetization_mixer,
+                        mixer_shape=(2, *system.grid.shape) if pair_mixing else None,
                     )
                     spin_previous_states = restored_spin_states
                     previous_states = restored_spin_states[0]
@@ -1155,6 +1164,10 @@ class _PeriodicSCFController:
                 "durable checkpoints"
             )
             raise ValueError(msg)
+        if checkpoint_callback is not None or (
+            resume_state is not None and not allow_in_process_resume
+        ):
+            config._require_durable_mixer()
         if type(band_count) is not int or band_count <= 0:
             msg = "n_bands must be a positive non-bool integer"
             raise ValueError(msg)
@@ -2156,42 +2169,18 @@ class _PeriodicSCFController:
         target_spin_densities: tuple[mx.array, mx.array],
     ) -> None:
         current_spin = self.progress.spin_densities
-        magnetization_mixer = self.setup.magnetization_mixer
-        if current_spin is None or magnetization_mixer is None:
+        if current_spin is None or self.setup.magnetization_mixer is None:
             raise RuntimeError("spin mixing requires charge and magnetization state")
         with observed_phase(self.setup.observer, "mixing"):
-            mixed_charge = self.setup.mixer.mix(self.progress.density, target_density)
-            mixed_magnetization = magnetization_mixer.mix(
-                current_spin[0] - current_spin[1],
-                target_spin_densities[0] - target_spin_densities[1],
-            )
-            finite = (
-                mx.all(mx.isfinite(mixed_charge))
-                & mx.all(mx.isfinite(mixed_magnetization))
-            )
-            mx.eval(mixed_charge, mixed_magnetization, finite)
+            if self.setup.config.mixer == "spin_diis":
+                raw_up, raw_down, channel_counts = self._mix_spin_pair(
+                    current_spin, target_spin_densities
+                )
+            else:
+                raw_up, raw_down, channel_counts = self._mix_charge_and_magnetization(
+                    target_density, current_spin, target_spin_densities
+                )
             dv = self.setup.system.grid.dv
-            charge_count = _float64_grid_integral(mixed_charge, dv)
-            if not bool(finite) or not np.isfinite(charge_count) or charge_count <= 0.0:
-                raise ValueError("spin mixer produced a non-finite or empty charge density")
-            mixed_charge = mixed_charge * (
-                self.setup.system.electron_count / charge_count
-            )
-            raw_up = mx.maximum(0.5 * (mixed_charge + mixed_magnetization), 0.0)
-            raw_down = mx.maximum(0.5 * (mixed_charge - mixed_magnetization), 0.0)
-            moment = _float64_grid_integral(mixed_magnetization, dv)
-            spin = self.setup.spin
-            if spin is None:
-                raise RuntimeError("spin mixer has no spin configuration")
-            if spin.mode == "fixed_magnetization":
-                moment = float(spin.magnetization)
-            moment = float(
-                np.clip(moment, -self.setup.system.electron_count, self.setup.system.electron_count)
-            )
-            channel_counts = (
-                0.5 * (self.setup.system.electron_count + moment),
-                0.5 * (self.setup.system.electron_count - moment),
-            )
 
             def normalize_channel(values: mx.array, expected_count: float) -> mx.array:
                 count = _float64_grid_integral(values, dv)
@@ -2218,6 +2207,75 @@ class _PeriodicSCFController:
                 raise ValueError("spin mixer failed charge and positivity validation")
             self.progress.spin_densities = (up, down)
             self.progress.density = total
+
+    def _spin_channel_counts(self, moment: float) -> tuple[float, float]:
+        electron_count = self.setup.system.electron_count
+        moment = float(np.clip(moment, -electron_count, electron_count))
+        return 0.5 * (electron_count + moment), 0.5 * (electron_count - moment)
+
+    def _mix_charge_and_magnetization(
+        self,
+        target_density: mx.array,
+        current_spin: tuple[mx.array, mx.array],
+        target_spin: tuple[mx.array, mx.array],
+    ) -> tuple[mx.array, mx.array, tuple[float, float]]:
+        """Mix the charge and the signed magnetization with separate mixers."""
+
+        mixed_charge = self.setup.mixer.mix(self.progress.density, target_density)
+        mixed_magnetization = self.setup.magnetization_mixer.mix(
+            current_spin[0] - current_spin[1],
+            target_spin[0] - target_spin[1],
+        )
+        finite = (
+            mx.all(mx.isfinite(mixed_charge))
+            & mx.all(mx.isfinite(mixed_magnetization))
+        )
+        mx.eval(mixed_charge, mixed_magnetization, finite)
+        dv = self.setup.system.grid.dv
+        charge_count = _float64_grid_integral(mixed_charge, dv)
+        if not bool(finite) or not np.isfinite(charge_count) or charge_count <= 0.0:
+            raise ValueError("spin mixer produced a non-finite or empty charge density")
+        mixed_charge = mixed_charge * (
+            self.setup.system.electron_count / charge_count
+        )
+        raw_up = mx.maximum(0.5 * (mixed_charge + mixed_magnetization), 0.0)
+        raw_down = mx.maximum(0.5 * (mixed_charge - mixed_magnetization), 0.0)
+        moment = _float64_grid_integral(mixed_magnetization, dv)
+        spin = self.setup.spin
+        if spin is None:
+            raise RuntimeError("spin mixer has no spin configuration")
+        if spin.mode == "fixed_magnetization":
+            moment = float(spin.magnetization)
+        return raw_up, raw_down, self._spin_channel_counts(moment)
+
+    def _mix_spin_pair(
+        self,
+        current_spin: tuple[mx.array, mx.array],
+        target_spin: tuple[mx.array, mx.array],
+    ) -> tuple[mx.array, mx.array, tuple[float, float]]:
+        """Mix both spin densities with one Pulay history and one set of coefficients."""
+
+        spin = self.setup.spin
+        if spin is None:
+            raise RuntimeError("spin mixer has no spin configuration")
+        channel_counts = self._spin_channel_counts(float(spin.magnetization))
+        charge_beta = self.setup.config.mixing_beta
+        spin_beta = spin.magnetization_mixing_beta
+        current = mx.stack(current_spin)
+        change = mx.stack(target_spin) - current
+        # The charge changes by charge_beta and the magnetization by spin_beta times its
+        # difference. Unequal factors let one channel follow the other.
+        provisional = (
+            current
+            + 0.5 * (charge_beta + spin_beta) * change
+            + 0.5 * (charge_beta - spin_beta) * change[::-1]
+        )
+        # That can cross zero and would fill an empty channel. The Pulay guard restarts
+        # its history at a negative density, so both limits hold before it is stored.
+        occupied = mx.array([[[[float(count > 0.0)]]] for count in channel_counts])
+        provisional = mx.maximum(provisional, 0.0) * occupied
+        mixed = self.setup.mixer.mix(current, provisional)
+        return mixed[0], mixed[1], channel_counts
 
     def _stop_at_boundary(self, iteration: int) -> bool:
         pause = self.pause
