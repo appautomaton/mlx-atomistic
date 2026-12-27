@@ -25,6 +25,7 @@ from mlx_atomistic.dft import (
     PseudopotentialFormat,
     run_periodic_scf,
 )
+from tests.helpers.metal import metal_device
 from tests.test_dft_spin_frozen_stress import _local_h_gth, _proj_h_gth
 
 _CELL_BOHR = np.array(((5.0, 0.0, 0.0), (0.5, 4.8, 0.0), (0.2, 0.4, 5.1)))
@@ -145,6 +146,44 @@ def test_spin_bomd_carries_the_polarization_to_the_next_step(monkeypatch, spin):
         assert result.total_energy == pytest.approx(split.total_energy, abs=2.0e-6)
         assert result.history[0]["density_residual"] < 0.1 * split.history[0]["density_residual"]
         assert result.iterations < split.iterations
+
+
+@pytest.mark.gpu
+def test_spin_bomd_on_metal_matches_cpu(monkeypatch):
+    """Verify the extrapolated channels, energies, and forces of three steps on Metal."""
+
+    calls = _record_scf(monkeypatch)
+    recorded = bomd.run_periodic_scf
+    devices = []
+
+    def on_device(*args, **options):
+        result = recorded(*args, **options)
+        devices.append(mx.default_device().type)
+        return result
+
+    monkeypatch.setattr(bomd, "run_periodic_scf", on_device)
+
+    def forces_of_three_steps():
+        term = _term(_FIXED)
+        forces = [np.asarray(term.energy_forces(_moved(step))[1]) for step in range(3)]
+        assert max(term.scf_iterations[1:]) < term.scf_iterations[0]
+        return forces
+
+    on_cpu = forces_of_three_steps()
+    with metal_device(monkeypatch):
+        on_metal = forces_of_three_steps()
+    assert devices == [mx.DeviceType.cpu] * 3 + [mx.DeviceType.gpu] * 3
+    for step in range(3):
+        cpu, metal = calls[step], calls[3 + step]
+        assert metal[2].total_energy == pytest.approx(cpu[2].total_energy, abs=2.0e-6)
+        if step:
+            guesses = (calls[index][1]["initial_spin_densities"] for index in (step, 3 + step))
+            for density, reference in zip(*guesses, strict=True):
+                np.testing.assert_allclose(
+                    np.asarray(density), np.asarray(reference), rtol=0.0, atol=2.0e-5
+                )
+        # In kJ/mol per Angstrom.
+        np.testing.assert_allclose(on_metal[step], on_cpu[step], rtol=0.0, atol=0.1)
 
 
 def test_spin_bomd_resets_both_channels(monkeypatch):

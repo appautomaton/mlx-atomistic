@@ -21,6 +21,7 @@ from mlx_atomistic.dft import (
     periodic_analytic_stress,
     periodic_finite_difference_stress,
 )
+from tests.helpers.metal import metal_device
 from tests.test_dft_spin_frozen_stress import _smooth_upf_pseudo
 
 
@@ -1042,23 +1043,29 @@ def test_unpolarized_stress_requests_its_whole_workspace_before_any_work(
         stress(system, config=config, **controls)
 
 
-def test_analytic_request_covers_the_projectors_of_one_kpoint(monkeypatch):
+def _eight_silicon_atoms() -> PeriodicDFTSystem:
+    """Return a cell where bands and projectors need more memory than the grid fields."""
+
+    length = 10.26
+    sites = np.array(
+        [(0, 0, 0), (0, 2, 2), (2, 0, 2), (2, 2, 0), (1, 1, 1), (1, 3, 3), (3, 1, 3), (3, 3, 1)]
+    )
+    return PeriodicDFTSystem(
+        (length,) * 3,
+        (18, 18, 18),
+        length * (sites / 4.0 + 0.01),
+        _small_silicon_system().pseudopotential,
+    )
+
+
+def test_analytic_request_covers_the_projectors_of_one_kpoint():
     """Verify the k-point stage of a cell where projectors need more memory than the grid."""
 
     from mlx_atomistic.dft import _periodic_analytic_stress as mod
     from mlx_atomistic.dft import run_periodic_scf
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 
-    length = 10.26
-    sites = np.array(
-        [(0, 0, 0), (0, 2, 2), (2, 0, 2), (2, 2, 0), (1, 1, 1), (1, 3, 3), (3, 1, 3), (3, 3, 1)]
-    )
-    system = PeriodicDFTSystem(
-        (length,) * 3,
-        (18, 18, 18),
-        length * (sites / 4.0 + 0.01),
-        _small_silicon_system().pseudopotential,
-    )
+    system = _eight_silicon_atoms()
     # Only the shapes matter here, so one SCF iteration is enough.
     source = run_periodic_scf(
         system,
@@ -1089,6 +1096,67 @@ def test_analytic_request_covers_the_projectors_of_one_kpoint(monkeypatch):
         band_count=16,
     )
     assert estimate - 61 * system.grid.size >= peak
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mesh_shape", [(1, 1, 1), (2, 2, 2)])
+def test_unpolarized_stress_request_covers_the_metal_peak_of_many_bands(monkeypatch, mesh_shape):
+    """Verify the band stage on Metal. It once kept the whole PBE derivative alive as well."""
+
+    from mlx_atomistic.dft import MonkhorstPackGrid, run_periodic_scf
+    from mlx_atomistic.dft import periodic_stress as module
+
+    system = _eight_silicon_atoms()
+    controls = {
+        "cutoff_hartree": 5.0,
+        "kpoint_mesh": MonkhorstPackGrid(mesh_shape),
+        "n_bands": 16,
+    }
+    scf_config = PeriodicSCFConfig(
+        max_iterations=40,
+        density_tolerance=1.0e-4,
+        energy_tolerance=1.0e-5,
+        orbital_tolerance=1.0e-4,
+    )
+    requests: list[int] = []
+    reserve = _admission.admit
+
+    def recorded(planned_bytes=0, *, additional_bytes=0, **options):
+        requests.append(additional_bytes)
+        return reserve(planned_bytes, additional_bytes=additional_bytes, **options)
+
+    evaluate = module._evaluate_periodic_frozen_energy
+    devices = []
+
+    def on_device(*args, **options):
+        result = evaluate(*args, **options)
+        devices.append(mx.default_device().type)
+        return result
+
+    pressures = []
+    with metal_device(monkeypatch):
+        base = run_periodic_scf(system, config=scf_config, **controls)
+        assert base.converged
+        monkeypatch.setattr(_admission, "admit", recorded)
+        monkeypatch.setattr(module, "_evaluate_periodic_frozen_energy", on_device)
+        for stress in (periodic_analytic_stress, periodic_finite_difference_stress):
+            requests.clear()
+            mx.clear_cache()
+            before = mx.get_active_memory()
+            mx.reset_peak_memory()
+            result = stress(
+                system,
+                config=PeriodicStressConfig(mode="isotropic"),
+                scf_config=scf_config,
+                base_result=base,
+                **controls,
+            )
+            assert len(requests) == 1
+            assert requests[0] >= mx.get_peak_memory() - before
+            pressures.append(result.pressure)
+    # One analytic evaluation, then the base and four strained cells.
+    assert devices == [mx.DeviceType.gpu] * 6
+    assert pressures[0] == pytest.approx(pressures[1], abs=2.0e-6)
 
 
 @pytest.mark.gpu

@@ -633,9 +633,9 @@ def _analytic_stress_workspace_bytes(
 
     grid_size = int(system.grid.size)
     has_nlcc = _has_upf_nlcc(system.pseudopotentials)
-    # Measured near 375 B per grid point on the CPU, plus the strained core with NLCC.
-    # Metal was not measured, so it takes the bound of the spin graph.
-    grid_ad_bytes = (440 if _is_cpu_device() else 320 + 960) * grid_size
+    # Measured peaks per grid point: 375 B on the CPU and 940 B on Metal. The strained
+    # NLCC core comes on top.
+    grid_ad_bytes = (440 if _is_cpu_device() else 1050) * grid_size
     return _analytic_graph_bytes(
         system,
         tuple(int(point.basis.active_count) for point in source.owned_kpoints),
@@ -658,7 +658,8 @@ def _spin_analytic_stress_workspace_bytes(
     # Single-pass grid value_and_grad tape: strained reciprocal vectors, Parseval
     # local/Hartree reductions, batched 2-ch FFT / 6-ch IFFT, optional NLCC core
     # spline/IFFT/inverse-volume AD, and spin-PBE forward+VJP working grids.
-    reduction_bytes = 104 * grid_size if _is_cpu_device() else 320 * grid_size
+    # The measured peak on Metal is 1600 B per grid point without the core.
+    grid_ad_bytes = (1064 if _is_cpu_device() else 1750) * grid_size
     nlcc_ad_bytes = 384 * grid_size if _has_upf_nlcc(system.pseudopotentials) else 0
     return _analytic_graph_bytes(
         system,
@@ -666,7 +667,7 @@ def _spin_analytic_stress_workspace_bytes(
         channels=2,
         # Total, up, and down.
         density_fields=3,
-        grid_ad_bytes=reduction_bytes + (240 + 720) * grid_size + nlcc_ad_bytes,
+        grid_ad_bytes=grid_ad_bytes + nlcc_ad_bytes,
         band_count=band_count,
     )
 

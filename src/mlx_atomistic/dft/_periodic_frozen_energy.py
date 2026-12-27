@@ -372,6 +372,8 @@ def _evaluate_periodic_frozen_energy(
             allow_nlcc=has_nlcc,
         )
         effective = mx.array(local + hartree + xc_result.potential)
+        # Release the PBE derivative now. Metal would keep it through the first band batch.
+        mx.eval(effective, xc_result.energy_density)
         band_energy = _frozen_band_energy(
             owned,
             effective,
@@ -478,11 +480,12 @@ def _frozen_evaluation_bytes(
         need_nonlocal=True,
         need_core=False,
     )
-    # Measured near 6.8 complex64 grids per band for the density batch on the CPU.
+    # The Hamiltonian batch on Metal sets this. Its measured peak was about five complex64
+    # grids plus 41 values per plane wave, for each band and k-point.
     batch_bytes = min(
         policy.max_transient_bytes,
         batch_lanes
-        * (7 * band_count * grid_size + 6 * band_count * padded_active + padded_active)
+        * (6 * band_count * grid_size + 32 * band_count * padded_active + padded_active)
         * 8,
     )
     # Sequential peak: PBE value_and_grad, density/Hpsi batch, deformed-cell
@@ -525,9 +528,9 @@ def _frozen_energy_workspace_bytes(
         channels=1,
         # Density, Hartree (+FFT scratch), local, V_eff, XC potential, and XC energy density.
         field_bytes=(6 * 4 + 2 * 8) * grid_size,
-        # Measured near 300 B per grid point on the CPU. Metal keeps more of the tape
-        # alive and was not measured, so it takes the spin-PBE bound.
-        xc_bytes=(80 if is_cpu else 280) * 4 * grid_size,
+        # Measured peaks per grid point: 300 B on the CPU and 800 B on Metal, which
+        # keeps more of the derivative alive.
+        xc_bytes=(80 if is_cpu else 225) * 4 * grid_size,
         band_count=band_count,
         config=config,
     )
@@ -564,7 +567,8 @@ def _spin_frozen_energy_workspace_bytes(
         channels=2,
         # Up, down, and total densities plus local, Hartree (+FFT scratch), shared, and two V_eff.
         field_bytes=(9 * 4 + 2 * 8) * grid_size,
-        xc_bytes=(128 if is_cpu else 280) * 4 * grid_size,
+        # Measured peaks per grid point: 450 B on the CPU and 1710 B on Metal.
+        xc_bytes=(128 if is_cpu else 450) * 4 * grid_size,
         band_count=band_count,
         config=config,
     )
