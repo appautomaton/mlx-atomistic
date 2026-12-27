@@ -445,6 +445,59 @@ assert loaded == [], loaded
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_molecule_import_survives_a_fault_in_the_protein_pipeline(tmp_path):
+    (tmp_path / "h2.xyz").write_text("2\nhydrogen\nH 0 0 0\nH 0 0 0.74\n")
+    (tmp_path / "h2.sdf").write_text(
+        "hydrogen\n\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n"
+        "    0.0000    0.0000    0.0000 H   0  0\n"
+        "    0.0000    0.0000    0.7400 H   0  0\n"
+        "  1  2  1  0\nM  END\n"
+    )
+    code = """
+import sys
+
+
+class Fault:
+    def find_spec(self, name, path=None, target=None):
+        if name == "mlx_atomistic._bioemu2_features":
+            raise RuntimeError("injected fault")
+
+
+fault = Fault()
+sys.meta_path.insert(0, fault)
+
+from mlx_atomistic import prep
+from mlx_atomistic.prep import builder, prepare_molecule_from_file
+
+for name in ("h2.xyz", "h2.sdf"):
+    molecule = prepare_molecule_from_file(f"{sys.argv[1]}/{name}")
+    assert molecule.symbols == ("H", "H")
+    assert molecule.positions[1].tolist() == [0.0, 0.0, 0.74]
+
+# A request that needs the pipeline reports the cause, and it works once the fault is gone.
+for module in (prep, builder):
+    try:
+        module.prepare_pdb
+    except RuntimeError as error:
+        assert str(error) == "injected fault"
+    else:
+        raise AssertionError("the fault did not reach the request")
+sys.meta_path.remove(fault)
+assert prep.prepare_pdb is builder.prepare_pdb
+assert all(hasattr(builder, name) for name in builder.__all__)
+assert not hasattr(builder, "prepare_everything")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_legacy_prep_import_is_removed():
     code = """
 import importlib.util
