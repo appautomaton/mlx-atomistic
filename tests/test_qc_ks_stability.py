@@ -30,6 +30,7 @@ from mlx_atomistic.qc import (
     build_vxc_matrix_uks,
     load_basis,
     resolve_functional,
+    rotate_ks_density,
     run_rhf,
     run_ri_rks,
     run_rks,
@@ -380,7 +381,11 @@ def test_stretched_h2_breaks_spin_symmetry(stretched_h2, functional):
     x_mat = triplet.unstable_rotation_vector.reshape(1, -1)
     frames = [_rotate(state.mo_coefficients, 1, x_mat, sign * 0.3) for sign in (1, -1)]
     assert stretched_h2.energy(functional, *frames) < state.total_energy - 1e-3
-    start = tuple(c @ c.T for c in frames)
+    start = rotate_ks_density(
+        state, triplet.unstable_rotation_vector,
+        stability_channel=triplet.stability_channel, step_size=0.3,
+    )
+    np.testing.assert_allclose(start, [c @ c.T for c in frames], rtol=0.0, atol=1e-13)
     broken = stretched_h2.uks(functional, initial_density=start)
     assert broken.total_energy < state.total_energy - 1e-2
     relaxed = analyze_uks_stability(broken, stretched_h2.integrals, **stretched_h2.inputs())
@@ -444,6 +449,67 @@ def test_a_stationary_excited_configuration_is_internally_unstable():
     assert 4.0 * singlet.min_eigenvalue == pytest.approx(
         _second_derivative(energy), abs=_CURVATURE_TOL_HA
     )
+
+    # The singlet direction leads back to the closed-shell ground state in either sense.
+    for step in (0.7, -0.7):
+        start = rotate_ks_density(
+            excited, singlet.unstable_rotation_vector,
+            stability_channel=singlet.stability_channel, step_size=step,
+        )
+        relaxed = case.rks("pbe", initial_density=start)
+        assert relaxed.total_energy == pytest.approx(ground.total_energy, abs=1e-9)
+        checked = analyze_rks_stability(relaxed, case.integrals, **case.inputs())
+        assert [r.status for r in checked.values()] == ["stable", "stable"]
+
+
+def _spin_blocks_of(state):
+    """Return the orbitals and occupation of alpha and beta, equal for a restricted state."""
+
+    if hasattr(state, "n_occ"):
+        return ((state.mo_coefficients, state.n_occ),) * 2
+    return (
+        (state.mo_coefficients_alpha, state.n_alpha), (state.mo_coefficients_beta, state.n_beta)
+    )
+
+
+@pytest.mark.parametrize(
+    "channel", ["rks_internal_singlet", "rks_to_uks_triplet", "uks_internal", "only beta"]
+)
+def test_a_rotated_start_holds_the_same_electrons(water, channel):
+    if channel.startswith("rks"):
+        state = water.rks("lda")
+    else:
+        state = _Case(*_WATER, spin=1, charge=1).uks("lda")
+    spins = _spin_blocks_of(state)
+    shapes = [(n, state.n_mo - n) for _, n in spins]
+    rng = np.random.default_rng(2)
+    turns = [rng.standard_normal(shape) for shape in shapes]
+    if channel == "only beta":
+        turns[0][:] = 0.0
+    if channel.startswith("rks"):
+        vector = turns[0].ravel()
+        turns[1] = turns[0] if channel == "rks_internal_singlet" else -turns[0]
+    else:
+        vector = np.concatenate([x.ravel() for x in turns])
+        channel = "uks_internal"
+
+    def start(step):
+        found = rotate_ks_density(state, vector, stability_channel=channel, step_size=step)
+        return (0.5 * found,) * 2 if channel == "rks_internal_singlet" else found
+
+    overlap = state.overlap_matrix
+    for step in (0.0, 0.4, -0.4, 3.0):
+        for part, (c_mo, n_occ), x_mat in zip(start(step), spins, turns, strict=True):
+            frame = _rotate(c_mo, n_occ, x_mat, step)
+            np.testing.assert_allclose(part, frame @ frame.T, rtol=0.0, atol=1e-12)
+            assert np.sum(part * overlap) == pytest.approx(n_occ, abs=1e-11)
+            np.testing.assert_allclose(part @ overlap @ part, part, rtol=0.0, atol=1e-11)
+    # First order: an occupied orbital i changes by -x_ia times the virtual orbital a.
+    for ahead, behind, (c_mo, n_occ), x_mat in zip(
+        start(1e-5), start(-1e-5), spins, turns, strict=True
+    ):
+        half = -c_mo[:, :n_occ] @ x_mat @ c_mo[:, n_occ:].T
+        np.testing.assert_allclose((ahead - behind) / 2e-5, half + half.T, rtol=0.0, atol=1e-7)
 
 
 def test_a_converged_excited_lithium_atom_is_unstable():
@@ -708,6 +774,70 @@ def test_the_forecast_covers_both_exchange_factors(water, monkeypatch):
     assert requested[1] >= 8 * 3 * water.aux_basis.n_ao * n_ao**2
 
 
+_VECTOR = np.ones(10)  # Water with five occupied and two virtual orbitals.
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"stability_channel": "uks_internal"}, "stability_channel of an RKSResult"),
+        ({"stability_channel": "rhf_internal_singlet"}, "stability_channel of an RKSResult"),
+        ({"stability_channel": None}, "stability_channel of an RKSResult"),
+        ({"rotation_vector": np.ones(9)}, "must hold 10 values"),
+        ({"rotation_vector": np.ones(20)}, "must hold 10 values"),
+        ({"rotation_vector": np.ones((5, 2))}, "must hold 10 values"),
+        ({"rotation_vector": np.full(10, np.nan)}, "only finite values"),
+        ({"rotation_vector": 1j * _VECTOR}, "real"),
+        ({"step_size": np.inf}, "step_size must be finite"),
+        ({"step_size": True}, "step_size must be a finite real number"),
+        ({"step_size": 1e30}, "not orthonormal"),
+        ({"result": lambda s: replace(s, converged=False)}, "must be converged"),
+        ({"result": lambda s: replace(s, mo_coefficients=s.mo_coefficients[:, ::-1])}, "match"),
+        ({"result": lambda s: s.ks_model}, "must be an RKSResult or UKSResult"),
+    ],
+)
+def test_a_start_from_unusable_input_is_refused(water, changes, message):
+    state = water.rks("lda")
+    kept = replace(state)
+    inputs = {
+        "rotation_vector": _VECTOR, "stability_channel": "rks_internal_singlet", "step_size": 0.5
+    } | changes
+    result = inputs.pop("result", lambda s: s)(state)
+    with pytest.raises(ValueError, match=message):
+        rotate_ks_density(result, **inputs)
+    assert state == kept and np.array_equal(_VECTOR, np.ones(10))
+
+
+def test_a_start_needs_an_explicit_step_and_an_admitted_workspace(water, monkeypatch):
+    state = water.rks("lda")
+    inputs = {"rotation_vector": _VECTOR, "stability_channel": "rks_to_uks_triplet"}
+    with pytest.raises(TypeError, match="step_size"):
+        rotate_ks_density(state, **inputs)
+    alpha, beta = rotate_ks_density(state, **inputs, step_size=0.5)
+    assert not (alpha.flags.writeable or beta.flags.writeable)
+
+    # A float32 view has to be converted. Neither a wrong length nor a refusal may do that.
+    events = []
+
+    def deny(planned_bytes=0, *, additional_bytes=0, refresh=False):
+        events.append(additional_bytes)
+        raise MemoryError("denied")
+
+    def convert(*_args, **_kwargs):
+        raise AssertionError("converted before the workspace was admitted")
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(ks_stability.np, "ascontiguousarray", convert)
+    monkeypatch.setattr(ks_stability.np, "isfinite", convert)
+    monkeypatch.setattr(ks_stability, "_apply_expm_ov_rotation", None)
+    for length, error in ((1000, ValueError), (_VECTOR.size, MemoryError)):
+        inputs["rotation_vector"] = np.broadcast_to(np.float32(0.1), (length,))
+        with pytest.raises(error, match="must hold 10 values|denied"):
+            rotate_ks_density(state, **inputs, step_size=0.5)
+    (requested,) = events
+    assert requested >= 9 * _VECTOR.size + 8 * 16 * state.n_mo**2
+
+
 def test_empty_rotation_spaces():
     helium = _Case(["He"], [[0.0, 0.0, 0.0]])
     for functional in ("lda", "cam-b3lyp"):
@@ -721,3 +851,19 @@ def test_empty_rotation_spaces():
         hydrogen.uks("lda"), hydrogen.integrals, **hydrogen.inputs()
     )
     assert one_spin.status == "stable" and one_spin.lowest_eigenvalues.size > 0
+
+    # A spin without electrons or without virtual orbitals keeps its density.
+    state = hydrogen.uks("lda")
+    vector = np.ones(state.n_mo - 1)
+    alpha, beta = rotate_ks_density(
+        state, vector, stability_channel="uks_internal", step_size=0.2
+    )
+    frame = _rotate(state.mo_coefficients_alpha, 1, vector[None], 0.2)
+    np.testing.assert_allclose(alpha, frame @ frame.T, rtol=0.0, atol=1e-13)
+    assert not beta.any()
+    full = helium.rks("lda")
+    for channel in ("rks_internal_singlet", "rks_to_uks_triplet"):
+        start = rotate_ks_density(full, np.empty(0), stability_channel=channel, step_size=0.2)
+        np.testing.assert_allclose(
+            np.reshape(start, (-1, 1, 1)).sum(axis=0), full.density_matrix, rtol=0.0, atol=1e-14
+        )

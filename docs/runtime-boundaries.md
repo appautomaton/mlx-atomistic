@@ -93,6 +93,37 @@ if found["rks_to_uks_triplet"].status == "unstable":
     print("a broken-symmetry UKS state has lower energy")
 ```
 
+To leave an unstable state, turn its orbitals along the reported direction
+and start a new SCF from that density. You choose the state to follow, the
+direction and the step. No solver does this on its own.
+
+```python
+mode = found["rks_to_uks_triplet"]
+start = qc.rotate_ks_density(
+    state, mode.unstable_rotation_vector,
+    stability_channel=mode.stability_channel, step_size=0.5,
+)
+broken = qc.run_uks(integrals, basis, grid, functional="b3lyp", initial_density=start)
+again = qc.analyze_uks_stability(broken, integrals, system=molecule, basis=basis)
+```
+
+- **Same model.** Keep the integrals with their point charges, the basis,
+  the grid, the density floor, the functional and the spin. For CAM-B3LYP
+  also pass the same `b_tensor_lr`. Otherwise the two energies cannot be
+  compared.
+- **Same orbitals.** Use the direction only with the result that was
+  analyzed. A repeated SCF can return other orbital signs.
+- **Step.** No step suits every state. For a lithium atom in a 2p state
+  with CAM-B3LYP, steps of 0.05 and 0.25 led back to that state, while 0.75
+  and −0.75 reached the 2s state. Try both signs, because the energy can
+  differ between them.
+- **Result.** Check convergence and stability again before you compare
+  energies. A stable state need not be the lowest one.
+- **Channel.** An unstable `"rks_internal_singlet"` shows that a closed-shell
+  density of lower energy exists. Pass its single density to `run_rks`. Only
+  an unstable `"rks_to_uks_triplet"` shows that breaking the spin symmetry
+  lowers the energy.
+
 Here `source` and `target` are two nearby closed-shell molecular systems.
 The projection takes place on the CPU in float64. It can cost more than
 the iterations it saves on small systems, so it is opt-in.
