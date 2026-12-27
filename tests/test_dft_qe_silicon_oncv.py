@@ -20,15 +20,19 @@ from mlx_atomistic.dft import (
     NonlocalProjectorData,
     PeriodicDFTSystem,
     PeriodicForceResult,
+    PeriodicSCFConfig,
     PeriodicSCFResult,
     PeriodicStressConfig,
     PeriodicStressResult,
+    ProductionPBEExchangeCorrelation,
     PseudopotentialData,
     PseudopotentialFormat,
     RadialGrid,
+    periodic_scf_calculation_contract,
     read_upf,
     recommend_fft_grid,
 )
+from mlx_atomistic.dft._periodic_artifact_contracts import _calculation_fingerprint
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy, periodic_ewald_stress
 
@@ -673,7 +677,7 @@ def _matched_synthetic_suite() -> tuple[dict[str, dict], dict[str, dict]]:
             "converged": True,
             "complete": True,
             "scf_status": "converged",
-            "scf_functional_verified": False,
+            "scf_functional_verified": True,
             "iterations": 8,
             "total_energy_hartree": qe_rec["total_energy_hartree"] + energy_offset_ha,
             "forces_hartree_per_bohr": raw_forces.tolist(),
@@ -697,6 +701,7 @@ def _lightweight_oncv_scf(
     iterations: object = 8,
     system_fingerprint: str | None = None,
     smearing_width_hartree: float | None = None,
+    calculation_fingerprint: str | None = None,
 ) -> PeriodicSCFResult:
     from types import SimpleNamespace
 
@@ -730,6 +735,7 @@ def _lightweight_oncv_scf(
             system.fingerprint if system_fingerprint is None else system_fingerprint
         ),
         smearing_width_hartree=smearing_width_hartree,
+        _artifact_calculation_fingerprint=calculation_fingerprint,
     )
 
 
@@ -797,6 +803,51 @@ def test_native_case_record_verifies_system_scf_mesh_and_derivative_binding(monk
     assert record["force_pseudopotential_format"] == "upf"
     assert record["scf_status"] == "converged"
     assert record["scf_functional_verified"] is False
+
+    # Verified PBE calculation contract succeeds and rejects one-parameter config drift.
+    cfg = PeriodicSCFConfig()
+    contract = periodic_scf_calculation_contract(
+        ref_sys,
+        cutoff_hartree=oncv.CUTOFF_HARTREE,
+        kpoint_mesh=oncv.silicon_oncv_kpoint_mesh(),
+        n_bands=oncv.OCCUPIED_BAND_COUNT,
+        config=cfg,
+        xc_functional=ProductionPBEExchangeCorrelation(),
+    )
+    verified_scf = _lightweight_oncv_scf(
+        ref_sys, calculation_fingerprint=_calculation_fingerprint(contract)
+    )
+    verified_record = oncv.silicon_oncv_native_case_record(
+        "reference",
+        system=ref_sys,
+        scf_result=verified_scf,
+        pseudopotential_sha256=oncv.UPF_SHA256,
+        stress_result=_lightweight_stress(verified_scf),
+        scf_config=cfg,
+    )
+    assert verified_record["scf_functional_verified"] is True
+
+    drifted_cfg = PeriodicSCFConfig(mixing_beta=0.25)
+    assert drifted_cfg.mixing_beta != cfg.mixing_beta
+    with pytest.raises(ValueError, match="calculation fingerprint does not match"):
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=verified_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=_lightweight_stress(verified_scf),
+            scf_config=drifted_cfg,
+        )
+    with pytest.raises(ValueError, match="calculation fingerprint does not match"):
+        wrong_fp_scf = _lightweight_oncv_scf(ref_sys, calculation_fingerprint="0" * 64)
+        oncv.silicon_oncv_native_case_record(
+            "reference",
+            system=ref_sys,
+            scf_result=wrong_fp_scf,
+            pseudopotential_sha256=oncv.UPF_SHA256,
+            stress_result=_lightweight_stress(wrong_fp_scf),
+            scf_config=cfg,
+        )
 
     # Mismatched geometry, grid, fingerprint, status, convergence, mesh, functional, derivatives.
     with pytest.raises(ValueError, match="does not match silicon ONCV case"):
@@ -1016,6 +1067,20 @@ def test_oncv_comparison_refuses_gth_target_identity_and_integrity_mismatches():
         lambda n, _q: n["reference"].__setitem__("scf_status", "paused"),
         "native_case_incomplete_or_unconverged:reference",
     )
+    mutate_and_block(
+        lambda n, _q: n["reference"].__setitem__("scf_functional_verified", False),
+        "native_scf_functional_unverified:reference",
+    )
+    mutate_and_block(
+        lambda n, _q: n["reference"].pop("scf_functional_verified"),
+        "native_scf_functional_unverified:reference",
+    )
+    unverified_native, unverified_qe = _matched_synthetic_suite()
+    unverified_native["reference"]["scf_functional_verified"] = False
+    unverified_report = oncv.compare_silicon_oncv_cases(unverified_native, unverified_qe)
+    assert unverified_report["status"] == "blocked"
+    assert unverified_report["guidance"]
+    assert "scf_config" in unverified_report["guidance"][0]
     mutate_and_block(
         lambda n, _q: n["reference"].__setitem__("force_pseudopotential_format", "gth"),
         "native_force_format_mismatch:reference",

@@ -43,6 +43,7 @@ from mlx_atomistic.dft import (
     periodic_scf_calculation_contract,
     periodic_scf_forces,
 )
+from mlx_atomistic.dft._periodic_artifact_contracts import _calculation_fingerprint
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
@@ -341,6 +342,13 @@ def _verify_oncv_scf_result(
             raise ValueError(
                 "scf_result band count does not match silicon ONCV OCCUPIED_BAND_COUNT"
             )
+    if scf_config is not None:
+        if not isinstance(scf_config, PeriodicSCFConfig):
+            raise TypeError("scf_config must be a PeriodicSCFConfig or None")
+        if scf_config.spin is not None:
+            raise ValueError("silicon ONCV cases require spin-unpolarized SCF")
+        if scf_config.smearing is not None:
+            raise ValueError("silicon ONCV cases require fixed occupations without smearing")
     calc_fp = scf_result._artifact_calculation_fingerprint
     if scf_config is not None and calc_fp is not None:
         pbe_xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
@@ -348,10 +356,11 @@ def _verify_oncv_scf_result(
             system,
             cutoff_hartree=CUTOFF_HARTREE,
             kpoint_mesh=silicon_oncv_kpoint_mesh(),
+            n_bands=OCCUPIED_BAND_COUNT,
             config=scf_config,
             xc_functional=pbe_xc,
         )
-        if calc_fp != expected_contract["fingerprint_sha256"]:
+        if calc_fp != _calculation_fingerprint(expected_contract):
             raise ValueError("scf_result calculation fingerprint does not match PBE ONCV contract")
         return True
     return False
@@ -547,6 +556,11 @@ def _validate_case_records(
                 or native.get("scf_status") != "converged"
             ):
                 blockers.append(f"native_case_incomplete_or_unconverged:{case_id}")
+            if (
+                type(native.get("scf_functional_verified")) is not bool
+                or not native["scf_functional_verified"]
+            ):
+                blockers.append(f"native_scf_functional_unverified:{case_id}")
             if type(native.get("iterations")) is not int or native["iterations"] <= 0:
                 blockers.append(f"native_iterations_invalid:{case_id}")
             try:
@@ -707,8 +721,22 @@ def compare_silicon_oncv_cases(
             for case_id in CASE_IDS
         },
     }
+    guidance: list[str] = []
+    if any(item.startswith("native_scf_functional_unverified:") for item in blockers):
+        guidance.append(
+            "Pass scf_config and a PeriodicSCFResult carrying "
+            "_artifact_calculation_fingerprint (from run_periodic_scf_checkpointed) "
+            "to silicon_oncv_native_case_record so PBE functional provenance is "
+            "verified before comparison."
+        )
     if blockers:
-        return {**base, "status": "blocked", "blockers": blockers, "metrics": {}}
+        return {
+            **base,
+            "status": "blocked",
+            "blockers": blockers,
+            "guidance": guidance,
+            "metrics": {},
+        }
 
     atom_count = len(FRACTIONAL_POSITIONS)
     native_ref_e = parsed_native["reference"]["energy"]
@@ -834,5 +862,6 @@ def compare_silicon_oncv_cases(
         **base,
         "status": "passed" if not numerical_blockers else "failed",
         "blockers": numerical_blockers,
+        "guidance": [],
         "metrics": metrics,
     }
