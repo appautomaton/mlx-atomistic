@@ -108,14 +108,16 @@ def _open_vector(values: object, name: str) -> np.ndarray | Sequence[float]:
 
 
 def _single_value(item: object, name: str) -> object:
-    """Return an item of a sequence, but refuse a row before NumPy can expand it."""
+    """Return a real item of a sequence, but refuse a row before NumPy can expand it."""
 
     # NumPy turns a truth value among numbers into 0 or 1.
-    if not isinstance(item, (bool, np.bool_)):
-        if isinstance(item, (int, float, np.number)) or getattr(item, "shape", None) == ():
-            return item
-        if hasattr(item, "__len__") and not isinstance(item, (str, bytes)):
-            raise ValueError(f"{name} must be one-dimensional with at least one value")
+    if isinstance(item, (int, float, np.number)) and not isinstance(item, bool):
+        return item
+    if isinstance(item, np.ndarray) and item.ndim == 0 and item.dtype.kind in "iuf":
+        return item
+    single = isinstance(item, (str, bytes)) or getattr(item, "shape", None) == ()
+    if hasattr(item, "__len__") and not single:
+        raise ValueError(f"{name} must be one-dimensional with at least one value")
     raise TypeError(f"{name} must contain real numbers")
 
 

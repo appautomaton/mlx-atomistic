@@ -159,9 +159,18 @@ def test_other_invalid_inputs_are_refused():
     for modes in ([], 100.0, [[100.0, 200.0]]):
         with pytest.raises(ValueError, match="one-dimensional"):
             compute_harmonic_thermal(modes, 298.15)
-    for modes in ([100.0 + 0j], [True, 100.0], np.array([True]), ["100"], [100.0, None]):
+    for modes in (
+        [100.0 + 0j],
+        [True, 100.0],
+        [42.0, np.array(True)],
+        np.array([True]),
+        ["100"],
+        [100.0, None],
+    ):
         with pytest.raises(TypeError, match="real numbers"):
             compute_harmonic_thermal(modes, 298.15)
+        with pytest.raises(TypeError, match="real numbers"):
+            compute_quasi_rrho_entropy(modes, 298.15, crossover_cm1=100.0)
     for weights in ([1.0], [1.0, 1.0, 1.0]):
         with pytest.raises(ValueError, match="shape"):
             compute_harmonic_thermal([100.0, 200.0], 298.15, weights=weights)
