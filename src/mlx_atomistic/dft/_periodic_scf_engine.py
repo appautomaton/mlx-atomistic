@@ -820,8 +820,9 @@ class _PeriodicSCFController:
             active_counts = tuple(bases[index].active_count for index in owned_indices)
             density_fields = 24 if spin is None else 40
             if has_nlcc:
-                # Resident float64 + float32 frozen core plus per-channel total XC density.
-                density_fields += 4 if spin is None else 6
+                # Resident float64 + float32 frozen core, per-channel XC densities,
+                # and host float64 integral overlap across both channels.
+                density_fields += 4 if spin is None else 8
             if scf_config.mixer == "diis":
                 density_fields += 2 * PulayDIISMixer.history_size
             if density_symmetry_plan is not None:
@@ -1114,7 +1115,7 @@ class _PeriodicSCFController:
             hpsi_precision=config.hpsi_precision,
             point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
             allow_gpu=True,
-            allow_fixed_collinear_spin_cpu=(
+            allow_fixed_collinear_spin=(
                 pause is None and checkpoint_callback is None and resume_state is None
             ),
         )

@@ -550,10 +550,9 @@ def periodic_scf_forces(
     derivative. Scalar norm-conserving UPF systems with nonlinear core
     correction also include the analytic core-density exchange-correlation
     force on CPU or Metal for spin-unpolarized fixed-occupation production PBE
-    states, and on CPU for fixed-magnetization fixed-occupation collinear
-    spin-PBE states. The exchange-correlation potential is evaluated on the
-    selected MLX device and contracted with the core phase derivative in host
-    float64.
+    states and for fixed-magnetization fixed-occupation collinear spin-PBE
+    states. The exchange-correlation potential is evaluated on the selected MLX
+    device and contracted with the core phase derivative in host float64.
     There is no ionic Pulay term because the fixed-cell plane-wave basis does
     not depend on ion positions. Finite-temperature results use their resolved
     occupations, yielding the stationary electronic free-energy force.
@@ -588,7 +587,7 @@ def periodic_scf_forces(
         require_xc_functional_name=True,
         point_group_symmetry_reduced=result.point_group_symmetry_reduced,
         allow_gpu=True,
-        allow_fixed_collinear_spin_cpu=True,
+        allow_fixed_collinear_spin=True,
     )
     owned = _validated_periodic_force_metadata(system, result)
     spin_nlcc_densities: tuple[mx.array, mx.array] | None = None
@@ -631,7 +630,7 @@ def periodic_scf_forces(
             else 0
         )
         # MLX PBE XC evaluation plus host float64 v_xc staging (spin uses two channels).
-        xc_bytes = (208 if is_spin else 120) * grid_size
+        xc_bytes = (224 if is_spin else 120) * grid_size
         _admission.ensure_workspace(
             max(forces_bytes, xc_bytes, core_bytes, validation_bytes)
             + (12 * grid_size if nlcc_core is None else 0)
@@ -741,10 +740,9 @@ def periodic_scf_forces(
                 if not bool(xc_finite):
                     msg = "periodic NLCC force XC potential is non-finite"
                     raise ValueError(msg)
-                vxc_f64 = 0.5 * (
-                    np.asarray(spin_xc_result.up_potential, dtype=np.float64)
-                    + np.asarray(spin_xc_result.down_potential, dtype=np.float64)
-                )
+                vxc_f64 = np.array(spin_xc_result.up_potential, dtype=np.float64, copy=True)
+                vxc_f64 += np.asarray(spin_xc_result.down_potential, dtype=np.float64)
+                vxc_f64 *= 0.5
                 del spin_xc_result, xc_up, xc_down, half_core
             else:
                 total_density = (density + nlcc_core.core_density_f32).astype(mx.float32)
