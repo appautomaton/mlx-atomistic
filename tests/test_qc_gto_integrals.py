@@ -265,6 +265,7 @@ def test_basis_bundle_coverage_aliases_general_contractions_and_validation():
         "def2-tzvp-jkfit",
         "def2-svp-ri",
         "def2-tzvp-ri",
+        "def2-tzvpd-ri",
     }
 
     # Every basis covers all Z = 1..36 cleanly.
