@@ -218,7 +218,8 @@ def test_charmm_crd_handles_high_resno_glued_coords_overflow_stars_and_ext():
         "3500010000 TIP3 OH2  -10.12345-102.34567  15.67890 1    1      0.00000",
         "*****10001 TIP3 H1  1000.12345   2.50000  -3.25000 1    1      0.00000",
     ]
-    pos, _, _ = _read_charmm_crd_coordinates(std_lines)
+    pos, names, _, _ = _read_charmm_crd_coordinates(std_lines)
+    assert names.tolist() == ["OH2", "H1"]
     assert pos.shape == (2, 3)
     assert np.allclose(pos[0], [-10.12345, -102.34567, 15.6789], atol=1e-4)
     assert np.allclose(pos[1], [1000.12345, 2.5, -3.25], atol=1e-4)
@@ -228,7 +229,8 @@ def test_charmm_crd_handles_high_resno_glued_coords_overflow_stars_and_ext():
         f"{100005:10d}{20005:10d}  {'TIP3':<8s}  {'OH2':<8s}"
         f"{-125.1234567890:20.10f}{250.5:20.10f}{-0.25:20.10f}"
     )
-    ext_pos, _, _ = _read_charmm_crd_coordinates(["* ext", "1 EXT", ext_line])
+    ext_pos, names, _, _ = _read_charmm_crd_coordinates(["* ext", "1 EXT", ext_line])
+    assert names.tolist() == ["OH2"]
     assert np.allclose(ext_pos[0], [-125.1234568, 250.5, -0.25], atol=1e-4)
 
 
@@ -241,7 +243,8 @@ def test_charmm_pdb_filters_altloc_stops_at_endmdl_and_ignores_zero_cryst1():
         "ATOM      1  N   ALA A   1       5.000   5.000   5.000  1.00  0.00           N",
         "ENDMDL",
     ]
-    pos, lengths, matrix = _read_charmm_pdb_coordinates(lines)
+    pos, names, lengths, matrix = _read_charmm_pdb_coordinates(lines)
+    assert names.tolist() == ["N"]
     assert pos.shape == (1, 3)
     assert np.allclose(pos[0], [1.0, 2.0, 3.0])
     assert lengths.size == 0
