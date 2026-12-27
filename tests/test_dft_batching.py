@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -51,6 +52,7 @@ from mlx_atomistic.dft._periodic_orthonormalization import (
 )
 from mlx_atomistic.dft._periodic_scf_engine import (
     _next_scf_eigensolver_tolerance,
+    _PeriodicSCFController,
     _scf_eigensolver_tolerance,
 )
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
@@ -923,6 +925,103 @@ def test_density_batch_one_and_many_have_the_same_ordered_sum():
     cached_work = cached_observer.snapshot()["work_counters"]
     assert cached_work["fft_submissions"] == 0
     assert cached_work["fft_vector_equivalents"] == 0
+
+
+@pytest.mark.parametrize(
+    ("kpoints", "batch_cap", "widths"),
+    [
+        (("gamma",), 8, [1]),
+        (("gamma", "shifted"), 8, [2]),
+        # The padding limit keeps the narrow basis in its own group.
+        (("narrow", "shifted"), 8, [1, 1]),
+        (("gamma", "shifted"), 2, [2]),
+        (("gamma", "shifted", "gamma"), 2, [2, 2]),
+    ],
+    ids=["one", "two", "two-groups", "full", "padded-tail"],
+)
+def test_density_fft_is_no_wider_than_its_states(monkeypatch, kpoints, batch_cap, widths):
+    gamma, shifted = _bases()
+    narrow = PlaneWaveBasis.from_reduced_kpoint(
+        gamma.grid,
+        0.5,
+        (0.0, 0.0, 0.0),
+        reciprocal_grid=gamma.reciprocal_grid,
+        lane_label="batch:density-narrow",
+    )
+    bases = [{"gamma": gamma, "shifted": shifted, "narrow": narrow}[name] for name in kpoints]
+    states = [_state(basis, seed=210 + index) for index, basis in enumerate(bases)]
+    weights = (0.5, 0.3, 0.2)[: len(states)]
+    results = [
+        replace(
+            _kpoint_result(basis, state, reduced_kpoint=(0.0, 0.0, 0.0), weight=weight),
+            occupations=(1.0, 0.25),
+        )
+        for basis, state, weight in zip(bases, states, weights, strict=True)
+    ]
+    grid_size, volume = 8**3, 8.0**3
+    orbital_densities = [
+        np.abs(np.fft.ifftn(np.asarray(state.full_grid_fresh(), np.complex128), axes=(1, 2, 3)))
+        ** 2
+        * grid_size**2
+        / volume
+        for state in states
+    ]
+    expected = sum(
+        weight * (bands[0] + 0.25 * bands[1])
+        for weight, bands in zip(weights, orbital_densities, strict=True)
+    )
+    seen = []
+    inverse_fft = mx.fft.ifftn
+
+    def spy(values, *args, **kwargs):
+        seen.append(values.shape[0])
+        return inverse_fft(values, *args, **kwargs)
+
+    monkeypatch.setattr(mx.fft, "ifftn", spy)
+    policy = _CompactBatchPolicy(batch_cap=batch_cap)
+    observer = RuntimeObserver()
+    density = _density_from_kpoints(results, policy=policy, observer=observer)
+
+    assert seen == widths
+    np.testing.assert_allclose(np.asarray(density), expected, atol=2.0e-6, rtol=0.0)
+
+    needed = observer.snapshot()["memory"]["peak_temporary_bytes"]
+    exact = replace(policy, max_transient_bytes=needed)
+    short = replace(policy, max_transient_bytes=needed - 1)
+    np.testing.assert_array_equal(
+        np.asarray(_density_from_kpoints(results, policy=exact)), np.asarray(density)
+    )
+    with pytest.raises(ValueError, match="transient byte budget"):
+        _density_from_kpoints(results, policy=short)
+    if max(widths) < batch_cap:
+        with pytest.raises(ValueError, match="transient byte budget"):
+            _CompactBatch.from_states(states[-1:], policy=exact, lane_capacity=batch_cap)
+
+    # The SCF chooses its route with the same limit that the density step enforces.
+    for limited, fits in ((exact, True), (short, False)):
+        setup = SimpleNamespace(compact_policy=limited, band_count=2, density_symmetry_plan=None)
+        controller = SimpleNamespace(setup=setup)
+        assert _PeriodicSCFController._separate_density_fits(controller, states) is fits
+
+    captured_observer = RuntimeObserver()
+    captured = _density_from_kpoints(
+        results,
+        occupation=1.0,
+        policy=policy,
+        observer=captured_observer,
+        orbital_densities=[mx.array(bands.sum(axis=0), mx.float32) for bands in orbital_densities],
+    )
+    np.testing.assert_allclose(
+        np.asarray(captured),
+        sum(
+            weight * bands.sum(axis=0)
+            for weight, bands in zip(weights, orbital_densities, strict=True)
+        ),
+        atol=2.0e-6,
+        rtol=0.0,
+    )
+    captured_peak = captured_observer.snapshot()["memory"]["peak_temporary_bytes"]
+    assert captured_peak == (max(widths) + 1) * grid_size * 4
 
 
 def test_pulay_diis_only_moves_the_small_gram_matrix_to_numpy(monkeypatch):

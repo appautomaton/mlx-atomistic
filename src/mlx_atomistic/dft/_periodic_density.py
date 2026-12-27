@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 import numpy as np
@@ -65,6 +65,30 @@ def _compatible_density_groups(
     for index, state in enumerate(states):
         groups[(id(state.layout.reciprocal), state.layout.grid_shape)].append(index)
     return tuple(tuple(indices) for indices in groups.values())
+
+
+def _density_capacity_groups(
+    states: Sequence[_CompactLaneState],
+    policy: _CompactBatchPolicy,
+) -> tuple[tuple[tuple[int, ...], _CompactBatchCapacity], ...]:
+    """Return the density groups in order, each no wider than the states it holds.
+
+    Members are sorted by active count. A group with more states than ``batch_cap``
+    keeps that width for every submission, including its padded tail.
+    """
+
+    groups: list[tuple[tuple[int, ...], _CompactBatchCapacity]] = []
+    for indices in _compatible_density_groups(states):
+        for members, capacity in _stable_compact_capacity_groups(
+            states,
+            indices,
+            lane_capacity=policy.batch_cap,
+            vector_capacity=max(states[index].vector_count for index in indices),
+            max_padding_fraction=policy.max_padding_fraction,
+        ):
+            lanes = min(capacity.lanes, len(members))
+            groups.append((members, replace(capacity, lanes=lanes)))
+    return tuple(groups)
 
 
 @dataclass
@@ -196,8 +220,8 @@ class _PeriodicDensityBuilder:
     def build(self) -> mx.array:
         """Accumulate every compatible state group into one real density."""
 
-        for indices in _compatible_density_groups(self.states):
-            self._accumulate_compatible_group(indices)
+        for indices, capacity in _density_capacity_groups(self.states, self.policy):
+            self._accumulate_capacity_group(indices, capacity)
         if self.symmetry_plan is not None:
             self.density = self.symmetry_plan.finalize_buckets(
                 self.symmetry_buckets
@@ -212,34 +236,26 @@ class _PeriodicDensityBuilder:
                 )
         return mx.real(self.density)
 
-    def _accumulate_compatible_group(self, indices: tuple[int, ...]) -> None:
-        vector_capacity = max(self.states[index].vector_count for index in indices)
-        groups = _stable_compact_capacity_groups(
-            self.states,
-            indices,
-            lane_capacity=self.policy.batch_cap,
-            vector_capacity=vector_capacity,
-            max_padding_fraction=self.policy.max_padding_fraction,
-        )
-        for capacity_indices, capacity in groups:
-            capacity_states = [self.states[index] for index in capacity_indices]
-            plan = _plan_compact_submissions(
-                capacity_states,
-                policy=self.policy,
-                batch_byte_estimator=lambda planned_indices,
+    def _accumulate_capacity_group(
+        self,
+        capacity_indices: tuple[int, ...],
+        capacity: _CompactBatchCapacity,
+    ) -> None:
+        plan = _plan_compact_submissions(
+            [self.states[index] for index in capacity_indices],
+            policy=self.policy,
+            batch_byte_estimator=lambda planned_indices, batch: self._batch_bytes(
+                tuple(capacity_indices[index] for index in planned_indices),
                 batch,
-                capacity_indices=capacity_indices: self._batch_bytes(
-                    tuple(capacity_indices[index] for index in planned_indices),
-                    batch,
-                ),
-                capacity=capacity,
-            )
-            if plan.failures:
-                failed_index = min(plan.failures)
-                raise _detached_failure(plan.failures[failed_index]) from None
-            for submission in plan.submissions:
-                logical_indices = tuple(capacity_indices[index] for index in submission.indices)
-                self._accumulate_submission(logical_indices, capacity)
+            ),
+            capacity=capacity,
+        )
+        if plan.failures:
+            failed_index = min(plan.failures)
+            raise _detached_failure(plan.failures[failed_index]) from None
+        for submission in plan.submissions:
+            logical_indices = tuple(capacity_indices[index] for index in submission.indices)
+            self._accumulate_submission(logical_indices, capacity)
 
     def _batch_bytes(
         self,
