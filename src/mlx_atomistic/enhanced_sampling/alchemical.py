@@ -759,8 +759,10 @@ def assemble_abfe_cycle(
         adjacent overlap diagnostics.
 
     Raises:
-        ValueError: If either leg has fewer than 2 states, ``kbt <= 0``, or any
-            scalar or MBAR input is invalid.
+        ValueError: If either leg has fewer than 2 states, ``kbt <= 0``, any
+            scalar or MBAR input is invalid, or either leg fails MBAR
+            convergence or sampled-overlap identification under the Woodbury
+            null cutoff.
     """
 
     kbt_val = _validate_positive_float(kbt, name="kbt")

@@ -16,6 +16,7 @@ from mlx_atomistic.enhanced_sampling.mbar import (
     PMF2DResult,
     _bin_axis,
     _normalize_statistical_inefficiencies,
+    _require_identified_mbar,
     _validate_mbar_inputs,
     _weights_from_free_energies,
     _woodbury_spectral_factor,
@@ -162,6 +163,7 @@ def _validate_mbar_problem(
     if free_energies.shape != (k_states,):
         msg = f"mbar.free_energies must have shape ({k_states},), got {free_energies.shape}"
         raise ValueError(msg)
+    _require_identified_mbar(mbar, n_sampled=int(np.count_nonzero(counts_k > 0)))
 
     g_k: np.ndarray | None = None
     if statistical_inefficiencies is not None:
@@ -350,19 +352,23 @@ def bin_expectation_2d_from_mbar(
     """Compute MBAR-reweighted 2D bin expectations and Woodbury uncertainties.
 
     For each occupied bin ``m``, evaluates the conditional expectation
-    ``<A>_m = sum_{n in B_m} W_{n,0} A_n / sum_{n in B_m} W_{n,0}`` and its
-    asymptotic 1-sigma uncertainty by projecting the delta-method influence
-    vector ``(A_n - <A>_m) * W_{n,0} / P_m`` through the Woodbury spectral
-    factor with optional ``g_k`` stratified sandwich scaling.
+    ``<A>_m = sum_{n in B_m} w_n A_n / sum_{n in B_m} w_n`` using
+    ``mbar.log_weights`` (for the target distribution configured in
+    `solve_mbar`, zero reduced potential by default or an explicit
+    ``target_u_n``) and computes its asymptotic 1-sigma uncertainty by
+    projecting the delta-method influence vector
+    ``(A_n - <A>_m) * w_n / P_m`` through the Woodbury spectral factor with
+    optional ``g_k`` stratified sandwich scaling.
 
     When ``pmf`` is provided on the same grid, also computes the relative
     entropic contribution ``minus_ts = (F_m - F_ref) - (<A>_m - <A>_ref)``
     anchored at ``pmf.ref_bin`` so that ``minus_ts[ref_bin] == 0.0`` and the
     result is invariant to additive shifts in ``observable``. Its correlated
     1-sigma uncertainty ``minus_ts_uncertainty`` accounts for the exact MBAR
-    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``. Asymptotic
-    Woodbury standard errors assume a connected state overlap graph
-    (verifiable via ``mbar.overlap_eigenvalues[1] < 1.0``).
+    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``. Refuses
+    unconverged solves or disconnected sampled overlap graphs under the shared
+    Woodbury null cutoff. Passing that check cannot prove physical sampling
+    convergence.
 
     Args:
         observable: Per-frame scalar observable ``A_n`` of shape ``(N,)``,
@@ -575,10 +581,13 @@ def basin_free_energy_difference(
 ) -> tuple[float, float]:
     """Compute the free-energy difference between two arbitrary sample masks.
 
-    Evaluates ``Delta F_{A->B} = -kbt * ln(P_B / P_A)`` using MBAR unbiased
-    weights and computes its exact correlated Woodbury 1-sigma standard error.
-    Asymptotic Woodbury standard errors assume a connected state overlap graph
-    (verifiable via ``mbar.overlap_eigenvalues[1] < 1.0``).
+    Evaluates ``Delta F_{A->B} = -kbt * ln(P_B / P_A)`` using
+    ``mbar.log_weights`` (for the target distribution configured in
+    `solve_mbar`, zero reduced potential by default or an explicit
+    ``target_u_n``) and computes its exact correlated Woodbury 1-sigma standard
+    error. Refuses unconverged solves or disconnected sampled overlap graphs
+    under the shared Woodbury null cutoff. Passing that check cannot prove
+    physical sampling convergence.
 
     Args:
         mbar: Converged ``MBARResult`` matching ``u_kn`` and ``n_k``.

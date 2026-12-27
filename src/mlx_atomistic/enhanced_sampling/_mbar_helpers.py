@@ -69,17 +69,29 @@ def _as_real_float64_array(value: object, *, name: str) -> np.ndarray:
     return np.asarray(raw, dtype=np.float64)
 
 
-def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.ndarray]:
-    u = _as_real_float64_array(u_kn, name="u_kn")
-    if u.ndim != 2:
-        msg = f"u_kn must be 2D with shape (K, N), got {u.shape}"
+def _inspect_mbar_inputs(
+    u_kn: object,
+    n_k: object,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Validate shapes, types, and counts without casting ``u_kn`` to float64."""
+
+    if _contains_bool(u_kn):
+        msg = "u_kn must contain non-boolean real numbers"
         raise ValueError(msg)
-    k_states, n_total = u.shape
+    raw_u = np.asarray(u_kn)
+    if (
+        raw_u.dtype == np.bool_
+        or not np.issubdtype(raw_u.dtype, np.number)
+        or np.issubdtype(raw_u.dtype, np.complexfloating)
+    ):
+        msg = "u_kn must contain real numbers"
+        raise ValueError(msg)
+    if raw_u.ndim != 2:
+        msg = f"u_kn must be 2D with shape (K, N), got {raw_u.shape}"
+        raise ValueError(msg)
+    k_states, n_total = int(raw_u.shape[0]), int(raw_u.shape[1])
     if k_states < 1 or n_total < 1:
-        msg = f"u_kn must have K >= 1 and N >= 1, got shape {u.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(u)):
-        msg = "u_kn values must be finite"
+        msg = f"u_kn must have K >= 1 and N >= 1, got shape {raw_u.shape}"
         raise ValueError(msg)
 
     if _contains_bool(n_k):
@@ -99,6 +111,72 @@ def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.nda
     if int(np.sum(counts)) != n_total:
         msg = f"sum(n_k) = {int(np.sum(counts))} must equal u_kn.shape[1] = {n_total}"
         raise ValueError(msg)
+
+    cast_bytes = 0 if raw_u.dtype == np.float64 else 8 * k_states * n_total
+    return raw_u, counts, cast_bytes
+
+
+def _inspect_target_u_n(
+    target_u_n: object,
+    *,
+    n_total: int,
+) -> tuple[np.ndarray, int]:
+    """Validate shape and dtype of ``target_u_n`` without casting to float64."""
+
+    if _contains_bool(target_u_n):
+        msg = "target_u_n must contain non-boolean real numbers"
+        raise ValueError(msg)
+    raw_t = np.asarray(target_u_n)
+    if (
+        raw_t.dtype == np.bool_
+        or not np.issubdtype(raw_t.dtype, np.number)
+        or np.issubdtype(raw_t.dtype, np.complexfloating)
+    ):
+        msg = "target_u_n must contain real numbers"
+        raise ValueError(msg)
+    if raw_t.ndim != 1 or raw_t.shape != (n_total,):
+        msg = f"target_u_n must have shape ({n_total},), got {raw_t.shape}"
+        raise ValueError(msg)
+    cast_bytes = 0 if raw_t.dtype == np.float64 else 8 * n_total
+    return raw_t, cast_bytes
+
+
+def _check_rows_finite(u: np.ndarray) -> None:
+    """Verify finiteness row by row without allocating a K x N boolean mask."""
+
+    for row in range(int(u.shape[0])):
+        if not np.all(np.isfinite(u[row])):
+            msg = "u_kn values must be finite"
+            raise ValueError(msg)
+
+
+def _solve_mbar_workspace_bytes(
+    *,
+    k_states: int,
+    k_sampled: int,
+    n_total: int,
+    max_window_n: int,
+    u_cast_bytes: int,
+    target_cast_bytes: int,
+    heterogeneous_g_k: bool,
+) -> int:
+    """Forecast peak simultaneous scratch bytes for one ``solve_mbar`` call."""
+
+    all_sampled = k_sampled == k_states
+    u_s_bytes = 0 if all_sampled else 8 * k_sampled * n_total
+    solve_stage = u_cast_bytes + u_s_bytes + (0 if k_sampled <= 1 else 8 * k_sampled * n_total)
+    weights_stage = u_cast_bytes + 8 * k_states * n_total
+    w_s_bytes = 0 if all_sampled else 8 * k_sampled * n_total
+    g_k_bytes = 16 * max(k_states - 1, 0) * max_window_n if heterogeneous_g_k else 0
+    cov_stage = 8 * k_states * n_total + 8 * k_sampled * n_total + max(w_s_bytes, g_k_bytes)
+    aux_bytes = target_cast_bytes + 96 * n_total + 64 * k_states * k_states + 65_536
+    return max(solve_stage, weights_stage, cov_stage) + aux_bytes
+
+
+def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.ndarray]:
+    raw_u, counts, _ = _inspect_mbar_inputs(u_kn, n_k)
+    u = raw_u if raw_u.dtype == np.float64 else np.asarray(raw_u, dtype=np.float64)
+    _check_rows_finite(u)
     return u, counts
 
 
@@ -106,11 +184,17 @@ def _mbar_objective_grad_hessian(
     f_free: np.ndarray,
     u_kn: np.ndarray,
     n_k: np.ndarray,
+    *,
+    col_ref: np.ndarray | None = None,
+    work: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Return the MBAR dual objective, gradient, and Hessian on free states.
 
     Assumes all states in ``n_k`` have positive sample counts and fixes the
-    gauge ``f[0] = 0.0``.
+    gauge ``f[0] = 0.0``. When ``col_ref`` is supplied, per-column offsets are
+    cancelled before adding ``log(N_k) + f_k`` so large absolute potentials
+    retain full float64 precision without copying ``u_kn``. When ``work`` is
+    supplied, all ``(K, N)`` intermediates run in place inside ``work``.
     """
 
     k_states, n_total = u_kn.shape
@@ -122,15 +206,78 @@ def _mbar_objective_grad_hessian(
     log_n = np.log(counts_f)
     inv_n = 1.0 / float(n_total)
 
-    log_terms = log_n[:, None] + f_full[:, None] - u_kn
-    log_denom = logsumexp(log_terms, axis=0)
+    shift = log_n + f_full
+    buf = np.empty((k_states, n_total), dtype=np.float64) if work is None else work
+    if col_ref is None:
+        np.subtract(shift[:, None], u_kn, out=buf)
+    else:
+        np.subtract(col_ref[None, :], u_kn, out=buf)
+        buf += shift[:, None]
+
+    # Stable in-place logsumexp and softmax q_{k, n} = N_k * W_{n, k} inside buf.
+    col_max = np.max(buf, axis=0)
+    buf -= col_max[None, :]
+    np.exp(buf, out=buf)
+    col_sum = np.sum(buf, axis=0)
+    log_denom = col_max + np.log(col_sum)
     objective = float(np.sum(log_denom) * inv_n - np.dot(counts_f, f_full) * inv_n)
 
-    # q_{k, n} = N_k * W_{n, k}, row sums over k equal 1.
-    q_kn = np.exp(log_terms - log_denom[None, :])
-    grad_full = np.sum(q_kn, axis=1) * inv_n - counts_f * inv_n
-    hess_full = (np.diag(np.sum(q_kn, axis=1)) - q_kn @ q_kn.T) * inv_n
+    buf /= col_sum[None, :]
+    row_sums = np.sum(buf, axis=1)
+    grad_full = row_sums * inv_n - counts_f * inv_n
+    hess_full = (np.diag(row_sums) - buf @ buf.T) * inv_n
     return objective, grad_full[1:], hess_full[1:, 1:]
+
+
+def _woodbury_null_tol(n_sampled: int, *, eig_tol: float = _EIG_TOL) -> float:
+    """Return the Woodbury pseudoinverse null-mode cutoff for ``n_sampled`` states."""
+
+    return max(float(eig_tol), float(n_sampled) * 1e-10)
+
+
+def _count_woodbury_null_modes(
+    overlap_eigenvalues: object,
+    *,
+    n_sampled: int,
+    eig_tol: float = _EIG_TOL,
+) -> int:
+    """Count sampled-state overlap modes inside the Woodbury null cutoff."""
+
+    eigs = _as_real_float64_array(overlap_eigenvalues, name="mbar.overlap_eigenvalues")
+    if eigs.ndim != 1 or n_sampled < 1 or eigs.size < n_sampled:
+        msg = (
+            f"mbar.overlap_eigenvalues must be 1D with at least {n_sampled} "
+            f"entries, got shape {eigs.shape}"
+        )
+        raise ValueError(msg)
+    if not np.all(np.isfinite(eigs)):
+        msg = "mbar.overlap_eigenvalues must be finite"
+        raise ValueError(msg)
+    null_tol = _woodbury_null_tol(n_sampled, eig_tol=eig_tol)
+    sampled_eigs = np.sort(eigs)[-n_sampled:]
+    return int(np.count_nonzero((1.0 - sampled_eigs) <= null_tol))
+
+
+def _woodbury_spectral_decomposition(
+    w_s: np.ndarray,
+    n_s: np.ndarray,
+    *,
+    eig_tol: float = _EIG_TOL,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(Q, eigvals, V, alpha)`` for the symmetric Woodbury covariance form."""
+
+    sqrt_n = np.sqrt(n_s.astype(np.float64))
+    q_mat = w_s * sqrt_n[None, :]
+    s_mat = q_mat.T @ q_mat
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    eigvals, eigvecs = np.linalg.eigh(s_mat)
+    null_tol = _woodbury_null_tol(int(n_s.shape[0]), eig_tol=eig_tol)
+    alpha = np.zeros_like(eigvals)
+    near_one = (1.0 - eigvals) <= null_tol
+    positive = (eigvals > eig_tol) & (~near_one)
+    alpha[near_one] = -1.0 / np.maximum(eigvals[near_one], eig_tol)
+    alpha[positive] = 1.0 / (1.0 - eigvals[positive])
+    return q_mat, eigvals, eigvecs, alpha
 
 
 def _woodbury_spectral_factor(
@@ -141,18 +288,21 @@ def _woodbury_spectral_factor(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(Q, V, alpha)`` for the symmetric Woodbury covariance form."""
 
-    sqrt_n = np.sqrt(n_s.astype(np.float64))
-    q_mat = w_s * sqrt_n[None, :]
-    s_mat = q_mat.T @ q_mat
-    s_mat = 0.5 * (s_mat + s_mat.T)
-    eigvals, eigvecs = np.linalg.eigh(s_mat)
-    null_tol = max(float(eig_tol), float(n_s.shape[0]) * 1e-10)
-    alpha = np.zeros_like(eigvals)
-    near_one = (1.0 - eigvals) <= null_tol
-    positive = (eigvals > eig_tol) & (~near_one)
-    alpha[near_one] = -1.0 / np.maximum(eigvals[near_one], eig_tol)
-    alpha[positive] = 1.0 / (1.0 - eigvals[positive])
+    q_mat, _, eigvecs, alpha = _woodbury_spectral_decomposition(w_s, n_s, eig_tol=eig_tol)
     return q_mat, eigvecs, alpha
+
+
+def _woodbury_mbar_covariance_from_factor(
+    w_all: np.ndarray,
+    q_mat: np.ndarray,
+    eigvecs: np.ndarray,
+    alpha: np.ndarray,
+) -> np.ndarray:
+    """Compute the Shirts & Chodera (2008) Eq. (8) covariance from a spectral factor."""
+
+    z_mat = (w_all.T @ q_mat) @ eigvecs
+    theta = w_all.T @ w_all + (z_mat * alpha[None, :]) @ z_mat.T
+    return 0.5 * (theta + theta.T)
 
 
 def _woodbury_mbar_covariance(
@@ -168,26 +318,63 @@ def _woodbury_mbar_covariance(
     """
 
     q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_s, n_s, eig_tol=eig_tol)
-    z_mat = (w_all.T @ q_mat) @ eigvecs
-    theta = w_all.T @ w_all + (z_mat * alpha[None, :]) @ z_mat.T
-    return 0.5 * (theta + theta.T)
+    return _woodbury_mbar_covariance_from_factor(w_all, q_mat, eigvecs, alpha)
+
+
+def _log_denom_shifted_from_u(
+    u_kn: np.ndarray,
+    f_sampled: np.ndarray,
+    n_k: np.ndarray,
+    col_ref: np.ndarray,
+) -> np.ndarray:
+    """Compute ``logsumexp_k(col_ref - u_s[k] + log(N_k) + f_k)`` in O(N) scratch."""
+
+    n_total = int(u_kn.shape[1])
+    sampled_indices = np.flatnonzero(n_k > 0)
+    shift_s = np.log(n_k[sampled_indices].astype(np.float64)) + f_sampled
+    col_max = np.full(n_total, -np.inf, dtype=np.float64)
+    row_buf = np.empty(n_total, dtype=np.float64)
+    for pos, k in enumerate(sampled_indices.tolist()):
+        np.subtract(col_ref, u_kn[k], out=row_buf)
+        row_buf += float(shift_s[pos])
+        np.maximum(col_max, row_buf, out=col_max)
+    col_sum = np.zeros(n_total, dtype=np.float64)
+    for pos, k in enumerate(sampled_indices.tolist()):
+        np.subtract(col_ref, u_kn[k], out=row_buf)
+        row_buf += float(shift_s[pos])
+        row_buf -= col_max
+        np.exp(row_buf, out=row_buf)
+        col_sum += row_buf
+    return col_max + np.log(col_sum)
 
 
 def _weights_from_free_energies(
     f_all: np.ndarray,
     u_kn: np.ndarray,
     n_k: np.ndarray,
+    *,
+    col_ref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(log_denom, W_nk)`` for all states (sampled and unsampled)."""
+    """Return ``(log_denom_shifted, W_nk)`` for all states with one ``(N, K)`` buffer.
 
+    ``log_denom_shifted = log_denom + col_ref`` cancels per-sample column
+    offsets before adding ``f_all``.
+    """
+
+    k_states, n_total = u_kn.shape
     sampled = n_k > 0
-    log_n_s = np.log(n_k[sampled].astype(np.float64))
-    log_denom = logsumexp(
-        log_n_s[:, None] + f_all[sampled, None] - u_kn[sampled],
-        axis=0,
-    )
-    w_nk = np.exp(f_all[None, :] - u_kn.T - log_denom[:, None])
-    return log_denom, w_nk
+    if col_ref is None:
+        col_ref = np.min(u_kn[sampled], axis=0)
+    log_denom_shifted = _log_denom_shifted_from_u(u_kn, f_all[sampled], n_k, col_ref)
+    w_nk = np.empty((n_total, k_states), dtype=np.float64)
+    row_buf = np.empty(n_total, dtype=np.float64)
+    for k in range(k_states):
+        np.subtract(col_ref, u_kn[k], out=row_buf)
+        row_buf += float(f_all[k])
+        row_buf -= log_denom_shifted
+        np.exp(row_buf, out=row_buf)
+        w_nk[:, k] = row_buf
+    return log_denom_shifted, w_nk
 
 
 def _newton_solve(hess: np.ndarray, rhs: np.ndarray) -> np.ndarray:
@@ -483,6 +670,8 @@ def _scale_mbar_covariance_g_k(
     w_all: np.ndarray,
     counts_k: np.ndarray,
     g_k: np.ndarray,
+    *,
+    spectral_factor: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Scale gauge-projected MBAR covariance by scalar or per-window g_k."""
 
@@ -499,14 +688,16 @@ def _scale_mbar_covariance_g_k(
         np.fill_diagonal(scaled, np.maximum(np.diag(scaled), 0.0))
         return scaled
 
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(
-        w_all[:, sampled_mask],
-        counts_k[sampled_mask],
-    )
-    w_proj = w_all[:, 1:] - w_all[:, 0:1]
-    z_mat = (w_proj.T @ q_mat) @ eigvecs
+    if spectral_factor is None:
+        q_mat, eigvecs, alpha = _woodbury_spectral_factor(
+            w_all[:, sampled_mask],
+            counts_k[sampled_mask],
+        )
+    else:
+        q_mat, eigvecs, alpha = spectral_factor
+    w_t_q = w_all.T @ q_mat
+    z_mat = (w_t_q[1:] - w_t_q[0:1]) @ eigvecs
     coeff = eigvecs @ (alpha[:, None] * z_mat.T)
-    psi = w_proj + q_mat @ coeff
 
     m_free = k_states - 1
     s_1 = np.zeros((m_free, m_free), dtype=np.float64)
@@ -514,9 +705,11 @@ def _scale_mbar_covariance_g_k(
     win_offset = 0
     for k_idx, n_val in enumerate(counts_k.tolist()):
         if n_val > 0:
-            psi_k = psi[win_offset : win_offset + n_val]
-            centered = psi_k - np.mean(psi_k, axis=0, keepdims=True)
-            gram = centered.T @ centered
+            sl = slice(win_offset, win_offset + n_val)
+            psi_k = w_all[sl, 1:] - w_all[sl, 0:1]
+            psi_k += q_mat[sl] @ coeff
+            psi_k -= np.mean(psi_k, axis=0, keepdims=True)
+            gram = psi_k.T @ psi_k
             s_1 += gram
             s_g += float(g_k[k_idx]) * gram
             win_offset += n_val
@@ -584,6 +777,7 @@ def _solve_mbar_sampled(
     max_sc_iter: int,
     max_lbfgs_iter: int,
     max_newton_iter: int,
+    col_ref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, bool, int]:
     """Solve the MBAR dual objective on sampled states with gauge ``f_0 = 0``."""
 
@@ -591,13 +785,16 @@ def _solve_mbar_sampled(
     if k_s == 1:
         return np.zeros(1, dtype=np.float64), 0.0, True, 0
 
+    if col_ref is None:
+        col_ref = np.min(u_s, axis=0)
     log_n_s = np.log(n_s.astype(np.float64))
+    work = np.empty((k_s, int(u_s.shape[1])), dtype=np.float64)
     total_iters = 0
     f_free = np.zeros(k_s - 1, dtype=np.float64)
-    obj, grad, _ = _mbar_objective_grad_hessian(f_free, u_s, n_s)
+    obj, grad, _ = _mbar_objective_grad_hessian(f_free, u_s, n_s, col_ref=col_ref, work=work)
     max_grad = float(np.max(np.abs(grad)))
 
-    # Stage 1: damped self-consistent warm start.
+    # Stage 1: damped self-consistent warm start reusing work in place.
     for _ in range(max(0, int(max_sc_iter))):
         if max_grad < tol:
             break
@@ -605,16 +802,30 @@ def _solve_mbar_sampled(
         f_full = np.empty(k_s, dtype=np.float64)
         f_full[0] = 0.0
         f_full[1:] = f_free
-        log_denom = logsumexp(log_n_s[:, None] + f_full[:, None] - u_s, axis=0)
-        f_sc = -logsumexp(-u_s - log_denom[None, :], axis=1)
+        np.subtract(col_ref[None, :], u_s, out=work)
+        work += (log_n_s + f_full)[:, None]
+        col_max = np.max(work, axis=0)
+        work -= col_max[None, :]
+        np.exp(work, out=work)
+        log_denom_shifted = col_max + np.log(np.sum(work, axis=0))
+        np.subtract(col_ref[None, :], u_s, out=work)
+        work -= log_denom_shifted[None, :]
+        row_max = np.max(work, axis=1)
+        work -= row_max[:, None]
+        np.exp(work, out=work)
+        f_sc = -(row_max + np.log(np.sum(work, axis=1)))
         f_sc -= f_sc[0]
         sc_free = f_sc[1:]
-        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(sc_free, u_s, n_s)
+        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+            sc_free, u_s, n_s, col_ref=col_ref, work=work
+        )
         if np.isfinite(cand_obj) and cand_obj <= obj:
             f_free, obj, grad = sc_free, cand_obj, cand_grad
         else:
             half_free = 0.5 * (f_free + sc_free)
-            half_obj, half_grad, _ = _mbar_objective_grad_hessian(half_free, u_s, n_s)
+            half_obj, half_grad, _ = _mbar_objective_grad_hessian(
+                half_free, u_s, n_s, col_ref=col_ref, work=work
+            )
             if np.isfinite(half_obj) and half_obj <= obj:
                 f_free, obj, grad = half_free, half_obj, half_grad
             else:
@@ -625,7 +836,7 @@ def _solve_mbar_sampled(
     if max_grad >= tol and max_lbfgs_iter > 0:
 
         def _obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
-            value, g, _ = _mbar_objective_grad_hessian(x, u_s, n_s)
+            value, g, _ = _mbar_objective_grad_hessian(x, u_s, n_s, col_ref=col_ref, work=work)
             return value, g
 
         opt = minimize(
@@ -640,7 +851,9 @@ def _solve_mbar_sampled(
             },
         )
         total_iters += int(opt.nit)
-        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(opt.x, u_s, n_s)
+        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+            opt.x, u_s, n_s, col_ref=col_ref, work=work
+        )
         if np.isfinite(cand_obj) and (
             cand_obj <= obj or float(np.max(np.abs(cand_grad))) < max_grad
         ):
@@ -652,7 +865,7 @@ def _solve_mbar_sampled(
         if max_grad < tol:
             break
         total_iters += 1
-        obj, grad, hess = _mbar_objective_grad_hessian(f_free, u_s, n_s)
+        obj, grad, hess = _mbar_objective_grad_hessian(f_free, u_s, n_s, col_ref=col_ref, work=work)
         direction = -_newton_solve(hess, grad)
         directional_deriv = float(np.dot(grad, direction))
         if not np.isfinite(directional_deriv) or directional_deriv >= 0.0:
@@ -663,11 +876,12 @@ def _solve_mbar_sampled(
         accepted = False
         while step >= 1e-10:
             cand_free = f_free + step * direction
-            cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(cand_free, u_s, n_s)
+            cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+                cand_free, u_s, n_s, col_ref=col_ref, work=work
+            )
             cand_max_grad = float(np.max(np.abs(cand_grad)))
             if np.isfinite(cand_obj) and (
-                cand_obj <= obj + 1e-4 * step * directional_deriv
-                or cand_max_grad < 0.9 * max_grad
+                cand_obj <= obj + 1e-4 * step * directional_deriv or cand_max_grad < 0.9 * max_grad
             ):
                 f_free = cand_free
                 obj = cand_obj
