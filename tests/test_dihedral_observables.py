@@ -436,6 +436,50 @@ def test_admission_checked_once_no_top_level_reexport_and_no_solver_imports(monk
     summarize_basin(mask, log_weights=lw)
     assert len(calls) == 4 and calls[-1] > 0
 
+    # Structural bounded-scratch checks (load-invariant, no tracemalloc in CI):
+    # - Unweighted average and periodic_basin_mask scratch stays independent of T (no N*T copy)
+    #   and bounded by chunk size rather than scaling linearly with huge N.
+    # - Weighted summarize_basin scratch is strictly bounded by chunk size (no full-N temporaries).
+    # - Multi-chunk inputs (> 65536 frames) still check admission once and match exact values.
+    n_large = 70_000
+    base_col = np.zeros((n_large, 1), dtype=np.float64)
+    wide_view = np.broadcast_to(base_col, (n_large, 16))
+    calls.clear()
+    avg_1 = average_karplus_coupling(base_col, VOGELI_PARAMS)
+    req_avg_1 = calls[-1]
+    avg_16 = average_karplus_coupling(wide_view, VOGELI_PARAMS)
+    req_avg_16 = calls[-1]
+    assert len(calls) == 2
+    assert avg_16.mean_hz.shape == (16,)
+    assert np.allclose(avg_16.mean_hz, avg_1.mean_hz[0], atol=1e-13)
+    # Only the 1D output grows by 15 * 8 = 120 bytes (zero N*T scratch).
+    assert req_avg_16 - req_avg_1 == 15 * 8
+
+    calls.clear()
+    m1 = periodic_basin_mask(base_col, [(-1.0, 1.0)])
+    req_m1 = calls[-1]
+    m16 = periodic_basin_mask(wide_view, [(-1.0, 1.0)] * 16)
+    req_m16 = calls[-1]
+    assert len(calls) == 2
+    assert req_m16 == req_m1
+    assert np.array_equal(m1, m16)
+
+    large_lw = np.zeros(n_large, dtype=np.float64)
+    calls.clear()
+    s_large = summarize_basin(m1, log_weights=large_lw)
+    req_s_large = calls[-1]
+    assert len(calls) == 1
+    assert s_large == BasinSummary(
+        raw_count=n_large, population=1.0, conditional_kish_neff=float(n_large)
+    )
+    # Weighted summarize_basin stays bounded by _CHUNK_FRAMES even when N > _CHUNK_FRAMES.
+    calls.clear()
+    summarize_basin(
+        np.broadcast_to(m1[:1], (2 * n_large,)),
+        log_weights=np.broadcast_to(large_lw[:1], (2 * n_large,)),
+    )
+    assert len(calls) == 1 and calls[-1] == req_s_large
+
     # Admission refusal propagates MemoryError before allocating.
     def refuse(*, additional_bytes: int = 0) -> None:
         raise MemoryError(f"refused {additional_bytes}")

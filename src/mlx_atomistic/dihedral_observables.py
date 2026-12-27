@@ -54,7 +54,7 @@ def _inspect_real_array(
     *,
     name: str,
     allowed_ndims: tuple[int, ...],
-) -> tuple[np.ndarray, int]:
+) -> np.ndarray:
     if isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a real numeric array")
     if not isinstance(value, np.ndarray) and _sequence_has_bool(value):
@@ -69,52 +69,77 @@ def _inspect_real_array(
         raise ValueError(f"{name} must be {expected}, got shape {raw.shape}")
     if raw.size == 0:
         raise ValueError(f"{name} must be non-empty")
-    cast_bytes = 0 if raw.dtype == np.float64 else 8 * int(raw.size)
-    return raw, cast_bytes
+    return raw
 
 
-def _as_float64_angles(raw: np.ndarray, *, name: str) -> tuple[np.ndarray, bool]:
-    arr = raw if raw.dtype == np.float64 else np.asarray(raw, dtype=np.float64)
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must contain only finite radian values")
-    if arr.ndim == 1:
-        return arr[:, None], True
-    return arr, False
+def _view_2d(raw: np.ndarray) -> tuple[np.ndarray, bool]:
+    if raw.ndim == 1:
+        return raw[:, None], True
+    return raw, False
 
 
-def _inspect_log_weights(
-    log_weights: object,
-    *,
-    n_frames: int,
-) -> tuple[np.ndarray | None, int]:
+def _inspect_log_weights(log_weights: object, *, n_frames: int) -> np.ndarray | None:
     if log_weights is None:
-        return None, 0
-    raw, cast_bytes = _inspect_real_array(log_weights, name="log_weights", allowed_ndims=(1,))
+        return None
+    raw = _inspect_real_array(log_weights, name="log_weights", allowed_ndims=(1,))
     if raw.shape != (n_frames,):
         raise ValueError(f"log_weights must have shape ({n_frames},), got {raw.shape}")
-    return raw, cast_bytes
+    return raw
 
 
-def _validated_log_weights_f64(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    lw = raw if raw.dtype == np.float64 else np.asarray(raw, dtype=np.float64)
-    if np.any(np.isnan(lw)) or np.any(np.isposinf(lw)):
-        raise ValueError("log_weights must not contain NaN or +inf")
-    finite_mask = np.isfinite(lw)
-    if not np.any(finite_mask):
+def _validate_and_find_max_log_weight(
+    raw_lw: np.ndarray,
+    lw_buf: np.ndarray,
+    bool_buf: np.ndarray,
+) -> float:
+    """Validate 1D log weights in bounded chunks and return max finite value."""
+    n_frames = int(raw_lw.shape[0])
+    chunk = int(lw_buf.shape[0])
+    max_finite = -math.inf
+
+    for start in range(0, n_frames, chunk):
+        stop = min(start + chunk, n_frames)
+        n_cur = stop - start
+        v_view = lw_buf[:n_cur]
+        b_view = bool_buf[:n_cur]
+        v_view[:] = raw_lw[start:stop]
+        np.isnan(v_view, out=b_view)
+        if np.any(b_view):
+            raise ValueError("log_weights must not contain NaN or +inf")
+        np.isposinf(v_view, out=b_view)
+        if np.any(b_view):
+            raise ValueError("log_weights must not contain NaN or +inf")
+        np.isfinite(v_view, out=b_view)
+        if np.any(b_view):
+            chunk_max = float(np.max(v_view, where=b_view, initial=-math.inf))
+            if chunk_max > max_finite:
+                max_finite = chunk_max
+
+    if not math.isfinite(max_finite):
         raise ValueError("log_weights must contain at least one finite entry with positive mass")
-    return lw, finite_mask
+    return max_finite
 
 
-def _normalized_weights_and_neff(
-    lw: np.ndarray, finite_mask: np.ndarray
+def _normalize_weights_in_place(
+    raw_lw: np.ndarray,
+    lw_buf: np.ndarray,
+    bool_buf: np.ndarray,
 ) -> tuple[np.ndarray, float]:
-    shift = float(np.max(lw[finite_mask]))
-    weights = np.zeros(lw.shape[0], dtype=np.float64)
-    weights[finite_mask] = np.exp(lw[finite_mask] - shift)
+    """Normalize log weights into one owned float64 buffer and return Kish N_eff."""
+    shift = _validate_and_find_max_log_weight(raw_lw, lw_buf, bool_buf)
+    n_frames = int(raw_lw.shape[0])
+    weights = np.empty(n_frames, dtype=np.float64)
+    chunk = int(lw_buf.shape[0])
+    # Copy in chunks into the owned buffer, then subtract/exp/divide strictly in place.
+    for start in range(0, n_frames, chunk):
+        stop = min(start + chunk, n_frames)
+        weights[start:stop] = raw_lw[start:stop]
+    np.subtract(weights, shift, out=weights)
+    np.exp(weights, out=weights)
     total = float(np.sum(weights))
     if not math.isfinite(total) or total <= 0.0:
         raise ValueError("log_weights normalization overflowed or produced zero mass")
-    weights /= total
+    np.divide(weights, total, out=weights)
     sum_w2 = float(np.dot(weights, weights))
     if not math.isfinite(sum_w2) or sum_w2 <= 0.0:
         raise ValueError("effective sample count overflowed float64")
@@ -190,14 +215,20 @@ def _eval_karplus_chunk(
     params: KarplusParameters,
     cos_view: np.ndarray,
     val_view: np.ndarray,
+    bool_view: np.ndarray,
 ) -> None:
-    np.add(src, params.phase_rad, out=cos_view)
+    cos_view[:] = src
+    np.isfinite(cos_view, out=bool_view)
+    if not np.all(bool_view):
+        raise ValueError("angles_rad must contain only finite radian values")
+    np.add(cos_view, params.phase_rad, out=cos_view)
     np.cos(cos_view, out=cos_view)
     np.multiply(cos_view, params.a_hz, out=val_view)
     np.add(val_view, params.b_hz, out=val_view)
     np.multiply(val_view, cos_view, out=val_view)
     np.add(val_view, params.c_hz, out=val_view)
-    if not np.all(np.isfinite(val_view)):
+    np.isfinite(val_view, out=bool_view)
+    if not np.all(bool_view):
         raise ValueError("Karplus coupling evaluation overflowed float64")
 
 
@@ -303,16 +334,17 @@ def karplus_coupling_hz(
     """
     if not isinstance(parameters, KarplusParameters):
         raise TypeError("parameters must be a KarplusParameters instance")
-    raw, cast_bytes = _inspect_real_array(angles_rad, name="angles_rad", allowed_ndims=(1, 2))
-    n_frames = int(raw.shape[0])
+    raw = _inspect_real_array(angles_rad, name="angles_rad", allowed_ndims=(1, 2))
+    angles_2d, is_1d = _view_2d(raw)
+    n_frames, n_torsions = int(angles_2d.shape[0]), int(angles_2d.shape[1])
     chunk = min(n_frames, _CHUNK_FRAMES)
-    _admission.admit(additional_bytes=cast_bytes + 8 * int(raw.size) + 16 * chunk)
+    # Output array plus 2 float64, 1 bool, and ufunc chunk scratch buffers.
+    _admission.admit(additional_bytes=8 * n_frames * n_torsions + 18 * chunk)
 
-    angles_2d, is_1d = _as_float64_angles(raw, name="angles_rad")
-    n_torsions = int(angles_2d.shape[1])
     out_2d = np.empty((n_frames, n_torsions), dtype=np.float64)
     cos_buf = np.empty(chunk, dtype=np.float64)
     val_buf = np.empty(chunk, dtype=np.float64)
+    bool_buf = np.empty(chunk, dtype=np.bool_)
 
     with np.errstate(over="ignore", invalid="ignore"):
         for col_idx in range(n_torsions):
@@ -321,7 +353,13 @@ def karplus_coupling_hz(
             for start in range(0, n_frames, chunk):
                 stop = min(start + chunk, n_frames)
                 n_cur = stop - start
-                _eval_karplus_chunk(col[start:stop], parameters, cos_buf[:n_cur], val_buf[:n_cur])
+                _eval_karplus_chunk(
+                    col[start:stop],
+                    parameters,
+                    cos_buf[:n_cur],
+                    val_buf[:n_cur],
+                    bool_buf[:n_cur],
+                )
                 dst[start:stop] = val_buf[:n_cur]
 
     result = out_2d[:, 0] if is_1d else out_2d
@@ -340,11 +378,11 @@ def average_karplus_coupling(
     Evaluates the Karplus relation per frame before averaging over the ensemble
     (never evaluating at a mean torsion angle). Accepts uniform samples
     (``log_weights=None``) or explicit 1D log weights (including
-    ``mbar.log_weights`` from a validated MBAR solve), normalized in log space
-    and invariant to a common additive shift, with ``-inf`` representing
-    explicit zero weight. Shared compute admission is checked once before
-    allocating weights or bounded chunk scratch, without copying a float64
-    angle array.
+    ``mbar.log_weights`` from a validated MBAR solve), normalized once in an
+    owned 1D float64 buffer and invariant to a common additive shift, with
+    ``-inf`` representing explicit zero weight. Shared compute admission is
+    checked once before allocating weights or bounded chunk scratch, without
+    copying the angle array.
 
     The returned ``kish_neff`` quantifies weighting dispersion only. Keep time
     correlation (statistical inefficiency), between-replica uncertainty, and
@@ -372,32 +410,27 @@ def average_karplus_coupling(
     """
     if not isinstance(parameters, KarplusParameters):
         raise TypeError("parameters must be a KarplusParameters instance")
-    raw_angles, angles_cast_bytes = _inspect_real_array(
-        angles_rad, name="angles_rad", allowed_ndims=(1, 2)
-    )
-    n_frames = int(raw_angles.shape[0])
-    n_torsions = 1 if raw_angles.ndim == 1 else int(raw_angles.shape[1])
-    raw_lw, lw_cast_bytes = _inspect_log_weights(log_weights, n_frames=n_frames)
+    raw_angles = _inspect_real_array(angles_rad, name="angles_rad", allowed_ndims=(1, 2))
+    angles_2d, _ = _view_2d(raw_angles)
+    n_frames, n_torsions = int(angles_2d.shape[0]), int(angles_2d.shape[1])
+    raw_lw = _inspect_log_weights(log_weights, n_frames=n_frames)
 
     chunk = min(n_frames, _CHUNK_FRAMES)
     weight_bytes = 0 if raw_lw is None else 8 * n_frames
-    _admission.admit(
-        additional_bytes=(
-            angles_cast_bytes + lw_cast_bytes + weight_bytes + 16 * chunk + 8 * n_torsions
-        )
-    )
+    # Owned weights (if any), 2 float64 + 1 bool + ufunc chunk buffers, and 1D means output.
+    _admission.admit(additional_bytes=weight_bytes + 18 * chunk + 8 * n_torsions)
 
-    angles_2d, _ = _as_float64_angles(raw_angles, name="angles_rad")
+    cos_buf = np.empty(chunk, dtype=np.float64)
+    val_buf = np.empty(chunk, dtype=np.float64)
+    bool_buf = np.empty(chunk, dtype=np.bool_)
+
     if raw_lw is None:
         weights: np.ndarray | None = None
         kish_neff = float(n_frames)
     else:
-        lw, finite_mask = _validated_log_weights_f64(raw_lw)
-        weights, kish_neff = _normalized_weights_and_neff(lw, finite_mask)
+        weights, kish_neff = _normalize_weights_in_place(raw_lw, val_buf, bool_buf)
 
     means = np.empty(n_torsions, dtype=np.float64)
-    cos_buf = np.empty(chunk, dtype=np.float64)
-    val_buf = np.empty(chunk, dtype=np.float64)
 
     with np.errstate(over="ignore", invalid="ignore"):
         for col_idx in range(n_torsions):
@@ -406,7 +439,13 @@ def average_karplus_coupling(
             for start in range(0, n_frames, chunk):
                 stop = min(start + chunk, n_frames)
                 n_cur = stop - start
-                _eval_karplus_chunk(col[start:stop], parameters, cos_buf[:n_cur], val_buf[:n_cur])
+                _eval_karplus_chunk(
+                    col[start:stop],
+                    parameters,
+                    cos_buf[:n_cur],
+                    val_buf[:n_cur],
+                    bool_buf[:n_cur],
+                )
                 if weights is None:
                     acc += float(np.sum(val_buf[:n_cur]))
                 else:
@@ -457,19 +496,20 @@ def periodic_basin_mask(
             mismatched in length, or has endpoints equivalent modulo ``2*pi``.
         MemoryError: If shared compute admission refuses the scratch workspace.
     """
-    raw, cast_bytes = _inspect_real_array(angles_rad, name="angles_rad", allowed_ndims=(1, 2))
-    n_frames = int(raw.shape[0])
-    is_1d = raw.ndim == 1
-    n_torsions = 1 if is_1d else int(raw.shape[1])
+    raw = _inspect_real_array(angles_rad, name="angles_rad", allowed_ndims=(1, 2))
+    angles_2d, is_1d = _view_2d(raw)
+    n_frames, n_torsions = int(angles_2d.shape[0]), int(angles_2d.shape[1])
     parsed_bounds = _parse_bounds(bounds_rad, is_1d=is_1d, n_torsions=n_torsions)
 
     chunk = min(n_frames, _CHUNK_FRAMES)
-    _admission.admit(additional_bytes=cast_bytes + n_frames + 32 * chunk)
+    # Output bool mask plus 2 float64, 2 bool, and ufunc chunk scratch buffers.
+    _admission.admit(additional_bytes=n_frames + 19 * chunk)
 
-    angles_2d, _ = _as_float64_angles(raw, name="angles_rad")
     mask = np.ones(n_frames, dtype=np.bool_)
     rel_buf = np.empty(chunk, dtype=np.float64)
     upper_buf = np.empty(chunk, dtype=np.float64)
+    bool_a = np.empty(chunk, dtype=np.bool_)
+    bool_b = np.empty(chunk, dtype=np.bool_)
 
     with np.errstate(over="ignore", invalid="ignore"):
         for col_idx, (low_rad, high_rad, width) in enumerate(parsed_bounds):
@@ -479,15 +519,28 @@ def periodic_basin_mask(
                 n_cur = stop - start
                 r_view = rel_buf[:n_cur]
                 u_view = upper_buf[:n_cur]
-                np.subtract(col[start:stop], low_rad, out=r_view)
-                np.subtract(col[start:stop], high_rad, out=u_view)
-                if not (np.all(np.isfinite(r_view)) and np.all(np.isfinite(u_view))):
+                ba = bool_a[:n_cur]
+                bb = bool_b[:n_cur]
+                r_view[:] = col[start:stop]
+                np.isfinite(r_view, out=ba)
+                if not np.all(ba):
+                    raise ValueError("angles_rad must contain only finite radian values")
+                np.subtract(r_view, high_rad, out=u_view)
+                np.subtract(r_view, low_rad, out=r_view)
+                np.isfinite(r_view, out=ba)
+                np.isfinite(u_view, out=bb)
+                if not (np.all(ba) and np.all(bb)):
                     raise ValueError("periodic angle offset overflowed float64")
                 np.remainder(r_view, _TWO_PI, out=r_view)
                 np.remainder(u_view, _TWO_PI, out=u_view)
-                r_view[r_view >= _TWO_PI] = 0.0
-                u_view[u_view >= _TWO_PI] = 0.0
-                mask[start:stop] &= (r_view < width) & (u_view != 0.0)
+                np.greater_equal(r_view, _TWO_PI, out=ba)
+                np.putmask(r_view, ba, 0.0)
+                np.greater_equal(u_view, _TWO_PI, out=bb)
+                np.putmask(u_view, bb, 0.0)
+                np.less(r_view, width, out=ba)
+                np.not_equal(u_view, 0.0, out=bb)
+                np.bitwise_and(ba, bb, out=ba)
+                mask[start:stop] &= ba
 
     mask.flags.writeable = False
     return mask
@@ -500,11 +553,11 @@ def summarize_basin(
 ) -> BasinSummary:
     """Compute raw count, population, and conditional Kish count for one basin.
 
-    Evaluates conditional weights strictly in log space inside the basin so
-    rare-basin conditional Kish counts remain accurate without underflow. An
-    empty basin (``raw_count == 0``) or a basin whose frames all carry ``-inf``
-    weight returns zero population and zero conditional effective sample count
-    without producing fictitious values.
+    Evaluates conditional weights strictly in log space in bounded chunks so
+    rare-basin conditional Kish counts remain accurate without underflow or
+    full-trajectory temporaries. An empty basin (``raw_count == 0``) or a basin
+    whose frames all carry ``-inf`` weight returns zero population and zero
+    conditional effective sample count without producing fictitious values.
 
     Args:
         mask: Non-empty 1D boolean membership mask of shape ``(n_frames,)``,
@@ -527,7 +580,7 @@ def summarize_basin(
     """
     bool_mask = _validate_bool_mask(mask)
     n_frames = int(bool_mask.shape[0])
-    raw_lw, lw_cast_bytes = _inspect_log_weights(log_weights, n_frames=n_frames)
+    raw_lw = _inspect_log_weights(log_weights, n_frames=n_frames)
     raw_count = int(np.count_nonzero(bool_mask))
 
     if raw_lw is None:
@@ -539,35 +592,82 @@ def summarize_basin(
             conditional_kish_neff=float(raw_count),
         )
 
-    _admission.admit(additional_bytes=lw_cast_bytes + 24 * n_frames + 24 * raw_count)
-    lw, global_finite = _validated_log_weights_f64(raw_lw)
-    if raw_count == 0:
-        return BasinSummary(raw_count=0, population=0.0, conditional_kish_neff=0.0)
+    chunk = min(n_frames, _CHUNK_FRAMES)
+    # Two float64 chunk buffers, two bool chunk buffers, and reduction scratch (zero full-N temps).
+    _admission.admit(additional_bytes=22 * chunk)
 
-    in_lw = lw[bool_mask]
-    in_finite = np.isfinite(in_lw)
-    if not np.any(in_finite):
+    lw_buf = np.empty(chunk, dtype=np.float64)
+    exp_buf = np.empty(chunk, dtype=np.float64)
+    bool_a = np.empty(chunk, dtype=np.bool_)
+    bool_b = np.empty(chunk, dtype=np.bool_)
+
+    global_shift = -math.inf
+    in_shift = -math.inf
+    for start in range(0, n_frames, chunk):
+        stop = min(start + chunk, n_frames)
+        n_cur = stop - start
+        v_view = lw_buf[:n_cur]
+        ba = bool_a[:n_cur]
+        bb = bool_b[:n_cur]
+        v_view[:] = raw_lw[start:stop]
+        np.isnan(v_view, out=ba)
+        if np.any(ba):
+            raise ValueError("log_weights must not contain NaN or +inf")
+        np.isposinf(v_view, out=ba)
+        if np.any(ba):
+            raise ValueError("log_weights must not contain NaN or +inf")
+        np.isfinite(v_view, out=ba)
+        if np.any(ba):
+            c_max = float(np.max(v_view, where=ba, initial=-math.inf))
+            if c_max > global_shift:
+                global_shift = c_max
+            np.bitwise_and(ba, bool_mask[start:stop], out=bb)
+            if np.any(bb):
+                in_max = float(np.max(v_view, where=bb, initial=-math.inf))
+                if in_max > in_shift:
+                    in_shift = in_max
+
+    if not math.isfinite(global_shift):
+        raise ValueError("log_weights must contain at least one finite entry with positive mass")
+    if raw_count == 0 or not math.isfinite(in_shift):
         return BasinSummary(raw_count=raw_count, population=0.0, conditional_kish_neff=0.0)
 
-    global_shift = float(np.max(lw[global_finite]))
-    global_sum = float(np.sum(np.exp(lw[global_finite] - global_shift)))
+    global_sum = 0.0
+    in_sum = 0.0
+    in_sum_sq = 0.0
+    for start in range(0, n_frames, chunk):
+        stop = min(start + chunk, n_frames)
+        n_cur = stop - start
+        v_view = lw_buf[:n_cur]
+        e_view = exp_buf[:n_cur]
+        v_view[:] = raw_lw[start:stop]
+        np.subtract(v_view, global_shift, out=e_view)
+        np.exp(e_view, out=e_view)
+        global_sum += float(np.sum(e_view))
+
+        m_slice = bool_mask[start:stop]
+        if np.any(m_slice):
+            np.subtract(v_view, in_shift, out=e_view)
+            np.exp(e_view, out=e_view)
+            np.logical_not(m_slice, out=bool_a[:n_cur])
+            np.putmask(e_view, bool_a[:n_cur], 0.0)
+            in_sum += float(np.sum(e_view))
+            in_sum_sq += float(np.dot(e_view, e_view))
+
     if not math.isfinite(global_sum) or global_sum <= 0.0:
         raise ValueError("log_weights normalization overflowed or produced zero mass")
-
-    in_shift = float(np.max(in_lw[in_finite]))
-    in_unnorm = np.exp(in_lw[in_finite] - in_shift)
-    in_sum = float(np.sum(in_unnorm))
-    if not math.isfinite(in_sum) or in_sum <= 0.0:
+    if (
+        not math.isfinite(in_sum)
+        or in_sum <= 0.0
+        or not math.isfinite(in_sum_sq)
+        or in_sum_sq <= 0.0
+    ):
         raise ValueError("basin weight normalization overflowed or produced zero mass")
 
     log_pop = (in_shift - global_shift) + (math.log(in_sum) - math.log(global_sum))
     population = min(1.0, max(0.0, math.exp(log_pop)))
-    cond_weights = in_unnorm / in_sum
-    cond_sum_w2 = float(np.dot(cond_weights, cond_weights))
-    if not math.isfinite(cond_sum_w2) or cond_sum_w2 <= 0.0:
-        raise ValueError("conditional effective sample count overflowed float64")
     return BasinSummary(
         raw_count=raw_count,
         population=population,
-        conditional_kish_neff=1.0 / cond_sum_w2,
+        conditional_kish_neff=(in_sum * in_sum) / in_sum_sq,
     )
