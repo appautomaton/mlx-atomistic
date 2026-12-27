@@ -546,6 +546,7 @@ def _periodic_scf_calculation_contract(
             hpsi_precision=scf_config.hpsi_precision,
             point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
             allow_gpu=True,
+            allow_fixed_collinear_spin=True,
         )
     bands = (
         _default_periodic_band_count(system, scf_config)

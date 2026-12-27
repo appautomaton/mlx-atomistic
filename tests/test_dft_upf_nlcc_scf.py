@@ -2706,13 +2706,17 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
                 n_bands=3,
                 config=replace(cfg, hpsi_precision="compensated"),
             )
-        with pytest.raises(ValueError, match="spin-unpolarized"):
+        with pytest.raises(ValueError, match="fixed_magnetization"):
             run_periodic_scf(
                 system,
                 cutoff_hartree=6.0,
                 kpoint_mesh=mesh,
                 n_bands=3,
-                config=cfg,
+                config=replace(
+                    cfg,
+                    spin=PeriodicCollinearSpinConfig(mode="unconstrained", magnetization=None),
+                    smearing=PeriodicFermiDiracSmearing(width_hartree=0.01),
+                ),
                 pause_after_iteration=1,
             )
         with pytest.raises(ValueError, match="spin-unpolarized"):
@@ -2724,15 +2728,6 @@ def test_nlcc_collinear_spin_forces_fd_and_state_validation(
             )
     assert core_calls == 0
 
-    with pytest.raises(ValueError, match="spin-unpolarized"):
-        run_periodic_scf(
-            system,
-            cutoff_hartree=6.0,
-            kpoint_mesh=mesh,
-            n_bands=3,
-            config=cfg,
-            pause_after_iteration=1,
-        )
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
         periodic_scf_calculation_contract(
             system, cutoff_hartree=6.0, kpoint_mesh=mesh, n_bands=3, config=cfg

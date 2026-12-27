@@ -194,16 +194,75 @@ def _validate_resume_metadata(
         raise ValueError(msg)
 
 
+def _has_exact_shape_and_dtype(
+    values: object,
+    *,
+    expected_shape: tuple[int, ...],
+    mlx_dtype: mx.Dtype,
+    numpy_dtype: np.dtype[object] | type[np.floating] | type[np.complexfloating],
+) -> bool:
+    if isinstance(values, mx.array):
+        return tuple(values.shape) == expected_shape and values.dtype == mlx_dtype
+    if isinstance(values, np.ndarray):
+        return tuple(values.shape) == expected_shape and values.dtype == np.dtype(numpy_dtype)
+    return False
+
+
+def _validate_spin_resume_arrays(
+    state: _PeriodicSCFContinuationState,
+    *,
+    grid: RealSpaceGrid,
+) -> tuple[mx.array | np.ndarray, mx.array | np.ndarray]:
+    if state.spin_densities is None or state.magnetization_mixer_state is None:
+        raise ValueError("periodic spin resume payload is incomplete")
+    if (
+        not isinstance(state.spin_densities, (tuple, list))
+        or len(state.spin_densities) != 2
+    ):
+        raise ValueError("periodic spin resume densities must contain two channels")
+    if not _has_exact_shape_and_dtype(
+        state.density,
+        expected_shape=grid.shape,
+        mlx_dtype=mx.float32,
+        numpy_dtype=np.float32,
+    ):
+        raise ValueError("periodic resume density has incompatible shape or dtype")
+    up_raw, down_raw = state.spin_densities
+    if not (
+        _has_exact_shape_and_dtype(
+            up_raw,
+            expected_shape=grid.shape,
+            mlx_dtype=mx.float32,
+            numpy_dtype=np.float32,
+        )
+        and _has_exact_shape_and_dtype(
+            down_raw,
+            expected_shape=grid.shape,
+            mlx_dtype=mx.float32,
+            numpy_dtype=np.float32,
+        )
+    ):
+        raise ValueError("periodic spin resume densities have incompatible shape or dtype")
+    return up_raw, down_raw
+
+
 def _restore_density(
     state: _PeriodicSCFContinuationState,
     *,
     grid: RealSpaceGrid,
     electron_count: float,
 ) -> mx.array:
-    density = mx.array(state.density)
-    if density.shape != grid.shape or density.dtype != mx.float32:
+    if not _has_exact_shape_and_dtype(
+        state.density,
+        expected_shape=grid.shape,
+        mlx_dtype=mx.float32,
+        numpy_dtype=np.float32,
+    ):
         msg = "periodic resume density has incompatible shape or dtype"
         raise ValueError(msg)
+    density = (
+        state.density if isinstance(state.density, mx.array) else mx.array(state.density)
+    )
     density_finite = mx.all(mx.isfinite(density))
     density_minimum = mx.min(density)
     mx.eval(density, density_finite, density_minimum)
@@ -215,27 +274,6 @@ def _restore_density(
         msg = "periodic resume density is non-finite, negative, or misnormalized"
         raise ValueError(msg)
     return _owned_device_copy(density, dtype=mx.float32)
-
-
-def _validated_lane_map(
-    state: _PeriodicSCFContinuationState,
-    ownership: TimeReversalOwnership,
-) -> dict[int, dict[str, object]]:
-    coefficient_map = state.coefficient_map
-    if len(coefficient_map) != len(state.owned_coefficients) or set(coefficient_map) != set(
-        ownership.owned_indices
-    ):
-        msg = "periodic resume owner coefficient inventory is inconsistent"
-        raise ValueError(msg)
-    lane_map = {
-        int(lane["owner_index"]): lane
-        for lane in state.owned_lanes
-        if isinstance(lane, dict) and "owner_index" in lane
-    }
-    if len(lane_map) != len(state.owned_lanes) or set(lane_map) != set(ownership.owned_indices):
-        msg = "periodic resume owner lane inventory is inconsistent"
-        raise ValueError(msg)
-    return lane_map
 
 
 def _expected_lane_identity(
@@ -253,6 +291,80 @@ def _expected_lane_identity(
     }
 
 
+def _validate_owner_lanes(
+    coefficient_map: dict[int, mx.array],
+    raw_coefficients: Sequence[tuple[int, mx.array]],
+    raw_lanes: Sequence[dict[str, object]],
+    *,
+    bases: Sequence[PlaneWaveBasis],
+    ownership: TimeReversalOwnership,
+    band_count: int,
+    down_channel: bool,
+) -> None:
+    if len(coefficient_map) != len(raw_coefficients) or set(coefficient_map) != set(
+        ownership.owned_indices
+    ):
+        msg = (
+            "periodic spin resume down-channel inventory is inconsistent"
+            if down_channel
+            else "periodic resume owner coefficient inventory is inconsistent"
+        )
+        raise ValueError(msg)
+    lane_map = {
+        int(lane["owner_index"]): lane
+        for lane in raw_lanes
+        if isinstance(lane, dict) and "owner_index" in lane
+    }
+    if len(lane_map) != len(raw_lanes) or set(lane_map) != set(ownership.owned_indices):
+        msg = (
+            "periodic spin resume down-channel lanes are inconsistent"
+            if down_channel
+            else "periodic resume owner lane inventory is inconsistent"
+        )
+        raise ValueError(msg)
+    for owner_index in ownership.owned_indices:
+        basis = bases[owner_index]
+        if lane_map[owner_index] != _expected_lane_identity(owner_index, basis, ownership):
+            msg = (
+                "periodic spin resume down-channel lane identity differs"
+                if down_channel
+                else "periodic resume owner lane identity does not match rebuilt bases"
+            )
+            raise ValueError(msg)
+        if not _has_exact_shape_and_dtype(
+            coefficient_map[owner_index],
+            expected_shape=(band_count, basis.active_count),
+            mlx_dtype=mx.complex64,
+            numpy_dtype=np.complex64,
+        ):
+            msg = (
+                "periodic spin resume down coefficients are incompatible"
+                if down_channel
+                else "periodic resume owner coefficients have incompatible shape or dtype"
+            )
+            raise ValueError(msg)
+
+
+def _copy_owner_states(
+    coefficient_map: dict[int, mx.array],
+    *,
+    bases: Sequence[PlaneWaveBasis],
+    ownership: TimeReversalOwnership,
+    error_message: str,
+) -> dict[int, _CompactLaneState]:
+    previous_states: dict[int, _CompactLaneState] = {}
+    finite_checks: list[mx.array] = []
+    for owner_index in ownership.owned_indices:
+        basis = bases[owner_index]
+        copied = _owned_device_copy(coefficient_map[owner_index], dtype=mx.complex64)
+        finite_checks.append(mx.all(mx.isfinite(copied)))
+        previous_states[owner_index] = basis._state_from_compact(copied)
+    mx.eval(*finite_checks)
+    if not all(bool(finite) for finite in finite_checks):
+        raise ValueError(error_message)
+    return previous_states
+
+
 def _restore_owner_states(
     state: _PeriodicSCFContinuationState,
     *,
@@ -261,30 +373,21 @@ def _restore_owner_states(
     band_count: int,
 ) -> dict[int, _CompactLaneState]:
     coefficient_map = state.coefficient_map
-    lane_map = _validated_lane_map(state, ownership)
-    previous_states: dict[int, _CompactLaneState] = {}
-    finite_checks: list[mx.array] = []
-    for owner_index in ownership.owned_indices:
-        basis = bases[owner_index]
-        expected_lane = _expected_lane_identity(owner_index, basis, ownership)
-        if lane_map[owner_index] != expected_lane:
-            msg = "periodic resume owner lane identity does not match rebuilt bases"
-            raise ValueError(msg)
-        values = mx.array(coefficient_map[owner_index])
-        if values.dtype != mx.complex64 or values.shape != (
-            band_count,
-            basis.active_count,
-        ):
-            msg = "periodic resume owner coefficients have incompatible shape or dtype"
-            raise ValueError(msg)
-        copied = _owned_device_copy(values, dtype=mx.complex64)
-        finite_checks.append(mx.all(mx.isfinite(copied)))
-        previous_states[owner_index] = basis._state_from_compact(copied)
-    mx.eval(*finite_checks)
-    if not all(bool(finite) for finite in finite_checks):
-        msg = "periodic resume owner coefficients must be finite"
-        raise ValueError(msg)
-    return previous_states
+    _validate_owner_lanes(
+        coefficient_map,
+        state.owned_coefficients,
+        state.owned_lanes,
+        bases=bases,
+        ownership=ownership,
+        band_count=band_count,
+        down_channel=False,
+    )
+    return _copy_owner_states(
+        coefficient_map,
+        bases=bases,
+        ownership=ownership,
+        error_message="periodic resume owner coefficients must be finite",
+    )
 
 
 def _restore_down_owner_states(
@@ -295,42 +398,21 @@ def _restore_down_owner_states(
     band_count: int,
 ) -> dict[int, _CompactLaneState]:
     coefficient_map = state.down_coefficient_map
-    if len(coefficient_map) != len(state.down_owned_coefficients) or set(
-        coefficient_map
-    ) != set(ownership.owned_indices):
-        raise ValueError("periodic spin resume down-channel inventory is inconsistent")
-    lane_map = {
-        int(lane["owner_index"]): lane
-        for lane in state.down_owned_lanes
-        if isinstance(lane, dict) and "owner_index" in lane
-    }
-    if len(lane_map) != len(state.down_owned_lanes) or set(lane_map) != set(
-        ownership.owned_indices
-    ):
-        raise ValueError("periodic spin resume down-channel lanes are inconsistent")
-    previous_states: dict[int, _CompactLaneState] = {}
-    finite_checks: list[mx.array] = []
-    for owner_index in ownership.owned_indices:
-        basis = bases[owner_index]
-        if lane_map[owner_index] != _expected_lane_identity(
-            owner_index,
-            basis,
-            ownership,
-        ):
-            raise ValueError("periodic spin resume down-channel lane identity differs")
-        values = mx.array(coefficient_map[owner_index])
-        if values.dtype != mx.complex64 or values.shape != (
-            band_count,
-            basis.active_count,
-        ):
-            raise ValueError("periodic spin resume down coefficients are incompatible")
-        copied = _owned_device_copy(values, dtype=mx.complex64)
-        finite_checks.append(mx.all(mx.isfinite(copied)))
-        previous_states[owner_index] = basis._state_from_compact(copied)
-    mx.eval(*finite_checks)
-    if not all(bool(finite) for finite in finite_checks):
-        raise ValueError("periodic spin resume down coefficients must be finite")
-    return previous_states
+    _validate_owner_lanes(
+        coefficient_map,
+        state.down_owned_coefficients,
+        state.down_owned_lanes,
+        bases=bases,
+        ownership=ownership,
+        band_count=band_count,
+        down_channel=True,
+    )
+    return _copy_owner_states(
+        coefficient_map,
+        bases=bases,
+        ownership=ownership,
+        error_message="periodic spin resume down coefficients must be finite",
+    )
 
 
 def _restore_continuation_state(
@@ -350,6 +432,15 @@ def _restore_continuation_state(
     dict[str, float],
 ]:
     _validate_resume_metadata(state, ownership)
+    _validate_owner_lanes(
+        state.coefficient_map,
+        state.owned_coefficients,
+        state.owned_lanes,
+        bases=bases,
+        ownership=ownership,
+        band_count=band_count,
+        down_channel=False,
+    )
     density = _restore_density(state, grid=grid, electron_count=electron_count)
     previous_states = _restore_owner_states(
         state,
@@ -387,6 +478,17 @@ def _restore_spin_continuation_state(
     list[dict[str, float | int | str | None]],
     dict[str, float],
 ]:
+    up_raw, down_raw = _validate_spin_resume_arrays(state, grid=grid)
+    if isinstance(state, _PeriodicSCFContinuationState):
+        _validate_owner_lanes(
+            state.down_coefficient_map,
+            state.down_owned_coefficients,
+            state.down_owned_lanes,
+            bases=down_bases,
+            ownership=ownership,
+            band_count=band_count,
+            down_channel=True,
+        )
     density, up_states, previous_energy, history, energy_terms = (
         _restore_continuation_state(
             state,
@@ -398,14 +500,8 @@ def _restore_spin_continuation_state(
             mixer=mixer,
         )
     )
-    if state.spin_densities is None or state.magnetization_mixer_state is None:
-        raise ValueError("periodic spin resume payload is incomplete")
-    spin_densities = tuple(
-        _owned_device_copy(values, dtype=mx.float32) for values in state.spin_densities
-    )
-    if any(values.shape != grid.shape for values in spin_densities):
-        raise ValueError("periodic spin resume densities have incompatible shapes")
-    up, down = spin_densities
+    up = _owned_device_copy(up_raw, dtype=mx.float32)
+    down = _owned_device_copy(down_raw, dtype=mx.float32)
     finite = (
         mx.all(mx.isfinite(up))
         & mx.all(mx.isfinite(down))

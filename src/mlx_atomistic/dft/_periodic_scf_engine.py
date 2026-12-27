@@ -830,8 +830,37 @@ class _PeriodicSCFController:
             if scf_config.smearing is None:
                 # Direct validation can keep one real density per solved lane.
                 density_fields += channels * len(owned_indices)
-            orbital_bytes = 8 * channels * band_count * sum(active_counts)
+            save_snapshot_fields = 0
             if pause is not None or checkpoint_callback is not None:
+                # Owned boundary copies live simultaneously with active densities
+                # and DIIS history during capture (an upper bound if DIIS restarts).
+                save_snapshot_fields = 1 if spin is None else 3
+                if scf_config.mixer == "diis":
+                    diis_snapshot = (
+                        PulayDIISMixer.history_size
+                        if checkpoint_callback is not None
+                        else min(PulayDIISMixer.history_size, pause.iteration)
+                    )
+                    save_snapshot_fields += 2 * diis_snapshot
+            restore_transient_fields = (
+                min(
+                    PulayDIISMixer.history_size,
+                    len(getattr(resume_state.mixer_state, "residuals", ())),
+                )
+                if resume_state is not None and scf_config.mixer == "diis"
+                else 0
+            )
+            # Restore completes before SCF iterations and boundary capture, so
+            # only the larger of the two non-overlapping extra peaks is live.
+            density_fields += max(save_snapshot_fields, restore_transient_fields)
+            orbital_bytes = 8 * channels * band_count * sum(active_counts)
+            if (
+                pause is not None
+                or checkpoint_callback is not None
+                or resume_state is not None
+            ):
+                # Resumed previous eigenstates overlap with newly solved states,
+                # and boundary capture overlaps active orbitals with owned copies.
                 orbital_bytes *= 2
             workspace_bytes = (
                 4 * density_fields * grid_size + nlcc_build_bytes + orbital_bytes
@@ -1115,9 +1144,7 @@ class _PeriodicSCFController:
             hpsi_precision=config.hpsi_precision,
             point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
             allow_gpu=True,
-            allow_fixed_collinear_spin=(
-                pause is None and checkpoint_callback is None and resume_state is None
-            ),
+            allow_fixed_collinear_spin=True,
         )
         if has_nlcc and (
             checkpoint_callback is not None

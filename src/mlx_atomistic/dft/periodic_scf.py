@@ -98,11 +98,11 @@ def run_periodic_scf(
         system: Periodic GTH or scalar norm-conserving UPF system. Scalar
             norm-conserving UPF inputs with nonlinear core correction are
             supported on CPU or Metal for spin-unpolarized fixed-occupation
-            `ProductionPBEExchangeCorrelation` calculations (including
+            `ProductionPBEExchangeCorrelation` and fixed-magnetization
+            fixed-occupation collinear spin-PBE calculations, including
             same-process pause continuation via ``pause_after_iteration`` and
-            ``continue_from``) and for fixed-magnetization fixed-occupation
-            collinear spin-PBE SCF without pause continuation,
-            point-group-reduced k-point meshes, or durable checkpoints.
+            ``continue_from``, while excluding point-group-reduced k-point
+            meshes and durable checkpoints.
         cutoff_hartree: Kinetic cutoff in Hartree.
         kpoint_mesh: Weighted reduced-coordinate k-point mesh.
         n_bands: Number of computed bands. Fixed occupations default to half
