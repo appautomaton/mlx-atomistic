@@ -1361,8 +1361,9 @@ def project_link_atoms(
     to ``active_indices[0]`` along ``active_bonds`` (or by minimum image when
     ``active_bonds`` is omitted), so periodic wall crossings never tear the
     active region apart. Each link atom is then placed at
-    ``R_q1_unwrapped + g * minimum_image(R_m1 - R_q1, cell)``. Neither step depends
-    on which vectors describe the lattice.
+    ``R_q1_unwrapped + g * minimum_image(R_m1 - R_q1, cell)``. Away from exact image
+    ties the bond vectors are independent of the lattice basis. The whole cluster can
+    move by a lattice translation.
 
     Args:
         positions: Full-system Cartesian coordinates of shape ``(N, 3)``.
