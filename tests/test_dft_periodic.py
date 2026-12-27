@@ -1243,3 +1243,166 @@ def test_batched_gga_and_spin_gga_fft_dispatch_and_reciprocal_cache(monkeypatch)
 
     assert builds == 0
     assert calls == {"fftn": 3, "ifftn": 3}
+
+
+def test_periodic_dft_system_and_ewald_reject_coincident_sites_but_keep_close_valid_pairs(
+    monkeypatch,
+):
+    from mlx_atomistic.dft import (
+        PeriodicDavidsonConfig,
+        PeriodicSCFConfig,
+        PeriodicStressConfig,
+        periodic_analytic_stress,
+        periodic_electrostatics,
+        periodic_scf_forces,
+        run_periodic_scf,
+    )
+    from mlx_atomistic.dft import _periodic_models as models_module
+
+    pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    cube = (6.0, 6.0, 6.0)
+    non_dyadic_cube = (6.2, 6.2, 6.2)
+    skew = _skew_cell_matrix()
+    skew_cell = Cell.triclinic(skew)
+    skew_direct = np.asarray(skew_cell.matrix, dtype=np.float64)
+
+    # Exact duplicate, whole lattice vectors (dyadic and non-dyadic float64),
+    # and triclinic periodic images under both raw float64 and float32 Cell.
+    coincident_cases = (
+        (cube, ((2.3, 3.0, 3.0), (2.3, 3.0, 3.0))),
+        (cube, ((2.3, 3.0, 3.0), (8.3, 3.0, 3.0))),
+        (non_dyadic_cube, ((1.0, 2.0, 3.0), (7.2, 2.0, 3.0))),
+        (
+            skew,
+            (
+                (1.1, 0.8, 0.9),
+                tuple(
+                    np.asarray((1.1, 0.8, 0.9), dtype=np.float64)
+                    + skew[0]
+                    - 2.0 * skew[1]
+                    + skew[2]
+                ),
+            ),
+        ),
+        (
+            skew_cell,
+            (
+                (1.1, 0.8, 0.9),
+                tuple(
+                    np.asarray((1.1, 0.8, 0.9), dtype=np.float64)
+                    + skew_direct[0]
+                    - 2.0 * skew_direct[1]
+                    + skew_direct[2]
+                ),
+            ),
+        ),
+    )
+    for cell_arg, positions in coincident_cases:
+        with pytest.raises(ValueError, match="coincide"):
+            PeriodicDFTSystem(cell_arg, (8, 8, 8), positions, pseudo)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_energy((1.0, 1.0), positions, cell_arg)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_forces((1.0, 1.0), positions, cell_arg)
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_forces(
+                (1.0, 1.0), positions, cell_arg, method="finite_difference"
+            )
+        with pytest.raises(ValueError, match="coincide"):
+            periodic_ewald_stress((1.0, 1.0), positions, cell_arg)
+
+    for frac_cell in (skew, skew_cell, non_dyadic_cube):
+        with pytest.raises(ValueError, match="coincide"):
+            PeriodicDFTSystem.from_fractional(
+                frac_cell,
+                (8, 8, 8),
+                ((0.25, 0.5, 0.5), (1.25, 0.5, -0.5)),
+                pseudo,
+            )
+    with pytest.raises(ValueError, match="coincide"):
+        PeriodicDFTSystem.from_fractional(
+            skew / 1.8897261246257702,
+            (8, 8, 8),
+            ((0.25, 0.5, 0.5), (1.25, 0.5, -0.5)),
+            pseudo,
+            units="angstrom",
+        )
+
+    # Valid short separations and boundary-adjacent positions are preserved.
+    valid_cases = (
+        (cube, ((2.3, 3.0, 3.0), (2.5, 3.0, 3.0))),
+        (cube, ((2.3, 3.0, 3.0), (2.3 + 1.0e-4, 3.0, 3.0))),
+        (cube, ((0.0, 3.0, 3.0), (5.9, 3.0, 3.0))),
+        (cube, ((0.0, 3.0, 3.0), (6.0 - 1.0e-4, 3.0, 3.0))),
+        (non_dyadic_cube, ((0.0, 3.0, 3.0), (6.2 - 1.0e-6, 3.0, 3.0))),
+        (skew, ((0.0, 0.0, 0.0), tuple(0.99 * skew[0]))),
+        (skew_cell, ((0.0, 0.0, 0.0), tuple(0.99 * skew_direct[0]))),
+    )
+    for cell_arg, positions in valid_cases:
+        sys_ok = PeriodicDFTSystem(cell_arg, (8, 8, 8), positions, pseudo)
+        assert sys_ok.ion_count == 2
+        assert not sys_ok.positions.flags.writeable
+        energy = periodic_ewald_energy((1.0, 1.0), positions, cell_arg)
+        assert np.isfinite(energy)
+
+    # Single-ion cells remain valid.
+    single = PeriodicDFTSystem(cube, (8, 8, 8), ((0.0, 0.0, 0.0),), pseudo)
+    assert single.ion_count == 1
+
+    # Coincidence validation runs once at PeriodicDFTSystem construction and adds
+    # zero extra scans inside SCF, forces, or analytic stress on an unchanged system.
+    scan_calls = 0
+    orig_scan = periodic_electrostatics._validate_non_coincident_periodic_sites
+
+    def counted_scan(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(
+        periodic_electrostatics,
+        "_validate_non_coincident_periodic_sites",
+        counted_scan,
+    )
+    monkeypatch.setattr(
+        models_module,
+        "_validate_non_coincident_periodic_sites",
+        counted_scan,
+    )
+    h2 = PeriodicDFTSystem(
+        cube, (8, 8, 8), ((2.3, 3.0, 3.0), (3.7, 3.0, 3.0)), pseudo
+    )
+    assert scan_calls == 1
+    mesh = KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+    cfg = PeriodicSCFConfig(
+        max_iterations=20,
+        min_iterations=2,
+        density_tolerance=1.0e-4,
+        energy_tolerance=1.0e-5,
+        orbital_tolerance=1.0e-4,
+        mixing_beta=0.5,
+        mixer="diis",
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=25, tolerance=5.0e-5, max_subspace_size=16
+        ),
+    )
+    scf = run_periodic_scf(h2, cutoff_hartree=3.0, kpoint_mesh=mesh, n_bands=1, config=cfg)
+    assert scf.converged
+    _ = periodic_scf_forces(h2, scf)
+    _ = periodic_analytic_stress(
+        h2,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=PeriodicStressConfig(mode="isotropic"),
+        scf_config=cfg,
+        base_result=scf,
+    )
+    assert scan_calls == 1

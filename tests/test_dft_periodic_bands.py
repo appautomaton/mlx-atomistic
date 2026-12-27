@@ -436,3 +436,127 @@ def test_unfolding_identity_cell_has_unit_spectral_weight(converged_gamma_scf):
         atol=2e-5,
     )
     assert unfolded.primitive_occupied_band_count == 1
+
+
+def test_periodic_band_structure_enforces_bound_scf_xc_provenance_and_preserves_portable_density():
+    from mlx_atomistic.dft import (
+        LDAExchangeCorrelation,
+        ProductionPBEExchangeCorrelation,
+    )
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (8, 8, 8),
+        ((2.3, 3.0, 3.0), (3.7, 3.0, 3.0)),
+        _hydrogen_gth(),
+    )
+    mesh = KPointMesh([KPoint((0.0, 0.0, 0.0), coordinate_system="reduced")])
+    scf_cfg = PeriodicSCFConfig(
+        max_iterations=25,
+        min_iterations=2,
+        density_tolerance=1e-4,
+        energy_tolerance=1e-5,
+        orbital_tolerance=1e-4,
+        mixing_beta=0.5,
+        mixer="diis",
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=30,
+            tolerance=2e-5,
+            max_subspace_size=20,
+        ),
+    )
+    lda = LDAExchangeCorrelation()
+    pbe = ProductionPBEExchangeCorrelation()
+    scf_lda = run_periodic_scf(
+        system,
+        cutoff_hartree=3.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=scf_cfg,
+        xc_functional=lda,
+    )
+    assert scf_lda.converged
+    assert scf_lda._xc_functional_name == lda.name
+    path = BandPath([KPoint((0.0, 0.0, 0.0), label="Γ", coordinate_system="reduced")])
+
+    # Omitting xc_functional (default PBE) on a bound LDA SCF must fail loudly.
+    with pytest.raises(ValueError, match="does not match"):
+        run_periodic_band_structure(system, scf_lda, path, n_bands=2, config=_solver_config())
+    # Explicit mismatched functional on a bound SCF result is also refused.
+    with pytest.raises(ValueError, match="does not match"):
+        run_periodic_band_structure(
+            system,
+            scf_lda,
+            path,
+            n_bands=2,
+            config=_solver_config(),
+            xc_functional=pbe,
+        )
+    # Stripped provenance cannot be treated as verified SCF provenance.
+    with pytest.raises(ValueError, match="verified XC functional provenance"):
+        run_periodic_band_structure(
+            system,
+            replace(scf_lda, _xc_functional_name=None),
+            path,
+            n_bands=2,
+            config=_solver_config(),
+        )
+
+    # Matching explicit LDA succeeds and agrees with the converged SCF eigenvalue.
+    bands_lda = run_periodic_band_structure(
+        system,
+        scf_lda,
+        path,
+        n_bands=2,
+        config=_solver_config(),
+        xc_functional=lda,
+    )
+    assert float(bands_lda.eigenvalues[0, 0]) == pytest.approx(
+        float(scf_lda.kpoints[0].eigen.eigenvalues[0]),
+        abs=5e-4,
+    )
+
+    # Unbound PeriodicFrozenDensity preserves explicit cross-functional comparisons
+    # and the documented PBE default without rerunning SCF.
+    portable = PeriodicFrozenDensity(
+        density=scf_lda.density,
+        cutoff_hartree=3.0,
+        electron_count=2.0,
+        system_fingerprint=system.fingerprint,
+    )
+    bands_portable_default = run_periodic_band_structure(
+        system,
+        portable,
+        path,
+        n_bands=2,
+        config=_solver_config(),
+    )
+    bands_portable_pbe = run_periodic_band_structure(
+        system,
+        portable,
+        path,
+        n_bands=2,
+        config=_solver_config(),
+        xc_functional=pbe,
+    )
+    bands_portable_lda = run_periodic_band_structure(
+        system,
+        portable,
+        path,
+        n_bands=2,
+        config=_solver_config(),
+        xc_functional=lda,
+    )
+    np.testing.assert_allclose(
+        np.asarray(bands_portable_default.eigenvalues),
+        np.asarray(bands_portable_pbe.eigenvalues),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(bands_portable_lda.eigenvalues),
+        np.asarray(bands_lda.eigenvalues),
+        atol=1e-6,
+    )
+    assert abs(
+        float(bands_portable_default.eigenvalues[0, 0]) - float(bands_lda.eigenvalues[0, 0])
+    ) > 1e-3
