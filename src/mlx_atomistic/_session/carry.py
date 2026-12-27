@@ -36,6 +36,7 @@ from mlx_atomistic.md import (
     _barostat_metadata,
     _cell_bound_force_terms,
     _cell_volume_float64,
+    _continuous_molecule_positions,
     _local_prng_key,
     _NPTHotSegmentCarry,
     _NVTSegmentCarry,
@@ -1373,6 +1374,13 @@ class NPTHotCarry:
             )
             raise ValueError(msg)
 
+        pos_mx = _continuous_molecule_positions(
+            pos_mx,
+            cell=cell,
+            force_terms=terms,
+            constraints=constraints,
+            topology=barostat_topology,
+        )
         barostat_rng = np.random.default_rng(active_barostat.seed)
         current_volume = _cell_volume_float64(cell)
         (
@@ -1558,6 +1566,17 @@ class NPTHotCarry:
         ):
             msg = "molecule_ids do not match checkpoint molecule_ids"
             raise ValueError(msg)
+        # Checkpoints written before NPT rejoined molecules can hold split ones.
+        state = replace(
+            state,
+            positions=_continuous_molecule_positions(
+                state.positions,
+                cell=cell,
+                force_terms=terms,
+                constraints=constraints,
+                topology=barostat_topology,
+            ),
+        )
         if isinstance(active_barostat, CRescaleBarostat) and (
             barostat_topology.constraint_projection_required
         ):
@@ -1759,7 +1778,15 @@ class NPTHotCarry:
     ) -> None:
         """Update coordinates or velocities and invalidate cached boundary forces."""
 
-        new_pos = self.state.positions if positions is None else as_mx_array(positions)
+        new_pos = self.state.positions
+        if positions is not None:
+            new_pos = _continuous_molecule_positions(
+                as_mx_array(positions),
+                cell=self.cell,
+                force_terms=self.force_terms,
+                constraints=self.constraints,
+                topology=self.segment_carry.barostat_topology,
+            )
         new_vel = self.state.velocities if velocities is None else as_mx_array(velocities)
         self.state = SimulationState(
             positions=new_pos,

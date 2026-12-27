@@ -130,6 +130,15 @@ molecule moves as a unit during a volume proposal. The
 [production artifact checks](./production-md.md#production-artifact-contract)
 apply separately.
 
+CHARMM and GROMACS coordinates must list atoms in topology order. The importer
+compares atom names and refuses a file whose order differs. Another naming
+convention, such as `HN` and `H`, is accepted with a warning, and the topology
+name is kept. Two residues with identical atom names cannot be told apart this
+way, so check their order in the source files.
+
+A CHARMM improper is supported in its harmonic form, with multiplicity 0. The
+import fails when the topology uses an improper with another multiplicity.
+
 Catch `mlx_atomistic.prep.TopologyImportError` for import failures. Use
 `category` and `codes` to distinguish missing files, malformed records and
 unsupported terms. The exception carries `path`, `line_number` and `section`

@@ -500,7 +500,7 @@ def import_charmm_psf(
     parameter_paths = list(normalize_path_sequence(params))
     topology = _read_charmm_psf(psf_path)
     parameters = _read_charmm_parameters(parameter_paths)
-    positions, cell_lengths, cell_matrix = _read_charmm_coordinates(coords_path)
+    positions, coordinate_names, cell_lengths, cell_matrix = _read_charmm_coordinates(coords_path)
     if box_path is not None:
         cell_lengths, cell_matrix = _read_charmm_xsc_box(Path(box_path))
 
@@ -545,6 +545,27 @@ def import_charmm_psf(
         raise TopologyImportError(msg)
 
     bonds, bond_k, bond_length = _charmm_bond_arrays(topology.bonds, atom_type_keys, parameters)
+    renamed_atom_count, name_conflict = _coordinate_name_conflict(
+        coordinate_names,
+        atom_names=atom_names,
+        atom_types=atom_types,
+        symbols=symbols,
+        masses=masses,
+        charges=charges,
+        residue_names=residue_names,
+        residue_ids=residue_ids,
+        chain_ids=chain_ids,
+        bonds=bonds,
+    )
+    if name_conflict is not None:
+        raise TopologyImportError(
+            code="charmm_coordinate_atom_order_mismatch",
+            category="malformed_input",
+            path=coords_path,
+            label="CHARMM coordinate file",
+            detail=name_conflict,
+            legacy_blocker="unsupported_terms:charmm_malformed_coordinates",
+        )
     angles, angle_k, angle_theta, urey_terms, urey_k, urey_distance = _charmm_angle_arrays(
         topology.angles,
         atom_type_keys,
@@ -708,6 +729,7 @@ def import_charmm_psf(
         warnings=[
             "Imported with the native CHARMM parser. MLX generates trajectories; "
             "this importer does not run an external MD engine.",
+            *_coordinate_name_warnings(renamed_atom_count),
         ],
     )
     prepared = PreparedSystem(
@@ -1016,6 +1038,19 @@ def _charmm_improper_arrays(
                 blocker="unsupported_terms:charmm_missing_improper_parameter",
                 reversible=True,
             )
+            if parameter.periodicity != 0.0:
+                raise TopologyImportError(
+                    code="charmm_unsupported_improper_multiplicity",
+                    category="unsupported_term",
+                    section="IMPROPER",
+                    label="CHARMM parameter file",
+                    detail=(
+                        f"improper {'-'.join(query)} uses multiplicity "
+                        f"{parameter.periodicity:g}. Only the harmonic form with "
+                        "multiplicity 0 is supported"
+                    ),
+                    legacy_blocker="unsupported_terms:charmm_unsupported_improper_multiplicity",
+                )
             lookup_cache[query] = parameter
         rows.append((int(i), int(j), int(k), int(m)))
         k_values.append(parameter.k)
@@ -1530,6 +1565,122 @@ def _infer_symbol(
         if character.isalpha():
             return character.upper()
     return "C"
+
+
+def _coordinate_name_conflict(
+    coordinate_names: np.ndarray,
+    *,
+    atom_names: Sequence[str] | np.ndarray,
+    atom_types: Sequence[str] | np.ndarray,
+    symbols: np.ndarray,
+    masses: np.ndarray,
+    charges: np.ndarray,
+    residue_names: Sequence[str] | np.ndarray,
+    residue_ids: Sequence[int] | np.ndarray,
+    chain_ids: Sequence[str] | np.ndarray,
+    bonds: np.ndarray,
+) -> tuple[int, str | None]:
+    """Compare coordinate-file atom names with the topology, atom by atom.
+
+    The string width of ``coordinate_names`` is the width of the name column, so
+    a longer topology name matches its truncated form. Naming conventions differ
+    between programs, so a different name alone is accepted. The order is wrong
+    when a name denotes another element, or when names of one residue trade
+    places between atoms that are not interchangeable.
+
+    Returns:
+        The number of atoms named differently, and a description of the first
+        conflict or ``None``.
+    """
+
+    given = np.char.upper(np.char.strip(coordinate_names))
+    names = np.char.upper(np.char.strip(np.asarray(atom_names, dtype=str)))
+    renamed = np.flatnonzero(
+        (given != "") & (given != names) & (given != names.astype(coordinate_names.dtype))
+    )
+    if renamed.size == 0:
+        return 0, None
+
+    def describe(atom: int, reason: str) -> str:
+        return (
+            f"atom {atom + 1} is {coordinate_names[atom]} in the coordinate file and "
+            f"{atom_names[atom]} in topology residue {residue_names[atom]} "
+            f"{residue_ids[atom]}. {reason}, so the two files list atoms in a different order"
+        )
+
+    for atom in renamed.tolist():
+        symbol = str(symbols[atom])
+        if not _name_allows_element(str(given[atom]), symbol, mass=float(masses[atom])):
+            return int(renamed.size), describe(atom, f"The name does not denote {symbol}")
+
+    residue_keys = tuple(np.asarray(values) for values in (chain_ids, residue_ids, residue_names))
+    starts = np.zeros(names.size, dtype=bool)
+    for values in residue_keys:
+        starts[1:] |= values[1:] != values[:-1]
+    residues = np.cumsum(starts)
+    named_atoms: dict[tuple[int, str], int] = {}
+    ambiguous: set[tuple[int, str]] = set()
+    for atom in np.flatnonzero(np.isin(residues, residues[renamed])).tolist():
+        key = (int(residues[atom]), str(names[atom]))
+        if key in named_atoms:
+            ambiguous.add(key)
+        named_atoms[key] = atom
+    traded = {
+        atom: named_atoms[key]
+        for atom in renamed.tolist()
+        if (key := (int(residues[atom]), str(given[atom]))) in named_atoms and key not in ambiguous
+    }
+    # Keep only closed exchanges. An open chain such as HB1, HB2 against HB2, HB3
+    # is a different numbering convention.
+    while True:
+        targets = set(traded.values())
+        closed = {
+            atom: target
+            for atom, target in traded.items()
+            if atom in targets and target in traded
+        }
+        if len(closed) == len(traded):
+            break
+        traded = closed
+
+    source = np.arange(names.size)
+    source[list(traded)] = list(traded.values())
+    types = np.asarray(atom_types, dtype=str)
+    unequal = (types != types[source]) | (charges != charges[source]) | (masses != masses[source])
+    pairs = np.asarray(bonds, dtype=np.int64).reshape((-1, 2))
+    encode = np.asarray([names.size, 1], dtype=np.int64)
+    moved = pairs[np.any(source[pairs] != pairs, axis=1)]
+    broken = ~np.isin(
+        np.sort(source[moved], axis=1) @ encode,
+        np.sort(pairs, axis=1) @ encode,
+    )
+    unequal[moved[broken].reshape(-1)] = True
+    conflicts = np.flatnonzero(unequal & (source != np.arange(names.size)))
+    if conflicts.size == 0:
+        return int(renamed.size), None
+    return int(renamed.size), describe(
+        int(conflicts[0]), "The name belongs to another atom of that residue"
+    )
+
+
+def _coordinate_name_warnings(renamed_atom_count: int) -> list[str]:
+    if renamed_atom_count == 0:
+        return []
+    return [
+        f"The coordinate file names {renamed_atom_count} atoms differently from the topology. "
+        "Topology names are used."
+    ]
+
+
+def _name_allows_element(name: str, symbol: str, *, mass: float) -> bool:
+    letters = "".join(filter(str.isalpha, name)).title()
+    if not letters:
+        return True
+    named = _infer_symbol(name, mass=mass)
+    if named not in _ELEMENT_SYMBOLS:
+        # Names such as MG or ZN whose first letter alone is not an element.
+        return len(symbol) < 2 or letters not in _ELEMENT_SYMBOLS or letters == symbol
+    return named == symbol
 
 
 def _amber_atom_count(topology: AmberPrmtop) -> int:

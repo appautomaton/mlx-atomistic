@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes
+from mlx_atomistic.dft._compact import _validate_kpoints_cutoff_grid_coverage
 from mlx_atomistic.dft._periodic_artifact_contracts import _config_payload
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
@@ -470,7 +471,10 @@ def run_cutoff_convergence_ladder(
     Evaluates `run_periodic_scf` and `periodic_scf_forces` at each unique
     cutoff in ascending order, then compares every cutoff below
     ``max(cutoffs_hartree)`` against the highest-cutoff reference through
-    `compare_periodic_convergence`.
+    `compare_periodic_convergence`. Every requested cutoff must fit its full
+    plane-wave wavefunction sphere on ``system.grid`` for all mesh k-points
+    without clipping, while leaving density-grid resolution explicit to the
+    caller.
 
     Args:
         system: Periodic DFT system with GTH or UPF pseudopotentials.
@@ -516,6 +520,16 @@ def run_cutoff_convergence_ladder(
         raise ValueError(msg)
     cutoffs = _validated_cutoffs(cutoffs_hartree)
     resolved_criteria = _validated_ladder_criteria(criteria)
+    if any(point.coordinate_system != "reduced" for point in kpoint_mesh.points):
+        msg = "periodic cutoff convergence requires reduced-coordinate k-points"
+        raise ValueError(msg)
+    for cutoff in cutoffs:
+        _validate_kpoints_cutoff_grid_coverage(
+            system.grid,
+            cutoff,
+            kpoint_mesh.points,
+            context="periodic cutoff convergence",
+        )
 
     source_fp = system.fingerprint
     runtime_fp = _ladder_runtime_fingerprint()

@@ -471,6 +471,16 @@ of its geometric center. Omitting these IDs in a direct `simulate_npt()`
 call treats every atom as its own molecule, which also changes the
 acceptance probability.
 
+The geometric center needs coordinates that do not break a molecule at a cell
+face. An earlier stage can leave such breaks because NVT and minimization wrap
+each atom. NPT therefore rejoins split molecules along their bonds and
+constraints once at the start, and molecules wider than half the cell stay
+intact. It stops with an error when a split molecule has parts that no bond or
+constraint connects, or when a molecule is bonded to its own periodic image.
+Later NPT coordinates stay continuous and can extend outside the cell. Bonds
+that only a machine-learned potential describes are not visible to this step,
+so supply continuous coordinates for such molecules.
+
 Each proposal uses the energy difference, pressure work, molecular volume
 factor and proposal probabilities. Acceptance installs the new cell,
 coordinates, forces, PME plans and neighbor state together. Rejection keeps
