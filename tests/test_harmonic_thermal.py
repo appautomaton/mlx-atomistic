@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic import harmonic_thermal
-from mlx_atomistic.harmonic_thermal import compute_harmonic_thermal
+from mlx_atomistic.harmonic_thermal import compute_harmonic_thermal, compute_quasi_rrho_entropy
 
 _GAS = 0.00831446261815324
 _QUANTUM = 0.011962656563869701
@@ -162,3 +162,98 @@ def test_other_invalid_inputs_are_refused():
     for modes, weights in (([100.0, 100.0], [1e308, 1e308]), ([5e-324], None)):
         with pytest.raises(ValueError, match="range of float64"):
             compute_harmonic_thermal(modes, 298.15, weights=weights)
+
+
+def _rotor_and_harmonic(wavenumber: float, temperature: float, inertia: float):
+    """Return both entropies of one mode in units of the gas constant from SI values."""
+
+    planck, boltzmann = 6.62607015e-34, 1.380649e-23
+    frequency = 100.0 * 299792458.0 * wavenumber
+    own = planck / (8.0 * math.pi**2 * frequency)
+    reduced = own * inertia / (own + inertia)
+    rotor = 0.5 * (1.0 + math.log(8.0 * math.pi**3 * reduced * boltzmann * temperature / planck**2))
+    x = planck * frequency / (boltzmann * temperature)
+    return rotor, x / math.expm1(x) - math.log(-math.expm1(-x))
+
+
+@pytest.mark.parametrize(("crossover", "inertia"), [(100.0, None), (50.0, 3e-46)])
+def test_quasi_rrho_entropy_matches_a_sum_over_modes(monkeypatch, crossover, inertia):
+    modes, temperature = [14.7, 42.8, 95.0, 420.0, 3100.0], 298.15
+    settings = {} if inertia is None else {"limiting_inertia_kg_m2": inertia}
+    limit = 1e-44 if inertia is None else inertia
+    harmonic = interpolated = 0.0
+    for mode in modes:
+        rotor, oscillator = _rotor_and_harmonic(mode, temperature, limit)
+        fraction = 1.0 / (1.0 + (crossover / mode) ** 4)
+        harmonic += _GAS * oscillator
+        interpolated += _GAS * (fraction * oscillator + (1.0 - fraction) * rotor)
+    result = compute_quasi_rrho_entropy(modes, temperature, crossover_cm1=crossover, **settings)
+    assert astuple(result)[:3] == (temperature, crossover, limit)
+    assert result.harmonic_entropy_kj_mol_k == pytest.approx(harmonic, rel=1e-13)
+    assert result.interpolated_entropy_kj_mol_k == pytest.approx(interpolated, rel=1e-13)
+    # Soft modes lose entropy, which raises the free energy.
+    assert result.free_energy_correction_kj_mol > 0.5
+    assert result.free_energy_correction_kj_mol == pytest.approx(
+        -temperature * (interpolated - harmonic), rel=1e-12
+    )
+    thermal = compute_harmonic_thermal(modes, temperature)
+    assert result.harmonic_entropy_kj_mol_k == thermal.entropy_kj_mol_k
+    # An array gives the same result, and so do blocks of two modes.
+    monkeypatch.setattr(harmonic_thermal, "_BLOCK", 2)
+    blocks = compute_quasi_rrho_entropy(
+        np.array(modes), temperature, crossover_cm1=crossover, **settings
+    )
+    np.testing.assert_allclose(astuple(blocks), astuple(result), rtol=1e-13)
+
+
+def test_quasi_rrho_entropy_at_the_crossover_and_in_both_limits():
+    def entropy(mode, **settings):
+        return compute_quasi_rrho_entropy([mode], 300.0, crossover_cm1=80.0, **settings)
+
+    rotor, oscillator = _rotor_and_harmonic(80.0, 300.0, 1e-44)
+    middle = entropy(80.0).interpolated_entropy_kj_mol_k
+    assert middle == pytest.approx(0.5 * _GAS * (rotor + oscillator), rel=1e-14)
+
+    # A soft mode becomes a rotor with the limiting inertia, whose entropy is finite.
+    for inertia in (1e-44, 2e-45):
+        soft = entropy(1e-9, limiting_inertia_kg_m2=inertia)
+        rotor = 0.5 * (
+            1.0 + math.log(8.0 * math.pi**3 * inertia * 1.380649e-23 * 300.0 / 6.62607015e-34**2)
+        )
+        assert soft.interpolated_entropy_kj_mol_k == pytest.approx(_GAS * rotor, rel=1e-7)
+        assert soft.harmonic_entropy_kj_mol_k > 4.0 * soft.interpolated_entropy_kj_mol_k
+
+    # A stiff mode keeps a correction that is far below the rounding of its entropy.
+    rotor, oscillator = _rotor_and_harmonic(8.0e4, 3.0e5, 1e-44)
+    stiff = compute_quasi_rrho_entropy([8.0e4], 3.0e5, crossover_cm1=1.0)
+    share = 8.0e4**-4
+    assert stiff.interpolated_entropy_kj_mol_k == stiff.harmonic_entropy_kj_mol_k
+    assert stiff.free_energy_correction_kj_mol == pytest.approx(
+        -_GAS * 3.0e5 * share * (rotor - oscillator), rel=1e-12, abs=0.0
+    )
+    assert entropy(1e100).free_energy_correction_kj_mol == 0.0
+
+
+def test_quasi_rrho_entropy_refuses_invalid_inputs():
+    def run(modes=(40.0, 300.0), temperature=298.15, crossover=100.0, inertia=1e-44):
+        return compute_quasi_rrho_entropy(
+            modes, temperature, crossover_cm1=crossover, limiting_inertia_kg_m2=inertia
+        )
+
+    for value in (-35.0, 0.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="wavenumbers_cm1 .* value 1"):
+            run([40.0, value])
+        for name in ("temperature", "crossover", "inertia"):
+            with pytest.raises(ValueError, match=f"{name}.* must be finite and positive"):
+                run(**{name: value})
+    for value in (True, "100", None, 1.0 + 0j):
+        with pytest.raises(TypeError, match="wavenumbers_cm1 must contain real numbers"):
+            run([40.0, value])
+        for name in ("temperature", "crossover", "inertia"):
+            with pytest.raises(TypeError, match=f"{name}.* must be a real number"):
+                run(**{name: value})
+    with pytest.raises(ValueError, match="one-dimensional"):
+        run([])
+    for options in ({"temperature": 1e308}, {"modes": [5e-324]}):
+        with pytest.raises(ValueError, match="range of float64"):
+            run(**options)
