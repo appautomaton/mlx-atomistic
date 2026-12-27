@@ -11,10 +11,16 @@ import mlx.core as mx
 import numpy as np
 from scipy.special import erf, erfc
 
+from mlx_atomistic import _admission
 from mlx_atomistic.enhanced_sampling._alchemical_kernels import (
     _openmm_dispersion_coefficient_from_arrays,
 )
 from mlx_atomistic.enhanced_sampling._restraints_helpers import (
+    _batch_shape,
+    _cast_bytes,
+    _cell_batch_bytes,
+    _check_positions_shape,
+    _image_search_bytes,
     _minimum_image_fp64,
     _normalize_cells_batch_fp64,
     _normalize_positions_batch_fp64,
@@ -262,6 +268,8 @@ class _AlchemicalUKNTablesFP64:
     disp_c_ll: float
     le_corr_pairs_by_env: dict[int, list[int]]
     le_14_lj_by_env: dict[int, list[int]]
+    # 1-4 pairs with a scale of zero, whose direct term and correction cancel at contact.
+    cancelled_coul_pairs: frozenset[tuple[int, int]]
     le_corr_coul: _PairCoulombFP64 | None
     le_exc_coul: _PairCoulombFP64 | None
     le_14_coul: _PairCoulombFP64 | None
@@ -380,7 +388,8 @@ def _build_ukn_tables_fp64(
     le_14_coul_q: list[float] = []
     ll_14_coul_pairs: list[tuple[int, int]] = []
     ll_14_coul_q: list[float] = []
-    for a, b in sorted(one_four_set - correction_pair_set):
+    regular_one_four_set = one_four_set - correction_pair_set
+    for a, b in sorted(regular_one_four_set):
         in_a = a in lig_set
         in_b = b in lig_set
         if in_a and in_b:
@@ -527,6 +536,7 @@ def _build_ukn_tables_fp64(
         disp_c_ll=disp_c_ll,
         le_corr_pairs_by_env=le_corr_pairs_by_env,
         le_14_lj_by_env=le_14_lj_by_env,
+        cancelled_coul_pairs=regular_one_four_set if coul_14_scale == 0.0 else frozenset(),
         le_corr_coul=_pack_coul_fp64(le_corr_coul_pairs, le_corr_coul_q),
         le_exc_coul=_pack_coul_fp64(le_exc_coul_pairs, le_exc_coul_q),
         le_14_coul=_pack_coul_fp64(le_14_coul_pairs, le_14_coul_q),
@@ -541,24 +551,85 @@ def _build_ukn_tables_fp64(
     )
 
 
+def _reciprocal_limits(
+    cell_matrices: np.ndarray, *, alpha: float, tolerance: float
+) -> tuple[float, np.ndarray]:
+    """Return the wave cutoff and the largest index along each vector of ``(..., 3, 3)`` cells."""
+
+    k_cut = 2.0 * alpha * math.sqrt(-math.log(tolerance))
+    row_norms = np.linalg.norm(cell_matrices, axis=-1)
+    return k_cut, np.floor(k_cut * row_norms / (2.0 * math.pi))
+
+
+def _replay_workspace_bytes(
+    nonbonded: NonbondedPotential,
+    *,
+    n_frames: int,
+    n_lig: int,
+    n_states: int,
+    n_restrained: int,
+    wave_limits: np.ndarray | None,
+) -> int:
+    """Forecast the tables, one frame of work and the output of a replay.
+
+    ``wave_limits`` holds the reciprocal limits of all cells, or ``None`` if no charge of the
+    ligand needs them. Python integers keep the sizes exact.
+    """
+
+    n_atoms = int(nonbonded.sigma.shape[0])
+    n_env = n_atoms - n_lig
+    topology = nonbonded.topology
+    n_declared = 2 * int(nonbonded.exception_pairs.shape[0])
+    if topology is not None:
+        n_declared += len(topology.exclusion_set) + len(topology.one_four_set)
+    n_inside = n_lig * (n_lig - 1) // 2
+    # Python lists, sets and tuples dominate while the pair tables are built.
+    table_bytes = 240 * n_atoms + 360 * (n_declared + n_inside)
+
+    slab = n_lig * min(n_env, _ENV_CHUNK_SIZE)
+    pair_bytes = max(
+        _image_search_bytes(n_restrained),
+        *(_image_search_bytes(n) + 192 * n for n in (slab, n_inside, n_declared)),
+    )
+    frame_bytes = 48 * n_atoms + 64 * n_states
+
+    wave_bytes = weight_bytes = 0
+    if wave_limits is not None:
+        for row in np.unique(wave_limits.reshape(-1, 3), axis=0):
+            h_max, k_max, l_max = (int(limit) for limit in row)
+            n_h, n_k, n_l = h_max + 1, 2 * k_max + 1, 2 * l_max + 1
+            weight_bytes = max(weight_bytes, 8 * n_h * n_k * n_l)
+            # Phases along each vector, with two temporaries, and one plane of the sums.
+            phases = 16 * (n_h + n_k + n_l) + 32 * max(n_h, n_k, n_l)
+            wave_bytes = max(wave_bytes, 56 * n_h * n_k * n_l, n_atoms * phases + 128 * n_k * n_l)
+    output_bytes = 8 * (n_states + 1) * n_frames
+    # The weights stay while pairs and waves are summed one after the other.
+    work_bytes = weight_bytes + max(pair_bytes, wave_bytes)
+    return table_bytes + frame_bytes + work_bytes + output_bytes + 65_536
+
+
 def _build_reciprocal_grid_fp64(
     cell_matrix: np.ndarray,
     *,
     alpha: float,
     coulomb_constant: float,
     tolerance: float,
+    has_waves: bool,
 ) -> _ReciprocalGridFP64:
-    """Build exact FP64 half-space reciprocal lattice weights for a general 3x3 cell."""
+    """Build exact FP64 half-space reciprocal lattice weights for a general 3x3 cell.
+
+    Without waves only the inverse, volume and height of the cell are calculated.
+    """
 
     inv_h = np.linalg.inv(cell_matrix)
     volume = float(np.linalg.det(cell_matrix))
     min_height = float(np.min(1.0 / np.linalg.norm(inv_h, axis=0)))
+    if not has_waves:
+        none = np.empty(0)
+        return _ReciprocalGridFP64(inv_h, volume, min_height, none, none, none, none)
     b_mat = (2.0 * math.pi) * inv_h.T
-    k_cut = 2.0 * alpha * math.sqrt(-math.log(tolerance))
-    row_norms = np.linalg.norm(cell_matrix, axis=1)
-    h_max = int(math.floor(k_cut * float(row_norms[0]) / (2.0 * math.pi)))
-    k_max = int(math.floor(k_cut * float(row_norms[1]) / (2.0 * math.pi)))
-    l_max = int(math.floor(k_cut * float(row_norms[2]) / (2.0 * math.pi)))
+    k_cut, limits = _reciprocal_limits(cell_matrix, alpha=alpha, tolerance=tolerance)
+    h_max, k_max, l_max = (int(limit) for limit in limits)
 
     h_vals = np.arange(0, h_max + 1, dtype=np.int64)
     k_vals = np.arange(-k_max, k_max + 1, dtype=np.int64)
@@ -645,16 +716,13 @@ def _refuse_contact(frame: int, atom_i: int, atom_j: int, interaction: str) -> N
     raise ValueError(msg)
 
 
-def _refuse_charge_contacts(contacts: dict[tuple[int, int], float], frame: int) -> None:
-    """Refuse coinciding pairs whose terms in ``1/r`` do not cancel.
+def _refuse_charge_contact(
+    frame: int, atom_i: int, atom_j: int, cancelled_pairs: frozenset[tuple[int, int]]
+) -> None:
+    """Refuse a coinciding pair of charges unless its terms in ``1/r`` cancel."""
 
-    ``contacts`` holds the sum of these coefficients for each pair. A direct term and the
-    correction of a 1-4 pair with a scale of zero cancel and leave a finite energy.
-    """
-
-    for (atom_i, atom_j), coefficient in contacts.items():
-        if coefficient != 0.0:
-            _refuse_contact(frame, atom_i, atom_j, "Coulomb")
+    if (min(atom_i, atom_j), max(atom_i, atom_j)) not in cancelled_pairs:
+        _refuse_contact(frame, atom_i, atom_j, "Coulomb")
 
 
 def _softcore_offset(lambda_lj: float, softcore_alpha: float) -> float:
@@ -723,14 +791,15 @@ def _eval_sparse_coul_fp64(
     *,
     coulomb_constant: float,
     mode: str,
-    contacts: dict[tuple[int, int], float],
+    frame: int,
+    cancelled_pairs: frozenset[tuple[int, int]],
     alpha: float = 0.0,
     cutoff: float | None = None,
 ) -> float:
     """Evaluate a sparse Coulomb pair table (bare, erf-exclusion, or erfc-direct).
 
-    Coinciding pairs add the coefficient of their term in ``1/r`` to ``contacts``. The energy
-    holds the finite rest, because ``erf(alpha r) / r`` tends to ``2 alpha / sqrt(pi)``.
+    A coinciding pair is refused unless its terms in ``1/r`` cancel over the tables. The energy
+    then holds the finite rest, because ``erf(alpha r) / r`` tends to ``2 alpha / sqrt(pi)``.
     """
 
     if table is None:
@@ -739,13 +808,12 @@ def _eval_sparse_coul_fp64(
     r2 = np.sum(disp * disp, axis=-1)
     at_contact = 0.0
     for index in np.flatnonzero(r2 == 0.0):
-        qprod = float(table.qprod[index])
         if mode != "erf_neg":
-            pair = int(table.atom_i[index]), int(table.atom_j[index])
-            pair = min(pair), max(pair)
-            contacts[pair] = contacts.get(pair, 0.0) + qprod
+            _refuse_charge_contact(
+                frame, int(table.atom_i[index]), int(table.atom_j[index]), cancelled_pairs
+            )
         if mode != "bare":
-            at_contact -= coulomb_constant * qprod * _erf_limit(alpha)
+            at_contact -= coulomb_constant * float(table.qprod[index]) * _erf_limit(alpha)
     mask = r2 > 0.0
     if cutoff is not None:
         mask = mask & (r2 < cutoff * cutoff)
@@ -783,9 +851,7 @@ def _eval_sparse_lj_fp64(
     r2 = np.sum(disp * disp, axis=-1)
     if _softcore_offset(lambda_lj, softcore_alpha) == 0.0 and not np.all(r2):
         index = int(np.argmin(r2))
-        _refuse_contact(
-            frame, int(table.atom_i[index]), int(table.atom_j[index]), "Lennard-Jones"
-        )
+        _refuse_contact(frame, int(table.atom_i[index]), int(table.atom_j[index]), "Lennard-Jones")
     all_true = np.ones_like(r2, dtype=bool)
     return _beutler_lj_energy_fp64(
         r2,
@@ -832,20 +898,39 @@ def _evaluate_alchemical_u_kn_impl(
         raise TypeError(msg)
 
     n_atoms = int(base_nonbonded.sigma.shape[0])
-    coords_batch = _normalize_positions_batch_fp64(
-        frames_positions,
-        min_atoms=n_atoms,
-        exact_atoms=n_atoms,
-        allow_2d=False,
-        allow_empty=False,
-    )
-    n_frames = int(coords_batch.shape[0])
-    cell_mats, is_broadcast = _normalize_cells_batch_fp64(
-        frames_cells,
-        n_frames=n_frames,
-        allow_none=False,
-    )
+    min_atoms = n_atoms if restraint is None else max(n_atoms, restraint._max_atom_index + 1)
+    shape_rules = {
+        "min_atoms": min_atoms,
+        "exact_atoms": n_atoms,
+        "allow_2d": False,
+        "allow_empty": False,
+    }
+    shape = _batch_shape(frames_positions)
+    n_frames, _ = _check_positions_shape(shape, **shape_rules)
+    # The cells set the number of waves, so they are converted first and alone.
+    _admission.admit(additional_bytes=_cell_batch_bytes(n_frames))
+    cell_mats, _ = _normalize_cells_batch_fp64(frames_cells, n_frames=n_frames, allow_none=False)
     assert cell_mats is not None
+    has_waves = any(s.lambda_electrostatics > 0.0 for s in states) and bool(
+        np.any(np.asarray(base_nonbonded.charges)[list(lig_tuple)] != 0.0)
+    )
+    assert base_nonbonded.pme_config is not None
+    _, wave_limits = _reciprocal_limits(
+        cell_mats, alpha=float(base_nonbonded.pme_config.alpha), tolerance=tol
+    )
+    _admission.admit(
+        additional_bytes=_cast_bytes(frames_positions, shape)
+        + _replay_workspace_bytes(
+            base_nonbonded,
+            n_frames=n_frames,
+            n_lig=len(lig_tuple),
+            n_states=len(states),
+            n_restrained=0 if restraint is None else len(restraint._active_atoms_np),
+            wave_limits=wave_limits if has_waves else None,
+        )
+    )
+    cell_mats = np.broadcast_to(cell_mats, (n_frames, 3, 3))
+    coords_batch = _normalize_positions_batch_fp64(frames_positions, **shape_rules)
 
     tables = _build_ukn_tables_fp64(
         base_nonbonded,
@@ -868,20 +953,14 @@ def _evaluate_alchemical_u_kn_impl(
         val > 0.0 and _softcore_offset(val, alpha_sc) == 0.0 for val in unique_lam_lj
     )
 
-    # Precompute FP64 unscaled restraint energies across all frames once.
-    if restraint is not None:
-        cells_for_rest: np.ndarray = (
-            np.broadcast_to(cell_mats, (n_frames, 3, 3))
-            if (is_broadcast and n_frames == 3)
-            else (cell_mats[0] if is_broadcast else cell_mats)
-        )
-        u_rest_frames = restraint.unscaled_energy_fp64(coords_batch, cells=cells_for_rest)
-    else:
-        u_rest_frames = None
+    # Restraint energies of all frames, from the same coordinates and memory request.
+    u_rest_frames = (
+        None if restraint is None else restraint._prepared_energy_fp64(coords_batch, cell_mats)
+    )
 
     u_kn = np.empty((k_states, n_frames), dtype=np.float64)
-    cached_cell: np.ndarray | None = None
-    cached_grid: _ReciprocalGridFP64 | None = None
+    grid_cell: np.ndarray | None = None
+    grid: _ReciprocalGridFP64 | None = None
 
     n_lig = int(tables.lig_atoms.shape[0])
     n_env = int(tables.env_atoms.shape[0])
@@ -892,16 +971,18 @@ def _evaluate_alchemical_u_kn_impl(
 
     for frame_idx in range(n_frames):
         pos = coords_batch[frame_idx]
-        cmat = cell_mats[0] if is_broadcast else cell_mats[frame_idx]
-        if cached_grid is None or cached_cell is None or not np.array_equal(cmat, cached_cell):
-            cached_grid = _build_reciprocal_grid_fp64(
+        cmat = cell_mats[frame_idx]
+        if grid is None or not np.array_equal(cmat, grid_cell):
+            # The memory request covers one grid, so the previous one is released first.
+            grid = None
+            grid = _build_reciprocal_grid_fp64(
                 cmat,
                 alpha=tables.alpha,
                 coulomb_constant=tables.coulomb_constant,
                 tolerance=tol,
+                has_waves=has_waves,
             )
-            cached_cell = cmat
-        grid = cached_grid
+            grid_cell = cmat
 
         elec_cutoff = (
             0.5 * grid.min_height if tables.elec_cutoff_cfg is None else tables.elec_cutoff_cfg
@@ -924,7 +1005,6 @@ def _evaluate_alchemical_u_kn_impl(
         coords_env = pos[tables.env_atoms]
 
         # 1. Chunked L-E direct-space electrostatics + regular L-E LJ.
-        charge_contacts: dict[tuple[int, int], float] = {}
         u_dir_le = 0.0
         u_lj_le_by_lam = np.zeros((len(unique_lam_lj),), dtype=np.float64)
         need_le_coul = tables.has_ligand_charges and any_nonzero_lam_e
@@ -952,14 +1032,16 @@ def _evaluate_alchemical_u_kn_impl(
                     q_chunk = tables.q_lig[:, None] * tables.q_env[e_start:e_end][None, :]
                     if has_contact:
                         for row, column in np.argwhere(contact_mask & (q_chunk != 0.0)):
-                            pair = (
+                            _refuse_charge_contact(
+                                frame_idx,
                                 int(tables.lig_atoms[row]),
                                 int(tables.env_atoms[e_start + column]),
+                                tables.cancelled_coul_pairs,
                             )
-                            q_pair = float(q_chunk[row, column])
-                            charge_contacts[min(pair), max(pair)] = q_pair
                             u_dir_le -= (
-                                tables.coulomb_constant * q_pair * _erf_limit(tables.alpha)
+                                tables.coulomb_constant
+                                * float(q_chunk[row, column])
+                                * _erf_limit(tables.alpha)
                             )
                     coul_mask = active_mask & (r2 > 0.0) & (r2 < elec_cutoff2) & (q_chunk != 0.0)
                     if np.any(coul_mask):
@@ -1018,7 +1100,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_corr_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="erf_neg",
                     alpha=tables.alpha,
                 )
@@ -1027,7 +1110,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_exc_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="bare",
                 )
                 u_14_le = _eval_sparse_coul_fp64(
@@ -1035,7 +1119,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.le_14_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="bare",
                 )
                 u_dir_ll = _eval_sparse_coul_fp64(
@@ -1043,7 +1128,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_direct_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="erfc",
                     alpha=tables.alpha,
                     cutoff=elec_cutoff,
@@ -1053,7 +1139,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_corr_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="erf_neg",
                     alpha=tables.alpha,
                 )
@@ -1062,7 +1149,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_exc_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="bare",
                 )
                 u_14_ll = _eval_sparse_coul_fp64(
@@ -1070,7 +1158,8 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_14_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="bare",
                 )
                 u_recip_le, u_recip_ll = _reciprocal_ewald_le_ll_fp64(
@@ -1105,11 +1194,10 @@ def _evaluate_alchemical_u_kn_impl(
                     cmat,
                     tables.ll_vac_coul,
                     coulomb_constant=tables.coulomb_constant,
-                    contacts=charge_contacts,
+                    frame=frame_idx,
+                    cancelled_pairs=tables.cancelled_coul_pairs,
                     mode="bare",
                 )
-
-        _refuse_charge_contacts(charge_contacts, frame_idx)
 
         # 3. Remaining LJ: L-L regular, L-E exceptions, L-L exceptions, dispersion tail.
         u_lj_total_by_lam = u_lj_le_by_lam.copy()

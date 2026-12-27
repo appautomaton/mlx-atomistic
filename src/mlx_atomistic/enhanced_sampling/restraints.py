@@ -18,6 +18,7 @@ from mlx_atomistic.enhanced_sampling._restraints_helpers import (
     _boresch_quadrature_log_integral,
     _com_radial_partition_function,
     _freeze_array,
+    _prepare_restraint_batch,
     _unscaled_boresch_energy_fp64,
     _unscaled_com_energy_fp64,
     _validate_bool_flag,
@@ -320,12 +321,23 @@ class COMRestraintPotential:
             TypeError: If ``cells`` has an unsupported container type.
             ValueError: If coordinate shapes, atom counts, or cell matrices are
                 invalid or non-finite.
+            MemoryError: If shared compute admission refuses the workspace.
         """
 
-        return _unscaled_com_energy_fp64(
+        coords, cell_mats = _prepare_restraint_batch(
             positions_batch,
             cells,
             max_atom_index=self._max_atom_index,
+            n_selected=max(len(self._receptor_atoms_np), len(self._ligand_atoms_np)),
+        )
+        return self._prepared_energy_fp64(coords, cell_mats)
+
+    def _prepared_energy_fp64(
+        self, coords: np.ndarray, cell_mats: np.ndarray | None
+    ) -> np.ndarray:
+        return _unscaled_com_energy_fp64(
+            coords,
+            cell_mats,
             receptor_atoms_np=self._receptor_atoms_np,
             ligand_atoms_np=self._ligand_atoms_np,
             weights_rec_np=self._weights_rec_np,
@@ -692,12 +704,23 @@ class BoreschRestraintPotential:
             TypeError: If ``cells`` has an unsupported container type.
             ValueError: If coordinate shapes, atom counts, or cell matrices are
                 invalid or non-finite.
+            MemoryError: If shared compute admission refuses the workspace.
         """
 
-        return _unscaled_boresch_energy_fp64(
+        coords, cell_mats = _prepare_restraint_batch(
             positions_batch,
             cells,
             max_atom_index=self._max_atom_index,
+            n_selected=len(self.anchor_atoms),
+        )
+        return self._prepared_energy_fp64(coords, cell_mats)
+
+    def _prepared_energy_fp64(
+        self, coords: np.ndarray, cell_mats: np.ndarray | None
+    ) -> np.ndarray:
+        return _unscaled_boresch_energy_fp64(
+            coords,
+            cell_mats,
             anchor_atoms=self.anchor_atoms,
             r0=self.r0,
             theta_a0=self.theta_a0,

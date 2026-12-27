@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import tracemalloc
 import warnings
 
 import mlx.core as mx
@@ -14,6 +15,7 @@ from scipy.special import erfc as sp_erfc
 
 import mlx_atomistic._nearest_image as nearest_image
 import mlx_atomistic.enhanced_sampling as enhanced_sampling
+import mlx_atomistic.enhanced_sampling._alchemical_ukn as alchemical_ukn
 from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling import (
@@ -2305,7 +2307,13 @@ def test_fixed_pair_energies_do_not_depend_on_the_cell_vectors(multiple, monkeyp
     x = (9.0 / r2) ** 3
     for points in frames:
         coulomb = _eval_sparse_coul_fp64(
-            points, cell, charges, coulomb_constant=2.0, mode="bare", contacts={}
+            points,
+            cell,
+            charges,
+            coulomb_constant=2.0,
+            mode="bare",
+            frame=0,
+            cancelled_pairs=frozenset(),
         )
         assert coulomb == pytest.approx(-0.6 / math.sqrt(r2), rel=1e-13)
         lennard_jones = _eval_sparse_lj_fp64(
@@ -2418,6 +2426,13 @@ _DECOUPLED = AlchemicalState(0.0, 0.0)
         ),
         pytest.param([_COUPLED], {"exception": (0.3, 0.0)}, "Coulomb", id="exception-charge"),
         pytest.param([_COUPLED], {"exception": (0.0, 0.4)}, "Lennard-Jones", id="exception-sphere"),
+        # The exception replaces the 1-4 pair, so a scale of zero cancels nothing.
+        pytest.param(
+            [_COUPLED],
+            {"pair": "one-four", "coulomb_one_four_scale": 0.0, "exception": (0.3, 0.0)},
+            "Coulomb",
+            id="exception-over-one-four",
+        ),
         # Interactions inside a decoupled ligand stay active in every state.
         pytest.param(
             [_DECOUPLED], {"ligand": (0, 1), "epsilon": 1.0}, "Lennard-Jones", id="kept-spheres"
@@ -2516,9 +2531,214 @@ def test_soft_and_inactive_contacts_keep_their_finite_energy():
     assert charged[0, 1] == pytest.approx(charged[0, 0], abs=1e-12)
 
 
+def test_the_first_slab_with_an_infinite_charge_energy_ends_the_search(monkeypatch):
+    slabs = []
+    original = alchemical_ukn._minimum_image_fp64
+
+    def record(displacements, cell):
+        if displacements.ndim == 3:
+            slabs.append(displacements.shape[:2])
+        return original(displacements, cell)
+
+    monkeypatch.setattr(alchemical_ukn, "_minimum_image_fp64", record)
+    monkeypatch.setattr(alchemical_ukn, "_ENV_CHUNK_SIZE", 2)
+
+    def energy(n_one_four: int) -> np.ndarray:
+        slabs.clear()
+        nonbonded = NonbondedPotential(
+            sigma=[1.0] * 7,
+            epsilon=[0.0] * 7,
+            charges=[1.0, *[-1.0, 1.0] * 3],
+            coulomb_constant=1.0,
+            cutoff=3.0,
+            electrostatics="pme",
+            pme_config=PMEConfig(
+                mesh_shape=(12, 12, 12),
+                alpha=_CONTACT_ALPHA,
+                background_policy="uniform_neutralizing_plasma",
+            ),
+            topology=Topology.from_sequences(
+                n_atoms=7, one_four_pairs=[(0, atom) for atom in range(1, n_one_four + 1)]
+            ),
+            coulomb_one_four_scale=0.0,
+        )
+        return evaluate_alchemical_u_kn(
+            np.zeros((1, 7, 3)),
+            Cell.cubic(8.0),
+            base_force_terms=[nonbonded],
+            alchemical_atoms=[0],
+            states=[AlchemicalState(1.0, 0.0)],
+            kbt=1.0,
+        )
+
+    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in frame 0.*Coulomb"):
+        energy(n_one_four=0)
+    assert slabs == [(1, 2)]
+    # The terms of a 1-4 pair with a scale of zero cancel, so the search goes on.
+    with pytest.raises(ValueError, match="atoms 0 and 4 coincide in frame 0.*Coulomb"):
+        energy(n_one_four=3)
+    assert slabs == [(1, 2)] * 2
+    assert np.all(np.isfinite(energy(n_one_four=6)))
+    assert slabs == [(1, 2)] * 3
+
+
 def test_energies_beyond_float64_are_refused():
     with np.errstate(all="ignore"), pytest.raises(ValueError, match="frame 1 .* float64"):
         _contact_energies(1e-60, [_COUPLED], epsilon=1.0, copy=(0.0, 0.0, 0.0))
+
+
+class _UnreadBatch:
+    """A small array with a shape that fails when its values are read."""
+
+    def __init__(self, *shape: int):
+        self.shape = shape
+
+    def __array__(self, *args, **kwargs):
+        raise AssertionError("values were read before the memory request")
+
+
+def _replay(frames, cells, *, charge=0.3, restraint=None, states=None, n_environment=6):
+    """Reweight a small charged or neutral pair in an uncharged environment."""
+
+    n_atoms = 2 + n_environment
+    nonbonded = NonbondedPotential(
+        sigma=[1.0] * n_atoms,
+        epsilon=[0.2] * n_atoms,
+        charges=[charge, -charge] + [0.0] * n_environment,
+        coulomb_constant=1.0,
+        cutoff=3.0,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(12, 12, 12), alpha=0.4, real_cutoff=3.0),
+        use_dispersion_correction=True,
+    )
+    return evaluate_alchemical_u_kn(
+        frames,
+        cells,
+        base_force_terms=[nonbonded],
+        alchemical_atoms=[0],
+        states=states or [_COUPLED, AlchemicalState(0.5, 0.5), _DECOUPLED],
+        restraint=restraint,
+        kbt=1.0,
+    )
+
+
+def _separated_frames(n_frames: int, n_atoms: int = 8) -> np.ndarray:
+    grid = np.stack(np.meshgrid(*[[0.5, 4.0]] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+    noise = np.random.default_rng(3).uniform(-0.2, 0.2, (n_frames, n_atoms, 3))
+    return grid[:n_atoms] + noise
+
+
+def _record_requests(monkeypatch, *, refuse_from: int | None = None) -> list[int]:
+    requests: list[int] = []
+
+    def admit(*, additional_bytes: int) -> int:
+        requests.append(additional_bytes)
+        if refuse_from is not None and len(requests) > refuse_from:
+            raise MemoryError("refused")
+        return additional_bytes
+
+    monkeypatch.setattr(_admission, "admit", admit)
+    return requests
+
+
+def test_replay_requests_memory_twice_for_any_number_of_frames_and_states(monkeypatch):
+    requests = _record_requests(monkeypatch)
+    restraint = COMRestraintPotential([1], [0], masses=[1.0] * 8, spring_constant=2.0)
+    boxes = np.array([[8.0, 8.0, 8.0], [9.0, 8.0, 8.0]])
+    for n_frames in (2, 6):
+        for states in ([_COUPLED], [AlchemicalState(v, v) for v in np.linspace(0.0, 1.0, 9)]):
+            requests.clear()
+            cells = np.tile(boxes, (n_frames // 2, 1))
+            _replay(_separated_frames(n_frames), cells, restraint=restraint, states=states)
+            assert len(requests) == 2
+    requests.clear()
+    restraint.unscaled_energy_fp64(_separated_frames(4), cells=Cell.cubic(8.0))
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("n_granted", [0, 1])
+def test_refused_replay_reads_no_coordinates_and_builds_nothing(monkeypatch, n_granted):
+    def fail(*args, **kwargs):
+        raise AssertionError("built before the memory request")
+
+    for name in ("_build_ukn_tables_fp64", "_build_reciprocal_grid_fp64"):
+        monkeypatch.setattr(alchemical_ukn, name, fail)
+    cells = _UnreadBatch(4, 3) if n_granted == 0 else Cell.cubic(8.0)
+    requests = _record_requests(monkeypatch, refuse_from=n_granted)
+    with pytest.raises(MemoryError, match="refused"):
+        _replay(_UnreadBatch(4, 8, 3), cells)
+    assert len(requests) == n_granted + 1
+
+
+def test_refused_restraint_energy_reads_nothing(monkeypatch):
+    com = COMRestraintPotential([1], [0], masses=[1.0] * 8, spring_constant=2.0)
+    boresch = BoreschRestraintPotential(
+        (0, 1, 2, 3, 4, 5),
+        r0=3.0,
+        theta_a0=1.4,
+        theta_b0=1.7,
+        phi_a0=0.4,
+        phi_b0=-0.8,
+        phi_c0=1.9,
+        k_r=2.0,
+        k_theta_a=3.0,
+        k_theta_b=5.0,
+        k_phi_a=7.0,
+        k_phi_b=11.0,
+        k_phi_c=13.0,
+    )
+    _record_requests(monkeypatch, refuse_from=0)
+    for restraint in (com, boresch):
+        with pytest.raises(MemoryError, match="refused"):
+            restraint.unscaled_energy_fp64(_UnreadBatch(4, 8, 3), cells=_UnreadBatch(4, 3))
+        # A wrong shape needs no memory to be recognized.
+        with pytest.raises(ValueError, match="positions"):
+            restraint.unscaled_energy_fp64(_UnreadBatch(4, 8, 2), cells=None)
+
+
+def test_replay_request_follows_the_largest_cell_and_covers_the_measured_peak(monkeypatch):
+    requests = _record_requests(monkeypatch)
+    frames = _separated_frames(2)
+    small, large = np.full(3, 8.0), np.full(3, 20.0)
+    # The number of waves grows with the volume, 15.6 times here.
+    for cells in ([small, small], [small, large], [large, small]):
+        tracemalloc.start()
+        _replay(frames, np.array(cells))
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert peak < requests[-1]
+        assert requests[-1] < 5 * peak + 200_000
+    small_only, large_last, large_first = requests[1::2]
+    assert large_last == large_first > small_only
+    # A half space of waves needs the vectors and their squares in float64.
+    limits = [int(math.floor(0.8 * math.sqrt(-math.log(1e-8)) * 20.0 / (2.0 * math.pi)))] * 3
+    n_waves = (limits[0] + 1) * (2 * limits[1] + 1) ** 2
+    assert large_last - small_only > 32 * n_waves
+
+
+def test_waves_are_built_only_for_active_charges(monkeypatch):
+    built = []
+    original = alchemical_ukn._build_reciprocal_grid_fp64
+
+    def record(*args, **kwargs):
+        grid = original(*args, **kwargs)
+        built.append(grid.weights.size)
+        return grid
+
+    monkeypatch.setattr(alchemical_ukn, "_build_reciprocal_grid_fp64", record)
+    frames, cell = _separated_frames(2), Cell.cubic(8.0)
+    neutral_states = [AlchemicalState(0.0, 1.0), _DECOUPLED]
+    _replay(frames, cell)
+    assert built.pop() > 0
+    inactive = _replay(frames, cell, states=neutral_states)
+    uncharged = _replay(frames, cell, charge=0.0, states=neutral_states)
+    assert built == [0, 0]
+    # The Lennard-Jones energies and their volume correction do not depend on the charges.
+    np.testing.assert_allclose(inactive, uncharged, rtol=1e-14)
+    assert inactive[0, 0] != 0.0
+    # The cutoff is still compared with the cell.
+    with pytest.raises(ValueError, match="exceeds half the minimum"):
+        _replay(frames, Cell.cubic(5.0), charge=0.0, states=neutral_states)
 
 
 def test_evaluate_alchemical_u_kn_env_chunk_boundary_crossing():
