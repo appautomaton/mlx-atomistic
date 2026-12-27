@@ -16,6 +16,7 @@ from mlx_atomistic._species_transport import (
     SpeciesConductivityFit,
     SpeciesFits,
     SpeciesSums,
+    check_common_frame,
     check_species_sums,
     fit_workspace_bytes,
     inspect_species,
@@ -903,8 +904,10 @@ def fit_collective_conductivity_window(
     conversion. All of them must have the same species, populations, and charges, and
     the parts must add up to the total. A partial current depends on the reference
     frame even if the total charge is zero, so ``reference_frame`` is then required.
-    A recorded drift correction that differs between replicas is refused. If it was
-    not recorded, the label is the only statement about the frame.
+    Recorded drift corrections that differ between replicas are refused. The record
+    holds only the kind of mean and the size of the reference group. The caller is
+    responsible for using corresponding groups and weights in all replicas, and for
+    the frame of replicas without a record.
 
     The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K),
     common fixed volume, unaliased sampling, statistical independence of
@@ -1027,6 +1030,8 @@ def fit_collective_conductivity_window(
             )
 
     assert grid_len is not None
+    if replicas[0].species is not None:
+        check_common_frame([replica.species for replica in replicas])
     # Single-replica sort/cast scratch, common grid, window basis, chunked checks, and outputs.
     workspace_bytes = (
         96 * grid_len + 32 * min(grid_len, _DECOMPOSITION_CHUNK) + 80 * n_replicas + 65_536

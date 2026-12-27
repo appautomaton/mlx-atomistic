@@ -40,8 +40,9 @@ class SpeciesChargeDisplacement:
             each species, with shape ``(n_lags, n_species)``. Subtract it from the
             diagonal of ``moment_products`` for the correlation between different
             sites of one species.
-        drift_correction: Description of the group whose mean motion was
-            subtracted, or ``None`` if it is not known.
+        drift_correction: Kind of the subtracted mean motion and number of particles
+            in the reference group, or ``None`` if it is not known. It does not say
+            which particles these are or how they were weighted.
     """
 
     labels: np.ndarray
@@ -246,12 +247,22 @@ def inspect_species(
         raise ValueError(f"replica {idx} has other species or populations than replica 0")
     if np.max(np.abs(charges - first.net_charges)) > tolerance:
         raise ValueError(f"replica {idx} has other species charges than replica 0")
-    known = {species.drift_correction, first.drift_correction} - {None}
-    if len(known) > 1:
-        raise ValueError(
-            f"replica {idx} is in another reference frame than replica 0: drift correction "
-            f"{species.drift_correction!r} instead of {first.drift_correction!r}"
-        )
+
+
+def check_common_frame(replicas: Sequence[SpeciesChargeDisplacement]) -> None:
+    """Refuse replicas whose recorded drift corrections differ, wherever a record is missing."""
+
+    known = [
+        (idx, species.drift_correction)
+        for idx, species in enumerate(replicas)
+        if species.drift_correction is not None
+    ]
+    for idx, correction in known[1:]:
+        if correction != known[0][1]:
+            raise ValueError(
+                f"replica {idx} is in another reference frame than replica {known[0][0]}: drift "
+                f"correction {correction!r} instead of {known[0][1]!r}"
+            )
 
 
 def fit_workspace_bytes(*, n_replicas: int, n_species: int, n_lags: int) -> int:

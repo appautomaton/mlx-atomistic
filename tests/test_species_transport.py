@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import tracemalloc
 from collections.abc import Iterator
 from dataclasses import replace
@@ -425,6 +426,17 @@ def test_replicas_with_other_or_broken_species_are_refused(second, message):
     first = _replica(0.0, drift_correction="mean of 4 particles")
     with pytest.raises(ValueError, match=f"{message}"):
         fit_collective_conductivity_window([first, second], reference_frame="host", **_WINDOW)
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_different_frames_are_refused_wherever_a_record_is_missing(order):
+    corrections = [None, "none", "mean of 1 particles"]
+    replicas = [_replica(0.0, drift_correction=corrections[index]) for index in order]
+    with pytest.raises(ValueError, match="another reference frame than replica"):
+        fit_collective_conductivity_window(replicas, reference_frame="host", **_WINDOW)
+    # Without the third description nothing contradicts the statement of the caller.
+    agreeing = [replica for replica, index in zip(replicas, order, strict=True) if index < 2]
+    fit_collective_conductivity_window(agreeing, reference_frame="host", **_WINDOW)
 
 
 def test_partial_currents_need_a_reference_frame_even_for_a_neutral_total():
