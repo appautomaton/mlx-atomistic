@@ -365,3 +365,198 @@ def test_import_gromacs_refuses_invalid_atomtypes(tmp_path: Path, atomtype: str)
     )
     with pytest.raises(TopologyImportError, match="gromacs_malformed_atomtypes"):
         import_gromacs_top_gro(top_path=top, gro_path=fixture_root / "native-mini.gro")
+
+
+def test_import_restrains_the_solute_but_not_solvent_under_other_names(tmp_path: Path):
+    from mlx_atomistic.prep import import_gromacs_top_gro
+
+    source = Path("tests/fixtures/gromacs/native-mini.top").read_text().replace(" LIG ", " MET ")
+    types, molecules = source.split("[ system ]")
+    solvent = (
+        "NA 22.990 0.0 A 0.24 0.36\nCL 35.450 0.0 A 0.44 0.41\n\n[ moleculetype ]\nMOL 3"
+    )
+    types = types.replace("[ moleculetype ]\n; name  nrexcl\nMOL 3", solvent)
+    types += (
+        "[ moleculetype ]\nwater 2\n[ atoms ]\n"
+        "1 O 1 H2O O 1 -0.8\n2 H 1 H2O H1 1 0.4\n3 H 1 H2O H2 1 0.4\n"
+        "[ bonds ]\n1 2 1 0.0957 502416.0\n1 3 1 0.0957 502416.0\n\n"
+        "[ moleculetype ]\nsodium 1\n[ atoms ]\n1 NA 1 Na+ Na+ 1 1.0\n\n"
+        "[ moleculetype ]\nchloride 1\n[ atoms ]\n1 CL 1 CHL CHL 1 -1.0\n\n"
+    )
+    top = tmp_path / "solvated.top"
+    top.write_text(
+        types + "[ system ]" + molecules.replace("MOL 2", "MOL 1\nwater 2\nsodium 1\nchloride 1")
+    )
+    names = ["C1", "H1", "O1", "H2", *["O", "H1", "H2"] * 2, "Na+", "CHL"]
+    records = [
+        f"{1:5d}{'RES':<5s}{name:>5s}{index:5d}{0.1 * index:8.3f}{0.0:8.3f}{0.0:8.3f}"
+        for index, name in enumerate(names, start=1)
+    ]
+    gro = tmp_path / "solvated.gro"
+    gro.write_text("\n".join(["solvated", str(len(names)), *records, "3.0 3.0 3.0"]) + "\n")
+
+    prepared = import_gromacs_top_gro(top_path=top, gro_path=gro)
+
+    assert np.flatnonzero(prepared.restraint_mask).tolist() == [0, 1, 2, 3]
+    assert np.flatnonzero(prepared.receptor_mask).tolist() == [0, 1, 2, 3]
+    assert np.flatnonzero(prepared.water_mask).tolist() == [4, 5, 6, 7, 8, 9]
+    assert np.flatnonzero(prepared.ion_mask).tolist() == [10, 11]
+    assert not prepared.lipid_mask.any()
+
+
+def _component_of(residue: str, atoms: str, bonds=(), *, sites=(), atomic_numbers=None) -> str:
+    """Classify one molecule written as ``Element:mass:charge`` next to a protein atom."""
+
+    from mlx_atomistic.prep.topology_import import _component_masks
+
+    symbols, masses, charges = zip(
+        ("C", 12.011, 0.0),
+        *((name, float(m), float(q)) for name, m, q in (a.split(":") for a in atoms.split())),
+        strict=True,
+    )
+    masks = _component_masks(
+        np.asarray(["ALA", *[residue] * (len(symbols) - 1)]),
+        molecule_ids=np.minimum(np.arange(len(symbols)), 1),
+        symbols=np.asarray(symbols),
+        atomic_numbers=None if atomic_numbers is None else [6, *atomic_numbers],
+        masses=np.asarray(masses, dtype=np.float32),
+        charges=np.asarray(charges, dtype=np.float32),
+        bonds=np.asarray(bonds, dtype=np.int32).reshape(-1, 2),
+        virtual_sites=sites,
+    )
+    np.testing.assert_array_equal(np.sum(masks, axis=0), np.ones(len(symbols)))
+    names = ("ligand", "water", "ion", "lipid", "receptor")
+    assigned = [names[index] for index in np.argmax(masks, axis=0)]
+    assert assigned[0] == "receptor"
+    assert len(set(assigned[1:])) == 1
+    return assigned[1]
+
+
+@pytest.mark.parametrize(
+    ("atoms", "options", "component"),
+    [
+        ("O:15.999:-0.834 H:1.008:0.417 H:1.008:0.417", {}, "water"),
+        ("O:15.999:-0.834 H:2.014:0.417 H:2.014:0.417", {}, "water"),
+        ("O:9.967:-0.834 H:4.024:0.417 H:4.024:0.417", {"atomic_numbers": [8, 1, 1]}, "water"),
+        ("O:9.967:-0.834 H:4.024:0.417 H:4.024:0.417", {}, "receptor"),
+        ("O:15.999:0 H:1.008:0.5 H:1.008:0.5 E:0:-1", {"sites": [4]}, "water"),
+        ("O:15.999:0 H:1.008:0.5 H:1.008:0.5 E:0:-1", {}, "receptor"),
+        ("O:15.999:-0.834 H:1.008:0.417 H:1.008:0.317", {}, "receptor"),
+        ("O:15.999:-0.834 H:1.008:0.417 H:1.008:0.417", {"bonds": [(1, 2), (2, 3)]}, "receptor"),
+        ("O:15.999:-0.6 C:12.011:0.6 O:15.999:0", {}, "receptor"),
+    ],
+)
+def test_unlisted_water_needs_composition_bonds_and_neutrality(atoms, options, component):
+    options = {"bonds": [(1, 2), (1, 3)], **options}
+    assert _component_of("H2O", atoms, **options) == component
+    assert _component_of("SOL", atoms, **options) == "water"
+    assert _component_of("LIG", atoms, **options) == "ligand"
+
+
+@pytest.mark.parametrize(
+    ("residue", "atom", "component"),
+    [
+        ("Na+", "Na:22.99:1", "ion"),
+        ("Cl-", "Cl:35.45:-1", "ion"),
+        ("CAL", "Ca:40.08:2", "ion"),
+        ("CHL", "Cl:35.45:-1", "ion"),
+        ("Na+", "Na:22.99:0.2", "receptor"),
+        ("Na+", "Na:22.99:-1", "receptor"),
+        ("BD", "Na:72.0:1", "receptor"),
+        ("XE", "Xe:131.293:0", "receptor"),
+        ("X", "C:12.011:1", "receptor"),
+        ("NA", "Na:22.99:0.75", "ion"),
+        ("LIG", "Cl:35.45:-1", "ligand"),
+    ],
+)
+def test_unlisted_ions_need_an_ionic_element_and_charge(residue: str, atom: str, component: str):
+    assert _component_of(residue, atom) == component
+
+
+def test_cholesterol_name_is_checked_against_its_composition():
+    cholesterol = " ".join(["C:12.011:0"] * 27 + ["O:15.999:0"] + ["H:1.008:0"] * 46)
+    assert _component_of("CHL1", cholesterol) == "lipid"
+    assert _component_of("CHL1", cholesterol.replace("O:15.999", "N:14.007")) == "receptor"
+    assert _component_of("CHL", "C:12.011:0.1 C:12.011:-0.1") == "lipid"
+
+
+def test_component_masks_change_no_constraint_and_keep_a_chosen_restraint(tmp_path: Path):
+    from dataclasses import replace
+
+    import mlx.core as mx
+
+    from mlx_atomistic.artifacts import (
+        _runtime_constraints_from_artifact,
+        load_prepared_mlx_artifact,
+    )
+    from mlx_atomistic.prep import import_gromacs_top_gro
+    from mlx_atomistic.prep.io import save_prepared_system
+
+    fixture = Path("tests/fixtures/gromacs/native-mini.top").read_text()
+    head = fixture.split("[ moleculetype ]")[0]
+    water = (
+        "[ moleculetype ]\nwater 2\n[ atoms ]\n1 O 1 NAME O 1 -0.8\n"
+        "2 H 1 NAME H1 1 0.4\n3 H 1 NAME H2 1 0.4\n[ bonds ]\n"
+        "1 2 1 0.0957 502416.0\n1 3 1 0.0957 502416.0\n"
+    )
+    records = [
+        f"{1:5d}{'SOL':<5s}{name:>5s}{index:5d}{0.1 * index:8.3f}{0.0:8.3f}{0.0:8.3f}"
+        for index, name in enumerate(["O", "H1", "H2"] * 2, start=1)
+    ]
+    gro = tmp_path / "water.gro"
+    gro.write_text("\n".join(["water", "6", *records, "3.0 3.0 3.0"]) + "\n")
+
+    def imported(name: str):
+        top = tmp_path / f"{name}.top"
+        top.write_text(
+            head + water.replace("NAME", name) + "[ system ]\nwater\n[ molecules ]\nwater 2\n"
+        )
+        return import_gromacs_top_gro(top_path=top, gro_path=gro)
+
+    listed, unlisted = imported("SOL"), imported("H2O")
+    assert not unlisted.restraint_mask.any()
+    # The O-H bonds are constrained as before. No H-H constraint is added.
+    assert unlisted.constraints.tolist() == [[0, 1], [0, 2], [3, 4], [3, 5]]
+    np.testing.assert_array_equal(unlisted.constraints, listed.constraints)
+    np.testing.assert_array_equal(unlisted.constraint_distance, listed.constraint_distance)
+    np.testing.assert_array_equal(unlisted.masses, listed.masses)
+
+    # The water mask selects another solver for the same O-H pairs. One step must agree.
+    pairs, distances = unlisted.constraints, unlisted.constraint_distance
+    masses = mx.array(unlisted.masses)
+    start = np.asarray([[0, 0, 0], [0.957, 0, 0], [-0.24, 0.92642, 0]] * 2, dtype=np.float32)
+    start[3:] += 5.0
+    velocities = np.random.default_rng(3).normal(size=(6, 3)).astype(np.float32) * 15.0
+    steps = {}
+    for label, mask in (("before", np.zeros(6, dtype=bool)), ("after", unlisted.water_mask)):
+        solver = _runtime_constraints_from_artifact(
+            {
+                "symbols": unlisted.symbols,
+                "masses": unlisted.masses,
+                "molecule_ids": unlisted.molecule_ids,
+                "water_mask": mask,
+            },
+            pairs,
+            distances,
+            system_atom_count=6,
+            max_iterations=20,
+        )
+        assert sorted(sorted(pair) for pair in np.asarray(solver.pairs).tolist()) == pairs.tolist()
+        moved, _ = solver.apply_position_step(start, start + 0.002 * velocities, masses)
+        lengths = np.linalg.norm(np.diff(np.asarray(moved)[pairs], axis=1)[:, 0], axis=1)
+        np.testing.assert_allclose(lengths, distances, rtol=0.0, atol=2e-6)
+        steps[label] = (
+            type(solver).__name__,
+            np.asarray(moved),
+            np.asarray(solver.apply_velocities(moved, velocities, masses)),
+        )
+    assert steps["before"][0] != steps["after"][0]
+    np.testing.assert_allclose(steps["after"][1], steps["before"][1], rtol=0.0, atol=2e-6)
+    np.testing.assert_allclose(steps["after"][2], steps["before"][2], rtol=0.0, atol=2e-5)
+
+    chosen = np.asarray([True, False, False, False, False, False])
+    root = tmp_path / "chosen"
+    save_prepared_system(replace(unlisted, restraint_mask=chosen), root)
+    stored = load_prepared_mlx_artifact(root)
+    np.testing.assert_array_equal(stored.arrays["restraint_mask"], chosen)
+    np.testing.assert_array_equal(stored.arrays["water_mask"], np.ones(6, dtype=bool))

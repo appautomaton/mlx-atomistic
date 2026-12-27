@@ -133,8 +133,9 @@ apply separately.
 CHARMM and GROMACS coordinates must list atoms in topology order. The importer
 compares atom names and refuses a file whose order differs. Another naming
 convention, such as `HN` and `H`, is accepted with a warning, and the topology
-name is kept. Two residues with identical atom names cannot be told apart this
-way, so check their order in the source files.
+name is kept. Names give no evidence where labels coincide. Atoms that share a
+name within a residue, and residues with identical atom names, cannot be told
+apart this way. Check their order in the source files.
 
 Force-field files may list types that the system does not use, such as GROMACS
 virtual sites and massless types. The import fails only when an atom uses one.
@@ -149,6 +150,29 @@ Catch `mlx_atomistic.prep.TopologyImportError` for import failures. Use
 `category` and `codes` to distinguish missing files, malformed records and
 unsupported terms. The exception carries `path`, `line_number` and `section`
 when available. Existing reports can continue to use `blocker_string`.
+
+### Default restraint selection
+
+Each imported atom belongs to one of the ligand, water, ion, lipid and receptor
+masks. A listed residue name decides first. Other solvent is recognized only
+when the file identifies it:
+
+- Water is a neutral molecule of one oxygen bonded to two hydrogens. It may
+  carry a recognized virtual site.
+- An ion is an unbonded atom of a known ionic element with the matching integer
+  charge, such as `Na+` or `CAL`.
+- `CHL1` is a lipid when its composition is cholesterol.
+
+All remaining atoms are receptor, and `restraint_mask` selects them for staged
+equilibration. The masks add no constraint. They decide only which solver
+handles the same pairs and lengths.
+
+Two consequences need a check before a run. A structural ion bound to a protein
+is an ion and is not restrained. Cosolvents, neutral single atoms, ions with
+scaled charges and lipids under other names stay restrained. To choose the atoms
+yourself, set `restraint_mask` with
+`dataclasses.replace(prepared, restraint_mask=mask)`. Later steps keep that
+choice.
 
 ### Import checks on large inputs
 

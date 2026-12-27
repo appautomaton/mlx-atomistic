@@ -268,12 +268,6 @@ def import_amber_prmtop(
     if expect_periodic_box:
         _require_valid_amber_periodic_box(cell_lengths, cell_matrix)
 
-    ligand_mask = _ligand_mask_from_residues(residue_names)
-    water_mask = _water_mask_from_residues(residue_names)
-    ion_mask = _ion_mask_from_residues(residue_names)
-    lipid_mask = _lipid_mask_from_residues(residue_names)
-    receptor_mask = ~(ligand_mask | water_mask | ion_mask | lipid_mask)
-    restraint_mask = receptor_mask & ~ligand_mask
     constraints, constraint_distance = _hydrogen_bond_constraints(
         bonds,
         symbols=symbols,
@@ -286,6 +280,16 @@ def import_amber_prmtop(
         virtual_site_parent_atoms=virtual_site_parent_atoms,
     )
     molecule_count = int(np.max(molecule_ids)) + 1
+    ligand_mask, water_mask, ion_mask, lipid_mask, receptor_mask = _component_masks(
+        residue_names,
+        molecule_ids=molecule_ids,
+        symbols=symbols,
+        atomic_numbers=atomic_numbers,
+        masses=masses,
+        charges=charges,
+        bonds=bonds,
+        virtual_sites=virtual_site_parent_atoms[:, 3],
+    )
     hydrogen_count = int(np.count_nonzero(np.char.upper(symbols.astype(str)) == "H"))
     if hydrogen_count == 0:
         msg = (
@@ -438,7 +442,7 @@ def import_amber_prmtop(
         nonbonded_pairs=empty_indices(2),
         ligand_mask=ligand_mask,
         receptor_mask=receptor_mask,
-        restraint_mask=restraint_mask,
+        restraint_mask=receptor_mask.copy(),
         reference_positions=positions.astype(np.float32).copy(),
         cell_lengths=cell_lengths.astype(np.float32),
         cell_matrix=cell_matrix.astype(np.float32),
@@ -603,11 +607,6 @@ def import_charmm_psf(
         charges=charges,
         parameters=parameters,
     )
-    ligand_mask = _ligand_mask_from_residues(residue_names)
-    water_mask = _water_mask_from_residues(residue_names)
-    ion_mask = _ion_mask_from_residues(residue_names)
-    lipid_mask = _lipid_mask_from_residues(residue_names)
-    receptor_mask = ~(ligand_mask | water_mask | ion_mask | lipid_mask)
     constraints, constraint_distance = _hydrogen_bond_constraints(
         bonds,
         symbols=symbols,
@@ -620,6 +619,15 @@ def import_charmm_psf(
         virtual_site_parent_atoms=empty_indices(4),
     )
     molecule_count = int(np.max(molecule_ids)) + 1
+    ligand_mask, water_mask, ion_mask, lipid_mask, receptor_mask = _component_masks(
+        residue_names,
+        molecule_ids=molecule_ids,
+        symbols=symbols,
+        atomic_numbers=None,
+        masses=masses,
+        charges=charges,
+        bonds=bonds,
+    )
 
     supported_terms = ["nonbonded_lj_coulomb"]
     if bonds.shape[0]:
@@ -759,7 +767,7 @@ def import_charmm_psf(
         nonbonded_pairs=empty_indices(2),
         ligand_mask=ligand_mask,
         receptor_mask=receptor_mask,
-        restraint_mask=receptor_mask & ~ligand_mask,
+        restraint_mask=receptor_mask.copy(),
         reference_positions=positions.astype(np.float32).copy(),
         cell_lengths=cell_lengths.astype(np.float32),
         cell_matrix=cell_matrix.astype(np.float32),
@@ -2596,6 +2604,110 @@ def _charmm_connectivity_pairs(
 
 def _normalize_pair(i: int, j: int) -> tuple[int, int]:
     return (min(i, j), max(i, j))
+
+
+# Monatomic ions that distributed AMBER and CHARMM force fields parameterize.
+_MONATOMIC_IONS: dict[int, tuple[str, ...]] = {
+    -1: ("F", "Cl", "Br", "I"),
+    1: ("Li", "Na", "K", "Rb", "Cs", "Cu", "Ag", "Tl"),
+    2: (
+        "Be", "Mg", "Ca", "Sr", "Ba", "Ra", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+        "Pd", "Ag", "Cd", "Pt", "Hg", "Sn", "Pb", "Sm", "Eu", "Yb",
+    ),
+    3: (
+        "Al", "Cr", "Fe", "Y", "In", "Tl", "La", "Ce", "Pr", "Nd", "Sm", "Eu", "Gd", "Tb",
+        "Dy", "Er", "Tm", "Lu",
+    ),
+    4: ("Zr", "Hf", "Ce", "Th", "U", "Pu"),
+}
+# Topology files round charges to about five decimals.
+_NET_CHARGE_TOLERANCE = 1e-4
+
+
+def _component_masks(
+    residue_names: np.ndarray,
+    *,
+    molecule_ids: np.ndarray,
+    symbols: np.ndarray,
+    atomic_numbers: Sequence[int | None] | np.ndarray | None,
+    masses: np.ndarray,
+    charges: np.ndarray,
+    bonds: np.ndarray,
+    virtual_sites: Sequence[int] | np.ndarray = (),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return disjoint ligand, water, ion, lipid, and receptor masks.
+
+    A listed residue name decides first. Solvent under another name must be
+    identified by what it is. Water is a neutral isolated molecule of one oxygen
+    bonded to two hydrogens, with recognized virtual sites only. An ion is an
+    unbonded atom of a known ionic element with a matching integer charge. Other
+    atoms stay receptor, which staged equilibration restrains.
+    """
+
+    ligand = _ligand_mask_from_residues(residue_names)
+    water = _water_mask_from_residues(residue_names)
+    ion = _ion_mask_from_residues(residue_names)
+    lipid = _lipid_mask_from_residues(residue_names)
+    unlisted = ~(ligand | water | ion)
+
+    molecule_count = int(np.max(molecule_ids)) + 1
+    elements = np.asarray(symbols, dtype=str)
+    known = _identified_elements(elements, atomic_numbers=atomic_numbers, masses=masses)
+    is_site = np.zeros(molecule_ids.size, dtype=bool)
+    is_site[np.asarray(virtual_sites, dtype=np.int64)] = True
+
+    def per_molecule(values: np.ndarray) -> np.ndarray:
+        return np.bincount(molecule_ids, weights=values, minlength=molecule_count)
+
+    atom_count = per_molecule(~is_site)
+    net_charge = per_molecule(np.asarray(charges, dtype=np.float64))
+    oxygen = known & (elements == "O")
+    hydrogen = known & (elements == "H")
+    pairs = np.asarray(bonds, dtype=np.int64).reshape((-1, 2))
+    bonded = np.concatenate([pairs, pairs[:, ::-1]])
+    bonded_hydrogens = np.zeros(molecule_ids.size, dtype=bool)
+    bonded_hydrogens[bonded[oxygen[bonded[:, 0]] & hydrogen[bonded[:, 1]], 1]] = True
+    is_water = (
+        (atom_count == 3)
+        & (per_molecule(oxygen) == 1)
+        & (per_molecule(bonded_hydrogens) == 2)
+        & (np.abs(net_charge) <= _NET_CHARGE_TOLERANCE)
+    )
+    is_ion = np.zeros(molecule_ids.size, dtype=bool)
+    for charge, ions in _MONATOMIC_IONS.items():
+        is_ion |= (np.abs(charges - charge) <= _NET_CHARGE_TOLERANCE) & np.isin(elements, ions)
+    is_ion &= known & (np.bincount(molecule_ids) == 1)[molecule_ids]
+    # Cholesterol is C27H46O. Its CHARMM name is not listed because it needs this check.
+    is_cholesterol = (
+        (atom_count == 74)
+        & (per_molecule(known & (elements == "C")) == 27)
+        & (per_molecule(hydrogen) == 46)
+        & (per_molecule(oxygen) == 1)
+    )
+    lipid |= (np.char.upper(residue_names) == "CHL1") & is_cholesterol[molecule_ids]
+
+    ion |= is_ion & unlisted
+    lipid &= ~ion
+    water |= is_water[molecule_ids] & unlisted & ~lipid
+    return ligand, water, ion, lipid, ~(ligand | water | ion | lipid)
+
+
+def _identified_elements(
+    symbols: np.ndarray,
+    *,
+    atomic_numbers: Sequence[int | None] | np.ndarray | None,
+    masses: np.ndarray,
+) -> np.ndarray:
+    """Return where the file gives the atomic number or the mass fits the symbol."""
+
+    unique, inverse = np.unique(symbols, return_inverse=True)
+    expected = np.asarray([_ELEMENT_MASSES.get(str(symbol), np.inf) for symbol in unique])
+    identified = np.abs(np.asarray(masses) - expected[inverse]) <= 0.5
+    # Deuterium and tritium. A repartitioned hydrogen of 3.024 Da is alike.
+    identified |= (symbols == "H") & np.isin(np.round(masses), (2.0, 3.0))
+    if atomic_numbers is not None:
+        identified |= np.asarray([bool(number) for number in atomic_numbers])
+    return identified
 
 
 def _ligand_mask_from_residues(residue_names: np.ndarray) -> np.ndarray:
