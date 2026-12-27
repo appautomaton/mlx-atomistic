@@ -6,6 +6,7 @@ from scipy.integrate import solve_ivp
 import mlx_atomistic.md as md_module
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
+from mlx_atomistic.forcefields import PositionalRestraintPotential
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
 from mlx_atomistic.md import (
     LangevinThermostat,
@@ -1253,3 +1254,29 @@ def test_nose_hoover_extended_hamiltonian_is_second_order_and_time_reversible():
     )
     assert backward.thermostat_metadata["chain_position"] == pytest.approx(0.0, abs=1.0e-4)
     assert -backward.thermostat_metadata["chain_velocity"] == pytest.approx(0.0, abs=1.0e-4)
+
+
+def test_wrapping_does_not_kick_a_restrained_atom_across_a_face():
+    # Released at the reference next to a face, the atom oscillates across it.
+    positions = np.array([[0.05, 5.0, 5.0]], dtype=np.float32)
+    velocities = np.array([[-1.0, 0.0, 0.0]], dtype=np.float32)
+    term = PositionalRestraintPotential(positions, [True], k=4.0)
+
+    def run(cell):
+        return simulate_nvt(
+            positions,
+            velocities,
+            cell=cell,
+            force_terms=term,
+            config=SimulationConfig(steps=200, dt=0.01, sample_interval=20),
+            thermostat=LangevinThermostat(temperature=0.0, friction=0.0),
+        )
+
+    free, periodic = run(None), run(Cell.cubic(10.0))
+    # The free atom leaves the cell, and the periodic one appears at the far side.
+    assert np.any(np.asarray(free.sampled_positions)[:, 0, 0] < 0.0)
+    assert np.any(np.asarray(periodic.sampled_positions)[:, 0, 0] > 9.0)
+    np.testing.assert_allclose(periodic.sampled_velocities, free.sampled_velocities, atol=1e-4)
+    np.testing.assert_allclose(periodic.total_energy, 0.5, rtol=1e-3)
+    difference = np.asarray(periodic.sampled_positions) - np.asarray(free.sampled_positions)
+    np.testing.assert_allclose(difference - 10.0 * np.round(difference / 10.0), 0.0, atol=1e-4)
