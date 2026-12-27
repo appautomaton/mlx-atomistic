@@ -79,8 +79,12 @@ def validate_supplied_fock(
     *,
     is_fp32: bool,
     semicanonical_blocks: tuple[int, int] | None = None,
+    tol: float | None = None,
 ) -> None:
-    """Check a complete MO space and its stored AO Fock matrix against the rebuilt Fock."""
+    """Check a complete MO space and its stored AO Fock matrix against the rebuilt Fock.
+
+    ``tol`` replaces the default limit in Hartree for a caller that needs a tighter one.
+    """
 
     fock_mo = c_mo.T @ fock @ c_mo
     diagonal = np.diag_indices_from(fock_mo)
@@ -98,7 +102,7 @@ def validate_supplied_fock(
         float(np.max(np.abs(fock_mo))),
         float(np.max(np.abs(fock - stored_fock))),
     )
-    tol = _SUPPLIED_FOCK_TOL[is_fp32]
+    tol = _SUPPLIED_FOCK_TOL[is_fp32] if tol is None else tol
     if not residual <= tol:
         msg = (
             f"{name} orbitals, orbital energies, or Fock matrix are inconsistent with the "

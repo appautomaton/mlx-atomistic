@@ -132,6 +132,7 @@ if TYPE_CHECKING:
         ISCChannelRates,
         compute_isc_channel_rates,
     )
+    from mlx_atomistic.qc.ks_stability import analyze_rks_stability, analyze_uks_stability
     from mlx_atomistic.qc.model_eval import (
         CANONICAL_CANDIDATE_SPECS,
         DEFAULT_QUANTUM_FALLBACK_POLICY,
@@ -603,8 +604,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "align_overlap_signs": ("mlx_atomistic.qc.nonadiabatic", "align_overlap_signs"),
     "analyze_rhf_stability": ("mlx_atomistic.qc.stability", "analyze_rhf_stability"),
+    "analyze_rks_stability": ("mlx_atomistic.qc.ks_stability", "analyze_rks_stability"),
     "analyze_rohf_stability": ("mlx_atomistic.qc.stability", "analyze_rohf_stability"),
     "analyze_uhf_stability": ("mlx_atomistic.qc.stability", "analyze_uhf_stability"),
+    "analyze_uks_stability": ("mlx_atomistic.qc.ks_stability", "analyze_uks_stability"),
     "available_basis_sets": ("mlx_atomistic.qc.basis", "available_basis_sets"),
     "bragg_slater_radius_bohr": ("mlx_atomistic.qc.mol_grids", "bragg_slater_radius_bohr"),
     "broadened_spectrum": ("mlx_atomistic.qc.photophysics", "broadened_spectrum"),
@@ -1081,8 +1084,10 @@ __all__ = [
     "WeightedClusterResult",
     "align_overlap_signs",
     "analyze_rhf_stability",
+    "analyze_rks_stability",
     "analyze_rohf_stability",
     "analyze_uhf_stability",
+    "analyze_uks_stability",
     "available_basis_sets",
     "bragg_slater_radius_bohr",
     "broadened_spectrum",
