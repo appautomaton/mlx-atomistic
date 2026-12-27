@@ -1029,8 +1029,30 @@ def contract_1e_gradients(
     """
 
     _validate_basis_matches_system(system, basis, "basis")
+    return _contract_1e_gradients(
+        system.positions_bohr,
+        np.asarray(system.atomic_numbers, dtype=np.float64),
+        basis,
+        density,
+        energy_weighted_density,
+    )
+
+
+def _contract_1e_gradients(
+    site_positions: np.ndarray,
+    nuclear_charges: np.ndarray,
+    basis: BasisSet,
+    density: np.ndarray,
+    energy_weighted_density: np.ndarray,
+) -> np.ndarray:
+    """Contract the one-electron derivatives with one nuclear charge for each basis site.
+
+    A site with charge zero attracts no electrons. Its basis functions still move, so
+    its row keeps the overlap, kinetic and Pulay terms.
+    """
+
     subs = _expand_basis_grad(basis)
-    n_atoms = system.n_atoms
+    n_atoms = int(site_positions.shape[0])
     n_ao = basis.n_ao
     d_raw = _as_real_f64_contiguous(density, "density")
     w_raw = _as_real_f64_contiguous(energy_weighted_density, "energy_weighted_density")
@@ -1043,8 +1065,10 @@ def contract_1e_gradients(
     w_mat = np.ascontiguousarray(0.5 * w_raw + 0.5 * w_raw.T, dtype=np.float64)
 
     grad = np.zeros((n_atoms, 3), dtype=np.float64)
-    z_arr = np.asarray(system.atomic_numbers, dtype=np.float64)
-    coords = system.positions_bohr
+    nuclei = np.flatnonzero(nuclear_charges)
+    z_arr = nuclear_charges[nuclei]
+    coords = site_positions[nuclei]
+    n_nuclei = int(nuclei.size)
     buckets = _group_shell_pairs_by_l_grad(subs)
 
     for (l_a, l_b), pairs in buckets.items():
@@ -1087,7 +1111,7 @@ def contract_1e_gradients(
         n_cb = n_cart(l_b)
         bytes_per_pp = max(
             1,
-            24 * n_tuv1 * max(1, n_atoms) + 32 * n_ca * n_cb * n_tuv1,
+            24 * n_tuv1 * max(1, n_nuclei) + 32 * n_ca * n_cb * n_tuv1,
         )
         max_pp = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // bytes_per_pp)
         sp_idx = 0
@@ -1146,8 +1170,8 @@ def contract_1e_gradients(
             r_nuc_sum = np.zeros((n_tuv1, n_p), dtype=np.float64)
             g_c_sum_per_prim = np.zeros((n_p, 3), dtype=np.float64)
             atom_chunk = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv1 * n_p))
-            for a0 in range(0, n_atoms, atom_chunk):
-                a1 = min(n_atoms, a0 + atom_chunk)
+            for a0 in range(0, n_nuclei, atom_chunk):
+                a1 = min(n_nuclei, a0 + atom_chunk)
                 ba = a1 - a0
                 disp = (p_pos[:, None, :] - coords[None, a0:a1, :]).reshape(n_p * ba, 3)
                 rho = np.repeat(p, ba)
@@ -1158,7 +1182,7 @@ def contract_1e_gradients(
                         r_shift = r_blk[shift_idx[axis]]  # (n_tuv, n_p, ba)
                         # contrib_pa[p, a] = sum_t ed_prim[p, t] * Z_a * r_shift[t, p, a]
                         contrib_pa = np.einsum("pt,tpa->pa", ed_prim, r_shift) * z_arr[None, a0:a1]
-                        grad[a0:a1, axis] += np.sum(contrib_pa, axis=0)
+                        grad[nuclei[a0:a1], axis] += np.sum(contrib_pa, axis=0)
                         g_c_sum_per_prim[:, axis] += np.sum(contrib_pa, axis=1)
 
             with np.errstate(**_IGNORE_FP):

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -45,8 +45,16 @@ from mlx_atomistic.qc.mol_ks import (
     _resolve_bases_for_driver,
     run_rks,
 )
-from mlx_atomistic.qc.mol_xc import FunctionalSpec, resolve_functional
+from mlx_atomistic.qc.mol_xc import (
+    _DEFAULT_DENSITY_FLOOR,
+    FunctionalSpec,
+    resolve_functional,
+)
 from mlx_atomistic.qc.molecule import MolecularSystem
+
+if TYPE_CHECKING:
+    # Energies never load the gradient driver.
+    from mlx_atomistic.qc.mol_ks_grad import _RIGradientModel
 
 __all__ = ["CounterpoiseResult", "compute_counterpoise_interaction"]
 
@@ -345,3 +353,56 @@ def _fragment_integrals(
     ):
         object.__setattr__(integrals, name, value)
     return integrals
+
+
+def _component_gradient(
+    dimer: MolecularSystem,
+    nuclei: MolecularSystem,
+    first_site: int,
+    ri: _RIGradientModel,
+    grid: MolecularGrid,
+    result: RKSResult,
+) -> np.ndarray:
+    """Return the electronic plus repulsion gradient of one component on all dimer sites.
+
+    ``nuclei`` is the dimer or one of its fragments, whose atoms start at ``first_site``.
+    The other sites are ghosts. They carry basis functions and grid points that move, but
+    no charge. ``result`` is the converged state of ``nuclei`` in the shared basis and grid.
+    """
+
+    from mlx_atomistic.qc._gto_grad_kernels import nuclear_repulsion_gradient
+    from mlx_atomistic.qc.grad import _build_dropped_ao_subspace, _scf_density_bytes
+    from mlx_atomistic.qc.mol_ks_grad import (
+        _closed_shell_density,
+        _contract_closed_shell_gradient,
+        _validate_rks_orbitals,
+    )
+
+    c_mo, eps_mo, fock = _validate_rks_orbitals(
+        result, nuclei.n_electrons, nuclei.nuclear_repulsion_energy, ri.overlap
+    )
+    dropped = _build_dropped_ao_subspace(ri.overlap, c_mo)
+    state = _closed_shell_density(c_mo, eps_mo, result.n_occ, fock, dropped)
+    rows = slice(first_site, first_site + nuclei.n_atoms)
+    charges = np.zeros(dimer.n_atoms, dtype=np.float64)
+    charges[rows] = nuclei.atomic_numbers
+
+    model = result.ks_model
+    spec = model.functional
+    exchanged = (result.n_occ,) if spec.hf_exchange_alpha != 0.0 else ()
+    _admission.admit(
+        additional_bytes=_scf_density_bytes(ri.orb_basis.n_ao, ri.metric, *exchanged)
+    )
+    parts = _contract_closed_shell_gradient(
+        dimer,
+        charges,
+        ri,
+        grid,
+        spec,
+        state,
+        density_floor=_DEFAULT_DENSITY_FLOOR if model.density_floor is None
+        else model.density_floor,
+    )
+    gradient = sum(parts)
+    gradient[rows] += nuclear_repulsion_gradient(nuclei)
+    return gradient
