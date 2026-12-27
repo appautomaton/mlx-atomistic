@@ -9,10 +9,10 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic.core import _TRICLINIC_IMAGE_OFFSETS_NP, Cell
+from mlx_atomistic._nearest_image import IMAGE_OFFSETS, prepare_cell
+from mlx_atomistic.core import Cell
 
-_TRICLINIC_OFFSETS: np.ndarray = _TRICLINIC_IMAGE_OFFSETS_NP[1:].astype(np.float64)
-_CERT_HEIGHT_FACTOR = 1.5 * (1.0 - 1e-12)
+_TRICLINIC_OFFSETS: np.ndarray = IMAGE_OFFSETS[1:]
 _LAZY_SEQ_PRECHECK = 1_048_576
 _CHARGES_EAGER_LIMIT = 1024
 _DECOMPOSITION_CHUNK = 65_536
@@ -234,9 +234,12 @@ def tracer_mean_squared_displacement(
     half a cell or more between two frames is therefore counted as a shorter
     move, and wrapped coordinates cannot reveal it. A ``largest_step`` near half
     the smallest entry of ``cell.perpendicular_heights`` warns that frames are
-    too sparse. A small value does not prove that they are dense enough, because
-    a move of almost a whole cell also looks small. Choose the interval from the
-    fastest expected motion.
+    too sparse. A long tilt makes these heights smaller than the distance between
+    periodic copies, so the warning then comes early. A small value does not prove
+    that frames are dense enough, because a move of almost a whole cell also looks
+    small. Choose the interval from the fastest expected motion.
+
+    The shortest step does not depend on which vectors describe the lattice.
 
     Collective drift is included, because no center of mass is removed. One
     origin gives strongly correlated values. The result is a displacement
@@ -259,8 +262,8 @@ def tracer_mean_squared_displacement(
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``particles`` does not hold integers, or if a frame is not real.
         ValueError: If there is no frame, a shape or particle index is invalid,
-            a selected coordinate is not finite, or a periodic step cannot be
-            unwrapped or certified in float64.
+            a selected coordinate is not finite, or a periodic step or the cell
+            vectors are too extreme to unwrap in float64.
     """
 
     if cell is not None and not isinstance(cell, Cell):
@@ -270,9 +273,8 @@ def tracer_mean_squared_displacement(
     inverse: np.ndarray | None = None
     ortho_lengths: np.ndarray | None = None
     shifts: np.ndarray | None = None
-    cert_limit_sq = 0.0
     if cell is not None:
-        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
+        matrix, inverse, ortho_lengths, shifts = _prepare_periodic_cell(cell)
 
     shape: tuple[int, ...] | None = None
     previous: np.ndarray | None = None
@@ -296,9 +298,7 @@ def tracer_mean_squared_displacement(
         else:
             step = current - previous
             if matrix is not None:
-                step = _minimum_image_f64(
-                    step, matrix, inverse, ortho_lengths, shifts, cert_limit_sq, number
-                )
+                step = _minimum_image_f64(step, matrix, inverse, ortho_lengths, shifts, number)
             elif not np.isfinite(step).all():
                 raise ValueError(f"frame {number} moved too far in float64")
             displacement += step
@@ -332,20 +332,18 @@ def multi_origin_tracer_mean_squared_displacement(
     once before copying coordinates or allocating the lag ring buffer.
 
     In a fixed periodic cell, adjacent frames are unwrapped in float64 by
-    choosing the shortest periodic image of each single-frame step. Minimum
-    image is never applied directly across a multi-frame lag. Each triclinic
-    step is certified against ``1.5`` times the smallest perpendicular height of
-    the cell, because any periodic image outside the 27-image neighborhood of
-    the nearest fractional shift has at least one fractional offset of magnitude
-    ``>= 1.5``. If a step on a skewed basis cannot be certified as the shortest
-    periodic image, this function fails closed rather than silently returning a
-    wrong image. Unwrap the trajectory first and pass ``cell=None`` in that
-    case. A particle that truly moves half a cell or more between adjacent
-    frames aliases to a shorter step, and wrapped coordinates cannot detect it.
-    A ``largest_step`` near half the smallest entry of
-    ``cell.perpendicular_heights`` warns that frames are too sparse, while a
-    small value still does not prove dense sampling because a move near a whole
-    lattice vector also wraps to a small step.
+    choosing the shortest periodic image of each single-frame step. It does not
+    depend on which vectors describe the lattice. Minimum image is never applied
+    directly across a multi-frame lag. Cell vectors that are too skewed to find
+    the image in float64 are refused. Unwrap the trajectory first and pass
+    ``cell=None`` in that case. A particle that truly moves half a cell or more
+    between adjacent frames aliases to a shorter step, and wrapped coordinates
+    cannot detect it. A ``largest_step`` near half the smallest entry of
+    ``cell.perpendicular_heights`` warns that frames are too sparse. The warning
+    comes early for a cell with a long tilt, whose heights are smaller than the
+    distance between periodic copies. A small value still does not prove dense
+    sampling, because a move near a whole lattice vector also wraps to a small
+    step.
 
     No translational drift is subtracted by default. When ``drift_reference`` is
     provided, each reference particle is unwrapped with the same adjacent-frame
@@ -399,8 +397,8 @@ def multi_origin_tracer_mean_squared_displacement(
             ``drift_reference_weights`` is passed without ``drift_reference`` or
             with mismatched length, if ``frames`` has too few frames for
             ``max(lags)``, if a shape or index is invalid, if a tracked
-            coordinate is not finite, if a periodic step cannot be unwrapped or
-            certified in float64, or if a step, norm, or mean squared
+            coordinate is not finite, if a periodic step or the cell vectors are
+            too extreme to unwrap in float64, or if a step, norm, or mean squared
             displacement overflows float64.
         MemoryError: If shared compute admission refuses the lag workspace.
     """
@@ -498,11 +496,8 @@ def collective_charge_mean_squared_displacement(
     range inputs.
 
     In a fixed periodic cell, adjacent frames are unwrapped in float64 using
-    the same shortest-image convention and triclinic certification as
-    `multi_origin_tracer_mean_squared_displacement`. If a step on a skewed
-    basis cannot be certified, this function fails closed rather than silently
-    returning a wrong image. Unwrap the trajectory first and pass ``cell=None``
-    in that case.
+    the same shortest-image convention and the same limits as
+    `multi_origin_tracer_mean_squared_displacement`.
 
     No translational drift is subtracted by default. For a charge-neutral group
     (``net_charge == 0``), uniform rigid drift cancels in ``total_mean_squared``
@@ -567,9 +562,9 @@ def collective_charge_mean_squared_displacement(
             ``drift_reference_weights`` is passed without ``drift_reference`` or
             with mismatched length, if ``frames`` has too few frames for
             ``max(lags)``, if a shape or index is invalid, if a tracked
-            coordinate is not finite, if a periodic step cannot be unwrapped or
-            certified in float64, or if charges, steps, norms, or charge
-            displacements overflow float64.
+            coordinate is not finite, if a periodic step or the cell vectors are
+            too extreme to unwrap in float64, or if charges, steps, norms, or
+            charge displacements overflow float64.
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
@@ -1243,7 +1238,6 @@ class _MultiOriginSetup:
     inverse: np.ndarray | None
     ortho_lengths: np.ndarray | None
     shifts: np.ndarray | None
-    cert_limit_sq: float
     previous: np.ndarray
     charge_values: np.ndarray | None
     charges_sq: np.ndarray | None
@@ -1482,9 +1476,8 @@ def _prepare_multi_origin_run(
     inverse: np.ndarray | None = None
     ortho_lengths: np.ndarray | None = None
     shifts: np.ndarray | None = None
-    cert_limit_sq = 0.0
     if cell is not None:
-        matrix, inverse, ortho_lengths, shifts, cert_limit_sq = _prepare_periodic_cell(cell)
+        matrix, inverse, ortho_lengths, shifts = _prepare_periodic_cell(cell)
 
     iterator = iter(frames)
     try:
@@ -1573,7 +1566,6 @@ def _prepare_multi_origin_run(
         inverse=inverse,
         ortho_lengths=ortho_lengths,
         shifts=shifts,
-        cert_limit_sq=cert_limit_sq,
         previous=previous,
         charge_values=charge_values,
         charges_sq=charges_sq,
@@ -1604,7 +1596,6 @@ def _advance_unwrapped_displacement(
                 setup.inverse,
                 setup.ortho_lengths,
                 setup.shifts,
-                setup.cert_limit_sq,
                 number,
             )
         elif not np.isfinite(step).all():
@@ -1697,15 +1688,15 @@ def _ols_1d(y: np.ndarray, basis: tuple[float, np.ndarray, float]) -> tuple[floa
 
 def _prepare_periodic_cell(
     cell: Cell,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, float]:
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Return lattice vectors in which the 27 nearest cells hold the shortest image."""
+
     matrix = np.asarray(cell.matrix, dtype=np.float64)
     diagonal = np.diag(matrix)
     if np.all(matrix == np.diag(diagonal)) and np.all(diagonal > 0.0):
-        return matrix, None, diagonal.copy(), None, 0.0
-    inverse = np.linalg.inv(matrix)
-    shifts = _TRICLINIC_OFFSETS @ matrix
-    h_min = float(np.min(1.0 / np.linalg.norm(inverse, axis=0)))
-    return matrix, inverse, None, shifts, (_CERT_HEIGHT_FACTOR * h_min) ** 2
+        return matrix, None, diagonal.copy(), None
+    matrix, inverse = prepare_cell(matrix)
+    return matrix, inverse, None, _TRICLINIC_OFFSETS @ matrix
 
 
 def _minimum_image_f64(
@@ -1714,7 +1705,6 @@ def _minimum_image_f64(
     inverse: np.ndarray | None,
     ortho_lengths: np.ndarray | None,
     shifts: np.ndarray | None,
-    cert_limit_sq: float,
     frame_number: int,
 ) -> np.ndarray:
     if ortho_lengths is not None:
@@ -1746,11 +1736,6 @@ def _minimum_image_f64(
     result_sq = np.sum(result * result, axis=-1)
     if not np.isfinite(result).all() or not np.isfinite(result_sq).all():
         raise ValueError(f"frame {frame_number} moved too far to unwrap in float64")
-    if float(np.max(result_sq)) >= cert_limit_sq:
-        raise ValueError(
-            f"frame {frame_number} shortest periodic image cannot be certified for this skewed "
-            "cell. Unwrap the trajectory first and pass cell=None"
-        )
     return result
 
 
