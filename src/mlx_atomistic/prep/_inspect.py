@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import struct
 import zipfile
 from pathlib import Path
@@ -10,15 +9,19 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
-from mlx_atomistic._array_io import _NpyHeader, _read_exact, _read_npy_header
+from mlx_atomistic._array_io import (
+    _DCD_UNIT_CELL_BYTES,
+    _READ_CHUNK_BYTES,
+    _dcd_frame_count,
+    _NpyHeader,
+    _read_dcd_frame,
+    _read_dcd_header,
+    _read_exact,
+    _read_fortran_record,
+    _read_npy_header,
+)
 
-_DCD_MAGIC = b"CORD"
-_DCD_HEADER_BYTES = 84
-_DCD_UNIT_CELL_BYTES = 48
-_DCD_TITLE_LINE_BYTES = 80
-_MAX_TITLE_BYTES = 1_048_576
-
-_SKIP_CHUNK_BYTES = 65_536
+_SKIP_CHUNK_BYTES = _READ_CHUNK_BYTES
 _MAX_INLINE_STEPS = 128
 _STEP_PREVIEW_EDGE = 8
 _MAX_FORCE_TERMS = 1024
@@ -39,174 +42,38 @@ def _skip_exact(handle: BinaryIO, total_bytes: int, *, member: str) -> None:
         remaining -= len(chunk)
 
 
-def _read_fortran_record(
-    handle: BinaryIO,
-    *,
-    expected_bytes: int | None = None,
-    max_bytes: int | None = None,
-) -> bytes | None:
-    lead = _read_exact(handle, 4)
-    if not lead:
-        return None
-    if len(lead) != 4:
-        raise ValueError("truncated Fortran record length header in DCD file")
-    (byte_count,) = struct.unpack("<i", lead)
-    if byte_count < 0:
-        raise ValueError("negative Fortran record length in DCD file")
-    if expected_bytes is not None and byte_count != expected_bytes:
-        raise ValueError(
-            f"unexpected DCD Fortran record size {byte_count}, expected {expected_bytes}"
-        )
-    if max_bytes is not None and byte_count > max_bytes:
-        raise ValueError(f"oversized DCD Fortran record ({byte_count} bytes)")
-    payload = _read_exact(handle, byte_count)
-    if len(payload) != byte_count:
-        raise ValueError("truncated Fortran record payload in DCD file")
-    trail = _read_exact(handle, 4)
-    if len(trail) != 4:
-        raise ValueError("truncated Fortran record trailing marker in DCD file")
-    (trailing_count,) = struct.unpack("<i", trail)
-    if trailing_count != byte_count:
-        raise ValueError(
-            f"mismatched Fortran record markers in DCD file: "
-            f"leading={byte_count}, trailing={trailing_count}"
-        )
-    return payload
-
-
-def _skip_fortran_record(handle: BinaryIO, *, expected_bytes: int) -> bool:
-    lead = _read_exact(handle, 4)
-    if not lead:
-        return False
-    if len(lead) != 4:
-        raise ValueError("truncated Fortran record length header in DCD file")
-    (byte_count,) = struct.unpack("<i", lead)
-    if byte_count != expected_bytes:
-        raise ValueError("truncated or mismatched DCD coordinate frame")
-    remaining = byte_count
-    while remaining > 0:
-        chunk = handle.read(min(remaining, _SKIP_CHUNK_BYTES))
-        if not chunk:
-            raise ValueError("truncated Fortran record payload in DCD file")
-        remaining -= len(chunk)
-    trail = _read_exact(handle, 4)
-    if len(trail) != 4:
-        raise ValueError("truncated Fortran record trailing marker in DCD file")
-    (trailing_count,) = struct.unpack("<i", trail)
-    if trailing_count != byte_count:
-        raise ValueError(
-            f"mismatched Fortran record markers in DCD file: "
-            f"leading={byte_count}, trailing={trailing_count}"
-        )
-    return True
-
-
-def _decode_first_cell(cell_payload: bytes) -> list[float]:
-    if len(cell_payload) != _DCD_UNIT_CELL_BYTES:
-        raise ValueError("invalid DCD unit-cell record size")
-    len_a, _, len_b, _, _, len_c = struct.unpack("<6d", cell_payload)
-    return [float(len_a), float(len_b), float(len_c)]
-
-
 def _inspect_dcd_handle(handle: BinaryIO, *, path: str) -> dict[str, Any]:
-    header_payload = _read_fortran_record(handle, expected_bytes=_DCD_HEADER_BYTES)
-    if header_payload is None:
-        raise ValueError("invalid or truncated DCD main header record")
-    magic = header_payload[:4]
-    if magic != _DCD_MAGIC:
-        raise ValueError(f"unsupported DCD magic {magic!r}, expected b'CORD'")
-    icntrl_head = struct.unpack("<9i", header_payload[4:40])
-    (dt_value,) = struct.unpack("<f", header_payload[40:44])
-    icntrl_tail = struct.unpack("<10i", header_payload[44:84])
-    nset, istart, nsavc = icntrl_head[0], icntrl_head[1], icntrl_head[2]
-    namnf = icntrl_head[8]
-    if namnf != 0:
-        raise ValueError(f"DCD fixed atoms (NAMNF={namnf}) are not supported")
-    if nset < 0:
-        raise ValueError(f"DCD header frame count must be non-negative, got {nset}")
-    has_unit_cell = icntrl_tail[0] != 0
-
-    title_payload = _read_fortran_record(handle, max_bytes=_MAX_TITLE_BYTES)
-    if title_payload is None or len(title_payload) < 4:
-        raise ValueError("invalid or truncated DCD title block")
-    (ntitle,) = struct.unpack("<i", title_payload[:4])
-    expected_title_bytes = 4 + _DCD_TITLE_LINE_BYTES * ntitle
-    if ntitle < 0 or len(title_payload) != expected_title_bytes:
-        raise ValueError("DCD title block length does not match declared line count")
-
-    natom_payload = _read_fortran_record(handle, expected_bytes=4)
-    if natom_payload is None:
-        raise ValueError("invalid or truncated DCD atom-count block")
-    (n_atoms,) = struct.unpack("<i", natom_payload)
-    if n_atoms <= 0:
-        raise ValueError("DCD atom count must be positive")
-
-    coord_bytes = n_atoms * 4
-    cell_record_bytes = (8 + _DCD_UNIT_CELL_BYTES) if has_unit_cell else 0
-    frame_bytes = cell_record_bytes + 3 * (8 + coord_bytes)
-
-    first_cell: list[float] | None = None
-    is_seekable = hasattr(handle, "seekable") and handle.seekable()
-    if is_seekable:
-        frames_start = handle.tell()
-        handle.seek(0, os.SEEK_END)
-        total_bytes = handle.tell()
-        remaining = total_bytes - frames_start
-        if remaining < 0 or remaining % frame_bytes != 0:
-            raise ValueError("truncated or mismatched DCD coordinate frame")
-        actual_frames = remaining // frame_bytes
-        if nset > 0 and actual_frames != nset:
-            raise ValueError(
-                f"DCD header declares {nset} frames, but file contains {actual_frames}"
-            )
-        n_frames = actual_frames
-        if has_unit_cell and n_frames > 0:
-            handle.seek(frames_start, os.SEEK_SET)
-            cell_payload = _read_fortran_record(handle, expected_bytes=_DCD_UNIT_CELL_BYTES)
-            if cell_payload is None:
-                raise ValueError("truncated DCD unit-cell record")
-            first_cell = _decode_first_cell(cell_payload)
+    header = _read_dcd_header(handle)
+    n_frames = _dcd_frame_count(handle, header)
+    first_cell = None
+    if n_frames is None and not header.nset:
+        # A pipe with an unfinalized header must be drained to count its frames.
+        n_frames = 0
+        while (frame := _read_dcd_frame(handle, header, skip_coordinates=True)) is not None:
+            if not n_frames:
+                first_cell = frame[0]
+            n_frames += 1
     else:
-        if has_unit_cell:
-            cell_payload = _read_fortran_record(handle, expected_bytes=_DCD_UNIT_CELL_BYTES)
-            if cell_payload is None:
-                if nset > 0:
-                    raise ValueError(f"DCD header declares {nset} frames, but file contains 0")
-                n_frames = 0
-            else:
-                first_cell = _decode_first_cell(cell_payload)
-                if nset > 0:
-                    n_frames = nset
-                else:
-                    for _ in range(3):
-                        if not _skip_fortran_record(handle, expected_bytes=coord_bytes):
-                            raise ValueError("truncated or mismatched DCD coordinate frame")
-                    n_frames = 1
-                    while _skip_fortran_record(handle, expected_bytes=_DCD_UNIT_CELL_BYTES):
-                        for _ in range(3):
-                            if not _skip_fortran_record(handle, expected_bytes=coord_bytes):
-                                raise ValueError("truncated or mismatched DCD coordinate frame")
-                        n_frames += 1
-        elif nset > 0:
-            n_frames = nset
-        else:
-            n_frames = 0
-            while _skip_fortran_record(handle, expected_bytes=coord_bytes):
-                for _ in range(2):
-                    if not _skip_fortran_record(handle, expected_bytes=coord_bytes):
-                        raise ValueError("truncated or mismatched DCD coordinate frame")
-                n_frames += 1
-
+        if n_frames is None:
+            n_frames = header.nset
+        if n_frames and header.has_unit_cell:
+            first_cell = _read_fortran_record(handle, expected_bytes=_DCD_UNIT_CELL_BYTES)
+            if first_cell is None:
+                raise ValueError("truncated DCD unit-cell record")
+    lengths = None
+    if first_cell is not None:
+        a, _, b, _, _, c = struct.unpack("<6d", first_cell)
+        lengths = [a, b, c]
     return {
         "kind": "dcd_trajectory",
         "path": path,
-        "n_frames": int(n_frames),
-        "n_atoms": int(n_atoms),
-        "dt": float(dt_value),
-        "istart": int(istart),
-        "nsavc": int(nsavc),
-        "has_unit_cell": bool(has_unit_cell),
-        "first_cell": first_cell,
+        "n_frames": n_frames,
+        "n_atoms": header.n_atoms,
+        "dt": header.dt,
+        "istart": header.istart,
+        "nsavc": header.nsavc,
+        "has_unit_cell": header.has_unit_cell,
+        "first_cell": lengths,
     }
 
 

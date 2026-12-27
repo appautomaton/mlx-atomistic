@@ -8,8 +8,8 @@ import math
 import os
 import struct
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -17,6 +17,18 @@ from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._array_io import (
+    _DCD_HEADER_BYTES,
+    _DCD_INT_MAX,
+    _DCD_MAGIC,
+    _DCD_TITLE_LINE_BYTES,
+    _DCD_UNIT_CELL_BYTES,
+    _dcd_frame_count,
+    _DCDHeader,
+    _read_dcd_frame,
+    _read_dcd_header,
+)
 from mlx_atomistic._artifact_identity import _fsync_descriptor
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -881,12 +893,7 @@ def restart_state_from_trajectory(
     )
 
 
-_DCD_MAGIC = b"CORD"
-_DCD_HEADER_BYTES = 84
 _DCD_CHARMM_VERSION = 24
-_DCD_UNIT_CELL_BYTES = 48
-_DCD_TITLE_LINE_BYTES = 80
-_DCD_INT_MAX = 2**31 - 1
 
 
 def _dcd_int(
@@ -911,7 +918,11 @@ def _validate_dcd_schedule(*, n_atoms: int, istart: int, nsavc: int, n_frames: i
 
 @dataclass(frozen=True)
 class DCDTrajectory:
-    """Loaded CHARMM/NAMD-compatible binary DCD trajectory."""
+    """A full CHARMM/NAMD-compatible DCD trajectory or one block of frames.
+
+    Full reads preserve the source timing fields. Blocks report the nominal
+    first and last sampled steps in ``istart`` and ``nstep``, respectively.
+    """
 
     positions: np.ndarray
     unit_cell_lengths: np.ndarray | None
@@ -968,37 +979,6 @@ def _decode_dcd_unit_cell(
         beta_deg = float(raw_beta)
         gamma_deg = float(raw_gamma)
     return (float(len_a), float(len_b), float(len_c)), (alpha_deg, beta_deg, gamma_deg)
-
-
-def _read_fortran_record(handle: BinaryIO) -> bytes | None:
-    """Read one little-endian 32-bit Fortran unformatted record."""
-
-    lead = handle.read(4)
-    if not lead:
-        return None
-    if len(lead) != 4:
-        msg = "truncated Fortran record length header in DCD file"
-        raise ValueError(msg)
-    (byte_count,) = struct.unpack("<i", lead)
-    if byte_count < 0:
-        msg = "negative Fortran record length in DCD file"
-        raise ValueError(msg)
-    payload = handle.read(byte_count)
-    if len(payload) != byte_count:
-        msg = "truncated Fortran record payload in DCD file"
-        raise ValueError(msg)
-    trail = handle.read(4)
-    if len(trail) != 4:
-        msg = "truncated Fortran record trailing marker in DCD file"
-        raise ValueError(msg)
-    (trailing_count,) = struct.unpack("<i", trail)
-    if trailing_count != byte_count:
-        msg = (
-            f"mismatched Fortran record markers in DCD file: "
-            f"leading={byte_count}, trailing={trailing_count}"
-        )
-        raise ValueError(msg)
-    return payload
 
 
 class StreamingDCDReporter:
@@ -1363,139 +1343,146 @@ class StreamingDCDReporter:
             self._closed = True
 
 
+def _dcd_source(path: str | Path | BinaryIO):
+    return nullcontext(path) if hasattr(path, "read") else Path(path).open("rb")
+
+
+def _admit_dcd(header: _DCDHeader, capacity: int) -> None:
+    # One frame of raw records plus room to assemble a short-read axis.
+    frame_bytes = 12 * header.n_atoms + (_DCD_UNIT_CELL_BYTES if header.has_unit_cell else 0)
+    _admission.admit(additional_bytes=(capacity + 2) * frame_bytes)
+
+
+def _read_dcd_block(
+    handle: BinaryIO, header: _DCDHeader, capacity: int, *, first: int | None = None
+) -> DCDTrajectory:
+    """Fill one independent batch, or read through EOF when first is None."""
+    whole = first is None
+    offset = 0 if first is None else first
+    # Validate an actual frame before sizing arrays from a pipe's atom count.
+    frame = _read_dcd_frame(handle, header)
+    if frame is None:
+        capacity = 0
+    positions = np.empty((capacity, header.n_atoms, 3), dtype=np.float32)
+    lengths = np.empty((capacity, 3), dtype=np.float64) if header.has_unit_cell else None
+    angles = np.empty((capacity, 3), dtype=np.float64) if header.has_unit_cell else None
+    used = 0
+    while frame is not None:
+        if header.nset and offset + used >= header.nset:
+            raise ValueError(f"DCD header declares {header.nset} frames, but file contains more")
+        if used == capacity:
+            # Only full reads from sources of unknown length need to grow.
+            capacity = max(1, 2 * capacity)
+            if header.nset:
+                capacity = min(capacity, header.nset)
+            _admit_dcd(header, capacity)
+            positions.resize((capacity, header.n_atoms, 3))
+            if lengths is not None and angles is not None:
+                lengths.resize((capacity, 3))
+                angles.resize((capacity, 3))
+        if frame[0] is not None:
+            assert lengths is not None and angles is not None
+            lengths[used], angles[used] = _decode_dcd_unit_cell(struct.unpack("<6d", frame[0]))
+        for axis in range(3):
+            positions[used, :, axis] = np.frombuffer(frame[1][axis], dtype="<f4")
+        del frame
+        used += 1
+        if not whole and used == capacity:
+            break
+        frame = _read_dcd_frame(handle, header)
+    else:
+        header.check_count(offset + used)
+    if used < capacity:
+        positions.resize((used, header.n_atoms, 3))
+        if lengths is not None and angles is not None:
+            lengths.resize((used, 3))
+            angles.resize((used, 3))
+    istart = header.istart + offset * header.nsavc
+    return DCDTrajectory(
+        positions=positions,
+        unit_cell_lengths=lengths,
+        unit_cell_angles=angles,
+        n_frames=used,
+        n_atoms=header.n_atoms,
+        istart=istart,
+        nsavc=header.nsavc,
+        nstep=header.nstep if whole else istart + (used - 1) * header.nsavc,
+        dt=header.dt,
+        titles=header.titles,
+    )
+
+
 def read_dcd_frames(path: str | Path | BinaryIO) -> DCDTrajectory:
-    """Read coordinates and optional unit cells from a 32-bit binary DCD file or stream.
+    """Read all coordinates and optional unit cells from a 32-bit binary DCD trajectory.
+
+    A seekable source supplies the length for one allocation. On a pipe the
+    arrays grow geometrically as frames arrive. Use ``iter_dcd_chunks`` when
+    the full trajectory may exceed available memory.
 
     Args:
-        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file or readable binary stream.
+        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file or borrowed binary stream.
 
     Returns:
         A `DCDTrajectory` containing ``(n_frames, n_atoms, 3)`` float32
-        coordinates, optional ``(n_frames, 3)`` cell lengths and degree angles,
-        and parsed header metadata.
+        coordinates, optional ``(n_frames, 3)`` float64 cell lengths and degree
+        angles, and the original header timing fields.
 
     Raises:
-        ValueError: If the DCD header, Fortran record framing, or frame records
-            are malformed or truncated.
+        ValueError: If the DCD header or frame records are malformed or truncated.
+        MemoryError: If the shared compute budget refuses the projected allocation.
     """
+    with _dcd_source(path) as handle:
+        header = _read_dcd_header(handle)
+        capacity = _dcd_frame_count(handle, header)
+        if capacity is None:
+            # Limit unverified initial capacity to 64 KiB of coordinates or one frame.
+            capacity = min(64, max(1, (64 << 10) // (12 * header.n_atoms)))
+            if header.nset:
+                capacity = min(capacity, header.nset)
+        _admit_dcd(header, capacity)
+        return _read_dcd_block(handle, header, capacity)
 
-    if hasattr(path, "read"):
-        return _read_dcd_frames_handle(path)
-    with Path(path).open("rb") as handle:
-        return _read_dcd_frames_handle(handle)
 
+def iter_dcd_chunks(
+    path: str | Path | BinaryIO, *, chunk_size: int
+) -> Generator[DCDTrajectory]:
+    """Yield independent blocks of DCD coordinates in source order on the CPU.
 
-def _read_dcd_frames_handle(handle: BinaryIO) -> DCDTrajectory:
-    header_payload = _read_fortran_record(handle)
-    if header_payload is None or len(header_payload) != _DCD_HEADER_BYTES:
-        msg = "invalid or truncated DCD main header record"
-        raise ValueError(msg)
-    magic = header_payload[:4]
-    if magic != _DCD_MAGIC:
-        msg = f"unsupported DCD magic {magic!r}, expected b'CORD'"
-        raise ValueError(msg)
-    icntrl_head = struct.unpack("<9i", header_payload[4:40])
-    (dt_value,) = struct.unpack("<f", header_payload[40:44])
-    icntrl_tail = struct.unpack("<10i", header_payload[44:84])
-    nset, istart, nsavc, nstep = icntrl_head[0], icntrl_head[1], icntrl_head[2], icntrl_head[3]
-    namnf = icntrl_head[8]
-    if namnf != 0:
-        msg = f"DCD fixed atoms (NAMNF={namnf}) are not supported"
-        raise ValueError(msg)
-    has_unit_cell = icntrl_tail[0] != 0
+    Exhaust the iterator to validate the final frame count. Zero in the header
+    means the count is unknown. Closing early leaves the unread suffix unchecked.
+    Files opened here close on exhaustion, failure or explicit ``close()``.
+    Borrowed streams stay open at the end of the last record read.
 
-    title_payload = _read_fortran_record(handle)
-    if title_payload is None or len(title_payload) < 4:
-        msg = "invalid or truncated DCD title block"
-        raise ValueError(msg)
-    (ntitle,) = struct.unpack("<i", title_payload[:4])
-    expected_title_bytes = 4 + _DCD_TITLE_LINE_BYTES * ntitle
-    if ntitle < 0 or len(title_payload) != expected_title_bytes:
-        msg = "DCD title block length does not match declared line count"
-        raise ValueError(msg)
-    titles = tuple(
-        title_payload[4 + idx * _DCD_TITLE_LINE_BYTES : 4 + (idx + 1) * _DCD_TITLE_LINE_BYTES]
-        .decode("ascii", errors="replace")
-        .rstrip()
-        for idx in range(ntitle)
-    )
+    Args:
+        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file or readable binary stream.
+        chunk_size: Positive maximum number of frames per block.
 
-    natom_payload = _read_fortran_record(handle)
-    if natom_payload is None or len(natom_payload) != 4:
-        msg = "invalid or truncated DCD atom-count block"
-        raise ValueError(msg)
-    (n_atoms,) = struct.unpack("<i", natom_payload)
-    if n_atoms <= 0:
-        msg = "DCD atom count must be positive"
-        raise ValueError(msg)
+    Yields:
+        A `DCDTrajectory` per block with float32 positions, optional float64 cell
+        lengths and degree angles, and the source titles, stride and timestep.
+        Block ``istart`` and ``nstep`` are the first and last nominal steps using
+        header ``ISTART + i * NSAVC`` for zero-based source frame ``i``.
+        The reader never overwrites returned arrays. Retained blocks use caller memory.
 
-    frames: list[np.ndarray] = []
-    cell_lengths_list: list[tuple[float, float, float]] = []
-    cell_angles_list: list[tuple[float, float, float]] = []
-    expected_coord_bytes = n_atoms * 4
-
-    while True:
-        if has_unit_cell:
-            cell_payload = _read_fortran_record(handle)
-            if cell_payload is None:
-                break
-            if len(cell_payload) != _DCD_UNIT_CELL_BYTES:
-                msg = "invalid DCD unit-cell record size"
-                raise ValueError(msg)
-            lengths, angles = _decode_dcd_unit_cell(struct.unpack("<6d", cell_payload))
-            cell_lengths_list.append(lengths)
-            cell_angles_list.append(angles)
-            x_payload = _read_fortran_record(handle)
-        else:
-            x_payload = _read_fortran_record(handle)
-            if x_payload is None:
-                break
-        y_payload = _read_fortran_record(handle)
-        z_payload = _read_fortran_record(handle)
-        if (
-            x_payload is None
-            or y_payload is None
-            or z_payload is None
-            or len(x_payload) != expected_coord_bytes
-            or len(y_payload) != expected_coord_bytes
-            or len(z_payload) != expected_coord_bytes
-        ):
-            msg = "truncated or mismatched DCD coordinate frame"
-            raise ValueError(msg)
-        frame = np.empty((n_atoms, 3), dtype=np.float32)
-        frame[:, 0] = np.frombuffer(x_payload, dtype="<f4")
-        frame[:, 1] = np.frombuffer(y_payload, dtype="<f4")
-        frame[:, 2] = np.frombuffer(z_payload, dtype="<f4")
-        frames.append(frame)
-
-    if nset > 0 and len(frames) != nset:
-        msg = f"DCD header declares {nset} frames, but file contains {len(frames)}"
-        raise ValueError(msg)
-    positions_array = (
-        np.stack(frames, axis=0) if frames else np.empty((0, n_atoms, 3), dtype=np.float32)
-    )
-    unit_cell_lengths = (
-        np.asarray(cell_lengths_list, dtype=np.float64).reshape((-1, 3))
-        if has_unit_cell
-        else None
-    )
-    unit_cell_angles = (
-        np.asarray(cell_angles_list, dtype=np.float64).reshape((-1, 3))
-        if has_unit_cell
-        else None
-    )
-    return DCDTrajectory(
-        positions=positions_array,
-        unit_cell_lengths=unit_cell_lengths,
-        unit_cell_angles=unit_cell_angles,
-        n_frames=len(frames),
-        n_atoms=n_atoms,
-        istart=istart,
-        nsavc=nsavc,
-        nstep=nstep,
-        dt=float(dt_value),
-        titles=titles,
-    )
+    Raises:
+        ValueError: If the chunk size is invalid or the data is malformed or truncated.
+        MemoryError: If the shared compute budget refuses the projected allocation.
+    """
+    chunk_size = _dcd_int(chunk_size, "chunk_size", minimum=1)
+    with _dcd_source(path) as handle:
+        header = _read_dcd_header(handle)
+        capacity = min(chunk_size, header.nset or chunk_size)
+        _admit_dcd(header, capacity)
+        first = 0
+        while True:
+            block = _read_dcd_block(handle, header, capacity, first=first)
+            if not block.n_frames:
+                return
+            yield block
+            if block.n_frames < capacity:
+                return
+            first += block.n_frames
+            del block
 
 
 def _json_log_value(value: Any) -> Any:
@@ -1781,6 +1768,7 @@ __all__ = [
     "SimulationCheckpoint",
     "StreamingDCDReporter",
     "TrajectoryRecord",
+    "iter_dcd_chunks",
     "load_simulation_checkpoint",
     "load_npz_trajectory",
     "read_dcd_frames",

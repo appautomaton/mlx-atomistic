@@ -340,6 +340,49 @@ rejected before opening an output.
 Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
 also build fixed test fixtures without external inputs.
 
+### Analyze an existing DCD in bounded chunks
+
+For a recorded trajectory, pass a path or a readable binary stream to
+`mlx_atomistic.io.iter_dcd_chunks`. Choose a positive `chunk_size` in frames.
+For a running simulation, use the live session or its retained samples directly.
+
+This example counts positive torsion angles for four atoms in a molecule
+whose coordinates are already whole across the periodic boundary. Atom indices
+are zero-based. Replace the four indices with the torsion of interest.
+
+```python
+from contextlib import closing
+
+from mlx_atomistic.analysis import compute_dihedrals
+from mlx_atomistic.io import iter_dcd_chunks
+
+positive = total = 0
+with closing(iter_dcd_chunks("recording.dcd", chunk_size=256)) as blocks:
+    for block in blocks:
+        angles = compute_dihedrals(block.positions, [[0, 1, 2, 3]])
+        positive += int((angles > 0).sum())
+        total += block.n_frames
+        del angles, block
+print(positive, total)
+```
+
+Each block owns its NumPy arrays. Float32 positions take 12 bytes per atom
+per frame. Optional float64 lengths and angles in degrees add 48 bytes per
+frame. The reader reserves one block and frame scratch. Budget separately
+for blocks you keep, analysis scratch and results. Here `compute_dihedrals`
+converts the block to float64 and returns one angle per frame in radians.
+
+Blocks follow source order. The first and last nominal steps in each block
+are `istart` and `nstep`, computed as header `ISTART + i * NSAVC` for zero-based
+source frame `i`. The timestep `dt` retains the writer's units. For the original
+header `NSTEP`, which may differ from the last sampled step, use
+`read_dcd_frames` if the entire trajectory fits in memory.
+
+Exhaust the iterator to check every record and the declared frame count.
+A zero count means the reader counts complete frames until EOF. Closing
+early skips validation of the unread suffix. The reader closes files it
+opens and leaves caller-supplied streams open.
+
 ## Production Artifact Contract
 
 A production artifact must include:
