@@ -130,6 +130,8 @@ class MultiOriginTracerDisplacement:
             ``(n_lags, 3, 3)`` in the squared length unit, or ``None`` when not
             requested. It averages the same displacements as ``mean_squared``,
             which is its trace up to rounding.
+        origin_mode: Choice of the time origins, ``"all"`` or ``"common"``, or
+            ``None`` when not recorded.
     """
 
     lag_times: np.ndarray
@@ -138,6 +140,7 @@ class MultiOriginTracerDisplacement:
     largest_step: float
     drift_correction: str | None = None
     displacement_tensor: np.ndarray | None = None
+    origin_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -627,10 +630,7 @@ def multi_origin_tracer_mean_squared_displacement(
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
-    if not isinstance(origin_mode, str):
-        raise TypeError("origin_mode must be a string")
-    if origin_mode not in ("all", "common"):
-        raise ValueError(f"origin_mode must be 'all' or 'common', got {origin_mode!r}")
+    _check_origin_mode(origin_mode)
     if not isinstance(return_tensor, (bool, np.bool_)):
         raise TypeError("return_tensor must be True or False")
     setup = _prepare_multi_origin_run(
@@ -714,6 +714,7 @@ def multi_origin_tracer_mean_squared_displacement(
         largest_step=largest_step,
         drift_correction=_drift_correction(setup),
         displacement_tensor=tensor,
+        origin_mode=origin_mode,
     )
 
 
@@ -980,13 +981,25 @@ def fit_tracer_msd_window(
     weights, unaliased sampling, statistical independence of replicas, 3D
     coordinates in consistent units (slopes are divided by 6), and verifying a
     linear diffusive regime before claiming a physical diffusion coefficient.
-    Use the same ``origin_mode`` for all replicas. Conductivity needs separate
-    validation.
+    Conductivity needs separate validation.
+
+    Curves with different recorded ``origin_mode`` values are refused, because
+    the two choices average different parts of a trajectory. A curve with
+    ``None`` remains usable when all recorded values agree.
+
+    The window includes both ends and compares the stored times exactly. A
+    stored time is a lag index multiplied by the frame interval, which can
+    differ from the decimal number in the last digit. With an interval of 0.2,
+    index 56 is stored as 11.200000000000001, so a window that ends at 11.2
+    leaves it out. When a reference gives indices, take both ends from the
+    curve::
+
+        time_window = tuple(curve.lag_times[[19, 56]])
 
     Args:
         replicas: Non-empty sequence of `MultiOriginTracerDisplacement` results
             sharing a common lag-time grid (lag order may differ) and a common
-            recorded ``drift_correction`` when present.
+            recorded ``drift_correction`` and ``origin_mode`` when present.
         time_window: Caller-chosen finite positive ``(start_time, end_time)``
             interval with ``0 < start_time < end_time`` selecting at least 4
             distinct lag times.
@@ -1001,10 +1014,12 @@ def fit_tracer_msd_window(
 
     Raises:
         TypeError: If ``replicas``, ``time_window``, ``weighting``, or a
-            recorded ``drift_correction`` has an invalid type.
+            recorded ``drift_correction`` or ``origin_mode`` has an invalid
+            type.
         ValueError: If ``replicas`` is empty, grids are invalid, negative, or
             mismatched, recorded ``drift_correction`` descriptions are blank or
-            conflict across replicas, ``time_window`` is invalid or selects
+            conflict across replicas, recorded ``origin_mode`` values are not
+            supported or conflict, ``time_window`` is invalid or selects
             fewer than 4 distinct times, ``weighting`` is not supported, the lag
             times span too wide a range for it, or the fit overflows float64.
         MemoryError: If shared compute admission refuses the scratch workspace.
@@ -1022,6 +1037,7 @@ def fit_tracer_msd_window(
 
     grid_len: int | None = None
     drift_corrections: list[str | None] = []
+    origin_mode: str | None = None
     for idx, replica in enumerate(replicas):
         if not isinstance(replica, MultiOriginTracerDisplacement):
             raise TypeError(f"replica {idx} must be a MultiOriginTracerDisplacement")
@@ -1041,6 +1057,14 @@ def fit_tracer_msd_window(
         drift_corrections.append(
             resolve_drift_correction(replica.drift_correction, None, idx=idx)
         )
+        if replica.origin_mode is not None:
+            _check_origin_mode(replica.origin_mode)
+            if origin_mode not in (None, replica.origin_mode):
+                raise ValueError(
+                    f"replicas must use the same time origins, but replica {idx} has origin_mode "
+                    f"{replica.origin_mode!r} after {origin_mode!r}"
+                )
+            origin_mode = replica.origin_mode
         if grid_len is None:
             grid_len = int(raw_times.size)
         elif int(raw_times.size) != grid_len:
@@ -2151,6 +2175,13 @@ def _parse_time_window(time_window: tuple[float, float]) -> tuple[float, float]:
     if end <= start:
         raise ValueError("time_window end must be greater than start")
     return start, end
+
+
+def _check_origin_mode(origin_mode: object) -> None:
+    if not isinstance(origin_mode, str):
+        raise TypeError("origin_mode must be a string")
+    if origin_mode not in ("all", "common"):
+        raise ValueError(f"origin_mode must be 'all' or 'common', got {origin_mode!r}")
 
 
 def _check_weighting(weighting: object) -> None:

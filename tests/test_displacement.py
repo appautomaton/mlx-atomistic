@@ -5,6 +5,7 @@ from __future__ import annotations
 import tracemalloc
 import weakref
 from collections.abc import Sequence
+from dataclasses import replace
 
 import mlx.core as mx
 import numpy as np
@@ -631,7 +632,8 @@ def test_common_origins_and_tensor_match_plain_differences(matrix):
     default = multi_origin_tracer_mean_squared_displacement(one_buffer(), lags=lags, **run)
     np.testing.assert_array_equal(default.mean_squared, results["all"].mean_squared)
     np.testing.assert_array_equal(default.origin_counts, results["all"].origin_counts)
-    assert default.displacement_tensor is None
+    assert default.displacement_tensor is None and default.origin_mode == "all"
+    assert results["common"].origin_mode == "common"
 
     # One common origin is enough, and lag 0 alone has every frame as its origin.
     first = multi_origin_tracer_mean_squared_displacement(
@@ -1099,6 +1101,34 @@ def test_fit_tracer_msd_window_checks_drift_correction_frames(monkeypatch):
         )
         with pytest.raises(exc, match="drift_correction"):
             fit_tracer_msd_window([broken], time_window=(1.0, 4.0))
+
+
+def test_fit_tracer_msd_window_keeps_origins_apart_and_uses_stored_ends():
+    path = np.cumsum(np.sin(np.arange(80.0))[:, None, None] * np.ones((1, 1, 3)), axis=0)
+
+    def curve(mode):
+        return multi_origin_tracer_mean_squared_displacement(
+            path, frame_interval=0.2, lags=range(76), cell=None, origin_mode=mode
+        )
+
+    every, common = curve("all"), curve("common")
+    unknown = replace(every, origin_mode=None)
+    window = tuple(common.lag_times[[19, 56]])
+    for replicas in ([every, common], [common, unknown, every]):
+        with pytest.raises(ValueError, match="same time origins"):
+            fit_tracer_msd_window(replicas, time_window=window)
+    for replicas in ([common, unknown, common], [unknown, every], [unknown, unknown]):
+        fit_tracer_msd_window(replicas, time_window=window)
+    with pytest.raises(ValueError, match="origin_mode must be"):
+        fit_tracer_msd_window([replace(every, origin_mode="first")], time_window=window)
+    with pytest.raises(TypeError, match="origin_mode must be"):
+        fit_tracer_msd_window([replace(every, origin_mode=1)], time_window=window)
+
+    # 56 * 0.2 is just above 11.2 in float64. The stored ends select every index from 19 to 56.
+    stored = fit_tracer_msd_window([common], time_window=window)
+    np.testing.assert_array_equal(stored.lag_times, common.lag_times[19:57])
+    rounded = fit_tracer_msd_window([common], time_window=(3.8, 11.2))
+    np.testing.assert_array_equal(rounded.lag_times, common.lag_times[19:56])
 
 
 def _weighted_line(times: np.ndarray, values: np.ndarray, power: float) -> np.ndarray:
