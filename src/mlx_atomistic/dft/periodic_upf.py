@@ -13,6 +13,7 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.special import erf, spherical_jn
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import _CompactBatch, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
     _periodic_positions,
@@ -1629,30 +1630,52 @@ def _upf_core_species_groups(
     ]
 
 
-def upf_core_charge_reciprocal_coefficients(
-    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+def _nlcc_workspace_bytes(
+    *,
+    n_grid: int,
+    groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]],
+    mode: str,
+    spin_polarized: bool = False,
+) -> int:
+    """Return conservative simultaneous peak bytes for one top-level NLCC call."""
+
+    max_radial = max((core_grid.size for core_grid, _, _ in groups), default=0)
+    max_species_ions = max((len(indices) for _, indices, _ in groups), default=0)
+    radial_slab = (
+        40 * min(n_grid, _RADIAL_TRANSFORM_CHUNK_SIZE) * max_radial
+        if max_radial > 0
+        else 0
+    )
+    strf_scratch = (16 + 24 * max_species_ions) * n_grid if max_species_ions > 0 else 0
+    # vectors (24) + q/unique/inverse (40) + radial (8) + coefficients (16) + strf
+    coeff_peak = 88 * n_grid + strf_scratch + radial_slab if groups else 16 * n_grid
+    if mode == "coefficients":
+        return coeff_peak
+    density_peak = coeff_peak + 24 * n_grid if groups else 8 * n_grid
+    if mode == "density":
+        return density_peak
+    if mode == "xc":
+        input_and_total = (32 if spin_polarized else 16) * n_grid
+        xc_stage = (168 if spin_polarized else 88) * n_grid
+        return input_and_total + max(density_peak, 8 * n_grid + xc_stage)
+    if mode == "forces":
+        vxc_bytes = (24 if spin_polarized else 8) * n_grid
+        if not groups:
+            return vxc_bytes
+        ion_chunk = min(max_species_ions, _LOCAL_FORCE_ION_CHUNK_SIZE)
+        return vxc_bytes + (184 + 16 * ion_chunk) * n_grid + radial_slab
+    if mode == "stress":
+        vxc_bytes = (24 if spin_polarized else 8) * n_grid
+        if not groups:
+            return vxc_bytes
+        return vxc_bytes + 128 * n_grid + strf_scratch + radial_slab
+    raise ValueError(f"unknown NLCC workspace mode {mode!r}")
+
+
+def _upf_core_charge_reciprocal_coefficients_impl(
+    groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]],
     basis: PlaneWaveBasis,
-    positions: Sequence[Sequence[float]],
 ) -> np.ndarray:
-    """Return CPU float64 Fourier coefficients of the frozen UPF NLCC density.
-
-    Uses Quantum ESPRESSO's ``rhoc_mod`` convention:
-    ``rhoc_s(q) = (4*pi / Omega) * integral dr r^2 rho_c(r) j0(q*r)`` with
-    ``PP_RAB`` Simpson quadrature, multiplied by the ionic structure factor
-    ``sum_I exp(-i G . R_I)``.
-
-    Args:
-        pseudopotential: One shared or one-per-ion parsed UPF pseudopotential.
-        basis: Plane-wave basis supplying reciprocal vectors and cell volume.
-        positions: Ionic Cartesian positions in bohr.
-
-    Returns:
-        Complex128 Fourier coefficients with shape ``basis.grid.shape`` in
-        bohr^-3. Exact zeros when no ion carries a nonlinear core correction.
-    """
-
-    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
-    groups = _upf_core_species_groups(per_ion, core_grids, centers)
     coefficients = np.zeros(basis.grid.shape, dtype=np.complex128)
     if not groups:
         return coefficients
@@ -1669,12 +1692,62 @@ def upf_core_charge_reciprocal_coefficients(
     return coefficients
 
 
+def _upf_core_charge_density_grid_impl(
+    groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]],
+    basis: PlaneWaveBasis,
+) -> np.ndarray:
+    if not groups:
+        return np.zeros(basis.grid.shape, dtype=np.float64)
+    coefficients = _upf_core_charge_reciprocal_coefficients_impl(groups, basis)
+    if not np.any(coefficients):
+        return np.zeros(basis.grid.shape, dtype=np.float64)
+    return np.real(np.fft.ifftn(coefficients) * basis.grid.size).astype(np.float64)
+
+
+def upf_core_charge_reciprocal_coefficients(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+) -> np.ndarray:
+    """Return CPU float64 Fourier coefficients of the frozen UPF NLCC density.
+
+    Uses Quantum ESPRESSO's ``rhoc_mod`` convention:
+    ``rhoc_s(q) = (4*pi / Omega) * integral dr r^2 rho_c(r) j0(q*r)`` with
+    ``PP_RAB`` Simpson quadrature, multiplied by the ionic structure factor
+    ``sum_I exp(-i G . R_I)``. Shared compute admission is checked once before
+    materializing full-grid arrays.
+
+    Args:
+        pseudopotential: One shared or one-per-ion parsed UPF pseudopotential.
+        basis: Plane-wave basis supplying reciprocal vectors and cell volume.
+        positions: Ionic Cartesian positions in bohr.
+
+    Returns:
+        Complex128 Fourier coefficients with shape ``basis.grid.shape`` in
+        bohr^-3. Exact zeros when no ion carries a nonlinear core correction.
+    """
+
+    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    _admission.ensure_workspace(
+        _nlcc_workspace_bytes(
+            n_grid=int(basis.grid.size),
+            groups=groups,
+            mode="coefficients",
+        )
+    )
+    return _upf_core_charge_reciprocal_coefficients_impl(groups, basis)
+
+
 def upf_core_charge_density_grid(
     pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
     basis: PlaneWaveBasis,
     positions: Sequence[Sequence[float]],
 ) -> np.ndarray:
     """Return the CPU float64 real-space frozen UPF NLCC density in bohr^-3.
+
+    Shared compute admission is checked once before materializing full-grid
+    reciprocal or real-space arrays.
 
     Args:
         pseudopotential: One shared or one-per-ion parsed UPF pseudopotential.
@@ -1685,10 +1758,36 @@ def upf_core_charge_density_grid(
         Real float64 frozen core density with shape ``basis.grid.shape``.
     """
 
-    coefficients = upf_core_charge_reciprocal_coefficients(pseudopotential, basis, positions)
-    if not np.any(coefficients):
-        return np.zeros(basis.grid.shape, dtype=np.float64)
-    return np.real(np.fft.ifftn(coefficients) * basis.grid.size).astype(np.float64)
+    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    _admission.ensure_workspace(
+        _nlcc_workspace_bytes(
+            n_grid=int(basis.grid.size),
+            groups=groups,
+            mode="density",
+        )
+    )
+    return _upf_core_charge_density_grid_impl(groups, basis)
+
+
+def _check_nlcc_xc_potential_shapes(
+    xc_potential: mx.array | np.ndarray | tuple[mx.array | np.ndarray, mx.array | np.ndarray],
+    grid_shape: tuple[int, int, int],
+) -> bool:
+    """Validate potential container shapes without copying to float64."""
+
+    if isinstance(xc_potential, tuple):
+        if len(xc_potential) != 2:
+            raise ValueError("spin xc_potential must be a (v_up, v_down) pair")
+        if (
+            tuple(np.shape(xc_potential[0])) != grid_shape
+            or tuple(np.shape(xc_potential[1])) != grid_shape
+        ):
+            raise ValueError("spin xc_potential shapes must match the periodic FFT grid")
+        return True
+    if tuple(np.shape(xc_potential)) != grid_shape:
+        raise ValueError("xc_potential shape must match the periodic FFT grid")
+    return False
 
 
 def _averaged_nlcc_xc_potential(
@@ -1696,18 +1795,12 @@ def _averaged_nlcc_xc_potential(
     grid_shape: tuple[int, int, int],
 ) -> np.ndarray:
     if isinstance(xc_potential, tuple):
-        if len(xc_potential) != 2:
-            raise ValueError("spin xc_potential must be a (v_up, v_down) pair")
         v_up = np.asarray(xc_potential[0], dtype=np.float64)
         v_down = np.asarray(xc_potential[1], dtype=np.float64)
-        if v_up.shape != grid_shape or v_down.shape != grid_shape:
-            raise ValueError("spin xc_potential shapes must match the periodic FFT grid")
         if not np.isfinite(v_up).all() or not np.isfinite(v_down).all():
             raise ValueError("spin xc_potential must contain only finite values")
         return 0.5 * (v_up + v_down)
     v_xc = np.asarray(xc_potential, dtype=np.float64)
-    if v_xc.shape != grid_shape:
-        raise ValueError("xc_potential shape must match the periodic FFT grid")
     if not np.isfinite(v_xc).all():
         raise ValueError("xc_potential must contain only finite values")
     return v_xc
@@ -1728,9 +1821,13 @@ def periodic_upf_nlcc_xc(
     and native `LDAExchangeCorrelation`, `PBEExchangeCorrelation`,
     `ProductionPBEExchangeCorrelation` (unpolarized) or
     `ProductionSpinPBEExchangeCorrelation` (collinear spin, splitting the core
-    density equally between spin channels). Meta-GGA and unverified functionals
-    are rejected. The core density is never added to the valence electron count,
-    Hartree potential, or ionic charge.
+    density equally between spin channels). Host radial transforms, FFTs,
+    density assembly, and energy reductions run in float64 while the native MLX
+    exchange-correlation functional evaluates on float32 density arrays.
+    Meta-GGA and unverified functionals are rejected. The core density is never
+    added to the valence electron count, Hartree potential, or ionic charge.
+    Shared compute admission is checked once before copying inputs or
+    materializing full-grid scratch.
 
     Args:
         valence_density: Valence electron density on ``basis.grid`` in bohr^-3.
@@ -1748,22 +1845,50 @@ def periodic_upf_nlcc_xc(
     """
 
     grid = basis.grid
-    valence_np = np.asarray(valence_density, dtype=np.float64)
-    if valence_np.shape != grid.shape or not np.isfinite(valence_np).all():
+    if tuple(np.shape(valence_density)) != grid.shape:
         raise ValueError("valence_density must be finite with shape matching basis.grid")
-
-    core_np = upf_core_charge_density_grid(pseudopotential, basis, positions)
-    total_np = valence_np + core_np
-    dv = float(grid.dv)
-    core_count = float(np.sum(core_np, dtype=np.float64) * dv)
-    valence_count = float(np.sum(valence_np, dtype=np.float64) * dv)
-
     if spin_densities is None:
         if not isinstance(xc_functional, _SUPPORTED_UNPOLARIZED_NLCC_XC):
             raise TypeError(
                 "unpolarized periodic_upf_nlcc_xc supports only LDAExchangeCorrelation, "
                 "PBEExchangeCorrelation, and ProductionPBEExchangeCorrelation"
             )
+    else:
+        if not isinstance(xc_functional, _SUPPORTED_SPIN_NLCC_XC):
+            raise TypeError(
+                "spin-polarized periodic_upf_nlcc_xc supports only "
+                "ProductionSpinPBEExchangeCorrelation"
+            )
+        if not isinstance(spin_densities, tuple) or len(spin_densities) != 2:
+            raise ValueError("spin_densities must be a (rho_up, rho_down) pair")
+        if (
+            tuple(np.shape(spin_densities[0])) != grid.shape
+            or tuple(np.shape(spin_densities[1])) != grid.shape
+        ):
+            raise ValueError("spin_densities must be finite with shapes matching basis.grid")
+
+    centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    _admission.ensure_workspace(
+        _nlcc_workspace_bytes(
+            n_grid=int(grid.size),
+            groups=groups,
+            mode="xc",
+            spin_polarized=spin_densities is not None,
+        )
+    )
+
+    valence_np = np.asarray(valence_density, dtype=np.float64)
+    if not np.isfinite(valence_np).all():
+        raise ValueError("valence_density must be finite with shape matching basis.grid")
+
+    core_np = _upf_core_charge_density_grid_impl(groups, basis)
+    total_np = valence_np + core_np
+    dv = float(grid.dv)
+    core_count = float(np.sum(core_np, dtype=np.float64) * dv)
+    valence_count = float(np.sum(valence_np, dtype=np.float64) * dv)
+
+    if spin_densities is None:
         with mx.stream(mx.cpu):
             xc_res = xc_functional.evaluate(mx.array(total_np.astype(np.float32)), grid)
             mx.eval(xc_res.energy_density, xc_res.potential, xc_res.total_energy)
@@ -1773,21 +1898,9 @@ def periodic_upf_nlcc_xc(
         spin_pots: tuple[np.ndarray, np.ndarray] | None = None
         spin_polarized = False
     else:
-        if not isinstance(xc_functional, _SUPPORTED_SPIN_NLCC_XC):
-            raise TypeError(
-                "spin-polarized periodic_upf_nlcc_xc supports only "
-                "ProductionSpinPBEExchangeCorrelation"
-            )
-        if not isinstance(spin_densities, tuple) or len(spin_densities) != 2:
-            raise ValueError("spin_densities must be a (rho_up, rho_down) pair")
         up_np = np.asarray(spin_densities[0], dtype=np.float64)
         down_np = np.asarray(spin_densities[1], dtype=np.float64)
-        if (
-            up_np.shape != grid.shape
-            or down_np.shape != grid.shape
-            or not np.isfinite(up_np).all()
-            or not np.isfinite(down_np).all()
-        ):
+        if not np.isfinite(up_np).all() or not np.isfinite(down_np).all():
             raise ValueError("spin_densities must be finite with shapes matching basis.grid")
         if not np.allclose(up_np + down_np, valence_np, rtol=1.0e-5, atol=1.0e-6):
             raise ValueError("spin_densities must sum to valence_density")
@@ -1839,6 +1952,8 @@ def periodic_upf_nlcc_forces(
 
     Computes ``F_I = -dE_xc[rho_v + rho_c]/dR_I = -int v_xc(r) (drho_c/dR_I) dr``
     using Quantum ESPRESSO's ``force_cc`` sign and spin-averaging convention.
+    Shared compute admission is checked once before copying potentials or
+    allocating reciprocal-grid scratch.
 
     Args:
         xc_potential: Local XC potential ``v_xc[rho_v + rho_c]`` on
@@ -1852,10 +1967,19 @@ def periodic_upf_nlcc_forces(
     """
 
     centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    spin_polarized = _check_nlcc_xc_potential_shapes(xc_potential, basis.grid.shape)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    _admission.ensure_workspace(
+        _nlcc_workspace_bytes(
+            n_grid=int(basis.grid.size),
+            groups=groups,
+            mode="forces",
+            spin_polarized=spin_polarized,
+        )
+    )
     vxc_avg = _averaged_nlcc_xc_potential(xc_potential, basis.grid.shape)
     ion_count = int(centers.shape[0])
     forces = np.zeros((ion_count, 3), dtype=np.float64)
-    groups = _upf_core_species_groups(per_ion, core_grids, centers)
     if not groups:
         return forces
 
@@ -1893,7 +2017,8 @@ def periodic_upf_nlcc_stress(
     ESPRESSO's ``stres_cc``: both the diagonal volume normalization term
     ``delta_ab * (1/Omega) * int v_xc(r) rho_c(r) dr`` and the reciprocal radial
     derivative term ``sum_{G != 0} Re[v_xc*(G) * sum_I (drhoc_I/dq) e^{-iG.R_I}]
-    * G_a G_b / |G|``.
+    * G_a G_b / |G|``. Shared compute admission is checked once before copying
+    potentials or allocating reciprocal-grid scratch.
 
     Args:
         xc_potential: Local XC potential ``v_xc[rho_v + rho_c]`` on
@@ -1908,9 +2033,18 @@ def periodic_upf_nlcc_stress(
     """
 
     centers, per_ion, core_grids = _validated_upf_nlcc_ions(pseudopotential, positions)
+    spin_polarized = _check_nlcc_xc_potential_shapes(xc_potential, basis.grid.shape)
+    groups = _upf_core_species_groups(per_ion, core_grids, centers)
+    _admission.ensure_workspace(
+        _nlcc_workspace_bytes(
+            n_grid=int(basis.grid.size),
+            groups=groups,
+            mode="stress",
+            spin_polarized=spin_polarized,
+        )
+    )
     vxc_avg = _averaged_nlcc_xc_potential(xc_potential, basis.grid.shape)
     sigma = np.zeros((3, 3), dtype=np.float64)
-    groups = _upf_core_species_groups(per_ion, core_grids, centers)
     if not groups:
         return sigma
 

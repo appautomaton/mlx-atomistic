@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft import (
     GammaCenteredGrid,
     LDAExchangeCorrelation,
@@ -802,3 +803,96 @@ def test_upf_nlcc_stress_diagonal_shear_and_rigid_core_cancellation(tmp_path: Pa
         ).xc_energy
         fd_comp = -(ep - em) / (2.0 * step_lda * basis0.volume)
         np.testing.assert_allclose(lda_sigma_total[row, col], fd_comp, rtol=5e-3, atol=5e-5)
+
+
+def test_upf_nlcc_shared_admission_single_preflight_and_refusal(
+    tmp_path: Path, monkeypatch
+):
+    pseudo_a, _ = _gaussian_core_upf(tmp_path, alpha=1.2, amplitude=0.3, name="a.upf")
+    pseudo_b, _ = _gaussian_core_upf(tmp_path, alpha=1.5, amplitude=0.25, name="b.upf")
+    cell = np.diag([8.0, 8.0, 8.0])
+    basis = _make_basis(cell, shape=(10, 10, 10))
+    positions = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [2.5, 4.5, 1.5]])
+    pseudos = [pseudo_a, pseudo_a, pseudo_b]
+    rho_v = _smooth_valence_density(basis.grid, electron_count=12.0)
+
+    calls: list[int] = []
+
+    def record(*, additional_bytes: int) -> int:
+        calls.append(additional_bytes)
+        return additional_bytes
+
+    monkeypatch.setattr(_admission, "admit", record)
+    upf_core_charge_reciprocal_coefficients(pseudos, basis, positions)
+    upf_core_charge_density_grid(pseudos, basis, positions)
+    xc_res = periodic_upf_nlcc_xc(
+        rho_v, pseudos, basis, positions, xc_functional=LDAExchangeCorrelation()
+    )
+    periodic_upf_nlcc_forces(xc_res.xc_potential, pseudos, basis, positions)
+    periodic_upf_nlcc_stress(xc_res.xc_potential, pseudos, basis, positions)
+    # Exactly one admission check per top-level routine, never per ion, slab, or nested call.
+    assert len(calls) == 5
+    assert all(n > 0 for n in calls)
+
+    # Inside a workspace_scope, subsequent smaller calls reuse the admitted grant.
+    calls.clear()
+    with _admission.workspace_scope():
+        periodic_upf_nlcc_forces(xc_res.xc_potential, pseudos, basis, positions)
+        upf_core_charge_density_grid(pseudos, basis, positions)
+        upf_core_charge_reciprocal_coefficients(pseudos, basis, positions)
+    assert len(calls) == 1
+
+    # Refusal occurs before converting inputs or allocating huge full-grid arrays.
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    huge_shape = (256, 256, 256)
+    huge_grid = SimpleNamespace(
+        shape=huge_shape,
+        size=int(np.prod(huge_shape)),
+        volume=1000.0,
+        dv=1000.0 / float(np.prod(huge_shape)),
+    )
+
+    class _ForbidVectorsBasis:
+        grid = huge_grid
+        volume = 1000.0
+
+        @property
+        def reciprocal_vectors(self):
+            pytest.fail("accessed reciprocal_vectors before admission")
+
+    orig_zeros = np.zeros
+    orig_empty = np.empty
+
+    def guarded_zeros(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 4096:
+            pytest.fail(f"allocated large zeros {shape} before admission")
+        return orig_zeros(shape, *args, **kwargs)
+
+    def guarded_empty(shape, *args, **kwargs):
+        if int(np.prod(shape)) > 4096:
+            pytest.fail(f"allocated large empty {shape} before admission")
+        return orig_empty(shape, *args, **kwargs)
+
+    huge_v = np.broadcast_to(np.float32(0.01), huge_shape)
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "zeros", guarded_zeros)
+    monkeypatch.setattr(np, "empty", guarded_empty)
+
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        periodic_upf_nlcc_xc(
+            huge_v,
+            pseudos,
+            _ForbidVectorsBasis(),  # type: ignore[arg-type]
+            positions,
+            xc_functional=LDAExchangeCorrelation(),
+        )
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        periodic_upf_nlcc_stress(
+            huge_v,
+            pseudos,
+            _ForbidVectorsBasis(),  # type: ignore[arg-type]
+            positions,
+        )
