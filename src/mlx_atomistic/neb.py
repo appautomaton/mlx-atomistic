@@ -29,6 +29,8 @@ _IDPP_OVERLAP_EPS = _IDPP_DIST_FLOOR
 _IDPP_NUDGE_SCALE = 1e-3
 _IDPP_SPRING_CONSTANT = 0.5
 _IDPP_FORCE_TOL = 1e-2
+_DEFAULT_CELL_TOLERANCE = 1e-6
+_STATE_TOLERANCE = 1e-9
 _REAL_MX_DTYPES = (
     mx.float16,
     mx.bfloat16,
@@ -53,6 +55,28 @@ def _validate_positive_float(value: object, name: str) -> float:
     scalar = float(value)
     if not np.isfinite(scalar) or scalar <= 0.0:
         raise ValueError(f"{name} must be a finite positive real number")
+    return scalar
+
+
+def _validate_nonnegative_float(value: object, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite non-negative real number")
+    scalar = float(value)
+    if not np.isfinite(scalar) or scalar < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative real number")
+    return scalar
+
+
+def _validate_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite real number")
+    scalar = float(value)
+    if not np.isfinite(scalar):
+        raise ValueError(f"{name} must be a finite real number")
     return scalar
 
 
@@ -254,6 +278,85 @@ class NEBResult:
                 object.__setattr__(self, field_name, _as_readonly_f64(value))
 
 
+@dataclass(frozen=True)
+class NEBPathReplayResult:
+    """Result of replaying a recorded fixed-cell NEB path without optimization.
+
+    Replaying recorded images verifies path assembly, NEB force projection, and
+    barrier reporting without performing geometry optimization or establishing
+    physical barrier accuracy on an unverified model. Raw physical image forces
+    are reported separately from projected interior NEB forces, and both
+    endpoint maximum raw forces are kept explicit so unrelaxed endpoints are
+    never hidden. Check ``has_resolved_barrier`` before treating the barriers
+    as resolved.
+
+    Args:
+        neb_result: Zero-step ``NEBResult`` assembled directly from the
+            recorded images, energies, and projected NEB forces without
+            running optimization.
+        energies: Read-only float64 array of recorded potential energies with
+            shape ``(n_images,)``.
+        forward_barrier: Activation barrier from reactant to saddle,
+            ``saddle_energy - energies[0]``.
+        reverse_barrier: Activation barrier from product to saddle,
+            ``saddle_energy - energies[-1]``.
+        saddle_index: Index in ``1 .. n_images - 2`` of the highest-energy
+            interior image.
+        barrier_status: Barrier classification reported by ``run_neb``.
+        raw_max_image_forces: Read-only float64 array of shape ``(n_images,)``
+            giving the maximum atomic Euclidean raw force norm on every image,
+            including endpoints ``0`` and ``-1``.
+        endpoint_max_forces: Pair ``(raw_max_image_forces[0],
+            raw_max_image_forces[-1])`` reporting both endpoint raw force
+            residuals explicitly.
+        max_raw_interior_force: Maximum atomic Euclidean raw force norm across
+            all interior images ``1 .. n_images - 2``.
+        max_neb_force: Maximum atomic Euclidean projected NEB force norm across
+            all interior images, taken directly from ``neb_result``.
+        interior_neb_forces: Read-only float64 array of shape
+            ``(n_images - 2,)`` giving the maximum atomic Euclidean projected
+            NEB force norm for each interior image.
+    """
+
+    neb_result: NEBResult
+    energies: np.ndarray
+    forward_barrier: float
+    reverse_barrier: float
+    saddle_index: int
+    barrier_status: BarrierStatus
+    raw_max_image_forces: np.ndarray
+    endpoint_max_forces: tuple[float, float]
+    max_raw_interior_force: float
+    max_neb_force: float
+    interior_neb_forces: np.ndarray
+
+    @property
+    def has_resolved_barrier(self) -> bool:
+        """Whether a converged climbing image lies above both endpoints."""
+
+        return self.barrier_status == "resolved"
+
+    def __post_init__(self) -> None:
+        for field_name in ("energies", "raw_max_image_forces", "interior_neb_forces"):
+            value = getattr(self, field_name)
+            if (
+                not isinstance(value, np.ndarray)
+                or value.dtype != np.float64
+                or value.flags.writeable
+            ):
+                object.__setattr__(self, field_name, _as_readonly_f64(value))
+        if (
+            not isinstance(self.endpoint_max_forces, tuple)
+            or len(self.endpoint_max_forces) != 2
+        ):
+            raise ValueError("endpoint_max_forces must be a 2-tuple of floats")
+        object.__setattr__(
+            self,
+            "endpoint_max_forces",
+            (float(self.endpoint_max_forces[0]), float(self.endpoint_max_forces[1])),
+        )
+
+
 @contextmanager
 def _strict_neighbor_checks(neighbor_manager: NeighborListManager | None) -> Iterator[None]:
     if neighbor_manager is None:
@@ -363,11 +466,9 @@ def _make_host_wrapper_f64(cell: Cell) -> Callable[[np.ndarray], np.ndarray]:
     return lambda coords: coords - np.floor(coords @ inv_matrix) @ matrix
 
 
-def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
-    raw = np.asarray(initial_images, dtype=np.float64)
+def _unwrap_band_np(raw: np.ndarray, cell: Cell | None, *, fp64: bool) -> np.ndarray:
     if cell is None:
         return raw.copy()
-    fp64 = initial_images.dtype == mx.float64
     unwrapped = np.empty_like(raw)
     unwrapped[0] = raw[0]
     for idx in range(1, raw.shape[0]):
@@ -375,6 +476,11 @@ def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
             raw[idx] - raw[idx - 1], cell, fp64=fp64
         )
     return unwrapped
+
+
+def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
+    raw = np.asarray(initial_images, dtype=np.float64)
+    return _unwrap_band_np(raw, cell, fp64=initial_images.dtype == mx.float64)
 
 
 def _evaluate_image(
@@ -489,6 +595,32 @@ def _compute_neb_forces(
             neb_forces[idx] = f_perp + f_spring
 
     return neb_forces, true_forces_perp, spring_forces_par, tangents, saddle_index
+
+
+def _classify_barrier_status(
+    unwrapped: np.ndarray,
+    energies_arr: np.ndarray,
+    *,
+    saddle_idx: int,
+    max_force: float,
+    energy_eps: float,
+    converged: bool,
+    climbed: bool,
+) -> BarrierStatus:
+    """Classify barrier significance using force work and source energy precision."""
+
+    if not converged:
+        return "not_converged"
+    saddle_e = float(energies_arr[saddle_idx])
+    # A smaller rise is energy rounding, or work the residual force can account for.
+    higher = 0 if energies_arr[0] >= energies_arr[-1] else unwrapped.shape[0] - 1
+    distance = float(np.sum(np.linalg.norm(unwrapped[saddle_idx] - unwrapped[higher], axis=1)))
+    resolution = max_force * distance + _BARRIER_NOISE_ULPS * energy_eps * float(
+        np.max(np.abs(energies_arr))
+    )
+    if not saddle_e - float(energies_arr[higher]) > resolution:
+        return "below_endpoints"
+    return "resolved" if climbed else "not_climbed"
 
 
 def _max_atomic_force_norm(forces: np.ndarray) -> float:
@@ -875,19 +1007,15 @@ def run_neb(
         climbed: bool = False,
     ) -> NEBResult:
         saddle_e = float(energies_arr[saddle_idx])
-        # A smaller rise is energy rounding, or work the residual force can account for.
-        higher = 0 if energies_arr[0] >= energies_arr[-1] else n_images - 1
-        distance = float(np.sum(np.linalg.norm(unwrapped[saddle_idx] - unwrapped[higher], axis=1)))
-        resolution = max_force * distance + _BARRIER_NOISE_ULPS * energy_eps * float(
-            np.max(np.abs(energies_arr))
+        status = _classify_barrier_status(
+            unwrapped,
+            energies_arr,
+            saddle_idx=saddle_idx,
+            max_force=max_force,
+            energy_eps=energy_eps,
+            converged=converged,
+            climbed=climbed,
         )
-        status: BarrierStatus
-        if not converged:
-            status = "not_converged"
-        elif not saddle_e - float(energies_arr[higher]) > resolution:
-            status = "below_endpoints"
-        else:
-            status = "resolved" if climbed else "not_climbed"
         stacked_images = mx.stack(eval_imgs)
         if dtype == mx.float64:
             mx.eval(stacked_images)
@@ -1087,10 +1215,552 @@ def run_neb(
         )
 
 
+def _real_numeric_shape(
+    values: mx.array | np.ndarray | Sequence[object], name: str
+) -> tuple[int, ...]:
+    if isinstance(values, mx.array):
+        if values.dtype not in _REAL_MX_DTYPES:
+            raise ValueError(f"{name} must have a real numeric dtype")
+        return tuple(int(dim) for dim in values.shape)
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"{name} must have a real numeric dtype")
+    raw = np.asarray(values)
+    if raw.dtype == np.bool_ or not (
+        np.issubdtype(raw.dtype, np.floating) or np.issubdtype(raw.dtype, np.integer)
+    ):
+        raise ValueError(f"{name} must have a real numeric dtype")
+    return tuple(int(dim) for dim in raw.shape)
+
+
+def _to_finite_f64(
+    values: mx.array | np.ndarray | Sequence[object], name: str
+) -> np.ndarray:
+    _real_numeric_shape(values, name)
+    arr = np.array(values, dtype=np.float64, copy=True)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name} must contain finite values")
+    return arr
+
+
+def _cell_matrix_f64(item: object, name: str) -> np.ndarray:
+    if isinstance(item, Cell):
+        return np.asarray(item.matrix, dtype=np.float64)
+    if isinstance(item, (str, bytes)) or item is None:
+        raise ValueError(f"{name} must be a Cell, a (3, 3) cell matrix, or (3,) lengths")
+    arr = _to_finite_f64(item, name)
+    if arr.shape == (3,):
+        if np.any(arr <= 0.0):
+            raise ValueError(f"{name} orthorhombic cell lengths must be positive")
+        return np.diag(arr)
+    if arr.shape == (3, 3):
+        if float(np.linalg.det(arr)) <= 0.0:
+            raise ValueError(f"{name} must have a strictly positive determinant")
+        return arr
+    raise ValueError(f"{name} must have shape (3, 3) or (3,)")
+
+
+def _validate_image_cells(
+    image_cells: Sequence[Cell | mx.array | np.ndarray] | mx.array | np.ndarray | None,
+    *,
+    cell: Cell | None,
+    n_images: int,
+    cell_tolerance: float,
+) -> None:
+    if image_cells is None:
+        return
+    if cell is None:
+        raise ValueError("cell must be provided when image_cells is set")
+
+    if isinstance(image_cells, (mx.array, np.ndarray)):
+        arr = _to_finite_f64(image_cells, "image_cells")
+        if not (
+            (arr.ndim == 3 and arr.shape == (n_images, 3, 3))
+            or (arr.ndim == 2 and arr.shape == (n_images, 3))
+        ):
+            raise ValueError(
+                f"image_cells array must have shape ({n_images}, 3, 3) or ({n_images}, 3)"
+            )
+        items: Sequence[object] = [arr[idx] for idx in range(n_images)]
+    elif isinstance(image_cells, Sequence) and not isinstance(image_cells, (str, bytes)):
+        if len(image_cells) != n_images:
+            raise ValueError(
+                f"image_cells must have length {n_images}, got {len(image_cells)}"
+            )
+        items = image_cells
+    else:
+        raise TypeError("image_cells must be a sequence or array of per-image cells, or None")
+
+    matrices = [
+        _cell_matrix_f64(item, f"image_cells[{idx}]") for idx, item in enumerate(items)
+    ]
+
+    first_matrix = matrices[0]
+    for idx, matrix in enumerate(matrices[1:], start=1):
+        drift = float(np.max(np.abs(matrix - first_matrix)))
+        if drift > cell_tolerance:
+            raise ValueError(
+                "changing-cell paths are not supported by fixed-cell NEB replay: "
+                f"image {idx} cell differs from image 0 by {drift:.3e} "
+                f"(exceeds cell_tolerance={cell_tolerance:.3e})"
+            )
+
+    stacked = np.stack(matrices, axis=0)
+    span = float(np.max(np.max(stacked, axis=0) - np.min(stacked, axis=0)))
+    if span > cell_tolerance:
+        raise ValueError(
+            "changing-cell paths are not supported by fixed-cell NEB replay: "
+            f"max cell drift across images is {span:.3e} "
+            f"(exceeds cell_tolerance={cell_tolerance:.3e})"
+        )
+
+    ref_matrix = np.asarray(cell.matrix, dtype=np.float64)
+    for idx, matrix in enumerate(matrices):
+        diff = float(np.max(np.abs(matrix - ref_matrix)))
+        if diff > cell_tolerance:
+            raise ValueError(
+                f"image_cells[{idx}] does not match fixed cell: max difference {diff:.3e} "
+                f"exceeds cell_tolerance={cell_tolerance:.3e}"
+            )
+
+
+def _normalize_species_label(value: object, context: str) -> str | int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{context} entries must be non-empty strings or non-negative integers")
+    if isinstance(value, (int, np.integer)):
+        species_id = int(value)
+        if species_id < 0:
+            raise ValueError(f"{context} integer entries must be non-negative")
+        return species_id
+    if isinstance(value, (str, np.str_)):
+        label = str(value).strip()
+        if not label:
+            raise ValueError(f"{context} string entries must be non-empty")
+        return label
+    raise ValueError(f"{context} entries must be non-empty strings or non-negative integers")
+
+
+def _normalize_species_row(row: object, *, n_atoms: int, context: str) -> tuple[str | int, ...]:
+    if isinstance(row, (str, bytes)) or not isinstance(row, (Sequence, np.ndarray)):
+        raise ValueError(f"{context} must be a sequence of length {n_atoms}")
+    if isinstance(row, np.ndarray) and row.ndim != 1:
+        raise ValueError(f"{context} must be 1D with length {n_atoms}")
+    if len(row) != n_atoms:
+        raise ValueError(f"{context} must have length {n_atoms}, got {len(row)}")
+    return tuple(
+        _normalize_species_label(item, f"{context}[{atom}]") for atom, item in enumerate(row)
+    )
+
+
+def _validate_species(
+    species: Sequence[Sequence[str | int]] | Sequence[str | int] | np.ndarray | None,
+    *,
+    n_images: int,
+    n_atoms: int,
+) -> None:
+    if species is None:
+        return
+    if isinstance(species, (str, bytes)):
+        raise ValueError("species must be a sequence of per-atom or per-image species")
+
+    if isinstance(species, np.ndarray):
+        if species.ndim == 1:
+            _normalize_species_row(species, n_atoms=n_atoms, context="species")
+            return
+        if species.ndim != 2:
+            raise ValueError("species array must have shape (n_atoms,) or (n_images, n_atoms)")
+        if species.shape != (n_images, n_atoms):
+            raise ValueError(
+                f"per-image species must have shape ({n_images}, {n_atoms}), got {species.shape}"
+            )
+        rows: Sequence[object] = [species[idx] for idx in range(n_images)]
+    elif isinstance(species, Sequence):
+        if len(species) == 0:
+            raise ValueError("species must not be empty")
+        first = species[0]
+        is_per_image = isinstance(first, (Sequence, np.ndarray)) and not isinstance(
+            first, (str, bytes)
+        )
+        if not is_per_image:
+            _normalize_species_row(species, n_atoms=n_atoms, context="species")
+            return
+        if len(species) != n_images:
+            raise ValueError(f"per-image species must have length {n_images}, got {len(species)}")
+        rows = species
+    else:
+        raise TypeError("species must be a sequence or array of atom species, or None")
+
+    ref_row = _normalize_species_row(rows[0], n_atoms=n_atoms, context="species[0]")
+    for img, row in enumerate(rows[1:], start=1):
+        norm_row = _normalize_species_row(row, n_atoms=n_atoms, context=f"species[{img}]")
+        if norm_row != ref_row:
+            raise ValueError(
+                "recorded path has inconsistent species across images: "
+                f"image {img} does not match image 0"
+            )
+
+
+def _assert_constant_real_state(
+    values: Sequence[float],
+    *,
+    state_name: str,
+    label: str,
+) -> None:
+    ref = values[0]
+    for idx, val in enumerate(values[1:], start=1):
+        if abs(val - ref) > _STATE_TOLERANCE:
+            raise ValueError(
+                f"recorded path has inconsistent {state_name} across images: "
+                f"image {idx} has {label} {val:g}, expected {ref:g}"
+            )
+
+
+def _assert_constant_string_state(
+    items: Sequence[object],
+    *,
+    state_name: str,
+    name: str,
+    label: str,
+) -> None:
+    ref = str(items[0]).strip()
+    if not ref:
+        raise ValueError(f"{name}[0] string must be non-empty")
+    for idx, item in enumerate(items[1:], start=1):
+        if not isinstance(item, (str, np.str_)):
+            raise ValueError(f"{name}[{idx}] must be a non-empty string matching {name}[0]")
+        val = str(item).strip()
+        if not val:
+            raise ValueError(f"{name}[{idx}] string must be non-empty")
+        if val != ref:
+            raise ValueError(
+                f"recorded path has inconsistent {state_name} across images: "
+                f"image {idx} has {label} {val!r}, expected {ref!r}"
+            )
+
+
+def _validate_charges(
+    charges: Sequence[float] | float | mx.array | np.ndarray | None,
+    *,
+    n_images: int,
+) -> None:
+    if charges is None:
+        return
+    if isinstance(charges, (bool, np.bool_, str, bytes)):
+        raise ValueError("charges must be a finite real number or per-image sequence")
+    if isinstance(charges, (int, float, np.integer, np.floating)):
+        _validate_finite_real_scalar(charges, "charges")
+        return
+
+    if isinstance(charges, (mx.array, np.ndarray)):
+        arr = _to_finite_f64(charges, "charges")
+        if arr.ndim == 0:
+            return
+        if arr.ndim != 1 or arr.shape[0] != n_images:
+            raise ValueError(f"per-image charges must have shape ({n_images},)")
+        values = [float(val) for val in arr]
+    elif isinstance(charges, Sequence):
+        if len(charges) != n_images:
+            raise ValueError(
+                f"per-image charges must have length {n_images}, got {len(charges)}"
+            )
+        values = [
+            _validate_finite_real_scalar(item, f"charges[{idx}]")
+            for idx, item in enumerate(charges)
+        ]
+    else:
+        raise TypeError("charges must be a finite real number, per-image sequence, or None")
+
+    _assert_constant_real_state(values, state_name="charge state", label="charge")
+
+
+def _validate_spins(
+    spins: Sequence[float | str] | float | str | mx.array | np.ndarray | None,
+    *,
+    n_images: int,
+) -> None:
+    if spins is None:
+        return
+    if isinstance(spins, (bool, np.bool_, bytes)):
+        raise ValueError("spins must be a finite real number, non-empty string, or sequence")
+    if isinstance(spins, (str, np.str_)):
+        if not str(spins).strip():
+            raise ValueError("spins string must be non-empty")
+        return
+    if isinstance(spins, (int, float, np.integer, np.floating)):
+        _validate_finite_real_scalar(spins, "spins")
+        return
+
+    if isinstance(spins, np.ndarray) and spins.ndim == 0:
+        _validate_spins(spins.item(), n_images=n_images)
+        return
+    if isinstance(spins, (mx.array, np.ndarray)):
+        if isinstance(spins, np.ndarray) and np.issubdtype(spins.dtype, np.str_):
+            if spins.ndim != 1 or spins.shape[0] != n_images:
+                raise ValueError(f"per-image spins must have shape ({n_images},)")
+            _assert_constant_string_state(
+                list(spins), state_name="spin state", name="spins", label="spin"
+            )
+            return
+        arr = _to_finite_f64(spins, "spins")
+        if arr.ndim == 0:
+            return
+        if arr.ndim != 1 or arr.shape[0] != n_images:
+            raise ValueError(f"per-image spins must have shape ({n_images},)")
+        _assert_constant_real_state(
+            [float(val) for val in arr], state_name="spin state", label="spin"
+        )
+        return
+
+    if not isinstance(spins, Sequence):
+        raise TypeError("spins must be a finite real number, string, per-image sequence, or None")
+    if len(spins) != n_images:
+        raise ValueError(f"per-image spins must have length {n_images}, got {len(spins)}")
+    if isinstance(spins[0], (str, np.str_)):
+        _assert_constant_string_state(
+            spins, state_name="spin state", name="spins", label="spin"
+        )
+        return
+
+    num_values = [
+        _validate_finite_real_scalar(item, f"spins[{idx}]") for idx, item in enumerate(spins)
+    ]
+    _assert_constant_real_state(num_values, state_name="spin state", label="spin")
+
+
+def _energy_precision_eps(energies: mx.array | np.ndarray | Sequence[object]) -> float:
+    """Return machine epsilon matching the input ``energies`` precision."""
+
+    if isinstance(energies, mx.array):
+        if energies.dtype == mx.float64:
+            return float(np.finfo(np.float64).eps)
+        if energies.dtype == mx.float16:
+            return float(np.finfo(np.float16).eps)
+        if energies.dtype == mx.bfloat16:
+            return float(2.0**-7)
+        return float(np.finfo(np.float32).eps)
+    raw = np.asarray(energies)
+    if raw.dtype == np.float16:
+        return float(np.finfo(np.float16).eps)
+    if raw.dtype == np.float32:
+        return float(np.finfo(np.float32).eps)
+    return float(np.finfo(np.float64).eps)
+
+
+@_admission.workspace_scope()
+def replay_neb_path(
+    images: mx.array | np.ndarray,
+    energies: mx.array | np.ndarray | Sequence[float],
+    forces: mx.array | np.ndarray,
+    *,
+    cell: Cell | None = None,
+    image_cells: Sequence[Cell | mx.array | np.ndarray] | mx.array | np.ndarray | None = None,
+    cell_tolerance: float = _DEFAULT_CELL_TOLERANCE,
+    species: Sequence[Sequence[str | int]] | Sequence[str | int] | np.ndarray | None = None,
+    charges: Sequence[float] | float | mx.array | np.ndarray | None = None,
+    spins: Sequence[float | str] | float | str | mx.array | np.ndarray | None = None,
+    spring_constant: float = 5.0,
+    climb: bool = True,
+    force_tolerance: float = 0.05,
+) -> NEBPathReplayResult:
+    """Validate and replay a recorded fixed-cell NEB path without optimization.
+
+    Replaying recorded images verifies path assembly, NEB force projection, and
+    barrier reporting directly through the shared periodic unwrapping,
+    NEB force projection, and barrier-resolution helpers without running
+    geometry optimization or establishing physical barrier accuracy on an
+    unverified model. Source ``energies`` precision is preserved for barrier
+    resolution so float32 rounding noise is never promoted to a resolved
+    barrier. Raw physical forces on all images, including both endpoints,
+    remain separate from projected interior NEB residuals.
+
+    The caller remains responsible for verifying consistent atom ordering,
+    fixed cell, composition, charge, spin, and reuse rights for external
+    records. Pass ``image_cells``, ``species``, ``charges``, and ``spins`` when
+    available so inconsistent or changing-cell records are rejected before
+    replay.
+
+    Args:
+        images: Recorded band coordinates with shape
+            ``(n_images, n_atoms, 3)`` and ``n_images >= 3``.
+        energies: Recorded potential energies with shape ``(n_images,)``.
+        forces: Recorded raw physical forces with shape
+            ``(n_images, n_atoms, 3)``.
+        cell: Optional fixed periodic simulation cell shared by every image.
+        image_cells: Optional per-image cells or ``(3, 3)`` cell matrices
+            (or ``(3,)`` orthorhombic lengths) with length ``n_images``. Every
+            image cell must match both image 0 and ``cell`` within
+            ``cell_tolerance``. Changing-cell paths are rejected.
+        cell_tolerance: Maximum allowed elementwise cell matrix difference
+            when validating ``image_cells``. Must be finite and non-negative.
+        species: Optional atom species, either a 1D sequence of length
+            ``n_atoms`` or a per-image 2D sequence of shape
+            ``(n_images, n_atoms)``. Per-image entries must match image 0 in
+            both composition and atom ordering.
+        charges: Optional total charge, either a single finite real scalar or a
+            per-image sequence of length ``n_images``. Per-image charges must
+            be consistent across all images.
+        spins: Optional spin state, either a single finite real scalar, a
+            non-empty string label, or a per-image sequence of length
+            ``n_images``. Per-image spin states must be consistent across all
+            images.
+        spring_constant: Parallel elastic spring constant used for interior
+            image spring forces.
+        climb: Whether to apply the climbing-image force projection on the
+            highest-energy interior image.
+        force_tolerance: Convergence threshold on ``max_neb_force`` used to
+            classify ``barrier_status``.
+
+    Returns:
+        NEBPathReplayResult: Zero-step ``NEBResult``, read-only recorded
+            energies, barrier summaries, raw per-image force norms including
+            endpoints, and per-image interior NEB force norms.
+
+    Raises:
+        TypeError: If ``cell``, ``image_cells``, ``species``, ``charges``,
+            ``spins``, or ``climb`` has an invalid type.
+        ValueError: If shapes, finiteness, dtypes, NEB controls, or fixed-cell,
+            species, charge, or spin consistency checks fail.
+    """
+
+    if cell is not None and not isinstance(cell, Cell):
+        raise TypeError("cell must be a Cell instance or None")
+    tol = _validate_nonnegative_float(cell_tolerance, "cell_tolerance")
+    cfg = NEBConfig(
+        spring_constant=spring_constant,
+        climb=climb,
+        climb_after_steps=0,
+        force_tolerance=force_tolerance,
+        max_steps=0,
+        record_history=False,
+    )
+
+    images_shape = _real_numeric_shape(images, "images")
+    if len(images_shape) != 3 or images_shape[2] != 3:
+        raise ValueError("images must have shape (n_images, n_atoms, 3)")
+    n_images, n_atoms, _ = images_shape
+    if n_images < 3:
+        raise ValueError("images must contain at least 3 images")
+    if n_atoms == 0:
+        raise ValueError("images must contain at least one atom")
+
+    energies_shape = _real_numeric_shape(energies, "energies")
+    if energies_shape != (n_images,):
+        raise ValueError(f"energies must have shape ({n_images},), got {energies_shape}")
+
+    forces_shape = _real_numeric_shape(forces, "forces")
+    if forces_shape != images_shape:
+        raise ValueError(f"forces must have shape {images_shape}, got {forces_shape}")
+
+    _validate_image_cells(
+        image_cells,
+        cell=cell,
+        n_images=n_images,
+        cell_tolerance=tol,
+    )
+    _validate_species(species, n_images=n_images, n_atoms=n_atoms)
+    _validate_charges(charges, n_images=n_images)
+    _validate_spins(spins, n_images=n_images)
+
+    energy_eps = _energy_precision_eps(energies)
+    n_interior = n_images - 2
+    xyz = 8 * n_atoms * 3
+    # images, unwrapped, wrapped output, forces, and 4 interior NEB projection arrays.
+    replay_bytes = xyz * (4 * n_images + 4 * n_interior) + 8 * (3 * n_images + n_interior)
+    _admission.admit(additional_bytes=replay_bytes)
+
+    images_f64 = _to_finite_f64(images, "images")
+    energies_f64 = _to_finite_f64(energies, "energies")
+    forces_f64 = _to_finite_f64(forces, "forces")
+
+    unwrapped = _unwrap_band_np(images_f64, cell, fp64=True)
+    neb_forces, f_perp, f_spring, tangents, saddle_index = _compute_neb_forces(
+        unwrapped,
+        energies_f64,
+        forces_f64[1:-1],
+        spring_constant=cfg.spring_constant,
+        climbing_active=cfg.climb,
+    )
+    max_neb_force = _max_atomic_force_norm(neb_forces)
+    all_finite = bool(
+        np.isfinite(max_neb_force)
+        and np.isfinite(neb_forces).all()
+        and np.isfinite(f_perp).all()
+        and np.isfinite(f_spring).all()
+        and np.isfinite(tangents).all()
+    )
+    if not all_finite:
+        converged = False
+        convergence_reason = "non_finite"
+    else:
+        converged = max_neb_force <= cfg.force_tolerance
+        convergence_reason = "force_tolerance" if converged else "max_steps"
+
+    barrier_status = _classify_barrier_status(
+        unwrapped,
+        energies_f64,
+        saddle_idx=saddle_index,
+        max_force=max_neb_force,
+        energy_eps=energy_eps,
+        converged=converged,
+        climbed=cfg.climb,
+    )
+
+    if cell is not None:
+        host_wrap = _make_host_wrapper_f64(cell)
+        wrapped_np = np.stack([host_wrap(unwrapped[idx]) for idx in range(n_images)])
+    else:
+        wrapped_np = unwrapped
+    with mx.stream(mx.cpu):
+        wrapped_mx = as_mx_array(wrapped_np, dtype=mx.float64)
+        mx.eval(wrapped_mx)
+
+    saddle_e = float(energies_f64[saddle_index])
+    neb_result = NEBResult(
+        images=wrapped_mx,
+        energies=_as_readonly_f64(energies_f64),
+        max_neb_force=float(max_neb_force),
+        saddle_index=int(saddle_index),
+        saddle_energy=saddle_e,
+        forward_barrier=float(saddle_e - float(energies_f64[0])),
+        reverse_barrier=float(saddle_e - float(energies_f64[-1])),
+        steps=0,
+        converged=converged,
+        convergence_reason=convergence_reason,
+        barrier_status=barrier_status,
+    )
+
+    raw_max_image_forces = _as_readonly_f64(
+        [_max_atomic_force_norm(forces_f64[idx]) for idx in range(n_images)]
+    )
+    endpoint_max_forces = (
+        float(raw_max_image_forces[0]),
+        float(raw_max_image_forces[-1]),
+    )
+    max_raw_interior_force = float(np.max(raw_max_image_forces[1:-1]))
+    interior_neb_forces = _as_readonly_f64(
+        [_max_atomic_force_norm(neb_forces[idx]) for idx in range(n_interior)]
+    )
+
+    return NEBPathReplayResult(
+        neb_result=neb_result,
+        energies=neb_result.energies,
+        forward_barrier=neb_result.forward_barrier,
+        reverse_barrier=neb_result.reverse_barrier,
+        saddle_index=neb_result.saddle_index,
+        barrier_status=neb_result.barrier_status,
+        raw_max_image_forces=raw_max_image_forces,
+        endpoint_max_forces=endpoint_max_forces,
+        max_raw_interior_force=max_raw_interior_force,
+        max_neb_force=neb_result.max_neb_force,
+        interior_neb_forces=interior_neb_forces,
+    )
+
+
 __all__ = [
     "BarrierStatus",
     "NEBConfig",
+    "NEBPathReplayResult",
     "NEBResult",
     "interpolate_neb_path",
+    "replay_neb_path",
     "run_neb",
 ]

@@ -15,6 +15,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LennardJonesPotential
 from mlx_atomistic.neb import (
     NEBConfig,
+    NEBPathReplayResult,
     NEBResult,
     _GlobalFireState,
     _idpp_energy_forces,
@@ -22,6 +23,7 @@ from mlx_atomistic.neb import (
     _minimum_image_np,
     _upwind_tangent,
     interpolate_neb_path,
+    replay_neb_path,
     run_neb,
 )
 from mlx_atomistic.neighbors import NeighborListManager
@@ -1194,3 +1196,512 @@ def test_periodic_float64_neb_preserves_sub_float32_precision_and_cell_limit(mon
     nd_wrapped = np.asarray(nd_res.images, dtype=np.float64)[:, 0, 0]
     assert nd_wrapped[0] == pytest.approx(5.0 + delta, rel=0.0, abs=1e-15)
     assert nd_wrapped[1] == pytest.approx((11.0 + delta) - l_stored, rel=0.0, abs=1e-15)
+
+
+def _make_fixed_cell_periodic_replay_control() -> tuple[
+    Cell, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Build a synthetic 5-image periodic 4-atom vacancy-hop control path."""
+
+    box = 5.75
+    cell = Cell.cubic(box)
+    cell_matrix = np.diag([box, box, box])
+    image_cells = np.broadcast_to(cell_matrix, (5, 3, 3)).copy()
+
+    # Atom 0 hops across the x = 5.75 periodic face with uneven spacing around image 1
+    # so spring projection is non-zero while all interior tangents stay exact along +x.
+    x_hop = np.array([5.09, 5.39, 5.75, 6.08, 6.41], dtype=np.float64)
+    spectators = np.array(
+        [
+            [1.4375, 1.4375, 1.4375],
+            [2.875, 4.3125, 1.4375],
+            [4.3125, 2.875, 4.3125],
+        ],
+        dtype=np.float64,
+    )
+    images = np.empty((5, 4, 3), dtype=np.float64)
+    for idx, x_val in enumerate(x_hop):
+        images[idx, 0] = [x_val % box, 2.875, 2.875]
+        images[idx, 1:] = spectators
+
+    energies = np.array([-250.00, -249.62, -249.20, -249.54, -249.85], dtype=np.float64)
+    forces = np.zeros((5, 4, 3), dtype=np.float64)
+    # Non-zero, distinct raw endpoint forces so unrelaxed endpoints are never hidden.
+    forces[0, 0] = [0.09, 0.12, 0.0]
+    forces[4, 3] = [0.0, 0.06, 0.08]
+    # Large raw parallel slope forces on interior images 1 and 3, small NEB residuals.
+    forces[1, 0] = [-1.40, 0.010, 0.0]
+    forces[1, 1] = [0.0, 0.020, 0.0]
+    forces[2, 0] = [0.012, 0.005, 0.0]
+    forces[2, 1] = [0.0, 0.004, 0.0]
+    forces[3, 0] = [1.25, 0.0, 0.008]
+    forces[3, 2] = [0.0, 0.0, 0.018]
+    return cell, image_cells, images, energies, forces
+
+
+def test_replay_neb_path_fixed_cell_periodic_control_and_statuses():
+    cell, image_cells, images, energies, forces = _make_fixed_cell_periodic_replay_control()
+    species = [["Fe", "Fe", "Fe", "Fe"] for _ in range(5)]
+    charges = [0.0] * 5
+    spins = [8.0] * 5
+
+    res = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=cell,
+        image_cells=image_cells,
+        species=species,
+        charges=charges,
+        spins=spins,
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.05,
+    )
+
+    assert isinstance(res, NEBPathReplayResult)
+    assert res.neb_result.steps == 0
+    assert res.neb_result.images.dtype == mx.float64
+    assert res.neb_result.converged
+    assert res.neb_result.convergence_reason == "force_tolerance"
+    assert res.barrier_status == "resolved"
+    assert res.has_resolved_barrier
+
+    # Read-only float64 NumPy outputs.
+    for arr in (res.energies, res.raw_max_image_forces, res.interior_neb_forces):
+        assert arr.dtype == np.float64
+        assert not arr.flags.writeable
+    np.testing.assert_allclose(res.energies, energies, rtol=0.0, atol=1e-14)
+
+    # Barriers and saddle index.
+    assert res.saddle_index == 2
+    assert res.forward_barrier == pytest.approx(0.80, rel=0.0, abs=1e-13)
+    assert res.reverse_barrier == pytest.approx(0.65, rel=0.0, abs=1e-13)
+
+    # Raw per-image forces stay strictly distinct from projected NEB residuals.
+    expected_raw = np.array(
+        [
+            0.15,
+            float(np.hypot(1.40, 0.010)),
+            float(np.hypot(0.012, 0.005)),
+            float(np.hypot(1.25, 0.008)),
+            0.10,
+        ],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(res.raw_max_image_forces, expected_raw, rtol=0.0, atol=1e-13)
+    assert res.endpoint_max_forces == (
+        pytest.approx(0.15, rel=0.0, abs=1e-13),
+        pytest.approx(0.10, rel=0.0, abs=1e-13),
+    )
+    assert res.max_raw_interior_force == pytest.approx(expected_raw[1], rel=0.0, abs=1e-13)
+
+    # Analytic interior NEB forces:
+    # image 1: d_plus - d_minus = 0.36 - 0.30 = 0.06 -> f_spring = 0.5 * 0.06 = 0.03 along +x.
+    # image 2 (climbing): f_climb on atom 0 = (-0.012, 0.005, 0.0) -> norm = 0.013.
+    # image 3: d_plus - d_minus = 0 -> max perp force is 0.018 on atom 2.
+    expected_neb_climb = np.array(
+        [float(np.hypot(0.03, 0.010)), 0.013, 0.018],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(res.interior_neb_forces, expected_neb_climb, rtol=0.0, atol=1e-12)
+    assert res.max_neb_force == pytest.approx(float(np.max(expected_neb_climb)), rel=0.0, abs=1e-12)
+    assert res.endpoint_max_forces[0] > res.max_neb_force
+    assert res.max_raw_interior_force > 40.0 * res.max_neb_force
+
+    # Exact barrier, endpoint, and interior residual exchange under path reversal.
+    rev = replay_neb_path(
+        images[::-1],
+        energies[::-1],
+        forces[::-1],
+        cell=cell,
+        image_cells=image_cells[::-1],
+        species=species[::-1],
+        charges=charges[::-1],
+        spins=spins[::-1],
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.05,
+    )
+    assert rev.barrier_status == "resolved" and rev.has_resolved_barrier
+    assert rev.saddle_index == 2
+    assert rev.forward_barrier == pytest.approx(res.reverse_barrier, rel=0.0, abs=1e-13)
+    assert rev.reverse_barrier == pytest.approx(res.forward_barrier, rel=0.0, abs=1e-13)
+    assert rev.endpoint_max_forces == (res.endpoint_max_forces[1], res.endpoint_max_forces[0])
+    np.testing.assert_allclose(
+        rev.raw_max_image_forces, res.raw_max_image_forces[::-1], rtol=0.0, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        rev.interior_neb_forces, res.interior_neb_forces[::-1], rtol=0.0, atol=1e-12
+    )
+    assert rev.max_neb_force == pytest.approx(res.max_neb_force, rel=0.0, abs=1e-12)
+
+    # Tight force tolerance classifies the same path as not_converged.
+    tight = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=cell,
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.02,
+    )
+    assert not tight.neb_result.converged
+    assert tight.barrier_status == "not_converged"
+    assert not tight.has_resolved_barrier
+
+    # Disabling climb changes the saddle projection and classifies as not_climbed.
+    no_climb = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=cell,
+        spring_constant=0.5,
+        climb=False,
+        force_tolerance=0.05,
+    )
+    assert no_climb.neb_result.converged
+    assert no_climb.barrier_status == "not_climbed"
+    assert not no_climb.has_resolved_barrier
+    # Image 2 non-climbing: d_plus - d_minus = 0.33 - 0.36 = -0.03 -> f_spring = -0.015.
+    expected_saddle_non_climb = float(np.hypot(-0.015, 0.005))
+    assert no_climb.interior_neb_forces[1] == pytest.approx(
+        expected_saddle_non_climb, rel=0.0, abs=1e-12
+    )
+    assert no_climb.interior_neb_forces[1] != pytest.approx(
+        res.interior_neb_forces[1], rel=0.0, abs=1e-4
+    )
+
+    # Monotone downhill path converges numerically and reports below_endpoints.
+    downhill_energies = np.array([-249.20, -249.35, -249.50, -249.65, -249.80], dtype=np.float64)
+    downhill_forces = np.zeros_like(forces)
+    downhill_forces[1:4, 0, 0] = 0.50
+    downhill = replay_neb_path(
+        images,
+        downhill_energies,
+        downhill_forces,
+        cell=cell,
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.60,
+    )
+    assert downhill.neb_result.converged
+    assert downhill.barrier_status == "below_endpoints"
+    assert not downhill.has_resolved_barrier
+
+    # Non-periodic replay and periodic self-hop with identical wrapped endpoints work cleanly.
+    non_periodic = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=None,
+        species=["Fe", "Fe", "Fe", "Fe"],
+        charges=0.0,
+        spins="collinear",
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.05,
+    )
+    assert non_periodic.neb_result.steps == 0
+    assert non_periodic.forward_barrier == pytest.approx(0.80, rel=0.0, abs=1e-13)
+
+    # Endpoints 0 and 4 wrap to the exact same position x = 0.0 (periodic self-hop),
+    # while preserving sub-float32 energy differences.
+    delta = 1e-10
+    self_cell = Cell.cubic(8.0)
+    self_images = np.array(
+        [
+            [[0.0, 4.0, 4.0]],
+            [[2.0, 4.0, 4.0]],
+            [[4.0, 4.0, 4.0]],
+            [[6.0, 4.0, 4.0]],
+            [[8.0, 4.0, 4.0]],
+        ],
+        dtype=np.float64,
+    )
+    self_energies = np.array([0.0, 0.5, 1.0 + delta, 0.5, 2.0 * delta], dtype=np.float64)
+    self_forces = np.zeros_like(self_images)
+    self_res = replay_neb_path(
+        self_images,
+        self_energies,
+        self_forces,
+        cell=self_cell,
+        species=[0],
+        force_tolerance=1e-12,
+    )
+    assert self_res.barrier_status == "resolved"
+    assert self_res.forward_barrier == pytest.approx(1.0 + delta, rel=0.0, abs=1e-15)
+    assert self_res.reverse_barrier == pytest.approx(1.0 - delta, rel=0.0, abs=1e-15)
+
+    # Realistic non-dyadic float64 cell matrices (e.g. 5.66 A) pass default cell_tolerance=1e-6.
+    nd_mats = np.broadcast_to(np.diag([5.66, 5.66, 5.66]), (5, 3, 3)).copy()
+    nd_res = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=Cell.cubic(5.66),
+        image_cells=nd_mats,
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.05,
+    )
+    assert nd_res.barrier_status == "resolved"
+
+    # Orthorhombic (n_images, 3) length array passes for fixed cell and fails on drift.
+    ortho_lengths = np.broadcast_to(np.array([5.75, 5.75, 5.75]), (5, 3)).copy()
+    ortho_res = replay_neb_path(
+        images,
+        energies,
+        forces,
+        cell=cell,
+        image_cells=ortho_lengths,
+        spring_constant=0.5,
+        climb=True,
+        force_tolerance=0.05,
+    )
+    assert ortho_res.barrier_status == "resolved"
+    bad_ortho = ortho_lengths.copy()
+    bad_ortho[2, 1] += 0.01
+    with pytest.raises(ValueError, match="changing-cell"):
+        replay_neb_path(images, energies, forces, cell=cell, image_cells=bad_ortho)
+
+
+def test_replay_neb_path_refuses_huge_band_before_allocation(monkeypatch):
+    huge_images = np.broadcast_to(np.zeros((1, 3), dtype=np.float32), (5, 5_000_000, 3))
+    huge_forces = np.broadcast_to(np.zeros((1, 3), dtype=np.float32), (5, 5_000_000, 3))
+    energies = np.zeros(5, dtype=np.float64)
+
+    def deny(*, additional_bytes: int) -> int:
+        assert additional_bytes > 1 << 30
+        raise MemoryError("budget exhausted")
+
+    orig_array = np.array
+
+    def guarded_array(obj, *args, **kwargs):
+        if np.size(obj) > 1024:
+            pytest.fail(f"copied large array of size {np.size(obj)} before admission")
+        return orig_array(obj, *args, **kwargs)
+
+    monkeypatch.setattr(neb_module._admission, "admit", deny)
+    monkeypatch.setattr(np, "array", guarded_array)
+    with pytest.raises(MemoryError, match="budget exhausted"):
+        replay_neb_path(huge_images, energies, huge_forces)
+
+
+def test_replay_neb_path_preserves_source_energy_precision_for_barrier_resolution():
+    images = np.zeros((3, 1, 3), dtype=np.float64)
+    images[:, 0, 0] = [-1.0, 0.0, 1.0]
+    forces = np.zeros_like(images)
+
+    # Single float32 ULP at -1000 is 6.10e-5, below 4 * finfo(float32).eps * 1000 = 4.77e-4.
+    x32 = np.float32(-1000.0)
+    e32_ulp = np.array([x32, np.nextafter(x32, np.float32(0.0)), x32], dtype=np.float32)
+    res_f32_np = replay_neb_path(images, e32_ulp, forces, climb=True)
+    assert res_f32_np.forward_barrier > 0.0
+    assert res_f32_np.barrier_status == "below_endpoints"
+    assert not res_f32_np.has_resolved_barrier
+
+    res_f32_mx = replay_neb_path(images, mx.array(e32_ulp, dtype=mx.float32), forces, climb=True)
+    assert res_f32_mx.barrier_status == "below_endpoints"
+    assert not res_f32_mx.has_resolved_barrier
+
+    # Analogous float64 single-ULP bump is also below_endpoints.
+    x64 = np.float64(-1000.0)
+    e64_ulp = np.array([x64, np.nextafter(x64, np.float64(0.0)), x64], dtype=np.float64)
+    res_f64_ulp = replay_neb_path(images, e64_ulp, forces, climb=True)
+    assert res_f64_ulp.forward_barrier > 0.0
+    assert res_f64_ulp.barrier_status == "below_endpoints"
+    assert not res_f64_ulp.has_resolved_barrier
+
+    # Real float32 barrier well above 4-ULP resolution still classifies as resolved.
+    e32_real = np.array([-1000.0, -999.2, -999.85], dtype=np.float32)
+    res_f32_real = replay_neb_path(images, e32_real, forces, climb=True)
+    assert res_f32_real.barrier_status == "resolved"
+    assert res_f32_real.has_resolved_barrier
+    assert res_f32_real.forward_barrier == pytest.approx(0.8, abs=1e-4)
+    assert res_f32_real.reverse_barrier == pytest.approx(0.65, abs=1e-4)
+
+
+def test_replay_neb_path_rejects_changing_cells_and_invalid_inputs():
+    cell, image_cells, images, energies, forces = _make_fixed_cell_periodic_replay_control()
+
+    # Refusal of Li3PO4-like ~0.03 A cell drift (array and Cell sequence forms).
+    li3po4_cell = Cell.orthorhombic([10.50, 6.12, 4.92])
+    li3po4_mats = np.broadcast_to(np.diag([10.50, 6.12, 4.92]), (5, 3, 3)).copy()
+    li3po4_mats[2, 0, 0] += 0.03
+    with pytest.raises(ValueError, match="changing-cell"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=li3po4_cell,
+            image_cells=li3po4_mats,
+        )
+    li3po4_cell_objs = [Cell(mat) for mat in li3po4_mats]
+    with pytest.raises(ValueError, match="changing-cell"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=li3po4_cell,
+            image_cells=li3po4_cell_objs,
+        )
+
+    # Refusal of MgSc2Se4-like ~0.0035 A cell drift.
+    mg_cell = Cell.cubic(11.20)
+    mg_mats = np.broadcast_to(np.diag([11.20, 11.20, 11.20]), (5, 3, 3)).copy()
+    mg_mats[3, 0, 0] += 0.0035
+    with pytest.raises(ValueError, match="changing-cell"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=mg_cell,
+            image_cells=mg_mats,
+        )
+
+    # Opposite small drifts around image 0 whose total span exceeds cell_tolerance.
+    sym_cell = Cell.cubic(10.0)
+    sym_mats = np.broadcast_to(np.diag([10.0, 10.0, 10.0]), (5, 3, 3)).copy()
+    sym_mats[1, 0, 0] += 7e-7
+    sym_mats[2, 0, 0] -= 7e-7
+    with pytest.raises(ValueError, match="changing-cell"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=sym_cell,
+            image_cells=sym_mats,
+            cell_tolerance=1e-6,
+        )
+
+    # Constant image_cells that do not match the fixed reference cell.
+    with pytest.raises(ValueError, match="does not match fixed cell"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=Cell.cubic(10.0),
+            image_cells=image_cells,
+        )
+
+    # image_cells without a fixed cell, wrong length, bad shape, or non-positive det.
+    with pytest.raises(ValueError, match="cell must be provided"):
+        replay_neb_path(images, energies, forces, cell=None, image_cells=image_cells)
+    with pytest.raises(ValueError, match="image_cells"):
+        replay_neb_path(images, energies, forces, cell=cell, image_cells=image_cells[:4])
+    with pytest.raises(ValueError, match="determinant"):
+        bad_det = image_cells.copy()
+        bad_det[0, 0, 0] = -5.66
+        replay_neb_path(images, energies, forces, cell=cell, image_cells=bad_det)
+    with pytest.raises(ValueError, match="finite"):
+        nan_cells = image_cells.copy()
+        nan_cells[1, 0, 0] = np.nan
+        replay_neb_path(images, energies, forces, cell=cell, image_cells=nan_cells)
+
+    # Mismatched per-image species (composition change and atom-order swap).
+    bad_comp = [["Li", "P", "O", "O"]] * 5
+    bad_comp[2] = ["Li", "Li", "O", "O"]
+    with pytest.raises(ValueError, match="inconsistent species"):
+        replay_neb_path(images, energies, forces, cell=cell, species=bad_comp)
+
+    swapped_order = np.array([["Li", "P", "O", "O"]] * 5)
+    swapped_order[1] = ["P", "Li", "O", "O"]
+    with pytest.raises(ValueError, match="inconsistent species"):
+        replay_neb_path(images, energies, forces, cell=cell, species=swapped_order)
+
+    with pytest.raises(ValueError, match="species"):
+        replay_neb_path(images, energies, forces, cell=cell, species="FeFeFeFe")
+    with pytest.raises(ValueError, match="species"):
+        replay_neb_path(images, energies, forces, cell=cell, species=["Fe", "Fe"])
+    with pytest.raises(ValueError, match="species"):
+        replay_neb_path(images, energies, forces, cell=cell, species=[-1, 26, 26, 26])
+    with pytest.raises(ValueError, match="species"):
+        replay_neb_path(images, energies, forces, cell=cell, species=[True, True, True, True])
+
+    # Mismatched per-image charges and invalid charge values.
+    with pytest.raises(ValueError, match="inconsistent charge"):
+        replay_neb_path(images, energies, forces, cell=cell, charges=[0.0, 0.0, 1.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="charges"):
+        replay_neb_path(images, energies, forces, cell=cell, charges=[0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="charges"):
+        replay_neb_path(images, energies, forces, cell=cell, charges=[0.0, np.nan, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="charges"):
+        replay_neb_path(images, energies, forces, cell=cell, charges=True)
+
+    # Mismatched per-image spins (numeric and string) and invalid spin values.
+    with pytest.raises(ValueError, match="inconsistent spin"):
+        replay_neb_path(images, energies, forces, cell=cell, spins=[8.0, 8.0, 6.0, 8.0, 8.0])
+    with pytest.raises(ValueError, match="inconsistent spin"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=cell,
+            spins=["collinear", "collinear", "non-spin-polarized", "collinear", "collinear"],
+        )
+    with pytest.raises(ValueError, match="inconsistent spin"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=cell,
+            spins=np.array(["ferro", "ferro", "antiferro", "ferro", "ferro"]),
+        )
+    with pytest.raises(ValueError, match="spins"):
+        replay_neb_path(
+            images,
+            energies,
+            forces,
+            cell=cell,
+            spins=[0.0, "collinear", 0.0, 0.0, 0.0],
+        )
+    with pytest.raises(ValueError, match="spins"):
+        replay_neb_path(images, energies, forces, cell=cell, spins=[0.0, 0.0])
+    with pytest.raises(ValueError, match="spins"):
+        replay_neb_path(images, energies, forces, cell=cell, spins=True)
+
+    # Non-finite images, energies, and forces.
+    bad_images = images.copy()
+    bad_images[1, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        replay_neb_path(bad_images, energies, forces, cell=cell)
+
+    bad_energies = energies.copy()
+    bad_energies[2] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        replay_neb_path(images, bad_energies, forces, cell=cell)
+
+    bad_forces = forces.copy()
+    bad_forces[4, 0, 1] = -np.inf
+    with pytest.raises(ValueError, match="finite"):
+        replay_neb_path(images, energies, bad_forces, cell=cell)
+
+    # Mismatched shapes, bad dtypes, and invalid controls.
+    with pytest.raises(ValueError, match="at least 3 images"):
+        replay_neb_path(images[:2], energies[:2], forces[:2], cell=cell)
+    with pytest.raises(ValueError, match="at least one atom"):
+        replay_neb_path(
+            np.zeros((3, 0, 3)),
+            np.zeros(3),
+            np.zeros((3, 0, 3)),
+            cell=cell,
+        )
+    with pytest.raises(ValueError, match="energies must have shape"):
+        replay_neb_path(images, energies[:4], forces, cell=cell)
+    with pytest.raises(ValueError, match="energies must have shape"):
+        replay_neb_path(images, energies[:, None], forces, cell=cell)
+    with pytest.raises(ValueError, match="forces must have shape"):
+        replay_neb_path(images, energies, forces[:, :3, :], cell=cell)
+    with pytest.raises(ValueError, match="real numeric dtype"):
+        replay_neb_path(images.astype(np.complex128), energies, forces, cell=cell)
+    with pytest.raises(TypeError, match="Cell"):
+        replay_neb_path(images, energies, forces, cell=image_cells[0])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cell_tolerance"):
+        replay_neb_path(images, energies, forces, cell=cell, cell_tolerance=-1e-6)
+    with pytest.raises(ValueError, match="cell_tolerance"):
+        replay_neb_path(images, energies, forces, cell=cell, cell_tolerance=True)
+    with pytest.raises(TypeError, match="climb"):
+        replay_neb_path(images, energies, forces, cell=cell, climb=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="force_tolerance"):
+        replay_neb_path(images, energies, forces, cell=cell, force_tolerance=0.0)
