@@ -1,4 +1,4 @@
-"""Harmonic modes, numerical Hessians and torsional inertia against independent references."""
+"""Harmonic modes, Hessians, torsional inertia and rotation against independent references."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from mlx_atomistic.qc import (
     build_ri_integrals,
     compute_harmonic_modes,
     compute_numerical_hessian,
+    compute_rigid_rotor_thermal,
     compute_torsional_inertia,
     load_basis,
     rotate_to_dihedral,
@@ -385,6 +386,12 @@ def test_refused_memory_comes_before_any_work(monkeypatch):
     monkeypatch.setattr(module, "_real_array", fail)
     with pytest.raises(MemoryError, match="refused"):
         compute_torsional_inertia(_molecule(_BENT), np.eye(3), masses_u=[16.0, 1.0, 1.0])
+    monkeypatch.setattr(module, "_real_masses", fail)
+    monkeypatch.setattr(module, "_principal_axes", fail)
+    with pytest.raises(MemoryError, match="refused"):
+        compute_rigid_rotor_thermal(
+            _molecule(_BENT), masses_u=[16.0, 1.0, 1.0], symmetry_number=1, temperature_k=300.0
+        )
 
 
 def test_memory_requests_cover_the_measured_peak(monkeypatch):
@@ -618,3 +625,186 @@ def test_torsional_inertia_sets_the_levels_of_the_free_rotor():
     planck, avogadro = 6.62607015e-34 / (2.0 * math.pi), 6.02214076e23
     gap = planck**2 / (2.0 * inertia * _U_KG * 1e-20) * avogadro * 1e-3
     assert rotor.first_excitation_kj_mol == pytest.approx(gap, rel=1e-8)
+
+
+_PLANCK_J_S, _BOLTZMANN_J_K, _GAS_KJ_MOL_K = 6.62607015e-34, 1.380649e-23, 8.31446261815324e-3
+
+
+def _inertia_tensor(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
+    """Return the tensor in kg m**2 from the distances of all pairs, without a center of mass."""
+
+    tensor = np.zeros((3, 3))
+    for i in range(len(positions)):
+        for j in range(i):
+            arm = (positions[i] - positions[j]) * _BOHR_M
+            pair = masses[i] * masses[j] / np.sum(masses) * _U_KG
+            tensor += pair * (arm @ arm * np.eye(3) - np.outer(arm, arm))
+    return tensor
+
+
+@pytest.mark.parametrize(("masses", "symmetry"), [((14.0, 14.0), 2), ((12.0, 15.9949), 1)])
+def test_dumbbell_rotates_about_two_axes(masses, symmetry):
+    positions = np.array([[0.3, -0.2, 0.5], [1.5, 1.4, 0.2]])
+    result = compute_rigid_rotor_thermal(
+        _molecule(positions), masses_u=masses, symmetry_number=symmetry, temperature_k=310.0
+    )
+    reduced = masses[0] * masses[1] / sum(masses) * _U_KG
+    moment = reduced * float(np.sum((positions[0] - positions[1]) ** 2)) * _BOHR_M**2
+    # The textbook form with Planck's constant.
+    partition = 8.0 * math.pi**2 * moment * _BOLTZMANN_J_K * 310.0 / _PLANCK_J_S**2 / symmetry
+    theta = _PLANCK_J_S**2 / (8.0 * math.pi**2 * moment * _BOLTZMANN_J_K)
+    assert result.rotational_temperatures_k == pytest.approx((theta, theta), rel=1e-8)
+    assert result.log_partition_function == pytest.approx(math.log(partition), abs=1e-8)
+    assert result.internal_energy_kj_mol == pytest.approx(_GAS_KJ_MOL_K * 310.0, rel=1e-14)
+    assert result.heat_capacity_kj_mol_k == pytest.approx(_GAS_KJ_MOL_K, rel=1e-14)
+    assert result.entropy_kj_mol_k == pytest.approx(
+        _GAS_KJ_MOL_K * (1.0 + math.log(partition)), rel=1e-8
+    )
+    assert (result.temperature_k, result.symmetry_number) == (310.0, symmetry)
+
+
+# A symmetric top with a threefold axis, as in ammonia, and an asymmetric one.
+_PYRAMID = np.array([[0.0, 0.0, 0.7], [1.8, 0.0, 0.0], [-0.9, 1.8, 0.0], [-0.9, -1.8, 0.0]])
+_PYRAMID[2:, 1] *= math.sqrt(3.0) / 2.0
+
+
+@pytest.mark.parametrize(
+    ("positions", "masses", "symmetry"),
+    [(_PYRAMID, np.array([14.0, 1.0, 1.0, 1.0]), 3), (_TWISTED, _MASSES, 1)],
+)
+def test_nonlinear_molecule_rotates_about_three_axes(positions, masses, symmetry):
+    result = compute_rigid_rotor_thermal(
+        _molecule(positions), masses_u=masses, symmetry_number=symmetry, temperature_k=298.15
+    )
+    tensor = _inertia_tensor(positions, masses)
+    scale = 8.0 * math.pi**2 * _BOLTZMANN_J_K / _PLANCK_J_S**2
+    # The determinant is the product of the three moments.
+    partition = math.sqrt(math.pi * (298.15 * scale) ** 3 * np.linalg.det(tensor)) / symmetry
+    temperatures = result.rotational_temperatures_k
+    assert type(temperatures) is tuple and all(type(value) is float for value in temperatures)
+    assert temperatures == pytest.approx(1.0 / (scale * np.linalg.eigvalsh(tensor)), rel=1e-8)
+    assert result.log_partition_function == pytest.approx(math.log(partition), abs=1e-7)
+    assert result.internal_energy_kj_mol == pytest.approx(1.5 * _GAS_KJ_MOL_K * 298.15, rel=1e-14)
+    assert result.heat_capacity_kj_mol_k == pytest.approx(1.5 * _GAS_KJ_MOL_K, rel=1e-14)
+    assert result.helmholtz_energy_kj_mol == pytest.approx(
+        result.internal_energy_kj_mol - 298.15 * result.entropy_kj_mol_k, rel=1e-13
+    )
+    # The entropy is also the slope of the free energy.
+    below, above = (
+        compute_rigid_rotor_thermal(
+            _molecule(positions), masses_u=masses, symmetry_number=symmetry, temperature_k=value
+        ).helmholtz_energy_kj_mol
+        for value in (298.14, 298.16)
+    )
+    assert result.entropy_kj_mol_k == pytest.approx((below - above) / 0.02, rel=1e-8)
+
+
+def test_rotation_depends_on_masses_and_symmetry_but_not_on_the_frame():
+    def rotation(positions, masses, symmetry=1):
+        return compute_rigid_rotor_thermal(
+            _molecule(positions), masses_u=masses, symmetry_number=symmetry, temperature_k=300.0
+        )
+
+    expected = rotation(_TWISTED, _MASSES)
+    turn = np.linalg.qr(np.random.default_rng(6).normal(size=(3, 3)))[0]
+    order = [2, 0, 3, 1]
+    moved = rotation(_TWISTED[order] @ turn.T + [40.0, -7.0, 3.0], _MASSES[order])
+    assert moved.rotational_temperatures_k == pytest.approx(
+        expected.rotational_temperatures_k, rel=1e-12
+    )
+    assert moved.helmholtz_energy_kj_mol == pytest.approx(
+        expected.helmholtz_energy_kj_mol, rel=1e-12
+    )
+
+    # A heavier isotope closes the levels, which raises the entropy.
+    heavier = rotation(_TWISTED, _MASSES + [0.0, 1.0, 0.0, 0.0])
+    for heavy, light in zip(
+        heavier.rotational_temperatures_k, expected.rotational_temperatures_k, strict=True
+    ):
+        assert heavy < light
+    assert heavier.entropy_kj_mol_k > expected.entropy_kj_mol_k
+    assert heavier.internal_energy_kj_mol == expected.internal_energy_kj_mol
+
+    # Twice the symmetry number halves the distinct orientations.
+    halved = rotation(_TWISTED, _MASSES, np.int64(2))
+    assert type(halved.symmetry_number) is int
+    step = _GAS_KJ_MOL_K * math.log(2.0)
+    assert halved.helmholtz_energy_kj_mol - expected.helmholtz_energy_kj_mol == pytest.approx(
+        300.0 * step, rel=1e-12
+    )
+    assert expected.entropy_kj_mol_k - halved.entropy_kj_mol_k == pytest.approx(step, rel=1e-12)
+    for name in ("internal_energy_kj_mol", "heat_capacity_kj_mol_k", "rotational_temperatures_k"):
+        assert getattr(halved, name) == getattr(expected, name)
+
+
+@pytest.mark.parametrize(("offset", "n_axes"), [(0.0, 2), (1e-5, 2), (1e-2, 3)])
+def test_rotation_counts_axes_like_the_harmonic_modes(offset, n_axes):
+    positions = np.array([[-2.2, 0.0, 0.0], [0.0, offset, 0.0], [2.2, 0.0, 0.0]])
+    result = compute_rigid_rotor_thermal(
+        _molecule(positions), masses_u=[16.0, 12.0, 16.0], symmetry_number=2, temperature_k=300.0
+    )
+    assert len(result.rotational_temperatures_k) == n_axes
+    assert result.heat_capacity_kj_mol_k == pytest.approx(0.5 * n_axes * _GAS_KJ_MOL_K)
+
+
+def test_low_temperature_shows_in_the_rotational_temperatures():
+    # The classical limit fails here. The result says so and is not replaced.
+    result = compute_rigid_rotor_thermal(
+        _molecule(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]])),
+        masses_u=[1.00782503, 1.00782503],
+        symmetry_number=2,
+        temperature_k=20.0,
+    )
+    assert max(result.rotational_temperatures_k) > 80.0 > result.temperature_k
+    assert result.entropy_kj_mol_k < 0.0
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "message"),
+    [
+        ({"system": _BENT}, TypeError, "MolecularSystem"),
+        ({"system": _molecule(_BENT[:1])}, ValueError, "at least two atoms"),
+        ({"masses_u": [16.0, 1.0]}, ValueError, r"masses_u must have shape \(3,\)"),
+        ({"masses_u": [16.0, 1.0, 0.0]}, ValueError, "positive"),
+        ({"masses_u": [16.0, 1.0, np.nan]}, ValueError, "finite"),
+        ({"masses_u": [16.0, 1.0, True]}, TypeError, "real numbers"),
+        ({"masses_u": [1e-320] * 3}, ValueError, "rotational temperatures exceed"),
+        ({"symmetry_number": 0}, ValueError, "at least 1"),
+        ({"symmetry_number": True}, TypeError, "integer"),
+        ({"symmetry_number": 2.0}, TypeError, "integer"),
+        ({"temperature_k": 0.0}, ValueError, "positive"),
+        ({"temperature_k": -1.0}, ValueError, "positive"),
+        ({"temperature_k": np.inf}, ValueError, "finite"),
+        ({"temperature_k": True}, TypeError, "real number"),
+        ({"temperature_k": [300.0]}, TypeError, "real number"),
+        ({"temperature_k": 1.7e308}, ValueError, "thermal quantities exceed"),
+        ({"temperature_k": 5e-324}, ValueError, "thermal quantities exceed"),
+    ],
+)
+def test_unsuitable_rotation_inputs_are_refused(changes, error, message):
+    inputs = {
+        "system": _molecule(_BENT),
+        "masses_u": [16.0, 1.0, 1.0],
+        "symmetry_number": 1,
+        "temperature_k": 300.0,
+    }
+    inputs.update(changes)
+    with pytest.raises(error, match=message):
+        compute_rigid_rotor_thermal(inputs.pop("system"), **inputs)
+
+
+def test_one_small_memory_request_covers_the_rotation(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    molecule = _molecule(20.0 * np.random.default_rng(5).normal(size=(400, 3)))
+    inputs = {"masses_u": [4.0] * 400, "symmetry_number": 1, "temperature_k": 300.0}
+    compute_rigid_rotor_thermal(molecule, **inputs)
+    requests.clear()
+    tracemalloc.start()
+    compute_rigid_rotor_thermal(molecule, **inputs)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(requests) == 1
+    assert peak < requests[0] < 5 * peak

@@ -395,8 +395,10 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.vibrations import (
         HarmonicModes,
         NumericalHessian,
+        RigidRotorThermal,
         compute_harmonic_modes,
         compute_numerical_hessian,
+        compute_rigid_rotor_thermal,
         compute_torsional_inertia,
     )
 
@@ -578,6 +580,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.ensemble_spectroscopy",
         "ReplicaTrajectorySlice",
     ),
+    "RigidRotorThermal": ("mlx_atomistic.qc.vibrations", "RigidRotorThermal"),
     "SAFIReFrequencyResult": ("mlx_atomistic.qc.photophysics", "SAFIReFrequencyResult"),
     "SCFGuess": ("mlx_atomistic.qc.scf_guess", "SCFGuess"),
     "SCFSummary": ("mlx_atomistic.qc.scf_summary", "SCFSummary"),
@@ -755,6 +758,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "compute_point_charge_attraction",
     ),
     "compute_riccsd_triples": ("mlx_atomistic.qc.ccsd", "compute_riccsd_triples"),
+    "compute_rigid_rotor_thermal": (
+        "mlx_atomistic.qc.vibrations",
+        "compute_rigid_rotor_thermal",
+    ),
     "compute_s0_triplet_soc": ("mlx_atomistic.qc.soc", "compute_s0_triplet_soc"),
     "compute_schwarz_shell_pair_bounds": (
         "mlx_atomistic.qc._eri_metal",
@@ -1099,6 +1106,7 @@ __all__ = [
     "RateParameterEntry",
     "ReplicaDecorrelationInfo",
     "ReplicaTrajectorySlice",
+    "RigidRotorThermal",
     "SAFIReFrequencyResult",
     "SCFGuess",
     "SCFSummary",
@@ -1204,6 +1212,7 @@ __all__ = [
     "compute_permanent_mm_field",
     "compute_point_charge_attraction",
     "compute_riccsd_triples",
+    "compute_rigid_rotor_thermal",
     "compute_s0_triplet_soc",
     "compute_schwarz_shell_pair_bounds",
     "compute_soc_1e_integrals",
