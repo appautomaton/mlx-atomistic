@@ -61,6 +61,7 @@ from mlx_atomistic.md import (
     SimulationState,
     Thermostat,
     _resolve_pressure_diagnostics,
+    _stored_restraint_force_is_unverifiable,
 )
 from mlx_atomistic.minimize import MinimizationResult, minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager, _bounded_metal_md_cache
@@ -747,6 +748,10 @@ class Simulation:
                 virtual_sites=virtual_sites,
                 compile_force_evaluator=resolved_compile,
             )
+        if _stored_restraint_force_is_unverifiable(
+            carry.force_terms, checkpoint.positions, carry.cell
+        ):
+            carry.invalidate_forces()
 
         return cls(
             positions=checkpoint.positions,

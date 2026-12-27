@@ -82,7 +82,7 @@ from mlx_atomistic.force_runtime import (
     _ExclusiveRouteProfiler,
     _PreparedForcePipeline,
 )
-from mlx_atomistic.forcefields import HarmonicBondPotential
+from mlx_atomistic.forcefields import HarmonicBondPotential, PositionalRestraintPotential
 from mlx_atomistic.lj import LennardJonesPotential, _lj_workspace_bytes
 from mlx_atomistic.metal_kernels import _fused_langevin_baoab_drift
 from mlx_atomistic.neighbors import (
@@ -2344,6 +2344,25 @@ def _continuous_molecule_positions(
     if offsets is None:
         return positions
     return positions + mx.array(offsets, dtype=positions.dtype)
+
+
+def _stored_restraint_force_is_unverifiable(
+    force_terms: tuple[ForceTerm, ...],
+    positions: object,
+    cell: Cell | None,
+) -> bool:
+    """Whether a checkpoint force may contain the pull of a full cell length.
+
+    Restraints once ignored the cell, and checkpoints do not record which rule they
+    used. Both rules agree unless a restrained atom is in another image than its
+    reference. Only then does a resumed run evaluate the force again.
+    """
+
+    return cell is not None and any(
+        isinstance(term, PositionalRestraintPotential)
+        and term._needs_another_image(as_mx_array(positions), cell)
+        for term in force_terms
+    )
 
 
 def _strained_positions_from_topology(
