@@ -339,6 +339,7 @@ def test_replicate_prepared_system_preserves_hmr_provenance_for_artifact_loader(
             "temperature": "kelvin",
         },
         parameter_source="hmr_supercell_fixture",
+        protocol_metadata={"nonbonded": {"cutoff": 4.0}},
         compatibility_report={
             "production_force_field": True,
             "physical_units": True,
@@ -413,6 +414,7 @@ def test_replicate_prepared_system_preserves_hmr_provenance_for_artifact_loader(
         metadata=replace(
             hmr_source.metadata,
             protocol_metadata={
+                "nonbonded": {"cutoff": 4.0},
                 "hydrogen_mass_repartitioning": {
                     "status": "represented_by_masses",
                     "policy": {
@@ -464,6 +466,7 @@ def test_replicate_prepared_system_keeps_global_nbfix_type_override_count(tmp_pa
             "temperature": "kelvin",
         },
         parameter_source="nbfix_supercell_fixture",
+        protocol_metadata={"nonbonded": {"cutoff": 4.0}},
         compatibility_report={
             "production_force_field": True,
             "physical_units": True,

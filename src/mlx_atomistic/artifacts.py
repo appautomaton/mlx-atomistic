@@ -870,6 +870,17 @@ def validate_mlx_compatibility(
     if require_production and not bool(report.get("production_force_field", False)):
         msg = "prepared artifact is not marked as a production force-field export"
         raise MLXCompatibilityError(msg)
+    if (
+        require_production
+        and electrostatics_mode == "cutoff"
+        and arrays is not None
+        and (_array_present(arrays, "cell_matrix") or _array_present(arrays, "cell_lengths"))
+    ):
+        matrix = _cell_matrix_from_artifact_arrays(arrays, mode="periodic cutoff")
+        try:
+            _require_nearest_image_cutoff(_metadata_nonbonded_cutoff(metadata), Cell(matrix))
+        except ValueError as err:
+            raise MLXCompatibilityError(str(err)) from err
 
     if (
         require_production
@@ -879,6 +890,23 @@ def validate_mlx_compatibility(
         unit_system_cls = _md_unit_system_cls()
         return unit_system_cls.from_metadata(dict(metadata.get("units", {})))
     return None
+
+
+def _require_nearest_image_cutoff(cutoff: float, cell: Cell) -> None:
+    """Refuse a production direct cutoff that needs more than the nearest images.
+
+    The pair sum visits one image of each neighbor. It is complete only below half
+    of the smallest perpendicular cell height. Production PME uses the same limit.
+    """
+
+    half_height = 0.5 * float(np.min(np.asarray(cell.perpendicular_heights, dtype=np.float64)))
+    if cutoff >= half_height:
+        msg = (
+            f"production direct cutoff {cutoff:g} must be smaller than half the minimum "
+            f"perpendicular cell height {half_height:g}. Declare a shorter nonbonded cutoff, "
+            "configure PME or use a larger cell."
+        )
+        raise ValueError(msg)
 
 
 def artifact_readiness_report(

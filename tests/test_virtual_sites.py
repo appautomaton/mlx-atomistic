@@ -316,6 +316,8 @@ def _interleaved_tip4p():
         if isinstance(values, np.ndarray) and values.shape[:1] == (4,)
     }
     fields.update(
+        # The default cutoff of 10 would reach past the nearest images of this cell.
+        metadata=replace(base.metadata, protocol_metadata={"nonbonded": {"cutoff": 3.0}}),
         positions=positions,
         reference_positions=positions.copy(),
         cell_lengths=np.full(3, 10.0, dtype=np.float32),
@@ -369,9 +371,6 @@ def test_rigid_water_startup_keeps_neighbor_layout_and_uses_constraint_dof(monke
     from mlx_atomistic.prep import runner
 
     prepared = _interleaved_tip4p()
-    # The declared force cutoff must match the short neighbor list below.
-    metadata = replace(prepared.metadata, protocol_metadata={"nonbonded": {"cutoff": 3.0}})
-    prepared = replace(prepared, metadata=metadata)
     bundle = runner.build_mlx_simulation_bundle(prepared, require_production=True)
     assert isinstance(bundle.constraints, SettleWaterConstraints)
     neighbors = NeighborListManager(bundle.system.cell, cutoff=3.0, skin=0.5)
