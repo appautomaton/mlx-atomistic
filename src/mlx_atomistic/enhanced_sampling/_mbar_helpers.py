@@ -16,6 +16,7 @@ from mlx_atomistic._autocorrelation import autocorrelation
 
 _EIG_TOL = 1e-12
 _DIGEST_CHUNK_COLS = 8_192
+_COVARIANCE_BLOCK_ENTRIES = 65_536
 
 
 def _contains_bool(value: object) -> bool:
@@ -374,6 +375,22 @@ def _state_path_workspace_bytes(n_selected: int) -> int:
     return 24 * n_selected * n_selected + 256 * n_selected + 65_536
 
 
+def _binding_workspace_bytes(n_bins: int, n_selected: int, covariance_type: type | None) -> int:
+    """Forecast peak scratch bytes for ``binding_free_energy_from_1d_pmf``."""
+
+    # The profile checks end before the arrays of the selected bins reach their peak.
+    vectors = 40 * n_bins + 112 * n_selected + 65_536
+    if covariance_type is None:
+        return vectors
+    # A few square blocks of one row or more are alive while the variance is summed.
+    block = max(n_selected, min(n_selected * n_selected, _COVARIANCE_BLOCK_ENTRIES))
+    gathered = 0
+    if not issubclass(covariance_type, np.ndarray):
+        # Only the selected rows of a sequence are converted, one after another.
+        gathered = 8 * n_selected * n_selected + 32 * n_bins
+    return vectors + 96 * block + gathered
+
+
 def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.ndarray]:
     raw_u, counts, _ = _inspect_mbar_inputs(u_kn, n_k)
     u = raw_u if raw_u.dtype == np.float64 else np.asarray(raw_u, dtype=np.float64)
@@ -664,6 +681,28 @@ def _validate_range_pair(bounds: object, *, name: str) -> tuple[float, float]:
         msg = f"{name} must satisfy low < high, got ({lo}, {hi})"
         raise ValueError(msg)
     return lo, hi
+
+
+def _cut_bins(edges: np.ndarray, lo: float, hi: float) -> tuple[int, int]:
+    """Return the first bin that ``[lo, hi]`` cuts and the end of these bins, without an array.
+
+    Both stay within the profile, also for edges that are not checked yet.
+    """
+
+    n_bins = edges.size - 1
+    first = max(int(np.searchsorted(edges, lo, side="right")) - 1, 0)
+    stop = min(int(np.searchsorted(edges, hi, side="left")), n_bins)
+    return first, max(first, stop)
+
+
+def _bin_parts(
+    edges: np.ndarray, free_energy: np.ndarray, lo: float, hi: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the occupied bins that ``[lo, hi]`` cuts and the ends of their parts inside it."""
+
+    first, stop = _cut_bins(edges, lo, hi)
+    bins = first + np.flatnonzero(np.isfinite(free_energy[first:stop]))
+    return bins, np.maximum(edges[bins], lo), np.minimum(edges[bins + 1], hi)
 
 
 def _bin_axis_explicit(
@@ -1321,3 +1360,55 @@ def _pmf_profile_with_covariance_from_bins(
     uncertainty_flat[occupied] = np.sqrt(np.maximum(np.diag(cov_occ_phys), 0.0))
     uncertainty_flat[ref_flat] = 0.0
     return free_energy_flat, uncertainty_flat, neff_flat, ref_flat, cov_full
+
+
+def _selected_variance(
+    source: object, selected: np.ndarray, gradient: np.ndarray, n_bins: int
+) -> float:
+    """Return ``g^T C g`` over the selected bins, reading only their rows and columns."""
+
+    if isinstance(source, np.ndarray):
+        matrix, _ = _inspect_real_array(source, name="covariance")
+        shape = matrix.shape
+        picked = selected
+    else:
+        # Other inputs convert row by row. Rows of other bins are never read.
+        shape = (len(source),) if hasattr(source, "__len__") else ()
+        picked = np.arange(selected.size)
+        if shape == (n_bins,):
+            matrix = np.empty((selected.size, selected.size), dtype=np.float64)
+            for row, index in enumerate(selected.tolist()):
+                values = _as_real_float64_array(source[index], name="covariance")
+                shape = (n_bins, *values.shape)
+                if shape != (n_bins, n_bins):
+                    break
+                matrix[row] = values[selected]
+    if shape != (n_bins, n_bins):
+        msg = f"covariance must have shape ({n_bins}, {n_bins}), got {shape}"
+        raise ValueError(msg)
+
+    count = picked.size
+    step = max(1, _COVARIANCE_BLOCK_ENTRIES // count)
+    variance = 0.0
+    largest = 1.0
+    for start in range(0, count, step):
+        rows = picked[start : start + step]
+        block = np.asarray(matrix[np.ix_(rows, picked)], dtype=np.float64)
+        mirror = np.asarray(matrix[np.ix_(picked, rows)], dtype=np.float64).T
+        if not np.all(np.isfinite(block)):
+            msg = "covariance must be finite on selected bins"
+            raise ValueError(msg)
+        if not np.allclose(block, mirror, rtol=1e-6, atol=1e-10):
+            msg = "covariance must be symmetric on selected bins"
+            raise ValueError(msg)
+        offsets = np.arange(rows.size)
+        if np.any(block[offsets, start + offsets] < -1e-12):
+            msg = "covariance diagonal must be non-negative on selected bins"
+            raise ValueError(msg)
+        block = 0.5 * (block + mirror)
+        largest = max(largest, float(np.max(np.abs(block))))
+        variance += float(gradient[start : start + step] @ (block @ gradient))
+    if variance < -1e-10 * largest:
+        msg = "covariance must be positive semidefinite on selected bins"
+        raise ValueError(msg)
+    return variance

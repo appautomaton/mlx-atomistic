@@ -20,8 +20,11 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _as_real_float64_array,
     _bin_axis,
     _bin_axis_explicit,
+    _bin_parts,
+    _binding_workspace_bytes,
     _check_rows_finite,
     _count_woodbury_null_modes,
+    _cut_bins,
     _freeze_array,
     _geyer_ips_1d,
     _inspect_mbar_inputs,
@@ -39,6 +42,7 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _pmf_profile_from_bins,
     _pmf_profile_with_covariance_from_bins,
     _scale_mbar_covariance_g_k,
+    _selected_variance,
     _solve_mbar_sampled,
     _solve_mbar_workspace_bytes,
     _state_path_workspace_bytes,
@@ -1042,36 +1046,45 @@ def binding_free_energy_from_1d_pmf(
     Expects ``pmf.free_energy`` to be the raw 1D histogram PMF
     ``F(r) = -kBT * ln P(r) + C`` as returned by ``pmf_1d_from_mbar``.
 
-    - For ``geometry="radial"``, integrates each bin with its exact spherical
-      shell volume ``V_m = (4 / 3) * pi * (r_{m+1}^3 - r_m^3)`` and
-      shell-consistent Jacobian-corrected PMF
-      ``w_m = F_m + kBT * ln(V_m / (4 * pi * dr_m))``, which approaches
+    Each range is integrated exactly as given. A bin that a range cuts counts with
+    the part inside the range, under one assumption about its interior:
+
+    - For ``geometry="radial"``, the Jacobian-corrected PMF is constant within a
+      shell, ``w_m = F_m + kBT * ln(V_m / (4 * pi * dr_m))`` with the full shell
+      volume ``V_m = (4 / 3) * pi * (r_{m+1}^3 - r_m^3)``. It approaches
       ``F(r) + 2 * kBT * ln(r)`` as ``dr_m -> 0`` and is flat in unbound bulk.
-      The unbound baseline is the gauge-invariant partition-function average
-      over ``unbound_range`` with total shell volume ``V_unbound``, yielding
-      ``K_bind = sum_{m in bound} V_m * exp(-(w_m - w_unbound) / kBT)``.
-    - For ``geometry="cylindrical"``, ``w_m = F_m`` and
-      ``K_bind = A * sum_{m in bound} dr_m * exp(-(w_m - w_unbound) / kBT)``
-      with cross-sectional area ``A = cylinder_area_angstrom2`` and
-      width-weighted partition-function average ``w_unbound`` over
-      ``unbound_range``.
+      With ``v_m`` for the volume of the part inside a range,
+      ``K_bind = sum_{m in bound} v_m * exp(-(w_m - w_unbound) / kBT)``.
+    - For ``geometry="cylindrical"``, ``w_m = F_m`` is constant within a bin and
+      ``v_m`` is the area ``cylinder_area_angstrom2`` times the length of the part.
+
+    The baseline ``w_unbound`` is the gauge-invariant partition-function average
+    over the parts inside ``unbound_range``, normalized by their total volume.
+    Both ranges may cut the same bin at different places.
+
+    An empty bin has no estimate. It adds nothing to ``K_bind``, and its volume is
+    left out of the unbound average. A gap in the bound range therefore counts as
+    forbidden, and a gap in the bulk counts like the rest of the bulk. Choose ranges
+    that the windows cover.
 
     Standard binding free energy is ``Delta G_bind = -kBT * ln(K_bind / V0)``.
     Full correlated MBAR bin-bin covariance is propagated via the delta method
     whenever ``covariance`` or ``pmf.free_energy_covariance`` is available,
-    making the standard error invariant to bin refinement and reference-bin
-    gauge choice. Diagonal variance from ``pmf.uncertainty`` is used only as a
-    fallback for manually constructed ``PMF1DResult`` instances without a
-    covariance matrix.
+    making the standard error invariant to bin refinement at aligned edges and to
+    the reference-bin gauge. Diagonal variance from ``pmf.uncertainty`` is used
+    only as a fallback for manually constructed ``PMF1DResult`` instances without
+    a covariance matrix. The error is conditional on the histogram. It contains no
+    estimate of the discretization error, and a range end inside a bin adds no
+    resolution within that bin.
 
     Args:
         pmf: One-dimensional MBAR PMF result.
         bound_range: Ordered finite bounds ``(low, high)`` defining the bound
-            state integration domain in Angstrom. Must not overlap
-            ``unbound_range``.
+            state integration domain in Angstrom. Must lie within ``pmf.edges``
+            and must not overlap ``unbound_range``. A shared end is allowed.
         unbound_range: Ordered finite bounds ``(low, high)`` defining the
-            unbound bulk baseline plateau in Angstrom. Must not overlap
-            ``bound_range``.
+            unbound bulk baseline plateau in Angstrom. Must lie within
+            ``pmf.edges`` and must not overlap ``bound_range``.
         geometry: Separation geometry, either ``"radial"`` or
             ``"cylindrical"``. Defaults to ``"radial"``.
         cylinder_area_angstrom2: Cross-sectional area in square Angstrom,
@@ -1091,8 +1104,11 @@ def binding_free_energy_from_1d_pmf(
     Raises:
         TypeError: If ``pmf`` is not a ``PMF1DResult``.
         ValueError: If geometry, ranges, areas, bin edges or centers,
-            covariance, or uncertainties are invalid or if either range
-            contains no finite PMF bins.
+            covariance, or uncertainties are invalid, if either range
+            contains no finite PMF bins, or if the result does not fit in
+            float64.
+        MemoryError: If the forecasted workspace exceeds the shared memory
+            budget. The one check precedes the first array of the profile's size.
     """
 
     if not isinstance(pmf, PMF1DResult):
@@ -1127,20 +1143,33 @@ def binding_free_energy_from_1d_pmf(
     centers = np.asarray(pmf.centers, dtype=np.float64)
     free_energy = np.asarray(pmf.free_energy, dtype=np.float64)
     uncertainty = np.asarray(pmf.uncertainty, dtype=np.float64)
-    if edges.ndim != 1 or edges.size < 2 or not np.all(np.isfinite(edges)):
+    if edges.ndim != 1 or edges.size < 2:
         msg = "pmf.edges must be a finite 1D array with at least 2 entries"
         raise ValueError(msg)
-    dr = np.diff(edges)
-    if np.any(dr <= 0.0):
-        msg = "pmf.edges must be strictly increasing"
-        raise ValueError(msg)
-    n_bins = dr.shape[0]
+    n_bins = edges.size - 1
     if (
         centers.shape != (n_bins,)
         or free_energy.shape != (n_bins,)
         or uncertainty.shape != (n_bins,)
     ):
         msg = "pmf centers, free_energy, and uncertainty must match bin count"
+        raise ValueError(msg)
+
+    # Count the bins from the stored edges. The first array comes after the request.
+    cuts = (_cut_bins(edges, b_lo, b_hi), _cut_bins(edges, u_lo, u_hi))
+    n_selected = min(n_bins, sum(stop - first for first, stop in cuts))
+    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
+    _admission.admit(
+        additional_bytes=_binding_workspace_bytes(
+            n_bins, n_selected, None if cov_source is None else type(cov_source)
+        )
+    )
+
+    if not np.all(np.isfinite(edges)):
+        msg = "pmf.edges must be a finite 1D array with at least 2 entries"
+        raise ValueError(msg)
+    if np.any(np.diff(edges) <= 0.0):
+        msg = "pmf.edges must be strictly increasing"
         raise ValueError(msg)
     if not np.all(np.isfinite(centers)):
         msg = "pmf.centers must be finite"
@@ -1150,93 +1179,68 @@ def binding_free_energy_from_1d_pmf(
         msg = "pmf.centers must match bin midpoints 0.5 * (edges[:-1] + edges[1:])"
         raise ValueError(msg)
 
-    bound_mask = (centers >= b_lo) & (centers <= b_hi) & np.isfinite(free_energy)
-    unbound_mask = (centers >= u_lo) & (centers <= u_hi) & np.isfinite(free_energy)
-    if np.any(bound_mask & unbound_mask):
-        msg = "bound_range and unbound_range must not share any bins"
-        raise ValueError(msg)
-    b_idx = np.flatnonzero(bound_mask)
-    u_idx = np.flatnonzero(unbound_mask)
+    for name, low, high in (("bound_range", b_lo, b_hi), ("unbound_range", u_lo, u_hi)):
+        if low < edges[0] or high > edges[-1]:
+            msg = f"{name} ({low}, {high}) exceeds the PMF edges ({edges[0]}, {edges[-1]})"
+            raise ValueError(msg)
+    b_idx, b_inner, b_outer = _bin_parts(edges, free_energy, b_lo, b_hi)
+    u_idx, u_inner, u_outer = _bin_parts(edges, free_energy, u_lo, u_hi)
     if b_idx.size == 0:
         msg = "bound_range contains no finite PMF bins"
         raise ValueError(msg)
     if u_idx.size == 0:
         msg = "unbound_range contains no finite PMF bins"
         raise ValueError(msg)
-
-    selected_mask = bound_mask | unbound_mask
-    if geometry == "radial" and (
-        np.any(edges[:-1][selected_mask] < 0.0) or np.any(centers[selected_mask] <= 0.0)
-    ):
-        msg = (
-            "radial geometry requires non-negative bin edges and strictly "
-            "positive bin centers in bound and unbound ranges"
-        )
+    selected = np.union1d(b_idx, u_idx)
+    if geometry == "radial" and (min(b_lo, u_lo) < 0.0 or edges[selected[0]] < 0.0):
+        msg = "radial geometry requires non-negative bin edges and ranges"
         raise ValueError(msg)
 
-    selected_unc = uncertainty[selected_mask]
+    selected_unc = uncertainty[selected]
     if not np.all(np.isfinite(selected_unc)) or np.any(selected_unc < 0.0):
         msg = "pmf.uncertainty must be finite and non-negative on selected bins"
         raise ValueError(msg)
 
-    beta = 1.0 / kbt
-    if geometry == "radial":
-        v_shell = (4.0 / 3.0) * np.pi * (edges[1:] ** 3 - edges[:-1] ** 3)
-        w_b = free_energy[b_idx] + kbt * np.log(v_shell[b_idx] / (4.0 * np.pi * dr[b_idx]))
-        w_u = free_energy[u_idx] + kbt * np.log(v_shell[u_idx] / (4.0 * np.pi * dr[u_idx]))
-        log_b_terms = np.log(v_shell[b_idx]) - beta * w_b
-        log_u_terms = np.log(v_shell[u_idx]) - beta * w_u
-        log_v_u = float(np.log(float(np.sum(v_shell[u_idx]))))
-        log_area = 0.0
-    else:
-        assert area_val is not None
-        w_b = free_energy[b_idx]
-        w_u = free_energy[u_idx]
-        log_b_terms = np.log(dr[b_idx]) - beta * w_b
-        log_u_terms = np.log(dr[u_idx]) - beta * w_u
-        log_v_u = float(np.log(float(np.sum(dr[u_idx]))))
-        log_area = float(np.log(area_val))
+    def log_volume(inner: np.ndarray, outer: np.ndarray) -> np.ndarray:
+        if geometry == "cylindrical":
+            return np.log(outer - inner)
+        ratio = inner / outer
+        # outer^3 - inner^3 in factors, so that thin shells and small radii stay exact.
+        return (
+            np.log(4.0 * np.pi / 3.0 * (outer - inner))
+            + 2.0 * np.log(outer)
+            + np.log1p(ratio * (1.0 + ratio))
+        )
 
+    log_density = -free_energy[selected] / kbt
+    if geometry == "radial":
+        inner, outer = edges[selected], edges[selected + 1]
+        log_density += np.log(4.0 * np.pi * (outer - inner)) - log_volume(inner, outer)
+
+    b_pos = np.searchsorted(selected, b_idx)
+    u_pos = np.searchsorted(selected, u_idx)
+    log_b_terms = log_volume(b_inner, b_outer) + log_density[b_pos]
+    log_u_volumes = log_volume(u_inner, u_outer)
+    log_u_terms = log_u_volumes + log_density[u_pos]
     log_z_b = float(logsumexp(log_b_terms))
     log_z_u = float(logsumexp(log_u_terms))
-    log_k_bind = log_area + log_z_b - log_z_u + log_v_u
+    log_area = 0.0 if area_val is None else float(np.log(area_val))
+    log_k_bind = log_area + log_z_b - log_z_u + float(logsumexp(log_u_volumes))
     delta_g_bind = -kbt * (log_k_bind - float(np.log(v0)))
 
-    p_b = np.exp(log_b_terms - log_z_b)
-    p_u = np.exp(log_u_terms - log_z_u)
-    grad = np.zeros(n_bins, dtype=np.float64)
-    grad[b_idx] += p_b
-    grad[u_idx] -= p_u
+    # A bin that both ranges cut has one free energy, so its two shares act together.
+    grad = np.zeros(selected.size, dtype=np.float64)
+    grad[b_pos] += np.exp(log_b_terms - log_z_b)
+    grad[u_pos] -= np.exp(log_u_terms - log_z_u)
 
-    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
     if cov_source is not None:
-        cov_arr = _as_real_float64_array(cov_source, name="covariance")
-        if cov_arr.ndim != 2 or cov_arr.shape != (n_bins, n_bins):
-            msg = f"covariance must have shape ({n_bins}, {n_bins}), got {cov_arr.shape}"
-            raise ValueError(msg)
-        selected_idx = np.flatnonzero(selected_mask)
-        cov_sel = cov_arr[np.ix_(selected_idx, selected_idx)]
-        if not np.all(np.isfinite(cov_sel)):
-            msg = "covariance must be finite on selected bins"
-            raise ValueError(msg)
-        if not np.allclose(cov_sel, cov_sel.T, rtol=1e-6, atol=1e-10):
-            msg = "covariance must be symmetric on selected bins"
-            raise ValueError(msg)
-        if np.any(np.diag(cov_sel) < -1e-12):
-            msg = "covariance diagonal must be non-negative on selected bins"
-            raise ValueError(msg)
-        cov_sym = 0.5 * (cov_sel + cov_sel.T)
-        grad_sel = grad[selected_idx]
-        var_delta_g = float(grad_sel @ cov_sym @ grad_sel)
-        max_cov = max(1.0, float(np.max(np.abs(cov_sym))))
-        if var_delta_g < -1e-10 * max_cov:
-            msg = "covariance must be positive semidefinite on selected bins"
-            raise ValueError(msg)
+        var_delta_g = _selected_variance(cov_source, selected, grad, n_bins)
     else:
-        var_delta_g = float(np.sum((grad[selected_mask] * selected_unc) ** 2))
-
-    se_delta_g = float(np.sqrt(max(var_delta_g, 0.0)))
-    return float(delta_g_bind), se_delta_g
+        var_delta_g = float(np.sum((grad * selected_unc) ** 2))
+    if not np.isfinite(delta_g_bind) or not np.isfinite(var_delta_g):
+        msg = "the binding free energy or its variance does not fit in float64"
+        raise ValueError(msg)
+    return float(delta_g_bind), float(np.sqrt(max(var_delta_g, 0.0)))
 
 
 def statistical_inefficiency(series: np.ndarray) -> float:
