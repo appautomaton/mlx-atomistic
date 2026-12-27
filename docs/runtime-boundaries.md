@@ -195,10 +195,11 @@ result = qc.run_ri_mp2(
 )
 ```
 
-Without `aux_basis_mp2`, MP2 fits both steps with `aux_basis`. For the hydride
-ion the matching set comes within 0.005 mHa of the unfitted correlation
-energy, and `def2-tzvp-ri` misses it by 1.8 mHa. Check the fitting error of
-your own energy differences, because one ion does not bound it.
+Without `aux_basis_mp2`, MP2 fits both steps with `aux_basis`. A separate test
+on the hydride ion keeps the same JKFIT-fitted Hartree–Fock orbitals and changes
+only the correlation step. The matching set then comes within 0.005 mHa of the
+unfitted correlation energy, and `def2-tzvp-ri` misses it by 1.8 mHa. Check the
+fitting error of your own energy differences, because one ion does not bound it.
 
 Diffuse functions on neighboring atoms overlap strongly. For one water dimer
 the condition number of the overlap matrix rises from about 930 to 16,600.

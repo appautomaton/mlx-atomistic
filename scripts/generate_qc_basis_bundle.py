@@ -115,8 +115,9 @@ def _bse_elements(directory: Path, table: str) -> dict[str, list[list[object]]]:
 
     elements: dict[str, list[list[object]]] = {}
     for z in map(str, range(1, 37)):
+        element_file = read(table)[z]
         shells = []
-        for path in read(read(table)[z])[z]["components"]:
+        for path in read(element_file)[z]["components"]:
             component = read(path)[z]
             if component.keys() != {"references", "electron_shells"}:
                 msg = f"unsupported data for Z={z} in {path}: {sorted(component)}"
