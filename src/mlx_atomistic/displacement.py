@@ -15,6 +15,10 @@ _TRICLINIC_OFFSETS: np.ndarray = _TRICLINIC_IMAGE_OFFSETS_NP[1:].astype(np.float
 _CERT_HEIGHT_FACTOR = 1.5 * (1.0 - 1e-12)
 _LAZY_SEQ_PRECHECK = 1_048_576
 _CHARGES_EAGER_LIMIT = 1024
+_DECOMPOSITION_CHUNK = 65_536
+_ELEMENTARY_CHARGE_C = 1.602176634e-19
+_BOLTZMANN_J_PER_K = 1.380649e-23
+_CONDUCTIVITY_NUMERATOR = (_ELEMENTARY_CHARGE_C * _ELEMENTARY_CHARGE_C) * 1e22
 _UNSET = object()
 
 
@@ -124,6 +128,76 @@ class TracerWindowFit:
     late_apparent_diffusivities: np.ndarray
     mean_early_apparent_diffusivity: float
     mean_late_apparent_diffusivity: float
+
+
+@dataclass(frozen=True)
+class CollectiveConductivityFit:
+    """Linear-window apparent conductivity fit from 3D collective charge MSDs.
+
+    Attributes:
+        lag_times: Read-only float64 sorted lag times selected in the window,
+            shape ``(n_points,)``, in ps.
+        volume_angstrom3: Caller-provided common fixed cell volume in cubic
+            Angstrom.
+        temperature_k: Caller-provided temperature in kelvin.
+        reference_frame: Caller-declared physical reference frame label, or
+            ``None`` when omitted for charge-neutral selections.
+        apparent_conductivities: Read-only float64 signed apparent total
+            (collective) ionic conductivity per replica in S/m, shape
+            ``(n_replicas,)``.
+        self_conductivities: Read-only float64 signed apparent self
+            (uncorrelated) conductivity per replica in S/m, shape
+            ``(n_replicas,)``.
+        distinct_conductivities: Read-only float64 signed apparent distinct
+            (cross) conductivity per replica in S/m, shape ``(n_replicas,)``.
+        total_intercepts: Read-only float64 free OLS intercepts of
+            ``total_mean_squared`` per replica in ``e^2 * Angstrom^2``.
+        self_intercepts: Read-only float64 free OLS intercepts of
+            ``self_mean_squared`` per replica in ``e^2 * Angstrom^2``.
+        distinct_intercepts: Read-only float64 free OLS intercepts of
+            ``cross_mean_squared`` per replica in ``e^2 * Angstrom^2``.
+        mean_apparent_conductivity: Signed arithmetic mean of
+            ``apparent_conductivities`` across replicas in S/m.
+        standard_error: Between-replica standard error of the mean of
+            ``apparent_conductivities`` in S/m, or ``None`` for one replica.
+        mean_self_conductivity: Signed arithmetic mean of
+            ``self_conductivities`` across replicas in S/m.
+        self_standard_error: Between-replica standard error of the mean of
+            ``self_conductivities`` in S/m, or ``None`` for one replica.
+        mean_distinct_conductivity: Signed arithmetic mean of
+            ``distinct_conductivities`` across replicas in S/m.
+        distinct_standard_error: Between-replica standard error of the mean of
+            ``distinct_conductivities`` in S/m, or ``None`` for one replica.
+        early_apparent_conductivities: Read-only float64 signed apparent total
+            conductivity from the early half of the window per replica in S/m.
+        late_apparent_conductivities: Read-only float64 signed apparent total
+            conductivity from the late half of the window per replica in S/m.
+        mean_early_apparent_conductivity: Arithmetic mean of
+            ``early_apparent_conductivities`` in S/m.
+        mean_late_apparent_conductivity: Arithmetic mean of
+            ``late_apparent_conductivities`` in S/m.
+    """
+
+    lag_times: np.ndarray
+    volume_angstrom3: float
+    temperature_k: float
+    reference_frame: str | None
+    apparent_conductivities: np.ndarray
+    self_conductivities: np.ndarray
+    distinct_conductivities: np.ndarray
+    total_intercepts: np.ndarray
+    self_intercepts: np.ndarray
+    distinct_intercepts: np.ndarray
+    mean_apparent_conductivity: float
+    standard_error: float | None
+    mean_self_conductivity: float
+    self_standard_error: float | None
+    mean_distinct_conductivity: float
+    distinct_standard_error: float | None
+    early_apparent_conductivities: np.ndarray
+    late_apparent_conductivities: np.ndarray
+    mean_early_apparent_conductivity: float
+    mean_late_apparent_conductivity: float
 
 
 @dataclass(frozen=True)
@@ -247,6 +321,7 @@ def multi_origin_tracer_mean_squared_displacement(
     cell: Cell | None,
     particles: Sequence[int] | np.ndarray | None = None,
     drift_reference: Sequence[int] | np.ndarray | None = None,
+    drift_reference_weights: Sequence[float] | np.ndarray | None = None,
 ) -> MultiOriginTracerDisplacement:
     """Average squared tracer displacement over every available time origin.
 
@@ -275,10 +350,13 @@ def multi_origin_tracer_mean_squared_displacement(
     No translational drift is subtracted by default. When ``drift_reference`` is
     provided, each reference particle is unwrapped with the same adjacent-frame
     convention and the arithmetic mean displacement (reference centroid) of that
-    group is subtracted at every step. Do not pass the tracers themselves unless
-    you specifically intend to remove collective tracer motion, because
-    equal-weight centroid drift of the tracers biases self-diffusion and differs
-    from mass-weighted center-of-mass drift for unequal masses.
+    group is subtracted at every step, or the normalized weighted average when
+    ``drift_reference_weights`` (such as atomic masses) is also supplied.
+    Weights align with ``drift_reference`` in the caller's order before any
+    internal sorting. Do not pass the tracers themselves unless you specifically
+    intend to remove collective tracer motion, because equal-weight centroid
+    drift of the tracers biases self-diffusion and differs from mass-weighted
+    center-of-mass drift for unequal masses.
 
     Overlapping time origins are correlated across origins and across lags. This
     function reports displacement only, not a fitted diffusion coefficient or
@@ -297,8 +375,13 @@ def multi_origin_tracer_mean_squared_displacement(
         particles: Distinct nonnegative indices of the tracer particles to
             average. ``None`` selects all particles.
         drift_reference: Optional distinct nonnegative indices of a reference
-            group whose unwrapped arithmetic mean displacement is subtracted
-            from every tracer step. ``None`` leaves collective drift intact.
+            group whose unwrapped displacement average is subtracted from every
+            tracer step. ``None`` leaves collective drift intact.
+        drift_reference_weights: Optional positive finite weights aligned with
+            ``drift_reference`` in the caller's order (for example atomic
+            masses for a center-of-mass frame). Normalized safely once in
+            float64. Requires ``drift_reference``. ``None`` uses the arithmetic
+            centroid.
 
     Returns:
         Lag times, origin counts, mean squared displacement at each requested
@@ -307,14 +390,18 @@ def multi_origin_tracer_mean_squared_displacement(
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
             ``frame_interval`` is not a real number, if ``lags``, ``particles``,
-            or ``drift_reference`` does not hold integers, or if a frame is not
-            real.
+            or ``drift_reference`` does not hold integers, if
+            ``drift_reference_weights`` does not hold real numbers, or if a
+            frame is not real.
         ValueError: If ``frame_interval`` is not finite and positive, if
-            ``lags``, ``particles``, or ``drift_reference`` is invalid, if
-            ``frames`` has too few frames for ``max(lags)``, if a shape or
-            index is invalid, if a tracked coordinate is not finite, if a
-            periodic step cannot be unwrapped or certified in float64, or if a
-            step, norm, or mean squared displacement overflows float64.
+            ``lags``, ``particles``, ``drift_reference``, or
+            ``drift_reference_weights`` is invalid, if
+            ``drift_reference_weights`` is passed without ``drift_reference`` or
+            with mismatched length, if ``frames`` has too few frames for
+            ``max(lags)``, if a shape or index is invalid, if a tracked
+            coordinate is not finite, if a periodic step cannot be unwrapped or
+            certified in float64, or if a step, norm, or mean squared
+            displacement overflows float64.
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
@@ -325,6 +412,7 @@ def multi_origin_tracer_mean_squared_displacement(
         cell=cell,
         particles=particles,
         drift_reference=drift_reference,
+        drift_reference_weights=drift_reference_weights,
     )
     history = np.empty((setup.window, setup.n_selected, 3), dtype=np.float64)
     displacement = np.zeros((setup.n_selected, 3), dtype=np.float64)
@@ -395,6 +483,7 @@ def collective_charge_mean_squared_displacement(
     cell: Cell | None,
     particles: Sequence[int] | np.ndarray | None = None,
     drift_reference: Sequence[int] | np.ndarray | None = None,
+    drift_reference_weights: Sequence[float] | np.ndarray | None = None,
 ) -> CollectiveChargeDisplacement:
     """Compute multi-origin collective charge displacement with self and cross terms.
 
@@ -421,9 +510,11 @@ def collective_charge_mean_squared_displacement(
     and opposite amounts. For a group with nonzero ``net_charge``, uniform
     drift contributes directly to ``total_mean_squared``. Pass
     ``drift_reference`` to subtract the unwrapped arithmetic mean displacement
-    of an explicit reference group (such as a host framework) at every step. Do
-    not pass the mobile ions themselves unless you intend to remove their
-    collective motion.
+    of an explicit reference group (such as a host framework) at every step,
+    and optionally pass ``drift_reference_weights`` (such as atomic masses) to
+    use a weighted center of mass aligned with ``drift_reference`` in the
+    caller's order. Do not pass the mobile ions themselves unless you intend to
+    remove their collective motion.
 
     Overlapping time origins are correlated across origins and across lags.
     This function reports collective charge displacement (total, self, and
@@ -450,9 +541,13 @@ def collective_charge_mean_squared_displacement(
         particles: Distinct nonnegative indices of the charged particles to
             include. ``None`` selects all particles.
         drift_reference: Optional distinct nonnegative indices of a reference
-            group whose unwrapped arithmetic mean displacement is subtracted
-            from every selected particle step. ``None`` leaves collective drift
-            intact.
+            group whose unwrapped displacement average is subtracted from every
+            selected particle step. ``None`` leaves collective drift intact.
+        drift_reference_weights: Optional positive finite weights aligned with
+            ``drift_reference`` in the caller's order (for example atomic
+            masses for a center-of-mass frame). Normalized safely once in
+            float64. Requires ``drift_reference``. ``None`` uses the arithmetic
+            centroid.
 
     Returns:
         Lag times, origin counts, total, self, and cross collective charge
@@ -461,17 +556,20 @@ def collective_charge_mean_squared_displacement(
 
     Raises:
         TypeError: If ``cell`` is neither a `Cell` nor ``None``, if
-            ``frame_interval`` is not a real number, if ``charges`` is not a
-            sequence or array of real numbers, if ``lags``, ``particles``, or
-            ``drift_reference`` does not hold integers, or if a frame is not
-            real.
+            ``frame_interval`` is not a real number, if ``charges`` or
+            ``drift_reference_weights`` is not a sequence or array of real
+            numbers, if ``lags``, ``particles``, or ``drift_reference`` does
+            not hold integers, or if a frame is not real.
         ValueError: If ``frame_interval`` is not finite and positive, if
-            ``charges``, ``lags``, ``particles``, or ``drift_reference`` is
-            invalid, if ``charges`` length does not match the selected particle
-            count, if ``frames`` has too few frames for ``max(lags)``, if a
-            shape or index is invalid, if a tracked coordinate is not finite,
-            if a periodic step cannot be unwrapped or certified in float64, or
-            if charges, steps, norms, or charge displacements overflow float64.
+            ``charges``, ``lags``, ``particles``, ``drift_reference``, or
+            ``drift_reference_weights`` is invalid, if ``charges`` length does
+            not match the selected particle count, if
+            ``drift_reference_weights`` is passed without ``drift_reference`` or
+            with mismatched length, if ``frames`` has too few frames for
+            ``max(lags)``, if a shape or index is invalid, if a tracked
+            coordinate is not finite, if a periodic step cannot be unwrapped or
+            certified in float64, or if charges, steps, norms, or charge
+            displacements overflow float64.
         MemoryError: If shared compute admission refuses the lag workspace.
     """
 
@@ -482,6 +580,7 @@ def collective_charge_mean_squared_displacement(
         cell=cell,
         particles=particles,
         drift_reference=drift_reference,
+        drift_reference_weights=drift_reference_weights,
         charges=charges,
     )
     assert setup.charge_values is not None and setup.charges_sq is not None
@@ -731,6 +830,317 @@ def fit_tracer_msd_window(
     )
 
 
+def fit_collective_conductivity_window(
+    replicas: Sequence[CollectiveChargeDisplacement],
+    *,
+    time_window: tuple[float, float],
+    volume_angstrom3: float,
+    temperature_k: float,
+    reference_frame: str | None = None,
+) -> CollectiveConductivityFit:
+    """Fit apparent 3D ionic conductivities on an explicit collective MSD window.
+
+    Replicas are processed one at a time on the CPU in float64 without stacking
+    curves across replicas, with shared compute admission checked once before
+    sorting or casting arrays. Each replica's ``total_mean_squared``,
+    ``self_mean_squared``, and signed ``cross_mean_squared`` are fit separately
+    by unweighted ordinary least squares with a free intercept, independent of
+    lag order and ``origin_counts``.
+
+    Inputs must already be charge-weighted sums in ``e^2 * Angstrom^2`` with
+    ``lag_times`` in ps, ``volume_angstrom3`` in cubic Angstrom, and
+    ``temperature_k`` in kelvin. Each 3D slope is converted to S/m with exact
+    2019 SI constants via ``slope * e^2 * 1e22 / (6 * V * k_B * T)`` without
+    multiplying by particle count or squaring charges again. Overlapping time
+    origins inside one replica are correlated, so between-replica standard
+    errors are reported only for two or more replicas and are ``None`` for a
+    single replica. To expose curvature, the sorted window points are split
+    into disjoint early and late halves (at least two distinct times each) and
+    fit on ``total_mean_squared``. Negative raw ``total_mean_squared`` or
+    ``self_mean_squared`` values and incompatible ``total == self + cross``
+    decompositions are rejected, while negative cross terms and negative fitted
+    slopes remain signed.
+
+    The caller certifies the unit system (ps, Angstrom, e, cubic Angstrom, K),
+    common fixed volume, unaliased sampling, statistical independence of
+    replicas (do not pass split halves or pooled curves as independent
+    replicas), consistent charge convention, and physical reference frame.
+    Charged subgroups (any replica with ``net_charge != 0``) require an
+    explicit ``reference_frame`` label. This function reports apparent
+    conductivities over the requested window only. It does not infer diffusive
+    convergence, a Haven ratio, a conducting phase, Arrhenius behavior, or a
+    net-current convention from arrays alone.
+
+    Args:
+        replicas: Non-empty sequence of `CollectiveChargeDisplacement` results
+            sharing a common lag-time grid (lag order may differ) in ps and
+            ``e^2 * Angstrom^2``.
+        time_window: Caller-chosen finite positive ``(start_time, end_time)``
+            interval in ps with ``0 < start_time < end_time`` selecting at
+            least 4 distinct lag times.
+        volume_angstrom3: Common positive fixed simulation cell volume in cubic
+            Angstrom.
+        temperature_k: Common positive simulation temperature in kelvin.
+        reference_frame: Optional non-empty label naming the physical reference
+            frame used when computing the displacements. Required when any
+            replica has nonzero ``net_charge``.
+
+    Returns:
+        Signed per-replica apparent total, self, and distinct conductivities in
+        S/m, free intercepts in ``e^2 * Angstrom^2``, arithmetic means and
+        between-replica standard errors, early/late half-window collective
+        conductivities, and the retained thermodynamic and frame metadata.
+
+    Raises:
+        TypeError: If ``replicas``, ``time_window``, ``volume_angstrom3``,
+            ``temperature_k``, ``reference_frame``, or replica array dtypes
+            have invalid types.
+        ValueError: If ``replicas`` is empty, grids are invalid or mismatched,
+            raw total or self MSD is negative, ``total == self + cross`` is
+            incompatible, ``time_window`` selects fewer than 4 distinct times,
+            ``volume_angstrom3`` or ``temperature_k`` is not finite and
+            positive, ``reference_frame`` is empty or omitted for a charged
+            subgroup, or the fit overflows float64.
+        MemoryError: If shared compute admission refuses the scratch workspace.
+    """
+
+    if isinstance(
+        replicas, (str, bytes, bytearray, CollectiveChargeDisplacement)
+    ) or not isinstance(replicas, Sequence):
+        raise TypeError("replicas must be a sequence of CollectiveChargeDisplacement objects")
+    n_replicas = len(replicas)
+    if n_replicas == 0:
+        raise ValueError("replicas must contain at least one CollectiveChargeDisplacement")
+    start, end = _parse_time_window(time_window)
+    volume = _positive_finite_float(volume_angstrom3, "volume_angstrom3")
+    temperature = _positive_finite_float(temperature_k, "temperature_k")
+    if reference_frame is not None:
+        if not isinstance(reference_frame, str):
+            raise TypeError("reference_frame must be a string or None")
+        if not reference_frame.strip():
+            raise ValueError("reference_frame must be a non-empty string")
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scale = _CONDUCTIVITY_NUMERATOR / ((6.0 * _BOLTZMANN_J_PER_K) * volume * temperature)
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError("volume_angstrom3 and temperature_k conversion overflowed float64")
+
+    grid_len: int | None = None
+    for idx, replica in enumerate(replicas):
+        if not isinstance(replica, CollectiveChargeDisplacement):
+            raise TypeError(f"replica {idx} must be a CollectiveChargeDisplacement")
+        net_q = replica.net_charge
+        if isinstance(net_q, (bool, np.bool_)) or not isinstance(
+            net_q, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(f"replica {idx} net_charge must be a real number")
+        net_q_val = float(net_q)
+        if not np.isfinite(net_q_val):
+            raise ValueError(f"replica {idx} net_charge must be finite")
+        if net_q_val != 0.0 and reference_frame is None:
+            raise ValueError(
+                f"replica {idx} has nonzero net_charge ({net_q_val}), "
+                "so an explicit reference_frame is required for charged subgroups"
+            )
+        raw_times = np.asarray(replica.lag_times)
+        raw_total = np.asarray(replica.total_mean_squared)
+        raw_self = np.asarray(replica.self_mean_squared)
+        raw_cross = np.asarray(replica.cross_mean_squared)
+        counts = np.asarray(replica.origin_counts)
+        if any(arr.dtype.kind not in "iuf" for arr in (raw_times, raw_total, raw_self, raw_cross)):
+            raise TypeError(
+                f"replica {idx} lag_times and displacement arrays must contain real numbers"
+            )
+        if (
+            raw_times.ndim != 1
+            or raw_times.size == 0
+            or raw_total.shape != raw_times.shape
+            or raw_self.shape != raw_times.shape
+            or raw_cross.shape != raw_times.shape
+            or counts.shape != raw_times.shape
+        ):
+            raise ValueError(f"replica {idx} arrays must be non-empty 1D arrays of matching length")
+        if not np.issubdtype(counts.dtype, np.integer):
+            raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        if grid_len is None:
+            grid_len = int(raw_times.size)
+        elif int(raw_times.size) != grid_len:
+            raise ValueError("replicas must share a common lag_times grid")
+
+    assert grid_len is not None
+    # Single-replica sort/cast scratch, common grid, window basis, chunked checks, and outputs.
+    _admission.admit(
+        additional_bytes=96 * grid_len
+        + 32 * min(grid_len, _DECOMPOSITION_CHUNK)
+        + 80 * n_replicas
+        + 65_536
+    )
+
+    common_times: np.ndarray | None = None
+    mask: np.ndarray | None = None
+    window_times: np.ndarray | None = None
+    full_basis: tuple[float, np.ndarray, float] | None = None
+    early_basis: tuple[float, np.ndarray, float] | None = None
+    late_basis: tuple[float, np.ndarray, float] | None = None
+    mid = 0
+
+    apparent = np.empty(n_replicas, dtype=np.float64)
+    self_cond = np.empty(n_replicas, dtype=np.float64)
+    distinct_cond = np.empty(n_replicas, dtype=np.float64)
+    total_intercepts = np.empty(n_replicas, dtype=np.float64)
+    self_intercepts = np.empty(n_replicas, dtype=np.float64)
+    distinct_intercepts = np.empty(n_replicas, dtype=np.float64)
+    early_apparent = np.empty(n_replicas, dtype=np.float64)
+    late_apparent = np.empty(n_replicas, dtype=np.float64)
+
+    for idx, replica in enumerate(replicas):
+        counts = np.asarray(replica.origin_counts)
+        if int(counts.min()) <= 0:
+            raise ValueError(f"replica {idx} origin_counts must contain positive integers")
+        times = np.asarray(replica.lag_times, dtype=np.float64)
+        if not np.isfinite(times).all() or float(times.min()) < 0.0:
+            raise ValueError(f"replica {idx} lag_times must be finite and nonnegative")
+        order = np.argsort(times, kind="mergesort")
+        ordered_times = times[order]
+        del times
+        if common_times is None:
+            if ordered_times.size > 1 and np.any(np.diff(ordered_times) <= 0.0):
+                raise ValueError(f"replica {idx} has duplicate lag times")
+            common_times = ordered_times
+            mask = (common_times >= start) & (common_times <= end)
+            window_times = np.array(common_times[mask], dtype=np.float64, copy=True)
+            if window_times.size < 4:
+                raise ValueError("time_window must select at least 4 distinct lag times")
+            mid = window_times.size // 2
+            full_basis = _ols_basis(window_times)
+            early_basis = _ols_basis(window_times[:mid])
+            late_basis = _ols_basis(window_times[mid:])
+        else:
+            if not np.array_equal(ordered_times, common_times):
+                raise ValueError("replicas must share a common lag_times grid")
+            del ordered_times
+
+        assert mask is not None and full_basis is not None
+        assert early_basis is not None and late_basis is not None
+        window_order = order[mask]
+        del order
+
+        raw_total = np.asarray(replica.total_mean_squared)
+        raw_self = np.asarray(replica.self_mean_squared)
+        raw_cross = np.asarray(replica.cross_mean_squared)
+        max_eps = max(
+            float(np.finfo(np.float64).eps),
+            *(
+                float(np.finfo(arr.dtype).eps) if arr.dtype.kind == "f" else 0.0
+                for arr in (raw_total, raw_self, raw_cross)
+            ),
+        )
+        decomp_rtol = max(1e-10, 64.0 * max_eps)
+        total_msd = np.asarray(raw_total, dtype=np.float64)
+        self_msd = np.asarray(raw_self, dtype=np.float64)
+        cross_msd = np.asarray(raw_cross, dtype=np.float64)
+        del raw_total, raw_self, raw_cross
+        if not np.isfinite(total_msd).all() or float(total_msd.min()) < 0.0:
+            raise ValueError(f"replica {idx} total_mean_squared must be finite and nonnegative")
+        if not np.isfinite(self_msd).all() or float(self_msd.min()) < 0.0:
+            raise ValueError(f"replica {idx} self_mean_squared must be finite and nonnegative")
+        if not np.isfinite(cross_msd).all():
+            raise ValueError(f"replica {idx} cross_mean_squared must be finite")
+        _check_charge_decomposition(
+            total_msd,
+            self_msd,
+            cross_msd,
+            idx=idx,
+            rtol=decomp_rtol,
+        )
+
+        win_total = total_msd[window_order]
+        win_self = self_msd[window_order]
+        win_cross = cross_msd[window_order]
+        del total_msd, self_msd, cross_msd, window_order
+
+        tot_b, tot_m = _ols_1d(win_total, full_basis)
+        self_b, self_m = _ols_1d(win_self, full_basis)
+        cross_b, cross_m = _ols_1d(win_cross, full_basis)
+        early_m = _ols_1d(win_total[:mid], early_basis)[1]
+        late_m = _ols_1d(win_total[mid:], late_basis)[1]
+        del win_total, win_self, win_cross
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            tot_sig = tot_m * scale
+            self_sig = self_m * scale
+            dist_sig = cross_m * scale
+            early_sig = early_m * scale
+            late_sig = late_m * scale
+        if any(not np.isfinite(v) for v in (tot_sig, self_sig, dist_sig, early_sig, late_sig)):
+            raise ValueError("collective conductivity window fit overflowed float64")
+
+        total_intercepts[idx] = tot_b
+        self_intercepts[idx] = self_b
+        distinct_intercepts[idx] = cross_b
+        apparent[idx] = tot_sig
+        self_cond[idx] = self_sig
+        distinct_cond[idx] = dist_sig
+        early_apparent[idx] = early_sig
+        late_apparent[idx] = late_sig
+
+    assert window_times is not None
+    with np.errstate(over="ignore", invalid="ignore"):
+        mean_apparent = float(np.mean(apparent))
+        mean_self = float(np.mean(self_cond))
+        mean_distinct = float(np.mean(distinct_cond))
+        mean_early = float(np.mean(early_apparent))
+        mean_late = float(np.mean(late_apparent))
+        if n_replicas >= 2:
+            inv_sqrt_n = 1.0 / float(np.sqrt(n_replicas))
+            std_err: float | None = float(np.std(apparent, ddof=1)) * inv_sqrt_n
+            self_std_err: float | None = float(np.std(self_cond, ddof=1)) * inv_sqrt_n
+            dist_std_err: float | None = float(np.std(distinct_cond, ddof=1)) * inv_sqrt_n
+        else:
+            std_err = None
+            self_std_err = None
+            dist_std_err = None
+    if any(
+        not np.isfinite(v) for v in (mean_apparent, mean_self, mean_distinct, mean_early, mean_late)
+    ) or any(v is not None and not np.isfinite(v) for v in (std_err, self_std_err, dist_std_err)):
+        raise ValueError("collective conductivity window fit summary overflowed float64")
+
+    for arr in (
+        window_times,
+        apparent,
+        self_cond,
+        distinct_cond,
+        total_intercepts,
+        self_intercepts,
+        distinct_intercepts,
+        early_apparent,
+        late_apparent,
+    ):
+        arr.setflags(write=False)
+    return CollectiveConductivityFit(
+        lag_times=window_times,
+        volume_angstrom3=volume,
+        temperature_k=temperature,
+        reference_frame=reference_frame,
+        apparent_conductivities=apparent,
+        self_conductivities=self_cond,
+        distinct_conductivities=distinct_cond,
+        total_intercepts=total_intercepts,
+        self_intercepts=self_intercepts,
+        distinct_intercepts=distinct_intercepts,
+        mean_apparent_conductivity=mean_apparent,
+        standard_error=std_err,
+        mean_self_conductivity=mean_self,
+        self_standard_error=self_std_err,
+        mean_distinct_conductivity=mean_distinct,
+        distinct_standard_error=dist_std_err,
+        early_apparent_conductivities=early_apparent,
+        late_apparent_conductivities=late_apparent,
+        mean_early_apparent_conductivity=mean_early,
+        mean_late_apparent_conductivity=mean_late,
+    )
+
+
 def _positive_finite_float(value: float, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
@@ -828,6 +1238,7 @@ class _MultiOriginSetup:
     tracked_indices: np.ndarray | None
     tracer_slots: np.ndarray | None
     ref_slots: np.ndarray | None
+    ref_weights: np.ndarray | None
     matrix: np.ndarray | None
     inverse: np.ndarray | None
     ortho_lengths: np.ndarray | None
@@ -839,112 +1250,180 @@ class _MultiOriginSetup:
     net_charge: float
 
 
-def _validate_charge_sequence_items(charges: Sequence[float]) -> None:
-    for item in charges:
+def _validate_real_sequence_items(
+    values: Sequence[float],
+    *,
+    name: str,
+    positive_only: bool = False,
+) -> None:
+    kind = "finite positive real numbers" if positive_only else "finite real numbers"
+    for item in values:
         if isinstance(item, (bool, np.bool_)):
-            raise TypeError("charges must contain real numbers")
+            raise TypeError(f"{name} must contain real numbers")
         if isinstance(item, (int, float, np.integer, np.floating)):
             try:
-                value = float(item)
+                val = float(item)
             except OverflowError:
-                raise ValueError("charges must contain finite real numbers") from None
-            if not np.isfinite(value):
-                raise ValueError("charges must contain finite real numbers")
+                raise ValueError(f"{name} must contain {kind}") from None
+            if not np.isfinite(val) or (positive_only and val <= 0.0):
+                raise ValueError(f"{name} must contain {kind}")
         elif isinstance(item, (Sequence, np.ndarray, mx.array)) and not isinstance(
             item, (str, bytes, bytearray)
         ):
-            raise ValueError("charges must be a non-empty one-dimensional sequence")
+            raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
         else:
-            raise TypeError("charges must contain real numbers")
+            raise TypeError(f"{name} must contain real numbers")
 
 
-def _inspect_charges(charges: Sequence[float] | np.ndarray) -> int:
-    if isinstance(charges, (str, bytes, bytearray)):
-        raise TypeError("charges must contain real numbers")
-    if isinstance(charges, range):
-        n_charges = len(charges)
-        if n_charges == 0:
-            raise ValueError("charges must be a non-empty one-dimensional sequence")
+def _inspect_real_sequence(
+    values: Sequence[float] | np.ndarray,
+    *,
+    name: str,
+    positive_only: bool = False,
+) -> int:
+    kind = "finite positive real numbers" if positive_only else "finite real numbers"
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must contain real numbers")
+    if isinstance(values, range):
+        n_items = len(values)
+        if n_items == 0:
+            raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
         try:
-            low_f = float(charges[0])
-            high_f = float(charges[-1])
+            low_f = float(values[0])
+            high_f = float(values[-1])
         except OverflowError:
-            raise ValueError("charges must contain finite real numbers") from None
+            raise ValueError(f"{name} must contain {kind}") from None
         if not (np.isfinite(low_f) and np.isfinite(high_f)):
-            raise ValueError("charges must contain finite real numbers")
-        return n_charges
-    if isinstance(charges, np.ndarray):
-        if charges.ndim != 1 or charges.size == 0:
-            raise ValueError("charges must be a non-empty one-dimensional sequence")
-        if charges.dtype.kind not in "iuf":
-            raise TypeError("charges must contain real numbers")
-        if charges.size <= _CHARGES_EAGER_LIMIT and not np.isfinite(charges).all():
-            raise ValueError("charges must contain finite real numbers")
-        return int(charges.size)
-    if isinstance(charges, mx.array):
-        if charges.ndim != 1 or charges.size == 0:
-            raise ValueError("charges must be a non-empty one-dimensional sequence")
-        if charges.dtype == mx.bool_ or not (
-            mx.issubdtype(charges.dtype, mx.integer)
-            or mx.issubdtype(charges.dtype, mx.floating)
+            raise ValueError(f"{name} must contain {kind}")
+        if positive_only and min(low_f, high_f) <= 0.0:
+            raise ValueError(f"{name} must contain {kind}")
+        return n_items
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1 or values.size == 0:
+            raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
+        if values.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if values.size <= _CHARGES_EAGER_LIMIT and (
+            not np.isfinite(values).all() or (positive_only and float(values.min()) <= 0.0)
         ):
-            raise TypeError("charges must contain real numbers")
-        if charges.size <= _CHARGES_EAGER_LIMIT:
-            arr = np.array(charges, copy=True)
-            if not np.isfinite(arr).all():
-                raise ValueError("charges must contain finite real numbers")
-        return int(charges.size)
-    if isinstance(charges, Sequence):
-        n_charges = len(charges)
-        if n_charges == 0:
-            raise ValueError("charges must be a non-empty one-dimensional sequence")
-        if n_charges <= _CHARGES_EAGER_LIMIT:
-            _validate_charge_sequence_items(charges)
-        return n_charges
-    raise TypeError("charges must be a sequence or array of real numbers")
+            raise ValueError(f"{name} must contain {kind}")
+        return int(values.size)
+    if isinstance(values, mx.array):
+        if values.ndim != 1 or values.size == 0:
+            raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
+        if values.dtype == mx.bool_ or not (
+            mx.issubdtype(values.dtype, mx.integer) or mx.issubdtype(values.dtype, mx.floating)
+        ):
+            raise TypeError(f"{name} must contain real numbers")
+        if values.size <= _CHARGES_EAGER_LIMIT:
+            arr = np.array(values, copy=True)
+            if not np.isfinite(arr).all() or (positive_only and float(arr.min()) <= 0.0):
+                raise ValueError(f"{name} must contain {kind}")
+        return int(values.size)
+    if isinstance(values, Sequence):
+        n_items = len(values)
+        if n_items == 0:
+            raise ValueError(f"{name} must be a non-empty one-dimensional sequence")
+        if n_items <= _CHARGES_EAGER_LIMIT:
+            _validate_real_sequence_items(values, name=name, positive_only=positive_only)
+        return n_items
+    raise TypeError(f"{name} must be a sequence or array of real numbers")
+
+
+def _materialize_real_sequence(
+    values: Sequence[float] | np.ndarray,
+    *,
+    name: str,
+    positive_only: bool = False,
+) -> np.ndarray:
+    kind = "finite positive real numbers" if positive_only else "finite real numbers"
+    if isinstance(values, range):
+        n_items = len(values)
+        info = np.iinfo(np.int64)
+        if (
+            info.min <= values[0] <= info.max
+            and info.min <= values[-1] <= info.max
+            and info.min <= values.step <= info.max
+        ):
+            arr = _materialize_range(values).astype(np.float64)
+        elif n_items == 1:
+            arr = np.array([float(values[0])], dtype=np.float64)
+        else:
+            try:
+                step_f = float(values.step)
+            except OverflowError:
+                raise ValueError(f"{name} overflowed float64") from None
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = float(values.start) + np.arange(n_items, dtype=np.float64) * step_f
+    elif isinstance(values, np.ndarray):
+        arr = np.array(values, dtype=np.float64, copy=True)
+    elif isinstance(values, mx.array):
+        arr = np.array(values, copy=True).astype(np.float64, copy=False)
+    else:
+        assert isinstance(values, Sequence)
+        if len(values) > _CHARGES_EAGER_LIMIT:
+            _validate_real_sequence_items(values, name=name, positive_only=positive_only)
+        arr = np.fromiter((float(item) for item in values), dtype=np.float64, count=len(values))
+
+    if not np.isfinite(arr).all() or (positive_only and float(arr.min()) <= 0.0):
+        raise ValueError(f"{name} must contain {kind}")
+    return arr
 
 
 def _materialize_charges(
     charges: Sequence[float] | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    if isinstance(charges, range):
-        n_charges = len(charges)
-        info = np.iinfo(np.int64)
-        if (
-            info.min <= charges[0] <= info.max
-            and info.min <= charges[-1] <= info.max
-            and info.min <= charges.step <= info.max
-        ):
-            values = _materialize_range(charges).astype(np.float64)
-        elif n_charges == 1:
-            values = np.array([float(charges[0])], dtype=np.float64)
-        else:
-            try:
-                step_f = float(charges.step)
-            except OverflowError:
-                raise ValueError("charges overflowed float64") from None
-            with np.errstate(over="ignore", invalid="ignore"):
-                values = float(charges.start) + np.arange(n_charges, dtype=np.float64) * step_f
-    elif isinstance(charges, np.ndarray):
-        values = np.array(charges, dtype=np.float64, copy=True)
-    elif isinstance(charges, mx.array):
-        values = np.array(charges, copy=True).astype(np.float64, copy=False)
-    else:
-        assert isinstance(charges, Sequence)
-        if len(charges) > _CHARGES_EAGER_LIMIT:
-            _validate_charge_sequence_items(charges)
-        values = np.fromiter(
-            (float(item) for item in charges), dtype=np.float64, count=len(charges)
-        )
-
-    if not np.isfinite(values).all():
-        raise ValueError("charges must contain finite real numbers")
+    values = _materialize_real_sequence(charges, name="charges", positive_only=False)
     with np.errstate(over="ignore", invalid="ignore"):
         charges_sq = values * values
         net_charge = float(np.sum(values))
     if not np.isfinite(charges_sq).all() or not np.isfinite(net_charge):
         raise ValueError("charges overflowed float64")
     return values, charges_sq, net_charge
+
+
+def _materialize_reference_weights(
+    weights: Sequence[float] | np.ndarray,
+) -> np.ndarray:
+    """Materialize positive finite reference weights and normalize safely once."""
+
+    values = _materialize_real_sequence(weights, name="drift_reference_weights", positive_only=True)
+    max_w = float(np.max(values))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        values /= max_w
+        total_w = float(np.sum(values))
+        if not np.isfinite(total_w) or total_w <= 0.0:
+            raise ValueError("drift_reference_weights could not be normalized in float64")
+        values /= total_w
+    if not np.isfinite(values).all():
+        raise ValueError("drift_reference_weights could not be normalized in float64")
+    return values
+
+
+def _check_charge_decomposition(
+    total_msd: np.ndarray,
+    self_msd: np.ndarray,
+    cross_msd: np.ndarray,
+    *,
+    idx: int,
+    rtol: float,
+) -> None:
+    """Check ``total == self + cross`` in bounded chunks with cancellation tolerance."""
+
+    n = int(total_msd.size)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for start_i in range(0, n, _DECOMPOSITION_CHUNK):
+            sl = slice(start_i, min(start_i + _DECOMPOSITION_CHUNK, n))
+            tot_c = total_msd[sl]
+            self_c = self_msd[sl]
+            cross_c = cross_msd[sl]
+            residual = np.abs(tot_c - (self_c + cross_c))
+            scale = np.maximum(np.maximum(np.abs(tot_c), np.abs(self_c)), np.abs(cross_c))
+            if not np.isfinite(residual).all() or not np.all(residual <= rtol * scale):
+                raise ValueError(
+                    f"replica {idx} total_mean_squared is incompatible with "
+                    "self_mean_squared + cross_mean_squared"
+                )
 
 
 def _prepare_multi_origin_run(
@@ -955,6 +1434,7 @@ def _prepare_multi_origin_run(
     cell: Cell | None,
     particles: Sequence[int] | np.ndarray | None,
     drift_reference: Sequence[int] | np.ndarray | None,
+    drift_reference_weights: Sequence[float] | np.ndarray | None = None,
     charges: Sequence[float] | np.ndarray | object = _UNSET,
 ) -> _MultiOriginSetup:
     if cell is not None and not isinstance(cell, Cell):
@@ -973,11 +1453,26 @@ def _prepare_multi_origin_run(
     max_ref = -1
     if drift_reference is not None:
         ref_arr, n_ref, max_ref = _parse_index_input(drift_reference, "drift_reference")
+    if drift_reference_weights is not None:
+        if drift_reference is None:
+            raise ValueError("drift_reference is required when drift_reference_weights is provided")
+        n_ref_weights = _inspect_real_sequence(
+            drift_reference_weights, name="drift_reference_weights", positive_only=True
+        )
+        if n_ref_weights != n_ref:
+            raise ValueError(
+                f"drift_reference_weights has length {n_ref_weights}, expected {n_ref} "
+                "to match drift_reference"
+            )
 
     has_charges = charges is not _UNSET
     n_charges = 0
     if has_charges:
-        n_charges = _inspect_charges(charges)  # type: ignore[arg-type]
+        n_charges = _inspect_real_sequence(
+            charges,  # type: ignore[arg-type]
+            name="charges",
+            positive_only=False,
+        )
         if particles is not None and n_charges != n_tracers_sel:
             raise ValueError(
                 f"charges has length {n_charges}, expected {n_tracers_sel} to match particles"
@@ -1025,6 +1520,7 @@ def _prepare_multi_origin_run(
         periodic=matrix is not None,
         triclinic=inverse is not None,
         collective_charge=has_charges,
+        weighted_reference=drift_reference_weights is not None,
     )
     _admission.admit(additional_bytes=workspace_bytes)
 
@@ -1039,6 +1535,11 @@ def _prepare_multi_origin_run(
         None
         if drift_reference is None
         else (_materialize_range(drift_reference) if ref_arr is None else ref_arr)
+    )
+    ref_weights = (
+        None
+        if drift_reference_weights is None
+        else _materialize_reference_weights(drift_reference_weights)
     )
     charge_values: np.ndarray | None = None
     charges_sq: np.ndarray | None = None
@@ -1067,6 +1568,7 @@ def _prepare_multi_origin_run(
         tracked_indices=tracked_indices,
         tracer_slots=tracer_slots,
         ref_slots=ref_slots,
+        ref_weights=ref_weights,
         matrix=matrix,
         inverse=inverse,
         ortho_lengths=ortho_lengths,
@@ -1111,9 +1613,13 @@ def _advance_unwrapped_displacement(
     if not np.isfinite(step_max):
         raise ValueError(f"frame {number} step norm overflowed float64")
     tracer_step = step if setup.tracer_slots is None else step[setup.tracer_slots]
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
         if setup.ref_slots is not None:
-            displacement += tracer_step - np.mean(step[setup.ref_slots], axis=0)
+            if setup.ref_weights is not None:
+                drift = setup.ref_weights @ step[setup.ref_slots]
+            else:
+                drift = np.mean(step[setup.ref_slots], axis=0)
+            displacement += tracer_step - drift
         else:
             displacement += tracer_step
     if not np.isfinite(displacement).all():
@@ -1131,6 +1637,7 @@ def _multi_origin_workspace_bytes(
     periodic: bool,
     triclinic: bool,
     collective_charge: bool = False,
+    weighted_reference: bool = False,
 ) -> int:
     # Ring buffer, accumulated displacement, diff scratch, and tracer gather/drift temps.
     tracer_buffers = window + 4
@@ -1142,6 +1649,8 @@ def _multi_origin_workspace_bytes(
     else:
         tracked_buffers = 4
     ref_bytes = 24 * n_ref + 8 * (n_tracked + n_tracers + n_ref)
+    if weighted_reference:
+        ref_bytes += 16 * n_ref
     # Lag indices, lag times, accumulators, origin counts, output MSD, and division scratch.
     lag_bytes = 56 * n_lags
     total = 24 * (tracer_buffers * n_tracers + tracked_buffers * n_tracked) + ref_bytes + lag_bytes
@@ -1265,10 +1774,12 @@ def _selected_coordinates(frame: mx.array | np.ndarray, selected: np.ndarray | N
 
 __all__ = [
     "CollectiveChargeDisplacement",
+    "CollectiveConductivityFit",
     "MultiOriginTracerDisplacement",
     "TracerDisplacement",
     "TracerWindowFit",
     "collective_charge_mean_squared_displacement",
+    "fit_collective_conductivity_window",
     "fit_tracer_msd_window",
     "multi_origin_tracer_mean_squared_displacement",
     "tracer_mean_squared_displacement",
