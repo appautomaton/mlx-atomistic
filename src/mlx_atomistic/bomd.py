@@ -130,31 +130,44 @@ def _resolve_per_ion_pseudopotentials(
 
 
 def _extrapolate_density(
-    history: deque[mx.array],
+    history: deque[tuple[mx.array, ...]],
     *,
     order: int,
     electron_count: float,
     dv: float,
-) -> tuple[mx.array | None, WarmStartMode]:
+) -> tuple[tuple[mx.array, ...] | None, WarmStartMode]:
+    """Extrapolate the total density, or the up and down densities of a spin calculation.
+
+    The total is scaled to ``electron_count``. A spin channel keeps its own extrapolated
+    count, which stays constant at a fixed magnetization.
+    """
+
     count = len(history)
     if count == 0:
         return None, "cold"
     if count == 1 or order == 0:
         return history[-1], "reuse"
     if count == 2 or order == 1:
-        raw = 2.0 * history[-1] - history[-2]
+        raw = [2.0 * b - a for a, b in zip(history[-2], history[-1], strict=True)]
         mode: WarmStartMode = "linear"
     else:
-        raw = 3.0 * history[-1] - 3.0 * history[-2] + history[-3]
+        raw = [
+            3.0 * c - 3.0 * b + a
+            for a, b, c in zip(history[-3], history[-2], history[-1], strict=True)
+        ]
         mode = "quadratic"
 
-    clamped = mx.maximum(raw, 0.0)
-    integral = float(mx.sum(clamped) * dv)
-    if not np.isfinite(integral) or integral <= 0.0:
-        return history[-1], "reuse"
-    renormalized = clamped * (electron_count / integral)
-    mx.eval(renormalized)
-    return renormalized, mode
+    guess = []
+    for channel in raw:
+        target = electron_count if len(raw) == 1 else max(float(mx.sum(channel) * dv), 0.0)
+        clamped = mx.maximum(channel, 0.0)
+        integral = float(mx.sum(clamped) * dv)
+        if not np.isfinite(integral) or (integral <= 0.0 and target > 0.0):
+            return history[-1], "reuse"
+        # A fully polarized system has one empty channel.
+        guess.append(clamped * (target / integral) if integral > 0.0 else clamped)
+    mx.eval(guess)
+    return tuple(guess), mode
 
 
 class PeriodicDFTForceTerm:
@@ -169,7 +182,11 @@ class PeriodicDFTForceTerm:
     Across consecutive MD steps, the term keeps a circular buffer of up to three
     converged real-space electron densities and extrapolates the next starting
     density (clamped non-negative and renormalized to the exact valence electron
-    count). When atomic positions jump by more than
+    count). A collinear spin calculation keeps the up and down densities and
+    extrapolates each one, so the shape of the spin polarization carries over to
+    the next step. The first step splits the density with one ratio for the whole
+    grid, so a run at zero net magnetization starts and stays without spin
+    polarization. When atomic positions jump by more than
     ``max_extrapolation_displacement_angstrom`` (measured using periodic
     minimum-image displacements), or when the cell, atom count, or effective
     per-ion pseudopotential assignment changes, the result cache and
@@ -325,7 +342,8 @@ class PeriodicDFTForceTerm:
         self._reuse_coefficients = bool(reuse_coefficients)
         self._max_displacement_angstrom = float(max_extrapolation_displacement_angstrom)
 
-        self._density_history: deque[mx.array] = deque(maxlen=3)
+        # One total density per step, or the up and down densities with collinear spin.
+        self._density_history: deque[tuple[mx.array, ...]] = deque(maxlen=3)
         self._last_positions_ang: np.ndarray | None = None
         self._last_cell_ang: np.ndarray | None = None
         self._last_assignment_key: tuple[str, ...] | None = None
@@ -460,7 +478,7 @@ class PeriodicDFTForceTerm:
             self._density_history.clear()
             self._last_scf = None
 
-        initial_density, warm_start_mode = _extrapolate_density(
+        guess, warm_start_mode = _extrapolate_density(
             self._density_history,
             order=self._extrapolation_order,
             electron_count=system.electron_count,
@@ -482,7 +500,8 @@ class PeriodicDFTForceTerm:
             n_bands=self._n_bands,
             config=self._scf_config,
             xc_functional=self._xc_functional,
-            initial_density=initial_density,
+            initial_density=guess[0] if guess is not None and len(guess) == 1 else None,
+            initial_spin_densities=guess if guess is not None and len(guess) == 2 else None,
             initial_coefficients=initial_coefficients,
         )
         if not scf_result.converged:
@@ -501,7 +520,10 @@ class PeriodicDFTForceTerm:
         forces_mx = as_mx_array(forces_md.astype(np.float32), dtype=mx.float32)
         mx.eval(energy_mx, forces_mx)
 
-        self._density_history.append(mx.real(mx.array(scf_result.density)).astype(mx.float32))
+        sources = scf_result.spin_channels or (scf_result,)
+        self._density_history.append(
+            tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
+        )
         self._last_positions_ang = positions_ang.copy()
         self._last_cell_ang = cell_ang.copy()
         self._last_assignment_key = assignment_key

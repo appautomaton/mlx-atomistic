@@ -11,12 +11,14 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_analytic_stress import (
+    _analytic_stress_workspace_bytes,
     _evaluate_periodic_analytic_stress,
     _spin_analytic_stress_workspace_bytes,
 )
 from mlx_atomistic.dft._periodic_frozen_energy import (
     _evaluate_periodic_frozen_energy,
     _evaluate_periodic_spin_frozen_energy,
+    _frozen_energy_workspace_bytes,
     _spin_frozen_energy_workspace_bytes,
 )
 from mlx_atomistic.dft._periodic_models import (
@@ -730,7 +732,7 @@ def periodic_analytic_stress(
             and the total-density PBE gradient with respect to cell strain
             (using float64 host preprocessing and Ewald derivatives, float64
             grid reductions on CPU, and double-float compensated grid
-            and double-float compensated grid reductions on Metal). Collinear
+            reductions on Metal). Collinear
             spin analytic stress is supported on CPU and Metal for GTH and
             scalar norm-conserving UPF systems (with or without nonlinear core
             correction) with fixed-magnetization, fixed-occupation
@@ -822,6 +824,23 @@ def periodic_analytic_stress(
             spin_occupied_band_counts=prepared.spin_occupied_counts,
         )
     else:
+        # The frozen energy releases its scratch before the graph starts.
+        _admission.admit(
+            additional_bytes=max(
+                _frozen_energy_workspace_bytes(
+                    system,
+                    prepared.base_result,
+                    cutoff_hartree=cutoff_hartree,
+                    band_count=prepared.resolved_n_bands,
+                    config=prepared.resolved_scf,
+                ),
+                _analytic_stress_workspace_bytes(
+                    system,
+                    prepared.base_result,
+                    band_count=prepared.resolved_n_bands,
+                ),
+            )
+        )
         frozen_reference = _evaluate_periodic_frozen_energy(
             system,
             prepared.base_result,
@@ -928,8 +947,7 @@ def periodic_finite_difference_stress(
     spin_occupied_counts = prepared.spin_occupied_counts
     spin_owned_by_channel = prepared.spin_owned_by_channel
     continuation_uses = 0
-    if is_spin:
-        assert spin_owned_by_channel is not None
+    if resolved.electronic_response == "frozen_variational":
         strained_cells = (
             4
             if resolved.mode == "isotropic"
@@ -939,16 +957,27 @@ def periodic_finite_difference_stress(
         cached_reciprocal_bytes = (
             min(strained_cells, _RECIPROCAL_DATA_CACHE_LIMIT) * 69 * system.grid.size
         )
-        _admission.admit(
-            additional_bytes=_spin_frozen_energy_workspace_bytes(
+        if is_spin:
+            assert spin_owned_by_channel is not None
+            frozen_bytes = _spin_frozen_energy_workspace_bytes(
                 system,
                 base_result,
                 spin_owned_by_channel[0],
                 band_count=resolved_n_bands,
                 config=resolved_scf,
             )
-            + cached_reciprocal_bytes
-        )
+        else:
+            frozen_bytes = _frozen_energy_workspace_bytes(
+                system,
+                base_result,
+                cutoff_hartree=cutoff_hartree,
+                band_count=resolved_n_bands,
+                config=resolved_scf,
+            )
+        # Reconverged samples do not come here. Each of their SCF runs reserves its own memory.
+        _admission.admit(additional_bytes=frozen_bytes + cached_reciprocal_bytes)
+    if is_spin:
+        assert spin_owned_by_channel is not None
         _validate_compact_orbital_finiteness(
             spin_owned_by_channel,
             context="collinear spin periodic stress",

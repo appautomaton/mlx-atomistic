@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, NamedTuple
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import _CompactLaneState
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
 from mlx_atomistic.dft._periodic_models import (
@@ -531,16 +530,22 @@ def _spin_xc_energy(
     )
 
 
-def _spin_analytic_stress_workspace_bytes(
+def _analytic_graph_bytes(
     system: PeriodicDFTSystem,
-    owned_up: Sequence[PeriodicKPointResult],
+    owned_active_counts: tuple[int, ...],
     *,
+    channels: int,
+    density_fields: int,
+    grid_ad_bytes: int,
     band_count: int,
 ) -> int:
-    """Estimate live arrays for fixed-spin GTH or UPF analytic stress."""
+    """Estimate the live arrays of one analytic stress graph and its derivatives.
+
+    ``density_fields`` counts the retained float32 densities, and ``grid_ad_bytes`` covers
+    the single derivative pass over the real-space and reciprocal grids.
+    """
 
     grid_size = int(system.grid.size)
-    owned_active_counts = tuple(int(point.basis.active_count) for point in owned_up)
     owned_active_total = sum(owned_active_counts)
     max_active = max(owned_active_counts)
     chunk_lanes = min(_KPOINT_AD_CHUNK_SIZE, len(owned_active_counts))
@@ -582,21 +587,17 @@ def _spin_analytic_stress_workspace_bytes(
             need_core=has_nlcc,
         )
     species_count = len({_pseudopotential_fingerprint(pseudo) for pseudo in per_ion})
-    # Retained total/up/down densities, total FFT, reciprocal setup, species phases,
+    # Retained densities, total FFT, reciprocal setup, species phases,
     # and persistent UPF radial spline tables.
     graph_setup_bytes = (
-        (3 * 4 + 8 + 29 + 12 + species_count * 8) * grid_size
+        (density_fields * 4 + 8 + 29 + 12 + species_count * 8) * grid_size
         + owned_active_total * 12
-        + 2 * len(owned_active_counts) * band_count * 4
+        + channels * len(owned_active_counts) * band_count * 4
         + spline_persistent_bytes
     )
-    # Single-pass grid value_and_grad tape: strained reciprocal vectors, Parseval
-    # local/Hartree reductions, batched 2-ch FFT / 6-ch IFFT, optional NLCC core
-    # spline/IFFT/inverse-volume AD, and spin-PBE forward+VJP working grids.
-    reduction_bytes = 104 * grid_size if _is_cpu_device() else 320 * grid_size
-    nlcc_ad_bytes = 384 * grid_size if has_nlcc else 0
-    grid_ad_bytes = reduction_bytes + (240 + 720) * grid_size + nlcc_ad_bytes
     # One bounded k-point AD chunk: shared phases, shared projectors, and overlaps.
+    # Each k-point holds its projectors and their cotangents. The products that build
+    # them take about 56 B more per element, for one k-point at a time.
     chunk_phase_bytes = (
         chunk_lanes * n_ions * max_active * 8 if projector_rows > 0 else 0
     )
@@ -604,20 +605,69 @@ def _spin_analytic_stress_workspace_bytes(
         chunk_lanes
         * (
             projector_rows * max_active * 16
-            + 2 * projector_rows * band_count * 16
+            + channels * projector_rows * band_count * 16
             + projector_rows * projector_rows * 4
         )
+        + projector_rows * max_active * 56
         if projector_rows > 0
         else 0
     )
     chunk_kinetic_bytes = chunk_lanes * (
-        max_active * 32 + 2 * band_count * max_active * 16
+        max_active * 32 + channels * band_count * max_active * 16
     )
     kpoint_ad_bytes = chunk_phase_bytes + chunk_projector_bytes + chunk_kinetic_bytes
     return graph_setup_bytes + max(
         spline_scratch_bytes,
         grid_ad_bytes,
         kpoint_ad_bytes,
+    )
+
+
+def _analytic_stress_workspace_bytes(
+    system: PeriodicDFTSystem,
+    source: PeriodicSCFResult,
+    *,
+    band_count: int,
+) -> int:
+    """Estimate live arrays for unpolarized GTH or UPF analytic stress."""
+
+    grid_size = int(system.grid.size)
+    has_nlcc = _has_upf_nlcc(system.pseudopotentials)
+    # Measured near 375 B per grid point on the CPU, plus the strained core with NLCC.
+    # Metal was not measured, so it takes the bound of the spin graph.
+    grid_ad_bytes = (440 if _is_cpu_device() else 320 + 960) * grid_size
+    return _analytic_graph_bytes(
+        system,
+        tuple(int(point.basis.active_count) for point in source.owned_kpoints),
+        channels=1,
+        density_fields=1,
+        grid_ad_bytes=grid_ad_bytes + (384 * grid_size if has_nlcc else 0),
+        band_count=band_count,
+    )
+
+
+def _spin_analytic_stress_workspace_bytes(
+    system: PeriodicDFTSystem,
+    owned_up: Sequence[PeriodicKPointResult],
+    *,
+    band_count: int,
+) -> int:
+    """Estimate live arrays for fixed-spin GTH or UPF analytic stress."""
+
+    grid_size = int(system.grid.size)
+    # Single-pass grid value_and_grad tape: strained reciprocal vectors, Parseval
+    # local/Hartree reductions, batched 2-ch FFT / 6-ch IFFT, optional NLCC core
+    # spline/IFFT/inverse-volume AD, and spin-PBE forward+VJP working grids.
+    reduction_bytes = 104 * grid_size if _is_cpu_device() else 320 * grid_size
+    nlcc_ad_bytes = 384 * grid_size if _has_upf_nlcc(system.pseudopotentials) else 0
+    return _analytic_graph_bytes(
+        system,
+        tuple(int(point.basis.active_count) for point in owned_up),
+        channels=2,
+        # Total, up, and down.
+        density_fields=3,
+        grid_ad_bytes=reduction_bytes + (240 + 720) * grid_size + nlcc_ad_bytes,
+        band_count=band_count,
     )
 
 
@@ -741,7 +791,10 @@ def _compensated_projector_overlaps(
 
 
 class _PeriodicAnalyticStressGraph:
-    """One immutable fixed-topology strain-energy graph."""
+    """One immutable fixed-topology strain-energy graph.
+
+    The public stress function reserves the memory for it before the frozen energy.
+    """
 
     def __init__(
         self,
@@ -817,23 +870,6 @@ class _PeriodicAnalyticStressGraph:
                 system.pseudopotentials,
                 allow_nlcc=self.has_nlcc,
             )
-            reduction_bytes = (
-                104 * self.grid_size if _is_cpu_device() else 144 * self.grid_size
-            )
-            if self.has_nlcc:
-                max_radial = max(
-                    (
-                        pseudo.core_charge_grid.size
-                        for pseudo in system.pseudopotentials
-                        if pseudo.core_charge_grid is not None
-                    ),
-                    default=0,
-                )
-                _admission.ensure_workspace(
-                    384 * self.grid_size + 64 * 1024 * max_radial + reduction_bytes
-                )
-            else:
-                _admission.ensure_workspace(reduction_bytes)
             # Only the zero-strain orbital density and Ewald scalar are constant.
             # The graph still differentiates density scaling and reconstructs
             # strain-dependent projectors. The Ewald derivative is analytic.

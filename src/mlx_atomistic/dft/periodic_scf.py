@@ -100,6 +100,7 @@ def run_periodic_scf(
     pause_after_iteration: int | None = None,
     continue_from: PeriodicSCFContinuation | None = None,
     continuation_max_array_bytes: int | None = None,
+    initial_spin_densities: Sequence[mx.array] | None = None,
 ) -> PeriodicSCFResult:
     """Run weighted self-consistent periodic plane-wave DFT.
 
@@ -122,7 +123,8 @@ def run_periodic_scf(
             retain at least one partially empty state.
         config: SCF controls. Defaults to `PeriodicSCFConfig`.
         xc_functional: Exchange-correlation functional. Defaults to production PBE.
-        initial_density: Optional starting density on the FFT grid.
+        initial_density: Optional starting density on the FFT grid. A collinear
+            spin calculation splits it with one ratio for the whole grid.
         initial_coefficients: Optional orbital stack per k-point.
         observer: Optional progress, synchronized timing, and work observer.
         pause_after_iteration: Accepted iteration at which to pause a production
@@ -134,13 +136,20 @@ def run_periodic_scf(
         continuation_max_array_bytes: Optional positive limit on array storage
             owned by a new handle. Requires ``pause_after_iteration``. Solver
             workspaces, retained results and the MLX cache have separate costs.
+        initial_spin_densities: Optional starting ``(up, down)`` densities on the
+            FFT grid for a collinear spin calculation, in place of
+            ``initial_density``. They keep the shape of the spin polarization,
+            for example from a nearby geometry. ``fixed_magnetization`` scales
+            each channel to its electron count. ``unconstrained`` keeps the
+            ratio between the channels and scales their sum.
 
     Returns:
         Periodic SCF result with complete weighted k-point diagnostics.
 
     Raises:
         TypeError: If a continuation handle has the wrong type.
-        ValueError: If continuation inputs differ or the pause controls are invalid.
+        ValueError: If continuation inputs differ, or the pause controls or the
+            starting densities are invalid.
         MemoryError: If the requested snapshot would exceed its array storage limit.
 
     Examples:
@@ -183,7 +192,10 @@ def run_periodic_scf(
             if type(continue_from) is not PeriodicSCFContinuation:
                 msg = "continue_from must be a PeriodicSCFContinuation handle"
                 raise TypeError(msg)
-            if initial_density is not None or initial_coefficients is not None:
+            if any(
+                guess is not None
+                for guess in (initial_density, initial_spin_densities, initial_coefficients)
+            ):
                 msg = "periodic SCF continuation cannot also use fresh initial guesses"
                 raise ValueError(msg)
             continue_from._require_same_process()
@@ -237,6 +249,7 @@ def run_periodic_scf(
         resume_state=resume_state,
         pause=pause,
         allow_in_process_resume=continue_from is not None,
+        initial_spin_densities=initial_spin_densities,
     )
     return result if captured is None else replace(result, continuation=captured)
 

@@ -680,6 +680,7 @@ class _PeriodicSCFController:
         checkpoint_iteration: int | None,
         pause: _PeriodicSCFPause | None,
         allow_in_process_resume: bool = False,
+        initial_spin_densities: Sequence[mx.array] | None = None,
     ) -> _PeriodicSCFController:
         scf_config = PeriodicSCFConfig() if config is None else config
         compact_policy = scf_config._compact_batch_policy()
@@ -713,6 +714,7 @@ class _PeriodicSCFController:
             pause=pause,
             checkpoint_callback=checkpoint_callback,
             allow_in_process_resume=allow_in_process_resume,
+            initial_spin_densities=initial_spin_densities,
         )
         if not np.isfinite(cutoff_hartree) or cutoff_hartree <= 0.0:
             raise ValueError("cutoff_hartree must be finite and positive")
@@ -1026,8 +1028,14 @@ class _PeriodicSCFController:
                 else LinearMixer(beta=spin.magnetization_mixing_beta)
             )
             if resume_state is None:
-                density = cls._initial_density(system, initial_density)
-                spin_densities = cls._initial_spin_densities(system, density, spin)
+                if spin is not None and initial_spin_densities is not None:
+                    spin_densities = cls._scaled_spin_densities(
+                        system, initial_spin_densities, spin
+                    )
+                    density = spin_densities[0] + spin_densities[1]
+                else:
+                    density = cls._initial_density(system, initial_density)
+                    spin_densities = cls._initial_spin_densities(system, density, spin)
                 previous_energy: float | None = None
                 history: list[dict[str, float | int | str | None]] = []
                 energy_terms: dict[str, float] = {}
@@ -1089,7 +1097,8 @@ class _PeriodicSCFController:
                 system.grid.cell,
             )
             started_with_density_and_orbitals = (
-                initial_density is not None and initial_coefficients is not None
+                (initial_density is not None or initial_spin_densities is not None)
+                and initial_coefficients is not None
                 if resume_state is None
                 else resume_state.started_with_density_and_orbitals
             )
@@ -1161,6 +1170,7 @@ class _PeriodicSCFController:
         pause: _PeriodicSCFPause | None = None,
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
         allow_in_process_resume: bool = False,
+        initial_spin_densities: Sequence[mx.array] | None = None,
     ) -> bool:
         has_nlcc = _validate_periodic_upf_nlcc_execution(
             system.pseudopotentials,
@@ -1238,8 +1248,19 @@ class _PeriodicSCFController:
         ):
             msg = "basis_integer_g length must match the k-point mesh"
             raise ValueError(msg)
+        if initial_spin_densities is not None:
+            if spin is None:
+                msg = "initial_spin_densities requires a collinear spin configuration"
+                raise ValueError(msg)
+            if initial_density is not None:
+                msg = "initial_density and initial_spin_densities are mutually exclusive"
+                raise ValueError(msg)
+            if len(initial_spin_densities) != 2:
+                msg = "initial_spin_densities must hold the up and down densities"
+                raise ValueError(msg)
         if resume_state is not None and (
             initial_density is not None
+            or initial_spin_densities is not None
             or initial_coefficients is not None
             or basis_integer_g is not None
         ):
@@ -1286,6 +1307,51 @@ class _PeriodicSCFController:
         up_fraction = 0.5 * (1.0 + moment / system.electron_count)
         up = (total_density * up_fraction).astype(mx.float32)
         down = (total_density - up).astype(mx.float32)
+        mx.eval(up, down)
+        return up, down
+
+    @staticmethod
+    def _scaled_spin_densities(
+        system: PeriodicDFTSystem,
+        initial_spin_densities: Sequence[mx.array],
+        spin: PeriodicCollinearSpinConfig,
+    ) -> tuple[mx.array, mx.array]:
+        """Scale supplied channel densities to the electron counts of this calculation.
+
+        A fixed magnetization sets the count of each channel. An unconstrained run keeps
+        the supplied ratio and only scales the total.
+        """
+
+        channels = [mx.real(mx.array(values)) for values in initial_spin_densities]
+        if any(channel.shape != system.grid.shape for channel in channels):
+            msg = "initial_spin_densities must have shape system.grid.shape"
+            raise ValueError(msg)
+        counts = [_float64_grid_integral(channel, system.grid.dv) for channel in channels]
+        if not all(np.isfinite(count) and count >= 0.0 for count in counts) or sum(counts) <= 0.0:
+            msg = "initial_spin_densities must integrate to a positive electron count"
+            raise ValueError(msg)
+        if spin.mode == "fixed_magnetization":
+            moment = float(spin.magnetization)
+            targets = (
+                0.5 * (system.electron_count + moment),
+                0.5 * (system.electron_count - moment),
+            )
+            if any(
+                target > 0.0 and count <= 0.0
+                for target, count in zip(targets, counts, strict=True)
+            ):
+                msg = "initial_spin_densities has an empty channel that must hold electrons"
+                raise ValueError(msg)
+            scales = [
+                target / count if count > 0.0 else 0.0
+                for target, count in zip(targets, counts, strict=True)
+            ]
+        else:
+            scales = [system.electron_count / sum(counts)] * 2
+        up, down = (
+            (channel * scale).astype(mx.float32)
+            for channel, scale in zip(channels, scales, strict=True)
+        )
         mx.eval(up, down)
         return up, down
 
@@ -2603,6 +2669,7 @@ def _run_periodic_scf_with_projector_cache(
     checkpoint_iteration: int | None = None,
     pause: _PeriodicSCFPause | None = None,
     allow_in_process_resume: bool = False,
+    initial_spin_densities: Sequence[mx.array] | None = None,
 ) -> PeriodicSCFResult:
     """Run periodic SCF inside a caller-owned projector-cache lifetime."""
 
@@ -2623,6 +2690,7 @@ def _run_periodic_scf_with_projector_cache(
         checkpoint_iteration=checkpoint_iteration,
         pause=pause,
         allow_in_process_resume=allow_in_process_resume,
+        initial_spin_densities=initial_spin_densities,
     ).run()
 
 
@@ -2643,6 +2711,7 @@ def _run_periodic_scf_controlled(
     checkpoint_iteration: int | None = None,
     pause: _PeriodicSCFPause | None = None,
     allow_in_process_resume: bool = False,
+    initial_spin_densities: Sequence[mx.array] | None = None,
 ) -> PeriodicSCFResult:
     with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
         return _run_periodic_scf_with_projector_cache(
@@ -2662,4 +2731,5 @@ def _run_periodic_scf_controlled(
             checkpoint_iteration=checkpoint_iteration,
             pause=pause,
             allow_in_process_resume=allow_in_process_resume,
+            initial_spin_densities=initial_spin_densities,
         )
