@@ -171,8 +171,8 @@ def compute_hindered_rotor_thermal(
         )
 
     Without coefficients the rotor is free. The offset shifts the lowest level, U
-    and F. The gap, S and the heat capacity stay the same. All energies are on the scale of the supplied potential, whose zero does
-    not have to be its minimum.
+    and F. The gap, S and the heat capacity stay the same. All energies are on the
+    scale of the supplied potential, whose zero does not have to be its minimum.
 
     **What is counted.** The levels cover all wells of the potential, so do not add
     a factor for equivalent wells. If the torsion replaces a harmonic mode, leave
