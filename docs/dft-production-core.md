@@ -155,6 +155,24 @@ because the built-in checks do not test that. One string is not a bulk
 polarization. That needs a mesh of strings, one consistent branch and the ionic
 charges.
 
+`occupied_berry_phase_change` compares two band results on one complete uniform
+mesh, for example before and after a small displacement. Both need the same cell,
+grid, cutoff and occupied count. Their points can come in any order.
+
+```python
+change = occupied_berry_phase_change(
+    initial, final, mesh_shape=(3, 3, 3), max_phase_step_rad=0.5
+)
+print(change.mean_phase_change_rad, change.largest_phase_step_rad)
+```
+
+It pairs equal strings, reduces each difference to the branch from `-π` to `π` and
+averages the differences for each axis. A string that jumps between `π` and `-π`
+therefore does not spoil the mean. `max_phase_step_rad` is the largest change you
+accept for one string. Choose displacements small enough to stay well below it,
+because two endpoints cannot show that a string did not wind around between them.
+The result compares electronic phases only and contains no ionic term.
+
 ## Stress, Relaxation, And Restart
 
 The legacy finite-difference stress remains an orthorhombic teaching surface.

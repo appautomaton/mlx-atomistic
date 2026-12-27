@@ -28,8 +28,10 @@ if TYPE_CHECKING:
         unfold_periodic_band_structure,
     )
     from mlx_atomistic.dft.berry_phase import (
+        OccupiedBerryPhaseChangeResult,
         OccupiedBerryPhaseResult,
         occupied_berry_phase,
+        occupied_berry_phase_change,
     )
     from mlx_atomistic.dft.density import (
         density_from_orbitals,
@@ -339,6 +341,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "NonlocalPseudopotentialOperator",
     ),
     "OccupationResult": ("mlx_atomistic.dft.occupations", "OccupationResult"),
+    "OccupiedBerryPhaseChangeResult": (
+        "mlx_atomistic.dft.berry_phase",
+        "OccupiedBerryPhaseChangeResult",
+    ),
     "OccupiedBerryPhaseResult": ("mlx_atomistic.dft.berry_phase", "OccupiedBerryPhaseResult"),
     "PBEExchangeCorrelation": ("mlx_atomistic.dft.gga", "PBEExchangeCorrelation"),
     "PERIODIC_DENSITY_VOLUME_SCHEMA": (
@@ -570,6 +576,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "normalize_orbitals": ("mlx_atomistic.dft.density", "normalize_orbitals"),
     "occupied_berry_phase": ("mlx_atomistic.dft.berry_phase", "occupied_berry_phase"),
+    "occupied_berry_phase_change": (
+        "mlx_atomistic.dft.berry_phase",
+        "occupied_berry_phase_change",
+    ),
     "optimize_geometry": ("mlx_atomistic.dft.optimization", "optimize_geometry"),
     "optimize_periodic_cell": (
         "mlx_atomistic.dft.periodic_cell_optimization",
@@ -742,6 +752,7 @@ __all__ = [
     "NonlocalProjectorData",
     "NonlocalPseudopotentialOperator",
     "OccupationResult",
+    "OccupiedBerryPhaseChangeResult",
     "OccupiedBerryPhaseResult",
     "PBEExchangeCorrelation",
     "PERIODIC_DENSITY_VOLUME_SCHEMA",
@@ -859,6 +870,7 @@ __all__ = [
     "nonlocal_pseudopotential_energy",
     "normalize_orbitals",
     "occupied_berry_phase",
+    "occupied_berry_phase_change",
     "optimize_geometry",
     "optimize_periodic_cell",
     "optimize_periodic_geometry",
