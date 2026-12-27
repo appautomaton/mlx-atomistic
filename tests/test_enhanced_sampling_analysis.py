@@ -1152,3 +1152,122 @@ def test_bin_expectation_without_pmf_singleton_bin_and_unsampled_state():
     )
     occ = res.counts > 0
     np.testing.assert_allclose(res.uncertainty[occ], 2.0 * res_iid.uncertainty[occ], atol=1e-12)
+
+
+def test_tiwary_parrinello_reweight_refuses_two_endpoint_intervening_history_and_keeps_controls():
+    """Verify two-endpoint refusal with intervening deposits and interior frames."""
+
+    import math
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(42)
+    grid_n = 64
+    edges = np.linspace(-np.pi, np.pi, grid_n + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    kbt = 2.5
+    gamma = 5.0
+    sigma = 0.35
+    h0 = 0.8
+    n_deposits = 80
+    pace = 10
+    n_steps = n_deposits * pace
+
+    v_grid = np.zeros(grid_n, dtype=np.float64)
+    exact_snaps = [v_grid.copy()]
+    exact_snap_steps = [0]
+    cv_steps_list: list[int] = []
+    cv_vals_list: list[list[float]] = []
+    hill_steps_list: list[int] = []
+    hill_centers_list: list[list[float]] = []
+    hill_heights_list: list[float] = []
+    hill_sigmas_list: list[list[float]] = []
+
+    for dep in range(1, n_deposits + 1):
+        for sub in range(pace):
+            step = (dep - 1) * pace + sub
+            mean_phi = -0.5 * np.pi if dep <= 35 else 0.5 * np.pi
+            phi = float(np.clip(mean_phi + rng.normal(0.0, 0.25), -np.pi + 1e-3, np.pi - 1e-3))
+            cv_steps_list.append(step)
+            cv_vals_list.append([phi])
+        step_dep = dep * pace
+        phi_dep = cv_vals_list[-1][0]
+        dphi = np.angle(np.exp(1j * (centers - phi_dep)))
+        v_at_s = float(v_grid[int(np.argmin(np.abs(dphi)))])
+        h_eff = h0 * math.exp(-v_at_s / (kbt * (gamma - 1.0)))
+        v_grid = v_grid + h_eff * np.exp(-0.5 * (dphi / sigma) ** 2)
+        hill_steps_list.append(step_dep)
+        hill_centers_list.append([phi_dep])
+        hill_heights_list.append(h_eff)
+        hill_sigmas_list.append([sigma])
+        exact_snaps.append(v_grid.copy())
+        exact_snap_steps.append(step_dep)
+
+    cv_steps_list.append(n_steps)
+    cv_vals_list.append([0.5 * np.pi])
+    cv_steps = np.asarray(cv_steps_list, dtype=np.int64)
+    cv_vals = np.asarray(cv_vals_list, dtype=np.float64)
+    hill_steps = np.asarray(hill_steps_list, dtype=np.int64)
+
+    def make_result(
+        snap_indices: list[int],
+        *,
+        hills: np.ndarray = hill_steps,
+        frame_steps: np.ndarray = cv_steps,
+        frame_vals: np.ndarray = cv_vals,
+    ) -> MetadynamicsResult:
+        snaps = np.stack([exact_snaps[i] for i in snap_indices], axis=0)
+        s_steps = np.asarray([exact_snap_steps[i] for i in snap_indices], dtype=np.int64)
+        n_h = int(hills.size)
+        return MetadynamicsResult(
+            result=SimpleNamespace(),  # type: ignore[arg-type]
+            bias=SimpleNamespace(bias_factor=gamma),  # type: ignore[arg-type]
+            cv_steps=frame_steps,
+            cv_time=frame_steps.astype(np.float64),
+            cv_trajectory=frame_vals,
+            hill_steps=hills,
+            hill_time=hills.astype(np.float64),
+            hill_centers=np.asarray(hill_centers_list[:n_h], dtype=np.float64).reshape(n_h, 1),
+            hill_heights=np.asarray(hill_heights_list[:n_h], dtype=np.float64),
+            hill_sigmas=np.asarray(hill_sigmas_list[:n_h], dtype=np.float64).reshape(n_h, 1),
+            bias_snapshot_steps=s_steps,
+            bias_snapshot_time=s_steps.astype(np.float64),
+            bias_snapshots=snaps,
+            grid_edges=(edges,),
+            grid_centers=(centers,),
+            final_bias_grid=v_grid.copy(),
+            estimated_free_energy=-(gamma / (gamma - 1.0)) * v_grid,
+        )
+
+    # 1. Two endpoint snapshots with intervening hills and interior frames fail explicitly.
+    two_snap = make_result([0, len(exact_snaps) - 1])
+    with pytest.raises(ValueError, match="grid_snapshot_interval"):
+        tiwary_parrinello_reweight(two_snap, kbt=kbt, bias_factor=gamma)
+
+    # 2. Dense intermediate snapshots agree closely with exact per-deposit reweighting.
+    exact_res = make_result(list(range(len(exact_snaps))))
+    dense_res = make_result(
+        sorted(set(list(range(0, len(exact_snaps), 8)) + [len(exact_snaps) - 1]))
+    )
+    _, lw_exact = tiwary_parrinello_reweight(exact_res, kbt=kbt, bias_factor=gamma)
+    _, lw_dense = tiwary_parrinello_reweight(dense_res, kbt=kbt, bias_factor=gamma)
+    in_b = cv_vals[:, 0] > 0.0
+    pb_exact = float(np.sum(np.exp(lw_exact)[in_b]))
+    pb_dense = float(np.sum(np.exp(lw_dense)[in_b]))
+    df_exact = -kbt * math.log(pb_exact / (1.0 - pb_exact))
+    df_dense = -kbt * math.log(pb_dense / (1.0 - pb_dense))
+    assert abs(df_dense - df_exact) < 0.1
+
+    # 3. Valid controls remain accepted: two snapshots with no intervening hills, and
+    #    two snapshots with intervening hills when CV frames lie strictly at endpoints.
+    no_hills = make_result([0, len(exact_snaps) - 1], hills=np.empty((0,), dtype=np.int64))
+    c_nh, lw_nh = tiwary_parrinello_reweight(no_hills, kbt=kbt, bias_factor=gamma)
+    assert c_nh.shape == (2,) and lw_nh.shape == (cv_steps.shape[0],)
+
+    endpoint_mask = (cv_steps == 0) | (cv_steps == n_steps)
+    endpoint_only = make_result(
+        [0, len(exact_snaps) - 1],
+        frame_steps=cv_steps[endpoint_mask],
+        frame_vals=cv_vals[endpoint_mask],
+    )
+    c_ep, lw_ep = tiwary_parrinello_reweight(endpoint_only, kbt=kbt, bias_factor=gamma)
+    assert c_ep.shape == (2,) and lw_ep.shape == (int(np.sum(endpoint_mask)),)
