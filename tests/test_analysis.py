@@ -1506,3 +1506,200 @@ def test_geometry_refuses_undefined_angles_and_preserves_valid_boundaries() -> N
     np.testing.assert_allclose(
         compute_dihedrals(slab_coords, [[0, 1, 2, 3]], cell=slab), [-0.5 * np.pi], atol=1e-12
     )
+
+
+def test_geometry_float32_promotion_parity_and_input_routes() -> None:
+    """Promote gathered float32 operands to float64 before displacement arithmetic."""
+
+    import mlx.core as mx
+
+    # Cancellation-sensitive float32 operand pair across a periodic box:
+    # float32(1000.0) - float32(1e-4) loses ~22% of the wrapped x-displacement,
+    # shifting the bond angle by ~0.099 rad if subtraction occurs before float64
+    # promotion.
+    box = np.array([1000.0, 1000.0, 1000.0], dtype=np.float64)
+    coords_f32 = np.array(
+        [
+            [1000.0, 1.0e-4, 0.0],
+            [1.0e-4, 0.0, 0.0],
+            [1.0e-4, 1.0e-4, 0.0],
+            [1.0e-4, 1.0e-4, 1.0e-4],
+            [1.0e-4, 2.0e-4, 1.0e-4],
+        ],
+        dtype=np.float32,
+    )
+    coords_f64 = coords_f32.astype(np.float64)
+
+    # Confirm subtracting in float32 before float64 promotion visibly corrupts the angle.
+    raw_ji_f32 = (coords_f32[0] - coords_f32[1]).astype(np.float64)
+    raw_jk_f32 = (coords_f32[2] - coords_f32[1]).astype(np.float64)
+    vec_ji_bad = raw_ji_f32 - np.round(raw_ji_f32 / box) * box
+    vec_jk_bad = raw_jk_f32 - np.round(raw_jk_f32 / box) * box
+    u1_bad = vec_ji_bad / np.linalg.norm(vec_ji_bad)
+    u2_bad = vec_jk_bad / np.linalg.norm(vec_jk_bad)
+    naive_angle = float(
+        np.arctan2(np.linalg.norm(np.cross(u1_bad, u2_bad)), np.dot(u1_bad, u2_bad))
+    )
+    ref_angle = float(compute_angles(coords_f64, [[0, 1, 2]], cell=box)[0])
+    assert abs(naive_angle - ref_angle) > 0.05
+
+    # NumPy float32, MLX float32, and Python nested sequences match float64-promoted inputs.
+    triplets = [[0, 1, 2], [1, 2, 3]]
+    quads = [[0, 1, 2, 3], [1, 2, 3, 4]]
+    pairs = [[0, 1], [0, 2], [3, 4]]
+
+    for candidate in (
+        coords_f32,
+        mx.array(coords_f32, dtype=mx.float32),
+        coords_f32.tolist(),
+    ):
+        np.testing.assert_array_equal(
+            compute_distances(candidate, pairs, cell=box),
+            compute_distances(coords_f64, pairs, cell=box),
+        )
+        np.testing.assert_array_equal(
+            compute_angles(candidate, triplets, cell=box),
+            compute_angles(coords_f64, triplets, cell=box),
+        )
+        np.testing.assert_array_equal(
+            compute_dihedrals(candidate, quads, cell=box),
+            compute_dihedrals(coords_f64, quads, cell=box),
+        )
+
+
+def test_geometry_bounded_preflight_blocks_and_solvent_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify single shared preflight, early denial, block parity, and no float64 solvent copy."""
+
+    import tracemalloc
+
+    import mlx.core as mx
+
+    import mlx_atomistic.analysis as analysis_mod
+    from mlx_atomistic import _admission
+
+    rng = np.random.default_rng(19)
+    n_frames = 10
+    n_atoms = 18
+    traj_f32 = rng.uniform(0.5, 6.5, size=(n_frames, n_atoms, 3)).astype(np.float32)
+    cell = np.array([[9.0, 0.0, 0.0], [1.4, 8.8, 0.0], [-0.7, 0.9, 9.2]], dtype=np.float64)
+    pairs = np.array([[i, (i + 1) % n_atoms] for i in range(12)], dtype=np.int32)
+    triplets = np.array(
+        [[i, (i + 1) % n_atoms, (i + 2) % n_atoms] for i in range(12)], dtype=np.int32
+    )
+    quads = np.array(
+        [[i, (i + 1) % n_atoms, (i + 2) % n_atoms, (i + 3) % n_atoms] for i in range(12)],
+        dtype=np.int32,
+    )
+
+    ref_d = compute_distances(traj_f32.astype(np.float64), pairs, cell=cell)
+    ref_a = compute_angles(traj_f32.astype(np.float64), triplets, cell=cell)
+    ref_t = compute_dihedrals(traj_f32.astype(np.float64), quads, cell=cell)
+
+    # 1. Early admission denial fires before coordinate materialization, finiteness, or cell work.
+    materialize_calls = 0
+
+    def _forbid_materialize(*_args, **_kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        pytest.fail("materialization ran after denied preflight")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(analysis_mod, "_materialize_geometry_positions", _forbid_materialize)
+        scoped.setattr(
+            _admission, "admit", lambda **_kw: (_ for _ in ()).throw(MemoryError("denied"))
+        )
+        for fn, sel in (
+            (compute_distances, pairs),
+            (compute_angles, triplets),
+            (compute_dihedrals, quads),
+        ):
+            with pytest.raises(MemoryError, match="denied"):
+                fn(traj_f32, sel, cell=cell)
+    assert materialize_calls == 0
+
+    # 2. Block-boundary parity across frame blocks, selection blocks, and finiteness chunks,
+    #    using one shared _admission.admit call per public operation.
+    admit_calls: list[int] = []
+    orig_admit = _admission.admit
+
+    def _spy_admit(*, additional_bytes: int, **kwargs):
+        admit_calls.append(int(additional_bytes))
+        return orig_admit(additional_bytes=additional_bytes, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_admission, "admit", _spy_admit)
+        # Force multi-frame blocking (all selections per frame, multiple frame blocks).
+        scoped.setattr(analysis_mod, "_GEOMETRY_SCRATCH_CAP_BYTES", 24_000)
+        scoped.setattr(analysis_mod, "_GEOMETRY_FINITE_BLOCK_ELEMS", 60)
+        np.testing.assert_array_equal(compute_distances(traj_f32, pairs, cell=cell), ref_d)
+        np.testing.assert_array_equal(compute_angles(traj_f32, triplets, cell=cell), ref_a)
+        np.testing.assert_array_equal(compute_dihedrals(traj_f32, quads, cell=cell), ref_t)
+        assert len(admit_calls) == 3 and all(val > 0 for val in admit_calls)
+
+        # Force multi-selection blocking (frame_block == 1, multiple selection blocks).
+        admit_calls.clear()
+        scoped.setattr(analysis_mod, "_GEOMETRY_SCRATCH_CAP_BYTES", 4_500)
+        np.testing.assert_array_equal(compute_distances(traj_f32, pairs, cell=cell), ref_d)
+        np.testing.assert_array_equal(compute_angles(traj_f32, triplets, cell=cell), ref_a)
+        np.testing.assert_array_equal(compute_dihedrals(traj_f32, quads, cell=cell), ref_t)
+        assert len(admit_calls) == 3
+
+        # Unselected non-finite atom in the last finiteness chunk is still caught.
+        bad_traj = traj_f32.copy()
+        bad_traj[-1, -1, 2] = np.nan
+        with pytest.raises(ValueError, match="positions must be finite"):
+            compute_dihedrals(bad_traj, [[0, 1, 2, 3]], cell=cell)
+
+        # Row-major first-failure location is preserved across selection and frame blocks.
+        collapsed = traj_f32.copy()
+        collapsed[3, 5] = collapsed[3, 4]
+        collapsed[4, 1] = collapsed[4, 0]
+        with pytest.raises(ValueError, match=r"frame 3, index 3.*\(3, 4, 5\)"):
+            compute_angles(collapsed, triplets, cell=cell)
+
+    # 3. Adding unselected solvent atoms does not allocate a full float64 trajectory copy.
+    base_coords = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+            [2.0, 0.5, 0.0],
+            [2.0, 1.5, 0.0],
+            [2.0, 1.5, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    small_traj = np.broadcast_to(base_coords, (32, 8, 3)).copy()
+    solvated_traj = np.zeros((32, 4096, 3), dtype=np.float32)
+    solvated_traj[:, :8, :] = small_traj
+    two_quads = np.array([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=np.int64)
+    # Warm up once before measuring traced allocations.
+    ref_two = compute_dihedrals(small_traj, two_quads)
+
+    def _measure_peak(arr) -> tuple[np.ndarray, int]:
+        tracemalloc.start()
+        try:
+            res = compute_dihedrals(arr, two_quads)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return res, int(peak)
+
+    out_small, peak_small = _measure_peak(small_traj)
+    out_solv, peak_solv = _measure_peak(solvated_traj)
+    np.testing.assert_array_equal(out_small, ref_two)
+    np.testing.assert_array_equal(out_solv, ref_two)
+    # A full float64 copy of (32, 4096, 3) alone would exceed 3.1 MB.
+    assert peak_solv < 256 * 1024
+    assert peak_solv - peak_small < 256 * 1024
+
+    # MLX float32 input also stays bounded without promoting unselected atoms to float64.
+    solvated_mx = mx.array(solvated_traj, dtype=mx.float32)
+    mx.eval(solvated_mx)
+    out_mx, peak_mx = _measure_peak(solvated_mx)
+    np.testing.assert_array_equal(out_mx, ref_two)
+    assert peak_mx < 256 * 1024

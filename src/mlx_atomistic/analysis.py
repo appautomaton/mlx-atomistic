@@ -17,7 +17,13 @@ import mlx.core as mx
 import numpy as np
 from scipy.special import erfc
 
-from mlx_atomistic._nearest_image import IMAGE_OFFSETS, compact_cells, shortest_images
+from mlx_atomistic import _admission
+from mlx_atomistic._nearest_image import (
+    _ROWS_PER_TABLE,
+    IMAGE_OFFSETS,
+    compact_cells,
+    shortest_images,
+)
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
 
@@ -30,6 +36,8 @@ _SUPPORTED_FIELD_MODES = ("minimum_image", "ewald", "pme")
 _SUPPORTED_HBOND_MODES = ("donor_acceptor", "hydrogen_acceptor")
 _HBOND_SCRATCH_CAP_BYTES = 16 << 20
 _EWALD_SCRATCH_CAP_BYTES = 16 << 20
+_GEOMETRY_SCRATCH_CAP_BYTES = 2 << 20
+_GEOMETRY_FINITE_BLOCK_ELEMS = 32_768
 _HBOND_DIST_REFINE_MARGIN = 1e-3
 _HBOND_ANGLE_REFINE_MARGIN_DEG = 5e-2
 _GEOMETRY_BOND_REL_TOL = 64.0 * float(np.finfo(np.float64).eps)
@@ -1167,6 +1175,308 @@ def _collapsed_bond_mask(
     return mic_norm <= _GEOMETRY_BOND_REL_TOL * wrap_norm
 
 
+def _peek_geometry_positions_spec(
+    positions: Any,
+) -> tuple[int, int, bool, int, bool]:
+    """Inspect position dimensions without promoting a NumPy trajectory to float64.
+
+    Returns ``(n_frames, n_atoms, is_single, staged_bytes, is_integer)``.
+    Non-array Python sequences require staging into a float64 NumPy array before
+    indexed gathers and report their estimated staging footprint upfront.
+    """
+
+    if isinstance(positions, np.ndarray):
+        if np.iscomplexobj(positions):
+            msg = "positions must be real-valued"
+            raise ValueError(msg)
+        if positions.ndim == 2:
+            if positions.shape[1] != 3:
+                msg = "single-frame positions must have shape (n_atoms, 3)"
+                raise ValueError(msg)
+            n_frames, n_atoms, is_single = 1, int(positions.shape[0]), True
+        elif positions.ndim == 3:
+            if positions.shape[2] != 3:
+                msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
+                raise ValueError(msg)
+            n_frames, n_atoms, is_single = int(positions.shape[0]), int(positions.shape[1]), False
+        else:
+            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        is_numeric = positions.dtype != np.bool_ and (
+            np.issubdtype(positions.dtype, np.floating)
+            or np.issubdtype(positions.dtype, np.integer)
+        )
+        staged_bytes = 0 if is_numeric else n_frames * n_atoms * 3 * 8
+        is_integer = bool(
+            positions.dtype != np.bool_ and np.issubdtype(positions.dtype, np.integer)
+        )
+        return n_frames, n_atoms, is_single, staged_bytes, is_integer
+
+    if isinstance(positions, mx.array):
+        if mx.issubdtype(positions.dtype, mx.complexfloating):
+            msg = "positions must be real-valued"
+            raise ValueError(msg)
+        if positions.ndim == 2:
+            if positions.shape[1] != 3:
+                msg = "single-frame positions must have shape (n_atoms, 3)"
+                raise ValueError(msg)
+            n_frames, n_atoms, is_single = 1, int(positions.shape[0]), True
+        elif positions.ndim == 3:
+            if positions.shape[2] != 3:
+                msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
+                raise ValueError(msg)
+            n_frames, n_atoms, is_single = int(positions.shape[0]), int(positions.shape[1]), False
+        else:
+            msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        is_integer = bool(
+            positions.dtype != mx.bool_ and mx.issubdtype(positions.dtype, mx.integer)
+        )
+        staged_bytes = (
+            n_frames * n_atoms * 3 * 4
+            if positions.dtype == mx.bfloat16
+            else int(positions.nbytes)
+        )
+        return n_frames, n_atoms, is_single, staged_bytes, is_integer
+
+    if isinstance(positions, Sequence) and not isinstance(positions, (str, bytes, bytearray)):
+        outer = len(positions)
+        if outer > 0:
+            first = positions[0]
+            if isinstance(first, (np.ndarray, mx.array)):
+                if first.ndim == 2:
+                    n_atoms_est = int(first.shape[0])
+                    return outer, n_atoms_est, False, outer * n_atoms_est * 3 * 8, False
+                if first.ndim == 1:
+                    return 1, outer, True, outer * 3 * 8, False
+            elif isinstance(first, Sequence) and not isinstance(first, (str, bytes, bytearray)):
+                inner = len(first)
+                if (
+                    inner > 0
+                    and isinstance(first[0], Sequence)
+                    and not isinstance(first[0], (str, bytes, bytearray))
+                ):
+                    return outer, inner, False, outer * inner * 3 * 8, False
+                return 1, outer, True, outer * 3 * 8, False
+    return 0, 0, False, 0, False
+
+
+def _materialize_geometry_positions(positions: Any) -> tuple[np.ndarray, bool]:
+    """Return ``(positions_3d, is_single_frame)`` without copying real numeric NumPy arrays."""
+
+    if isinstance(positions, np.ndarray):
+        is_numeric = positions.dtype != np.bool_ and (
+            np.issubdtype(positions.dtype, np.floating)
+            or np.issubdtype(positions.dtype, np.integer)
+        )
+        arr = positions if is_numeric else np.asarray(positions, dtype=np.float64)
+    elif isinstance(positions, mx.array):
+        src = positions.astype(mx.float32) if positions.dtype == mx.bfloat16 else positions
+        arr = np.asarray(src)
+        if arr.dtype == np.bool_ or not (
+            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+        ):
+            arr = np.asarray(arr, dtype=np.float64)
+    else:
+        # Non-array Python sequences require staging into a NumPy array before indexed gathers.
+        arr = np.asarray(positions, dtype=np.float64)
+
+    if np.iscomplexobj(arr):
+        msg = "positions must be real-valued"
+        raise ValueError(msg)
+    if arr.ndim == 2:
+        if arr.shape[1] != 3:
+            msg = "single-frame positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        return arr[None, :, :], True
+    if arr.ndim == 3:
+        if arr.shape[2] != 3:
+            msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        return arr, False
+    msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+    raise ValueError(msg)
+
+
+def _validate_positions_finite_bounded(raw_3d: np.ndarray) -> None:
+    """Validate finiteness across all atoms and frames in bounded boolean chunks."""
+
+    if np.issubdtype(raw_3d.dtype, np.integer):
+        return
+    n_frames, n_atoms, _ = raw_3d.shape
+    if n_frames == 0 or n_atoms == 0:
+        return
+    atoms_per_chunk = max(1, _GEOMETRY_FINITE_BLOCK_ELEMS // 3)
+    if n_atoms <= atoms_per_chunk:
+        frames_per_chunk = max(1, atoms_per_chunk // n_atoms)
+        for f0 in range(0, n_frames, frames_per_chunk):
+            if not np.all(np.isfinite(raw_3d[f0 : f0 + frames_per_chunk])):
+                msg = "positions must be finite"
+                raise ValueError(msg)
+        return
+    for f_idx in range(n_frames):
+        frame = raw_3d[f_idx]
+        for a0 in range(0, n_atoms, atoms_per_chunk):
+            if not np.all(np.isfinite(frame[a0 : a0 + atoms_per_chunk])):
+                msg = "positions must be finite"
+                raise ValueError(msg)
+
+
+def _peek_selector_count(
+    selectors: Any,
+    *,
+    width: int,
+    name: str,
+    shape_label: str,
+) -> int:
+    """Validate coarse selector container type and return its row count in O(1)."""
+
+    if isinstance(selectors, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must contain integer atom indices")
+    if isinstance(selectors, (np.ndarray, mx.array)):
+        if selectors.size == 0:
+            return 0
+        if isinstance(selectors, np.ndarray):
+            if not np.issubdtype(selectors.dtype, np.integer):
+                raise ValueError(f"{name} must contain integer atom indices")
+        elif selectors.dtype == mx.bool_ or not mx.issubdtype(selectors.dtype, mx.integer):
+            raise ValueError(f"{name} must contain integer atom indices")
+        if selectors.ndim != 2 or selectors.shape[1] != width:
+            raise ValueError(f"{name} must have shape ({shape_label}, {width})")
+        return int(selectors.shape[0])
+    if not isinstance(selectors, Sequence):
+        raise ValueError(
+            f"{name} must be an integer sequence or array with shape ({shape_label}, {width})"
+        )
+    return len(selectors)
+
+
+def _geometry_block_plan(
+    *,
+    n_frames: int,
+    n_sel: int,
+    width: int,
+    periodic: bool,
+) -> tuple[int, int, int]:
+    """Return ``(frame_block, sel_block, scratch_bytes)`` preserving row-major error order."""
+
+    if n_frames == 0 or n_sel == 0:
+        return 1, 1, 0
+    per_item_bytes = {2: 128, 3: 384, 4: 544}[width]
+    periodic_row_bytes = 960 if periodic else 0
+    cap = max(per_item_bytes + periodic_row_bytes, int(_GEOMETRY_SCRATCH_CAP_BYTES))
+
+    full_periodic_bytes = min(n_sel, _ROWS_PER_TABLE) * periodic_row_bytes
+    full_frame_bytes = n_sel * per_item_bytes + full_periodic_bytes
+    if full_frame_bytes <= cap:
+        sel_block = n_sel
+        avail_for_frames = max(n_sel * per_item_bytes, cap - full_periodic_bytes)
+        frame_block = max(1, min(n_frames, avail_for_frames // (n_sel * per_item_bytes)))
+        scratch_bytes = frame_block * sel_block * per_item_bytes + full_periodic_bytes
+        return frame_block, sel_block, scratch_bytes
+
+    frame_block = 1
+    row_cost = per_item_bytes + periodic_row_bytes
+    sel_block = max(1, min(n_sel, cap // row_cost))
+    periodic_bytes = min(sel_block, _ROWS_PER_TABLE) * periodic_row_bytes
+    while sel_block > 1 and sel_block * per_item_bytes + periodic_bytes > cap:
+        sel_block = max(1, sel_block // 2)
+        periodic_bytes = min(sel_block, _ROWS_PER_TABLE) * periodic_row_bytes
+    scratch_bytes = sel_block * per_item_bytes + periodic_bytes
+    return frame_block, sel_block, scratch_bytes
+
+
+def _prepare_geometry_operation(
+    positions: Any,
+    selectors: Any,
+    *,
+    cell: Any,
+    width: int,
+    name: str,
+    shape_label: str,
+    item_label: str,
+) -> tuple[
+    np.ndarray,
+    bool,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    int,
+    int,
+]:
+    """Preflight, validate, and plan bounded block geometry over selected atoms."""
+
+    est_frames, est_atoms, _, staged_pos_bytes, est_integer = _peek_geometry_positions_spec(
+        positions
+    )
+    est_sel = _peek_selector_count(
+        selectors,
+        width=width,
+        name=name,
+        shape_label=shape_label,
+    )
+    periodic = cell is not None
+    frame_block, sel_block, scratch_bytes = _geometry_block_plan(
+        n_frames=est_frames,
+        n_sel=est_sel,
+        width=width,
+        periodic=periodic,
+    )
+    index_bytes = est_sel * width * 8
+    output_bytes = est_frames * est_sel * 8
+    cell_bytes = 0
+    if periodic and est_sel > 0:
+        raw_cell_bytes = int(cell.nbytes) if isinstance(cell, (np.ndarray, mx.array)) else 0
+        cell_bytes = 320 * max(1, est_frames) + 1024 + raw_cell_bytes
+    finite_bytes = (
+        0
+        if est_integer or est_frames == 0 or est_atoms == 0
+        else min(est_frames * est_atoms * 3, int(_GEOMETRY_FINITE_BLOCK_ELEMS))
+    )
+    _admission.admit(
+        additional_bytes=(
+            staged_pos_bytes
+            + index_bytes
+            + cell_bytes
+            + output_bytes
+            + finite_bytes
+            + scratch_bytes
+        )
+    )
+
+    pos_3d, is_single = _materialize_geometry_positions(positions)
+    _validate_positions_finite_bounded(pos_3d)
+    n_frames, n_atoms, _ = pos_3d.shape
+    sel_arr = _normalize_atom_selectors(
+        selectors,
+        width=width,
+        n_atoms=n_atoms,
+        name=name,
+        shape_label=shape_label,
+        item_label=item_label,
+    )
+    if sel_arr.shape[0] == 0:
+        return pos_3d, is_single, sel_arr, None, 1, 1
+    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
+    if n_frames != est_frames or sel_arr.shape[0] != est_sel:
+        frame_block, sel_block, _ = _geometry_block_plan(
+            n_frames=n_frames,
+            n_sel=sel_arr.shape[0],
+            width=width,
+            periodic=cells is not None,
+        )
+    return pos_3d, is_single, sel_arr, cells, frame_block, sel_block
+
+
+def _slice_cells(
+    cells: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    start: int,
+    stop: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    if cells is None:
+        return None
+    return cells[0][start:stop], cells[1][start:stop], cells[2][start:stop]
+
+
 def _raise_undefined_geometry(
     bad_mask: np.ndarray,
     selectors: np.ndarray,
@@ -1174,11 +1484,15 @@ def _raise_undefined_geometry(
     is_single: bool,
     kind: str,
     reason: str,
+    frame_offset: int = 0,
+    selector_offset: int = 0,
 ) -> None:
     """Raise ValueError locating the first undefined angle or dihedral."""
 
     flat_idx = int(np.flatnonzero(bad_mask)[0])
-    frame_idx, item_idx = divmod(flat_idx, selectors.shape[0])
+    local_frame, local_item = divmod(flat_idx, bad_mask.shape[1])
+    frame_idx = frame_offset + local_frame
+    item_idx = selector_offset + local_item
     atoms = tuple(int(value) for value in selectors[item_idx])
     if is_single:
         msg = f"{kind} at index {item_idx} (atoms {atoms}) is undefined due to {reason}"
@@ -1198,6 +1512,11 @@ def compute_distances(
 ) -> np.ndarray:
     """Compute pairwise atomic distances with optional periodic minimum image.
 
+    NumPy and MLX array trajectories are scanned for finiteness in bounded
+    blocks and only selected atom coordinates are gathered and promoted to
+    ``float64`` before displacement arithmetic. Non-array Python sequences are
+    staged to a ``float64`` NumPy array before indexed gathers.
+
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
             ``(n_frames, n_atoms, 3)``.
@@ -1213,25 +1532,34 @@ def compute_distances(
         ValueError: If coordinate, pair, or cell shapes or indices are invalid.
     """
 
-    pos_3d, is_single = _normalize_positions(positions)
-    n_frames, n_atoms, _ = pos_3d.shape
-    pairs_arr = _normalize_atom_selectors(
+    pos_3d, is_single, pairs_arr, cells, frame_block, sel_block = _prepare_geometry_operation(
+        positions,
         pairs,
+        cell=cell,
         width=2,
-        n_atoms=n_atoms,
         name="pairs",
         shape_label="n_pairs",
         item_label="pair",
     )
-    if pairs_arr.shape[0] == 0:
+    n_frames = pos_3d.shape[0]
+    n_pairs = pairs_arr.shape[0]
+    if n_pairs == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
 
-    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
-    disp = pos_3d[:, pairs_arr[:, 1], :] - pos_3d[:, pairs_arr[:, 0], :]
-    disp = _minimum_image_frames(disp, cells)
-    distances = np.linalg.norm(disp, axis=-1)
-    return distances[0] if is_single else distances
+    out = np.empty((n_frames, n_pairs), dtype=np.float64)
+    for f0 in range(0, n_frames, frame_block):
+        f1 = min(n_frames, f0 + frame_block)
+        frame_slice = pos_3d[f0:f1]
+        cells_block = _slice_cells(cells, f0, f1)
+        for s0 in range(0, n_pairs, sel_block):
+            s1 = min(n_pairs, s0 + sel_block)
+            sel = pairs_arr[s0:s1]
+            p0 = np.asarray(frame_slice[:, sel[:, 0], :], dtype=np.float64)
+            p1 = np.asarray(frame_slice[:, sel[:, 1], :], dtype=np.float64)
+            disp = _minimum_image_frames(p1 - p0, cells_block)
+            out[f0:f1, s0:s1] = np.linalg.norm(disp, axis=-1)
+    return out[0] if is_single else out
 
 
 def compute_angles(
@@ -1242,6 +1570,11 @@ def compute_angles(
     degrees: bool = False,
 ) -> np.ndarray:
     """Compute bond angles ``(i, j, k)`` with vertex at ``j``.
+
+    NumPy and MLX array trajectories are scanned for finiteness in bounded
+    blocks and only selected atom coordinates are gathered and promoted to
+    ``float64`` before displacement arithmetic. Non-array Python sequences are
+    staged to a ``float64`` NumPy array before indexed gathers.
 
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
@@ -1263,47 +1596,61 @@ def compute_angles(
             or leave an angle undefined.
     """
 
-    pos_3d, is_single = _normalize_positions(positions)
-    n_frames, n_atoms, _ = pos_3d.shape
-    triplets_arr = _normalize_atom_selectors(
+    pos_3d, is_single, triplets_arr, cells, frame_block, sel_block = _prepare_geometry_operation(
+        positions,
         triplets,
+        cell=cell,
         width=3,
-        n_atoms=n_atoms,
         name="triplets",
         shape_label="n_angles",
         item_label="triplet",
     )
-    if triplets_arr.shape[0] == 0:
+    n_frames = pos_3d.shape[0]
+    n_angles = triplets_arr.shape[0]
+    if n_angles == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
 
-    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     periodic = cells is not None
-    raw_ji = pos_3d[:, triplets_arr[:, 0], :] - pos_3d[:, triplets_arr[:, 1], :]
-    raw_jk = pos_3d[:, triplets_arr[:, 2], :] - pos_3d[:, triplets_arr[:, 1], :]
-    vec_ji = _minimum_image_frames(raw_ji, cells)
-    vec_jk = _minimum_image_frames(raw_jk, cells)
-    norm_ji = np.linalg.norm(vec_ji, axis=-1)
-    norm_jk = np.linalg.norm(vec_jk, axis=-1)
-    bad_bond = _collapsed_bond_mask(
-        raw_ji, vec_ji, norm_ji, periodic=periodic
-    ) | _collapsed_bond_mask(raw_jk, vec_jk, norm_jk, periodic=periodic)
-    if np.any(bad_bond):
-        _raise_undefined_geometry(
-            bad_bond,
-            triplets_arr,
-            is_single=is_single,
-            kind="bond angle",
-            reason="a zero-length bond",
-        )
-    unit_ji = vec_ji / norm_ji[..., None]
-    unit_jk = vec_jk / norm_jk[..., None]
-    cross_norm = np.linalg.norm(np.cross(unit_ji, unit_jk), axis=-1)
-    dot_val = np.sum(unit_ji * unit_jk, axis=-1)
-    angles = np.arctan2(cross_norm, dot_val)
-    if degrees:
-        angles = np.degrees(angles)
-    return angles[0] if is_single else angles
+    out = np.empty((n_frames, n_angles), dtype=np.float64)
+    for f0 in range(0, n_frames, frame_block):
+        f1 = min(n_frames, f0 + frame_block)
+        frame_slice = pos_3d[f0:f1]
+        cells_block = _slice_cells(cells, f0, f1)
+        for s0 in range(0, n_angles, sel_block):
+            s1 = min(n_angles, s0 + sel_block)
+            sel = triplets_arr[s0:s1]
+            p0 = np.asarray(frame_slice[:, sel[:, 0], :], dtype=np.float64)
+            p1 = np.asarray(frame_slice[:, sel[:, 1], :], dtype=np.float64)
+            p2 = np.asarray(frame_slice[:, sel[:, 2], :], dtype=np.float64)
+            raw_ji = p0 - p1
+            raw_jk = p2 - p1
+            vec_ji = _minimum_image_frames(raw_ji, cells_block)
+            vec_jk = _minimum_image_frames(raw_jk, cells_block)
+            norm_ji = np.linalg.norm(vec_ji, axis=-1)
+            norm_jk = np.linalg.norm(vec_jk, axis=-1)
+            bad_bond = _collapsed_bond_mask(
+                raw_ji, vec_ji, norm_ji, periodic=periodic
+            ) | _collapsed_bond_mask(raw_jk, vec_jk, norm_jk, periodic=periodic)
+            if np.any(bad_bond):
+                _raise_undefined_geometry(
+                    bad_bond,
+                    triplets_arr,
+                    is_single=is_single,
+                    kind="bond angle",
+                    reason="a zero-length bond",
+                    frame_offset=f0,
+                    selector_offset=s0,
+                )
+            unit_ji = vec_ji / norm_ji[..., None]
+            unit_jk = vec_jk / norm_jk[..., None]
+            cross_norm = np.linalg.norm(np.cross(unit_ji, unit_jk), axis=-1)
+            dot_val = np.sum(unit_ji * unit_jk, axis=-1)
+            block_angles = np.arctan2(cross_norm, dot_val)
+            if degrees:
+                block_angles = np.degrees(block_angles)
+            out[f0:f1, s0:s1] = block_angles
+    return out[0] if is_single else out
 
 
 def compute_dihedrals(
@@ -1318,7 +1665,11 @@ def compute_dihedrals(
     For four atoms ``(i, j, k, l)``, looking down the ``j -> k`` bond, a
     clockwise rotation of the rear ``k -> l`` bond relative to the front
     ``j -> i`` bond gives a positive angle. Results lie strictly in
-    ``(-pi, pi]`` (or ``(-180, 180]`` in degrees).
+    ``(-pi, pi]`` (or ``(-180, 180]`` in degrees). NumPy and MLX array
+    trajectories are scanned for finiteness in bounded blocks and only selected
+    atom coordinates are gathered and promoted to ``float64`` before
+    displacement arithmetic. Non-array Python sequences are staged to a
+    ``float64`` NumPy array before indexed gathers.
 
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or
@@ -1340,70 +1691,87 @@ def compute_dihedrals(
             invalid or leave a torsion undefined.
     """
 
-    pos_3d, is_single = _normalize_positions(positions)
-    n_frames, n_atoms, _ = pos_3d.shape
-    quads_arr = _normalize_atom_selectors(
+    pos_3d, is_single, quads_arr, cells, frame_block, sel_block = _prepare_geometry_operation(
+        positions,
         quadruplets,
+        cell=cell,
         width=4,
-        n_atoms=n_atoms,
         name="quadruplets",
         shape_label="n_dihedrals",
         item_label="quadruplet",
     )
-    if quads_arr.shape[0] == 0:
+    n_frames = pos_3d.shape[0]
+    n_dihedrals = quads_arr.shape[0]
+    if n_dihedrals == 0:
         empty = np.empty((n_frames, 0), dtype=np.float64)
         return empty[0] if is_single else empty
 
-    cells = _image_cells(_normalize_cells(cell, n_frames, is_single_frame=is_single))
     periodic = cells is not None
-    raw_b1 = pos_3d[:, quads_arr[:, 1], :] - pos_3d[:, quads_arr[:, 0], :]
-    raw_b2 = pos_3d[:, quads_arr[:, 2], :] - pos_3d[:, quads_arr[:, 1], :]
-    raw_b3 = pos_3d[:, quads_arr[:, 3], :] - pos_3d[:, quads_arr[:, 2], :]
-    b1 = _minimum_image_frames(raw_b1, cells)
-    b2 = _minimum_image_frames(raw_b2, cells)
-    b3 = _minimum_image_frames(raw_b3, cells)
-    norm_b1 = np.linalg.norm(b1, axis=-1)
-    norm_b2 = np.linalg.norm(b2, axis=-1)
-    norm_b3 = np.linalg.norm(b3, axis=-1)
-    bad_bond = (
-        _collapsed_bond_mask(raw_b1, b1, norm_b1, periodic=periodic)
-        | _collapsed_bond_mask(raw_b2, b2, norm_b2, periodic=periodic)
-        | _collapsed_bond_mask(raw_b3, b3, norm_b3, periodic=periodic)
-    )
-    if np.any(bad_bond):
-        _raise_undefined_geometry(
-            bad_bond,
-            quads_arr,
-            is_single=is_single,
-            kind="dihedral angle",
-            reason="a zero-length bond",
-        )
-    u1 = b1 / norm_b1[..., None]
-    u2 = b2 / norm_b2[..., None]
-    u3 = b3 / norm_b3[..., None]
-    c1 = np.cross(u1, u2)
-    c2 = np.cross(u2, u3)
-    bad_collinear = (np.linalg.norm(c1, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL) | (
-        np.linalg.norm(c2, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL
-    )
-    if np.any(bad_collinear):
-        _raise_undefined_geometry(
-            bad_collinear,
-            quads_arr,
-            is_single=is_single,
-            kind="dihedral angle",
-            reason="collinear bond vectors",
-        )
-    sin_term = np.sum(u1 * c2, axis=-1)
-    cos_term = np.sum(c1 * c2, axis=-1)
-    # Normalize -0.0 to +0.0 so planar trans geometries consistently map to +pi.
-    sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
-    angles = np.arctan2(sin_term, cos_term)
-    angles = np.where(angles <= -np.pi, np.pi, angles)
-    if degrees:
-        angles = np.degrees(angles)
-        angles = np.where(angles <= -180.0, 180.0, angles)
-    return angles[0] if is_single else angles
+    out = np.empty((n_frames, n_dihedrals), dtype=np.float64)
+    for f0 in range(0, n_frames, frame_block):
+        f1 = min(n_frames, f0 + frame_block)
+        frame_slice = pos_3d[f0:f1]
+        cells_block = _slice_cells(cells, f0, f1)
+        for s0 in range(0, n_dihedrals, sel_block):
+            s1 = min(n_dihedrals, s0 + sel_block)
+            sel = quads_arr[s0:s1]
+            p0 = np.asarray(frame_slice[:, sel[:, 0], :], dtype=np.float64)
+            p1 = np.asarray(frame_slice[:, sel[:, 1], :], dtype=np.float64)
+            p2 = np.asarray(frame_slice[:, sel[:, 2], :], dtype=np.float64)
+            p3 = np.asarray(frame_slice[:, sel[:, 3], :], dtype=np.float64)
+            raw_b1 = p1 - p0
+            raw_b2 = p2 - p1
+            raw_b3 = p3 - p2
+            b1 = _minimum_image_frames(raw_b1, cells_block)
+            b2 = _minimum_image_frames(raw_b2, cells_block)
+            b3 = _minimum_image_frames(raw_b3, cells_block)
+            norm_b1 = np.linalg.norm(b1, axis=-1)
+            norm_b2 = np.linalg.norm(b2, axis=-1)
+            norm_b3 = np.linalg.norm(b3, axis=-1)
+            bad_bond = (
+                _collapsed_bond_mask(raw_b1, b1, norm_b1, periodic=periodic)
+                | _collapsed_bond_mask(raw_b2, b2, norm_b2, periodic=periodic)
+                | _collapsed_bond_mask(raw_b3, b3, norm_b3, periodic=periodic)
+            )
+            if np.any(bad_bond):
+                _raise_undefined_geometry(
+                    bad_bond,
+                    quads_arr,
+                    is_single=is_single,
+                    kind="dihedral angle",
+                    reason="a zero-length bond",
+                    frame_offset=f0,
+                    selector_offset=s0,
+                )
+            u1 = b1 / norm_b1[..., None]
+            u2 = b2 / norm_b2[..., None]
+            u3 = b3 / norm_b3[..., None]
+            c1 = np.cross(u1, u2)
+            c2 = np.cross(u2, u3)
+            bad_collinear = (np.linalg.norm(c1, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL) | (
+                np.linalg.norm(c2, axis=-1) <= _DIHEDRAL_COLLINEAR_SIN_TOL
+            )
+            if np.any(bad_collinear):
+                _raise_undefined_geometry(
+                    bad_collinear,
+                    quads_arr,
+                    is_single=is_single,
+                    kind="dihedral angle",
+                    reason="collinear bond vectors",
+                    frame_offset=f0,
+                    selector_offset=s0,
+                )
+            sin_term = np.sum(u1 * c2, axis=-1)
+            cos_term = np.sum(c1 * c2, axis=-1)
+            # Normalize -0.0 to +0.0 so planar trans geometries consistently map to +pi.
+            sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
+            block_angles = np.arctan2(sin_term, cos_term)
+            block_angles = np.where(block_angles <= -np.pi, np.pi, block_angles)
+            if degrees:
+                block_angles = np.degrees(block_angles)
+                block_angles = np.where(block_angles <= -180.0, 180.0, block_angles)
+            out[f0:f1, s0:s1] = block_angles
+    return out[0] if is_single else out
 
 
 def compute_hbonds(
