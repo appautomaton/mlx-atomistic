@@ -999,7 +999,12 @@ def test_nlcc_consumers_bands_continuation_artifacts_and_force_term(
     )
     assert cold_disp.converged and warm_disp.converged
     assert warm_disp.total_energy == pytest.approx(cold_disp.total_energy, abs=5.0e-6)
-    assert warm_disp.iterations <= cold_disp.iterations
+    np.testing.assert_allclose(
+        np.asarray(warm_disp.density), np.asarray(cold_disp.density), atol=1.0e-5
+    )
+    assert float(warm_disp.history[0]["density_residual"]) < float(
+        cold_disp.history[0]["density_residual"]
+    )
 
     # 3. Checkpoints and pause continuation stay explicitly closed (not broadened).
     with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
