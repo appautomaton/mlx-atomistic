@@ -13,6 +13,7 @@ bounded frame blocks. Only `kabsch_align` returns a full aligned trajectory.
 
 from __future__ import annotations
 
+import warnings
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -2908,7 +2909,12 @@ def compute_local_electric_field(
             ``None`` (selected automatically from the cell and ``kmax`` or
             ``cutoff``).
         kmax: Maximum integer reciprocal wavevector index per axis for
-            ``mode="ewald"``. Defaults to ``6``.
+            ``mode="ewald"``. Defaults to ``6``. When ``cutoff`` or ``alpha``
+            is supplied explicitly and ``kmax * b_perp_min / (2 * alpha) < 3.0``
+            (the existing reciprocal Gaussian tail factor ``exp(-eta^2) > exp(-9)``),
+            emits one conservative ``UserWarning`` per call recommending
+            explicit ``kmax`` convergence checks or ``mode="pme"`` without
+            changing numerical results or ``kmax``.
         pme_mesh_shape: Three-dimensional FFT mesh dimensions for
             ``mode="pme"``. Defaults to ``(32, 32, 32)``.
         pme_order: Cardinal B-spline assignment order for ``mode="pme"``
@@ -2994,6 +3000,8 @@ def compute_local_electric_field(
     field_kj = np.zeros((n_frames, n_probes, 3), dtype=np.float64)
     coulomb_val = float(coulomb_constant)
     pme_helpers = _load_pme_helpers() if mode == "pme" else None
+    explicit_ewald_split = mode == "ewald" and (cutoff is not None or alpha is not None)
+    worst_ewald_underres: tuple[float, float, float, int] | None = None
 
     for frame_idx in range(n_frames):
         frame_pos = pos_3d[frame_idx]
@@ -3050,6 +3058,23 @@ def compute_local_electric_field(
         )
 
         if mode == "ewald":
+            if explicit_ewald_split:
+                row_norms = np.linalg.norm(mat, axis=1)
+                b_perp_min = 2.0 * np.pi / float(np.max(row_norms))
+                eta_k = (float(int(kmax)) * b_perp_min) / (2.0 * resolved_alpha)
+                if eta_k < 3.0 and (
+                    worst_ewald_underres is None or eta_k < worst_ewald_underres[0]
+                ):
+                    suggested_kmax = max(
+                        int(kmax) + 1,
+                        ceil(9.0 * resolved_alpha / b_perp_min),
+                    )
+                    worst_ewald_underres = (
+                        eta_k,
+                        resolved_alpha,
+                        b_perp_min,
+                        suggested_kmax,
+                    )
             for excl_set, probe_indices in excl_groups.items():
                 active_mask = np.ones(n_atoms, dtype=bool)
                 if excl_set:
@@ -3132,6 +3157,22 @@ def compute_local_electric_field(
                     pme_helpers=pme_helpers,
                 )
             field_kj[frame_idx, p_idx, :] = direct + recip
+
+    if worst_ewald_underres is not None:
+        eta_k, warn_alpha, warn_b_perp, suggested_kmax = worst_ewald_underres
+        tail_bound = float(np.exp(-(eta_k * eta_k)))
+        warnings.warn(
+            f"mode='ewald' reciprocal cutoff kmax={int(kmax)} may under-resolve the "
+            f"explicit Ewald split (k_face / (2 * alpha) = {eta_k:.3g} < 3.0, "
+            f"Gaussian tail factor exp(-eta^2) = {tail_bound:.2e} for "
+            f"alpha={warn_alpha:.4g} A^-1 and shortest reciprocal face spacing "
+            f"{warn_b_perp:.4g} A^-1). This is a conservative reciprocal-truncation "
+            "warning rather than a proven error. Verify convergence with a larger "
+            f"kmax (at least {suggested_kmax} matches the automatic 4.5 split factor) "
+            "or switch to mode='pme' for large cells.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     field_mv = field_kj * KJ_MOL_ANGSTROM_E_TO_MV_CM
     magnitude_mv = np.linalg.norm(field_mv, axis=-1)

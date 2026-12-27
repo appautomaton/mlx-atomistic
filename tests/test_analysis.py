@@ -1921,3 +1921,80 @@ def test_geometry_bounded_preflight_blocks_and_solvent_memory(
     ragged = [seq_src[0].tolist(), seq_src[1, :4].tolist()]
     with pytest.raises(ValueError, match="consistent shape"):
         compute_dihedrals(ragged, [[0, 1, 2, 3]])
+
+
+def test_ewald_electric_field_large_cell_resolution_warning_and_quiet_controls():
+    """Verify one-per-call warning for under-resolved explicit Ewald and quiet controls."""
+
+    import warnings
+
+    pos = np.array([[0.0, 0.0, 0.0], [2.0, 0.5, 0.2]], dtype=np.float64)
+    charges = np.array([1.0, -1.0], dtype=np.float64)
+    probe = np.array([[3.5, 1.0, 0.8]], dtype=np.float64)
+    aniso = Cell.orthorhombic([10.0, 10.0, 60.0])
+    skew = Cell.triclinic([[60.0, 0.0, 0.0], [25.0, 52.0, 0.0], [10.0, 15.0, 55.0]])
+
+    # 1. Automatic defaults stay quiet and match converged explicit reference on
+    #    tilted and anisotropic large cells.
+    for cell in (aniso, skew):
+        with warnings.catch_warnings(record=True) as caught_ref:
+            warnings.simplefilter("always")
+            ref = compute_local_electric_field(
+                pos,
+                charges,
+                probe,
+                cell=cell,
+                mode="ewald",
+                alpha=0.20,
+                cutoff=28.0,
+                kmax=20,
+            )
+        assert len(caught_ref) == 0
+
+        with warnings.catch_warnings(record=True) as caught_auto:
+            warnings.simplefilter("always")
+            auto = compute_local_electric_field(pos, charges, probe, cell=cell, mode="ewald")
+        assert len(caught_auto) == 0
+        np.testing.assert_allclose(auto.field_mv_cm, ref.field_mv_cm, rtol=1e-10, atol=1e-10)
+
+    # 2. Under-resolved explicit cutoff with default kmax=6 in a 60 A box emits exactly
+    #    one conservative warning even across multiple frames, without altering results.
+    box60 = Cell.cubic(60.0)
+    pos_multi = np.broadcast_to(pos, (4, 2, 3)).copy()
+    with warnings.catch_warnings(record=True) as caught_under:
+        warnings.simplefilter("always")
+        under_multi = compute_local_electric_field(
+            pos_multi,
+            charges,
+            probe,
+            cell=box60,
+            mode="ewald",
+            cutoff=10.0,
+        )
+    assert len(caught_under) == 1
+    assert issubclass(caught_under[0].category, UserWarning)
+    msg = str(caught_under[0].message)
+    assert "conservative reciprocal-truncation warning" in msg
+    assert "mode='pme'" in msg
+
+    # Increasing kmax per the warning remedy eliminates both the warning and truncation error.
+    with warnings.catch_warnings(record=True) as caught_conv:
+        warnings.simplefilter("always")
+        conv = compute_local_electric_field(
+            pos,
+            charges,
+            probe,
+            cell=box60,
+            mode="ewald",
+            cutoff=10.0,
+            kmax=31,
+        )
+        auto60 = compute_local_electric_field(pos, charges, probe, cell=box60, mode="ewald")
+    assert len(caught_conv) == 0
+    np.testing.assert_allclose(conv.field_mv_cm, auto60.field_mv_cm, rtol=1e-9, atol=1e-9)
+    # The under-resolved kmax=6 result differs measurably (>1%) from the converged field.
+    rel_err = float(
+        np.linalg.norm(under_multi.field_mv_cm[0, 0] - auto60.field_mv_cm[0])
+        / np.linalg.norm(auto60.field_mv_cm[0])
+    )
+    assert rel_err > 1e-2

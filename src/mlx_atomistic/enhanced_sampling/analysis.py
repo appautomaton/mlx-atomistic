@@ -1148,7 +1148,12 @@ def tiwary_parrinello_reweight(
     ``[bias_snapshot_steps[0], bias_snapshot_steps[-1]]`` to the nearest
     boundary snapshot, and returns normalized reweighting log-weights
     proportional to ``(V(s(t), t) - c(t)) / kbt`` with
-    ``logsumexp(log_weights) == 0.0``.
+    ``logsumexp(log_weights) == 0.0``. When only two endpoint snapshots are
+    present and both intervening hill depositions and interior CV frames lie
+    strictly between those two steps, linear interpolation violates the
+    quasi-stationary assumption and raises ``ValueError``. Record intermediate
+    snapshots with ``grid_snapshot_interval`` and verify convergence against a
+    finer snapshot history rather than assuming three snapshots suffice.
 
     Args:
         metad: ``MetadynamicsResult`` with 1D or 2D periodic ``bias_snapshots``.
@@ -1174,6 +1179,28 @@ def tiwary_parrinello_reweight(
 
     snapshots, snap_steps, cv_traj, cv_steps = _validate_metadynamics_snapshots(metad)
     n_snaps = snapshots.shape[0]
+    if n_snaps == 2 and cv_steps.size > 0:
+        raw_hill_steps = getattr(metad, "hill_steps", None)
+        if raw_hill_steps is not None:
+            hill_steps = _as_int64_array(
+                raw_hill_steps,
+                name="metad.hill_steps",
+            ).reshape(-1)
+            has_intervening_hills = bool(
+                np.any((hill_steps > snap_steps[0]) & (hill_steps < snap_steps[1]))
+            )
+            has_interior_frames = bool(
+                np.any((cv_steps > snap_steps[0]) & (cv_steps < snap_steps[1]))
+            )
+            if has_intervening_hills and has_interior_frames:
+                msg = (
+                    "tiwary_parrinello_reweight cannot interpolate between only two "
+                    f"endpoint bias snapshots ({int(snap_steps[0])}, {int(snap_steps[1])}) "
+                    "when hills were deposited and CV frames were sampled in between. "
+                    "Record intermediate bias grids with grid_snapshot_interval and "
+                    "verify reweighted observables converge under a finer snapshot history"
+                )
+                raise ValueError(msg)
     grid_widths = tuple(int(w) for w in snapshots.shape[1:])
     beta = 1.0 / kbt_val
     num_scale = (gamma / (gamma - 1.0)) * beta
