@@ -970,10 +970,21 @@ def test_block_route_stays_on_metal(monkeypatch, kind):
         # Declined blocks use the same Metal kernel at every step.
         assert blocked_drifts == (0 if kind == "plain" else 12)
         assert blocked.nonbonded_report["langevin_block_size"] == (4 if kind == "plain" else 1)
-        # Metal adds pair forces in no fixed order, so repeated runs differ by rounding.
-        for name in ("positions", "velocities", "forces"):
+        # Metal adds pair forces in no fixed order. In reduced units, eight repeated
+        # per-step runs differed by at most 7e-10 in positions, 3e-8 in velocities and
+        # 1.2e-7 in forces of magnitude 1.5. Their energies of up to 13.5 were identical.
+        # Compiled blocks added at most 9e-8 in velocities and 9.5e-7 in total energy. One
+        # float32 step is 9.5e-7 for the largest coordinates and energies.
+        for name, atol in (("positions", 1e-6), ("velocities", 1e-6), ("forces", 1e-6)):
             np.testing.assert_allclose(
-                getattr(blocked.final_state, name), getattr(single.final_state, name), atol=1e-3
+                getattr(blocked.final_state, name),
+                getattr(single.final_state, name),
+                rtol=0.0,
+                atol=atol,
+            )
+        for name in ("potential_energy", "total_energy"):
+            np.testing.assert_allclose(
+                getattr(blocked, name), getattr(single, name), rtol=0.0, atol=5e-6
             )
 
 
