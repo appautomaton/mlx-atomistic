@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from contextvars import ContextVar
 from copy import deepcopy
@@ -452,6 +452,8 @@ def build_mlx_simulation_bundle(
         )
     else:
         force_terms = tuple(terms)
+    if require_production and system.cell is not None:
+        _bind_production_cutoffs(force_terms, system.cell)
     return PreparedSimulationBundle(
         system=system,
         force_terms=force_terms,
@@ -731,6 +733,19 @@ def _production_accelerated_pme_eligible(
     return True
 
 
+def _bind_production_cutoffs(force_terms: Iterable[object], cell: Cell) -> None:
+    """Hold direct cutoffs to the nearest images of this cell and of later volume moves."""
+
+    for term in force_terms:
+        # Pair-restricted and soft-core terms wrap the potential that owns the cutoff.
+        potential = getattr(term, "potential", term)
+        cutoff = getattr(potential, "cutoff", None)
+        if cutoff is None or getattr(potential, "electrostatics", "cutoff") != "cutoff":
+            continue
+        _require_nearest_image_cutoff(float(cutoff), cell)
+        object.__setattr__(term, "_nearest_image_cutoff", float(cutoff))
+
+
 def _production_neighbor_manager(
     system,
     force_terms,
@@ -745,9 +760,7 @@ def _production_neighbor_manager(
         return None
     if system.cell is not None:
         # The current cell can be smaller than the one declared by the artifact.
-        for term in force_terms:
-            if getattr(term, "electrostatics", None) == "cutoff" and term.cutoff is not None:
-                _require_nearest_image_cutoff(float(term.cutoff), system.cell)
+        _bind_production_cutoffs(force_terms, system.cell)
     lazy_terms = []
     for term in force_terms:
         topology = getattr(term, "topology", None)

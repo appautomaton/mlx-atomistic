@@ -425,9 +425,9 @@ The pair sum visits only the nearest image of each neighbor. With
 unless its cutoff is smaller than half of the smallest perpendicular cell
 height. PME production runs already use this limit. Declare a shorter cutoff,
 call `configure_prepared_pme()` or use a larger cell. The neighbor skin does not
-count. Runs check the cell they start or resume from. Later NPT volume moves
-recheck the limit for PME only, so leave a margin when a direct cutoff is used
-with a barostat.
+count. Runs check the cell they start or resume from and every later volume
+move. A Monte Carlo move past the limit is rejected, so smaller volumes are not
+sampled. Stochastic cell rescaling cannot reject a move and stops with an error.
 
 Prepared trajectories and checkpoints keep the requested
 `constraint_max_iterations` and record the solver configuration in

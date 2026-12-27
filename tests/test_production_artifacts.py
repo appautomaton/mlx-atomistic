@@ -873,6 +873,124 @@ def test_production_direct_cutoff_needs_only_nearest_images(matrix, factor, allo
     assert build_mlx_simulation_bundle(prepared).force_terms[-1].cutoff == cutoff
 
 
+def _compressible_production_system(cutoff):
+    fixture = _production_fixture()
+    positions = np.asarray([[1.0, 1.0, 1.0], [2.25, 1.0, 1.0]], dtype=np.float32)
+    return replace(
+        fixture,
+        metadata=replace(
+            fixture.metadata, protocol_metadata={"nonbonded": {"cutoff": cutoff}}
+        ),
+        positions=positions,
+        reference_positions=positions.copy(),
+        velocities=np.zeros_like(positions),
+        cell_lengths=np.full(3, 12.0, dtype=np.float32),
+        molecule_ids=np.zeros(2, dtype=np.int32),
+    )
+
+
+def _compress(prepared, route, *, production):
+    """Run twelve volume moves under a pressure that favors contraction."""
+
+    from mlx_atomistic.prep import simulation_from_prepared
+    from mlx_atomistic.prep.runner import run_mlx
+
+    settings = {
+        "dt": 1e-4,
+        "temperature": 300.0,
+        "pressure_atm": 2e6,
+        "barostat_interval": 1,
+        "require_production": production,
+    }
+    if route == "session":
+        session = simulation_from_prepared(prepared, ensemble="npt", **settings)
+        session.run(12)
+        return session._carry.last_result
+    return run_mlx(
+        prepared,
+        steps=12,
+        sample_interval=12,
+        restraint_k=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        protocol_overrides={
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "monte_carlo",
+            "npt_barostat": True,
+        },
+        **settings,
+    )
+
+
+@pytest.mark.parametrize("route", ["session", "run_mlx"])
+def test_production_volume_moves_keep_only_nearest_images(route):
+    cutoff = 5.95
+    result = _compress(_compressible_production_system(cutoff), route, production=True)
+    side = float(np.min(np.asarray(result.final_cell.lengths)))
+    history = result.barostat_metadata["proposal_history"]
+    assert len(history) == result.barostat_attempts == 12
+    # The cell contracts up to the limit. Moves past it are rejected without an energy.
+    assert 0.5 * side > cutoff and side < 12.0
+    outside = [move for move in history if move["delta_energy"] is None]
+    assert outside
+    for move in outside:
+        assert not move["accepted"] and move["log_uniform_draw"] is None
+
+    # Exploratory runs keep their cutoff in any cell.
+    exploratory = _compress(_compressible_production_system(cutoff), route, production=False)
+    assert 0.5 * float(np.min(np.asarray(exploratory.final_cell.lengths))) < cutoff
+
+
+@pytest.mark.parametrize("route", ["session", "run_mlx"])
+def test_production_volume_moves_away_from_the_limit_are_unchanged(route):
+    runs = [
+        _compress(_compressible_production_system(4.0), route, production=production)
+        for production in (True, False)
+    ]
+    guarded, plain = runs
+    assert guarded.barostat_metadata["proposal_history"] == plain.barostat_metadata[
+        "proposal_history"
+    ]
+    np.testing.assert_array_equal(guarded.final_cell.matrix, plain.final_cell.matrix)
+    np.testing.assert_array_equal(guarded.final_state.positions, plain.final_state.positions)
+
+
+def test_production_cell_rescaling_stops_at_the_direct_cutoff_limit():
+    from mlx_atomistic.md import CRescaleBarostat, LangevinThermostat, simulate_npt
+    from mlx_atomistic.prep.runner import build_mlx_simulation_bundle
+
+    def run(production):
+        bundle = build_mlx_simulation_bundle(
+            _compressible_production_system(5.95), require_production=production
+        )
+        system = bundle.system
+        return simulate_npt(
+            system.positions,
+            np.zeros((2, 3), dtype=np.float32),
+            masses=system.masses,
+            cell=system.cell,
+            force_terms=bundle.force_terms,
+            constraints=bundle.constraints,
+            molecule_ids=system.molecule_ids,
+            config=bundle.simulation_config(dt=1e-4, steps=40, pressure_diagnostics=False),
+            thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=3),
+            barostat=CRescaleBarostat(
+                pressure=1e4,
+                temperature=300.0,
+                tau_p=0.01,
+                compressibility=1e-4,
+                interval=1,
+                seed=3,
+            ),
+        )
+
+    # A continuous update has no rejection, so the run stops instead.
+    with pytest.raises(ValueError, match="production direct cutoff"):
+        run(True)
+    assert 0.5 * float(np.min(np.asarray(run(False).final_cell.lengths))) < 5.95
+
+
 def test_artifact_required_pme_term_requires_config():
     metadata = _production_fixture().metadata.to_json_dict()
     metadata["compatibility_report"]["required_terms"] = [

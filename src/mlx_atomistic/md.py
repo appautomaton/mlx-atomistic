@@ -6971,7 +6971,8 @@ def _attempt_barostat_move(
         cell,
         rebuild_plans=False,
     )
-    if (
+    # A cell that cannot hold the interaction range is outside the sampled volumes.
+    if _crosses_nearest_image_cutoff(current_force_terms, proposed_cell) or (
         neighbor_manager is not None
         and neighbor_manager.backend == "mlx_interaction32"
         and 2.0 * (float(neighbor_manager.cutoff) + float(neighbor_manager.skin))
@@ -7271,6 +7272,20 @@ def _validate_neighbor_manager_cell(
         raise ValueError(msg)
 
 
+def _crosses_nearest_image_cutoff(force_terms: tuple[ForceTerm, ...], cell: Cell) -> bool:
+    """Whether a production direct cutoff would need more than the nearest images."""
+
+    cutoffs = [
+        cutoff
+        for term in force_terms
+        if (cutoff := getattr(term, "_nearest_image_cutoff", None)) is not None
+    ]
+    if not cutoffs:
+        return False
+    heights = np.asarray(cell.perpendicular_heights, dtype=np.float64)
+    return max(cutoffs) >= 0.5 * float(np.min(heights))
+
+
 def _validate_dynamic_cell_cutoffs(
     force_terms: tuple[ForceTerm, ...],
     cell: Cell,
@@ -7291,6 +7306,12 @@ def _validate_dynamic_cell_cutoffs(
                 "than half the minimum box length"
             )
             raise ValueError(msg)
+    if _crosses_nearest_image_cutoff(force_terms, cell):
+        msg = (
+            "dynamic-cell production direct cutoff must be smaller than half the minimum "
+            f"perpendicular cell height, which is now {half_minimum_height:g}"
+        )
+        raise ValueError(msg)
     for term in force_terms:
         if getattr(term, "electrostatics", None) != "pme":
             continue
