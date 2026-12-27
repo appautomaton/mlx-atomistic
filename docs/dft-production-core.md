@@ -45,14 +45,16 @@ only its diagonal. The periodic scalar norm-conserving path implements the
 source-matched local transform, compact nonlocal SCF and bands, analytic
 fixed-cell forces, unpolarized analytic stress and content-bound checkpoints.
 Scalar norm-conserving UPF inputs with `PP_NLCC` nonlinear core correction
-have one explicitly bounded CPU path for spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF, bands, analytic fixed-cell forces and
-analytic symmetric stress. The frozen core density is built once per geometry
-and grid in float64 host preprocessing, enters only float32 MLX
-exchange-correlation evaluation, and is excluded from valence electron count,
+have one explicitly bounded route for spin-unpolarized fixed-occupation
+`ProductionPBEExchangeCorrelation`. SCF and analytic fixed-cell forces run on
+CPU or Metal, while NLCC frozen-density bands and analytic symmetric stress run
+on CPU only. The frozen core density is built once per geometry and grid in
+float64 host preprocessing, enters only float32 MLX exchange-correlation
+evaluation on the selected device, and is excluded from valence electron count,
 Hartree electrostatics, double-counting subtraction and Ewald charges.
-Checkpoints, pause continuation, spin polarization, smearing, Metal execution,
-point-group-reduced meshes and other functionals fail closed for NLCC inputs.
+Checkpoints, pause continuation, spin polarization, smearing, Metal bands and
+stress, point-group-reduced meshes and other functionals fail closed for NLCC
+inputs.
 Synthetic UPF force and stress checks do not establish external material
 accuracy. Ultrasoft augmentation, PAW and spin-orbit terms fail closed.
 The production periodic GTH path retains its separate analytic radial

@@ -1110,6 +1110,7 @@ class _PeriodicSCFController:
             xc_functional=xc_functional,
             hpsi_precision=config.hpsi_precision,
             point_group_symmetry_reduced=kpoint_mesh.point_group_symmetry_reduced,
+            allow_gpu=True,
         )
         if has_nlcc and (
             resume_state is not None

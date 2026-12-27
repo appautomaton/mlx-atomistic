@@ -75,11 +75,12 @@ def _periodic_pseudopotential_format(
                 )
             if (
                 _has_upf_nlcc(pseudopotentials)
-                and mx.default_device().type != mx.DeviceType.cpu
+                and mx.default_device().type
+                not in (mx.DeviceType.cpu, mx.DeviceType.gpu)
             ):
                 raise ValueError(
-                    "periodic UPF nonlinear core correction currently supports "
-                    "CPU execution only"
+                    "periodic UPF nonlinear core correction supports "
+                    "CPU and Metal execution only"
                 )
         elif any(
             not pseudopotential.periodic_upf_compatible
@@ -102,8 +103,9 @@ def _validate_periodic_upf_nlcc_execution(
     require_xc_functional_name: bool = False,
     hpsi_precision: str = "standard",
     point_group_symmetry_reduced: bool = False,
+    allow_gpu: bool = False,
 ) -> bool:
-    """Validate the supported CPU scalar norm-conserving UPF NLCC route.
+    """Validate the supported scalar norm-conserving UPF NLCC route.
 
     Returns ``True`` when at least one ion uses a verified UPF nonlinear core
     correction and every route constraint holds, and ``False`` for non-NLCC
@@ -115,9 +117,15 @@ def _validate_periodic_upf_nlcc_execution(
         _periodic_pseudopotential_format(pseudopotentials, allow_nlcc=False)
         return False
     _periodic_pseudopotential_format(pseudopotentials, allow_nlcc=True)
-    if mx.default_device().type != mx.DeviceType.cpu:
+    device_type = mx.default_device().type
+    if not allow_gpu and device_type != mx.DeviceType.cpu:
         raise ValueError(
-            "periodic UPF nonlinear core correction currently supports CPU execution only"
+            "periodic UPF nonlinear core correction currently supports "
+            "CPU execution only for this route"
+        )
+    if allow_gpu and device_type not in (mx.DeviceType.cpu, mx.DeviceType.gpu):
+        raise ValueError(
+            "periodic UPF nonlinear core correction supports CPU and Metal execution only"
         )
     if spin is not None and spin is not False:
         raise ValueError(
@@ -131,7 +139,7 @@ def _validate_periodic_upf_nlcc_execution(
         )
     if hpsi_precision != "standard":
         raise ValueError(
-            "periodic UPF nonlinear core correction requires standard CPU Hpsi precision"
+            "periodic UPF nonlinear core correction requires standard Hpsi precision"
         )
     if point_group_symmetry_reduced:
         raise ValueError(

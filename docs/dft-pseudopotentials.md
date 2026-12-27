@@ -49,10 +49,12 @@ The periodic boundary is fail-closed. Non-NLCC scalar norm-conserving UPF
 inputs without ultrasoft augmentation, PAW or spin-orbit terms run through
 the full periodic surface, including checkpoints. Scalar norm-conserving UPF
 inputs with valid `PP_NLCC` nonlinear core correction are supported on one
-restricted CPU route: spin-unpolarized fixed-occupation
-`ProductionPBEExchangeCorrelation` SCF, frozen-density bands, analytic
-fixed-cell forces and analytic symmetric stress without point-group-reduced
-meshes, pause continuation or durable checkpoints. Parsing an unsupported
+restricted route: spin-unpolarized fixed-occupation
+`ProductionPBEExchangeCorrelation` SCF and analytic fixed-cell forces run on
+CPU or Metal (with host float64 core preprocessing and force contractions),
+while NLCC frozen-density bands and analytic symmetric stress run on CPU only.
+Point-group-reduced meshes, pause continuation, and durable checkpoints remain
+closed for NLCC inputs. Parsing an unsupported
 file preserves its identity while execution still rejects unsupported physics
 or routes before large allocations.
 
@@ -115,10 +117,11 @@ consistency gates do not by themselves establish broad material accuracy.
   periodic implementation consumes full same-channel `PP_DIJ` and has
   synthetic operator, force and stress checks.
 - Ultrasoft, PAW and spin-orbit UPF inputs remain unsupported. Scalar
-  norm-conserving UPF nonlinear core correction is verified only on synthetic
-  CPU fixed-occupation spin-unpolarized `ProductionPBEExchangeCorrelation`
-  checks. External Quantum ESPRESSO NLCC material parity, Metal execution,
-  spin polarization, smearing and checkpoints remain closed.
+  norm-conserving UPF nonlinear core correction is supported on fixed-occupation
+  spin-unpolarized `ProductionPBEExchangeCorrelation` CPU and Metal SCF and
+  analytic fixed-cell force routes, while NLCC bands and stress remain
+  CPU-only. Spin polarization, smearing, point-group-reduced meshes and
+  checkpoints remain closed.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon
   relaxation and one bounded analytic-stress/variable-cell 2H-Silicon path;

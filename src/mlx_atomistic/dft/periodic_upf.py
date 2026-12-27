@@ -1016,9 +1016,12 @@ class PeriodicUPFNonlocalOperator:
                 "input without augmentation or SOC and a matching PP_NLCC grid "
                 "when core_correction is enabled"
             )
-        if has_nlcc and mx.default_device().type != mx.DeviceType.cpu:
+        if has_nlcc and mx.default_device().type not in (
+            mx.DeviceType.cpu,
+            mx.DeviceType.gpu,
+        ):
             raise ValueError(
-                "periodic UPF nonlinear core correction currently supports CPU execution only"
+                "periodic UPF nonlinear core correction supports CPU and Metal execution only"
             )
         flattened_coupling, projector_count, group_count = (
             _flattened_upf_coupling(per_ion)
@@ -1922,8 +1925,8 @@ def _nlcc_core_density_plan(
         groups=groups,
         mode="density",
     )
-    # Resident float64 core (8 B) + float32 MLX core (4 B) per grid point.
-    return groups, scratch_bytes + 12 * int(grid_size)
+    # Resident float64 core (8 B) + float32 MLX core (4 B) + staging copy (4 B).
+    return groups, scratch_bytes + 16 * int(grid_size)
 
 
 def _build_frozen_nlcc_core_admitted(
