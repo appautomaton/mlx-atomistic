@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import math
 import sys
+import tracemalloc
+from fractions import Fraction
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _admission
+from mlx_atomistic.qc import model_eval
 from mlx_atomistic.qc.model_eval import (
     CANONICAL_CANDIDATE_SPECS,
     EV_TO_MEV,
@@ -1078,3 +1082,176 @@ def test_weighted_block_stats_extreme_weight_scales_and_peaked_boltzmann_varianc
     assert extreme_single.block_variance is None
     with pytest.raises(ValueError, match="overflowed float64"):
         compute_weighted_block_stats([1.0e308, -1.0e308], [1.0, 1.0], block_size=1)
+    # Sums that would overflow on the way to a finite mean do not matter.
+    crowded = compute_weighted_block_stats([1.7e308, 1.7e308, -1.7e308], [1.0] * 3, block_size=3)
+    assert crowded.mean == pytest.approx(1.7e308 / 3.0, rel=1e-15)
+
+
+def _exact_block_stats(
+    values: list[float], weights: list[float], block_size: int
+) -> tuple[float, float, float]:
+    """Return mean, block variance and standard error, rounded once from exact fractions."""
+    sums = []
+    for start in range(0, len(values), block_size):
+        block = slice(start, start + block_size)
+        parts = [Fraction(w) for w in weights[block]]
+        moment = sum(w * Fraction(v) for w, v in zip(parts, values[block], strict=True))
+        sums.append((sum(parts), moment))
+    total = sum(weight for weight, _ in sums)
+    mean = sum(moment for _, moment in sums) / total
+    sum_p2 = sum((weight / total) ** 2 for weight, _ in sums)
+    variance = sum(weight / total * (moment / weight - mean) ** 2 for weight, moment in sums)
+    variance /= 1 - sum_p2
+    return float(mean), float(variance), math.sqrt(variance * sum_p2)
+
+
+@pytest.mark.parametrize("values", [[0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0]])
+def test_block_error_does_not_depend_on_the_zero_of_the_values(values):
+    near = compute_weighted_block_stats(values, [1.0] * 4, block_size=2)
+    assert (near.block_variance, near.standard_error) == (0.125, 0.25)
+    moved = [value + 2.0**52 for value in values]
+    assert [value - 2.0**52 for value in moved] == values
+    far = compute_weighted_block_stats(moved, [1.0] * 4, block_size=2)
+    assert (far.block_variance, far.standard_error) == (0.125, 0.25)
+    assert far.mean == _exact_block_stats(moved, [1.0] * 4, 2)[0]
+
+
+@pytest.mark.parametrize(
+    ("values", "weights", "block_size"),
+    [
+        # The last block is partial.
+        ([3.0, -1.0, 4.0, 2.0, 9.0], [0.4, 0.2, 0.3, 0.1, 0.5], 2),
+        ([3.0, -1.0, 4.0, 2.0, 9.0, 7.0, 7.0], [1.0, 2.0, 0.5, 3.0, 0.1, 5.0, 0.7], 3),
+        ([3.0, -1.0, 4.0, 2.0, 9.0], [0.4, 0.2, 0.3, 0.1, 0.5], 1),
+    ],
+)
+@pytest.mark.parametrize("offset", [0.0, -(2.0**51)])
+def test_block_statistics_agree_with_exact_fractions(values, weights, block_size, offset):
+    moved = [value + offset for value in values]
+    stats = compute_weighted_block_stats(moved, weights, block_size=block_size)
+    mean, variance, error = _exact_block_stats(moved, weights, block_size)
+    assert stats.mean == pytest.approx(mean, rel=1e-15, abs=0.0)
+    assert stats.block_variance == pytest.approx(variance, rel=1e-13, abs=0.0)
+    assert stats.standard_error == pytest.approx(error, rel=1e-13, abs=0.0)
+
+
+@pytest.mark.parametrize("weights", [[1.0] * 6, [0.3, 0.2, 0.3, 0.7, 0.1, 0.4]])
+def test_large_values_that_cancel_leave_the_small_ones(weights):
+    values = [1.0e12, 1.0e-3, -1.0e12, 0.0, 2.0e-3, 0.0]
+    whole = compute_weighted_block_stats(values[:3], weights[:3], block_size=3)
+    assert whole.mean == pytest.approx(1.0e-3 * weights[1] / sum(weights[:3]), rel=1e-14, abs=0.0)
+    stats = compute_weighted_block_stats(values, weights, block_size=3)
+    expected = _exact_block_stats(values, weights, 3)
+    for found, exact in zip(
+        (stats.mean, stats.block_variance, stats.standard_error), expected, strict=True
+    ):
+        assert found == pytest.approx(exact, rel=1e-13, abs=0.0)
+
+
+def test_weights_beyond_the_range_of_float64_are_refused_and_small_ones_kept():
+    with pytest.raises(ValueError, match="share of block 1 in the total weight is too small"):
+        compute_weighted_block_stats([0.0, 1.0], [1.0e280, 1.0e-58])
+    # Within one block such a weight has no effect on the mean.
+    assert compute_weighted_block_stats([2.0, 1.0], [1.0e280, 1.0e-58], block_size=2).mean == 2.0
+    # The products of a small share and a small squared difference would underflow.
+    for offset in (0.0, 2.0**52):
+        stats = compute_weighted_block_stats([offset, offset + 1.0], [1.0, 1.0e-300])
+        assert stats.block_variance == pytest.approx(0.5, rel=1e-14)
+
+
+def test_constant_values_and_single_blocks_are_exact_far_from_zero():
+    for value in (2.0**52 + 1.0, -1.1e9 / 3.0):
+        for block_size in (1, 2, 3):
+            flat = compute_weighted_block_stats(
+                [value] * 7, [0.4, 0.2, 0.3, 0.1, 0.5, 0.7, 0.6], block_size=block_size
+            )
+            assert (flat.mean, flat.block_variance, flat.standard_error) == (value, 0.0, 0.0)
+    whole = compute_weighted_block_stats([2.0**52, 2.0**52 + 4.0], [3.0, 1.0], block_size=10**30)
+    assert (whole.mean, whole.n_blocks) == (2.0**52 + 1.0, 1)
+    assert whole.block_variance is None and whole.standard_error is None
+
+
+def test_block_statistics_do_not_depend_on_the_scale_of_the_weights():
+    values = [2.0**40 + value for value in (3.0, -1.0, 4.0, 2.0, 9.0)]
+    weights = np.array([0.4, 0.2, 0.3, 0.1, 0.5])
+    expected = compute_weighted_block_stats(values, weights, block_size=2)
+    for scale in (1.0 / math.fsum(weights), 1.0e300, 1.0e-300):
+        stats = compute_weighted_block_stats(values, scale * weights, block_size=2)
+        for name in ("mean", "block_variance", "standard_error", "effective_blocks"):
+            assert getattr(stats, name) == pytest.approx(getattr(expected, name), rel=1e-13)
+
+
+def test_block_statistics_accept_views_and_device_arrays_without_changing_them():
+    values = np.array([3.0, 99.0, -1.0, 99.0, 4.0, 99.0, 2.0, 99.0, 9.0], dtype=np.float32)
+    weights = np.array([4.0, 2.0, 3.0, 1.0, 5.0], dtype=np.float32)
+    before = values.copy(), weights.copy()
+    expected = compute_weighted_block_stats(values[::2].tolist(), weights.tolist(), block_size=2)
+    proxies = _CountingArrayProxy(values[::2]), _CountingArrayProxy(weights)
+    # Without a length the size is known only after the conversion.
+    with pytest.raises(ValueError, match="1D arrays"):
+        compute_weighted_block_stats(*proxies, block_size=2)
+    assert [proxy.array_calls for proxy in proxies] == [0, 0]
+    for proxy in proxies:
+        proxy.shape = (5,)
+    for inputs in (
+        (values[::2], weights),
+        (values.astype(np.float64)[::2], weights.astype(np.float64)),
+        (mx.array(values)[::2], mx.array(weights)),
+        proxies,
+    ):
+        assert compute_weighted_block_stats(*inputs, block_size=2) == expected
+    assert [proxy.array_calls for proxy in proxies] == [1, 1]
+    np.testing.assert_array_equal(values, before[0])
+    np.testing.assert_array_equal(weights, before[1])
+
+
+@pytest.mark.parametrize(
+    "wrong", [np.ones((3, 3)), [np.ones(3)] * 3, [[1.0], [2.0]], [None, 1.0], 1.0, None, "ab"]
+)
+def test_input_that_is_no_series_is_refused_before_a_conversion(monkeypatch, wrong):
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("requested memory"))
+    monkeypatch.setattr(model_eval, "_as_cpu_f64_array", lambda *_, **__: pytest.fail("converted"))
+    right = [1.0] * (len(wrong) if hasattr(wrong, "__len__") else 1)
+    for inputs in ((wrong, right), (right, wrong)):
+        with pytest.raises(ValueError, match="1D arrays"):
+            compute_weighted_block_stats(*inputs)
+
+
+def test_block_statistics_request_memory_once_and_first(monkeypatch):
+    requests = []
+
+    def record(*, additional_bytes: int) -> None:
+        requests.append(additional_bytes)
+
+    monkeypatch.setattr(_admission, "admit", record)
+    values = np.random.default_rng(3).normal(size=2000).tolist()
+    weights = [1.0] * len(values)
+    for block_size in (1, 7):
+        compute_weighted_block_stats(values, weights, block_size=block_size)
+        requests.clear()
+        tracemalloc.start()
+        compute_weighted_block_stats(values, weights, block_size=block_size)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert len(requests) == 1
+        assert peak < requests[0] < 4 * peak
+
+    # Blocks of one observation need no mean of their own.
+    calls = []
+    mean = model_eval._weighted_mean
+    with monkeypatch.context() as patch:
+        patch.setattr(model_eval, "_weighted_mean", lambda *a: calls.append(a) or mean(*a))
+        compute_weighted_block_stats(values, weights, block_size=1)
+    assert len(calls) == 1
+
+    def refuse(*, additional_bytes: int) -> None:
+        raise MemoryError("refused")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    monkeypatch.setattr(
+        model_eval,
+        "_as_cpu_f64_array",
+        lambda *_, **__: pytest.fail("converted before the request"),
+    )
+    with pytest.raises(MemoryError, match="refused"):
+        compute_weighted_block_stats(values, weights)
