@@ -557,6 +557,12 @@ def charmm_residue_to_xml(
             all(c in env_classes for c in (c1, c2, c3, c4))
             and any(c in used_classes for c in (c1, c2, c3, c4))
         ):
+            if n_per <= 0:
+                msg = (
+                    f"proper dihedral {(c1, c2, c3, c4)} must have positive "
+                    f"periodicity, got {n_per}"
+                )
+                raise ValueError(msg)
             cs = (c1, c2, c3, c4)
             canon = min(cs, cs[::-1])
             dih_groups.setdefault(canon, {})[n_per] = (delta * DEG_TO_RAD, kchi * KCAL_TO_KJ)
@@ -569,6 +575,12 @@ def charmm_residue_to_xml(
             all(c in env_classes for c in (c1, c2, c3, c4))
             and any(c in used_classes for c in (c1, c2, c3, c4))
         ):
+            if n_per < 0:
+                msg = (
+                    f"improper {(c1, c2, c3, c4)} must have non-negative "
+                    f"periodicity, got {n_per}"
+                )
+                raise ValueError(msg)
             key = (c1, c2, c3, c4)
             if n_per > 0:
                 periodic_imp_groups.setdefault(key, {})[n_per] = (
@@ -622,7 +634,7 @@ def charmm_residue_to_xml(
         ct_el = ET.SubElement(
             root,
             "CustomTorsionForce",
-            energy="k*(theta-theta0)^2",
+            energy="k*atan2(sin(theta-theta0),cos(theta-theta0))^2",
             ordering="charmm",
         )
         ET.SubElement(ct_el, "PerTorsionParameter", name="k")

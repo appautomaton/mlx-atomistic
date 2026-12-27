@@ -871,3 +871,61 @@ def test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances():
         )
     finally:
         mx.set_default_device(mx.Device(mx.cpu, 0))
+
+
+def test_bp_total_energy_f64_preserves_interaction_precision_under_large_offsets():
+    z = np.array([8, 8, 1, 1, 1, 1, 1], dtype=np.int32)
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.8, 0.1, 0.0],
+            [0.95, 0.15, 0.0],
+            [-0.25, 0.92, 0.0],
+            [2.2, 0.85, 0.1],
+            [3.4, -0.5, 0.2],
+            [1.6, -0.4, -0.3],
+        ],
+        dtype=np.float32,
+    )
+    cfg_large = BehlerParrinelloConfig(
+        species=(1, 8),
+        cutoff=6.0,
+        hidden_dims=(12, 12),
+        atomic_reference_energies={1: -1.0e6, 8: -1.0e6},
+    )
+    cfg_zero = BehlerParrinelloConfig(
+        species=(1, 8),
+        cutoff=6.0,
+        hidden_dims=(12, 12),
+        atomic_reference_energies={1: 0.0, 8: 0.0},
+    )
+    model_large = BehlerParrinelloMLP(cfg_large, seed=17)
+    model_zero = BehlerParrinelloMLP(cfg_zero, seed=17)
+    term_large = MLIPForceTerm(model_large, z, cutoff=6.0, periodic=False)
+    term_zero = MLIPForceTerm(model_zero, z, cutoff=6.0, periodic=False)
+    graph = term_large.graph(pos)
+
+    # Shift Oxygen bias by 0.01 (2 * 0.01 = 0.02 total), far below FP32 ULP (0.5) at -7e6.
+    before_f64 = model_large.total_energy_f64(graph)
+    before_f32 = model_large(graph)
+    assert isinstance(before_f32, mx.array)
+    assert before_f32.ndim == 0 and before_f32.dtype == mx.float32
+    before_f32_val = float(before_f32.item())
+    _, f_before = term_large.energy_forces(pos)
+    _, f_zero = term_zero.energy_forces(pos)
+    np.testing.assert_allclose(np.asarray(f_before), np.asarray(f_zero), rtol=0.0, atol=1e-6)
+
+    model_large.species_nets["z8"].layers[-1].bias = (
+        model_large.species_nets["z8"].layers[-1].bias + 0.01
+    )
+    after_f64 = model_large.total_energy_f64(graph)
+    after_inspect = model_large.inspect(graph).total_energy
+    after_f32_val = float(model_large(graph).item())
+
+    # FP32 total energy absorbs the 0.02 shift into the -7e6 baseline, while FP64 preserves it.
+    assert abs(after_f32_val - before_f32_val) == 0.0
+    assert (after_f64 - before_f64) == pytest.approx(0.02, rel=0.0, abs=1e-6)
+    assert after_inspect == pytest.approx(after_f64, rel=0.0, abs=1e-9)
+
+    _, f_after = term_large.energy_forces(pos)
+    np.testing.assert_allclose(np.asarray(f_after), np.asarray(f_zero), rtol=0.0, atol=1e-6)

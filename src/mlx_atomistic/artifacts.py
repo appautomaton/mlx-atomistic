@@ -1605,8 +1605,53 @@ def _required_mask(arrays: dict[str, np.ndarray], name: str, n_atoms: int, term_
         raise MLXCompatibilityError(msg)
 
 
-def _validate_cmap_arrays(arrays: dict[str, np.ndarray]) -> None:
-    terms = _required_indices(arrays, "charmm_cmap_terms", 8, "charmm_cmap")
+def _validate_term_atom_indices(
+    arrays: dict[str, np.ndarray],
+    name: str,
+    width: int,
+    term_name: str,
+    n_atoms: int | None,
+) -> np.ndarray:
+    if name not in arrays:
+        msg = f"{term_name} artifacts must include {name}"
+        raise MLXCompatibilityError(msg)
+    raw = np.asarray(arrays[name])
+    if raw.size == 0:
+        msg = f"{term_name} artifacts must include {name}"
+        raise MLXCompatibilityError(msg)
+    if raw.ndim != 2 or raw.shape[1] != width:
+        msg = f"{name} must have shape (n, {width})"
+        raise MLXCompatibilityError(msg)
+    if raw.dtype.kind not in "iu" and (
+        raw.dtype.kind != "f"
+        or not np.all(np.isfinite(raw))
+        or not np.all(raw == np.floor(raw))
+    ):
+        msg = f"{name} must contain finite integer atom indices"
+        raise MLXCompatibilityError(msg)
+    if np.any(raw < 0) or (n_atoms is not None and np.any(raw >= n_atoms)):
+        msg = f"{name} contain atom indices outside [0, atom_count)"
+        raise MLXCompatibilityError(msg)
+    max_i32 = int(np.iinfo(np.int32).max)
+    if np.any(raw > max_i32):
+        msg = f"{name} contain atom indices outside supported int32 range"
+        raise MLXCompatibilityError(msg)
+    return np.asarray(raw, dtype=np.int32)
+
+
+def _validate_cmap_arrays(
+    arrays: dict[str, np.ndarray],
+    n_atoms: int | None = None,
+) -> None:
+    if n_atoms is None and "positions" in arrays:
+        n_atoms = int(np.asarray(arrays["positions"]).shape[0])
+    terms = _validate_term_atom_indices(
+        arrays,
+        "charmm_cmap_terms",
+        8,
+        "charmm_cmap",
+        n_atoms,
+    )
     grids = np.asarray(arrays.get("charmm_cmap_grids", np.asarray([])), dtype=np.float32)
     if grids.ndim != 3 or grids.shape[1] != grids.shape[2]:
         msg = "charmm_cmap artifacts must include charmm_cmap_grids with shape (n_maps, grid, grid)"
@@ -1635,9 +1680,15 @@ def _validate_requested_term_arrays(
     if "rb_dihedral" in requested_terms:
         _validate_rb_arrays(arrays, n_atoms)
     if "charmm_cmap" in requested_terms:
-        _validate_cmap_arrays(arrays)
+        _validate_cmap_arrays(arrays, n_atoms)
     if "urey_bradley" in requested_terms:
-        terms = _required_indices(arrays, "urey_bradley_terms", 3, "urey_bradley")
+        terms = _validate_term_atom_indices(
+            arrays,
+            "urey_bradley_terms",
+            3,
+            "urey_bradley",
+            n_atoms,
+        )
         _required_vector(arrays, "urey_bradley_k", terms.shape[0], "urey_bradley")
         _required_vector(arrays, "urey_bradley_distance", terms.shape[0], "urey_bradley")
     if "nbfix_pair_overrides" in requested_terms:
@@ -1709,7 +1760,13 @@ def _validate_requested_term_arrays(
             "nonbonded_exception",
         )
     if "custom_force" in requested_terms:
-        _required_indices(arrays, "custom_force_indices", 2, "custom_force")
+        _validate_term_atom_indices(
+            arrays,
+            "custom_force_indices",
+            2,
+            "custom_force",
+            n_atoms,
+        )
     if "gbsa" in requested_terms:
         _required_vector(arrays, "gbsa_radius", n_atoms, "gbsa")
         _required_vector(arrays, "gbsa_scale", n_atoms, "gbsa")
@@ -2054,7 +2111,13 @@ def build_mlx_system_from_artifact(
             )
         )
     if "urey_bradley" in requested_terms:
-        urey_terms = _required_indices(arrays, "urey_bradley_terms", 3, "urey_bradley")
+        urey_terms = _validate_term_atom_indices(
+            arrays,
+            "urey_bradley_terms",
+            3,
+            "urey_bradley",
+            n_atoms,
+        )
         terms.append(
             CHARMMUreyBradleyPotential(
                 urey_terms,
@@ -2068,7 +2131,7 @@ def build_mlx_system_from_artifact(
             )
         )
     if "charmm_cmap" in requested_terms:
-        _validate_cmap_arrays(arrays)
+        _validate_cmap_arrays(arrays, n_atoms)
         terms.append(
             CHARMMCMAPPotential(
                 charmm_cmap_terms=np.asarray(arrays["charmm_cmap_terms"], dtype=np.int32),
@@ -2081,7 +2144,13 @@ def build_mlx_system_from_artifact(
             artifact.metadata.get("custom_force", {})
             or artifact.metadata.get("protocol_metadata", {}).get("custom_force", {})
         )
-        custom_indices = _required_indices(arrays, "custom_force_indices", 2, "custom_force")
+        custom_indices = _validate_term_atom_indices(
+            arrays,
+            "custom_force_indices",
+            2,
+            "custom_force",
+            n_atoms,
+        )
         expression = custom_force_metadata.get("expression", "0.5 * k * (r - r0) ** 2")
         term_type = str(custom_force_metadata.get("term_type", "bond"))
         custom_params = {}
