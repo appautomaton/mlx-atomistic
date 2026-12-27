@@ -14,11 +14,7 @@ from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model
 from mlx_atomistic.qc._supplied_results import validate_supplied_density, validate_supplied_fock
 from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, load_basis
-from mlx_atomistic.qc.integrals import (
-    RIIntegrals,
-    _as_real_f64_contiguous,
-    _scf_eri_precision,
-)
+from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_array, _scf_eri_precision
 from mlx_atomistic.qc.mol_grids import (
     _AO_CACHE_BUDGET_BYTES,
     _GRID_SCRATCH_CAP_BYTES,
@@ -804,18 +800,24 @@ def rotate_ks_density(
     if not result.converged:
         raise ValueError("result must be converged, or its orbitals are not a stationary state")
     step = _require_finite_real_scalar(step_size, "step_size")
-    vector = _as_real_f64_contiguous(rotation_vector, "rotation_vector")
     n_ao, n_mo = spins[0][0].shape
     sizes = [n_occ * (n_mo - n_occ) for _, n_occ, _ in spins]
-    if vector.shape != (sum(sizes),) or not np.all(np.isfinite(vector)):
+    n_dim = sum(sizes)
+    # A broadcast or strided array can be far larger than its memory, so convert it only after
+    # its shape is known to fit and the workspace is admitted.
+    raw = _as_real_array(rotation_vector, "rotation_vector")
+    if raw.shape != (n_dim,):
         msg = (
-            f"rotation_vector must hold {sum(sizes)} finite values for stability_channel "
-            f"{stability_channel!r}, got shape {vector.shape}"
+            f"rotation_vector must hold {n_dim} values for stability_channel "
+            f"{stability_channel!r}, got shape {raw.shape}"
         )
         raise ValueError(msg)
-
-    # The generator, its exponential with work space, the turned orbitals and the densities.
-    _admission.admit(additional_bytes=8 * (12 * n_mo**2 + 8 * n_ao**2))
+    # The converted vector with its mask, the generator, its exponential with work space, the
+    # turned orbitals and the densities.
+    _admission.admit(additional_bytes=9 * n_dim + 8 * (12 * n_mo**2 + 8 * n_ao**2))
+    vector = np.ascontiguousarray(raw, dtype=np.float64)
+    if not np.all(np.isfinite(vector)):
+        raise ValueError("rotation_vector must contain only finite values")
     blocks = np.split(vector, np.cumsum(sizes)[:-1])
     turns = [(*spin, block, step) for spin, block in zip(spins, blocks, strict=True)]
     if stability_channel == "rks_to_uks_triplet":

@@ -783,10 +783,10 @@ _VECTOR = np.ones(10)  # Water with five occupied and two virtual orbitals.
         ({"stability_channel": "uks_internal"}, "stability_channel of an RKSResult"),
         ({"stability_channel": "rhf_internal_singlet"}, "stability_channel of an RKSResult"),
         ({"stability_channel": None}, "stability_channel of an RKSResult"),
-        ({"rotation_vector": np.ones(9)}, "must hold 10 finite values"),
-        ({"rotation_vector": np.ones(20)}, "must hold 10 finite values"),
-        ({"rotation_vector": np.ones((5, 2))}, "must hold 10 finite values"),
-        ({"rotation_vector": np.full(10, np.nan)}, "must hold 10 finite values"),
+        ({"rotation_vector": np.ones(9)}, "must hold 10 values"),
+        ({"rotation_vector": np.ones(20)}, "must hold 10 values"),
+        ({"rotation_vector": np.ones((5, 2))}, "must hold 10 values"),
+        ({"rotation_vector": np.full(10, np.nan)}, "only finite values"),
         ({"rotation_vector": 1j * _VECTOR}, "real"),
         ({"step_size": np.inf}, "step_size must be finite"),
         ({"step_size": True}, "step_size must be a finite real number"),
@@ -816,14 +816,26 @@ def test_a_start_needs_an_explicit_step_and_an_admitted_workspace(water, monkeyp
     alpha, beta = rotate_ks_density(state, **inputs, step_size=0.5)
     assert not (alpha.flags.writeable or beta.flags.writeable)
 
+    # A float32 view has to be converted. Neither a wrong length nor a refusal may do that.
+    events = []
+
     def deny(planned_bytes=0, *, additional_bytes=0, refresh=False):
-        assert additional_bytes >= 8 * 16 * state.n_mo**2
+        events.append(additional_bytes)
         raise MemoryError("denied")
 
+    def convert(*_args, **_kwargs):
+        raise AssertionError("converted before the workspace was admitted")
+
     monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(ks_stability.np, "ascontiguousarray", convert)
+    monkeypatch.setattr(ks_stability.np, "isfinite", convert)
     monkeypatch.setattr(ks_stability, "_apply_expm_ov_rotation", None)
-    with pytest.raises(MemoryError, match="denied"):
-        rotate_ks_density(state, **inputs, step_size=0.5)
+    for length, error in ((1000, ValueError), (_VECTOR.size, MemoryError)):
+        inputs["rotation_vector"] = np.broadcast_to(np.float32(0.1), (length,))
+        with pytest.raises(error, match="must hold 10 values|denied"):
+            rotate_ks_density(state, **inputs, step_size=0.5)
+    (requested,) = events
+    assert requested >= 9 * _VECTOR.size + 8 * 16 * state.n_mo**2
 
 
 def test_empty_rotation_spaces():
