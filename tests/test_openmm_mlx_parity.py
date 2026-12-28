@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.helpers.metal import metal_device
+
 pytestmark = pytest.mark.reference
 
 pytest.importorskip("openmm")
@@ -648,8 +650,9 @@ def test_amber_openmm_mlx_pme_parity_fixture_passes(tmp_path: Path):
 
 
 @pytest.mark.gpu
-def test_charged_pme_small_fixture_passes_background_and_openmm_gate():
-    payload = _CHARGED.evaluate_small_charged_fixture(platform_name="Reference")
+def test_charged_pme_small_fixture_passes_background_and_openmm_gate(monkeypatch):
+    with metal_device(monkeypatch):
+        payload = _CHARGED.evaluate_small_charged_fixture(platform_name="Reference")
 
     assert payload["passed"]
     assert payload["net_charge_e"] == pytest.approx(1.0)

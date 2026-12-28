@@ -10,8 +10,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.qc._grad_metal as _qc_grad_metal
+import mlx_atomistic.qc.embedding as _qc_embedding
 from mlx_atomistic import qc
 from mlx_atomistic.core import Cell
+from mlx_atomistic.force_evaluation import _energy_forces_from_terms
 from mlx_atomistic.forcefields import (
     CoulombPotential,
     HarmonicAnglePotential,
@@ -35,6 +38,7 @@ from mlx_atomistic.qc import (
 )
 from mlx_atomistic.topology import Topology
 from mlx_atomistic.units import MDUnitSystem
+from tests.helpers.metal import metal_device
 
 _UNITS = MDUnitSystem()
 _WATER = np.array([[0.02, -0.01, 0.03], [0.05, 0.76, -0.55], [-0.03, -0.72, -0.60]])
@@ -564,3 +568,224 @@ def test_force_fields_that_would_count_twice_are_refused() -> None:
         prepare_cluster_qmmm_classical_terms(qmmm.qm_term, [nonbonded])
     with pytest.raises(ValueError, match="force_terms must be a list or tuple"):
         prepare_cluster_qmmm_classical_terms(qmmm, nonbonded)
+
+
+def _observe_qmmm_metal_operators(
+    patch: pytest.MonkeyPatch,
+    *,
+    include_cphf: bool,
+) -> dict[str, int]:
+    """Attach pass-through spies for the Metal QC embedding, ERI, and CPHF operators."""
+
+    gpu = mx.Device(mx.gpu, 0)
+    counts = {
+        "embedding_v": 0,
+        "embedding_grad": 0,
+        "eri_3c": 0,
+        "eri_3c_grad": 0,
+        "cphf_response": 0,
+    }
+
+    orig_v = _qc_embedding.compute_point_charge_attraction_metal
+    orig_g = _qc_embedding.contract_point_charge_gradients_metal
+    orig_eri = _qc_grad_metal.compute_eri_3c_metal
+    orig_eri_grad = _qc_grad_metal.contract_eri_3c_gradient_metal
+
+    def _spy_v(*args, **kwargs):
+        assert mx.default_device() == gpu
+        counts["embedding_v"] += 1
+        return orig_v(*args, **kwargs)
+
+    def _spy_g(*args, **kwargs):
+        assert mx.default_device() == gpu
+        counts["embedding_grad"] += 1
+        return orig_g(*args, **kwargs)
+
+    def _spy_eri(*args, **kwargs):
+        assert mx.default_device() == gpu
+        counts["eri_3c"] += 1
+        return orig_eri(*args, **kwargs)
+
+    def _spy_eri_grad(*args, **kwargs):
+        assert mx.default_device() == gpu
+        counts["eri_3c_grad"] += 1
+        return orig_eri_grad(*args, **kwargs)
+
+    patch.setattr(_qc_embedding, "compute_point_charge_attraction_metal", _spy_v)
+    patch.setattr(_qc_embedding, "contract_point_charge_gradients_metal", _spy_g)
+    patch.setattr(_qc_grad_metal, "compute_eri_3c_metal", _spy_eri)
+    patch.setattr(_qc_grad_metal, "contract_eri_3c_gradient_metal", _spy_eri_grad)
+
+    if include_cphf:
+        orig_cphf = _qc_grad_metal.ClosedShellCPHFMetalOperator.response
+
+        def _spy_cphf(self, *args, **kwargs):
+            assert mx.default_device() == gpu
+            counts["cphf_response"] += 1
+            return orig_cphf(self, *args, **kwargs)
+
+        patch.setattr(_qc_grad_metal.ClosedShellCPHFMetalOperator, "response", _spy_cphf)
+
+    return counts
+
+
+def _verify_qmmm_metal_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    build_qm_term,
+    include_cphf: bool,
+    min_energy_drop: float,
+) -> None:
+    """Verify Metal QM/MM operator dispatch, composition, minimization, and CPU parity."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    positions, cpu_force_field, _ = _water_pair()
+    qm_cpu = build_qm_term("cpu")
+    qmmm_cpu = ElectrostaticQMMMForceTerm(qm_cpu, [0, 1, 2], [3, 4, 5], _CHARGES, atom_count=6)
+    classical_cpu = prepare_cluster_qmmm_classical_terms(qmmm_cpu, cpu_force_field)
+    terms_cpu = (qmmm_cpu, *classical_cpu)
+
+    e_qmmm_cpu, f_qmmm_cpu = qmmm_cpu.energy_forces(_f64(positions))
+    e_total_cpu, f_total_cpu = _energy_forces_from_terms(
+        _f64(positions), terms_cpu, cell=None, pairs=None
+    )
+    mx.eval(e_qmmm_cpu, f_qmmm_cpu, e_total_cpu, f_total_cpu)
+    assert e_qmmm_cpu.dtype == f_qmmm_cpu.dtype == mx.float64
+    assert e_total_cpu.dtype == f_total_cpu.dtype == mx.float64
+    e_qmmm_cpu_val = _value(e_qmmm_cpu)
+    f_qmmm_cpu_np = np.asarray(f_qmmm_cpu, dtype=np.float64)
+    e_total_cpu_val = _value(e_total_cpu)
+    f_total_cpu_np = np.asarray(f_total_cpu, dtype=np.float64)
+
+    relaxed_cpu = minimize_energy(
+        mx.array(positions, dtype=mx.float32),
+        terms_cpu,
+        method="l-bfgs-two-loop",
+        max_steps=2,
+    )
+    mx.eval(relaxed_cpu.positions, relaxed_cpu.energy, relaxed_cpu.energy_history)
+    relaxed_cpu_energy = _value(relaxed_cpu.energy)
+    relaxed_cpu_pos = np.asarray(relaxed_cpu.positions, dtype=np.float64)
+
+    gpu = mx.Device(mx.gpu, 0)
+    sentinel_cache = 256 << 20
+    with metal_device(monkeypatch), monkeypatch.context() as patch:
+        orig_cache = mx.set_cache_limit(sentinel_cache)
+        try:
+            assert mx.default_device() == gpu
+            counts = _observe_qmmm_metal_operators(patch, include_cphf=include_cphf)
+
+            _, gpu_force_field, _ = _water_pair()
+            qm_gpu = build_qm_term("metal")
+            qmmm_gpu = ElectrostaticQMMMForceTerm(
+                qm_gpu, [0, 1, 2], [3, 4, 5], _CHARGES, atom_count=6
+            )
+            classical_gpu = prepare_cluster_qmmm_classical_terms(qmmm_gpu, gpu_force_field)
+            terms_gpu = (qmmm_gpu, *classical_gpu)
+            pos_f32 = mx.array(positions, dtype=mx.float32)
+
+            e_qmmm_gpu, f_qmmm_gpu = qmmm_gpu.energy_forces(pos_f32)
+            e_total_gpu, f_total_gpu = _energy_forces_from_terms(
+                pos_f32, terms_gpu, cell=None, pairs=None
+            )
+            mx.eval(e_qmmm_gpu, f_qmmm_gpu, e_total_gpu, f_total_gpu)
+            mx.synchronize()
+            assert mx.default_device() == gpu
+
+            assert e_qmmm_gpu.dtype == f_qmmm_gpu.dtype == mx.float32
+            assert e_total_gpu.dtype == f_total_gpu.dtype == mx.float32
+            assert counts["embedding_v"] >= 2
+            assert counts["embedding_grad"] >= 2
+            assert counts["eri_3c"] >= 2
+            assert counts["eri_3c_grad"] >= 2
+            if include_cphf:
+                assert counts["cphf_response"] >= 2
+                assert qm_gpu.last_result is not None
+                assert qm_gpu.last_result.cphf_converged
+
+            e_qmmm_gpu_val = _value(e_qmmm_gpu)
+            f_qmmm_gpu_np = np.asarray(f_qmmm_gpu, dtype=np.float64)
+            e_total_gpu_val = _value(e_total_gpu)
+            f_total_gpu_np = np.asarray(f_total_gpu, dtype=np.float64)
+
+            np.testing.assert_allclose(e_qmmm_gpu_val, e_qmmm_cpu_val, rtol=1e-6, atol=5e-2)
+            np.testing.assert_allclose(f_qmmm_gpu_np, f_qmmm_cpu_np, rtol=1e-3, atol=5e-2)
+            np.testing.assert_allclose(e_total_gpu_val, e_total_cpu_val, rtol=1e-6, atol=5e-2)
+            np.testing.assert_allclose(f_total_gpu_np, f_total_cpu_np, rtol=1e-3, atol=5e-2)
+            assert float(np.max(np.abs(np.sum(f_total_gpu_np, axis=0)))) < 5e-2
+
+            before_min = dict(counts)
+            relaxed_gpu = minimize_energy(
+                pos_f32,
+                terms_gpu,
+                method="l-bfgs-two-loop",
+                max_steps=2,
+            )
+            mx.eval(relaxed_gpu.positions, relaxed_gpu.energy, relaxed_gpu.energy_history)
+            mx.synchronize()
+            assert mx.default_device() == gpu
+
+            for key in ("embedding_v", "embedding_grad", "eri_3c", "eri_3c_grad"):
+                assert counts[key] > before_min[key]
+            if include_cphf:
+                assert counts["cphf_response"] > before_min["cphf_response"]
+                assert qm_gpu.last_result is not None
+                assert qm_gpu.last_result.cphf_converged
+
+            assert relaxed_gpu.energy.dtype == mx.float32
+            assert relaxed_gpu.positions.dtype == mx.float32
+            assert relaxed_gpu.steps == 2
+            history = np.asarray(relaxed_gpu.energy_history, dtype=np.float64)
+            assert np.all(np.isfinite(history))
+            assert np.all(np.diff(history) <= 0.0)
+            relaxed_gpu_energy = _value(relaxed_gpu.energy)
+            assert relaxed_gpu_energy < e_total_gpu_val - min_energy_drop
+            np.testing.assert_allclose(relaxed_gpu_energy, relaxed_cpu_energy, rtol=1e-6, atol=1e-1)
+            np.testing.assert_allclose(
+                np.asarray(relaxed_gpu.positions, dtype=np.float64),
+                relaxed_cpu_pos,
+                rtol=0.0,
+                atol=5e-3,
+            )
+
+            assert mx.set_cache_limit(sentinel_cache) == sentinel_cache
+        finally:
+            mx.set_cache_limit(orig_cache)
+
+
+@pytest.mark.gpu
+def test_qmmm_rhf_metal_matches_cpu_and_minimizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ground-state RHF QM/MM runs on Metal, composes classical terms, and minimizes."""
+
+    _verify_qmmm_metal_workflow(
+        monkeypatch,
+        build_qm_term=lambda backend: QCForceTerm(
+            ["O", "H", "H"],
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            method="rhf",
+            backend=backend,
+        ),
+        include_cphf=False,
+        min_energy_drop=1.0,
+    )
+
+
+@pytest.mark.gpu
+def test_qmmm_cis_metal_matches_cpu_and_minimizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify excited-state CIS QM/MM runs on Metal, solves CPHF, and minimizes."""
+
+    _verify_qmmm_metal_workflow(
+        monkeypatch,
+        build_qm_term=lambda backend: CISForceTerm(
+            ["O", "H", "H"],
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            state_index=1,
+            backend=backend,
+        ),
+        include_cphf=True,
+        min_energy_drop=10.0,
+    )

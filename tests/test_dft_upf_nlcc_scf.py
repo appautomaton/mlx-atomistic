@@ -73,6 +73,7 @@ from mlx_atomistic.dft.kpoints import (
     reduce_kpoint_mesh_by_symmetry,
 )
 from mlx_atomistic.dft.xc import _float64_grid_dot
+from tests.helpers.metal import metal_device
 
 # Predeclared physical verification tolerances for the small asymmetric case.
 _FORCE_ABS_TOL_HA_PER_BOHR = 1.0e-4
@@ -1468,9 +1469,6 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
 ):
     """Verify genuine Metal execution and CPU parity for mixed NLCC SCF and forces."""
 
-    if not mx.metal.is_available():
-        pytest.skip("Metal backend unavailable")
-
     base_sys, p_nlcc = _asymmetric_triclinic_case(
         tmp_path, nlcc_amplitude=0.25, name="metal_nlcc.upf"
     )
@@ -1498,224 +1496,218 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
     cfg = _tight_scf_config()
     cutoff = 6.0
 
-    previous_device = mx.default_device()
-    strict_cache_limit = 32 * 1024 * 1024
-    previous_cache_limit: int | None = None
-    try:
-        # 1. Converged CPU reference.
-        mx.set_default_device(mx.cpu)
-        scf_cpu = run_periodic_scf(
-            mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
-        )
-        forces_cpu = periodic_scf_forces(mixed_sys, scf_cpu)
-        assert scf_cpu.converged
-        assert all(kp.eigen.converged for kp in scf_cpu.kpoints)
-        assert forces_cpu.nlcc is not None
-        assert forces_cpu.provenance["nlcc_device"] == "cpu"
-        assert forces_cpu.provenance["nlcc_xc_device"] == "cpu"
-        assert forces_cpu.provenance["nlcc_xc_precision"] == "float32"
-        assert forces_cpu.provenance["nlcc_core_device"] == "cpu"
-        assert forces_cpu.provenance["nlcc_core_precision"] == "float64"
+    # 1. Converged CPU reference.
+    scf_cpu = run_periodic_scf(
+        mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
+    )
+    forces_cpu = periodic_scf_forces(mixed_sys, scf_cpu)
+    assert scf_cpu.converged
+    assert all(kp.eigen.converged for kp in scf_cpu.kpoints)
+    assert forces_cpu.nlcc is not None
+    assert forces_cpu.provenance["nlcc_device"] == "cpu"
+    assert forces_cpu.provenance["nlcc_xc_device"] == "cpu"
+    assert forces_cpu.provenance["nlcc_xc_precision"] == "float32"
+    assert forces_cpu.provenance["nlcc_core_device"] == "cpu"
+    assert forces_cpu.provenance["nlcc_core_precision"] == "float64"
 
-        # 2. Serialized real Metal solve and forces with device and structural spies.
-        mx.set_default_device(mx.gpu)
+    # 2. Serialized real Metal solve and forces with device and structural spies.
+    strict_cache_limit = 32 * 1024 * 1024
+    with metal_device(monkeypatch):
         assert mx.default_device().type == mx.DeviceType.gpu
         previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+        try:
+            events: list[str] = []
+            xc_devices: list[mx.DeviceType] = []
+            hpsi_devices: list[mx.DeviceType] = []
+            xc_cache_limits: list[int] = []
+            orig_xc_eval = ProductionPBEExchangeCorrelation.evaluate
+            orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
+            orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
+            orig_radial = periodic_upf._upf_core_charge_radial_transform
+            orig_admit = _admission.admit
+            orig_clear_cache = mx.clear_cache
 
-        events: list[str] = []
-        xc_devices: list[mx.DeviceType] = []
-        hpsi_devices: list[mx.DeviceType] = []
-        xc_cache_limits: list[int] = []
-        orig_xc_eval = ProductionPBEExchangeCorrelation.evaluate
-        orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
-        orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
-        orig_radial = periodic_upf._upf_core_charge_radial_transform
-        orig_admit = _admission.admit
-        orig_clear_cache = mx.clear_cache
+            def spy_xc(self, density, grid, *args, **kwargs):
+                active_dev = mx.default_device().type
+                stream_dev = mx.default_stream(mx.default_device()).device.type
+                assert active_dev == mx.DeviceType.gpu
+                assert stream_dev == mx.DeviceType.gpu
+                xc_devices.append(active_dev)
+                current_cache = mx.set_cache_limit(strict_cache_limit)
+                mx.set_cache_limit(current_cache)
+                xc_cache_limits.append(current_cache)
+                return orig_xc_eval(self, density, grid, *args, **kwargs)
 
-        def spy_xc(self, density, grid, *args, **kwargs):
-            active_dev = mx.default_device().type
-            stream_dev = mx.default_stream(mx.default_device()).device.type
-            assert active_dev == mx.DeviceType.gpu
-            assert stream_dev == mx.DeviceType.gpu
-            xc_devices.append(active_dev)
-            current_cache = mx.set_cache_limit(strict_cache_limit)
-            mx.set_cache_limit(current_cache)
-            xc_cache_limits.append(current_cache)
-            return orig_xc_eval(self, density, grid, *args, **kwargs)
+            def spy_hpsi(*args, **kwargs):
+                active_dev = mx.default_device().type
+                stream_dev = mx.default_stream(mx.default_device()).device.type
+                assert active_dev == mx.DeviceType.gpu
+                assert stream_dev == mx.DeviceType.gpu
+                hpsi_devices.append(active_dev)
+                return orig_hpsi(*args, **kwargs)
 
-        def spy_hpsi(*args, **kwargs):
-            active_dev = mx.default_device().type
-            stream_dev = mx.default_stream(mx.default_device()).device.type
-            assert active_dev == mx.DeviceType.gpu
-            assert stream_dev == mx.DeviceType.gpu
-            hpsi_devices.append(active_dev)
-            return orig_hpsi(*args, **kwargs)
+            def spy_density(*args, **kwargs):
+                events.append("core_density_build")
+                return orig_density_impl(*args, **kwargs)
 
-        def spy_density(*args, **kwargs):
-            events.append("core_density_build")
-            return orig_density_impl(*args, **kwargs)
+            def spy_radial(*args, **kwargs):
+                events.append("core_radial_transform")
+                return orig_radial(*args, **kwargs)
 
-        def spy_radial(*args, **kwargs):
-            events.append("core_radial_transform")
-            return orig_radial(*args, **kwargs)
+            def spy_admit(*args, **kwargs):
+                events.append("admit")
+                return orig_admit(*args, **kwargs)
 
-        def spy_admit(*args, **kwargs):
-            events.append("admit")
-            return orig_admit(*args, **kwargs)
+            def spy_clear_cache():
+                events.append("clear_cache")
+                return orig_clear_cache()
 
-        def spy_clear_cache():
-            events.append("clear_cache")
-            return orig_clear_cache()
+            class _IterObserver(RuntimeObserver):
+                def emit(self, event: str, **fields):
+                    if event == "scf_iteration" and fields.get("status") == "started":
+                        events.append(f"iter:{fields['iteration']}")
+                    return super().emit(event, **fields)
 
-        class _IterObserver(RuntimeObserver):
-            def emit(self, event: str, **fields):
-                if event == "scf_iteration" and fields.get("status") == "started":
-                    events.append(f"iter:{fields['iteration']}")
-                return super().emit(event, **fields)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
+                scoped.setattr(
+                    PeriodicKohnShamOperator,
+                    "_apply_compact_batch",
+                    staticmethod(spy_hpsi),
+                )
+                scoped.setattr(
+                    periodic_upf, "_upf_core_charge_density_grid_impl", spy_density
+                )
+                scoped.setattr(
+                    periodic_upf, "_upf_core_charge_radial_transform", spy_radial
+                )
+                scoped.setattr(_admission, "admit", spy_admit)
+                scoped.setattr(mx, "clear_cache", spy_clear_cache)
 
-        with monkeypatch.context() as scoped:
-            scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
-            scoped.setattr(
-                PeriodicKohnShamOperator,
-                "_apply_compact_batch",
-                staticmethod(spy_hpsi),
+                mx.reset_peak_memory()
+                scf_gpu = run_periodic_scf(
+                    mixed_sys,
+                    cutoff_hartree=cutoff,
+                    kpoint_mesh=mesh,
+                    config=cfg,
+                    observer=_IterObserver(detail_events=False),
+                )
+                scf_peak_bytes = mx.get_peak_memory()
+
+                assert scf_gpu.converged and scf_gpu.iterations >= 3
+                assert scf_peak_bytes > 0
+                assert len(scf_gpu.kpoints) == 2
+                assert all(kp.eigen.converged for kp in scf_gpu.kpoints)
+                assert scf_gpu.density_residual < 1.0e-5
+                assert scf_gpu.energy_delta is not None and abs(scf_gpu.energy_delta) < 1.0e-6
+                max_orb_res = max(
+                    float(np.max(np.asarray(kp.eigen.residuals))) for kp in scf_gpu.kpoints
+                )
+                assert max_orb_res < 1.0e-5
+                assert scf_gpu.electron_count == pytest.approx(
+                    mixed_sys.electron_count, abs=1.0e-4
+                )
+
+                first_iter = events.index("iter:1")
+                assert events[:first_iter].count("core_density_build") == 1
+                assert events[:first_iter].count("core_radial_transform") == 1
+                assert "core_density_build" not in events[first_iter:]
+                assert "core_radial_transform" not in events[first_iter:]
+                assert "admit" not in events[first_iter:]
+                assert "clear_cache" not in events
+                assert len(xc_devices) >= scf_gpu.iterations
+                assert len(hpsi_devices) >= scf_gpu.iterations
+
+                events.clear()
+                xc_before_forces = len(xc_devices)
+                mx.reset_peak_memory()
+                forces_gpu = periodic_scf_forces(mixed_sys, scf_gpu)
+                force_peak_bytes = mx.get_peak_memory()
+
+                assert force_peak_bytes > 0
+                assert "core_density_build" not in events
+                assert events.count("core_radial_transform") == 1
+                assert "clear_cache" not in events
+                assert len(xc_devices) == xc_before_forces + 1
+                assert all(limit <= strict_cache_limit for limit in xc_cache_limits)
+
+                # Verify restored cache limit after normal exit and after forced failure.
+                restored_after_ok = mx.set_cache_limit(strict_cache_limit)
+                assert restored_after_ok == strict_cache_limit
+
+                def fail_xc(self, density, grid, *args, **kwargs):
+                    raise RuntimeError("injected GPU force XC failure")
+
+                scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", fail_xc)
+                with pytest.raises(RuntimeError, match="injected GPU force XC failure"):
+                    periodic_scf_forces(mixed_sys, scf_gpu)
+                restored_after_err = mx.set_cache_limit(strict_cache_limit)
+                assert restored_after_err == strict_cache_limit
+
+            # 3. Quantitative Metal vs CPU parity and core-removal detectability.
+            assert abs(scf_gpu.total_energy - scf_cpu.total_energy) <= _METAL_ENERGY_TOL_HA
+            assert forces_gpu.nlcc is not None
+            f_cpu = np.asarray(forces_cpu.forces, dtype=np.float64)
+            f_gpu = np.asarray(forces_gpu.forces, dtype=np.float64)
+            fnlcc_cpu = np.asarray(forces_cpu.nlcc, dtype=np.float64)
+            fnlcc_gpu = np.asarray(forces_gpu.nlcc, dtype=np.float64)
+            assert float(np.max(np.abs(f_gpu - f_cpu))) <= _METAL_FORCE_TOL_HA_PER_BOHR
+            assert float(np.max(np.abs(fnlcc_gpu - fnlcc_cpu))) <= _METAL_FORCE_TOL_HA_PER_BOHR
+            assert float(np.max(np.abs(fnlcc_gpu[0]))) > 1.0e-2
+            np.testing.assert_array_equal(fnlcc_gpu[1], np.zeros(3, dtype=np.float64))
+            assert float(np.linalg.norm(np.sum(f_gpu, axis=0))) < _METAL_FORCE_TOL_HA_PER_BOHR
+
+            assert forces_gpu.provenance["nlcc_device"] == "gpu-xc-cpu-core"
+            assert forces_gpu.provenance["nlcc_xc_device"] == "gpu"
+            assert forces_gpu.provenance["nlcc_xc_precision"] == "float32"
+            assert forces_gpu.provenance["nlcc_core_device"] == "cpu"
+            assert forces_gpu.provenance["nlcc_core_precision"] == "float64"
+            assert (
+                forces_gpu.provenance["nlcc_xc_functional"]
+                == ProductionPBEExchangeCorrelation.name
             )
-            scoped.setattr(
-                periodic_upf, "_upf_core_charge_density_grid_impl", spy_density
-            )
-            scoped.setattr(
-                periodic_upf, "_upf_core_charge_radial_transform", spy_radial
-            )
-            scoped.setattr(_admission, "admit", spy_admit)
-            scoped.setattr(mx, "clear_cache", spy_clear_cache)
 
-            mx.reset_peak_memory()
-            scf_gpu = run_periodic_scf(
-                mixed_sys,
-                cutoff_hartree=cutoff,
-                kpoint_mesh=mesh,
-                config=cfg,
-                observer=_IterObserver(detail_events=False),
+            # 4. Zero-core regression vs plain UPF on Metal and energy detectability.
+            plain_scf_gpu = run_periodic_scf(
+                plain_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
             )
-            scf_peak_bytes = mx.get_peak_memory()
-
-            assert scf_gpu.converged and scf_gpu.iterations >= 3
-            assert scf_peak_bytes > 0
-            assert len(scf_gpu.kpoints) == 2
-            assert all(kp.eigen.converged for kp in scf_gpu.kpoints)
-            assert scf_gpu.density_residual < 1.0e-5
-            assert scf_gpu.energy_delta is not None and abs(scf_gpu.energy_delta) < 1.0e-6
-            max_orb_res = max(
-                float(np.max(np.asarray(kp.eigen.residuals))) for kp in scf_gpu.kpoints
+            zero_scf_gpu = run_periodic_scf(
+                zero_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
             )
-            assert max_orb_res < 1.0e-5
-            assert scf_gpu.electron_count == pytest.approx(
-                mixed_sys.electron_count, abs=1.0e-4
+            assert plain_scf_gpu.converged and zero_scf_gpu.converged
+            assert abs(scf_gpu.total_energy - plain_scf_gpu.total_energy) > 0.1
+            assert abs(zero_scf_gpu.total_energy - plain_scf_gpu.total_energy) <= 1.0e-6
+            plain_forces_gpu = periodic_scf_forces(plain_sys, plain_scf_gpu)
+            zero_forces_gpu = periodic_scf_forces(zero_sys, zero_scf_gpu)
+            assert zero_forces_gpu.nlcc is not None
+            np.testing.assert_array_equal(
+                np.asarray(zero_forces_gpu.nlcc), np.zeros((2, 3), dtype=np.float32)
+            )
+            np.testing.assert_allclose(
+                np.asarray(zero_forces_gpu.forces, dtype=np.float64),
+                np.asarray(plain_forces_gpu.forces, dtype=np.float64),
+                atol=1.0e-5,
+                rtol=0.0,
             )
 
-            first_iter = events.index("iter:1")
-            assert events[:first_iter].count("core_density_build") == 1
-            assert events[:first_iter].count("core_radial_transform") == 1
-            assert "core_density_build" not in events[first_iter:]
-            assert "core_radial_transform" not in events[first_iter:]
-            assert "admit" not in events[first_iter:]
-            assert "clear_cache" not in events
-            assert len(xc_devices) >= scf_gpu.iterations
-            assert len(hpsi_devices) >= scf_gpu.iterations
-
-            events.clear()
-            xc_before_forces = len(xc_devices)
-            mx.reset_peak_memory()
-            forces_gpu = periodic_scf_forces(mixed_sys, scf_gpu)
-            force_peak_bytes = mx.get_peak_memory()
-
-            assert force_peak_bytes > 0
-            assert "core_density_build" not in events
-            assert events.count("core_radial_transform") == 1
-            assert "clear_cache" not in events
-            assert len(xc_devices) == xc_before_forces + 1
-            assert all(limit <= strict_cache_limit for limit in xc_cache_limits)
-
-            # Verify restored cache limit after normal exit and after forced failure.
-            restored_after_ok = mx.set_cache_limit(strict_cache_limit)
-            assert restored_after_ok == strict_cache_limit
-
-            def fail_xc(self, density, grid, *args, **kwargs):
-                raise RuntimeError("injected GPU force XC failure")
-
-            scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", fail_xc)
-            with pytest.raises(RuntimeError, match="injected GPU force XC failure"):
-                periodic_scf_forces(mixed_sys, scf_gpu)
-            restored_after_err = mx.set_cache_limit(strict_cache_limit)
-            assert restored_after_err == strict_cache_limit
-
-        # 3. Quantitative Metal vs CPU parity and core-removal detectability.
-        assert abs(scf_gpu.total_energy - scf_cpu.total_energy) <= _METAL_ENERGY_TOL_HA
-        assert forces_gpu.nlcc is not None
-        f_cpu = np.asarray(forces_cpu.forces, dtype=np.float64)
-        f_gpu = np.asarray(forces_gpu.forces, dtype=np.float64)
-        fnlcc_cpu = np.asarray(forces_cpu.nlcc, dtype=np.float64)
-        fnlcc_gpu = np.asarray(forces_gpu.nlcc, dtype=np.float64)
-        assert float(np.max(np.abs(f_gpu - f_cpu))) <= _METAL_FORCE_TOL_HA_PER_BOHR
-        assert float(np.max(np.abs(fnlcc_gpu - fnlcc_cpu))) <= _METAL_FORCE_TOL_HA_PER_BOHR
-        assert float(np.max(np.abs(fnlcc_gpu[0]))) > 1.0e-2
-        np.testing.assert_array_equal(fnlcc_gpu[1], np.zeros(3, dtype=np.float64))
-        assert float(np.linalg.norm(np.sum(f_gpu, axis=0))) < _METAL_FORCE_TOL_HA_PER_BOHR
-
-        assert forces_gpu.provenance["nlcc_device"] == "gpu-xc-cpu-core"
-        assert forces_gpu.provenance["nlcc_xc_device"] == "gpu"
-        assert forces_gpu.provenance["nlcc_xc_precision"] == "float32"
-        assert forces_gpu.provenance["nlcc_core_device"] == "cpu"
-        assert forces_gpu.provenance["nlcc_core_precision"] == "float64"
-        assert (
-            forces_gpu.provenance["nlcc_xc_functional"]
-            == ProductionPBEExchangeCorrelation.name
-        )
-
-        # 4. Zero-core regression vs plain UPF on Metal and energy detectability.
-        plain_scf_gpu = run_periodic_scf(
-            plain_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
-        )
-        zero_scf_gpu = run_periodic_scf(
-            zero_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
-        )
-        assert plain_scf_gpu.converged and zero_scf_gpu.converged
-        assert abs(scf_gpu.total_energy - plain_scf_gpu.total_energy) > 0.1
-        assert abs(zero_scf_gpu.total_energy - plain_scf_gpu.total_energy) <= 1.0e-6
-        plain_forces_gpu = periodic_scf_forces(plain_sys, plain_scf_gpu)
-        zero_forces_gpu = periodic_scf_forces(zero_sys, zero_scf_gpu)
-        assert zero_forces_gpu.nlcc is not None
-        np.testing.assert_array_equal(
-            np.asarray(zero_forces_gpu.nlcc), np.zeros((2, 3), dtype=np.float32)
-        )
-        np.testing.assert_allclose(
-            np.asarray(zero_forces_gpu.forces, dtype=np.float64),
-            np.asarray(plain_forces_gpu.forces, dtype=np.float64),
-            atol=1.0e-5,
-            rtol=0.0,
-        )
-
-        # 5. Unverified optimization/checkpoint routes and compensated Hpsi stay closed on Metal.
-        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-            optimize_periodic_geometry(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
-        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-            optimize_periodic_cell(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
-        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-            periodic_scf_calculation_contract(
-                mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh
-            )
-        with pytest.raises(ValueError, match="standard Hpsi precision"):
-            run_periodic_scf(
-                mixed_sys,
-                cutoff_hartree=cutoff,
-                kpoint_mesh=mesh,
-                config=PeriodicSCFConfig(hpsi_precision="compensated"),
-            )
-    finally:
-        if previous_cache_limit is not None:
+            # 5. Unverified optimization, checkpoint, and compensated Hpsi routes stay closed.
+            with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+                optimize_periodic_geometry(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
+            with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+                optimize_periodic_cell(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
+            with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+                periodic_scf_calculation_contract(
+                    mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh
+                )
+            with pytest.raises(ValueError, match="standard Hpsi precision"):
+                run_periodic_scf(
+                    mixed_sys,
+                    cutoff_hartree=cutoff,
+                    kpoint_mesh=mesh,
+                    config=PeriodicSCFConfig(hpsi_precision="compensated"),
+                )
+        finally:
             mx.set_cache_limit(previous_cache_limit)
-        mx.set_default_device(previous_device)
 
 
 @pytest.mark.gpu
@@ -1723,9 +1715,6 @@ def test_nlcc_metal_mixed_bands_parity_against_cpu(
     tmp_path: Path, monkeypatch
 ):
     """Verify fixed-density mixed NLCC bands on Metal match CPU at the same density."""
-
-    if not mx.metal.is_available():
-        pytest.skip("Metal backend unavailable")
 
     base_sys, p_nlcc = _asymmetric_triclinic_case(
         tmp_path, nlcc_amplitude=0.25, name="metal_band_nlcc.upf"
@@ -1768,229 +1757,225 @@ def test_nlcc_metal_mixed_bands_parity_against_cpu(
         max_subspace_size=32,
     )
 
-    previous_device = mx.default_device()
-    strict_cache_limit = 32 * 1024 * 1024
-    previous_cache_limit: int | None = None
-    try:
-        # 1. Converge one Gamma ground state on Metal and reuse it across band checks.
-        mx.set_default_device(mx.gpu)
+    # 1. Converge one Gamma ground state on Metal and reuse it across band checks.
+    with metal_device(monkeypatch):
         scf_gpu = run_periodic_scf(
             mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh, config=cfg
         )
         assert scf_gpu.converged and scf_gpu.kpoints[0].eigen.converged
 
-        # 2. Same-density CPU band reference (occupied + empty states, guard bands).
-        mx.set_default_device(mx.cpu)
-        bands_cpu = run_periodic_band_structure(
-            mixed_sys,
-            scf_gpu,
-            band_path,
-            n_bands=5,
-            guard_bands=2,
-            config=band_cfg,
-        )
-        assert all(pt.eigen.converged for pt in bands_cpu.points)
+    # 2. Same-density CPU band reference (occupied + empty states, guard bands).
+    bands_cpu = run_periodic_band_structure(
+        mixed_sys,
+        scf_gpu,
+        band_path,
+        n_bands=5,
+        guard_bands=2,
+        config=band_cfg,
+    )
+    assert all(pt.eigen.converged for pt in bands_cpu.points)
 
-        # 3. Serialized real Metal bands from SCF result and from pinned frozen density.
-        mx.set_default_device(mx.gpu)
+    # 3. Serialized real Metal bands from SCF result and from pinned frozen density.
+    strict_cache_limit = 32 * 1024 * 1024
+    with metal_device(monkeypatch):
         previous_cache_limit = mx.set_cache_limit(strict_cache_limit)
+        try:
+            events: list[str] = []
+            reused_sources: list[tuple[int, int]] = []
+            xc_devices: list[mx.DeviceType] = []
+            hpsi_devices: list[mx.DeviceType] = []
+            orig_xc_eval = ProductionPBEExchangeCorrelation.evaluate
+            orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
+            orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
+            orig_radial = periodic_upf._upf_core_charge_radial_transform
+            orig_admit = _admission.admit
+            orig_clear_cache = mx.clear_cache
 
-        events: list[str] = []
-        reused_sources: list[tuple[int, int]] = []
-        xc_devices: list[mx.DeviceType] = []
-        hpsi_devices: list[mx.DeviceType] = []
-        orig_xc_eval = ProductionPBEExchangeCorrelation.evaluate
-        orig_hpsi = PeriodicKohnShamOperator._apply_compact_batch
-        orig_density_impl = periodic_upf._upf_core_charge_density_grid_impl
-        orig_radial = periodic_upf._upf_core_charge_radial_transform
-        orig_admit = _admission.admit
-        orig_clear_cache = mx.clear_cache
+            def spy_xc(self, density, grid, *args, **kwargs):
+                active_dev = mx.default_device().type
+                stream_dev = mx.default_stream(mx.default_device()).device.type
+                assert active_dev == mx.DeviceType.gpu
+                assert stream_dev == mx.DeviceType.gpu
+                xc_devices.append(active_dev)
+                current_cache = mx.set_cache_limit(strict_cache_limit)
+                mx.set_cache_limit(current_cache)
+                assert current_cache <= strict_cache_limit
+                return orig_xc_eval(self, density, grid, *args, **kwargs)
 
-        def spy_xc(self, density, grid, *args, **kwargs):
-            active_dev = mx.default_device().type
-            stream_dev = mx.default_stream(mx.default_device()).device.type
-            assert active_dev == mx.DeviceType.gpu
-            assert stream_dev == mx.DeviceType.gpu
-            xc_devices.append(active_dev)
-            current_cache = mx.set_cache_limit(strict_cache_limit)
-            mx.set_cache_limit(current_cache)
-            assert current_cache <= strict_cache_limit
-            return orig_xc_eval(self, density, grid, *args, **kwargs)
+            def spy_hpsi(*args, **kwargs):
+                active_dev = mx.default_device().type
+                stream_dev = mx.default_stream(mx.default_device()).device.type
+                assert active_dev == mx.DeviceType.gpu
+                assert stream_dev == mx.DeviceType.gpu
+                hpsi_devices.append(active_dev)
+                return orig_hpsi(*args, **kwargs)
 
-        def spy_hpsi(*args, **kwargs):
-            active_dev = mx.default_device().type
-            stream_dev = mx.default_stream(mx.default_device()).device.type
-            assert active_dev == mx.DeviceType.gpu
-            assert stream_dev == mx.DeviceType.gpu
-            hpsi_devices.append(active_dev)
-            return orig_hpsi(*args, **kwargs)
+            def spy_density(*args, **kwargs):
+                events.append("core_density_build")
+                return orig_density_impl(*args, **kwargs)
 
-        def spy_density(*args, **kwargs):
-            events.append("core_density_build")
-            return orig_density_impl(*args, **kwargs)
+            def spy_radial(*args, **kwargs):
+                events.append("core_radial_transform")
+                return orig_radial(*args, **kwargs)
 
-        def spy_radial(*args, **kwargs):
-            events.append("core_radial_transform")
-            return orig_radial(*args, **kwargs)
+            def spy_admit(*args, **kwargs):
+                events.append("admit")
+                return orig_admit(*args, **kwargs)
 
-        def spy_admit(*args, **kwargs):
-            events.append("admit")
-            return orig_admit(*args, **kwargs)
+            def spy_clear_cache():
+                events.append("clear_cache")
+                return orig_clear_cache()
 
-        def spy_clear_cache():
-            events.append("clear_cache")
-            return orig_clear_cache()
+            def forbid_scf(*args, **kwargs):
+                pytest.fail("run_periodic_band_structure must not trigger SCF")
 
-        def forbid_scf(*args, **kwargs):
-            pytest.fail("run_periodic_band_structure must not trigger SCF")
-
-        class _BandObserver(RuntimeObserver):
-            def emit(self, event: str, **fields):
-                if (
-                    event == "band_kpoint"
-                    and fields.get("status") == "completed"
-                    and "reused_from_point_index" in fields
-                ):
-                    reused_sources.append(
-                        (
-                            int(fields["point_index"]),
-                            int(fields["reused_from_point_index"]),
+            class _BandObserver(RuntimeObserver):
+                def emit(self, event: str, **fields):
+                    if (
+                        event == "band_kpoint"
+                        and fields.get("status") == "completed"
+                        and "reused_from_point_index" in fields
+                    ):
+                        reused_sources.append(
+                            (
+                                int(fields["point_index"]),
+                                int(fields["reused_from_point_index"]),
+                            )
                         )
-                    )
-                return super().emit(event, **fields)
+                    return super().emit(event, **fields)
 
-        with monkeypatch.context() as scoped:
-            scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
-            scoped.setattr(
-                PeriodicKohnShamOperator,
-                "_apply_compact_batch",
-                staticmethod(spy_hpsi),
-            )
-            scoped.setattr(
-                periodic_upf, "_upf_core_charge_density_grid_impl", spy_density
-            )
-            scoped.setattr(
-                periodic_upf, "_upf_core_charge_radial_transform", spy_radial
-            )
-            scoped.setattr(_admission, "admit", spy_admit)
-            scoped.setattr(mx, "clear_cache", spy_clear_cache)
-            scoped.setattr(
-                "mlx_atomistic.dft.periodic_scf.run_periodic_scf", forbid_scf
-            )
-            scoped.setattr(
-                "mlx_atomistic.dft._periodic_scf_engine._run_periodic_scf_controlled",
-                forbid_scf,
-            )
+            with monkeypatch.context() as scoped:
+                scoped.setattr(ProductionPBEExchangeCorrelation, "evaluate", spy_xc)
+                scoped.setattr(
+                    PeriodicKohnShamOperator,
+                    "_apply_compact_batch",
+                    staticmethod(spy_hpsi),
+                )
+                scoped.setattr(
+                    periodic_upf, "_upf_core_charge_density_grid_impl", spy_density
+                )
+                scoped.setattr(
+                    periodic_upf, "_upf_core_charge_radial_transform", spy_radial
+                )
+                scoped.setattr(_admission, "admit", spy_admit)
+                scoped.setattr(mx, "clear_cache", spy_clear_cache)
+                scoped.setattr(
+                    "mlx_atomistic.dft.periodic_scf.run_periodic_scf", forbid_scf
+                )
+                scoped.setattr(
+                    "mlx_atomistic.dft._periodic_scf_engine._run_periodic_scf_controlled",
+                    forbid_scf,
+                )
 
-            mx.reset_peak_memory()
-            bands_gpu = run_periodic_band_structure(
-                mixed_sys,
-                scf_gpu,
-                band_path,
-                n_bands=5,
-                guard_bands=2,
-                config=band_cfg,
-                observer=_BandObserver(detail_events=False),
-            )
-            band_peak_bytes = mx.get_peak_memory()
+                mx.reset_peak_memory()
+                bands_gpu = run_periodic_band_structure(
+                    mixed_sys,
+                    scf_gpu,
+                    band_path,
+                    n_bands=5,
+                    guard_bands=2,
+                    config=band_cfg,
+                    observer=_BandObserver(detail_events=False),
+                )
+                band_peak_bytes = mx.get_peak_memory()
 
-            assert band_peak_bytes > 0
-            assert len(xc_devices) == 1
-            assert len(hpsi_devices) >= 2
-            assert "core_density_build" not in events
-            assert "core_radial_transform" not in events
-            assert events.count("admit") == 1
-            assert "clear_cache" not in events
-            assert reused_sources == [(2, 0)]
+                assert band_peak_bytes > 0
+                assert len(xc_devices) == 1
+                assert len(hpsi_devices) >= 2
+                assert "core_density_build" not in events
+                assert "core_radial_transform" not in events
+                assert events.count("admit") == 1
+                assert "clear_cache" not in events
+                assert reused_sources == [(2, 0)]
 
-            # Pinned PeriodicFrozenDensity builds core once after admission, reuses density.
-            events.clear()
-            xc_devices.clear()
-            hpsi_devices.clear()
-            pinned = PeriodicFrozenDensity(
+                # Pinned PeriodicFrozenDensity builds core once after admission, reuses density.
+                events.clear()
+                xc_devices.clear()
+                hpsi_devices.clear()
+                pinned = PeriodicFrozenDensity(
+                    density=scf_gpu.density,
+                    cutoff_hartree=cutoff,
+                    electron_count=scf_gpu.electron_count,
+                    system_fingerprint=mixed_sys.fingerprint,
+                )
+                assert pinned.density is not scf_gpu.density
+                bands_pinned_gpu = run_periodic_band_structure(
+                    mixed_sys,
+                    pinned,
+                    band_path,
+                    n_bands=5,
+                    guard_bands=2,
+                    config=band_cfg,
+                )
+                assert events.count("core_density_build") == 1
+                assert events.count("core_radial_transform") == 1
+                assert events.count("admit") == 1
+                assert len(xc_devices) == 1
+                assert len(hpsi_devices) >= 2
+                assert "clear_cache" not in events
+
+                restored_cache = mx.set_cache_limit(strict_cache_limit)
+                assert restored_cache == strict_cache_limit
+
+            # 4. Spectral parity (occupied + empty, single reference energy across k points).
+            eig_cpu = np.asarray(bands_cpu.eigenvalues, dtype=np.float64)
+            eig_gpu = np.asarray(bands_gpu.eigenvalues, dtype=np.float64)
+            eig_pinned = np.asarray(bands_pinned_gpu.eigenvalues, dtype=np.float64)
+            assert eig_gpu.shape == (3, 5)
+            assert bands_gpu.occupied_band_count == 2
+            assert bands_gpu.guard_band_count == 2
+            assert bands_gpu.to_dict()["self_consistency_iterations"] == 0
+            assert all(pt.eigen.converged for pt in bands_gpu.points)
+            assert all(pt.eigen.converged for pt in bands_pinned_gpu.points)
+            assert np.all(np.diff(eig_gpu, axis=1) >= -1.0e-7)
+            np.testing.assert_array_equal(eig_gpu[2], eig_gpu[0])
+            assert float(np.max(np.abs(eig_gpu - eig_cpu))) <= _METAL_ENERGY_TOL_HA
+            assert float(np.max(np.abs(eig_pinned - eig_gpu))) <= 2.0e-5
+            scf_occ = np.asarray(scf_gpu.kpoints[0].eigen.eigenvalues, dtype=np.float64)
+            assert float(np.max(np.abs(eig_gpu[0, :2] - scf_occ))) <= 2.0e-5
+
+            # Removing the core at the same density shifts the spectrum detectably.
+            plain_frozen = PeriodicFrozenDensity(
                 density=scf_gpu.density,
                 cutoff_hartree=cutoff,
                 electron_count=scf_gpu.electron_count,
-                system_fingerprint=mixed_sys.fingerprint,
+                system_fingerprint=plain_sys.fingerprint,
             )
-            assert pinned.density is not scf_gpu.density
-            bands_pinned_gpu = run_periodic_band_structure(
-                mixed_sys,
-                pinned,
-                band_path,
-                n_bands=5,
-                guard_bands=2,
-                config=band_cfg,
+            bands_plain_gpu = run_periodic_band_structure(
+                plain_sys, plain_frozen, band_path, n_bands=5, guard_bands=2, config=band_cfg
             )
-            assert events.count("core_density_build") == 1
-            assert events.count("core_radial_transform") == 1
-            assert events.count("admit") == 1
-            assert len(xc_devices) == 1
-            assert len(hpsi_devices) >= 2
-            assert "clear_cache" not in events
+            assert float(
+                np.max(
+                    np.abs(eig_gpu - np.asarray(bands_plain_gpu.eigenvalues, dtype=np.float64))
+                )
+            ) > 5.0e-2
 
-            restored_cache = mx.set_cache_limit(strict_cache_limit)
-            assert restored_cache == strict_cache_limit
-
-        # 4. Spectral parity (occupied + empty, single reference energy across k points).
-        eig_cpu = np.asarray(bands_cpu.eigenvalues, dtype=np.float64)
-        eig_gpu = np.asarray(bands_gpu.eigenvalues, dtype=np.float64)
-        eig_pinned = np.asarray(bands_pinned_gpu.eigenvalues, dtype=np.float64)
-        assert eig_gpu.shape == (3, 5)
-        assert bands_gpu.occupied_band_count == 2
-        assert bands_gpu.guard_band_count == 2
-        assert bands_gpu.to_dict()["self_consistency_iterations"] == 0
-        assert all(pt.eigen.converged for pt in bands_gpu.points)
-        assert all(pt.eigen.converged for pt in bands_pinned_gpu.points)
-        assert np.all(np.diff(eig_gpu, axis=1) >= -1.0e-7)
-        np.testing.assert_array_equal(eig_gpu[2], eig_gpu[0])
-        assert float(np.max(np.abs(eig_gpu - eig_cpu))) <= _METAL_ENERGY_TOL_HA
-        assert float(np.max(np.abs(eig_pinned - eig_gpu))) <= 2.0e-5
-        scf_occ = np.asarray(scf_gpu.kpoints[0].eigen.eigenvalues, dtype=np.float64)
-        assert float(np.max(np.abs(eig_gpu[0, :2] - scf_occ))) <= 2.0e-5
-
-        # Removing the core at the same density shifts the spectrum detectably.
-        plain_frozen = PeriodicFrozenDensity(
-            density=scf_gpu.density,
-            cutoff_hartree=cutoff,
-            electron_count=scf_gpu.electron_count,
-            system_fingerprint=plain_sys.fingerprint,
-        )
-        bands_plain_gpu = run_periodic_band_structure(
-            plain_sys, plain_frozen, band_path, n_bands=5, guard_bands=2, config=band_cfg
-        )
-        assert float(
-            np.max(np.abs(eig_gpu - np.asarray(bands_plain_gpu.eigenvalues, dtype=np.float64)))
-        ) > 5.0e-2
-
-        # 5. Pinned identity, changed-core, and CPU-only stress guards remain enforced.
-        unpinned = PeriodicFrozenDensity(
-            density=scf_gpu.density,
-            cutoff_hartree=cutoff,
-            electron_count=scf_gpu.electron_count,
-            system_fingerprint=None,
-        )
-        with pytest.raises(ValueError, match="exact system_fingerprint"):
-            run_periodic_band_structure(mixed_sys, unpinned, band_path, n_bands=5)
-        with pytest.raises(ValueError, match="must match the periodic system"):
-            run_periodic_band_structure(changed_sys, scf_gpu, band_path, n_bands=5)
-        with pytest.raises(ValueError, match="must match the periodic system"):
-            run_periodic_band_structure(changed_sys, pinned, band_path, n_bands=5)
-        with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
-            run_periodic_band_structure(
-                mixed_sys,
-                replace(scf_gpu, _xc_functional_name=None),
-                band_path,
-                n_bands=5,
+            # 5. Pinned identity, changed-core, and CPU-only stress guards remain enforced.
+            unpinned = PeriodicFrozenDensity(
+                density=scf_gpu.density,
+                cutoff_hartree=cutoff,
+                electron_count=scf_gpu.electron_count,
+                system_fingerprint=None,
             )
-        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-            optimize_periodic_geometry(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
-        with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
-            optimize_periodic_cell(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
-    finally:
-        if previous_cache_limit is not None:
+            with pytest.raises(ValueError, match="exact system_fingerprint"):
+                run_periodic_band_structure(mixed_sys, unpinned, band_path, n_bands=5)
+            with pytest.raises(ValueError, match="must match the periodic system"):
+                run_periodic_band_structure(changed_sys, scf_gpu, band_path, n_bands=5)
+            with pytest.raises(ValueError, match="must match the periodic system"):
+                run_periodic_band_structure(changed_sys, pinned, band_path, n_bands=5)
+            with pytest.raises(ValueError, match="ProductionPBEExchangeCorrelation only"):
+                run_periodic_band_structure(
+                    mixed_sys,
+                    replace(scf_gpu, _xc_functional_name=None),
+                    band_path,
+                    n_bands=5,
+                )
+            with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+                optimize_periodic_geometry(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
+            with pytest.raises(ValueError, match="executable scalar norm-conserving UPF"):
+                optimize_periodic_cell(mixed_sys, cutoff_hartree=cutoff, kpoint_mesh=mesh)
+        finally:
             mx.set_cache_limit(previous_cache_limit)
-        mx.set_default_device(previous_device)
 
 
 @pytest.mark.gpu
