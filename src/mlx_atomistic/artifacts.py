@@ -33,6 +33,7 @@ from mlx_atomistic.forcefields import (
     HarmonicAnglePotential,
     HarmonicBondPotential,
     NonbondedPotential,
+    PairRestrictedNonbondedPotential,
     PeriodicDihedralPotential,
     PMEConfig,
     RBDihedralPotential,
@@ -260,79 +261,6 @@ class _ArtifactPositionalRestraintPotential:
         energy = self.potential_energy(positions, cell)
         forces = -self.k * self.mask[:, None] * self._displacement(positions, cell)
         return energy, forces
-
-
-@dataclass(frozen=True)
-class _ArtifactPairRestrictedNonbondedPotential:
-    """Import-safe fallback for explicit-pair nonbonded evaluation."""
-
-    potential: NonbondedPotential
-    pairs: object
-    name: str = "pair_restricted_nonbonded"
-
-    def __post_init__(self) -> None:
-        pairs = np.asarray(self.pairs, dtype=np.int32)
-        if pairs.size == 0:
-            pairs = np.empty((0, 2), dtype=np.int32)
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            msg = "pairs must have shape (n, 2)"
-            raise ValueError(msg)
-        object.__setattr__(self, "pairs", mx.array(pairs, dtype=mx.int32))
-
-    def _all_pairs_forecast_bytes(
-        self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
-    ) -> int:
-        del pairs_provided
-        if n_atoms < 1:
-            return 0
-        from mlx_atomistic.forcefields import _listed_pair_workspace
-
-        base = self.potential
-        while hasattr(base, "potential") and not hasattr(base, "exception_pairs"):
-            base = base.potential
-        count = int(self.pairs.shape[0]) + int(base.exception_pairs.shape[0])
-        overrides = int(base.nbfix_pairs.shape[0]) + int(base.nbfix_type_pairs.shape[0])
-        estimate = sum(_listed_pair_workspace(count, cell, overrides))
-        budget = base.memory_budget_bytes
-        if budget is not None and estimate > budget:
-            msg = (
-                f"pair-restricted nonbonded evaluation of {count} listed pairs exceeds "
-                f"memory budget: estimated_bytes={estimate}, memory_budget_bytes={budget}. "
-                "Reduce the pair list or raise memory_budget_bytes."
-            )
-            raise MemoryError(msg)
-        return estimate
-
-    def component_energies(
-        self,
-        positions: mx.array,
-        cell: Cell | None = None,
-        pairs: mx.array | None = None,
-    ) -> dict[str, mx.array]:
-        del pairs
-        return self.potential.component_energies(positions, cell=cell, pairs=self.pairs)
-
-    def energy_forces(
-        self,
-        positions: mx.array,
-        cell: Cell | None = None,
-        pairs: mx.array | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        del pairs
-        return self.potential.energy_forces(positions, cell=cell, pairs=self.pairs)
-
-    def energy_forces_with_components(
-        self,
-        positions: mx.array,
-        cell: Cell | None = None,
-        pairs: mx.array | None = None,
-    ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
-        del pairs
-        return self.potential.energy_forces_with_components(
-            positions,
-            cell=cell,
-            pairs=self.pairs,
-        )
 
 
 @dataclass(frozen=True)
@@ -799,16 +727,6 @@ def _positional_restraint_potential_cls():
         forcefields,
         "PositionalRestraintPotential",
         _ArtifactPositionalRestraintPotential,
-    )
-
-
-def _pair_restricted_nonbonded_potential_cls():
-    from mlx_atomistic import forcefields
-
-    return getattr(
-        forcefields,
-        "PairRestrictedNonbondedPotential",
-        _ArtifactPairRestrictedNonbondedPotential,
     )
 
 
@@ -2371,9 +2289,8 @@ def build_mlx_system_from_artifact(
                 switch_distance=float(switch_distance),
             )
         )
-    elif _metadata_terms(artifact.metadata) & {"pair_restricted_lj_coulomb"}:
-        pair_restricted_nonbonded = _pair_restricted_nonbonded_potential_cls()
-        terms.append(pair_restricted_nonbonded(nonbonded, nonbonded_pairs))
+    elif uses_pair_restricted:
+        terms.append(PairRestrictedNonbondedPotential(nonbonded, nonbonded_pairs))
     else:
         terms.append(nonbonded)
 

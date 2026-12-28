@@ -1874,3 +1874,17 @@ def test_positional_restraint_uses_the_nearest_image_of_its_reference(matrix):
         energy, forces = term.energy_forces(positions)
         np.testing.assert_array_equal(forces, -7.0 * direct)
         np.testing.assert_array_equal(energy, 0.5 * 7.0 * mx.sum(mx.sum(direct * direct, axis=-1)))
+
+
+@pytest.mark.parametrize("backend", ["mlx_dense", "mlx_tiled"])
+def test_restricted_pair_list_takes_precedence_over_dense_backend(backend):
+    term = NonbondedPotential(
+        [1., 1., 1.], [0.2, 0.2, 0.2], [1., -1., -1.],
+        coulomb_constant=1.0, backend=backend, cutoff=None, lj_shift=False,
+    )
+    pos = mx.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    restricted = PairRestrictedNonbondedPotential(term, [(0, 1)])
+    energy, forces = restricted.energy_forces(pos)
+    assert float(energy) == pytest.approx(-1.0)
+    np.testing.assert_array_equal(forces[2], np.zeros(3))
+    assert float(restricted.component_energies(pos)["coulomb"]) == pytest.approx(-1.0)

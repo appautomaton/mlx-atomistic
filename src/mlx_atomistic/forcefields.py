@@ -1789,6 +1789,10 @@ class NonbondedPotential:
     def _pair_backend(self, n_atoms: int, *, pairs_provided: bool) -> NonbondedBackend:
         """Return the route cutoff electrostatics takes, after feature overrides."""
 
+        # An explicit subset defines which interactions exist. A dense
+        # backend preference must never add interactions outside that set.
+        if pairs_provided:
+            return "mlx_pairs"
         backend = choose_nonbonded_backend(
             requested=self.backend,
             n_atoms=n_atoms,
@@ -2460,11 +2464,17 @@ class NonbondedPotential:
                 + lambda_coulomb * coulomb_alpha * (1.0 - lambda_coulomb) / (rc_soft2 * rc_soft)
             )
 
-        lj_pair_energy = mx.where(pair_mask, lj_pair_energy * lj_scales, 0.0)
-        coulomb_pair_energy = mx.where(pair_mask, coulomb_pair_energy * coulomb_scales, 0.0)
-        dlj_dlambda = mx.where(pair_mask, dlj_dlambda * lj_scales, 0.0)
-        dcoulomb_dlambda = mx.where(pair_mask, dcoulomb_dlambda * coulomb_scales, 0.0)
-        scalar = mx.where(pair_mask, lj_scalar * lj_scales + coulomb_scalar * coulomb_scales, 0.0)
+        # The fully coupled component retains its usual zero-distance
+        # exclusion even when the other interaction is still softened.
+        lj_mask = pair_mask if lambda_lj < 1.0 else pair_mask & (r2 > 0.0)
+        coulomb_mask = pair_mask if lambda_coulomb < 1.0 else pair_mask & (r2 > 0.0)
+        lj_pair_energy = mx.where(lj_mask, lj_pair_energy * lj_scales, 0.0)
+        coulomb_pair_energy = mx.where(coulomb_mask, coulomb_pair_energy * coulomb_scales, 0.0)
+        dlj_dlambda = mx.where(lj_mask, dlj_dlambda * lj_scales, 0.0)
+        dcoulomb_dlambda = mx.where(coulomb_mask, dcoulomb_dlambda * coulomb_scales, 0.0)
+        scalar = mx.where(lj_mask, lj_scalar * lj_scales, 0.0) + mx.where(
+            coulomb_mask, coulomb_scalar * coulomb_scales, 0.0
+        )
         return lj_pair_energy, coulomb_pair_energy, scalar, dlj_dlambda, dcoulomb_dlambda
 
     def _neighbor_blocks_to_pairs(self, blocks: NeighborBlocks) -> mx.array:
@@ -5788,15 +5798,11 @@ class PairRestrictedNonbondedPotential:
         )
         raise ValueError(msg)
 
-    def _base_nonbonded(self) -> NonbondedPotential:
-        base = self.potential
-        while hasattr(base, "potential") and not hasattr(base, "exception_pairs"):
-            base = base.potential
-        return base
-
     def _listed_workspace_bytes(self, cell: Cell | None) -> int:
         self._validate_scope_is_pair_restricted()
-        base = self._base_nonbonded()
+        base = self.potential
+        if isinstance(base, SoftCoreNonbondedPotential):
+            base = base.potential
         count = int(self.pairs.shape[0]) + int(base.exception_pairs.shape[0])
         overrides = int(base.nbfix_pairs.shape[0]) + int(base.nbfix_type_pairs.shape[0])
         estimate = sum(_listed_pair_workspace(count, cell, overrides))

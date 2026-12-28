@@ -726,3 +726,37 @@ def test_energy_forces_dlambda_metal_parity_eager_compiled_and_vmapped(
                 np.testing.assert_allclose(
                     np.asarray(vd[key]), cpu_ref[2][key], atol=2e-5, rtol=2e-5, err_msg=label
                 )
+
+
+@pytest.mark.parametrize("exception", [False, True])
+@pytest.mark.parametrize("softened", ["lj", "electrostatics"])
+def test_overlap_masks_only_the_hard_component_during_staged_decoupling(exception, softened):
+    kwargs = {}
+    if exception:
+        kwargs.update(
+            exception_pairs=[(0, 1)],
+            exception_sigma=[1.0],
+            exception_epsilon=[0.2],
+            exception_charge_products=[-1.0],
+        )
+    term = NonbondedPotential(
+        [1., 1.], [0.2, 0.2], [1., -1.],
+        cutoff=None, lj_shift=False, coulomb_constant=1.0,
+        lambda_lj=0.5 if softened == "lj" else 1.0,
+        lambda_electrostatics=0.5 if softened == "electrostatics" else 1.0,
+        **kwargs,
+    )
+    positions = mx.zeros((2, 3))
+    # At lambda=0.5 the two soft denominators are both 0.5*(1-0.5)^2.
+    # The hard component uses the same zero-distance mask as at (1, 1).
+    expected_lj = 0.4 * (8**2 - 8) if softened == "lj" else 0.0
+    expected_coul = -0.5 / np.sqrt(0.125) if softened == "electrostatics" else 0.0
+    energy, forces, d = term.energy_forces_dlambda(positions)
+    np.testing.assert_allclose(energy, expected_lj + expected_coul, rtol=1e-6)
+    np.testing.assert_array_equal(forces, np.zeros((2, 3)))
+    np.testing.assert_allclose(d["lambda_lj"], 236.8 if softened == "lj" else 0, rtol=1e-6)
+    np.testing.assert_allclose(
+        d["lambda_electrostatics"],
+        -2.0 / np.sqrt(0.125) if softened == "electrostatics" else 0,
+        rtol=1e-6,
+    )
