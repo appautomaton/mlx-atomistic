@@ -85,6 +85,8 @@ def test_darwin_pressure_and_conservative_available(monkeypatch, pressure, expec
             b"hw.memsize": 1 << 30,
             b"kern.memorystatus_vm_pressure_level": pressure,
             b"vm.page_booter_count": 3,
+            b"vm.page_free_count": 4,
+            b"vm.page_speculative_count": 4,
         }[name]
 
     monkeypatch.setattr(host, "_sysctl_int", sysctl_int)
@@ -106,6 +108,30 @@ def test_darwin_vm_statistics_rev1_layout():
     # The Mach interface uses a count of 32-bit integers, including the 64-bit fields.
     assert ctypes.sizeof(host._VMStatistics64Rev1) == 38 * 4
     assert host._VMStatistics64Rev1.swapouts.offset == 120
+
+
+@pytest.mark.parametrize(("direct", "expected"), [(3, 5), (12, 8), (None, 8)])
+def test_admission_cross_checks_cached_mach_counts(monkeypatch, direct, expected):
+    stats = host._VMStatistics64Rev1(free_count=8, speculative_count=2, external_page_count=1)
+
+    def sysctl_int(name, value):
+        if name == b"hw.memsize":
+            return 1 << 30
+        if name == b"kern.memorystatus_vm_pressure_level":
+            return 1
+        if name == b"vm.page_speculative_count":
+            return 2
+        if name == b"vm.page_free_count" and direct is not None:
+            return direct
+        raise OSError("no optional counter")
+
+    monkeypatch.setattr(host, "_sysctl_int", sysctl_int)
+    monkeypatch.setattr(host, "_darwin_vm_stats", lambda: stats)
+    sample = host._darwin_host_memory()
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert sample.available == expected * page
+    assert sample.breakdown()["free_including_speculative"] == 8 * page
+    assert sample.breakdown()["file_backed_excluding_speculative"] == 0
 
 
 def test_darwin_snapshot_reconciles_real_pages_without_summing_overlaps(monkeypatch):

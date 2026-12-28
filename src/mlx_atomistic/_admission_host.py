@@ -36,10 +36,8 @@ class HostMemory(NamedTuple):
         # Speculative file pages are already in free_count. Internal pages
         # include reusable allocations. Neither category should be added twice.
         parts = {
-            "free_including_speculative": self.available,
-            "file_backed_excluding_speculative": (
-                stats.external_page_count - stats.speculative_count
-            ) * page_size,
+            "free_including_speculative": stats.free_count * page_size,
+            "file_backed_excluding_speculative": stats.non_speculative_files * page_size,
             "anonymous_including_reusable": stats.internal_page_count * page_size,
             "wired": stats.wire_count * page_size,
             "compressor": stats.compressor_page_count * page_size,
@@ -77,6 +75,11 @@ class _VMStatistics64Rev1(ctypes.Structure):
         ("internal_page_count", ctypes.c_uint32),
         ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
     ]
+
+    @property
+    def non_speculative_files(self) -> int:
+        """Return the file-backed count outside the speculative queue."""
+        return max(0, self.external_page_count - self.speculative_count)
 
 
 class _RUsageInfoV0(ctypes.Structure):
@@ -166,13 +169,24 @@ def _darwin_host_memory() -> HostMemory:
     stats = _darwin_vm_stats()
     # XNU includes speculative pages. Never add overlapping cache estimates.
     page_size = os.sysconf("SC_PAGE_SIZE")
-    available = stats.free_count * page_size
+    # XNU may serve a cached host_statistics64 snapshot during rapid requests.
+    # Bound new commitments by the smaller reading. The sysctl free counter
+    # excludes the speculative queue. Keep the original Mach snapshot intact.
+    free_pages = stats.free_count
+    try:
+        direct_free = _sysctl_int(b"vm.page_free_count", ctypes.c_uint32())
+        speculative = _sysctl_int(b"vm.page_speculative_count", ctypes.c_uint32())
+    except OSError:
+        pass  # The optional sysctls are absent on some Darwin versions.
+    else:
+        free_pages = min(free_pages, direct_free + speculative)
+    available = free_pages * page_size
     pressure = _sysctl_int(b"kern.memorystatus_vm_pressure_level", ctypes.c_uint32())
     if total <= 0 or available < 0:
         raise OSError("invalid macOS memory counters")
     # External pages can be dirty. Use the larger signal only to scale a
     # small-job buffer, never as extra bytes that a caller can allocate.
-    cache_pages = max(stats.purgeable_count, stats.external_page_count - stats.speculative_count)
+    cache_pages = max(stats.purgeable_count, stats.non_speculative_files)
     return HostMemory(
         total, min(total, available), pressure != _DISPATCH_MEMORYPRESSURE_NORMAL,
         stats.swapouts, min(total, cache_pages * page_size), stats,

@@ -351,7 +351,7 @@ From a checkout with the current launcher, inspect the budget with
 | Field | Meaning |
 | --- | --- |
 | `project_limit_bytes` | 65% of physical memory, subject to visible Linux cgroup limits. |
-| `available_bytes` | Free pages including speculative pages on macOS, or effective `MemAvailable` on Linux. |
+| `available_bytes` | The conservative free-page reading on macOS, or effective `MemAvailable` on Linux. |
 | `reserve_bytes` | Safety margin within the current estimate of available memory. |
 | `observed_bytes` | Process footprints on macOS or resident sizes on Linux. |
 | `committed_bytes` | Sum of the larger of observed use and reserved peak for each process. |
@@ -373,7 +373,8 @@ When that floor would block small jobs on a Mac with a warm file cache,
 the controller can use a limited portion of free pages. This allowance
 is the smallest of 256 MiB, half the free pages and 1/16 of the larger of
 purgeable and non-speculative file-backed memory. It is shared across jobs
-and subject to the same project cap and pressure checks.
+and subject to the same project cap and pressure checks. Even then, the
+buffer cannot fall below the smaller of 512 MiB and 1/16 of physical RAM.
 
 Read `host_breakdown_bytes` separately from process footprints. The Mach
 snapshot counts speculative pages with free pages and excludes them from
@@ -381,6 +382,10 @@ the file-backed row. Anonymous pages include reusable allocations. Wired
 pages and the physical compressor store are separate. Where available,
 the boot reservation comes from the kernel boot counter. A nonzero
 `unclassified` value is reported as measured and never increases the budget.
+Mach can reuse a cached snapshot during rapid requests. Where supported,
+the controller also reads the free and speculative page counters through
+`sysctl`. It uses the smaller of the two readings for `available_bytes`
+and keeps the original Mach values together in the breakdown.
 
 For example, with 40 GiB free, the buffer is 10 GiB. If the project has
 already promised 4 GiB beyond its current footprint, at most 26 GiB of

@@ -136,7 +136,10 @@ def _decide(
         # With a large file cache, allow a small job from actual free pages.
         # Leave at least half of those pages untouched when using this allowance.
         small = min(available // 2, 2 * _SMALL_JOB, host.cache_hint // 16)
-        reserve = min(reserve, available - small)
+        # Later jobs see progressively fewer free pages as earlier grants
+        # materialize. Never let repeated exceptions consume the last buffer.
+        minimum = min(512 << 20, total // 16)
+        reserve = max(minimum, min(reserve, available - small))
         swapping = recent_swapout(_NAME, host.swapouts, live=bool(rows))
     steady = False
     if planned is not None:

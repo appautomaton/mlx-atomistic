@@ -129,13 +129,19 @@ def test_live_owner_does_not_miss_swapouts_during_a_long_solve(private_table, mo
 def test_low_free_with_large_file_cache_still_limits_small_jobs(monkeypatch):
     monkeypatch.setattr(gate, "recent_swapout", lambda name, pages, live: False)
     monkeypatch.setattr(gate, "process_usage", lambda pid: (1, 0))
-    free = 512 << 20
+    free = 768 << 20
     sample = HostMemory(128 * GIB, free, False, 0, 70 * GIB)
     monkeypatch.setattr(gate, "host_memory", lambda: sample)
     assert gate._decide({}, 0, 0)["grant_bytes"] == 128 << 20
-    assert gate._decide({}, None, 0)["growth_bytes"] == free // 2
+    assert gate._decide({}, None, 0)["growth_bytes"] == 256 << 20
     with pytest.raises(MemoryError):
-        gate._decide({}, free // 2 + 1, 0)
+        gate._decide({}, (256 << 20) + 1, 0)
+    # Once the first grant is resident, a second small process must stop.
+    sample = sample._replace(available=512 << 20)
+    assert gate._decide({}, None, 0)["growth_bytes"] == 0
+    with pytest.raises(MemoryError):
+        gate._decide({}, 0, 0)
+    sample = sample._replace(available=free)
     sample = sample._replace(pressure=True)
     with pytest.raises(MemoryError):
         gate._decide({}, 0, 0)
