@@ -129,6 +129,55 @@ def _commit(buf: mmap.mmap, rows: _Rows) -> None:
         buf[_INIT_MARKER] = 0
 
 
+@contextmanager
+def _shared_region(name: str, size: int) -> Iterator[mmap.mmap]:
+    # SharedMemory's resource tracker can unlink a name on process exit.
+    import _posixshmem
+
+    fd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT, mode=0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("compute admission table is not private to this user")
+        if info.st_size == 0:
+            os.ftruncate(fd, size)
+        elif info.st_size != size:
+            raise RuntimeError("incompatible compute admission table size")
+        view = mmap.mmap(fd, size)
+    finally:
+        os.close(fd)
+    with view:
+        yield view
+
+
+# Sample time, cumulative swap-out pages and time of the last observed increase.
+# Keep this telemetry separate from the crash-safe grant banks. A rejected
+# request must still warn the next process, including across an exec.
+_SWAP = struct.Struct("<QQQ")
+_SECOND = 1_000_000_000
+
+
+def recent_swapout(name: str, pages: int, *, live: bool) -> bool:
+    """Check for new swap-outs while holding the user's admission lock.
+
+    Args:
+        name: Shared admission table name.
+        pages: Cumulative host swap-out count since boot.
+        live: Whether a registered process survived the identity check.
+    """
+    # Darwin rounds POSIX shared memory sizes up to the next page.
+    with _shared_region(name + "_vm", mmap.PAGESIZE) as view:
+        now = time.monotonic_ns()
+        sampled, prior, changed = _SWAP.unpack_from(view)
+        stale = not live and now - sampled > 30 * _SECOND
+        if not sampled or now < sampled or stale or pages < prior:
+            changed = 0
+        elif pages > prior:
+            changed = now
+        view[:_SWAP.size] = _SWAP.pack(now, pages, changed)
+        return bool(changed and 0 <= now - changed < 5 * _SECOND)
+
+
 def transact(name: str, decide: Callable[[_Rows], dict]) -> dict:
     """Read, decide and publish under one kernel lock. Commit only on success.
 
@@ -136,27 +185,10 @@ def transact(name: str, decide: Callable[[_Rows], dict]) -> dict:
         name: Stable POSIX name for the cooperative local user.
         decide: Update the table in place and return a small receipt.
     """
-    # SharedMemory's resource tracker can unlink a name on process exit.
-    # Python 3.13 exposes the raw primitives also used by the MD mailbox.
-    import _posixshmem
-
-    with _exclusive(name):
-        fd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT, mode=0o600)
-        try:
-            info = os.fstat(fd)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise PermissionError("compute admission table is not private to this user")
-            if info.st_size == 0:
-                os.ftruncate(fd, _SIZE)
-            elif info.st_size != _SIZE:
-                raise RuntimeError("incompatible compute admission table size")
-            view = mmap.mmap(fd, _SIZE)
-        finally:
-            os.close(fd)
-        with view:
-            old = _load(view)
-            rows = old.copy()
-            result = decide(rows)
-            if rows != old:
-                _commit(view, rows)
+    with _exclusive(name), _shared_region(name, _SIZE) as view:
+        old = _load(view)
+        rows = old.copy()
+        result = decide(rows)
+        if rows != old:
+            _commit(view, rows)
         return result

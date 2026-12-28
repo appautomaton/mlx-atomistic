@@ -18,14 +18,135 @@ import pytest
 
 from mlx_atomistic import _admission as gate
 from mlx_atomistic import _admission_store as store
+from mlx_atomistic._admission_host import HostMemory
 
 GIB = 1 << 30
+
+
+@pytest.mark.parametrize(
+    ("free", "observed", "outstanding"),
+    [
+        # First refusal from the serial Metal test run.
+        (45_068_025_856, 2_384_775_472, 2_568_366_424),
+        # No running job, normal pressure, less than 40 GiB free.
+        (41_468_706_816, 0, 128 << 20),
+    ],
+)
+def test_macos_admits_normal_pressure_replays(monkeypatch, free, observed, outstanding):
+    monkeypatch.setattr(gate, "recent_swapout", lambda name, pages, live: False)
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(128 * GIB, free, False, 0))
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (1, observed))
+    receipt = gate._decide({}, 0, outstanding)
+    assert receipt["outstanding_bytes"] == outstanding
+    assert receipt["reserve_bytes"] == free // 4
+    assert receipt["growth_bytes"] == free - free // 4 - outstanding
+
+
+def test_macos_headroom_is_shared_and_pressure_wins(monkeypatch):
+    monkeypatch.setattr(gate, "recent_swapout", lambda name, pages, live: False)
+    available = [12 * GIB]
+    pressure = [False]
+    monkeypatch.setattr(
+        gate, "host_memory", lambda: HostMemory(128 * GIB, available[0], pressure[0], 0)
+    )
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (1, GIB))
+    rows = {101: (1, 7 * GIB)}
+    monkeypatch.setattr(gate, "os", SimpleNamespace(getpid=lambda: 102))
+    assert gate._decide(rows, None, 0)["growth_bytes"] == 3 * GIB
+    with pytest.raises(MemoryError):
+        gate._decide(rows.copy(), 0, 3 * GIB + 1)
+    assert gate._decide(rows, 0, 3 * GIB)["growth_bytes"] == 0
+    # Repeated small jobs cannot drain the last free pages.
+    available[0] = 2 * GIB
+    with pytest.raises(MemoryError):
+        gate._decide({}, 0, 1)
+    available[0] = 128 * GIB
+    cap = 128 * GIB * 65 // 100
+    assert gate._decide(rows.copy(), cap - 7 * GIB, 0)["growth_bytes"] == 0
+    with pytest.raises(MemoryError):
+        gate._decide(rows.copy(), cap - 7 * GIB + 1, 0)
+    pressure[0] = True
+    assert gate._decide(rows, None, 0)["growth_bytes"] == 0
+    with pytest.raises(MemoryError, match="pressure True"):
+        gate._decide(rows, 0, 1)
+
+
+@pytest.mark.parametrize("initial_pages", [0, 123])
+def test_swapout_pause_survives_denial_and_expires(private_table, monkeypatch, initial_pages):
+    # Simulate kernel counters without swapping out a single page.
+    now = [100]
+    pages = [initial_pages]
+    clock = SimpleNamespace(monotonic_ns=lambda: now[0] * 10**9, monotonic=lambda: now[0])
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(
+        gate, "host_memory", lambda: HostMemory(128 * GIB, 40 * GIB, False, pages[0])
+    )
+    assert gate.status()["growth_bytes"] == 30 * GIB
+    pages[0] += 1
+    now[0] += 1
+    with pytest.raises(MemoryError, match="recent swap-out True"):
+        gate.admit(128 << 20, refresh=True)
+    report = gate.status()
+    assert report["recent_swapout"] and not report["elevated_pressure"]
+    assert report["growth_bytes"] == report["committed_bytes"] == 0
+    now[0] += 4
+    assert gate.status()["growth_bytes"] == 0
+    # A new increment extends the pause. Static swap usage does not.
+    pages[0] += 1
+    assert gate.status()["recent_swapout"]
+    now[0] += 5
+    assert gate.status()["growth_bytes"] == 30 * GIB
+    pages[0] += 1
+    now[0] += 60
+    assert not gate.status()["recent_swapout"]
+
+
+def test_live_owner_does_not_miss_swapouts_during_a_long_solve(private_table, monkeypatch):
+    now = [100]
+    pages = [0]
+    pressure = [False]
+    clock = SimpleNamespace(monotonic_ns=lambda: now[0] * 10**9, monotonic=lambda: now[0])
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (1, 256 << 20))
+    monkeypatch.setattr(gate, "_allocator_bytes", lambda: (0, 0))
+    monkeypatch.setattr(
+        gate, "host_memory", lambda: HostMemory(128 * GIB, 40 * GIB, pressure[0], pages[0])
+    )
+    held = gate.admit(GIB)
+    now[0] += 90
+    pages[0] += 2048
+    assert gate.admit(GIB, refresh=True) == held
+    assert gate.status()["recent_swapout"]
+    with pytest.raises(MemoryError, match="recent swap-out True"):
+        gate.admit(held + 1)
+    with pytest.raises(MemoryError):
+        gate.admit(additional_bytes=1)
+    pressure[0] = True
+    with pytest.raises(MemoryError, match="pressure True"):
+        gate.admit(GIB, refresh=True)
+
+
+def test_low_free_with_large_file_cache_still_limits_small_jobs(monkeypatch):
+    monkeypatch.setattr(gate, "recent_swapout", lambda name, pages, live: False)
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (1, 0))
+    free = 512 << 20
+    sample = HostMemory(128 * GIB, free, False, 0, 70 * GIB)
+    monkeypatch.setattr(gate, "host_memory", lambda: sample)
+    assert gate._decide({}, 0, 0)["grant_bytes"] == 128 << 20
+    assert gate._decide({}, None, 0)["growth_bytes"] == free // 2
+    with pytest.raises(MemoryError):
+        gate._decide({}, free // 2 + 1, 0)
+    sample = sample._replace(pressure=True)
+    with pytest.raises(MemoryError):
+        gate._decide({}, 0, 0)
+    sample = sample._replace(pressure=False, cache_hint=0)
+    assert gate._decide({}, None, 0)["growth_bytes"] == 0
 
 
 def test_budget_charges_only_outstanding_growth_against_free_memory(monkeypatch):
     # There is room for a further 10 GiB. Of that, 4 GiB is already promised.
     usage = {1: (10, 8 * GIB), 2: (20, 2 * GIB)}
-    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 50 * GIB, False))
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(128 * GIB, 50 * GIB, False))
     monkeypatch.setattr(gate, "process_usage", usage.get)
     monkeypatch.setattr(gate, "os", SimpleNamespace(getpid=lambda: 2))
     rows = {1: (10, 12 * GIB)}
@@ -46,7 +167,7 @@ def test_budget_charges_only_outstanding_growth_against_free_memory(monkeypatch)
 def test_project_cap_pressure_and_birth_identity(monkeypatch):
     pid = os.getpid()
     rows = {pid: (22, 80 * GIB), 1: (11, GIB)}
-    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 128 * GIB, False))
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(128 * GIB, 128 * GIB, False))
     monkeypatch.setattr(gate, "process_usage", {pid: (23, 1)}.get)
     report = gate._decide(rows, 0, 0)
     assert rows == {pid: (23, 128 << 20)}
@@ -55,7 +176,7 @@ def test_project_cap_pressure_and_birth_identity(monkeypatch):
     assert gate._decide(rows, limit, 0)["growth_bytes"] == 0
     with pytest.raises(MemoryError):
         gate._decide(rows.copy(), limit + 1, 0)
-    monkeypatch.setattr(gate, "host_memory", lambda: (8 * GIB, 7 * GIB, True))
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(8 * GIB, 7 * GIB, True))
     assert gate._decide({}, None, 0)["growth_bytes"] == 0
     with pytest.raises(MemoryError, match="pressure True"):
         gate._decide({}, 1, 0)
@@ -322,7 +443,7 @@ def test_cache_trim_retries_once_only_when_it_can_help(monkeypatch):
 
     def measure():
         probes.append(cache[0])
-        return 8 * GIB, 4 * GIB - cache[0], False
+        return HostMemory(8 * GIB, 4 * GIB - cache[0], False)
 
     def commit(name, decide):
         pending = rows.copy()
@@ -355,7 +476,7 @@ def test_cache_trim_retries_once_only_when_it_can_help(monkeypatch):
 
 
 def test_mlx_and_host_usage_are_overlapping_lower_bounds(monkeypatch):
-    monkeypatch.setattr(gate, "host_memory", lambda: (128 * GIB, 96 * GIB, False))
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(128 * GIB, 96 * GIB, False))
     monkeypatch.setattr(gate, "process_usage", lambda pid: (11, 4 * GIB))
     for allocator, expected in [(2, 5), (6, 7)]:
         receipt = gate._decide({}, 0, GIB, allocator * GIB)
@@ -375,12 +496,14 @@ def private_table(monkeypatch):
     assert sem >= 0
     monkeypatch.setattr(gate, "_NAME", name)
     monkeypatch.setattr(gate, "_local", (0, 0))
-    monkeypatch.setattr(gate, "host_memory", lambda: (8 * GIB, 8 * GIB, False))
+    monkeypatch.setattr(gate, "host_memory", lambda: HostMemory(8 * GIB, 8 * GIB, False))
     try:
         yield name
     finally:
         with suppress(FileNotFoundError):
             _posixshmem.shm_unlink(name)
+        with suppress(FileNotFoundError):
+            _posixshmem.shm_unlink(name + "_vm")
         assert store._LIBC.semctl(sem, 0, 0, 0) == 0
 
 
@@ -401,13 +524,16 @@ transact(sys.argv[1], interrupt)
     assert gate.status()["grant_bytes"] == granted
 
 
-def test_two_clients_cannot_reserve_the_same_last_bytes(private_table):
+@pytest.mark.parametrize("available, swapouts", [(8, None), (6, 0)])
+def test_two_clients_cannot_reserve_the_same_last_bytes(private_table, available, swapouts):
     # The input is a forecast. The processes never allocate the requested GiB.
     code = """
 import sys
 from mlx_atomistic import _admission as gate
+from mlx_atomistic._admission_host import HostMemory
 gate._NAME = sys.argv[1]
-gate.host_memory = lambda: (8 << 30, 8 << 30, False)
+gate.host_memory = lambda: HostMemory(8 << 30, int(sys.argv[2]) << 30, False,
+                                     None if sys.argv[3] == "None" else int(sys.argv[3]))
 print("ready", flush=True)
 for _ in sys.stdin:
     try:
@@ -431,7 +557,10 @@ for _ in sys.stdin:
         for _ in range(2):
             child = stack.enter_context(
                 subprocess.Popen(
-                    [sys.executable, "-B", "-c", code, private_table],
+                    [
+                        sys.executable, "-B", "-c", code, private_table,
+                        str(available), str(swapouts),
+                    ],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     text=True,

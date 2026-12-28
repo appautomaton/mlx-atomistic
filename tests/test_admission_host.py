@@ -22,10 +22,16 @@ _SPEC.loader.exec_module(host)
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="native telemetry only")
 def test_native_host_snapshot() -> None:
-    total, available, elevated = host.host_memory()
-    assert 0 <= available <= total
-    assert total > 0
-    assert isinstance(elevated, bool)
+    sample = host.host_memory()
+    assert 0 <= sample.available <= sample.total
+    assert sample.total > 0
+    assert isinstance(sample.pressure, bool)
+    if sys.platform == "darwin":
+        assert isinstance(sample.swapouts, int) and sample.swapouts >= 0
+        assert sum(sample.breakdown().values()) == sample.total
+    else:
+        assert sample.swapouts is None
+        assert sample.breakdown() == {}
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="native telemetry only")
@@ -75,11 +81,56 @@ def test_process_identity_survives_exec_and_detects_exit() -> None:
 @pytest.mark.parametrize(("pressure", "expected"), [(1, False), (2, True), (4, True), (0, True)])
 def test_darwin_pressure_and_conservative_available(monkeypatch, pressure, expected) -> None:
     def sysctl_int(name, value):
-        return {b"hw.memsize": 1 << 30, b"kern.memorystatus_vm_pressure_level": pressure}[name]
+        return {
+            b"hw.memsize": 1 << 30,
+            b"kern.memorystatus_vm_pressure_level": pressure,
+            b"vm.page_booter_count": 3,
+        }[name]
 
     monkeypatch.setattr(host, "_sysctl_int", sysctl_int)
-    monkeypatch.setattr(host, "_darwin_free_pages", lambda: 8)
-    assert host._darwin_host_memory() == (1 << 30, 8 * os.sysconf("SC_PAGE_SIZE"), expected)
+    stats = host._VMStatistics64Rev1(
+        free_count=8, speculative_count=4, purgeable_count=128,
+        external_page_count=8192, swapins=4, swapouts=39,
+    )
+    monkeypatch.setattr(host, "_darwin_vm_stats", lambda: stats)
+    sample = host._darwin_host_memory()
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    assert sample.total == 1 << 30
+    assert sample.available == 8 * page_size
+    assert sample.pressure is expected and sample.swapouts == 39
+    assert sample.cache_hint == (8192 - 4) * page_size
+    assert sample.breakdown()["file_backed_excluding_speculative"] == (8192 - 4) * page_size
+
+
+def test_darwin_vm_statistics_rev1_layout():
+    # The Mach interface uses a count of 32-bit integers, including the 64-bit fields.
+    assert ctypes.sizeof(host._VMStatistics64Rev1) == 38 * 4
+    assert host._VMStatistics64Rev1.swapouts.offset == 120
+
+
+def test_darwin_snapshot_reconciles_real_pages_without_summing_overlaps(monkeypatch):
+    # Raw page counts on a 128 GiB Mac. Speculative pages are also file-backed.
+    stats = host._VMStatistics64Rev1(
+        free_count=2_651_703, speculative_count=37_517, external_page_count=2_282_706,
+        internal_page_count=2_918_263, wire_count=444_898, compressor_page_count=69_548,
+        purgeable_count=290_000,
+    )
+    monkeypatch.setattr(host, "sys", type("System", (), {"platform": "darwin"}))
+    monkeypatch.setattr(host.os, "sysconf", lambda key: 16_384)
+    monkeypatch.setattr(host, "_sysctl_int", lambda name, value: 59_007)
+    sample = host.HostMemory(128 << 30, stats.free_count * 16_384, False, 0, vm=stats)
+    parts = sample.breakdown()
+    assert parts["unclassified"] == 0
+    assert parts["boot_reserved"] == 59_007 * 16_384
+    assert parts["file_backed_excluding_speculative"] == 2_245_189 * 16_384
+    stats.wire_count += 1
+    assert sample.breakdown()["unclassified"] == -16_384
+
+    def unavailable(*args):
+        raise OSError("no boot counter")
+
+    monkeypatch.setattr(host, "_sysctl_int", unavailable)
+    assert sample.breakdown()["unclassified"] == (59_007 - 1) * 16_384
 
 
 def _patch_darwin_libproc(monkeypatch, *, rusage, pidinfo=None):

@@ -21,6 +21,7 @@ _LJ_BYTES = estimate_dense_nonbonded_bytes(2, components="lj")
 @pytest.fixture
 def grants(monkeypatch):
     calls = []
+    monkeypatch.setattr(simulation, "monotonic", lambda: 0.0)
 
     def reserve(planned_bytes=0, *, additional_bytes=0, refresh=False, mlx_sample=None):
         calls.append((planned_bytes, additional_bytes, refresh))
@@ -59,6 +60,28 @@ def test_one_process_request_per_segment_includes_other_live_frames(grants):
         (190 + 2 * projected + _LJ_BYTES, projected + _LJ_BYTES, True),
         (190 + 2 * projected + _LJ_BYTES, _LJ_BYTES, True),
     ]
+
+
+def test_pressure_recheck_stops_before_next_block_and_preserves_state(monkeypatch, grants):
+    sim = _session()
+    times = iter([0.0, 0.5, 1.0])
+    monkeypatch.setattr(simulation, "monotonic", lambda: next(times))
+
+    def reserve(size, *, additional_bytes, refresh, mlx_sample):
+        grants.append((sim.step, additional_bytes, refresh))
+        if sim.step:
+            raise MemoryError("recent swap-out")
+        return 2**30
+
+    with monkeypatch.context() as patch:
+        patch.setattr(simulation, "admit", reserve)
+        with pytest.raises(MemoryError, match="recent swap-out"):
+            sim.run(6)
+    assert len(grants) == 2 and grants[-1] == (4, 0, True)
+    assert sim.step == 4 and not sim.advance_incomplete
+    monkeypatch.setattr(simulation, "monotonic", lambda: 2.0)
+    sim.run(2)
+    assert sim.step == 6
 
 
 @pytest.mark.parametrize("ceiling", [None, 2**40, 300])

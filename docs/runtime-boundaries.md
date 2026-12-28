@@ -341,8 +341,9 @@ their own settings.
 
 Local compute jobs for the same OS user share one admission ledger across
 worktrees. Each Python process keeps its own interpreter, code and scientific
-state. The ledger stores only process IDs, kernel start times and reservations
-in 32 KiB of shared memory. No background service is needed.
+state. The ledger stores process IDs, kernel start times and reservations
+in 32 KiB of shared memory. On macOS a separate page holds the last swap-out
+count and two timestamps under the same lock. No background service is needed.
 
 From a checkout with the current launcher, inspect the budget with
 `uv run --no-project scripts/worktree.py memory`. All sizes are bytes.
@@ -350,19 +351,56 @@ From a checkout with the current launcher, inspect the budget with
 | Field | Meaning |
 | --- | --- |
 | `project_limit_bytes` | 65% of physical memory, subject to visible Linux cgroup limits. |
-| `reserve_bytes` | Space kept available to the host. The smaller of 40 GiB and 31.25% of capacity. |
+| `available_bytes` | Free pages including speculative pages on macOS, or effective `MemAvailable` on Linux. |
+| `reserve_bytes` | Safety margin within the current estimate of available memory. |
 | `observed_bytes` | Process footprints on macOS or resident sizes on Linux. |
 | `committed_bytes` | Sum of the larger of observed use and reserved peak for each process. |
 | `outstanding_bytes` | Committed memory that has not yet appeared in process measurements. |
 | `growth_bytes` | Headroom for new reservations, limited by both project capacity and current availability. |
+| `elevated_pressure` | Whether macOS reports memory pressure above normal. |
+| `recent_swapout` | Whether the controller recently observed macOS writing pages to swap. |
+| `swapout_pages` | Cumulative macOS swap-out page count since boot. |
+| `host_breakdown_bytes` | macOS physical page categories and the signed remainder outside those categories. |
 
-For example, a 128 GiB Mac has a project limit of 83.2 GiB. With 50 GiB
-available and 4 GiB of outstanding commitments, a new job can reserve at
-most 6 GiB of growth, even if the project limit would allow more. macOS
-uses free pages including speculative pages and stops new grants under
-elevated memory pressure. Linux uses `MemAvailable` and visible cgroup v2
-headroom. Linux participants should share the same PID, IPC and memory
-accounting domain.
+On a 128 GiB Mac the project can commit at most 83.2 GiB. Other applications
+can use the remaining 35% of RAM. The controller also checks how much new
+growth the host can accommodate. The usual buffer is a quarter of free
+pages with a floor of 2 GiB or 1/16 of physical memory, whichever is smaller.
+File cache, inactive and purgeable page counts can overlap. They are never
+added to the free count.
+
+When that floor would block small jobs on a Mac with a warm file cache,
+the controller can use a limited portion of free pages. This allowance
+is the smallest of 256 MiB, half the free pages and 1/16 of the larger of
+purgeable and non-speculative file-backed memory. It is shared across jobs
+and subject to the same project cap and pressure checks.
+
+Read `host_breakdown_bytes` separately from process footprints. The Mach
+snapshot counts speculative pages with free pages and excludes them from
+the file-backed row. Anonymous pages include reusable allocations. Wired
+pages and the physical compressor store are separate. Where available,
+the boot reservation comes from the kernel boot counter. A nonzero
+`unclassified` value is reported as measured and never increases the budget.
+
+For example, with 40 GiB free, the buffer is 10 GiB. If the project has
+already promised 4 GiB beyond its current footprint, at most 26 GiB of
+new growth remains, subject to the project cap. Existing physical use
+already reduced the free count, so only outstanding promises are subtracted.
+
+Elevated macOS memory pressure stops new grants. An increase in the host
+swap-out counter pauses growth for five seconds after the latest observed
+increase. A nonzero counter at startup is history. A gap longer than 30
+seconds starts a new baseline only when no registered owner remains.
+This signal covers the whole host and cannot identify which process
+initiated a write. A long `Simulation.run` rechecks at the first evaluation
+boundary after each second before starting another block. A macOS refresh
+that needs no growth can reuse an existing grant during a swap-out pause.
+Elevated pressure or exceeding the project cap still stops the run at the
+last committed step.
+
+Linux uses `MemAvailable` and visible cgroup v2 headroom. It keeps the
+smaller of 40 GiB and 31.25% of capacity as a reserve. Linux participants
+should share the same PID, IPC and memory accounting domain.
 
 ### Launch and ownership
 

@@ -17,6 +17,7 @@ from mlx_atomistic import (
     pet_weights,
     tensornet2,
 )
+from mlx_atomistic._admission_host import HostMemory
 from mlx_atomistic._bioemu2_weights import default_bioemu2_config
 from tests.helpers.pet_synthetic import synthetic_weights
 
@@ -154,7 +155,7 @@ def test_tensornet_revalidates_across_scopes_and_loose_calls_after_footprint_gro
     monkeypatch.setattr(_admission, "_local", (0, 0))
     monkeypatch.setattr(_admission, "_allocator_bytes", lambda: (0, 0))
     monkeypatch.setattr(_admission, "transact", transact)
-    monkeypatch.setattr(_admission, "host_memory", lambda: (total, available[0], False))
+    monkeypatch.setattr(_admission, "host_memory", lambda: HostMemory(total, available[0], False))
     monkeypatch.setattr(
         _admission, "process_usage", lambda p: (17, footprint[0]) if p == pid else None
     )

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any, BinaryIO, TextIO
 from weakref import WeakSet
 
@@ -997,7 +998,9 @@ class Simulation:
         ``record_final_frame=True`` is explicitly requested.
         Process admission covers observed MLX storage, planned frame buffers
         and known Lennard-Jones workspace. Growth is checked at evaluation
-        boundaries. Force terms and neighbor rebuilds can require more memory.
+        boundaries. Long runs also recheck host pressure at the first such
+        boundary after a second, before advancing another block. Force terms
+        and neighbor rebuilds can require more memory.
 
         Args:
             steps: Number of integration steps to advance.
@@ -1065,7 +1068,10 @@ class Simulation:
             neighbor_manager=self._carry.neighbor_manager,
         )
 
+        recheck_at = 0.0
+
         def check_boundary(grant: int | None = None, *, final: bool = False) -> tuple[int, int]:
+            nonlocal recheck_at
             # A caller ceiling is fixed. A process grant can grow at a committed
             # boundary, for example after the first neighbor list is built.
             usage = self.memory_usage()
@@ -1080,13 +1086,16 @@ class Simulation:
             if not final:
                 growth += force_bytes
             planned = usage["total_bytes"] + growth + other_frames
-            if grant is None or planned > grant:
+            now = monotonic()
+            growing = grant is None or planned > grant
+            if growing or (not final and now >= recheck_at):
                 grant = admit(
                     planned,
-                    additional_bytes=growth,
-                    refresh=grant is None,
+                    additional_bytes=growth if growing else 0,
+                    refresh=grant is None or not growing,
                     mlx_sample=(usage["mlx_active_bytes"], usage["mlx_cache_bytes"]),
                 )
+                recheck_at = now + 1.0
             available = grant - other_frames
             if limit is not None:
                 available = min(available, limit)

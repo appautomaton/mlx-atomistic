@@ -9,6 +9,7 @@ import re
 import sys
 from functools import cache
 from pathlib import Path
+from typing import NamedTuple
 
 _HOST_VM_INFO64 = 4
 _RUSAGE_INFO_V0 = 0
@@ -16,14 +17,65 @@ _PROC_PIDT_SHORTBSDINFO = 13
 _DISPATCH_MEMORYPRESSURE_NORMAL = 1
 
 
-class _VMStatistics64Rev0(ctypes.Structure):
-    # HOST_VM_INFO64_REV0_COUNT ends before decompressions in <mach/vm_statistics.h>.
+class HostMemory(NamedTuple):
+    """Host counters captured together before a reservation decision."""
+
+    total: int
+    available: int
+    pressure: bool
+    swapouts: int | None = None
+    cache_hint: int = 0
+    vm: _VMStatistics64Rev1 | None = None
+
+    def breakdown(self) -> dict[str, int]:
+        """Partition one Mach snapshot without adding overlapping process counters."""
+        if self.vm is None:
+            return {}
+        stats = self.vm
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        # Speculative file pages are already in free_count. Internal pages
+        # include reusable allocations. Neither category should be added twice.
+        parts = {
+            "free_including_speculative": self.available,
+            "file_backed_excluding_speculative": (
+                stats.external_page_count - stats.speculative_count
+            ) * page_size,
+            "anonymous_including_reusable": stats.internal_page_count * page_size,
+            "wired": stats.wire_count * page_size,
+            "compressor": stats.compressor_page_count * page_size,
+        }
+        # Some kernels expose boot reservations separately from the VM queues.
+        if sys.platform == "darwin":
+            try:
+                boot_pages = _sysctl_int(b"vm.page_booter_count", ctypes.c_uint64())
+            except OSError:
+                pass
+            else:
+                parts["boot_reserved"] = boot_pages * page_size
+        # Leave any discrepancy visible. Never use it to increase a grant.
+        parts["unclassified"] = self.total - sum(parts.values())
+        return parts
+
+
+class _VMStatistics64Rev1(ctypes.Structure):
+    # HOST_VM_INFO64_REV1_COUNT ends before swapped_count in <mach/vm_statistics.h>.
     _fields_ = [
         ("free_count", ctypes.c_uint32),
-        ("_active_inactive_wired", ctypes.c_uint32 * 3),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
         ("_event_counts", ctypes.c_uint64 * 9),
         ("purgeable_count", ctypes.c_uint32),
         ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
     ]
 
 
@@ -54,7 +106,7 @@ def _darwin_system() -> ctypes.CDLL:
     lib.host_statistics64.argtypes = (
         ctypes.c_uint32,
         ctypes.c_int,
-        ctypes.POINTER(_VMStatistics64Rev0),
+        ctypes.POINTER(_VMStatistics64Rev1),
         ctypes.POINTER(ctypes.c_uint32),
     )
     lib.host_statistics64.restype = ctypes.c_int
@@ -89,11 +141,11 @@ def _sysctl_int(name: bytes, value: ctypes.c_uint64 | ctypes.c_uint32) -> int:
     return value.value
 
 
-def _darwin_free_pages() -> int:
+def _darwin_vm_stats() -> _VMStatistics64Rev1:
     lib = _darwin_system()
     task = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
     host = lib.mach_host_self()
-    stats = _VMStatistics64Rev0()
+    stats = _VMStatistics64Rev1()
     count = ctypes.sizeof(stats) // ctypes.sizeof(ctypes.c_int)
     received = ctypes.c_uint32(count)
     try:
@@ -106,17 +158,25 @@ def _darwin_free_pages() -> int:
         cleanup_result = lib.mach_port_deallocate(task, host)
     if cleanup_result != 0:
         raise OSError(f"mach_port_deallocate failed: Mach status {cleanup_result}")
-    # XNU already includes speculative pages in free_count.
-    return stats.free_count
+    return stats
 
 
-def _darwin_host_memory() -> tuple[int, int, bool]:
+def _darwin_host_memory() -> HostMemory:
     total = _sysctl_int(b"hw.memsize", ctypes.c_uint64())
-    available = _darwin_free_pages() * os.sysconf("SC_PAGE_SIZE")
+    stats = _darwin_vm_stats()
+    # XNU includes speculative pages. Never add overlapping cache estimates.
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    available = stats.free_count * page_size
     pressure = _sysctl_int(b"kern.memorystatus_vm_pressure_level", ctypes.c_uint32())
     if total <= 0 or available < 0:
         raise OSError("invalid macOS memory counters")
-    return total, min(total, available), pressure != _DISPATCH_MEMORYPRESSURE_NORMAL
+    # External pages can be dirty. Use the larger signal only to scale a
+    # small-job buffer, never as extra bytes that a caller can allocate.
+    cache_pages = max(stats.purgeable_count, stats.external_page_count - stats.speculative_count)
+    return HostMemory(
+        total, min(total, available), pressure != _DISPATCH_MEMORYPRESSURE_NORMAL,
+        stats.swapouts, min(total, cache_pages * page_size), stats,
+    )
 
 
 def _darwin_live_pid_absent(lib: ctypes.CDLL, pid: int) -> bool:
@@ -252,17 +312,17 @@ def _linux_process_usage(pid: int) -> tuple[int, int] | None:
     return start_ticks, resident_pages * os.sysconf("SC_PAGE_SIZE")
 
 
-def host_memory() -> tuple[int, int, bool]:
-    """Read physical capacity, conservative available bytes, and elevated pressure.
+def host_memory() -> HostMemory:
+    """Read capacity, available bytes, elevated pressure and cumulative swap-outs.
 
     Linux uses MemAvailable and the effective physical limit from visible
-    cgroup v2 counters. The pressure flag is macOS-only.
+    cgroup v2 counters. Pressure and swap-out telemetry are macOS-only.
     """
     if sys.platform == "darwin":
         return _darwin_host_memory()
     if sys.platform == "linux":
         try:
-            return _linux_host_memory()
+            return HostMemory(*_linux_host_memory())
         except ValueError as error:
             raise OSError("invalid Linux host memory telemetry") from error
     raise OSError(errno.ENOTSUP, f"host memory telemetry is unavailable on {sys.platform}")

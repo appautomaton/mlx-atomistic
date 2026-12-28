@@ -16,12 +16,12 @@ from weakref import WeakKeyDictionary
 
 if __package__:
     from ._admission_host import host_memory, process_usage
-    from ._admission_store import transact
+    from ._admission_store import recent_swapout, transact
 else:
     # The primary worktree launcher runs this file with the package directory
     # on sys.path. Its interpreter may have no MLX or project installation.
     from _admission_host import host_memory, process_usage
-    from _admission_store import transact
+    from _admission_store import recent_swapout, transact
 
 _NAME = f"/mxa_admit_{os.geteuid()}"
 _GIB = 1 << 30
@@ -120,12 +120,25 @@ def _decide(
         else:
             sizes[owner] = usage[1]
 
-    total, available, pressure = host_memory()
+    host = host_memory()
+    total, available, pressure = host.total, host.available, host.pressure
     if not 0 <= available <= total or total <= 0:
         raise RuntimeError("invalid host memory counters")
     cap = total * 65 // 100
-    # Preserve 40 GiB on a 128 GiB host, scaling down on smaller machines.
-    reserve = min(40 * _GIB, total * 5 // 16)
+    if host.swapouts is None:
+        # Linux MemAvailable already includes reclaimable storage.
+        reserve = min(40 * _GIB, total * 5 // 16)
+        swapping = False
+    else:
+        # Darwin reports free pages only. Keep a quarter of those pages for
+        # concurrent growth, with a small floor against repeated admissions.
+        reserve = max(available // 4, min(2 * _GIB, total // 16))
+        # With a large file cache, allow a small job from actual free pages.
+        # Leave at least half of those pages untouched when using this allowance.
+        small = min(available // 2, 2 * _SMALL_JOB, host.cache_hint // 16)
+        reserve = min(reserve, available - small)
+        swapping = recent_swapout(_NAME, host.swapouts, live=bool(rows))
+    steady = False
     if planned is not None:
         if pid not in rows:
             usage = process_usage(pid)
@@ -138,6 +151,7 @@ def _decide(
         # The OS and MLX observe overlapping pages. Treat the allocator as
         # another lower bound, never as an independent pool of physical RAM.
         grant = max(floor, planned, max(sizes[pid], allocator) + additional)
+        steady = host.swapouts is not None and grant == held and additional == 0
         rows[pid] = (birth, grant)
 
     # Physical usage is already reflected in the host's available bytes.
@@ -146,16 +160,19 @@ def _decide(
     measured = sum(sizes.values())
     pending = committed - measured
     shortfall = max(0, committed - cap, pending + reserve - available)
-    if planned is not None and (pressure or shortfall):
+    # A periodic check of an existing grant requests no new storage. Keep
+    # enforcing pressure and the aggregate cap even for that check.
+    blocked = pressure or committed > cap or (not steady and (swapping or shortfall))
+    if planned is not None and blocked:
         raise _Denied(
             f"compute admission denied: project {committed:,}/{cap:,} bytes, "
             f"unallocated reservations {pending:,}, host available {available:,}, "
-            f"reserve {reserve:,}, elevated pressure {pressure}. "
+            f"reserve {reserve:,}, elevated pressure {pressure}, recent swap-out {swapping}. "
             "Reduce the workload or wait for memory to become available.",
             shortfall=shortfall,
             reclaimable=grant - floor,
         )
-    return {
+    receipt = {
         "physical_bytes": total,
         "available_bytes": available,
         "reserve_bytes": reserve,
@@ -164,12 +181,17 @@ def _decide(
         "observed_bytes": measured,
         "outstanding_bytes": pending,
         "elevated_pressure": pressure,
+        "recent_swapout": swapping,
         "growth_bytes": 0
-        if pressure
+        if pressure or swapping
         else max(0, min(cap - committed, available - reserve - pending)),
         "process_count": len(rows),
         "grant_bytes": rows[pid][1] if pid in rows else 0,
     }
+    if planned is None and host.vm is not None:
+        receipt["host_breakdown_bytes"] = host.breakdown()
+        receipt["swapout_pages"] = host.swapouts
+    return receipt
 
 
 def status() -> dict:
