@@ -10077,58 +10077,6 @@ def fused_pme_cutoff_correction_virial(
     return mx.reshape(mx.sum(pair_correction, axis=0), (3, 3))
 
 
-def fused_parameterized_pme_direct_forces(
-    positions: mx.array,
-    pairs: mx.array,
-    box_lengths: mx.array,
-    sigma: mx.array,
-    epsilon: mx.array,
-    charges: mx.array,
-    lj_scales: mx.array,
-    *,
-    cutoff: float,
-    shift: bool,
-    switch_distance: float | None,
-    coulomb_constant: float,
-    alpha: float,
-) -> tuple[mx.array, mx.array]:
-    """Evaluate combined LJ plus PME direct-space energy and forces.
-
-    Args:
-        positions: Atomic coordinates with shape ``(n_atoms, 3)``.
-        pairs: Shared half-neighbor candidates with shape ``(n_pairs, 2)``.
-        box_lengths: Orthorhombic cell lengths with shape ``(3,)``.
-        sigma: Per-atom LJ sigma values.
-        epsilon: Per-atom LJ epsilon values.
-        charges: Per-atom partial charges.
-        lj_scales: One aligned LJ scale per candidate; zero excludes LJ only.
-        cutoff: Shared finite LJ and PME real-space cutoff.
-        shift: Whether to subtract each LJ pair's cutoff energy.
-        switch_distance: Optional start of the smooth LJ potential switch.
-        coulomb_constant: Coulomb prefactor in the configured units.
-        alpha: Ewald splitting parameter.
-
-    Returns:
-        Combined scalar direct-space energy and ``(n_atoms, 3)`` forces.
-    """
-
-    energy, forces, _, _ = fused_parameterized_pme_direct_components(
-        positions,
-        pairs,
-        box_lengths,
-        sigma,
-        epsilon,
-        charges,
-        lj_scales,
-        cutoff=cutoff,
-        shift=shift,
-        switch_distance=switch_distance,
-        coulomb_constant=coulomb_constant,
-        alpha=alpha,
-    )
-    return energy, forces
-
-
 def fused_parameterized_pme_direct_force_only(
     positions: mx.array,
     pairs: mx.array,
