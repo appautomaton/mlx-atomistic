@@ -14,6 +14,7 @@ from mlx_atomistic._dihedral_geometry import (
     dihedral_forces_from_d_energy_d_phi_internal,
     dihedral_geometry,
 )
+from mlx_atomistic._energy_sum import EnergySum
 from mlx_atomistic._nonbonded_state import (
     _left_pair_csr as _build_left_pair_csr,
 )
@@ -53,7 +54,6 @@ from mlx_atomistic.metal_kernels import (
     fused_parameterized_pme_direct_components,
     fused_parameterized_pme_direct_components_virial,
     fused_parameterized_pme_direct_force_only,
-    fused_parameterized_pme_direct_forces,
     fused_pme_cutoff_correction_virial,
     fused_sparse_pme_correction_forces,
     tile_topology_lj_masks,
@@ -2878,15 +2878,17 @@ class NonbondedPotential:
         pair_forces = scalar[:, None] * displacement
         return mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
 
-    def _bare_coulomb_components(
+    def _bare_coulomb_rows(
         self,
         positions: mx.array,
         cell: Cell | None,
         pairs: mx.array,
         charge_products: mx.array,
     ) -> tuple[mx.array, mx.array]:
+        """Return one bare Coulomb energy per pair and the summed forces."""
+
         if pairs.shape[0] == 0:
-            return _zero_energy(positions), mx.zeros_like(positions)
+            return mx.zeros((0,), dtype=positions.dtype), mx.zeros_like(positions)
         i = pairs[:, 0]
         j = pairs[:, 1]
         displacement = positions[i] - positions[j]
@@ -2903,7 +2905,7 @@ class NonbondedPotential:
         scalar = mx.where(mask, scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
         forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
-        return mx.sum(pair_energy), forces
+        return pair_energy, forces
 
     def _bare_coulomb_forces(
         self,
@@ -2934,48 +2936,84 @@ class NonbondedPotential:
     def _ewald_one_four_pairs(self) -> mx.array:
         return self._ewald_one_four_pairs_cache
 
+    def _periodic_coulomb_correction_sums(
+        self,
+        positions: mx.array,
+        cell: Cell,
+    ) -> tuple[EnergySum, mx.array, dict[str, mx.array]]:
+        """Evaluate the exclusion, exception and one-four rows as one ``EnergySum``."""
+
+        rows = {
+            "coulomb_exclusion_correction": (
+                self._ewald_correction_pairs(),
+                self._ewald_correction_charge_products,
+            ),
+            "coulomb_exception": (self.exception_pairs, self.exception_charge_products),
+            "coulomb_one_four_correction": (
+                self._ewald_one_four_pairs(),
+                self._ewald_one_four_charge_products,
+            ),
+        }
+        energy = EnergySum.of(mx.zeros((0,), dtype=positions.dtype))
+        forces = mx.zeros_like(positions)
+        components = {}
+        for name, (pairs, charge_products) in rows.items():
+            pair_energy, pair_forces = self._bare_coulomb_rows(
+                positions, cell, pairs, charge_products
+            )
+            row_energy = EnergySum.of(pair_energy)
+            energy = energy + row_energy
+            forces = forces + pair_forces
+            components[name] = row_energy.value()
+        return energy, forces, components
+
     def _periodic_coulomb_corrections(
         self,
         positions: mx.array,
         cell: Cell,
     ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
-        correction_pairs = self._ewald_correction_pairs()
-        if correction_pairs.shape[0] == 0:
-            correction_energy = _zero_energy(positions)
-            correction_forces = mx.zeros_like(positions)
-        else:
-            correction_energy, correction_forces = self._bare_coulomb_components(
-                positions,
-                cell,
-                correction_pairs,
-                self._ewald_correction_charge_products,
-            )
+        energy, forces, components = self._periodic_coulomb_correction_sums(positions, cell)
+        return energy.value(), forces, components
 
-        exception_coulomb, exception_coulomb_forces = self._bare_coulomb_components(
-            positions,
-            cell,
-            self.exception_pairs,
-            self.exception_charge_products,
+    def _runtime_coulomb_components(
+        self,
+        cell: Cell,
+        real_energy: mx.array | EnergySum,
+        reciprocal_energy: mx.array,
+        correction_energy: EnergySum,
+        correction_components: dict[str, mx.array],
+    ) -> dict[str, mx.array]:
+        """Combine the PME energy terms before converting their total to FP32."""
+
+        self_energy = (
+            -float(self.coulomb_constant)
+            * self.pme_config.alpha
+            / float(np.sqrt(np.pi))
+            * mx.sum(self.charges * self.charges)
         )
-        one_four_pairs = self._ewald_one_four_pairs()
-        if one_four_pairs.shape[0] == 0:
-            one_four_energy = _zero_energy(positions)
-            one_four_forces = mx.zeros_like(positions)
-        else:
-            one_four_energy, one_four_forces = self._bare_coulomb_components(
-                positions,
-                cell,
-                one_four_pairs,
-                self._ewald_one_four_charge_products,
+        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
+            net_charge = mx.sum(self.charges)
+            background_energy = (
+                -float(self.coulomb_constant)
+                * float(np.pi)
+                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
+                * net_charge
+                * net_charge
             )
-        energy = correction_energy + exception_coulomb + one_four_energy
-        forces = correction_forces + exception_coulomb_forces + one_four_forces
-        components = {
-            "coulomb_exclusion_correction": correction_energy,
-            "coulomb_exception": exception_coulomb,
-            "coulomb_one_four_correction": one_four_energy,
+        else:
+            background_energy = mx.sum(self.charges * 0.0)
+        real_sum = EnergySum.of(real_energy)
+        total = real_sum + correction_energy
+        for term in (reciprocal_energy, self_energy, background_energy):
+            total = total + EnergySum.of(term)
+        return {
+            "coulomb": total.value(),
+            "coulomb_real": real_sum.value(),
+            "coulomb_reciprocal": reciprocal_energy,
+            "coulomb_self": self_energy,
+            "coulomb_background": background_energy,
+            **correction_components,
         }
-        return energy, forces, components
 
     def _periodic_coulomb_correction_forces(
         self,
@@ -3230,48 +3268,22 @@ class NonbondedPotential:
             include_self_correction=False,
             plan=self.pme_plan,
         )
-        self_energy = (
-            -float(self.coulomb_constant)
-            * self.pme_config.alpha
-            / float(np.sqrt(np.pi))
-            * mx.sum(self.charges * self.charges)
-        )
-        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-            net_charge = mx.sum(self.charges)
-            background_energy = (
-                -float(self.coulomb_constant)
-                * float(np.pi)
-                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                * net_charge
-                * net_charge
-            )
-        else:
-            background_energy = mx.sum(self.charges * 0.0)
         correction_energy, correction_forces, correction_components = (
-            self._periodic_coulomb_corrections(
-                positions,
-                cell,
-            )
-        )
-        coulomb_energy = (
-            coulomb_real_energy
-            + reciprocal_energy
-            + self_energy
-            + background_energy
-            + correction_energy
+            self._periodic_coulomb_correction_sums(positions, cell)
         )
         components = {
             "lj": lj_energy,
             "lj_dispersion_correction": dispersion_energy,
-            "coulomb": coulomb_energy,
-            "coulomb_real": coulomb_real_energy,
-            "coulomb_reciprocal": reciprocal_energy,
-            "coulomb_self": self_energy,
-            "coulomb_background": background_energy,
-            **correction_components,
+            **self._runtime_coulomb_components(
+                cell,
+                coulomb_real_energy,
+                reciprocal_energy,
+                correction_energy,
+                correction_components,
+            ),
         }
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
-        return lj_energy + coulomb_energy, forces, components
+        return lj_energy + components["coulomb"], forces, components
 
     def _runtime_tile_energy_forces_with_components(
         self,
@@ -3326,48 +3338,22 @@ class NonbondedPotential:
             include_self_correction=False,
             plan=self.pme_plan,
         )
-        self_energy = (
-            -float(self.coulomb_constant)
-            * self.pme_config.alpha
-            / float(np.sqrt(np.pi))
-            * mx.sum(self.charges * self.charges)
-        )
-        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-            net_charge = mx.sum(self.charges)
-            background_energy = (
-                -float(self.coulomb_constant)
-                * float(np.pi)
-                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                * net_charge
-                * net_charge
-            )
-        else:
-            background_energy = mx.sum(self.charges * 0.0)
         correction_energy, correction_forces, correction_components = (
-            self._periodic_coulomb_corrections(
-                positions,
-                cell,
-            )
-        )
-        coulomb_energy = (
-            coulomb_real_energy
-            + reciprocal_energy
-            + self_energy
-            + background_energy
-            + correction_energy
+            self._periodic_coulomb_correction_sums(positions, cell)
         )
         components = {
             "lj": lj_energy,
             "lj_dispersion_correction": dispersion_energy,
-            "coulomb": coulomb_energy,
-            "coulomb_real": coulomb_real_energy,
-            "coulomb_reciprocal": reciprocal_energy,
-            "coulomb_self": self_energy,
-            "coulomb_background": background_energy,
-            **correction_components,
+            **self._runtime_coulomb_components(
+                cell,
+                coulomb_real_energy,
+                reciprocal_energy,
+                correction_energy,
+                correction_components,
+            ),
         }
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
-        return lj_energy + coulomb_energy, forces, components
+        return lj_energy + components["coulomb"], forces, components
 
     def _runtime_interaction32_energy_forces_with_components(
         self,
@@ -3399,48 +3385,22 @@ class NonbondedPotential:
             include_self_correction=False,
             plan=self.pme_plan,
         )
-        self_energy = (
-            -float(self.coulomb_constant)
-            * self.pme_config.alpha
-            / float(np.sqrt(np.pi))
-            * mx.sum(self.charges * self.charges)
-        )
-        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-            net_charge = mx.sum(self.charges)
-            background_energy = (
-                -float(self.coulomb_constant)
-                * float(np.pi)
-                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                * net_charge
-                * net_charge
-            )
-        else:
-            background_energy = mx.sum(self.charges * 0.0)
         correction_energy, correction_forces, correction_components = (
-            self._periodic_coulomb_corrections(
-                positions,
-                cell,
-            )
-        )
-        coulomb_energy = (
-            coulomb_real_energy
-            + reciprocal_energy
-            + self_energy
-            + background_energy
-            + correction_energy
+            self._periodic_coulomb_correction_sums(positions, cell)
         )
         components = {
             "lj": lj_energy,
             "lj_dispersion_correction": dispersion_energy,
-            "coulomb": coulomb_energy,
-            "coulomb_real": coulomb_real_energy,
-            "coulomb_reciprocal": reciprocal_energy,
-            "coulomb_self": self_energy,
-            "coulomb_background": background_energy,
-            **correction_components,
+            **self._runtime_coulomb_components(
+                cell,
+                coulomb_real_energy,
+                reciprocal_energy,
+                correction_energy,
+                correction_components,
+            ),
         }
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
-        return lj_energy + coulomb_energy, forces, components
+        return lj_energy + components["coulomb"], forces, components
 
     def _sparse_pme_virial_tensor(
         self,
@@ -3597,45 +3557,19 @@ class NonbondedPotential:
             masses=masses,
             molecule_ids=molecule_ids,
         )
-        self_energy = (
-            -float(self.coulomb_constant)
-            * self.pme_config.alpha
-            / float(np.sqrt(np.pi))
-            * mx.sum(self.charges * self.charges)
-        )
-        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-            net_charge = mx.sum(self.charges)
-            background_energy = (
-                -float(self.coulomb_constant)
-                * float(np.pi)
-                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                * net_charge
-                * net_charge
-            )
-        else:
-            background_energy = mx.sum(self.charges * 0.0)
         correction_energy, correction_forces, correction_components = (
-            self._periodic_coulomb_corrections(
-                positions,
-                cell,
-            )
-        )
-        coulomb_energy = (
-            coulomb_real_energy
-            + reciprocal_energy
-            + self_energy
-            + background_energy
-            + correction_energy
+            self._periodic_coulomb_correction_sums(positions, cell)
         )
         components = {
             "lj": lj_energy,
             "lj_dispersion_correction": dispersion_energy,
-            "coulomb": coulomb_energy,
-            "coulomb_real": coulomb_real_energy,
-            "coulomb_reciprocal": reciprocal_energy,
-            "coulomb_self": self_energy,
-            "coulomb_background": background_energy,
-            **correction_components,
+            **self._runtime_coulomb_components(
+                cell,
+                coulomb_real_energy,
+                reciprocal_energy,
+                correction_energy,
+                correction_components,
+            ),
         }
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
 
@@ -3668,7 +3602,7 @@ class NonbondedPotential:
             cell,
             strain_centers,
             dispersion_energy=dispersion_energy,
-            background_energy=background_energy,
+            background_energy=components["coulomb_background"],
         )
         local_virial = direct_virial_tensor + molecular_correction + sparse_virial
         strain_pairs = cutoff_strain_pairs
@@ -3709,7 +3643,7 @@ class NonbondedPotential:
             include_coulomb=needs_coulomb,
         )
         virial = local_virial + reciprocal_virial + cutoff_correction
-        return lj_energy + coulomb_energy, forces, components, virial
+        return lj_energy + components["coulomb"], forces, components, virial
 
     def _runtime_energy_forces_with_components_virial_reusing_pairs(
         self,
@@ -4337,7 +4271,7 @@ class NonbondedPotential:
         self,
         positions: mx.array,
         binding: _NonbondedForceBinding,
-    ) -> tuple[mx.array, mx.array, mx.array]:
+    ) -> tuple[mx.array, mx.array | EnergySum, mx.array]:
         """Evaluate direct LJ energy, direct Coulomb energy, and forces from a binding."""
 
         interaction32 = binding.interaction32_schedule
@@ -4346,7 +4280,7 @@ class NonbondedPotential:
             if generation is None:
                 msg = "Interaction32 binding requires generation ownership"
                 raise RuntimeError(msg)
-            return _fused_half32_direct_energy_forces(
+            lj_energy, coulomb_energy, forces = _fused_half32_direct_energy_forces(
                 positions,
                 interaction32,
                 binding.box_lengths_and_inverses,
@@ -4367,6 +4301,7 @@ class NonbondedPotential:
                 return_components=True,
                 _cached_params=binding.interaction32_params,
             )
+            return lj_energy.value(), coulomb_energy, forces
         tiles = binding.tile_geometry
         if (
             tiles is not None
@@ -4557,47 +4492,24 @@ class NonbondedPotential:
             direct_space_pairs,
         )
         if fused_direct:
-            direct_energy, direct_forces = fused_parameterized_pme_direct_forces(
-                positions,
-                direct_space_pairs,
-                mx.diag(cell.matrix),
-                self.sigma,
-                self.epsilon,
-                self.charges,
-                self._compact_aligned_lj_scales(direct_space_pairs),
-                cutoff=self.cutoff,
-                shift=self.lj_shift,
-                switch_distance=self.switch_distance,
-                coulomb_constant=self.coulomb_constant,
-                alpha=self.pme_config.alpha,
+            energy, forces, _ = self._runtime_energy_forces_with_components(
+                positions, cell, direct_space_pairs
             )
-            reciprocal_energy, reciprocal_forces = pme_coulomb_reciprocal_space_energy_forces(
-                positions,
-                self.charges,
-                cell,
-                coulomb_constant=self.coulomb_constant,
-                config=self.pme_config,
-                plan=self.pme_plan,
-            )
-            regular_energy = direct_energy + reciprocal_energy
-            regular_forces = direct_forces + reciprocal_forces
-        else:
-            lj_energy, lj_forces = self._regular_lj_components(
-                positions,
-                cell,
-                direct_space_pairs,
-            )
-            pme_energy, pme_forces = pme_coulomb_total_energy_forces(
-                positions,
-                self.charges,
-                cell,
-                coulomb_constant=self.coulomb_constant,
-                config=self.pme_config,
-                direct_space_pairs=direct_space_pairs,
-                plan=self.pme_plan,
-            )
-            regular_energy = lj_energy + pme_energy
-            regular_forces = lj_forces + pme_forces
+            return energy, forces
+        lj_energy, lj_forces = self._regular_lj_components(
+            positions,
+            cell,
+            direct_space_pairs,
+        )
+        pme_energy, pme_forces = pme_coulomb_total_energy_forces(
+            positions,
+            self.charges,
+            cell,
+            coulomb_constant=self.coulomb_constant,
+            config=self.pme_config,
+            direct_space_pairs=direct_space_pairs,
+            plan=self.pme_plan,
+        )
         exception_lj, exception_lj_forces = self._exception_lj_components(positions, cell)
         dispersion_energy = self._dispersion_correction_energy(cell)
         correction_energy, correction_forces, _ = self._periodic_coulomb_corrections(
@@ -4605,8 +4517,8 @@ class NonbondedPotential:
             cell,
         )
         return (
-            regular_energy + exception_lj + dispersion_energy + correction_energy,
-            regular_forces + exception_lj_forces + correction_forces,
+            lj_energy + pme_energy + exception_lj + dispersion_energy + correction_energy,
+            lj_forces + pme_forces + exception_lj_forces + correction_forces,
         )
 
     def _pme_direct_space_energy_forces(

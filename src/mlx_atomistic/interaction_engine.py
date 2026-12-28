@@ -14,6 +14,7 @@ import mlx.core as mx
 import numpy as np
 from scipy.spatial import cKDTree
 
+from mlx_atomistic._energy_sum import EnergySum
 from mlx_atomistic.core import as_mx_array
 from mlx_atomistic.metal_kernels import (
     _INTERACTION32_GROUPS_PER_THREADGROUP,
@@ -2340,7 +2341,7 @@ def _fused_half32_direct_energy_forces(
     return_components: bool = False,
     _simdgroups_per_threadgroup: int = 4,
     _cached_params: mx.array | None = None,
-) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
+) -> tuple[mx.array, mx.array] | tuple[EnergySum, EnergySum, mx.array]:
     if isinstance(schedule, _FusedHalfSchedule32):
         schedule = _fused_half_schedule_to_device32(schedule)
     if expected_generation is not None and (
