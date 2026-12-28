@@ -286,6 +286,11 @@ def strip_covalent_active_region(
     charge zeroed and distributed equally onto its non-boundary environment
     neighbors ``M2``, conserving total system charge to FP64 machine precision.
 
+    The boundary graph includes constrained X-H bonds even when the bond
+    force omits them. It skips rigid water H-H constraints and long 1-3
+    springs identified by angle endpoints. Term removal always uses the
+    original force rows.
+
     ``metadata.protocol_metadata["covalent_mlmm"]`` records the active indices,
     internal active bonds, cut link-bond specifications, charge scheme, row
     counts, and source array digest under schema
@@ -345,7 +350,7 @@ def strip_covalent_active_region(
     symbols = np.asarray(prepared.symbols)
     active_set = set(active.tolist())
     active_order = {int(atom): idx for idx, atom in enumerate(active.tolist())}
-    bonds_arr = np.asarray(prepared.bonds, dtype=np.int64).reshape((-1, 2))
+    bonds_arr = _covalent_edges(prepared)
     adj = _bond_adjacency(prepared.atom_count, bonds_arr)
     cut_bonds = _detect_cut_bonds(bonds_arr, active_set, active_order)
 
@@ -449,7 +454,7 @@ def strip_covalent_active_region(
         inside_rows[name] = inside
         boundary_rows[name] = boundary
 
-    active_bonds = bonds_arr[inside_rows["bonds"]]
+    active_bonds = bonds_arr[np.isin(bonds_arr, active).all(axis=1)]
 
     updates: dict[str, Any] = {}
     if charge_scheme == "shift" and cut_bonds:
@@ -688,6 +693,63 @@ def _require_unrepartitioned_active_masses(
         atol=1.0e-6,
     ):
         raise SoluteStripError("active region hydrogen masses were repartitioned")
+
+
+def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
+    """Recover bond connectivity separately from the force and constraint rows.
+
+    Some imports put Urey-Bradley springs in the bond force and store X-H
+    bonds only as constraints. Use equilibrium lengths, never snapshot
+    distances, to distinguish ambiguous rows. A real small-ring bond can
+    be the end pair of an angle, so retain short bonds and known angle legs.
+    """
+    from mlx_atomistic.prep.builder._chemistry import COVALENT_RADII
+
+    symbols = prepared.symbols.tolist()
+    units = prepared.metadata.units
+    length_unit = units.get("coordinates") or units.get("length") or "angstrom"
+    to_angstrom = 10.0 if length_unit in {"nanometer", "nm"} else 1.0
+
+    def pair(i: int, j: int) -> tuple[int, int]:
+        return (i, j) if i < j else (j, i)
+
+    def bond_length_limit(i: int, j: int) -> float | None:
+        r1 = COVALENT_RADII.get(symbols[i])
+        r2 = COVALENT_RADII.get(symbols[j])
+        if r1 is None or r2 is None:
+            return None
+        return r1 + r2 + 0.3
+
+    legs = set()
+    ends = set()
+    for i, j, k in prepared.angles.tolist():
+        legs.update((pair(i, j), pair(j, k)))
+        ends.add(pair(i, k))
+    only_ends = ends - legs
+    edges: dict[tuple[int, int], None] = {}
+    for (i, j), length in zip(prepared.bonds.tolist(), prepared.bond_length, strict=True):
+        edge = pair(i, j)
+        if edge in only_ends:
+            limit = bond_length_limit(i, j)
+            if limit is not None and float(length) * to_angstrom > limit:
+                continue
+        edges[edge] = None
+
+    for (i, j), length in zip(
+        prepared.constraints.tolist(), prepared.constraint_distance, strict=True
+    ):
+        edge = pair(i, j)
+        if edge in edges or edge in only_ends:
+            continue
+        # Distance constraints need not be chemical bonds. Use angle legs
+        # for constrained heavy pairs and short X-H lengths for rigid waters.
+        xh = (symbols[i] == "H") != (symbols[j] == "H")
+        if not xh and (edge not in legs or symbols[i] == "H"):
+            continue
+        limit = bond_length_limit(i, j)
+        if limit is not None and 0.0 < float(length) * to_angstrom <= limit:
+            edges[edge] = None
+    return np.asarray(list(edges), dtype=np.int64).reshape((-1, 2))
 
 
 def _bond_adjacency(atom_count: int, bonds: np.ndarray) -> dict[int, set[int]]:

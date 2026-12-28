@@ -1658,3 +1658,65 @@ def test_covalent_mlmm_rejects_duplicate_link_specs_and_subset_mlip():
             atom_count=26,
             atomic_numbers=z_qm,
         )
+
+
+@pytest.mark.parametrize("length_unit", ["angstrom", "nanometer"])
+def test_covalent_cut_recovers_constrained_hydrogens_and_ignores_13_springs(length_unit):
+    from mlx_atomistic.prep.mlmm import _covalent_edges
+
+    full = _build_peptide_chromophore_system(with_pme=False)
+    expected = strip_covalent_active_region(full, CR2_ACTIVE)
+    # Move one active N-H and one environment N-H out of the bond force.
+    # The first is already constrained. Store the second with reversed indices.
+    keep = [tuple(pair) not in {(5, 11), (13, 14)} for pair in full.bonds]
+    unit = 0.1 if length_unit == "nanometer" else 1.0
+    original = np.linalg.norm(full.positions[13] - full.positions[14])
+    # The angle 9-13-14 crosses the cut. 14-13-15 and 5-6-7 stay on one side.
+    modified = replace(
+        full,
+        metadata=replace(
+            full.metadata,
+            units={**full.metadata.units, "coordinates": length_unit, "length": length_unit},
+        ),
+        bonds=np.vstack([full.bonds[keep], [[9, 14], [14, 15], [5, 7]]]).astype(np.int32),
+        bond_length=np.r_[full.bond_length[keep], 2.12, 2.10, 2.35] * unit,
+        bond_k=np.r_[full.bond_k[keep], 100., 100., 100.],
+        constraints=np.vstack([full.constraints, [[14, 13]]]).astype(np.int32),
+        constraint_distance=np.r_[full.constraint_distance, original] * unit,
+    )
+    stripped = strip_covalent_active_region(modified, CR2_ACTIVE)
+    saved = stripped.metadata.protocol_metadata["covalent_mlmm"]
+    baseline = expected.metadata.protocol_metadata["covalent_mlmm"]
+    assert saved["link_bonds"] == baseline["link_bonds"]
+    assert saved["link_bonds"][1]["m2_indices"] == [14, 15]
+    np.testing.assert_array_equal(stripped.charges, expected.charges)
+    np.testing.assert_allclose(
+        stripped.nonbonded_exception_charge_product,
+        expected.nonbonded_exception_charge_product,
+    )
+    edge_set = {tuple(sorted(edge)) for edge in _covalent_edges(modified)}
+    assert edge_set == {tuple(sorted(edge)) for edge in full.bonds}
+    assert (24, 25) not in edge_set
+    assert (5, 11) in {tuple(sorted(edge)) for edge in saved["active_bonds"]}
+    # Filtering the graph must not delete actual classical boundary force rows.
+    assert [9, 14] in stripped.bonds.tolist()
+    assert [14, 15] in stripped.bonds.tolist()
+    assert [5, 7] not in stripped.bonds.tolist()
+    with pytest.raises(SoluteStripError, match="hydrogen"):
+        strip_covalent_active_region(modified, CR2_ACTIVE[CR2_ACTIVE != 11])
+
+
+def test_covalent_cut_does_not_double_count_a_constrained_bond_or_invent_long_contacts():
+    full = _build_peptide_chromophore_system(with_pme=False)
+    modified = replace(
+        full,
+        constraints=np.vstack([full.constraints, [[14, 13], [13, 17]]]).astype(np.int32),
+        constraint_distance=np.r_[full.constraint_distance, 1.0, 2.4],
+    )
+    stripped = strip_covalent_active_region(modified, CR2_ACTIVE)
+    assert stripped.metadata.protocol_metadata["covalent_mlmm"]["link_bonds"][1][
+        "m2_indices"
+    ] == [14, 15]
+    np.testing.assert_array_equal(
+        stripped.charges, strip_covalent_active_region(full, CR2_ACTIVE).charges
+    )
