@@ -35,6 +35,7 @@ from mlx_atomistic.qc._eri_metal import (
     can_use_metal_eri_3c,
     compute_aux_schwarz_bounds,
     compute_eri_3c_metal,
+    compute_eri_3c_metal_with_info,
     compute_schwarz_shell_pair_bounds,
 )
 from mlx_atomistic.qc._gto_kernels import (
@@ -302,6 +303,38 @@ def test_schwarz_bounds_general_contractions_and_validation() -> None:
         compute_schwarz_shell_pair_bounds("sto-3g")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="BasisSet"):
         compute_aux_schwarz_bounds("def2-svp-jkfit")  # type: ignore[arg-type]
+
+
+def _basis_with_zero_contractions() -> BasisSet:
+    """Return s and p shells on H2 whose second column uses only the last primitive."""
+    mol = _sys_from_angstrom(_H2_ANGSTROM)
+    shells = tuple(
+        BasisShell.from_raw(
+            atom_index=atom,
+            center_bohr=mol.positions_bohr[atom],
+            angular_momentum=ang,
+            exponents=np.array([4.0, 1.0, 0.3]),
+            raw_coefficients=np.array([[0.2, 0.0], [0.5, 0.0], [0.4, 1.0]]),
+        )
+        for atom in range(2)
+        for ang in range(2)
+    )
+    return BasisSet("zeros", "orbital", True, shells, 16, 1)
+
+
+def test_schwarz_bounds_hold_with_zero_contraction_coefficients() -> None:
+    basis = _basis_with_zero_contractions()
+    _assert_schwarz_holds(basis, basis)
+
+
+@pytest.mark.gpu
+def test_gpu_parity_with_zero_contraction_coefficients(monkeypatch: pytest.MonkeyPatch) -> None:
+    basis = _basis_with_zero_contractions()
+    ref = compute_eri_3c_tensor(basis, basis)
+    with metal_device(monkeypatch):
+        got, info = compute_eri_3c_metal_with_info(basis, basis)
+    assert info.used_fp32
+    assert float(np.max(np.abs(got - ref))) < 2e-5
 
 
 def test_scaled_hermite_recurrence_matches_reference_and_avoids_overflow() -> None:

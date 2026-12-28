@@ -16,7 +16,7 @@ from mlx_atomistic.qc._spherical import (
     common_fac_sp,
     n_cart,
 )
-from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.basis import BasisSet, BasisShell
 
 _TWO_PI_5_2 = 2.0 * (math.pi**2.5)
 _ERI3C_SCRATCH_CAP_BYTES = 64 << 20
@@ -43,6 +43,24 @@ class _ContractedSubShell:
     spherical: bool
 
 
+def _contraction_primitives(shell: BasisShell, col: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the exponents and effective coefficients that one contraction column uses.
+
+    General contractions list every primitive in every column, often with a coefficient of
+    exactly zero. Such a primitive adds nothing to an integral or a derivative. The stored
+    coefficient decides, not its scaled value, so no column that `BasisShell` accepts
+    becomes empty.
+    """
+
+    stored = shell.coefficients[:, col]
+    sp_fac = common_fac_sp(shell.angular_momentum)
+    effective = np.ascontiguousarray(stored * sp_fac, dtype=np.float64)
+    used = stored != 0.0
+    if np.all(used):
+        return shell.exponents, effective
+    return shell.exponents[used], effective[used]
+
+
 def _expand_basis(basis: BasisSet) -> list[_ContractedSubShell]:
     """Split any general-contraction shells into single-contraction subshells."""
 
@@ -51,14 +69,13 @@ def _expand_basis(basis: BasisSet) -> list[_ContractedSubShell]:
     for sh in basis.shells:
         ang = sh.angular_momentum
         n_func = sh.n_functions_per_contraction
-        sp_fac = common_fac_sp(ang)
         for col in range(sh.n_contractions):
-            eff_c = np.ascontiguousarray(sh.coefficients[:, col] * sp_fac, dtype=np.float64)
+            exponents, eff_c = _contraction_primitives(sh, col)
             subshells.append(
                 _ContractedSubShell(
                     ang=ang,
                     center=sh.center_bohr,
-                    exponents=sh.exponents,
+                    exponents=exponents,
                     eff_coeffs=eff_c,
                     ao_start=offset,
                     ao_stop=offset + n_func,

@@ -30,6 +30,13 @@ from mlx_atomistic.qc import (
     run_rimp2,
 )
 from mlx_atomistic.qc._boys import boys_f
+from mlx_atomistic.qc._gto_grad_kernels import (
+    _expand_basis_grad,
+    contract_1e_gradients,
+    contract_eri_2c_gradient,
+    contract_eri_3c_gradient,
+)
+from mlx_atomistic.qc._gto_kernels import _expand_basis
 from mlx_atomistic.qc._spherical import (
     cart_exponents,
     cart_to_sph_matrix,
@@ -849,6 +856,113 @@ def test_angular_bounds_extreme_exponents_mutation_and_input_validation():
             build_ri_integrals(h2, "sto-3g", pair_screen_tol=bad_val)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="lindep"):
             build_ri_integrals(h2, "sto-3g", lindep=bad_val)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("expand", [_expand_basis, _expand_basis_grad])
+def test_expansion_skips_only_exactly_zero_contraction_coefficients(expand):
+    exponents = np.array([9.0, 3.0, 1.0, 0.2])
+    # 5e-324 is the smallest positive double. The s prefactor rounds it to zero.
+    coefficients = np.array(
+        [[0.5, 0.0, 0.0], [0.4, 1e-300, 0.0], [0.3, -0.0, 5e-324], [0.2, 0.7, 0.0]]
+    )
+    general = BasisShell(0, np.zeros(3), 0, exponents, coefficients)
+    dense = BasisShell(0, np.zeros(3), 1, np.array([0.6, 0.1]), np.array([0.8, 0.3]))
+    basis = BasisSet("zeros", "orbital", True, (general, dense), 6, 1)
+    subshells = expand(basis)
+
+    used = ([0, 1, 2, 3], [1, 3], [2])
+    assert [(sub.ao_start, sub.ao_stop) for sub in subshells] == [(0, 1), (1, 2), (2, 3), (3, 6)]
+    for col, rows in enumerate(used):
+        np.testing.assert_array_equal(subshells[col].exponents, exponents[rows])
+        np.testing.assert_array_equal(
+            subshells[col].eff_coeffs, coefficients[rows, col] * common_fac_sp(0)
+        )
+    # Columns without a zero keep the arrays of the shell. The input is never rewritten.
+    assert subshells[0].exponents is general.exponents
+    assert subshells[3].exponents is dense.exponents
+    np.testing.assert_array_equal(general.coefficients, coefficients)
+
+
+def _as_primitive_shells(basis):
+    """Return one shell per primitive and the matrix that contracts them to ``basis``."""
+    shells, columns = [], []
+    for shell in basis.shells:
+        identity = np.eye(shell.n_functions_per_contraction)
+        columns.append(np.kron(shell.coefficients, identity))
+        shells += [
+            BasisShell(
+                shell.atom_index,
+                shell.center_bohr,
+                shell.angular_momentum,
+                np.array([exponent]),
+                np.array([1.0]),
+            )
+            for exponent in shell.exponents
+        ]
+    contraction = scipy.linalg.block_diag(*columns)
+    return (
+        BasisSet("primitives", "orbital", True, tuple(shells), len(contraction), basis.max_l),
+        contraction,
+    )
+
+
+def test_zero_contraction_coefficients_leave_integrals_and_derivatives_unchanged():
+    system = MolecularSystem.from_positions(
+        ["N", "H"], [[0.0, 0.0, 0.0], [0.4, -0.7, 1.6]], unit="bohr"
+    )
+    tables = (
+        (0, 0, [20.0, 4.0, 1.1, 0.3], [[0.1, 0, 0], [0.5, -0.2, 0], [0.5, 0.7, 0], [0, 0.4, 1]]),
+        (0, 1, [3.0, 0.9, 0.2], [[0.3, 0], [0.8, 0], [0, 1]]),
+        (1, 0, [2.5, 0.4], [[0.4, 0], [0.7, 1]]),
+        (1, 2, [1.4, 0.8], [[0.6, 0], [0, 1]]),
+    )
+    shells = tuple(
+        BasisShell(atom, system.positions_bohr[atom], ang, np.array(exps), np.array(coeffs))
+        for atom, ang, exps, coeffs in tables
+    )
+    n_ao = sum(shell.n_functions for shell in shells)
+    basis = BasisSet("general", "orbital", True, shells, n_ao, 2)
+    primitives, contraction = _as_primitive_shells(basis)
+
+    def assert_close(actual, expected):
+        scale = max(1.0, float(np.max(np.abs(expected))))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-12 * scale)
+
+    for matrix in (
+        compute_overlap,
+        compute_kinetic,
+        compute_eri_2c,
+        lambda b: compute_nuclear_attraction(system, b),
+    ):
+        assert_close(matrix(basis), contraction.T @ matrix(primitives) @ contraction)
+    primitive_eri = compute_eri_3c(primitives, primitives, pair_screen_tol=0.0)
+    assert_close(
+        compute_eri_3c(basis, basis, pair_screen_tol=0.0),
+        np.einsum("Pp,Mm,Nn,PMN->pmn", *[contraction] * 3, primitive_eri, optimize=True),
+    )
+
+    rng = np.random.default_rng(11)
+    density, weighted = (m + m.T for m in rng.normal(size=(2, n_ao, n_ao)))
+    gamma = rng.normal(size=(n_ao, n_ao, n_ao))
+    gamma += gamma.transpose(0, 2, 1)
+
+    def expand(matrix):
+        return contraction @ matrix @ contraction.T
+
+    assert_close(
+        contract_1e_gradients(system, basis, density, weighted),
+        contract_1e_gradients(system, primitives, expand(density), expand(weighted)),
+    )
+    assert_close(
+        contract_eri_2c_gradient(basis, density),
+        contract_eri_2c_gradient(primitives, expand(density)),
+    )
+    primitive_gamma = np.einsum("Pp,Mm,Nn,pmn->PMN", *[contraction] * 3, gamma, optimize=True)
+    options = {"pair_screen_tol": 0.0, "backend": "cpu"}
+    assert_close(
+        contract_eri_3c_gradient(basis, basis, gamma, **options),
+        contract_eri_3c_gradient(primitives, primitives, primitive_gamma, **options),
+    )
 
 
 @pytest.mark.reference

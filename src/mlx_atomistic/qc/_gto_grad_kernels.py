@@ -15,6 +15,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _ao_indices_for_shell_chunk,
     _build_single_center_cart_h,
     _check_finite_array,
+    _contraction_primitives,
     _coulomb_r_tensor,
     _gaussian_pair_decay,
     _hermite_e_1d,
@@ -25,7 +26,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _tuv_index_map,
     _tuv_list,
 )
-from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
+from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.integrals import _as_real_f64_contiguous, _validate_basis_matches_system
 from mlx_atomistic.qc.molecule import MolecularSystem
@@ -77,15 +78,14 @@ def _expand_basis_grad(basis: BasisSet) -> list[_GradSubShell]:
     for sh in basis.shells:
         ang = sh.angular_momentum
         n_func = sh.n_functions_per_contraction
-        sp_fac = common_fac_sp(ang)
         for col in range(sh.n_contractions):
-            eff_c = np.ascontiguousarray(sh.coefficients[:, col] * sp_fac, dtype=np.float64)
+            exponents, eff_c = _contraction_primitives(sh, col)
             subshells.append(
                 _GradSubShell(
                     atom_index=sh.atom_index,
                     ang=ang,
                     center=sh.center_bohr,
-                    exponents=sh.exponents,
+                    exponents=exponents,
                     eff_coeffs=eff_c,
                     ao_start=offset,
                     ao_stop=offset + n_func,
