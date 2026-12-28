@@ -42,6 +42,7 @@ from mlx_atomistic.dft import periodic_gth as periodic_gth_module
 from mlx_atomistic.dft import periodic_upf as periodic_upf_module
 from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.potentials import hartree_potential
+from tests.helpers.metal import metal_device
 
 _Q_POINT = (0.125, -0.0625, 0.1875)
 _MINUS_Q_POINT = (-0.125, 0.0625, -0.1875)
@@ -870,112 +871,107 @@ def test_spin_bands_memory_denial_and_import_isolation(upf_nlcc_3ion_scf, monkey
 
 @pytest.mark.gpu
 def test_spin_bands_metal_parity_dispatch_and_memory(monkeypatch):
-    if not mx.metal.is_available():
-        pytest.skip("Metal GPU is not available")
     system = _upf_3ion_nlcc_system()
     path = _archive_path()
     scf_cfg = _spin_diis_config(magnetization=1.0)
     band_cfg = PeriodicDavidsonConfig(max_iterations=60, tolerance=1.0e-6, max_subspace_size=24)
 
-    previous_device = mx.default_device()
-    previous_cache_limit = None
-    try:
-        mx.set_default_device(mx.cpu)
-        scf_cpu = run_periodic_scf(
-            system,
-            cutoff_hartree=5.0,
-            kpoint_mesh=GammaCenteredGrid((1, 1, 1)),
-            n_bands=4,
-            config=scf_cfg,
-        )
-        bands_cpu = run_periodic_spin_band_energies(
-            system, scf_cpu, path, n_bands=4, guard_bands=1, config=band_cfg
-        )
+    scf_cpu = run_periodic_scf(
+        system,
+        cutoff_hartree=5.0,
+        kpoint_mesh=GammaCenteredGrid((1, 1, 1)),
+        n_bands=4,
+        config=scf_cfg,
+    )
+    bands_cpu = run_periodic_spin_band_energies(
+        system, scf_cpu, path, n_bands=4, guard_bands=1, config=band_cfg
+    )
 
-        mx.set_default_device(mx.gpu)
-        outer_cap = 32 * 1024 * 1024
+    outer_cap = 32 * 1024 * 1024
+    with metal_device(monkeypatch):
         previous_cache_limit = mx.set_cache_limit(outer_cap)
-        scf_gpu = run_periodic_scf(
-            system,
-            cutoff_hartree=5.0,
-            kpoint_mesh=GammaCenteredGrid((1, 1, 1)),
-            n_bands=4,
-            config=scf_cfg,
-        )
-        assert scf_cpu.converged and scf_gpu.converged
-
-        stats = {"xc": 0, "admit": 0, "core": 0, "up": 0, "down": 0}
-        orig_xc = ProductionSpinPBEExchangeCorrelation.evaluate
-        orig_apply = periodic_band_module._DavidsonScheduler.apply
-        orig_admit = _admission.admit
-        orig_core = periodic_upf_module._upf_core_charge_density_grid_impl
-
-        def traced_xc(self, up, down, grid):
-            if "gpu" in str(mx.default_device()).lower():
-                stats["xc"] += 1
-            return orig_xc(self, up, down, grid)
-
-        def traced_apply(self, tickets):
-            if "gpu" in str(mx.default_device()).lower():
-                for ticket in tickets:
-                    if ticket.lane_id.endswith(":up"):
-                        stats["up"] += 1
-                    elif ticket.lane_id.endswith(":down"):
-                        stats["down"] += 1
-            return orig_apply(self, tickets)
-
-        def counted_admit(*args, **kwargs):
-            stats["admit"] += 1
-            return orig_admit(*args, **kwargs)
-
-        def counted_core(*args, **kwargs):
-            stats["core"] += 1
-            return orig_core(*args, **kwargs)
-
-        with monkeypatch.context() as scoped:
-            scoped.setattr(ProductionSpinPBEExchangeCorrelation, "evaluate", traced_xc)
-            scoped.setattr(periodic_band_module._DavidsonScheduler, "apply", traced_apply)
-            scoped.setattr(_admission, "admit", counted_admit)
-            scoped.setattr(periodic_upf_module, "_upf_core_charge_density_grid_impl", counted_core)
-            bands_gpu = run_periodic_spin_band_energies(
-                system, scf_gpu, path, n_bands=4, guard_bands=1, config=band_cfg
-            )
-
-        assert stats["xc"] == 1 and stats["admit"] == 1 and stats["core"] == 0
-        assert stats["up"] > 0 and stats["down"] > 0
-        assert mx.set_cache_limit(outer_cap) == outer_cap
-
-        up_gpu, dn_gpu = (
-            np.asarray(bands_gpu.up.eigenvalues, dtype=np.float64),
-            np.asarray(bands_gpu.down.eigenvalues, dtype=np.float64),
-        )
-        up_cpu, dn_cpu = (
-            np.asarray(bands_cpu.up.eigenvalues, dtype=np.float64),
-            np.asarray(bands_cpu.down.eigenvalues, dtype=np.float64),
-        )
-        np.testing.assert_allclose(up_gpu, up_cpu, atol=5.0e-5)
-        np.testing.assert_allclose(dn_gpu, dn_cpu, atol=5.0e-5)
-        np.testing.assert_allclose(up_gpu[0], _ARCHIVE_UPF_GAMMA_UP, atol=1.0e-4)
-        np.testing.assert_allclose(dn_gpu[0], _ARCHIVE_UPF_GAMMA_DOWN, atol=1.0e-4)
-        np.testing.assert_allclose(up_gpu[1], _ARCHIVE_UPF_Q_UP, atol=1.0e-4)
-        np.testing.assert_allclose(dn_gpu[1], _ARCHIVE_UPF_Q_DOWN, atol=1.0e-4)
-        np.testing.assert_array_equal(up_gpu[0], up_gpu[3])
-        np.testing.assert_array_equal(dn_gpu[0], dn_gpu[3])
-        np.testing.assert_allclose(up_gpu[1], up_gpu[2], atol=2.0e-5)
-        np.testing.assert_allclose(dn_gpu[1], dn_gpu[2], atol=2.0e-5)
-
-        with pytest.raises(RuntimeError, match=r"spin (up|down) at path point 0"):
-            run_periodic_spin_band_energies(
+        try:
+            scf_gpu = run_periodic_scf(
                 system,
-                scf_gpu,
-                BandPath([KPoint(_Q_POINT, coordinate_system="reduced")]),
+                cutoff_hartree=5.0,
+                kpoint_mesh=GammaCenteredGrid((1, 1, 1)),
                 n_bands=4,
-                config=PeriodicDavidsonConfig(
-                    max_iterations=1, tolerance=1.0e-12, max_subspace_size=8
-                ),
+                config=scf_cfg,
             )
-        assert mx.set_cache_limit(outer_cap) == outer_cap
-    finally:
-        if previous_cache_limit is not None:
+            assert scf_cpu.converged and scf_gpu.converged
+
+            stats = {"xc": 0, "admit": 0, "core": 0, "up": 0, "down": 0}
+            orig_xc = ProductionSpinPBEExchangeCorrelation.evaluate
+            orig_apply = periodic_band_module._DavidsonScheduler.apply
+            orig_admit = _admission.admit
+            orig_core = periodic_upf_module._upf_core_charge_density_grid_impl
+
+            def traced_xc(self, up, down, grid):
+                if "gpu" in str(mx.default_device()).lower():
+                    stats["xc"] += 1
+                return orig_xc(self, up, down, grid)
+
+            def traced_apply(self, tickets):
+                if "gpu" in str(mx.default_device()).lower():
+                    for ticket in tickets:
+                        if ticket.lane_id.endswith(":up"):
+                            stats["up"] += 1
+                        elif ticket.lane_id.endswith(":down"):
+                            stats["down"] += 1
+                return orig_apply(self, tickets)
+
+            def counted_admit(*args, **kwargs):
+                stats["admit"] += 1
+                return orig_admit(*args, **kwargs)
+
+            def counted_core(*args, **kwargs):
+                stats["core"] += 1
+                return orig_core(*args, **kwargs)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(ProductionSpinPBEExchangeCorrelation, "evaluate", traced_xc)
+                scoped.setattr(periodic_band_module._DavidsonScheduler, "apply", traced_apply)
+                scoped.setattr(_admission, "admit", counted_admit)
+                scoped.setattr(
+                    periodic_upf_module, "_upf_core_charge_density_grid_impl", counted_core
+                )
+                bands_gpu = run_periodic_spin_band_energies(
+                    system, scf_gpu, path, n_bands=4, guard_bands=1, config=band_cfg
+                )
+
+            assert stats["xc"] == 1 and stats["admit"] == 1 and stats["core"] == 0
+            assert stats["up"] > 0 and stats["down"] > 0
+            assert mx.set_cache_limit(outer_cap) == outer_cap
+
+            up_gpu, dn_gpu = (
+                np.asarray(bands_gpu.up.eigenvalues, dtype=np.float64),
+                np.asarray(bands_gpu.down.eigenvalues, dtype=np.float64),
+            )
+            up_cpu, dn_cpu = (
+                np.asarray(bands_cpu.up.eigenvalues, dtype=np.float64),
+                np.asarray(bands_cpu.down.eigenvalues, dtype=np.float64),
+            )
+            np.testing.assert_allclose(up_gpu, up_cpu, atol=5.0e-5)
+            np.testing.assert_allclose(dn_gpu, dn_cpu, atol=5.0e-5)
+            np.testing.assert_allclose(up_gpu[0], _ARCHIVE_UPF_GAMMA_UP, atol=1.0e-4)
+            np.testing.assert_allclose(dn_gpu[0], _ARCHIVE_UPF_GAMMA_DOWN, atol=1.0e-4)
+            np.testing.assert_allclose(up_gpu[1], _ARCHIVE_UPF_Q_UP, atol=1.0e-4)
+            np.testing.assert_allclose(dn_gpu[1], _ARCHIVE_UPF_Q_DOWN, atol=1.0e-4)
+            np.testing.assert_array_equal(up_gpu[0], up_gpu[3])
+            np.testing.assert_array_equal(dn_gpu[0], dn_gpu[3])
+            np.testing.assert_allclose(up_gpu[1], up_gpu[2], atol=2.0e-5)
+            np.testing.assert_allclose(dn_gpu[1], dn_gpu[2], atol=2.0e-5)
+
+            with pytest.raises(RuntimeError, match=r"spin (up|down) at path point 0"):
+                run_periodic_spin_band_energies(
+                    system,
+                    scf_gpu,
+                    BandPath([KPoint(_Q_POINT, coordinate_system="reduced")]),
+                    n_bands=4,
+                    config=PeriodicDavidsonConfig(
+                        max_iterations=1, tolerance=1.0e-12, max_subspace_size=8
+                    ),
+                )
+            assert mx.set_cache_limit(outer_cap) == outer_cap
+        finally:
             mx.set_cache_limit(previous_cache_limit)
-        mx.set_default_device(previous_device)

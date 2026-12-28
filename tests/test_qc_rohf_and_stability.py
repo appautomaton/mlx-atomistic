@@ -31,6 +31,7 @@ from mlx_atomistic.qc import (
     run_ri_uhf,
     run_uhf,
 )
+from mlx_atomistic.qc._backend import ensure_ozaki_available
 from mlx_atomistic.qc._rohf_newton import (
     build_rohf_hessian_product,
     minimize_rohf_energy,
@@ -2026,13 +2027,26 @@ def test_rohf_gpu_backends_reach_the_cpu_state_after_stalls_and_retries(backend:
 
     if not mx.metal.is_available():
         pytest.skip("Apple Silicon Metal GPU unavailable")
+    if backend == "ozaki":
+        try:
+            ensure_ozaki_available()
+        except (RuntimeError, MemoryError) as exc:
+            pytest.skip(f"Ozaki Metal 4 unavailable: {exc}")
+
+    expected_route = "gpu" if backend == "ozaki" else "gpu_fp32"
+    ozaki_kwargs = {"ozaki_min_dim": 0, "ozaki_min_ops": 0} if backend == "ozaki" else {}
 
     for basis in ("def2-svp", "sto-3g"):
         _, ri = _ion_pair("F", basis)
         cpu = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
-        config = ROHFConfig(backend=backend, grad_tol=1e-6)  # type: ignore[arg-type]
+        config = ROHFConfig(backend=backend, grad_tol=1e-6, **ozaki_kwargs)  # type: ignore[arg-type]
         gpu = run_rohf(ri, spin=1, config=config)
         assert gpu.converged and gpu.backend_used == backend
+        assert gpu.gemm_info
+        if backend == "ozaki":
+            assert all(info.route == expected_route for info in gpu.gemm_info)
+        else:
+            assert any(info.route == expected_route for info in gpu.gemm_info)
         assert gpu.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=1e-8)
         _assert_result_describes_one_state(gpu, ri)
 
@@ -2044,17 +2058,35 @@ def test_rohf_gpu_backends_report_and_follow_a_saddle_point(backend: str) -> Non
 
     if not mx.metal.is_available():
         pytest.skip("Apple Silicon Metal GPU unavailable")
+    if backend == "ozaki":
+        try:
+            ensure_ozaki_available()
+        except (RuntimeError, MemoryError) as exc:
+            pytest.skip(f"Ozaki Metal 4 unavailable: {exc}")
+
+    expected_route = "gpu" if backend == "ozaki" else "gpu_fp32"
+    ozaki_kwargs = {"ozaki_min_dim": 0, "ozaki_min_ops": 0} if backend == "ozaki" else {}
 
     ri = build_ri_integrals(_nh2(), "sto-3g", aux_basis="def2-svp-jkfit")
     start = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
     follow = ROHFConfig(backend="cpu", stability="follow")
     cpu = run_rohf(ri, spin=1, config=follow, initial_mo_coefficients=start)
-    config = ROHFConfig(backend=backend, grad_tol=1e-6)  # type: ignore[arg-type]
+    config = ROHFConfig(backend=backend, grad_tol=1e-6, **ozaki_kwargs)  # type: ignore[arg-type]
     with pytest.warns(RuntimeWarning, match="saddle point"):
         checked = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=start)
     assert checked.converged and checked.stability == "unstable"
+    assert checked.gemm_info
+    if backend == "ozaki":
+        assert all(info.route == expected_route for info in checked.gemm_info)
+    else:
+        assert any(info.route == expected_route for info in checked.gemm_info)
     follow = replace(config, stability="follow")
     lower = run_rohf(ri, spin=1, config=follow, initial_mo_coefficients=start)
     assert lower.converged and lower.stability == cpu.stability == "no_instability_found"
+    assert lower.gemm_info
+    if backend == "ozaki":
+        assert all(info.route == expected_route for info in lower.gemm_info)
+    else:
+        assert any(info.route == expected_route for info in lower.gemm_info)
     assert lower.stability_moves == cpu.stability_moves == 1
     assert lower.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=1e-8)

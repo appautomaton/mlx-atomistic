@@ -4,6 +4,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.md as md_mod
+import mlx_atomistic.neighbors as neighbors_mod
 from mlx_atomistic import _admission
 from mlx_atomistic.artifacts import MLXCompatibilityError, validate_mlx_compatibility
 from mlx_atomistic.constraints import (
@@ -26,6 +28,7 @@ from mlx_atomistic.replica_exchange import (
     simulate_replica_exchange,
     temperature_exchange_probability,
 )
+from tests.helpers.metal import metal_device
 
 
 @dataclass(frozen=True)
@@ -1769,3 +1772,376 @@ def test_simulate_replica_exchange_admission_accounts_for_neighbors_and_constrai
         )
     assert mgr_small.neighbor_list is None
     assert mgr_small.rebuild_count == 0
+
+
+def _periodic_dimer_remd_inputs() -> tuple[Cell, list[SimulationState], DistanceConstraints]:
+    """Build a 12-atom periodic dimer ensemble with 3 replicas and 6 rigid bonds."""
+
+    cell = Cell.cubic(10.0)
+    centers = np.array(
+        [
+            [1.5, 1.5, 1.5],
+            [4.2, 1.8, 1.5],
+            [7.2, 1.6, 1.7],
+            [1.7, 5.2, 5.0],
+            [4.6, 5.0, 5.3],
+            [7.5, 5.4, 5.1],
+        ],
+        dtype=np.float32,
+    )
+    directions = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    pairs = [[2 * k, 2 * k + 1] for k in range(6)]
+    base_pos = np.zeros((12, 3), dtype=np.float32)
+    for k in range(6):
+        base_pos[2 * k] = centers[k]
+        base_pos[2 * k + 1] = centers[k] + directions[k]
+
+    rng = np.random.default_rng(123)
+    base_vel = rng.normal(scale=0.35, size=(12, 3)).astype(np.float32)
+    base_vel -= base_vel.mean(axis=0, keepdims=True)
+    masses = np.tile(np.array([1.0, 1.5], dtype=np.float32), 6)
+
+    # Slight bond and inter-dimer offsets exercise setup projection and swaps.
+    pos_0 = base_pos.copy()
+    pos_0[1] += np.array([0.04, 0.0, 0.0], dtype=np.float32)
+    pos_0[2:4, 0] -= 0.45
+    pos_0[6:8, 1] -= 0.35
+    pos_1 = base_pos.copy()
+    pos_1[3] += np.array([0.0, -0.03, 0.0], dtype=np.float32)
+    pos_1[8:10, 0] += 0.25
+    pos_2 = base_pos.copy()
+    pos_2[5] += np.array([0.0, 0.0, 0.03], dtype=np.float32)
+    pos_2[10:12, 1] += 0.35
+
+    states = [
+        replica_exchange_initial_state(pos_0, base_vel, masses),
+        replica_exchange_initial_state(pos_1, base_vel * 1.25, masses),
+        replica_exchange_initial_state(pos_2, base_vel * 1.55, masses),
+    ]
+    constraints = DistanceConstraints(
+        pairs=pairs,
+        distances=[1.0] * 6,
+        tolerance=1e-6,
+        max_iterations=30,
+    )
+    return cell, states, constraints
+
+
+def _observe_remd_metal_routes(patch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Attach pass-through spies for the Metal neighbor, constraint, and drift kernels."""
+
+    gpu = mx.Device(mx.gpu, 0)
+    records: dict[str, object] = {
+        "neighbor_builds": 0,
+        "compaction_backends": [],
+        "pair_counts": [],
+        "constraint_pos_calls": 0,
+        "constraint_vel_calls": 0,
+        "langevin_drift_calls": 0,
+    }
+
+    orig_build = neighbors_mod._build_mlx_spatial_cell_pair_list
+
+    def _spy_build(*args, **kwargs):
+        assert mx.default_device() == gpu
+        result = orig_build(*args, **kwargs)
+        records["neighbor_builds"] = int(records["neighbor_builds"]) + 1
+        records["compaction_backends"].append(result.compaction_backend)
+        records["pair_counts"].append(int(result.pair_count))
+        return result
+
+    orig_pos = DistanceConstraints._small_cluster_position_displacement
+
+    def _spy_pos(self, *args, **kwargs):
+        assert mx.default_device() == gpu
+        out = orig_pos(self, *args, **kwargs)
+        assert out is not None, "DistanceConstraints fell back off the Metal position kernel"
+        records["constraint_pos_calls"] = int(records["constraint_pos_calls"]) + 1
+        return out
+
+    orig_vel = DistanceConstraints._small_cluster_velocities
+
+    def _spy_vel(self, *args, **kwargs):
+        assert mx.default_device() == gpu
+        out = orig_vel(self, *args, **kwargs)
+        assert out is not None, "DistanceConstraints fell back off the Metal velocity kernel"
+        records["constraint_vel_calls"] = int(records["constraint_vel_calls"]) + 1
+        return out
+
+    orig_drift = md_mod._fused_langevin_baoab_drift
+
+    def _spy_drift(*args, **kwargs):
+        assert mx.default_device() == gpu
+        records["langevin_drift_calls"] = int(records["langevin_drift_calls"]) + 1
+        return orig_drift(*args, **kwargs)
+
+    patch.setattr(neighbors_mod, "_build_mlx_spatial_cell_pair_list", _spy_build)
+    patch.setattr(DistanceConstraints, "_small_cluster_position_displacement", _spy_pos)
+    patch.setattr(DistanceConstraints, "_small_cluster_velocities", _spy_vel)
+    patch.setattr(md_mod, "_fused_langevin_baoab_drift", _spy_drift)
+    return records
+
+
+def _synchronize_remd_result(result) -> None:
+    """Evaluate and synchronize all MLX arrays returned by replica exchange."""
+
+    arrays = [result.energy_history, result.state_index_history]
+    for state in result.replica_states:
+        arrays.extend((state.positions, state.velocities, state.forces))
+    mx.eval(*arrays)
+    mx.synchronize()
+
+
+def _assert_remd_metal_parity_and_constraints(
+    cpu_result,
+    gpu_result,
+    *,
+    cell: Cell,
+    constraints: DistanceConstraints,
+    expected_attempts: int,
+) -> None:
+    """Verify synchronized outputs, rigid-bond accuracy, and CPU/Metal parity."""
+
+    assert len(gpu_result.swap_attempts) == expected_attempts
+    assert gpu_result.accepted_swaps >= 1
+    assert gpu_result.accepted_swaps == cpu_result.accepted_swaps
+
+    gpu_state_hist = np.asarray(gpu_result.state_index_history)
+    cpu_state_hist = np.asarray(cpu_result.state_index_history)
+    np.testing.assert_array_equal(gpu_state_hist, cpu_state_hist)
+
+    assert gpu_result.energy_history.dtype == mx.float32
+    gpu_energies = np.asarray(gpu_result.energy_history, dtype=np.float64)
+    cpu_energies = np.asarray(cpu_result.energy_history, dtype=np.float64)
+    assert np.all(np.isfinite(gpu_energies))
+    np.testing.assert_allclose(gpu_energies, cpu_energies, rtol=5e-4, atol=5e-4)
+
+    box = np.asarray(cell.lengths, dtype=np.float64)
+    for cpu_state, gpu_state in zip(
+        cpu_result.replica_states,
+        gpu_result.replica_states,
+        strict=True,
+    ):
+        assert gpu_state.positions.dtype == mx.float32
+        assert gpu_state.velocities.dtype == mx.float32
+        assert gpu_state.forces.dtype == mx.float32
+
+        gpu_pos = np.asarray(gpu_state.positions, dtype=np.float64)
+        gpu_vel = np.asarray(gpu_state.velocities, dtype=np.float64)
+        gpu_frc = np.asarray(gpu_state.forces, dtype=np.float64)
+        assert np.all(np.isfinite(gpu_pos))
+        assert np.all(np.isfinite(gpu_vel))
+        assert np.all(np.isfinite(gpu_frc))
+
+        bond_err = float(np.asarray(constraints.max_error(gpu_state.positions, cell)))
+        vel_res = _max_velocity_constraint_residual(
+            gpu_state.positions,
+            gpu_state.velocities,
+            constraints.pairs,
+            cell=cell,
+        )
+        assert bond_err < 1e-5
+        assert vel_res < 1e-5
+
+        cpu_pos = np.asarray(cpu_state.positions, dtype=np.float64)
+        cpu_vel = np.asarray(cpu_state.velocities, dtype=np.float64)
+        cpu_frc = np.asarray(cpu_state.forces, dtype=np.float64)
+        delta_pos = gpu_pos - cpu_pos
+        delta_pos -= box * np.round(delta_pos / box)
+        np.testing.assert_allclose(delta_pos, 0.0, rtol=0.0, atol=1e-3)
+        np.testing.assert_allclose(gpu_vel, cpu_vel, rtol=5e-4, atol=1e-3)
+        np.testing.assert_allclose(gpu_frc, cpu_frc, rtol=5e-4, atol=1e-3)
+
+
+@pytest.mark.gpu
+def test_periodic_constrained_tremd_metal_matches_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify periodic T-REMD executes Metal kernels and matches CPU with rigid bonds."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    config = SimulationConfig(dt=0.002, steps=24, compile_force_evaluator=False)
+    temperatures = [0.8, 1.4, 2.2]
+
+    cpu_cell, cpu_states, cpu_constraints = _periodic_dimer_remd_inputs()
+    cpu_term = LennardJonesPotential(epsilon=0.8, sigma=1.0, cutoff=2.5, shift=True)
+    cpu_manager = NeighborListManager(
+        cpu_cell,
+        cutoff=2.5,
+        skin=0.6,
+        check_interval=1,
+        sort_pairs=True,
+        backend="mlx_cell_pairs",
+    )
+    cpu_result = simulate_replica_exchange(
+        cpu_states,
+        cpu_term,
+        temperatures=temperatures,
+        cell=cpu_cell,
+        config=config,
+        neighbor_manager=cpu_manager,
+        constraints=cpu_constraints,
+        swap_interval=4,
+        thermostat_friction=0.5,
+        seed=19,
+    )
+    _synchronize_remd_result(cpu_result)
+
+    gpu = mx.Device(mx.gpu, 0)
+    with metal_device(monkeypatch), monkeypatch.context() as patch:
+        assert mx.default_device() == gpu
+        routes = _observe_remd_metal_routes(patch)
+        gpu_cell, gpu_states, gpu_constraints = _periodic_dimer_remd_inputs()
+        gpu_term = LennardJonesPotential(epsilon=0.8, sigma=1.0, cutoff=2.5, shift=True)
+        gpu_manager = NeighborListManager(
+            gpu_cell,
+            cutoff=2.5,
+            skin=0.6,
+            check_interval=1,
+            sort_pairs=True,
+            backend="mlx_cell_pairs",
+        )
+        assert gpu_manager.resolved_displacement_check_backend == "mlx_scalar"
+
+        gpu_result = simulate_replica_exchange(
+            gpu_states,
+            gpu_term,
+            temperatures=temperatures,
+            cell=gpu_cell,
+            config=config,
+            neighbor_manager=gpu_manager,
+            constraints=gpu_constraints,
+            swap_interval=4,
+            thermostat_friction=0.5,
+            seed=19,
+        )
+        _synchronize_remd_result(gpu_result)
+        assert mx.default_device() == gpu
+
+        assert gpu_manager.neighbor_list is None
+        assert gpu_manager.rebuild_count == 0
+        assert int(routes["neighbor_builds"]) >= 3
+        assert routes["compaction_backends"] == ["metal_spatial_prefix_scan"] * int(
+            routes["neighbor_builds"]
+        )
+        assert all(count > 0 for count in routes["pair_counts"])
+        assert int(routes["constraint_pos_calls"]) == 24 * 3
+        assert int(routes["constraint_vel_calls"]) >= 24 * 3
+        assert int(routes["langevin_drift_calls"]) == 24 * 3
+
+        _assert_remd_metal_parity_and_constraints(
+            cpu_result,
+            gpu_result,
+            cell=gpu_cell,
+            constraints=gpu_constraints,
+            expected_attempts=6,
+        )
+
+
+@pytest.mark.gpu
+def test_periodic_constrained_softcore_hremd_metal_matches_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify periodic soft-core lambda H-REMD executes Metal kernels and matches CPU."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    config = SimulationConfig(dt=0.002, steps=24, compile_force_evaluator=False)
+    temperatures = [1.0, 1.0, 1.0]
+    lambdas = [1.0, 0.6, 0.2]
+
+    def _build_nonbonded() -> NonbondedPotential:
+        return NonbondedPotential(
+            sigma=[1.0] * 12,
+            epsilon=[0.6] * 12,
+            charges=[0.4, -0.4] * 6,
+            cutoff=3.0,
+            lj_shift=True,
+            coulomb_shift=True,
+        )
+
+    cpu_cell, cpu_states, cpu_constraints = _periodic_dimer_remd_inputs()
+    cpu_manager = NeighborListManager(
+        cpu_cell,
+        cutoff=3.0,
+        skin=0.6,
+        check_interval=1,
+        sort_pairs=True,
+        backend="mlx_cell_pairs",
+    )
+    cpu_result = simulate_replica_exchange(
+        cpu_states,
+        _build_nonbonded(),
+        temperatures=temperatures,
+        lambdas=lambdas,
+        cell=cpu_cell,
+        config=config,
+        neighbor_manager=cpu_manager,
+        constraints=cpu_constraints,
+        swap_interval=4,
+        thermostat_friction=0.5,
+        seed=19,
+    )
+    _synchronize_remd_result(cpu_result)
+
+    gpu = mx.Device(mx.gpu, 0)
+    with metal_device(monkeypatch), monkeypatch.context() as patch:
+        assert mx.default_device() == gpu
+        routes = _observe_remd_metal_routes(patch)
+        gpu_cell, gpu_states, gpu_constraints = _periodic_dimer_remd_inputs()
+        gpu_manager = NeighborListManager(
+            gpu_cell,
+            cutoff=3.0,
+            skin=0.6,
+            check_interval=1,
+            sort_pairs=True,
+            backend="mlx_cell_pairs",
+        )
+        assert gpu_manager.resolved_displacement_check_backend == "mlx_scalar"
+
+        gpu_result = simulate_replica_exchange(
+            gpu_states,
+            _build_nonbonded(),
+            temperatures=temperatures,
+            lambdas=lambdas,
+            cell=gpu_cell,
+            config=config,
+            neighbor_manager=gpu_manager,
+            constraints=gpu_constraints,
+            swap_interval=4,
+            thermostat_friction=0.5,
+            seed=19,
+        )
+        _synchronize_remd_result(gpu_result)
+        assert mx.default_device() == gpu
+
+        assert gpu_result.lambdas == (1.0, 0.6, 0.2)
+        assert gpu_manager.neighbor_list is None
+        assert gpu_manager.rebuild_count == 0
+        assert int(routes["neighbor_builds"]) >= 3
+        assert routes["compaction_backends"] == ["metal_spatial_prefix_scan"] * int(
+            routes["neighbor_builds"]
+        )
+        assert all(count > 0 for count in routes["pair_counts"])
+        assert int(routes["constraint_pos_calls"]) == 24 * 3
+        assert int(routes["constraint_vel_calls"]) >= 24 * 3
+        assert int(routes["langevin_drift_calls"]) == 24 * 3
+
+        _assert_remd_metal_parity_and_constraints(
+            cpu_result,
+            gpu_result,
+            cell=gpu_cell,
+            constraints=gpu_constraints,
+            expected_attempts=6,
+        )
