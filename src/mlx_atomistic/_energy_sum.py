@@ -15,12 +15,15 @@ _BLOCK_THRESHOLD = 2**18
 
 @dataclass(frozen=True)
 class EnergySum:
-    """A scalar energy that keeps what one FP32 total would round away.
+    """A scalar energy that loses less to rounding than one FP32 running total.
 
     In PME the direct-space and exclusion subtotals grow to millions of kJ/mol, where one
-    FP32 step is 0.5. Each value is split into a multiple of ``2**-20`` and a remainder.
-    Integer addition of the multiples is exact and independent of the order, so equal
-    inputs give equal totals. Sums can be added before they are rounded to FP32 once.
+    FP32 step is 0.5. Each value is split into an integer multiple of ``2**-20`` and a
+    remainder. While ``in_range`` holds, adding the integers is exact and independent of
+    the order, so large subtotals can cancel before the total is converted to FP32.
+
+    The total itself is not exact. The input values, the block sums of long arrays, the
+    sum of the remainders and the final conversion are all rounded in FP32.
     """
 
     plain: mx.array
@@ -30,7 +33,7 @@ class EnergySum:
 
     @classmethod
     def of(cls, values: mx.array | EnergySum) -> EnergySum:
-        """Sum an array, or return an existing sum unchanged."""
+        """Sum an array, in short FP32 blocks if it is long, or return an existing sum."""
 
         if isinstance(values, EnergySum):
             return values
@@ -39,8 +42,8 @@ class EnergySum:
         plain = mx.sum(values)
         parts = mx.reshape(mx.stop_gradient(values), (-1,))
         if parts.size > _BLOCK_THRESHOLD:
-            # Pair lists hold millions of values. Short FP32 blocks keep the scratch small,
-            # and each block total is still small enough to be nearly exact.
+            # Pair lists hold millions of values. FP32 blocks keep the scratch small. Each
+            # block total is rounded, but at a much smaller size than one running total.
             whole = parts.size // _BLOCK * _BLOCK
             blocks = mx.sum(mx.reshape(parts[:whole], (-1, _BLOCK)), axis=1)
             parts = mx.concatenate((blocks, parts[whole:]))
@@ -63,10 +66,11 @@ class EnergySum:
         )
 
     def value(self) -> mx.array:
-        """Round once and return a scalar.
+        """Convert the total to the input precision and return a scalar.
 
-        Gradients follow the ordinary sum. Values outside the exact range, for example from
-        overlapping atoms, return the ordinary sum too, including infinity and NaN.
+        Converting the integers and adding the remainder can each round. Gradients follow
+        the ordinary sum. Values outside the integer range, for example from overlapping
+        atoms, return the ordinary sum too, including infinity and NaN.
         """
 
         exact = mx.stop_gradient(self.units.astype(self.plain.dtype) / _SCALE + self.rest)

@@ -518,10 +518,21 @@ acceptance probability.
 
 The decision depends on a potential energy change at the scale of `kT`, about
 2.5 kJ/mol at 300 K. In PME the direct-space and exclusion subtotals reach
-millions of kJ/mol and nearly cancel. The runtime sums them exactly and rounds
-the total to FP32 once. `current-verified` On ten recorded box changes of the
-23,558-atom DHFR system, the energy change differs from OpenMM by at most
-0.08 kJ/mol and repeats bit for bit.
+millions of kJ/mol and nearly cancel, so a single FP32 running total can lose
+that scale. The fused Metal routes for orthorhombic cells split each value into
+an integer multiple of `2^-20` kJ/mol and a remainder. They combine these
+subtotals before converting the total to FP32. Adding the integers is exact
+within a fixed range, but the total is not. Pair energies, work-group sums,
+blocks of 32 values in long arrays and the remainders are still FP32, and the
+final conversion rounds. Values outside the range use the ordinary FP32 sum.
+Other routes, including CPU runs and triclinic cells, still add FP32 subtotals.
+
+`current-verified` We replayed ten recorded box changes of the 23,558-atom DHFR
+system on Metal, five times each, and compared them with OpenMM on the CPU. The
+largest error in the energy change was 0.0753 kJ/mol, and repeats were identical
+bit for bit. The ten are the smallest volume changes, at most 0.26%, among 40
+trials from one short NPT run at `57128ec`. This checks energy changes at fixed
+geometries. It makes no claim about equilibrium volumes or energies.
 
 The geometric center needs coordinates that do not break a molecule at a cell
 face. An earlier stage can leave such breaks because NVT and minimization wrap
@@ -739,7 +750,7 @@ Key findings and open boundaries:
 - **Anisotropic box shape:** The trajectories show variable axis histories, compatible with diffusive shape modes. Two seeds from one starting structure do not prove free diffusion or rule out engine bias, and shape stationarity is not declared a universal liquid requirement.
 - **Potential energy open hypothesis:** On seed-19 `(50, 100] ps`, `PE(MLX) - PE(OpenMM) = +498.560 ± 178.708 kJ/mol` (`z_G = +2.790`, `z_B = +3.135`, status `insufficient_data`). This is neither a proven bias nor a pass. At step 0 on the shared structure, MLX and OpenMM differ by only `+2.236 kJ/mol` (`-299656.750` vs `-299658.986 kJ/mol`, and `scalars.npz` stores no per-term decomposition). Within-window volume coupling is strong (`r(V, PE) = +0.454` MLX, `+0.537` OpenMM, common within-engine slope `+0.3908 kJ/mol/Å³`), so the `+535.3 Å³` volume gap accounts for roughly `+209 kJ/mol` and leaves `+289.4 ± 148.8 kJ/mol` (`z_G = +1.94`, both residual series still `insufficient`). Internally from `(25, 50]` to `(50, 100] ps`, MLX PE rose `+210.2 ± 174.2 kJ/mol` (`z_G = +1.21`) at nearly constant volume (`dV = +30.8 Å³`, `V`-adjusted `+200.6 kJ/mol`, `dT = +0.91 K`, `V+T`-adjusted `+194.7 kJ/mol`), while OpenMM shifted `-106.4 ± 187.0 kJ/mol` with `dV = -542.3 Å³` (`V`-adjusted `+83.9 kJ/mol`). The next discriminating evidence for the `+498.560 ± 178.708 kJ/mol` (`z = +2.790`) observation is a same-positions, same-cell single-point energy and force comparison on saved frames from both engines, rather than a prolonged trajectory or larger campaign now.
 - **Constraint error:** MLX sits at `1.56e-5 Å` mean on seed-19 `(50, 100] ps` (max `2.05e-5 Å` in seed 19 and `2.15e-5 Å` in seed 7), roughly `20x` OpenMM (`7.58e-7 Å` mean, max `3.27e-6 Å` across full runs), matching the partitioned SHAKE cluster and remaining distance cap of eight iterations. Seed-19 MLX constraint error shows a small upward drift over `(25, 100] ps` (`+7.59e-7 Å` span, `dz = +9.68`), with negligible correlation against PE (`r = +0.029` on `(50, 100] ps`).
-- **Barostat energy error in these runs:** The MLX barostat at this git base added the PME direct energy in one FP32 number. `current-verified` In 40 recorded box changes at `cb164c8c`, which has the same summation, its energy change was off by `9.4 kJ/mol` (standard deviation) against `kT = 2.5 kJ/mol`, so some acceptance decisions were wrong. The effect on the volumes and energies above is unknown because these runs were not repeated.
+- **Barostat energy error, measured later:** The observations above come from the earlier runs at `a6f1022` (seed 7) and `824e991` (seed 19). `project-derived` A separate 1,000-step NPT run at `57128ec` recorded 40 barostat trials. Its energy change differed from OpenMM CPU by `9.4 kJ/mol` (standard deviation) against `kT = 2.5 kJ/mol`, so some acceptance probabilities were wrong. All three revisions add the PME direct energy in one FP32 number with the same kernel code, but the barostat trials of the earlier runs were not recorded or rescored. Those runs were not repeated, so the effect on their volumes and energies is unknown.
 - **Barostat adaptation context:** Full-run acceptance crossed the `[0.25, 0.75]` reference band from below in Q1 on both engines and seeds (seed-19 MLX `230/1000 = 0.230` to `0.259..0.283`, OpenMM `246/1000 = 0.246` to `0.314..0.331`). Internal proposal step sizes and rejected-proposal axis picks are not logged in `scalars.npz`.
 - **Shared-start and velocity caveats:** Comparing MLX and OpenMM (or seeds from the same prepared coordinates) never yields independent equilibrium replicas. MLX stores full-step projected BAOAB velocities while OpenMM stores LangevinMiddle half-step leapfrog velocities, so raw temperature and kinetic-energy offsets cannot be read as thermostat bias without matching velocity conventions.
 - **No matched-speed claim:** Seed-19 MLX ran on AC power (`powermode=1`, `1421.35 s`). Seed-19 OpenMM started on AC power (`powermode=1`) and ended on Battery Power (`powermode=1`, `1916.05 s`) with `Threads=4`, `OPENMM_CPU_THREADS` unset (`openmm_cpu_threads_env=null`), and `deterministic_forces="false"`.

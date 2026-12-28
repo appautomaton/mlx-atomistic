@@ -11563,8 +11563,9 @@ def _interaction32_fused_half_pme_direct_energy_forces(
 ) -> tuple[mx.array, mx.array] | tuple[EnergySum, EnergySum, mx.array]:
     """Evaluate direct-space energy and forces from a fused-half schedule.
 
-    Each work group writes its own energy slot. With ``return_components`` the LJ and
-    Coulomb energies stay exact sums, so a caller can add terms that nearly cancel them.
+    Each work group adds its pairs in FP32 and writes its own energy slot. With
+    ``return_components`` the LJ and Coulomb energies are ``EnergySum`` objects, so a
+    caller can add terms that nearly cancel them before the conversion to FP32.
     """
 
     positions, inputs, has_nbfix, work_count, groups_per_tg = (

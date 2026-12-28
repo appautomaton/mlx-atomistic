@@ -2863,7 +2863,7 @@ class NonbondedPotential:
         positions: mx.array,
         cell: Cell,
     ) -> tuple[EnergySum, mx.array, dict[str, mx.array]]:
-        """Evaluate the exclusion, exception and one-four rows without rounding their total."""
+        """Evaluate the exclusion, exception and one-four rows as one ``EnergySum``."""
 
         rows = {
             "coulomb_exclusion_correction": (
@@ -2905,7 +2905,7 @@ class NonbondedPotential:
         correction_energy: EnergySum,
         correction_components: dict[str, mx.array],
     ) -> dict[str, mx.array]:
-        """Combine the PME energy terms, rounding to FP32 only after they cancel."""
+        """Combine the PME energy terms before converting their total to FP32."""
 
         self_energy = (
             -float(self.coulomb_constant)

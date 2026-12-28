@@ -106,7 +106,7 @@ def test_gradient_of_an_exact_sum_matches_the_ordinary_sum():
     x = mx.array(np.linspace(0.5, 2.0, 7, dtype=np.float32))
     gradient = mx.grad(lambda value: EnergySum.of(value * value).value())
     np.testing.assert_array_equal(np.asarray(gradient(x)), np.asarray(2.0 * x))
-    # Outside the exact range the ordinary sum supplies both the value and the gradient.
+    # Outside the integer range the ordinary sum supplies both the value and the gradient.
     huge = x * 1.0e10
     np.testing.assert_array_equal(np.asarray(gradient(huge)), np.asarray(2.0 * huge))
 
