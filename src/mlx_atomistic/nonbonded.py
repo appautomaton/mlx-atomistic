@@ -22,6 +22,9 @@ FullLoopNonbondedMode = Literal["auto", "dense", "dynamic-neighbor"]
 
 DEFAULT_DENSE_MEMORY_BUDGET_BYTES = 32 * 1024**3
 DEFAULT_FULL_LOOP_DENSE_THRESHOLD = 1536
+_ALL_PAIRS_PAIR_HINT = (
+    "Pass a neighbor manager or explicit pairs, or raise memory_budget_bytes."
+)
 _FLOAT_BYTES = 4
 FORCE_EVALUATION_SCOPES: tuple[ForceEvaluationScope, ...] = (
     "total",

@@ -124,6 +124,88 @@ def test_all_pairs_refusal_leaves_the_session_ready(monkeypatch, grants, limit):
         assert sim.step == 2 and len(grants) == 1
 
 
+@pytest.mark.parametrize("limit", ["constructor_budget", "inner_budget", "admission"])
+def test_charmm_nbfix_all_pairs_refusal_precedes_pairs_and_keeps_session_usable(
+    monkeypatch, grants, limit
+):
+    from mlx_atomistic.charmm_terms import CHARMMNBFIXPairOverridePotential
+    from mlx_atomistic.lj import _lj_workspace_bytes
+    from mlx_atomistic.neighbors import NeighborListManager
+
+    positions = np.array([[1, 1, 1], [2.2, 1, 1]], dtype=np.float32)
+    cell = Cell.cubic(8.0)
+    term = CHARMMNBFIXPairOverridePotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.5, 0.5],
+        charges=[0.5, -0.5],
+        nbfix_pairs=[(0, 1)],
+        nbfix_sigma=[1.1],
+        nbfix_epsilon=[0.3],
+        cutoff=2.5,
+        switch_distance=2.0,
+        memory_budget_bytes=1 if limit == "constructor_budget" else None,
+    )
+    if limit == "inner_budget":
+        object.__setattr__(term.potential, "memory_budget_bytes", 1)
+    if limit == "admission":
+        assert _lj_workspace_bytes(2, (term,), neighbor_manager=None, cell=cell) == (
+            term.potential._all_pairs_workspace_bytes(2, cell)
+        )
+
+    sim = Simulation(
+        positions,
+        np.zeros_like(positions),
+        cell=cell,
+        force_terms=term,
+    )
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("second admission"))
+
+    def deny(*args, **kwargs):
+        raise MemoryError("host admission denied")
+
+    with monkeypatch.context() as patch:
+        built = "pair list built before the refusal"
+        patch.setattr(forcefields, "range", lambda *_: pytest.fail(built), raising=False)
+        if limit == "admission":
+            patch.setattr(simulation, "admit", deny)
+        with pytest.raises(MemoryError) as exc_info:
+            sim.run(2)
+    message = str(exc_info.value)
+    if limit == "admission":
+        assert "host admission denied" in message
+    else:
+        assert "exceeds memory budget" in message
+        assert "estimated_bytes=" in message
+        assert "memory_budget_bytes=1" in message
+        assert "CHARMMNBFIXPairOverridePotential" in message
+        assert "NonbondedPotential" in message
+        assert (
+            "Pass a neighbor manager or explicit pairs, or raise memory_budget_bytes."
+            not in message
+        )
+    assert grants == [] and sim.step == 0 and not sim.advance_incomplete
+    assert sim.summary()["step"] == 0
+    assert sim.inspect().step == 0
+
+    # Once budget or admission permits, the same Simulation session recovers cleanly.
+    if limit != "admission":
+        object.__setattr__(term.potential, "memory_budget_bytes", None)
+    sim.run(2)
+    assert sim.step == 2 and not sim.advance_incomplete and len(grants) == 1
+
+    # Passing a neighbor manager also fails early before setting advance_incomplete.
+    with_neighbors = Simulation(
+        positions,
+        np.zeros_like(positions),
+        cell=cell,
+        force_terms=term,
+        neighbor_manager=NeighborListManager(cell, cutoff=2.5),
+    )
+    with pytest.raises(ValueError, match="require full-system nonbonded evaluation"):
+        with_neighbors.run(2)
+    assert with_neighbors.step == 0 and not with_neighbors.advance_incomplete
+
+
 @pytest.mark.parametrize("ceiling", [None, 2**40, 300])
 def test_first_block_growth_obeys_the_caller_ceiling_not_the_initial_grant(
     monkeypatch, grants, ceiling

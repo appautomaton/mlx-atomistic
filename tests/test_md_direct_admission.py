@@ -213,34 +213,68 @@ def test_single_ion_still_needs_the_pme_image_sum(monkeypatch):
         term.energy_forces(mx.array(_POSITIONS[:1]), cell)
 
 
-def test_lambda_derivative_releases_the_previous_all_pairs_graph(monkeypatch):
-    events = []
-    evaluate = mx.eval
-    derivative = NonbondedPotential._pair_lambda_derivatives
+@pytest.mark.parametrize(("lambda_lj", "lambda_coulomb"), [(0.5, 0.5), (1.0, 1.0)])
+def test_lambda_derivative_shares_one_all_pairs_pass_and_traces(
+    monkeypatch, lambda_lj, lambda_coulomb
+):
+    pair_calls = []
+    original_pairs = NonbondedPotential._pairs_and_scales
 
-    def observe(*arrays):
-        if len(arrays) == 2 and arrays[0].shape == () and arrays[1].shape == (2, 3):
-            events.append("force")
-        evaluate(*arrays)
+    def record_pairs(self, positions, pairs, *, cell=None):
+        pair_calls.append(pairs is None)
+        return original_pairs(self, positions, pairs, cell=cell)
 
-    def record(*args, **kwargs):
-        events.append("derivative")
-        return derivative(*args, **kwargs)
-
-    term = _nonbonded(lambda_lj=0.5, lambda_electrostatics=0.5)
+    term = _nonbonded(lambda_lj=lambda_lj, lambda_electrostatics=lambda_coulomb)
     positions = mx.array(_POSITIONS)
+    batch = mx.stack([positions, positions + mx.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]])])
     explicit = mx.array([[0, 1]], dtype=mx.int32)
-    monkeypatch.setattr(mx, "eval", observe)
-    monkeypatch.setattr(NonbondedPotential, "_pair_lambda_derivatives", record)
-    energy, forces, derivatives = term.energy_forces_dlambda(positions)
-    assert events == ["force", "derivative"]
-    events.clear()
+
+    monkeypatch.setattr(NonbondedPotential, "_pairs_and_scales", record_pairs)
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", lambda *_: pytest.fail("unexpected mx.eval inside dlambda"))
+        energy, forces, derivatives = term.energy_forces_dlambda(positions)
+    assert pair_calls == [True]
+    pair_calls.clear()
+
     ref, force_ref, derivative_ref = term.energy_forces_dlambda(positions, pairs=explicit)
-    assert events == ["derivative"]
+    assert pair_calls == [False]
     np.testing.assert_allclose(energy, ref)
     np.testing.assert_allclose(forces, force_ref)
     for name, value in derivatives.items():
         np.testing.assert_allclose(value, derivative_ref[name])
+
+    compiled = mx.compile(term.energy_forces_dlambda)
+    c_energy, c_forces, c_derivatives = compiled(positions)
+    np.testing.assert_allclose(c_energy, ref)
+    np.testing.assert_allclose(c_forces, force_ref)
+    for name, value in c_derivatives.items():
+        np.testing.assert_allclose(value, derivative_ref[name])
+
+    vmapped = mx.compile(mx.vmap(term.energy_forces_dlambda))
+    v_energy, v_forces, v_derivatives = vmapped(batch)
+    np.testing.assert_allclose(v_energy[0], ref)
+    np.testing.assert_allclose(v_forces[0], force_ref)
+    for name, value in v_derivatives.items():
+        np.testing.assert_allclose(value[0], derivative_ref[name])
+
+
+@pytest.mark.parametrize("limit", ["budget", "admission"])
+@pytest.mark.parametrize("lambda_lj", [0.5, 1.0])
+def test_lambda_derivative_refusal_precedes_the_pair_list(monkeypatch, limit, lambda_lj):
+    def deny(*, additional_bytes):
+        raise MemoryError("test budget exhausted")
+
+    term = _nonbonded(
+        lambda_lj=lambda_lj,
+        lambda_electrostatics=lambda_lj,
+        memory_budget_bytes=1 if limit == "budget" else None,
+    )
+    monkeypatch.setattr(_admission, "admit", deny)
+    built = "pair list built before the refusal"
+    monkeypatch.setattr(forcefields, "range", lambda *_: pytest.fail(built), raising=False)
+    message = "exceeds memory budget" if limit == "budget" else "test budget exhausted"
+    with pytest.raises(MemoryError, match=message):
+        term.energy_forces_dlambda(mx.array(_POSITIONS), cell=Cell.cubic(8))
 
 
 @pytest.mark.parametrize("cutoff", [2.5, 8.0, 9.0, 30.0])

@@ -21,6 +21,7 @@ from mlx_atomistic._session.retention import planned_sample_count
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.forcefields import _all_pairs_workspace_components
 from mlx_atomistic.io import (
     _atomic_savez_compressed,
     _decode_npz_json,
@@ -39,7 +40,11 @@ from mlx_atomistic.md import (
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import _bounded_metal_md_cache
-from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
+from mlx_atomistic.nonbonded import (
+    _ALL_PAIRS_PAIR_HINT,
+    DEFAULT_DENSE_MEMORY_BUDGET_BYTES,
+    estimate_dense_nonbonded_bytes,
+)
 from mlx_atomistic.prep._inspect import _read_npy_header
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
@@ -57,6 +62,7 @@ from mlx_atomistic.prep.solvated_example import (
     prepare_solvated_ligand_receptor_example,
     validate_complete_solvated_ligand_receptor_system,
 )
+from mlx_atomistic.topology import DEFAULT_EAGER_NONBONDED_PAIR_LIMIT
 from mlx_atomistic.units import MDUnitSystem
 
 ALL_REPLICAS_TRAJECTORY_NAME = "replicas_trajectory.npz"
@@ -331,7 +337,11 @@ def run_ligand_receptor_replicas(
     input_vectors = 3 if equilibration_steps else 2
     state_vectors = 6 if steps or equilibration_steps else 3
     state_bytes = (input_vectors + state_vectors) * replicas * xyz_bytes + 4 * atoms
-    dense_bytes = replicas * estimate_dense_nonbonded_bytes(atoms, components="combined")
+    force_workspace_bytes = _batched_replica_force_workspace_bytes(
+        artifact,
+        atoms=atoms,
+        replicas=replicas,
+    )
 
     # Only coordinate and velocity histories are sliced before retention.
     # Diagnostics have seven scalar series per replica, plus selected energies.
@@ -349,11 +359,13 @@ def run_ligand_receptor_replicas(
         components = 2 + int(restraint_k > 0) + sum(len(indices) > 0 for indices in bonded)
     diagnostic_bytes = 4 * expected_diagnostic_points * (7 * replicas + components)
     axis_bytes = 2 * 4 * (expected_frames + expected_diagnostic_points)
-    # Stacking overlaps retained arrays, after the dense force workspace is gone.
+    # Stacking overlaps retained arrays, after the force workspace is gone.
     history_bytes = frame_bytes + diagnostic_bytes
-    peak_bytes = state_bytes + history_bytes + max(dense_bytes, history_bytes + axis_bytes)
+    peak_bytes = state_bytes + history_bytes + max(
+        force_workspace_bytes, history_bytes + axis_bytes
+    )
     _admission.admit(additional_bytes=peak_bytes)
-    _admission.cover_workspace(dense_bytes)
+    _admission.cover_workspace(force_workspace_bytes)
 
     from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 
@@ -1021,6 +1033,152 @@ def _simulate_batched_nvt(
         target_temperature=temperature,
         sampled_replica_index=sampled_replica_index,
     )
+
+
+def _excluded_pair_count(arrays: dict[str, Any], n_atoms: int) -> int:
+    """Count unique valid excluded pairs across bonds and nonbonded exceptions."""
+
+    if n_atoms < 2:
+        return 0
+    codes: list[np.ndarray] = []
+    for key in ("bonds", "nonbonded_exception_pairs"):
+        raw = arrays.get(key)
+        if raw is None:
+            continue
+        try:
+            arr = np.asarray(raw)
+        except (TypeError, ValueError):
+            continue
+        if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] == 0:
+            continue
+        if arr.dtype.kind not in {"i", "u"}:
+            continue
+        left = np.minimum(arr[:, 0], arr[:, 1]).astype(np.int64, copy=False)
+        right = np.maximum(arr[:, 0], arr[:, 1]).astype(np.int64, copy=False)
+        valid = (left >= 0) & (right < n_atoms) & (left < right)
+        if np.any(valid):
+            codes.append(left[valid] * np.int64(n_atoms) + right[valid])
+    if not codes:
+        return 0
+    return int(np.unique(np.concatenate(codes)).size)
+
+
+def _batched_replica_force_workspace_bytes(
+    artifact: Any,
+    *,
+    atoms: int,
+    replicas: int,
+) -> int:
+    """Estimate simultaneously live force workspace for one batched replica step.
+
+    Returns the exact dense estimate on the ordinary cutoff path, and splits
+    shared (1x) versus per-replica (Rx) storage when the artifact routes
+    through an all-pairs nonbonded path under ``mx.vmap``.
+    """
+
+    from mlx_atomistic.artifacts import (
+        _array_present,
+        _metadata_electrostatics_mode,
+        _metadata_lambda_value,
+        _metadata_terms,
+        _pme_config_from_artifact,
+    )
+
+    dense_bytes = replicas * estimate_dense_nonbonded_bytes(atoms, components="combined")
+    requested_terms = _metadata_terms(artifact.metadata)
+    if "charmm_force_switch_nonbonded" in requested_terms:
+        shared, per_replica = _all_pairs_workspace_components(atoms, artifact.cell)
+        single_replica = shared + per_replica
+        if single_replica > DEFAULT_DENSE_MEMORY_BUDGET_BYTES:
+            msg = (
+                f"all-pairs nonbonded evaluation of {atoms} atoms exceeds memory budget: "
+                f"estimated_bytes={single_replica}, "
+                f"memory_budget_bytes={DEFAULT_DENSE_MEMORY_BUDGET_BYTES}. "
+                f"{_ALL_PAIRS_PAIR_HINT}"
+            )
+            raise MemoryError(msg)
+        return shared + replicas * per_replica
+    if "pair_restricted_lj_coulomb" in requested_terms:
+        return dense_bytes
+    total_pairs = atoms * (atoms - 1) // 2
+    if total_pairs > DEFAULT_EAGER_NONBONDED_PAIR_LIMIT:
+        nonbonded_pairs = total_pairs - _excluded_pair_count(artifact.arrays, atoms)
+        if nonbonded_pairs > DEFAULT_EAGER_NONBONDED_PAIR_LIMIT:
+            return dense_bytes
+
+    electrostatics_mode = _metadata_electrostatics_mode(artifact.metadata)
+    protocol_metadata = dict(artifact.metadata.get("protocol_metadata", {}) or {})
+    nonbonded_metadata = dict(protocol_metadata.get("nonbonded", {}) or {})
+    switch_distance = artifact.metadata.get("switch_distance")
+    if switch_distance is None:
+        switch_distance = nonbonded_metadata.get("switch_distance")
+
+    lambda_terms = requested_terms & {"soft_core_lj", "lambda_scaled_nonbonded"}
+    has_soft_core = False
+    if lambda_terms:
+        lambda_term = (
+            "soft_core_lj" if "soft_core_lj" in lambda_terms else "lambda_scaled_nonbonded"
+        )
+        lambda_lj = _metadata_lambda_value(
+            artifact.metadata,
+            "lambda_lj",
+            term=lambda_term,
+        )
+        lambda_electrostatics = _metadata_lambda_value(
+            artifact.metadata,
+            "lambda_electrostatics",
+            term=lambda_term,
+        )
+        has_soft_core = lambda_lj < 1.0 or lambda_electrostatics < 1.0
+
+    overrides = 0
+    if "nbfix_pair_overrides" in requested_terms:
+        arrays = artifact.arrays
+        if _array_present(arrays, "nbfix_pairs"):
+            nbfix_pairs = np.asarray(arrays["nbfix_pairs"])
+            if nbfix_pairs.ndim == 2 and nbfix_pairs.shape[1] == 2:
+                overrides += int(nbfix_pairs.shape[0])
+        if _array_present(arrays, "nbfix_type_pairs") and _array_present(arrays, "atom_types"):
+            nbfix_type_pairs = np.asarray(arrays["nbfix_type_pairs"], dtype=str)
+            if nbfix_type_pairs.ndim == 2 and nbfix_type_pairs.shape[1] == 2:
+                atom_type_names = set(np.asarray(arrays["atom_types"], dtype=str).tolist())
+                overrides += sum(
+                    str(left) in atom_type_names and str(right) in atom_type_names
+                    for left, right in nbfix_type_pairs.tolist()
+                )
+    has_nbfix = overrides > 0
+
+    uses_all_pairs = (
+        electrostatics_mode != "cutoff"
+        or switch_distance is not None
+        or has_soft_core
+        or has_nbfix
+    )
+    if not uses_all_pairs:
+        return dense_bytes
+
+    pme_config = (
+        _pme_config_from_artifact(artifact.metadata, artifact.arrays, required=True)
+        if electrostatics_mode == "pme"
+        else None
+    )
+    shared, per_replica = _all_pairs_workspace_components(
+        atoms,
+        artifact.cell,
+        overrides=overrides,
+        electrostatics=electrostatics_mode,
+        pme_config=pme_config,
+    )
+    single_replica = shared + per_replica
+    if single_replica > DEFAULT_DENSE_MEMORY_BUDGET_BYTES:
+        msg = (
+            f"all-pairs nonbonded evaluation of {atoms} atoms exceeds memory budget: "
+            f"estimated_bytes={single_replica}, "
+            f"memory_budget_bytes={DEFAULT_DENSE_MEMORY_BUDGET_BYTES}. "
+            f"{_ALL_PAIRS_PAIR_HINT}"
+        )
+        raise MemoryError(msg)
+    return shared + replicas * per_replica
 
 
 def _make_batched_force_evaluator(

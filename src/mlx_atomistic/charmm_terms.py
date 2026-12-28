@@ -15,6 +15,16 @@ from mlx_atomistic._dihedral_geometry import (
     dihedral_angles_internal,
 )
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.nonbonded import (
+    _ALL_PAIRS_PAIR_HINT,
+    DEFAULT_DENSE_MEMORY_BUDGET_BYTES,
+)
+
+_NBFIX_BUDGET_HINT = (
+    "CHARMMNBFIXPairOverridePotential requires full-system evaluation. "
+    "Raise memory_budget_bytes, or pass nbfix_pairs directly to "
+    "NonbondedPotential to use a neighbor manager or explicit pairs."
+)
 
 
 def _zero_energy(positions: mx.array) -> mx.array:
@@ -735,7 +745,11 @@ class CHARMMForceSwitchNonbondedPotential:
 
 @dataclass(frozen=True)
 class CHARMMNBFIXPairOverridePotential:
-    """CHARMM NBFIX-style explicit-pair LJ override layered over regular nonbonded terms."""
+    """CHARMM NBFIX-style explicit-pair LJ override layered over regular nonbonded terms.
+
+    ``memory_budget_bytes`` bounds the wrapped ``NonbondedPotential`` workspace
+    and defaults to ``DEFAULT_DENSE_MEMORY_BUDGET_BYTES``.
+    """
 
     sigma: object
     epsilon: object
@@ -749,6 +763,7 @@ class CHARMMNBFIXPairOverridePotential:
     lj_shift: bool = False
     coulomb_shift: bool = False
     backend: str = "auto"
+    memory_budget_bytes: int | None = DEFAULT_DENSE_MEMORY_BUDGET_BYTES
     name: str = "nbfix_pair_overrides"
     supports_virial: bool = True
     potential: object = field(init=False, repr=False)
@@ -821,6 +836,7 @@ class CHARMMNBFIXPairOverridePotential:
             coulomb_shift=self.coulomb_shift,
             switch_distance=self.switch_distance,
             backend=self.backend,
+            memory_budget_bytes=self.memory_budget_bytes,
         )
         object.__setattr__(self, "sigma", sigma)
         object.__setattr__(self, "epsilon", epsilon)
@@ -828,8 +844,39 @@ class CHARMMNBFIXPairOverridePotential:
         object.__setattr__(self, "nbfix_pairs", mx.array(pairs, dtype=mx.int32))
         object.__setattr__(self, "nbfix_sigma", nbfix_sigma)
         object.__setattr__(self, "nbfix_epsilon", nbfix_epsilon)
+        object.__setattr__(self, "memory_budget_bytes", potential.memory_budget_bytes)
         object.__setattr__(self, "potential", potential)
         object.__setattr__(self, "_pairs_np", pairs)
+
+    def _rewrite_budget_error(self, error: MemoryError) -> MemoryError:
+        message = str(error)
+        if _ALL_PAIRS_PAIR_HINT not in message:
+            return error
+        return MemoryError(message.replace(_ALL_PAIRS_PAIR_HINT, _NBFIX_BUDGET_HINT))
+
+    def _all_pairs_forecast_bytes(
+        self,
+        n_atoms: int,
+        *,
+        cell: Cell | None,
+        pairs_provided: bool,
+    ) -> int:
+        """Return the wrapped all-pairs workspace forecast, or refuse pair lists."""
+
+        if pairs_provided:
+            msg = "CHARMM NBFIX pair overrides require full-system nonbonded evaluation"
+            raise ValueError(msg)
+        try:
+            return self.potential._all_pairs_forecast_bytes(
+                n_atoms,
+                cell=cell,
+                pairs_provided=False,
+            )
+        except MemoryError as error:
+            rewritten = self._rewrite_budget_error(error)
+            if rewritten is error:
+                raise
+            raise rewritten from None
 
     def _switch(self, distance: mx.array) -> tuple[mx.array, mx.array]:
         if self.switch_distance is None or self.cutoff is None:
@@ -893,7 +940,7 @@ class CHARMMNBFIXPairOverridePotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell; when given, distances use the minimum-image
+            cell: Optional periodic cell. When given, distances use the minimum-image
                 convention. Defaults to ``None``.
 
         Returns:
@@ -901,7 +948,13 @@ class CHARMMNBFIXPairOverridePotential:
         """
 
         positions = as_mx_array(positions)
-        base_energy, _ = self.potential.energy_forces(positions, cell=cell)
+        try:
+            base_energy, _ = self.potential.energy_forces(positions, cell=cell)
+        except MemoryError as error:
+            rewritten = self._rewrite_budget_error(error)
+            if rewritten is error:
+                raise
+            raise rewritten from None
         return base_energy + self._correction_energy(positions, cell)
 
     def component_energies(
@@ -914,10 +967,10 @@ class CHARMMNBFIXPairOverridePotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell; when given, distances use the minimum-image
+            cell: Optional periodic cell. When given, distances use the minimum-image
                 convention. Defaults to ``None``.
-            pairs: Must be ``None`` — NBFIX overrides require full-system evaluation.
-                Defaults to ``None``.
+            pairs: Must be ``None`` because NBFIX overrides require full-system
+                evaluation. Defaults to ``None``.
 
         Returns:
             A dict of named energy components (e.g. ``"lj"``, ``"coulomb"``).
@@ -929,7 +982,15 @@ class CHARMMNBFIXPairOverridePotential:
         if pairs is not None:
             msg = "CHARMM NBFIX pair overrides require full-system nonbonded evaluation"
             raise ValueError(msg)
-        components = dict(self.potential.component_energies(positions, cell=cell, pairs=pairs))
+        try:
+            components = dict(
+                self.potential.component_energies(positions, cell=cell, pairs=pairs)
+            )
+        except MemoryError as error:
+            rewritten = self._rewrite_budget_error(error)
+            if rewritten is error:
+                raise
+            raise rewritten from None
         components["nbfix_lj_correction"] = self._correction_energy(as_mx_array(positions), cell)
         components["lj"] = components["lj"] + components["nbfix_lj_correction"]
         return components
@@ -944,10 +1005,10 @@ class CHARMMNBFIXPairOverridePotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell; when given, distances use the minimum-image
+            cell: Optional periodic cell. When given, distances use the minimum-image
                 convention. Defaults to ``None``.
-            pairs: Must be ``None`` — NBFIX overrides require full-system evaluation.
-                Defaults to ``None``.
+            pairs: Must be ``None`` because NBFIX overrides require full-system
+                evaluation. Defaults to ``None``.
 
         Returns:
             An ``(energy, forces)`` tuple: scalar energy and per-atom forces of shape
@@ -961,7 +1022,13 @@ class CHARMMNBFIXPairOverridePotential:
             msg = "CHARMM NBFIX pair overrides require full-system nonbonded evaluation"
             raise ValueError(msg)
         positions = as_mx_array(positions)
-        base_energy, base_forces = self.potential.energy_forces(positions, cell=cell)
+        try:
+            base_energy, base_forces = self.potential.energy_forces(positions, cell=cell)
+        except MemoryError as error:
+            rewritten = self._rewrite_budget_error(error)
+            if rewritten is error:
+                raise
+            raise rewritten from None
 
         def correction_fn(current_positions: mx.array) -> mx.array:
             return self._correction_energy(current_positions, cell)

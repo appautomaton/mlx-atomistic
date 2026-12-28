@@ -517,3 +517,70 @@ def test_charmm_cmap_wraps_tiny_positive_float32_boundary_angles():
         np.asarray(forces_zero),
         atol=1.0e-4,
     )
+
+
+def test_charmm_nbfix_memory_budget_forwarding_forecast_and_error_hint():
+    from mlx_atomistic.core import Cell
+    from mlx_atomistic.lj import _lj_workspace_bytes
+
+    cell = Cell.cubic(8.0)
+    dense = CHARMMNBFIXPairOverridePotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.2, 0.2],
+        charges=[0.5, -0.5],
+        nbfix_pairs=[(0, 1)],
+        nbfix_sigma=[1.1],
+        nbfix_epsilon=[0.3],
+        cutoff=2.5,
+    )
+    assert _lj_workspace_bytes(2, (dense,), neighbor_manager=None, cell=cell) == 0
+
+    for extra in ({"switch_distance": 2.0}, {"backend": "mlx_pairs"}):
+        term = CHARMMNBFIXPairOverridePotential(
+            sigma=[1.0, 1.0],
+            epsilon=[0.2, 0.2],
+            charges=[0.5, -0.5],
+            nbfix_pairs=[(0, 1)],
+            nbfix_sigma=[1.1],
+            nbfix_epsilon=[0.3],
+            cutoff=2.5,
+            memory_budget_bytes=4096,
+            **extra,
+        )
+        assert term.memory_budget_bytes == 4096
+        assert term.potential.memory_budget_bytes == 4096
+        expected = term.potential._all_pairs_workspace_bytes(2, cell)
+        assert _lj_workspace_bytes(2, (term,), neighbor_manager=None, cell=cell) == expected > 0
+        with pytest.raises(ValueError, match="require full-system nonbonded evaluation"):
+            term._all_pairs_forecast_bytes(2, cell=cell, pairs_provided=True)
+
+    tight = CHARMMNBFIXPairOverridePotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.2, 0.2],
+        charges=[0.5, -0.5],
+        nbfix_pairs=[(0, 1)],
+        nbfix_sigma=[1.1],
+        nbfix_epsilon=[0.3],
+        cutoff=2.5,
+        switch_distance=2.0,
+        memory_budget_bytes=1,
+    )
+    positions = np.array([[1.0, 1.0, 1.0], [2.2, 1.0, 1.0]], dtype=np.float32)
+    for call in (
+        lambda: tight._all_pairs_forecast_bytes(2, cell=cell, pairs_provided=False),
+        lambda: tight.potential_energy(positions, cell=cell),
+        lambda: tight.component_energies(positions, cell=cell),
+        lambda: tight.energy_forces(positions, cell=cell),
+    ):
+        with pytest.raises(MemoryError) as exc_info:
+            call()
+        message = str(exc_info.value)
+        assert "exceeds memory budget" in message
+        assert "estimated_bytes=" in message
+        assert "memory_budget_bytes=1" in message
+        assert "CHARMMNBFIXPairOverridePotential" in message
+        assert "NonbondedPotential" in message
+        assert (
+            "Pass a neighbor manager or explicit pairs, or raise memory_budget_bytes."
+            not in message
+        )
