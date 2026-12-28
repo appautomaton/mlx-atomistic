@@ -183,9 +183,9 @@ def solute_coulomb_rows(built, positions):
         inside = np.isin(np.asarray(pairs), SOLUTE).all(axis=1)
         if inside.any():
             rows = mx.array(np.flatnonzero(inside))
-            part, _ = term._bare_coulomb_components(
+            part, _ = term._bare_coulomb_rows(
                 coordinates, system.cell, pairs[rows], products[rows]
             )
-            energy += part.item()
+            energy += part.sum().item()
         other_rows.append((np.asarray(pairs)[~inside], np.asarray(products)[~inside]))
     return energy, other_rows

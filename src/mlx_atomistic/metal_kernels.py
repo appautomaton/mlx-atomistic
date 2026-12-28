@@ -26,6 +26,7 @@ from typing import NamedTuple
 
 import mlx.core as mx
 
+from mlx_atomistic._energy_sum import EnergySum
 from mlx_atomistic.core import as_mx_array
 
 # Kernel body only; mx.fast.metal_kernel generates the signature from the input/output
@@ -2913,21 +2914,15 @@ _INTERACTION32_FORCE_SOURCE = r"""
 #ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
         float reduced_lj_energy = simd_sum(owned_lj_energy);
         float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
-        if (lane == 0u) {
-            if (reduced_lj_energy != 0.0f) {
-                atomic_fetch_add_explicit(
-                    &energy_out[0],
-                    reduced_lj_energy,
-                    memory_order_relaxed
-                );
-            }
-            if (reduced_coulomb_energy != 0.0f) {
-                atomic_fetch_add_explicit(
-                    &energy_out[1],
-                    reduced_coulomb_energy,
-                    memory_order_relaxed
-                );
-            }
+        if (lane == 0u && work_active) {
+            atomic_store_explicit(
+                &energy_out[2u * global_work], reduced_lj_energy, memory_order_relaxed
+            );
+            atomic_store_explicit(
+                &energy_out[2u * global_work + 1u],
+                reduced_coulomb_energy,
+                memory_order_relaxed
+            );
         }
 #endif
         return;
@@ -3452,21 +3447,15 @@ _INTERACTION32_FORCE_SOURCE = r"""
 #ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
         float reduced_lj_energy = simd_sum(owned_lj_energy);
         float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
-        if (lane == 0u) {
-            if (reduced_lj_energy != 0.0f) {
-                atomic_fetch_add_explicit(
-                    &energy_out[0],
-                    reduced_lj_energy,
-                    memory_order_relaxed
-                );
-            }
-            if (reduced_coulomb_energy != 0.0f) {
-                atomic_fetch_add_explicit(
-                    &energy_out[1],
-                    reduced_coulomb_energy,
-                    memory_order_relaxed
-                );
-            }
+        if (lane == 0u && work_active) {
+            atomic_store_explicit(
+                &energy_out[2u * global_work], reduced_lj_energy, memory_order_relaxed
+            );
+            atomic_store_explicit(
+                &energy_out[2u * global_work + 1u],
+                reduced_coulomb_energy,
+                memory_order_relaxed
+            );
         }
 #endif
         return;
@@ -3729,21 +3718,15 @@ _INTERACTION32_FORCE_SOURCE = r"""
 #ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
     float reduced_lj_energy = simd_sum(owned_lj_energy);
     float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
-    if (lane == 0u) {
-        if (reduced_lj_energy != 0.0f) {
-            atomic_fetch_add_explicit(
-                &energy_out[0],
-                reduced_lj_energy,
-                memory_order_relaxed
-            );
-        }
-        if (reduced_coulomb_energy != 0.0f) {
-            atomic_fetch_add_explicit(
-                &energy_out[1],
-                reduced_coulomb_energy,
-                memory_order_relaxed
-            );
-        }
+    if (lane == 0u && work_active) {
+        atomic_store_explicit(
+            &energy_out[2u * global_work], reduced_lj_energy, memory_order_relaxed
+        );
+        atomic_store_explicit(
+            &energy_out[2u * global_work + 1u],
+            reduced_coulomb_energy,
+            memory_order_relaxed
+        );
     }
 #endif
 """.replace("GROUPS_PER_TG", str(_INTERACTION32_GROUPS_PER_THREADGROUP))
@@ -9780,10 +9763,10 @@ def fused_parameterized_pme_direct_components(
         zero = mx.sum(positions[:, 0] * 0.0)
         return zero, mx.zeros_like(positions), zero, zero
     if cutoff is None or cutoff <= 0.0:
-        msg = "fused_parameterized_pme_direct_forces requires a positive cutoff"
+        msg = "fused_parameterized_pme_direct_components requires a positive cutoff"
         raise ValueError(msg)
     if alpha <= 0.0:
-        msg = "fused_parameterized_pme_direct_forces requires positive alpha"
+        msg = "fused_parameterized_pme_direct_components requires positive alpha"
         raise ValueError(msg)
     if int(lj_scales.size) != n_pairs:
         msg = "lj_scales must contain one aligned value per pair"
@@ -9836,8 +9819,8 @@ def fused_parameterized_pme_direct_components(
         init_value=0.0,
     )
     forces = _fixed_sum_result(forces)
-    lj_energy = mx.sum(pair_lj_energy)
-    coulomb_energy = mx.sum(pair_coulomb_energy)
+    lj_energy = EnergySum.of(pair_lj_energy).value()
+    coulomb_energy = EnergySum.of(pair_coulomb_energy).value()
     return lj_energy + coulomb_energy, forces, lj_energy, coulomb_energy
 
 
@@ -9962,8 +9945,8 @@ def fused_parameterized_pme_direct_components_virial(
         )
     )
     forces = _fixed_sum_result(forces)
-    lj_energy = mx.sum(pair_lj_energy)
-    coulomb_energy = mx.sum(pair_coulomb_energy)
+    lj_energy = EnergySum.of(pair_lj_energy).value()
+    coulomb_energy = EnergySum.of(pair_coulomb_energy).value()
     virial_components = mx.sum(pair_virial, axis=0)
     virial = mx.stack(
         [
@@ -10092,58 +10075,6 @@ def fused_pme_cutoff_correction_virial(
         init_value=0.0,
     )
     return mx.reshape(mx.sum(pair_correction, axis=0), (3, 3))
-
-
-def fused_parameterized_pme_direct_forces(
-    positions: mx.array,
-    pairs: mx.array,
-    box_lengths: mx.array,
-    sigma: mx.array,
-    epsilon: mx.array,
-    charges: mx.array,
-    lj_scales: mx.array,
-    *,
-    cutoff: float,
-    shift: bool,
-    switch_distance: float | None,
-    coulomb_constant: float,
-    alpha: float,
-) -> tuple[mx.array, mx.array]:
-    """Evaluate combined LJ plus PME direct-space energy and forces.
-
-    Args:
-        positions: Atomic coordinates with shape ``(n_atoms, 3)``.
-        pairs: Shared half-neighbor candidates with shape ``(n_pairs, 2)``.
-        box_lengths: Orthorhombic cell lengths with shape ``(3,)``.
-        sigma: Per-atom LJ sigma values.
-        epsilon: Per-atom LJ epsilon values.
-        charges: Per-atom partial charges.
-        lj_scales: One aligned LJ scale per candidate; zero excludes LJ only.
-        cutoff: Shared finite LJ and PME real-space cutoff.
-        shift: Whether to subtract each LJ pair's cutoff energy.
-        switch_distance: Optional start of the smooth LJ potential switch.
-        coulomb_constant: Coulomb prefactor in the configured units.
-        alpha: Ewald splitting parameter.
-
-    Returns:
-        Combined scalar direct-space energy and ``(n_atoms, 3)`` forces.
-    """
-
-    energy, forces, _, _ = fused_parameterized_pme_direct_components(
-        positions,
-        pairs,
-        box_lengths,
-        sigma,
-        epsilon,
-        charges,
-        lj_scales,
-        cutoff=cutoff,
-        shift=shift,
-        switch_distance=switch_distance,
-        coulomb_constant=coulomb_constant,
-        alpha=alpha,
-    )
-    return energy, forces
 
 
 def fused_parameterized_pme_direct_force_only(
@@ -10540,7 +10471,11 @@ def _tile_parameterized_pme_direct_force_only(
             output_dtypes=[mx.float32, mx.float32, mx.float32],
             **dispatch,
         )
-        return mx.sum(group_lj_energy), mx.sum(group_coulomb_energy), forces
+        return (
+            EnergySum.of(group_lj_energy).value(),
+            EnergySum.of(group_coulomb_energy).value(),
+            forces,
+        )
     kernel = (
         _tile_nbfix_pme_direct_force_only_kernel()
         if has_nbfix
@@ -11625,8 +11560,12 @@ def _interaction32_fused_half_pme_direct_energy_forces(
     _simdgroups_per_threadgroup: int = _INTERACTION32_GROUPS_PER_THREADGROUP,
     _cached_params: mx.array | None = None,
     _cached_counts: mx.array | None = None,
-) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
-    """Evaluate direct-space energy and forces from a fused-half schedule."""
+) -> tuple[mx.array, mx.array] | tuple[EnergySum, EnergySum, mx.array]:
+    """Evaluate direct-space energy and forces from a fused-half schedule.
+
+    Each work group writes its own energy slot. With ``return_components`` the LJ and
+    Coulomb energies stay exact sums, so a caller can add terms that nearly cancel them.
+    """
 
     positions, inputs, has_nbfix, work_count, groups_per_tg = (
         _interaction32_fused_half_prepare_dispatch(
@@ -11666,7 +11605,7 @@ def _interaction32_fused_half_pme_direct_energy_forces(
         zero = mx.array(0.0, dtype=mx.float32)
         forces = mx.zeros(positions.shape, dtype=mx.float32)
         if return_components:
-            return zero, zero, forces
+            return EnergySum.of(zero), EnergySum.of(zero), forces
         return zero, forces
     threadgroups = (work_count + groups_per_tg - 1) // groups_per_tg
     dispatch_width = 32 * groups_per_tg
@@ -11677,17 +11616,17 @@ def _interaction32_fused_half_pme_direct_energy_forces(
     )
     forces, energy_out = kernel(
         inputs=inputs,
-        output_shapes=[positions.shape, (2,)],
+        output_shapes=[positions.shape, (work_count, 2)],
         output_dtypes=[mx.float32, mx.float32],
         grid=(threadgroups * dispatch_width, 1, 1),
         threadgroup=(dispatch_width, 1, 1),
         init_value=0.0,
     )
-    lj_energy = energy_out[0]
-    coulomb_energy = energy_out[1]
+    lj_energy = EnergySum.of(energy_out[:, 0])
+    coulomb_energy = EnergySum.of(energy_out[:, 1])
     if return_components:
         return lj_energy, coulomb_energy, forces
-    return lj_energy + coulomb_energy, forces
+    return (lj_energy + coulomb_energy).value(), forces
 
 
 def _owner_compute32_pme_direct_force_only(
