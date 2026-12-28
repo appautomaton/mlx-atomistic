@@ -2778,9 +2778,17 @@ def _dense_real_space_bytes(
 ) -> int:
     """Bound the shift table and pair arrays that the dense real-space sum holds at once."""
 
+    return sum(_dense_real_space_workspace(n_atoms, perpendicular_heights, cutoff))
+
+
+def _dense_real_space_workspace(
+    n_atoms: int, perpendicular_heights: np.ndarray, cutoff: float
+) -> tuple[int, int]:
+    """Return the shared shift table and per-replica image workspace in bytes."""
+
     count = _real_space_shift_count(perpendicular_heights, cutoff)
     group = min(count, _dense_shift_group(n_atoms))
-    return _SHIFT_TABLE_BYTES * count + _DENSE_SHIFT_PAIR_BYTES * n_atoms**2 * group
+    return _SHIFT_TABLE_BYTES * count, _DENSE_SHIFT_PAIR_BYTES * n_atoms**2 * group
 
 
 def _real_space_energy_forces_virial_mx(

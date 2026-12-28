@@ -273,7 +273,7 @@ def test_batched_all_pairs_routes_forecast_shared_plus_per_replica_and_admit_onc
     assert fw_r1 == shared + per_replica
     assert fw_r3 == shared + 3 * per_replica
     assert fw_r3 - fw_r1 == 2 * per_replica
-    assert fw_r3 > 3 * estimate_dense_nonbonded_bytes(atoms, components="combined")
+    assert fw_r3 > 3 * estimate_dense_nonbonded_bytes(atoms, components="combined") + 18 * atoms**2
 
     pair_calls = []
     original_pairs = NonbondedPotential._pairs_and_scales
@@ -348,6 +348,14 @@ def test_batched_all_pairs_refusal_precedes_system_construction(monkeypatch, var
         )
 
 
+def test_one_dense_replica_includes_topology_in_first_request(monkeypatch, requests):
+    prepared = _four_atom_prepared(monkeypatch, variant="dense")
+    batched.run_ligand_receptor_replicas(
+        prepared, replicas=1, steps=1, equilibration_steps=0, minimize_steps=0
+    )
+    assert len(requests) == 1
+
+
 def test_ordinary_dense_and_charmm_force_switch_workspace_forecasts(monkeypatch):
     dense = _four_atom_prepared(monkeypatch, variant="dense")
     dense_artifact = _artifact_from_prepared_system(dense, require_production=False)
@@ -357,7 +365,7 @@ def test_ordinary_dense_and_charmm_force_switch_workspace_forecasts(monkeypatch)
             dense_artifact,
             atoms=atoms,
             replicas=replica_count,
-        ) == replica_count * estimate_dense_nonbonded_bytes(atoms, components="combined")
+        ) == replica_count * estimate_dense_nonbonded_bytes(atoms) + 18 * atoms**2
 
     charmm_switch = replace(
         dense,
@@ -400,6 +408,24 @@ def test_ordinary_dense_and_charmm_force_switch_workspace_forecasts(monkeypatch)
         )
 
 
+def test_restricted_replica_forecast_tracks_supplied_pairs_including_exceptions():
+    from types import SimpleNamespace
+
+    metadata = {"compatibility_report": {"required_terms": ["pair_restricted_lj_coulomb"]}}
+    arrays = {
+        "nonbonded_pairs": np.array([[0, 2], [1, 2]]),
+        "nonbonded_exception_pairs": np.array([[0, 1]]),
+    }
+    artifact = SimpleNamespace(arrays=arrays, metadata=metadata, cell=Cell.cubic(20.0))
+    # Three listed interactions cost the same as three atoms with all pairs,
+    # even in a sparse system above the eager topology limit.
+    shared, per_replica = _all_pairs_workspace_components(3, artifact.cell)
+    for atoms in (3, 5000):
+        assert batched._batched_replica_force_workspace_bytes(
+            artifact, atoms=atoms, replicas=4
+        ) == shared + 4 * per_replica
+
+
 def test_batched_workspace_handles_post_exclusion_eager_threshold_fallbacks_and_pme(monkeypatch):
     from types import SimpleNamespace
 
@@ -439,12 +465,12 @@ def test_batched_workspace_handles_post_exclusion_eager_threshold_fallbacks_and_
         artifact_lazy,
         atoms=atoms,
         replicas=3,
-    ) == 3 * estimate_dense_nonbonded_bytes(atoms, components="combined")
+    ) == 3 * estimate_dense_nonbonded_bytes(atoms, components="combined") + 18 * atoms**2
 
     # Zero-match nbfix_type_pairs, missing atom_types, and lambda=1.0 soft-core fall back to dense.
     dense = _four_atom_prepared(monkeypatch, variant="dense")
     n4 = dense.atom_count
-    expected_dense = 3 * estimate_dense_nonbonded_bytes(n4, components="combined")
+    expected_dense = 3 * estimate_dense_nonbonded_bytes(n4, components="combined") + 18 * n4**2
 
     no_match_nbfix = replace(
         dense,

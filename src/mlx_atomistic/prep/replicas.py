@@ -21,7 +21,7 @@ from mlx_atomistic._session.retention import planned_sample_count
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.forcefields import _all_pairs_workspace_components
+from mlx_atomistic.forcefields import _all_pairs_workspace_components, _listed_pair_workspace
 from mlx_atomistic.io import (
     _atomic_savez_compressed,
     _decode_npz_json,
@@ -41,8 +41,8 @@ from mlx_atomistic.md import (
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import _bounded_metal_md_cache
 from mlx_atomistic.nonbonded import (
-    _ALL_PAIRS_PAIR_HINT,
     DEFAULT_DENSE_MEMORY_BUDGET_BYTES,
+    _dense_topology_bytes,
     estimate_dense_nonbonded_bytes,
 )
 from mlx_atomistic.prep._inspect import _read_npy_header
@@ -1084,24 +1084,31 @@ def _batched_replica_force_workspace_bytes(
         _pme_config_from_artifact,
     )
 
-    dense_bytes = replicas * estimate_dense_nonbonded_bytes(atoms, components="combined")
+    # The prepared force topology is shared across all mapped positions.
+    dense_bytes = _dense_topology_bytes(atoms) + replicas * estimate_dense_nonbonded_bytes(
+        atoms, components="combined"
+    )
     requested_terms = _metadata_terms(artifact.metadata)
-    if "charmm_force_switch_nonbonded" in requested_terms:
-        shared, per_replica = _all_pairs_workspace_components(atoms, artifact.cell)
-        single_replica = shared + per_replica
-        if single_replica > DEFAULT_DENSE_MEMORY_BUDGET_BYTES:
+
+    def batched_bytes(shared: int, per_replica: int) -> int:
+        single = shared + per_replica
+        if single > DEFAULT_DENSE_MEMORY_BUDGET_BYTES:
             msg = (
-                f"all-pairs nonbonded evaluation of {atoms} atoms exceeds memory budget: "
-                f"estimated_bytes={single_replica}, "
+                f"one replica of {atoms} atoms exceeds memory budget: "
+                f"estimated_bytes={single}, "
                 f"memory_budget_bytes={DEFAULT_DENSE_MEMORY_BUDGET_BYTES}. "
-                f"{_ALL_PAIRS_PAIR_HINT}"
+                "Use a smaller system or a workflow with a neighbor list."
             )
             raise MemoryError(msg)
         return shared + replicas * per_replica
-    if "pair_restricted_lj_coulomb" in requested_terms:
-        return dense_bytes
+
+    # Keep defensive estimates for artifact variants even when the public
+    # solvated example rejects their combination of terms during validation.
+    if "charmm_force_switch_nonbonded" in requested_terms:
+        return batched_bytes(*_all_pairs_workspace_components(atoms, artifact.cell))
+    restricted = "pair_restricted_lj_coulomb" in requested_terms
     total_pairs = atoms * (atoms - 1) // 2
-    if total_pairs > DEFAULT_EAGER_NONBONDED_PAIR_LIMIT:
+    if not restricted and total_pairs > DEFAULT_EAGER_NONBONDED_PAIR_LIMIT:
         nonbonded_pairs = total_pairs - _excluded_pair_count(artifact.arrays, atoms)
         if nonbonded_pairs > DEFAULT_EAGER_NONBONDED_PAIR_LIMIT:
             return dense_bytes
@@ -1146,13 +1153,18 @@ def _batched_replica_force_workspace_bytes(
                     str(left) in atom_type_names and str(right) in atom_type_names
                     for left, right in nbfix_type_pairs.tolist()
                 )
-    has_nbfix = overrides > 0
+    if restricted:
+        # Fixed lists bypass the eager topology limit. Exceptions are evaluated
+        # separately even when the ordinary pair list is sparse.
+        count = len(artifact.arrays.get("nonbonded_pairs", ()))
+        count += len(artifact.arrays.get("nonbonded_exception_pairs", ()))
+        return batched_bytes(*_listed_pair_workspace(count, artifact.cell, overrides))
 
     uses_all_pairs = (
         electrostatics_mode != "cutoff"
         or switch_distance is not None
         or has_soft_core
-        or has_nbfix
+        or overrides > 0
     )
     if not uses_all_pairs:
         return dense_bytes
@@ -1169,16 +1181,7 @@ def _batched_replica_force_workspace_bytes(
         electrostatics=electrostatics_mode,
         pme_config=pme_config,
     )
-    single_replica = shared + per_replica
-    if single_replica > DEFAULT_DENSE_MEMORY_BUDGET_BYTES:
-        msg = (
-            f"all-pairs nonbonded evaluation of {atoms} atoms exceeds memory budget: "
-            f"estimated_bytes={single_replica}, "
-            f"memory_budget_bytes={DEFAULT_DENSE_MEMORY_BUDGET_BYTES}. "
-            f"{_ALL_PAIRS_PAIR_HINT}"
-        )
-        raise MemoryError(msg)
-    return shared + replicas * per_replica
+    return batched_bytes(shared, per_replica)
 
 
 def _make_batched_force_evaluator(

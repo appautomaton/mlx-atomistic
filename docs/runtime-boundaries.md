@@ -458,6 +458,13 @@ and dense PME image groups. An estimate above `memory_budget_bytes`
 `NeighborListManager` for larger systems. The dense Ewald reference sum
 and differentiation through a retained graph require separate memory.
 
+For a `Simulation` without a neighbor list, the initial forecast includes
+dense or tiled nonbonded scratch as well as any explicit all-pairs terms.
+This also covers the standalone `CHARMMNBFIXPairOverridePotential`. If
+the forecast is refused before the first step, the session remains usable.
+The batched replica runner counts shared pair data once and reserves the
+position-dependent workspace for every replica.
+
 This is cooperative admission of estimated peaks. It cannot enforce a
 kernel memory ceiling, prevent swap or isolate other software. Account
 for concurrent work in the same interpreter, external kernels, custom

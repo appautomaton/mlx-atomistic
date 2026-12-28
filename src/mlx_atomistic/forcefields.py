@@ -73,6 +73,7 @@ from mlx_atomistic.nonbonded import (
     NonbondedBackend,
     NonbondedElectrostatics,
     _MoleculeReduction,
+    _pair_workspace_bytes,
     choose_nonbonded_backend,
     dense_combined_energy_forces,
     estimate_dense_nonbonded_bytes,
@@ -83,16 +84,13 @@ from mlx_atomistic.nonbonded import (
     normalize_molecule_ids,
 )
 from mlx_atomistic.pme import (
-    _DENSE_SHIFT_PAIR_BYTES,
-    _SHIFT_TABLE_BYTES,
     PMEConfig,
     PMEExecutionPlan,
-    _dense_shift_group,
+    _dense_real_space_workspace,
     _neutralizing_plasma_energy_mx,
     _pme_coulomb_reciprocal_energy_forces_virial,
     _prepared_pme_reciprocal_space_forces,
     _real_space_energy_forces_virial_with_policy_mx,
-    _real_space_shift_count,
     _resolve_real_cutoff,
     _validated_plan_cell,
     pme_coulomb_direct_space_energy_forces,
@@ -1422,7 +1420,21 @@ def _all_pairs_workspace_components(
 ) -> tuple[int, int]:
     """Return shared (1x) and per-replica (Rx) all-pairs workspace byte bounds."""
 
-    pairs = n_atoms * (n_atoms - 1) // 2
+    shared, per_replica = _listed_pair_workspace(n_atoms * (n_atoms - 1) // 2, cell, overrides)
+    if electrostatics == "pme" and cell is not None and pme_config is not None:
+        heights = _validated_plan_cell(cell)[3]
+        cutoff = _resolve_real_cutoff(pme_config, heights)
+        table, images = _dense_real_space_workspace(n_atoms, heights, cutoff)
+        shared += table
+        per_replica += images
+    return shared, per_replica
+
+
+def _listed_pair_workspace(
+    pairs: int, cell: Cell | None, overrides: int
+) -> tuple[int, int]:
+    """Return shared pair parameters and position-dependent scratch in bytes."""
+
     shared_values = _ALL_PAIRS_SHARED_VALUES + _NBFIX_ROW_VALUES * overrides
     per_replica_values = _ALL_PAIRS_PER_REPLICA_VALUES
     if cell is not None:
@@ -1431,13 +1443,6 @@ def _all_pairs_workspace_components(
         )
     shared = pairs * (_ALL_PAIRS_HOST_BYTES + 4 * shared_values)
     per_replica = pairs * (4 * per_replica_values)
-    if electrostatics == "pme" and cell is not None and pme_config is not None:
-        heights = _validated_plan_cell(cell)[3]
-        cutoff = _resolve_real_cutoff(pme_config, heights)
-        count = _real_space_shift_count(heights, cutoff)
-        group = min(count, _dense_shift_group(n_atoms))
-        shared += _SHIFT_TABLE_BYTES * count
-        per_replica += _DENSE_SHIFT_PAIR_BYTES * n_atoms**2 * group
     return shared, per_replica
 
 
@@ -1834,21 +1839,23 @@ class NonbondedPotential:
     def _all_pairs_forecast_bytes(
         self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
     ) -> int:
-        """Return the all-pairs workspace of a run, or zero if no full list is built.
+        """Forecast the pair workspace before a run marks its first step in progress.
 
-        Dense and tiled routes check their own workspace. A lazy topology without
-        pairs keeps its own error at evaluation.
+        A lazy topology without pairs keeps its own error at evaluation.
         """
-
         if pairs_provided or n_atoms < 1:
             return 0
         if self.topology is not None and self.topology.nonbonded_pair_policy == "lazy":
             return 0
-        if (
-            self.electrostatics == "cutoff"
-            and self._pair_backend(n_atoms, pairs_provided=False) != "mlx_pairs"
-        ):
-            return 0
+        if self.electrostatics == "cutoff":
+            backend = self._pair_backend(n_atoms, pairs_provided=False)
+            if backend in {"mlx_dense", "mlx_tiled"}:
+                return _pair_workspace_bytes(
+                    n_atoms,
+                    components="combined",
+                    tile_size=self.tile_size if backend == "mlx_tiled" else n_atoms,
+                    topology=self.topology,
+                )
         return self._all_pairs_workspace_bytes(n_atoms, cell)
 
     def _pairs_and_scales(
@@ -2308,18 +2315,10 @@ class NonbondedPotential:
         positions: mx.array,
         cell: Cell | None,
         blocks: NeighborBlocks,
-    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-        empty_pairs = mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+    ) -> tuple[mx.array, mx.array, mx.array]:
         if blocks.candidate_count == 0:
             zero = _zero_energy(positions)
-            return (
-                empty_pairs,
-                zero,
-                zero,
-                mx.zeros_like(positions),
-                _unit_pair_scale(),
-                _unit_pair_scale(),
-            )
+            return zero, zero, mx.zeros_like(positions)
 
         i = blocks.left
         j = blocks.right
@@ -2375,14 +2374,7 @@ class NonbondedPotential:
         flat_j = mx.reshape(j, (-1,))
         flat_forces = mx.reshape(pair_forces, (-1, 3))
         forces = mx.zeros_like(positions).at[flat_i].add(flat_forces).at[flat_j].add(-flat_forces)
-        return (
-            empty_pairs,
-            mx.sum(lj_pair_energy),
-            mx.sum(coulomb_pair_energy),
-            forces,
-            lj_scales,
-            coulomb_scales,
-        )
+        return mx.sum(lj_pair_energy), mx.sum(coulomb_pair_energy), forces
 
     def _soft_core_pair_terms(
         self,
@@ -2396,6 +2388,7 @@ class NonbondedPotential:
         coulomb_scales: mx.array,
         switch: mx.array,
         switch_derivative: mx.array,
+        apply_cutoff_shift: bool = True,
     ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
         lambda_lj = self.lambda_lj
         lambda_coulomb = self.lambda_electrostatics
@@ -2423,7 +2416,7 @@ class NonbondedPotential:
             * r4
             / sigma6
         )
-        if self.lj_shift and self.cutoff is not None:
+        if apply_cutoff_shift and self.lj_shift and self.cutoff is not None:
             rc2 = self.cutoff * self.cutoff
             rc6 = rc2 * rc2 * rc2
             cutoff_x = rc6 / sigma6 + lj_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
@@ -2456,7 +2449,7 @@ class NonbondedPotential:
             )
         )
         coulomb_scalar = lambda_coulomb * self.coulomb_constant * qij / (soft_r2 * soft_r)
-        if self.coulomb_shift and self.cutoff is not None:
+        if apply_cutoff_shift and self.coulomb_shift and self.cutoff is not None:
             rc_soft2 = self.cutoff * self.cutoff + coulomb_alpha * (1.0 - lambda_coulomb) ** 2
             rc_soft = mx.sqrt(rc_soft2)
             coulomb_pair_energy = (
@@ -2482,86 +2475,12 @@ class NonbondedPotential:
             return mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
         return mx.array(np.stack((left[valid], right[valid]), axis=1), dtype=mx.int32)
 
-    def _pair_lambda_derivatives(
-        self,
-        positions: mx.array,
-        cell: Cell | None,
-        pairs,
-    ) -> tuple[mx.array, mx.array]:
-        if self.electrostatics != "cutoff":
-            msg = "dU/dlambda is currently available for cutoff electrostatics only"
-            raise ValueError(msg)
-        if isinstance(pairs, NeighborBlocks):
-            pairs = self._neighbor_blocks_to_pairs(pairs)
-        pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs, cell=cell)
-        if pairs.shape[0] == 0:
-            return self._exception_lambda_derivatives(positions, cell)
-
-        i = pairs[:, 0]
-        j = pairs[:, 1]
-        displacement = positions[i] - positions[j]
-        if cell is not None:
-            displacement = cell.minimum_image(displacement)
-        r2 = mx.sum(displacement * displacement, axis=-1)
-        pair_mask = r2 >= 0.0 if self.has_soft_core else r2 > 0.0
-        if self.cutoff is not None:
-            pair_mask = pair_mask & (r2 < self.cutoff * self.cutoff)
-        distance = mx.sqrt(mx.where(pair_mask, r2, 1.0))
-        switch, switch_derivative = self._switch(distance)
-        sigma_ij, epsilon_ij = self.mixed_pair_parameters(pairs)
-        qij = self.charges[i] * self.charges[j]
-        _, _, _, dlj_dlambda, dcoulomb_dlambda = self._soft_core_pair_terms(
-            r2,
-            pair_mask,
-            sigma_ij=sigma_ij,
-            epsilon_ij=epsilon_ij,
-            qij=qij,
-            lj_scales=lj_scales,
-            coulomb_scales=coulomb_scales,
-            switch=switch,
-            switch_derivative=switch_derivative,
-        )
-        exception_lj, exception_coulomb = self._exception_lambda_derivatives(positions, cell)
-        return mx.sum(dlj_dlambda) + exception_lj, mx.sum(dcoulomb_dlambda) + exception_coulomb
-
-    def _exception_lambda_derivatives(
-        self,
-        positions: mx.array,
-        cell: Cell | None,
-    ) -> tuple[mx.array, mx.array]:
-        if not self.has_exceptions:
-            zero = _zero_energy(positions)
-            return zero, zero
-        pairs = self.exception_pairs
-        i = pairs[:, 0]
-        j = pairs[:, 1]
-        displacement = positions[i] - positions[j]
-        if cell is not None:
-            displacement = cell.minimum_image(displacement)
-        r2 = mx.sum(displacement * displacement, axis=-1)
-        pair_mask = r2 >= 0.0 if self.has_soft_core else r2 > 0.0
-        distance = mx.sqrt(mx.where(pair_mask, r2, 1.0))
-        switch = mx.ones_like(distance)
-        switch_derivative = mx.zeros_like(distance)
-        _, _, _, dlj_dlambda, dcoulomb_dlambda = self._soft_core_pair_terms(
-            r2,
-            pair_mask,
-            sigma_ij=self.exception_sigma,
-            epsilon_ij=self.exception_epsilon,
-            qij=self.exception_charge_products,
-            lj_scales=_unit_pair_scale(),
-            coulomb_scales=_unit_pair_scale(),
-            switch=switch,
-            switch_derivative=switch_derivative,
-        )
-        return mx.sum(dlj_dlambda), mx.sum(dcoulomb_dlambda)
-
     def _pair_components(
         self,
         positions: mx.array,
         cell: Cell | None,
         pairs,
-    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    ) -> tuple[mx.array, mx.array, mx.array]:
         if (
             self.topology is not None
             and pairs is None
@@ -2597,14 +2516,22 @@ class NonbondedPotential:
                 coulomb_one_four_scale=self.coulomb_one_four_scale,
                 tile_size=self.tile_size if concrete_backend == "mlx_tiled" else None,
             )
-            empty_pairs = mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
-            empty_scales = as_mx_array([])
-            return empty_pairs, lj_energy, coulomb_energy, forces, empty_scales, empty_scales
+            return lj_energy, coulomb_energy, forces
+
+        return self._explicit_pair_components(positions, cell, pairs)[:3]
+
+    def _explicit_pair_components(
+        self,
+        positions: mx.array,
+        cell: Cell | None,
+        pairs: mx.array | None,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        """Compute LJ, Coulomb, forces and both lambda derivatives in one pass."""
 
         pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs, cell=cell)
         if pairs.shape[0] == 0:
             zero = _zero_energy(positions)
-            return pairs, zero, zero, mx.zeros_like(positions), lj_scales, coulomb_scales
+            return zero, zero, positions * 0.0, zero, zero
 
         i = pairs[:, 0]
         j = pairs[:, 1]
@@ -2623,7 +2550,7 @@ class NonbondedPotential:
         switch, switch_derivative = self._switch(distance)
         qij = self.charges[i] * self.charges[j]
         if self.has_soft_core:
-            lj_pair_energy, coulomb_pair_energy, scalar, _, _ = self._soft_core_pair_terms(
+            lj_pair_energy, coulomb_pair_energy, scalar, dlj, dcoul = self._soft_core_pair_terms(
                 r2,
                 pair_mask,
                 sigma_ij=sigma_ij,
@@ -2637,12 +2564,11 @@ class NonbondedPotential:
             pair_forces = scalar[:, None] * displacement
             forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
             return (
-                pairs,
                 mx.sum(lj_pair_energy),
                 mx.sum(coulomb_pair_energy),
                 forces,
-                lj_scales,
-                coulomb_scales,
+                mx.sum(dlj),
+                mx.sum(dcoul),
             )
         sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
         inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
@@ -2678,14 +2604,10 @@ class NonbondedPotential:
         )
         pair_forces = scalar[:, None] * displacement
         forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
-        return (
-            pairs,
-            mx.sum(lj_pair_energy),
-            mx.sum(coulomb_pair_energy),
-            forces,
-            lj_scales,
-            coulomb_scales,
-        )
+        # At lambda = 1 the quadratic softening has zero slope. Only the
+        # linear prefactor contributes, including any regular cutoff shifts.
+        lj, coulomb = mx.sum(lj_pair_energy), mx.sum(coulomb_pair_energy)
+        return lj, coulomb, forces, lj, coulomb
 
     def _regular_lj_components(
         self,
@@ -2808,7 +2730,7 @@ class NonbondedPotential:
         forces = mx.zeros_like(positions).at[flat_i].add(flat_forces).at[flat_j].add(-flat_forces)
         return mx.sum(pair_energy), forces
 
-    def _exception_components_and_dlambda(
+    def _exception_components(
         self,
         positions: mx.array,
         cell: Cell | None,
@@ -2826,17 +2748,11 @@ class NonbondedPotential:
         mask = r2 >= 0.0 if self.has_soft_core else r2 > 0.0
         safe_r2 = mx.where(mask, r2, 1.0)
         distance = mx.sqrt(safe_r2)
-        switch = mx.ones_like(distance)
-        switch_derivative = mx.zeros_like(distance)
 
         if self.has_soft_core:
-            (
-                lj_pair_energy,
-                coulomb_pair_energy,
-                scalar,
-                dlj_dlambda,
-                dcoulomb_dlambda,
-            ) = self._soft_core_pair_terms(
+            switch = mx.ones_like(distance)
+            switch_derivative = mx.zeros_like(distance)
+            lj_pair_energy, coulomb_pair_energy, scalar, dlj, dcoul = self._soft_core_pair_terms(
                 r2,
                 mask,
                 sigma_ij=self.exception_sigma,
@@ -2846,6 +2762,8 @@ class NonbondedPotential:
                 coulomb_scales=_unit_pair_scale(),
                 switch=switch,
                 switch_derivative=switch_derivative,
+                # Exceptions have their own untruncated pair interaction.
+                apply_cutoff_shift=False,
             )
             pair_forces = scalar[:, None] * displacement
             forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
@@ -2853,8 +2771,8 @@ class NonbondedPotential:
                 mx.sum(lj_pair_energy),
                 mx.sum(coulomb_pair_energy),
                 forces,
-                mx.sum(dlj_dlambda),
-                mx.sum(dcoulomb_dlambda),
+                mx.sum(dlj),
+                mx.sum(dcoul),
             )
 
         sigma2_over_r2 = (self.exception_sigma * self.exception_sigma) / safe_r2
@@ -2872,78 +2790,8 @@ class NonbondedPotential:
         scalar = mx.where(mask, lj_scalar + coulomb_scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
         forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
-        _, _, _, dlj_dlambda, dcoulomb_dlambda = self._soft_core_pair_terms(
-            r2,
-            mask,
-            sigma_ij=self.exception_sigma,
-            epsilon_ij=self.exception_epsilon,
-            qij=self.exception_charge_products,
-            lj_scales=_unit_pair_scale(),
-            coulomb_scales=_unit_pair_scale(),
-            switch=switch,
-            switch_derivative=switch_derivative,
-        )
-        return (
-            mx.sum(lj_pair_energy),
-            mx.sum(coulomb_pair_energy),
-            forces,
-            mx.sum(dlj_dlambda),
-            mx.sum(dcoulomb_dlambda),
-        )
-
-    def _exception_components(
-        self,
-        positions: mx.array,
-        cell: Cell | None,
-    ) -> tuple[mx.array, mx.array, mx.array]:
-        if not self.has_exceptions:
-            zero = _zero_energy(positions)
-            return zero, zero, mx.zeros_like(positions)
-        pairs = self.exception_pairs
-        i = pairs[:, 0]
-        j = pairs[:, 1]
-        displacement = positions[i] - positions[j]
-        if cell is not None:
-            displacement = cell.minimum_image(displacement)
-        r2 = mx.sum(displacement * displacement, axis=-1)
-        mask = r2 >= 0.0 if self.has_soft_core else r2 > 0.0
-        safe_r2 = mx.where(mask, r2, 1.0)
-        distance = mx.sqrt(safe_r2)
-
-        if self.has_soft_core:
-            switch = mx.ones_like(distance)
-            switch_derivative = mx.zeros_like(distance)
-            lj_pair_energy, coulomb_pair_energy, scalar, _, _ = self._soft_core_pair_terms(
-                r2,
-                mask,
-                sigma_ij=self.exception_sigma,
-                epsilon_ij=self.exception_epsilon,
-                qij=self.exception_charge_products,
-                lj_scales=_unit_pair_scale(),
-                coulomb_scales=_unit_pair_scale(),
-                switch=switch,
-                switch_derivative=switch_derivative,
-            )
-            pair_forces = scalar[:, None] * displacement
-            forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
-            return mx.sum(lj_pair_energy), mx.sum(coulomb_pair_energy), forces
-
-        sigma2_over_r2 = (self.exception_sigma * self.exception_sigma) / safe_r2
-        inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
-        inv_r12 = inv_r6 * inv_r6
-        lj_pair_energy = 4.0 * self.exception_epsilon * (inv_r12 - inv_r6)
-        coulomb_pair_energy = self.coulomb_constant * self.exception_charge_products / distance
-        lj_pair_energy = mx.where(mask, lj_pair_energy, 0.0)
-        coulomb_pair_energy = mx.where(mask, coulomb_pair_energy, 0.0)
-
-        lj_scalar = 24.0 * self.exception_epsilon * (2.0 * inv_r12 - inv_r6) / safe_r2
-        coulomb_scalar = (
-            self.coulomb_constant * self.exception_charge_products / (safe_r2 * distance)
-        )
-        scalar = mx.where(mask, lj_scalar + coulomb_scalar, 0.0)
-        pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
-        return mx.sum(lj_pair_energy), mx.sum(coulomb_pair_energy), forces
+        lj, coulomb = mx.sum(lj_pair_energy), mx.sum(coulomb_pair_energy)
+        return lj, coulomb, forces, lj, coulomb
 
     def _exception_lj_components(
         self,
@@ -5721,8 +5569,8 @@ class NonbondedPotential:
         if self.electrostatics in {"ewald_reference", "pme"}:
             _, _, components = self.energy_forces_with_components(positions, cell, pairs)
             return components
-        _, lj_energy, coulomb_energy, _, _, _ = self._pair_components(positions, cell, pairs)
-        exception_lj, exception_coulomb, _ = self._exception_components(positions, cell)
+        lj_energy, coulomb_energy, _ = self._pair_components(positions, cell, pairs)
+        exception_lj, exception_coulomb, _, _, _ = self._exception_components(positions, cell)
         lj_energy = lj_energy + exception_lj
         coulomb_energy = coulomb_energy + exception_coulomb
         return {"lj": lj_energy, "coulomb": coulomb_energy}
@@ -5756,12 +5604,12 @@ class NonbondedPotential:
             return self._ewald_energy_forces_with_components(positions, cell, pairs)
         if self.electrostatics == "pme":
             return self._pme_energy_forces_with_components(positions, cell, pairs)
-        _, lj_energy, coulomb_energy, forces, _, _ = self._pair_components(
+        lj_energy, coulomb_energy, forces = self._pair_components(
             positions,
             cell,
             pairs,
         )
-        exception_lj, exception_coulomb, exception_forces = self._exception_components(
+        exception_lj, exception_coulomb, exception_forces, _, _ = self._exception_components(
             positions,
             cell,
         )
@@ -5780,6 +5628,9 @@ class NonbondedPotential:
         pairs: mx.array | None = None,
     ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
         """Return energy, forces, and analytic lambda derivatives in one pair pass.
+
+        Explicit exceptions use their own unshifted interactions at every lambda.
+        The cutoff, switching function and cutoff shifts apply to ordinary pairs.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
@@ -5805,121 +5656,14 @@ class NonbondedPotential:
         if isinstance(pairs, NeighborBlocks):
             pairs = self._neighbor_blocks_to_pairs(pairs)
 
-        pair_indices, lj_scales, coulomb_scales = self._pairs_and_scales(
-            positions,
-            pairs,
-            cell=cell,
+        lj, coulomb, forces, dlj, dcoul = self._explicit_pair_components(positions, cell, pairs)
+        ex_lj, ex_coulomb, ex_forces, ex_dlj, ex_dcoul = self._exception_components(
+            positions, cell
         )
-        (
-            exception_lj,
-            exception_coulomb,
-            exception_forces,
-            exception_dlj_dlambda,
-            exception_dcoulomb_dlambda,
-        ) = self._exception_components_and_dlambda(positions, cell)
-        if pair_indices.shape[0] == 0:
-            return (
-                exception_lj + exception_coulomb,
-                exception_forces,
-                {
-                    "lambda_lj": exception_dlj_dlambda,
-                    "lambda_electrostatics": exception_dcoulomb_dlambda,
-                },
-            )
-
-        i = pair_indices[:, 0]
-        j = pair_indices[:, 1]
-        displacement = positions[i] - positions[j]
-        if cell is not None:
-            displacement = cell.minimum_image(displacement)
-        r2 = mx.sum(displacement * displacement, axis=-1)
-        pair_mask = r2 >= 0.0 if self.has_soft_core else r2 > 0.0
-        if self.cutoff is not None:
-            pair_mask = pair_mask & (r2 < self.cutoff * self.cutoff)
-        safe_r2 = mx.where(pair_mask, r2, 1.0)
-        distance = mx.sqrt(safe_r2)
-        sigma_ij, epsilon_ij = self.mixed_pair_parameters(pair_indices)
-        switch, switch_derivative = self._switch(distance)
-        qij = self.charges[i] * self.charges[j]
-
-        if self.has_soft_core:
-            (
-                lj_pair_energy,
-                coulomb_pair_energy,
-                scalar,
-                dlj_dlambda,
-                dcoulomb_dlambda,
-            ) = self._soft_core_pair_terms(
-                r2,
-                pair_mask,
-                sigma_ij=sigma_ij,
-                epsilon_ij=epsilon_ij,
-                qij=qij,
-                lj_scales=lj_scales,
-                coulomb_scales=coulomb_scales,
-                switch=switch,
-                switch_derivative=switch_derivative,
-            )
-        else:
-            sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
-            inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
-            inv_r12 = inv_r6 * inv_r6
-            lj_pair_energy = 4.0 * epsilon_ij * (inv_r12 - inv_r6)
-            if self.lj_shift and self.cutoff is not None:
-                sigma2_over_rc2 = (sigma_ij * sigma_ij) / (self.cutoff * self.cutoff)
-                inv_rc6 = sigma2_over_rc2 * sigma2_over_rc2 * sigma2_over_rc2
-                inv_rc12 = inv_rc6 * inv_rc6
-                lj_pair_energy = lj_pair_energy - 4.0 * epsilon_ij * (inv_rc12 - inv_rc6)
-            unswitched_lj_pair_energy = lj_pair_energy
-            lj_pair_energy = mx.where(pair_mask, lj_pair_energy * switch * lj_scales, 0.0)
-
-            coulomb_pair_energy = self.coulomb_constant * qij / distance
-            if self.coulomb_shift and self.cutoff is not None:
-                coulomb_pair_energy = (
-                    coulomb_pair_energy - self.coulomb_constant * qij / self.cutoff
-                )
-            coulomb_pair_energy = mx.where(
-                pair_mask,
-                coulomb_pair_energy * coulomb_scales,
-                0.0,
-            )
-
-            lj_scalar = (
-                24.0 * epsilon_ij * (2.0 * inv_r12 - inv_r6) / safe_r2 * switch
-                - unswitched_lj_pair_energy * switch_derivative / distance
-            )
-            coulomb_scalar = self.coulomb_constant * qij / (safe_r2 * distance)
-            scalar = mx.where(
-                pair_mask,
-                lj_scalar * lj_scales + coulomb_scalar * coulomb_scales,
-                0.0,
-            )
-            _, _, _, dlj_dlambda, dcoulomb_dlambda = self._soft_core_pair_terms(
-                r2,
-                pair_mask,
-                sigma_ij=sigma_ij,
-                epsilon_ij=epsilon_ij,
-                qij=qij,
-                lj_scales=lj_scales,
-                coulomb_scales=coulomb_scales,
-                switch=switch,
-                switch_derivative=switch_derivative,
-            )
-
-        pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
         return (
-            mx.sum(lj_pair_energy)
-            + mx.sum(coulomb_pair_energy)
-            + exception_lj
-            + exception_coulomb,
-            forces + exception_forces,
-            {
-                "lambda_lj": mx.sum(dlj_dlambda) + exception_dlj_dlambda,
-                "lambda_electrostatics": (
-                    mx.sum(dcoulomb_dlambda) + exception_dcoulomb_dlambda
-                ),
-            },
+            lj + ex_lj + coulomb + ex_coulomb,
+            forces + ex_forces,
+            {"lambda_lj": dlj + ex_dlj, "lambda_electrostatics": dcoul + ex_dcoul},
         )
 
     def energy_forces(
@@ -5955,12 +5699,12 @@ class NonbondedPotential:
             )
         if self.electrostatics == "pme":
             return self._pme_energy_forces(positions, cell, pairs)
-        _, lj_energy, coulomb_energy, forces, _, _ = self._pair_components(
+        lj_energy, coulomb_energy, forces = self._pair_components(
             positions,
             cell,
             pairs,
         )
-        exception_lj, exception_coulomb, exception_forces = self._exception_components(
+        exception_lj, exception_coulomb, exception_forces, _, _ = self._exception_components(
             positions,
             cell,
         )

@@ -149,12 +149,10 @@ def test_all_pairs_nonbonded_work_is_admitted_once_per_run(grants, route):
     assert listed - neighbors == potential._all_pairs_workspace_bytes(2, cell) > 0
 
 
-def test_other_nonbonded_routes_forecast_no_pair_list():
+def test_lazy_and_supplied_pair_routes_need_no_full_workspace():
     cell = Cell.cubic(8)
     lazy = Topology(n_atoms=2, eager_nonbonded_pair_limit=0)
     for term, provided in (
-        (_nonbonded(), False),
-        (_nonbonded(memory_budget_bytes=1), False),
         (_nonbonded(switch_distance=2.0, topology=lazy), False),
         (_nonbonded(switch_distance=2.0, memory_budget_bytes=1), True),
         (_nonbonded(memory_budget_bytes=1, **_PME), True),

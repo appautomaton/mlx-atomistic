@@ -124,6 +124,44 @@ def test_all_pairs_refusal_leaves_the_session_ready(monkeypatch, grants, limit):
         assert sim.step == 2 and len(grants) == 1
 
 
+@pytest.mark.parametrize("backend", ["auto", "mlx_tiled"])
+@pytest.mark.parametrize("with_override", [False, True])
+def test_dense_and_tiled_refusal_before_advance(monkeypatch, grants, backend, with_override):
+    from mlx_atomistic.charmm_terms import CHARMMNBFIXPairOverridePotential
+
+    positions = np.array([[1, 1, 1], [2.2, 1, 1]], dtype=np.float32)
+    kwargs = dict(
+        sigma=[1.0, 1.0], epsilon=[0.5, 0.5], charges=[0.5, -0.5],
+        cutoff=2.5, backend=backend,
+    )
+    if with_override:
+        term = CHARMMNBFIXPairOverridePotential(
+            **kwargs, nbfix_pairs=[(0, 1)], nbfix_sigma=[1.1], nbfix_epsilon=[0.3]
+        )
+    else:
+        term = forcefields.NonbondedPotential(**kwargs, tile_size=1)
+    sim = Simulation(positions, np.zeros_like(positions), cell=Cell.cubic(8), force_terms=term)
+    expected = estimate_dense_nonbonded_bytes(2, components="combined")
+    if backend == "mlx_tiled" and not with_override:
+        expected //= 2
+
+    def deny_scratch(*args, additional_bytes=0, **kwargs):
+        if additional_bytes >= expected:
+            raise MemoryError("host scratch unavailable")
+        return 2**30
+
+    with monkeypatch.context() as patch:
+        patch.setattr(simulation, "admit", deny_scratch)
+        patch.setattr(_admission, "admit", deny_scratch)
+        with pytest.raises(MemoryError, match="host scratch unavailable"):
+            sim.run(1)
+    assert sim.step == 0 and not sim.advance_incomplete
+    assert sim.summary()["step"] == 0
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("second admission"))
+    sim.run(1)
+    assert sim.step == 1 and grants[0][1] == expected
+
+
 @pytest.mark.parametrize("limit", ["constructor_budget", "inner_budget", "admission"])
 def test_charmm_nbfix_all_pairs_refusal_precedes_pairs_and_keeps_session_usable(
     monkeypatch, grants, limit

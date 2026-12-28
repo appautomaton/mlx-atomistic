@@ -784,6 +784,12 @@ def estimate_dense_nonbonded_bytes(n_atoms: int, *, components: str = "combined"
     return int(n_atoms) * int(n_atoms) * factor * _FLOAT_BYTES
 
 
+def _dense_topology_bytes(n_atoms: int) -> int:
+    """Count one mask and two scale matrices in both NumPy and MLX."""
+
+    return 2 * (1 + 2 * _FLOAT_BYTES) * n_atoms**2 if n_atoms > 1 else 0
+
+
 def _pair_workspace_bytes(
     n_atoms: int, *, components: str, tile_size: int, topology: Topology | None
 ) -> int:
@@ -794,7 +800,7 @@ def _pair_workspace_bytes(
     rows = min(n_atoms, tile_size)
     size = estimate_dense_nonbonded_bytes(n_atoms, components=components) * rows // n_atoms
     if topology is not None:
-        size += 2 * (1 + 2 * _FLOAT_BYTES) * n_atoms**2
+        size += _dense_topology_bytes(n_atoms)
     return size
 
 

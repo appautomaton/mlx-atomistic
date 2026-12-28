@@ -522,6 +522,7 @@ def test_charmm_cmap_wraps_tiny_positive_float32_boundary_angles():
 def test_charmm_nbfix_memory_budget_forwarding_forecast_and_error_hint():
     from mlx_atomistic.core import Cell
     from mlx_atomistic.lj import _lj_workspace_bytes
+    from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
 
     cell = Cell.cubic(8.0)
     dense = CHARMMNBFIXPairOverridePotential(
@@ -533,7 +534,10 @@ def test_charmm_nbfix_memory_budget_forwarding_forecast_and_error_hint():
         nbfix_epsilon=[0.3],
         cutoff=2.5,
     )
-    assert _lj_workspace_bytes(2, (dense,), neighbor_manager=None, cell=cell) == 0
+
+    assert _lj_workspace_bytes(2, (dense,), neighbor_manager=None, cell=cell) == (
+        estimate_dense_nonbonded_bytes(2, components="combined")
+    )
 
     for extra in ({"switch_distance": 2.0}, {"backend": "mlx_pairs"}):
         term = CHARMMNBFIXPairOverridePotential(

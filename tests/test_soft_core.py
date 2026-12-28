@@ -106,6 +106,43 @@ def test_soft_core_dlambda_matches_finite_difference():
     )
 
 
+@pytest.mark.parametrize("distance", [1.5, 3.5])
+@pytest.mark.parametrize("component", ["lambda_lj", "lambda_electrostatics"])
+def test_shifted_cutoff_exception_has_continuous_endpoint(distance, component):
+    # An explicit exception applies at its own distance even beyond the cutoff.
+    x = mx.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]])
+    term = NonbondedPotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.2, 0.2],
+        charges=[1.0, -1.0],
+        coulomb_constant=1.0,
+        cutoff=3.0,
+        switch_distance=2.0,
+        lj_shift=True,
+        coulomb_shift=True,
+        exception_pairs=[(0, 1)],
+        exception_charge_products=[-1.0],
+        exception_sigma=[1.0],
+        exception_epsilon=[0.2],
+    )
+    energy, _, derivatives = term.energy_forces_dlambda(x)
+    inv_r6 = distance**-6
+    lj = 0.8 * (inv_r6**2 - inv_r6)
+    coulomb = -1.0 / distance
+    expected = lj if component == "lambda_lj" else coulomb
+    np.testing.assert_allclose(energy, lj + coulomb, atol=1e-7)
+    np.testing.assert_allclose(derivatives[component], expected, atol=1e-7)
+
+    # One-sided finite difference tests what a trajectory sees as lambda reaches 1.
+    step = 0.002
+    near = replace(term, **{component: 1.0 - step})
+    inner = replace(term, **{component: 1.0 - 2.0 * step})
+    slope = (
+        3 * float(energy) - 4 * float(near.energy_forces(x)[0]) + float(inner.energy_forces(x)[0])
+    ) / (2 * step)
+    np.testing.assert_allclose(slope, expected, atol=1e-4)
+
+
 def test_soft_core_nonbonded_wrapper_delegates_lambda_derivatives():
     base = NonbondedPotential(
         sigma=[1.0, 1.0],
