@@ -142,12 +142,14 @@ processes, the retained claim is the conservative 5.1-5.3% complete-wall gain.
 The passing profile and A/B artifacts are under
 `results/md-suite/gpcrmd-water-topology-settle-{profile,shared-context}-2026-08-15/`.
 
-## Current Evidence
+## Initial comparison with the tile backend
 
-The initial clean, position-balanced 750-step comparison on 2026-08-15 measured
-`mlx_interaction32` against the former production tile route:
+`historical-frozen` · On 2026-08-15, a 750-step comparison measured
+`mlx_interaction32` against the previous tile backend. The
+[later normal-power measurements](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+use a different revision.
 
-| Workload | Atoms | Control | Current | Result |
+| Workload | Atoms | Tile backend | `mlx_interaction32` | Result |
 | --- | ---: | ---: | ---: | ---: |
 | 5DFR | 23,558 | 1.7496 ms/step | 1.5992 ms/step | 8.60% faster |
 | JAC 4-cell | 94,232 | 6.8322 ms/step | 5.9439 ms/step | 13.00% faster |
@@ -158,8 +160,8 @@ and a balanced control/candidate/candidate/control order. It is not a same-date
 OpenMM ratio. Reference-engine comparisons must use a matched
 manifest, platform, precision, protocol, power state, and measurement window.
 
-A fresh current-main snapshot on commit `1bd476b` measured sustained absolute
-throughput under Low Power Mode. Each row used a 75-step rehearsal, three
+The Low Power Mode run at `1bd476b` measured throughput on six systems.
+Each row used a 75-step rehearsal, three
 independent repeats, ten warmup steps, and 750 measured steps:
 
 | Workload | Atoms | Wall | Throughput | Timing spread |
@@ -176,13 +178,8 @@ at 10.42% because its first sample was slow; an immediate three-repeat
 supplement produced the passing row above. These numbers describe one
 throttled measurement window, not an expected peak-throughput claim.
 
-A separate manifest-matched JAC comparison in the same Low Power Mode window
-used 94,232 atoms, a 4 fs timestep, a 9 A cutoff, a `128x128x64` PME mesh, the
-same constraints and seed, and 750 measured steps. MLX measured 4.6834 ms/step
-and OpenMM OpenCL measured 2.4161 ms/step across two independent processes per
-engine. The remaining matched wall ratio was `1.9385x`, so MLX delivered 51.6%
-of OpenMM throughput on that protocol. This ratio is not transferred to any
-other row or power state.
+The [JAC comparison](./benchmarks/md-performance-decisions-m5max.md#low-power-mode-comparison-on-2026-08-15)
+used OpenMM on OpenCL in the same Low Power Mode window.
 
 The promotion follow-up added force parity and a 750-step trajectory smoke gate
 for all six release systems. Every trajectory passed with no fallback and
@@ -440,11 +437,11 @@ check with at most 2.9% within-case timing spread. Raw evidence is under
 - Report rebuild counts and memory with wall time. Floating-point reduction
   order can alter later rebuild timing in chaotic trajectories.
 
-## Current Bottleneck Direction
+## Historical profiling results
 
-The 32-atom Direct Space route and its Neighbor builder beat the production
+`historical-frozen` · In these profiles, the 32-atom route beat the previous
 tile route on 5DFR, JAC, and GPCRmd. An immutable topology snapshot first
-removed repeated host topology preparation. A subsequent fresh whole-step
+removed repeated host topology preparation. A subsequent whole-step
 profile identified Direct Space as 16.87%, 32.94%, and 36.11% of synchronized
 wall on the three systems. The Neighbor lifecycle remained material at 11.79%,
 14.18%, and 15.03%, but was not the leading stage.
@@ -458,15 +455,10 @@ fell from 6.47 to 2.91 ms on 5DFR, 27.20 to 12.41 ms on JAC, and 26.73 to
 12.61 ms on GPCRmd. Position-balanced 750-step complete walls improved in both
 directions on every system, by 1.53-4.80%.
 
-The cache is admitted only when it is at most 64 MiB. Larger systems retain the
-original sparse two-pass builder, preserving the runtime's scalable memory
-boundary. Capacity admission remains a microsecond-scale host operation and
-does not justify a native C++ MLX primitive. A new whole-step profile, rather
-than another builder micro-optimization, selected constraints as the next
-tractable target. After recovered SETTLE, a passing GPCRmd profile ranks Direct
-Space first at 38.71% of synchronized wall, followed by the Neighbor lifecycle
-at 14.06%, with PME and constraints both near 12.78%. The next experiment must
-therefore return to Direct Space or PME rather than extending the builder.
+The membership cache has a 64 MiB limit. Larger inventories use the
+sparse two-pass builder. After SETTLE recovery, a GPCRmd profile attributed
+38.71% of synchronized time to direct space, 14.06% to neighbor lists and
+about 12.78% each to PME and constraints.
 
 A follow-up Direct Space component profile separated ordinary and special work
 on the same retained schedule. After subtracting a separate zero-output
@@ -476,10 +468,9 @@ improved isolated 5DFR and 30k TIP3P blocks, but regressed ApoA1 and GPCRmd and
 changed sign across the two JAC 94k directions. The prototype was removed.
 Together with the earlier rejected owner-computes, lane-rotation, grouping, and
 special-write variants, this closes another Direct Space screen without
-claiming a runtime gain. That evidence selected Reciprocal PME as the next
-bounded profiling target.
+claiming a runtime gain.
 
-That bounded PME target is now complete. The retained force-only route uses a
+The force-only reciprocal PME implementation uses a
 real half-spectrum and a normalized-real Metal consumer. The subsequent
 three-system whole-step profile ranks Direct Space first at a 22.41% median
 instrumented share and reciprocal PME second at 17.74%.

@@ -40,22 +40,10 @@ MLX runtime path.
   `PeriodicDFTForceTerm` (`mlx_atomistic.bomd`), and streaming `.dcd` output
   alongside native `.npz` trajectories.
 
-## Latest Committed M5 Max Benchmarks
+## Benchmarks on Apple M5 Max
 
-These figures come from the committed benchmark ledgers (`current-verified` at
-their recorded commits on Apple M5 Max, with raw JSON outputs under gitignored
-`results/`):
-
-- **MD (750-step 4 fs PME NVT, `a219226`):** `0.5694 ms/step` median on 5DFR
-  (23,558 atoms), `1.8169 ms/step` median on charged JAC 4-cell (94,232 atoms),
-  and `1.9479 ms/step` median on GPCRmd 729 (92,001 atoms, CHARMM NBFIX and
-  CMAP). A matched JAC comparison against single-precision OpenMM/OpenCL
-  (`1.2221 ms/step`) measured `1.8150 ms/step` for MLX, a `1.485x` wall ratio.
-  See the [MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md).
-- **DFT (8-atom diamond Si, PBE/GTH-q4, 25 Ha, 56x56x56 FFT, 6x6x6 k-mesh):**
-  complete 14-cycle SCF dropped from `152.291 s` (historical baseline) to
-  `44.914 s` (paired diagnostic). See the
-  [DFT performance decision ledger](./benchmarks/dft-performance-decisions-m5max.md).
+- [Molecular dynamics](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24) covers fixed-cell throughput on two solvated protein systems and a membrane system. The OpenMM comparison uses the 94,232-atom JAC system.
+- [Periodic DFT](./benchmarks/dft-performance-decisions-m5max.md) records the cost of a complete self-consistent field solve for diamond silicon. The [material validation results](./benchmarks/dft-material-validation.md) cover accuracy.
 
 ## Install the Alpha
 

@@ -8,12 +8,9 @@ fixed-coordinate parity, bounded source-protocol NVT execution, saved
 trajectory/checkpoint reload, and checkpoint continuation for the real
 92,001-atom GPCRmd 729 membrane fixture.
 
-The timing numbers in this closure record predate the fused PME, fused CHARMM
-CMAP, and `mlx_interaction32` optimizations. For the latest committed
-normal-power Apple M5 Max GPCRmd 729 throughput (`current-verified` at commit
-`a219226`, 2026-08-24: `1.9479 ms/step` median across three 750-step 4 fs NVT
-repeats), see the
-[MD performance decision ledger](./md-performance-decisions-m5max.md).
+These timings predate the fused PME, CHARMM CMAP and `mlx_interaction32`
+optimizations. See the [750-step measurements](./md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+for the later implementation.
 
 This record closes the stale fixture-specific topology and PME blockers. It
 does not establish production NPT, analytic PME virial, triclinic PME,

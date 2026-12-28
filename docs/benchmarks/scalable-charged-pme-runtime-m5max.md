@@ -2,15 +2,11 @@
 
 Date: 2026-07-15 (runtime comparison updated 2026-08-01)
 
-Evidence status: `historical-frozen` (initial validated envelope and early
-matched comparisons). The MLX/Metal product runtime passed independent OpenMM
-energy and force parity and a bounded fixed-cell NVT gate for the charged
-94,232-atom AMBER20 JAC 2x2x1 supercell. Earlier manifest-bound 75-step runs
-recorded `9.7586x` (2026-08-01) and `5.2701x` (2026-08-11) MLX/OpenMM wall
-ratios. For the latest committed normal-power Apple M5 Max baseline
-(`current-verified` at commit `a219226`, 2026-08-24: `1.8169 ms/step` median
-and `1.485x` MLX/OpenMM wall ratio across 750 matched 4 fs steps), see the
-[MD performance decision ledger](./md-performance-decisions-m5max.md).
+`historical-frozen` · The charged 94,232-atom AMBER20 JAC supercell passed
+fixed-coordinate energy and force checks against OpenMM and a short
+fixed-cell NVT run. The 75-step timings below cover an earlier implementation.
+See the [750-step comparison](./md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+for the later protocol.
 
 ## Raw evidence
 
@@ -263,7 +259,7 @@ uv run --no-sync python \
   --warmups 10 --steps 75 --seed 17 \
   --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json
 
-uv run --no-sync python \
+python3 scripts/run_ref.py \
   scripts/run_openmm_charged_pme_runtime.py \
   --mlx-prepared results/larger-system-scaling/jac-2x2x1-modern/prepared \
   --mlx-runtime results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json \

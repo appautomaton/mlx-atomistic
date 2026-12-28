@@ -1,28 +1,30 @@
 # Adaptive Left-Grouped Neighbor Scatter on Apple M5 Max
 
-Date: 2026-08-14
+`historical-frozen` · Both revisions in this August 14, 2026 comparison
+(`3f281e0` and `8899994`) predate the [single-atom cell fix](../mlmm-explicit-water.md#error-found-and-fixed-in-mlx_cell_tiles)
+in `b1ec2a12`. The old `mlx_cell_tiles` builder could drop pairs inside the
+cutoff. These timings document the design decision. Verify pair coverage
+with the corrected builder before relying on energies, forces or speedups.
 
 ## Decision
 
-Retain a hybrid exact-tile scatter for the Metal spatial Neighbor builder.
+The August implementation used two scatter strategies for Metal neighbor lists.
 Small candidate inventories keep the existing compact-then-sort route. Large,
 normally occupied inventories use two new Metal kernels that count and scatter
 exact 4-by-4 tiles directly in final left-block order. The decision depends on
 runtime inventory, not a workload name or atom count.
 
-The retained boundary is:
-
-- at least 3,000,000 coarse candidate tiles; and
-- no more than eight coarse 8-atom blocks in any spatial cell.
+The grouped path required at least 3,000,000 coarse candidate tiles and
+no more than eight coarse 8-atom blocks in any spatial cell.
 
 The occupancy guard matters because one thread owns one cell in the new
 kernels. It keeps pathologically concentrated cells on the more parallel
 compact-and-sort route. Its maximum is included in the builder's existing
 inventory reduction, so the guard adds no new host synchronization.
 
-This work improves the device-resident schedule producer for the production
-4-by-4 interaction tiles and 32-column force groups. It does not route the
-runtime through the experimental 32-atom interaction engine.
+This study used 4-by-4 tiles and 32-column force groups. The
+[production selector](../metal-interaction-engine.md#when-a-run-uses-this-engine)
+also supports a separate 32-atom schedule.
 
 ## Root cause and implementation
 

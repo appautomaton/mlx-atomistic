@@ -1,6 +1,6 @@
 # MD Performance Decision Ledger on Apple M5 Max
 
-Last updated 2026-12-19
+Last updated 2026-12-27
 
 This ledger is the compact history of production Molecular Dynamics (MD)
 performance work. It replaces one report per micro-optimization while
@@ -93,9 +93,10 @@ are under `results/validation-d29dba3/` in `measurements.json`, `paired/`,
 | 2026-08-20 | Speculative Neighbor admission overlap | Ordinary constrained Metal steps now submit the device displacement probe before the current-generation force graph. An unchanged Neighbor object reuses the queued force; an inner/outer transition or rebuild discards it and recomputes against the exact binding. Three-repeat 750-step throughput improved 37.92% on 5DFR, 8.77% on JAC, and 7.75% on GPCRmd. All 53 related Metal tests and the six-system release run passed. A fresh matched JAC run measured 1.944 ms/step for MLX and 1.227 ms/step for OpenMM, a 1.584 MLX/OpenMM wall ratio. | `f18c2e8` |
 | 2026-08-23 | Constant-time Interaction32 special membership | A generation-owned bitset replaced the ordinary builder's binary search through sorted topology-bearing block codes. Fixed-input count kernels improved 62.48% on JAC and 63.19% on GPCRmd; complete rebuild medians improved 38.90% and 42.29%. Both adjacent three-repeat 750-step comparisons passed: throughput improved 2.59%/3.36% on 5DFR, 4.74%/6.80% on JAC, and 6.57%/7.02% on GPCRmd. | `360219a` |
 
-The adaptive scatter retains its own
-[boundary report](./md-left-grouped-neighbor-scatter-m5max.md) because it is the
-current Neighbor producer and documents the active runtime thresholds.
+The [adaptive scatter report](./md-left-grouped-neighbor-scatter-m5max.md)
+records the original thresholds. The tile builder used in those measurements
+could omit pairs in single-atom cells. See the [correctness limits](../mlmm-explicit-water.md#error-found-and-fixed-in-mlx_cell_tiles)
+before reusing those results.
 
 ## Retained Measurement Infrastructure
 
@@ -114,7 +115,7 @@ These capabilities were introduced with `6dd355d`, `4122577`, and later
 Neighbor commits. The runnable contract is documented in
 [`md-suite.md`](./md-suite.md).
 
-A 2026-08-16 Xcode GPU Replay of the current JAC Interaction32 force path
+A 2026-08-16 Xcode GPU Replay of the JAC Interaction32 force path
 measured two identical 2,307,200-thread dispatches at 1.95 ms each. Xcode
 reported 382 compiler instructions and an instruction mix dominated by
 arithmetic logic unit work, with much smaller memory, control-flow, and
@@ -124,21 +125,52 @@ compiler-profile boundaries, not runtime utilization percentages; they direct
 new work toward useful-pair arithmetic rather than another memory or barrier
 micro-optimization.
 
-## Current Verified Snapshot
+## Low Power Mode comparison on 2026-08-15
 
-The 2026-08-24 post-bitset normal-power baseline at `a219226` passed three
-independent 750-step repeats per system. Median throughput was 0.5694 ms/step
-on 5DFR, 1.8169 ms/step on JAC, and 1.9479 ms/step on GPCRmd; every timing
-spread was below 1%. The synchronized structural profile ranks Direct Space
-first at 25.75% of JAC and 28.36% of GPCRmd wall, followed by constraints and
-reciprocal PME. These fractions are not additive clean-wall timings.
+`historical-frozen` · For the 94,232-atom JAC system, two processes per
+engine measured 750 steps at 4 fs. MLX took 4.6834 ms/step and OpenMM
+OpenCL took 2.4161 ms/step (1.9385× wall time). Both power mode and code
+revision changed before the August 24 measurements.
 
-A fresh manifest-matched JAC comparison used the middle MLX baseline repeat
-and an OpenMM 8.5.1.dev-f7fa0c2 single-precision OpenCL run with the same ten
-warmups, 750 measured 4 fs steps, PME mesh, alpha, cutoff, thermostat, and
-fixed cell. MLX measured 1.8150 ms/step and OpenMM measured 1.2221 ms/step, a
-1.485 MLX/OpenMM wall ratio. Raw evidence is under
-`results/md-suite/post-bitset-current-2026-08-24/`.
+## Fixed-cell NVT on 2026-08-24
+
+`historical-frozen` · On an Apple M5 Max at normal power, revision
+`a219226` ran each system three times with MLX 0.31.2 on Metal. Each run
+used ten warmup steps and 750 timed steps at 4 fs per step (3 ps total).
+The timing spread was below 1% for each system.
+
+| System | Atoms | Median MLX time per step |
+| --- | ---: | ---: |
+| 5DFR in explicit water | 23,558 | 0.5694 ms |
+| AMBER20 JAC, charged 2×2×1 supercell | 94,232 | 1.8169 ms |
+| GPCRmd 729, CHARMM with NBFIX and CMAP | 92,001 | 1.9479 ms |
+
+The OpenMM comparison used **JAC repeat 2**, which took 1.8150 ms/step.
+OpenMM `8.5.1.dev-f7fa0c2` took 1.2221 ms/step on the same GPU using
+single-precision OpenCL. The MLX/OpenMM wall-time ratio was **1.485×**.
+The manifests matched on inputs, constraints, PME settings, thermostat,
+timestep and sampling. Timing included the final state and excluded
+initialization, warmup and file I/O. This comparison measures fixed-cell
+throughput. It gives no estimate for OpenMM's native Metal backend, pressure
+control or equilibrium accuracy.
+
+A separate synchronized profile attributed 25.75% of JAC time and 28.36% of
+GPCRmd time to direct space, followed by constraints and reciprocal PME.
+Synchronization changes execution overlap, so use the table for throughput.
+
+Raw records live under `results/md-suite/post-bitset-current-2026-08-24/`.
+Use `baseline.json` for the three-run medians and
+`matched-openmm-jac/runtime_comparison.json` for the paired timings.
+
+## mVenus on native Metal
+
+`historical-frozen` · The mVenus comparison at `bba2594` used 39,710 atoms,
+a 64³ PME mesh and 3,500 timed steps at 2 fs on the M5 Max at normal power.
+MLX took 1.672 ms/step with a 3.5 Å neighbor skin. OpenMM 8.7 on native
+Metal took 1.559 ms/step in single precision and 1.519 ms/step in mixed
+precision. System size, force field, timestep and software versions differ
+from the JAC run. Comparing the two cannot isolate the effect of Metal
+versus OpenCL.
 
 ## Rejected Directions
 
@@ -285,8 +317,7 @@ comparison; otherwise its whole-step claim remains explicitly blocked.
 
 The real half-spectrum PME change passed the required 5DFR/JAC canonical gate.
 GPCRmd force parity and its short same-process reciprocal graph also passed,
-but sustained whole-step attribution is blocked under the current machine
-state: repeated arms ranged from 11.92 to 27.63 ms/step and changed direction
+but repeated measurements ranged from 11.92 to 27.63 ms/step and changed direction
 across the balanced pairs. No GPCRmd whole-step speedup or regression is claimed
 from that run. Raw local evidence is under
 `results/md-suite/pme-real-fft-*-2026-08-15/`.

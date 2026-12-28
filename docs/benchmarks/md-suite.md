@@ -155,15 +155,13 @@ The committed registry also defines:
 - the official 92,224-atom OpenMM ApoA1 PME workload;
 - the 92,001-atom GPCRmd 729 CHARMM workload.
 
-The neighbor backend is part of each case contract. All release PME cases use
-the promoted `mlx_interaction32` device-built 32-atom force schedule, including
-the CHARMM type-pair NBFIX specialization used by GPCRmd. It retains capacity
-across Neighbor generations and creates production tiles lazily only at energy
-or virial diagnostic boundaries. The 47,116-atom JAC scaling midpoint remains
-on `mlx_cell_tiles` because its low-power promotion measurement was unstable;
-the 23,558- and 94,232-atom endpoints use `mlx_interaction32`.
-`--neighbor-backend` is an explicit diagnostic override and changes comparison
-semantics.
+The benchmark registry pins the neighbor backend for each case. The
+47,116-atom JAC midpoint uses `mlx_cell_tiles`. The 23,558- and 94,232-atom
+endpoints and all release PME cases use `mlx_interaction32`. These pins
+are independent of the [production selector](../metal-interaction-engine.md#when-a-run-uses-this-engine).
+An explicit `--neighbor-backend` override changes the comparison.
+Check the [single-atom cell issue](../mlmm-explicit-water.md#error-found-and-fixed-in-mlx_cell_tiles)
+before reusing historical tile results.
 
 Generate the deterministic water artifacts without a reference engine:
 

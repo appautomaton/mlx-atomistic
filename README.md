@@ -49,9 +49,9 @@ Start with the [overview guide](docs/overview.md) for supported workflows and th
 
 ## Measured on Apple M5 Max
 
-We measured the baselines below on an Apple M5 Max at normal power. Each linked ledger records the exact commit, inputs, tolerances, and comparison conditions:
+We measured these baselines on an Apple M5 Max at normal power. The linked reports give the inputs and measurement conditions.
 
-- **Macromolecular MD (750-step, 4 fs fixed-cell PME NVT at `a219226`):** `0.5694 ms/step` median on 5DFR (23,558 atoms), `1.8169 ms/step` median on a charged JAC 4-cell box (94,232 atoms), and `1.9479 ms/step` median on GPCRmd 729 with CHARMM NBFIX and CMAP (92,001 atoms). On the matched JAC protocol where single-precision OpenMM/OpenCL ran at `1.2221 ms/step`, MLX ran at `1.8150 ms/step` (`1.485x` wall time). Details are in the [MD performance ledger](docs/benchmarks/md-performance-decisions-m5max.md).
+- **Macromolecular MD.** On August 24, 2026, at `a219226`, we timed three 750-step runs per system using fixed-cell NVT, PME electrostatics and a 4 fs timestep. Median times were `0.5694 ms/step` for 5DFR (23,558 atoms), `1.8169 ms/step` for the charged four-cell JAC system (94,232 atoms) and `1.9479 ms/step` for GPCRmd 729 with CHARMM NBFIX and CMAP (92,001 atoms). See the [MD performance ledger](docs/benchmarks/md-performance-decisions-m5max.md) for the full protocol and OpenMM comparison.
 - **Periodic DFT (8-atom diamond silicon, PBE/GTH-q4, 25 Ha cutoff, `56x56x56` FFT grid, `6x6x6` k-mesh):** A 14-cycle SCF solve completed in `44.914 s` (down from `152.291 s` in the initial solver). Validated material cases cover Si, C, MgO, metallic fcc Al (`a0 = 4.039885 A`, `0.024%` lattice error), collinear magnetic bcc Fe (`2.33818 uB/atom` on the full mesh), Si Gamma phonons, and 2H-Si variable-cell relaxation (`22.707 s`). Details are in the [DFT material-validation ledger](docs/benchmarks/dft-material-validation.md) and [DFT performance ledger](docs/benchmarks/dft-performance-decisions-m5max.md).
 
 ## Quick start

@@ -21,7 +21,6 @@ window.
 | --- | --- |
 | [Canonical MD suite](./md-suite.md) | Required 5DFR/JAC gate plus optional GPCRmd, water, and ApoA1 coverage. |
 | [MD performance decision ledger](./md-performance-decisions-m5max.md) | Compact retained/rejected history for the Metal MD runtime. |
-| [Adaptive Neighbor scatter](./md-left-grouped-neighbor-scatter-m5max.md) | Current exact-tile producer, crossover boundary, and final 5DFR/JAC/GPCRmd evidence. |
 | [DFT performance decision ledger](./dft-performance-decisions-m5max.md) | Production scheduler, Hpsi/FFT attribution, and rejected custom-kernel boundaries. |
 
 ## Scientific Validation
@@ -37,6 +36,7 @@ window.
 
 | Report | Scope |
 | --- | --- |
+| [Adaptive neighbor scatter](./md-left-grouped-neighbor-scatter-m5max.md) | Historical tile timings. The single-atom cell bug limits their use for validation. |
 | [Benchmark ladder](./benchmark-ladder.md) | Which benchmark answers which engineering question. |
 | [Same-workload LJ scaling](./same-workload-lj-scaling-m5max.md) | MLX, OpenMM, and LAMMPS Lennard-Jones scaling snapshot. |
 | [Same-workload OpenMM comparison](./same-workload-openmm-comparison.md) | Manifest-aware OpenMM comparison snapshots and caveats. |

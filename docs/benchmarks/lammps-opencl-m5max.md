@@ -1,8 +1,7 @@
 # LAMMPS OpenCL on Apple M5 Max
 
-Engine: `lammps-reference`. This report covers the five official top-level
-LAMMPS benchmark inputs from an internal reference checkout on the single Apple
-M5 Max host. It does not describe `mlx_atomistic` runtime performance.
+`historical-frozen` · The [June 2026 reference run](./m5max-reference-engines.md)
+used the five official LAMMPS inputs on one Apple M5 Max.
 
 ## Result
 
@@ -23,15 +22,14 @@ the shared vendor tree stays unchanged.
 | Field | Value |
 | --- | --- |
 | LAMMPS version | 20250722 |
-| Packaged executable | `.venv/lib/python3.13/site-packages/lammps/lmp` |
 | GPU package | `PKG_GPU=ON` |
 | GPU API | `opencl` |
 | GPU precision | `single` |
 | Device | Apple M5 Max |
-| Run command root | `uv run python scripts/benchmark_m5max_reference.py` |
 
-Do not rely on `.venv/bin/lmp` as the final reproducer. The harness bypasses the
-console script and records the active packaged executable.
+The harness records the packaged executable in the
+[external reference environment](../runtime-boundaries.md#reference-engines).
+The project environment does not include LAMMPS.
 
 ## Acceleration Mapping
 
@@ -63,11 +61,7 @@ validates structurally. The failure is preserved in
 ## Reproducer
 
 ```bash
-uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
-uv run python scripts/benchmark_m5max_reference.py lammps --json
-uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py lammps --classify-only --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py lammps --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
 ```
-
-Use a host terminal or approved outside-sandbox command for final GPU/OpenCL
-measurements. The sandbox can hide device access and should only be used for
-dry classification or schema tests.

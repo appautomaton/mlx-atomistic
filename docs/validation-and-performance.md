@@ -1,28 +1,12 @@
 # Validation and Performance
 
-This guide covers the force-validation gauntlet, stability checks, benchmark
-harnesses, and latest committed Apple M5 Max performance summaries.
+Use the force and stability checks below to test numerical accuracy.
+For performance comparisons, match the workload, device, precision and
+timing window. The following Apple M5 Max measurements apply to the
+revisions recorded in each report.
 
-## Latest Committed M5 Max Benchmarks
-
-These rows summarize the latest committed normal-power Apple M5 Max baselines
-(`current-verified` at their recorded commits, with raw JSON outputs stored
-under gitignored `results/`):
-
-- **MD PME NVT (`a219226`, 2026-08-24, three 750-step 4 fs repeats):**
-  `0.5694 ms/step` median on 5DFR (23,558 atoms), `1.8169 ms/step` median on
-  charged JAC 4-cell (94,232 atoms), and `1.9479 ms/step` median on CHARMM
-  NBFIX/CMAP GPCRmd 729 (92,001 atoms). On the matched JAC 94k protocol against
-  single-precision OpenMM/OpenCL (`1.2221 ms/step`), MLX measured
-  `1.8150 ms/step`, a `1.485x` wall ratio. Earlier snapshots (such as the
-  2026-07-15 bounded GPCRmd closure and 2026-08-11 `5.2701x` JAC ratio) are
-  retained as `historical-frozen` records. See the
-  [MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md).
-- **Periodic DFT (`1c92075`, 2026-08-17, 8-atom diamond Si, PBE/GTH-q4, 25 Ha,
-  56x56x56 FFT, 6x6x6 k-mesh):** complete 14-cycle SCF wall dropped from
-  `152.291 s` (historical baseline) to `44.914 s` (paired diagnostic). See the
-  [DFT performance decision ledger](./benchmarks/dft-performance-decisions-m5max.md)
-  and [DFT material-validation ledger](./benchmarks/dft-material-validation.md).
+- [Fixed-cell MD](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24) measures time per step. The JAC comparison used OpenMM on OpenCL. It does not test pressure control or ensemble averages.
+- [Periodic DFT](./benchmarks/dft-performance-decisions-m5max.md) measures the time to converge a silicon calculation. Use the [material validation results](./benchmarks/dft-material-validation.md) for errors in physical observables.
 
 ## Force Validation
 
@@ -338,13 +322,10 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest \
 
 ### How to measure the benefit
 
-`historical-frozen` at `a219226`: the 94,232-atom fixed-cell JAC 4-cell workload
-took `1.8169 ms/step` on M5 Max in normal power mode
-([ledger](./benchmarks/md-performance-decisions-m5max.md)). `historical-frozen`
-at `bba2594`: the 39,710-atom monomeric `mVenus` CHARMM36+NBFIX+CMAP+PME box
-took `1.672 ms/step` (`103.32 ns/day`, `skin=3.5` A, 3,500 steps) on M5 Max
-Metal against `1.559 ms/step` (`110.85 ns/day`, single) and `1.519 ms/step`
-(`113.75 ns/day`, mixed) on OpenMM 8.7 native Metal.
+The [JAC run](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+used OpenMM on OpenCL. The [mVenus run](./benchmarks/md-performance-decisions-m5max.md#mvenus-on-native-metal)
+used OpenMM on native Metal. Both measured classical MD. Neither isolates
+the cost of adding a machine-learned potential.
 
 During an approved calibration window, measure MLX CPU and MLX Metal
 head to head on matched non-periodic frames before

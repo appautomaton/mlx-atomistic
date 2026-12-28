@@ -1,10 +1,9 @@
 # M5 Max Reference Engines
 
-Evidence status: `historical-frozen` (captured 2026-06-01). This page records
-the single-machine reference benchmark map for OpenMM and LAMMPS on the Apple
-M5 Max host. These are reference-engine ceilings rather than `mlx_atomistic`
-runtime performance. For matched `mlx_atomistic` vs OpenMM PME comparisons,
-see the [MD performance decision ledger](./md-performance-decisions-m5max.md).
+`historical-frozen` · These OpenMM and LAMMPS runs from 2026-06-01
+measure each engine on its own inputs. See the
+[matched JAC comparison](./md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+for an MLX and OpenMM run with the same protocol.
 
 ## Run Summary
 
@@ -12,18 +11,12 @@ see the [MD performance decision ledger](./md-performance-decisions-m5max.md).
 | --- | --- |
 | Raw manifest | `results/m5max-reference/manifest.json` |
 | Created | 2026-06-01T01:40:45Z |
-| Host | `AppCubics-MacBook-Pro.local` |
 | Hardware | Apple M5 Max, Darwin arm64 |
 | OpenMM | 8.5.1.dev-f7fa0c2, OpenCL platform available |
 | LAMMPS | 20250722, `PKG_GPU=ON`, `GPU_API=opencl`, `GPU_PREC=single` |
 | Harness | `scripts/benchmark_m5max_reference.py` |
 | Manifest validation | `ok` |
 | Suite status | `blocked`, because LAMMPS `rhodo` cannot run with this single-precision OpenCL GPU build |
-
-The LAMMPS package metadata and executable path come from the active `.venv`
-environment. The harness records and invokes the packaged executable under
-`.venv/lib/python3.13/site-packages/lammps/lmp`, so final reproducer commands do
-not depend on console-script shebang details.
 
 ## OpenMM Reference Results
 
@@ -37,16 +30,11 @@ under `results/m5max-reference/openmm/`.
 | ApoA1 | `apoa1rf`, `apoa1pme`, `apoa1ljpme` | `ok` | 171.31 | `results/m5max-reference/openmm/apoa1.json` |
 | Amber20 | `amber20-cellulose`, `amber20-stmv` | `ok` | 18.01 | `results/m5max-reference/openmm/amber20.json` |
 
-Detailed committed OpenMM reports remain linked here and were not overwritten by
-this rerun:
+The May measurements used separate runs.
 
 - [OpenMM OpenCL DHFR](./openmm-opencl-dhfr.md)
 - [OpenMM OpenCL ApoA1](./openmm-opencl-apoa1.md)
 - [OpenMM OpenCL Amber20 Cellulose and STMV](./openmm-opencl-amber20.md)
-
-The fresh rerun agrees with the existing story: OpenMM's OpenCL backend runs the
-selected named systems on the M5 Max, including the large Amber20 Cellulose and
-STMV systems, but these numbers are reference ceilings for this repo.
 
 ## LAMMPS Reference Results
 
@@ -74,26 +62,17 @@ ERROR: PPPM was compiled for double precision floating point but GPU device supp
 See [LAMMPS OpenCL on M5 Max](./lammps-opencl-m5max.md) for the per-case style
 mapping.
 
-## MLX Boundary
-
-The MLX benchmarks in this repo are still development and smoke coverage for
-the product runtime. They are useful for catching regressions and proving
-specific code paths, but they are not yet same-workload production MD results
-against OpenMM or LAMMPS. Keep OpenMM/LAMMPS reference-engine numbers in this
-page and MLX runtime claims in the MLX benchmark docs.
-
 ## Reproducer
 
-Run final GPU/OpenCL measurements from a host terminal or an approved
-outside-sandbox command. Sandboxed sessions can hide GPU devices or trigger
-Metal/OpenCL cleanup errors.
+Use the [external reference environment](../runtime-boundaries.md#reference-engines).
+The OpenMM harness requests single-precision OpenCL explicitly. A Metal
+installation will not change the platform selected by this script.
+The LAMMPS checks require a separate installation with the GPU package.
 
 ```bash
-uv run python scripts/benchmark_m5max_reference.py environment --json
-uv run python scripts/benchmark_m5max_reference.py openmm --dry-run --json
-uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
-uv run python scripts/benchmark_m5max_reference.py run --seconds 30 --json
-uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py openmm --dry-run --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py lammps --classify-only --json
+python3 scripts/run_ref.py scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
 ```
 
 Amber20 inputs are external and gitignored. For this run, the official

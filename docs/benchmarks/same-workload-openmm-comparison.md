@@ -2,13 +2,9 @@
 
 Date: 2026-07-15 (JAC runtime refreshed 2026-08-11)
 
-Evidence status: `historical-frozen`. This page preserves the controlled
-`mlx_atomistic` vs `openmm-reference` snapshots captured on 2026-07-15 and
-2026-08-11 before the later fused PME and `mlx_interaction32` optimizations.
-For the latest committed normal-power Apple M5 Max JAC 94k comparison
-(`current-verified` at commit `a219226`, 2026-08-24: `1.8150 ms/step` MLX vs
-`1.2221 ms/step` OpenMM single-precision OpenCL, a `1.485x` wall ratio), see
-the [MD performance decision ledger](./md-performance-decisions-m5max.md).
+`historical-frozen` · These July and August 2026 measurements predate the
+fused PME and `mlx_interaction32` changes. The [750-step JAC comparison](./md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+uses a longer timing window and a different power mode.
 
 This report only compares rows where workload and metric match. Rows marked
 `blocked`, `diagnostic`, or `deferred` keep their raw evidence without
@@ -27,16 +23,10 @@ performance ratios.
 
 ## Interpretation
 
-`lj-synthetic-loop` is a tiny controlled MD row: one synthetic LJ step, 32
-atoms, matching atom count, matching step count, and `steps/s` on both sides.
-In that narrow row, the OpenMM OpenCL throughput is 19.2331 times the MLX
-throughput.
+The `lj-synthetic-loop` result covers one step on 32 atoms. It measures
+overhead on a tiny system and cannot predict throughput on a solvated protein.
 
-That is not a production-MD conclusion. It says the current tiny MLX full-loop
-path has lower throughput than OpenMM on this controlled smoke case. It does
-not say how MLX compares on DHFR, ApoA1, PME, or larger systems.
-
-`gbsa-obc-small` is now a controlled latency row. The MLX row is the
+`gbsa-obc-small` measured latency. The MLX row is the
 `obc_pair_accumulation_and_force` case from
 `results/same-workload-openmm-comparison/mlx-phase3-controlled.json`. The
 summary keeps the logical pair id `gbsa-obc-small`; the per-pair
@@ -95,19 +85,19 @@ Raw controlled outputs:
 
 ```bash
 uv run python -m mlx_atomistic.benchmarks.md_performance --sizes 32 --steps 1 --sample-interval 1 --diagnostic-interval 1 --evaluation-interval 1 --json > results/same-workload-openmm-comparison/mlx-lj-synthetic-loop.json
-uv run python scripts/benchmark_openmm_opencl.py --platform OpenCL --particles 32 --steps 1 --warmup-steps 0 --spacing-nm 1.0 --json > results/same-workload-openmm-comparison/openmm-lj-synthetic-loop.json
+python3 scripts/run_ref.py scripts/benchmark_openmm_opencl.py --platform OpenCL --particles 32 --steps 1 --warmup-steps 0 --spacing-nm 1.0 --json > results/same-workload-openmm-comparison/openmm-lj-synthetic-loop.json
 uv run python -m mlx_atomistic.benchmarks.phase3_physics --evaluations 1 --waters 1 --atoms 4 --replica-steps 1 --json > results/same-workload-openmm-comparison/mlx-phase3-controlled.json
-uv run python scripts/benchmark_openmm_opencl.py --case gbsa-obc-small --platform Reference --particles 4 --steps 1 --json > results/same-workload-openmm-comparison/openmm-gbsa-obc-small.json
-uv run python scripts/benchmark_openmm_opencl.py --case tip4p-ew-water --platform Reference --particles 4 --steps 1 --json > results/same-workload-openmm-comparison/openmm-tip4p-ew-water.json
+python3 scripts/run_ref.py scripts/benchmark_openmm_opencl.py --case gbsa-obc-small --platform Reference --particles 4 --steps 1 --json > results/same-workload-openmm-comparison/openmm-gbsa-obc-small.json
+python3 scripts/run_ref.py scripts/benchmark_openmm_opencl.py --case tip4p-ew-water --platform Reference --particles 4 --steps 1 --json > results/same-workload-openmm-comparison/openmm-tip4p-ew-water.json
 uv run python -m mlx_atomistic.benchmarks.dhfr --case dhfr-implicit --steps 1 --json > results/same-workload-openmm-comparison/mlx-dhfr-implicit.json
 uv run python -m mlx_atomistic.benchmarks.dhfr --case dhfr-amber20-jac-pme --steps 1 --amber-topology results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --json > results/scalable-charged-pme-runtime/jac-1x/runtime-smoke.json
-uv run python scripts/benchmark_openmm_dhfr.py --case dhfr-implicit --platform Reference --steps 1 --json > results/same-workload-openmm-comparison/openmm-dhfr-implicit.json
+python3 scripts/run_ref.py scripts/benchmark_openmm_dhfr.py --case dhfr-implicit --platform Reference --steps 1 --json > results/same-workload-openmm-comparison/openmm-dhfr-implicit.json
 python3 scripts/run_ref.py scripts/run_charged_pme_parity.py --mlx-prepared results/dhfr-artifacts/dhfr-amber20-jac-pme --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 1,1,1 --platform OpenCL --out results/scalable-charged-pme-runtime/jac-1x
 python3 scripts/run_ref.py scripts/run_charged_pme_parity.py --mlx-prepared results/scalable-charged-pme-runtime/jac-2x2x1/prepared --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 2,2,1 --platform OpenCL --out results/scalable-charged-pme-runtime/jac-2x2x1
 uv run python -m mlx_atomistic.benchmarks.charged_pme runtime --prepared results/scalable-charged-pme-runtime/jac-2x2x1/prepared --warmups 1 --steps 2 --out results/scalable-charged-pme-runtime/jac-2x2x1/runtime.json
 uv run python -m mlx_atomistic.benchmarks.pme_performance --fixture-dir results/scalable-charged-pme-runtime/jac-2x2x1 --iterations 2 --warmups 1 --out-dir results/scalable-charged-pme-runtime/jac-2x2x1/profile --json
 uv run --no-sync python -m mlx_atomistic.benchmarks.charged_pme runtime --prepared results/larger-system-scaling/jac-2x2x1-modern/prepared --warmups 10 --steps 75 --seed 17 --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json
-uv run --no-sync python scripts/run_openmm_charged_pme_runtime.py --mlx-prepared results/larger-system-scaling/jac-2x2x1-modern/prepared --mlx-runtime results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 2,2,1 --platform OpenCL --precision single --warmups 10 --steps 75 --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2
+python3 scripts/run_ref.py scripts/run_openmm_charged_pme_runtime.py --mlx-prepared results/larger-system-scaling/jac-2x2x1-modern/prepared --mlx-runtime results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 2,2,1 --platform OpenCL --precision single --warmups 10 --steps 75 --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2
 ```
 
 Comparison summary:

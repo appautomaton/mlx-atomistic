@@ -14,16 +14,9 @@ diagnostic tiles. It has improved complete constrained Particle Mesh Ewald
 (PME) trajectories across proteins, pure water, a membrane protein, a
 protein-lipid-water system, AMBER, and CHARMM NBFIX and CMAP workloads.
 
-In the latest committed normal-power Apple M5 Max baseline (`current-verified`
-at commit `a219226`, 750-step 4 fs fixed-cell PME NVT repeats), `mlx_interaction32`
-measured `0.5694 ms/step` median on 5DFR (23,558 atoms), `1.8169 ms/step`
-median on charged JAC 4-cell (94,232 atoms), and `1.9479 ms/step` median on
-GPCRmd 729 (92,001 atoms, CHARMM NBFIX and CMAP). Against single-precision
-OpenMM/OpenCL (`1.2221 ms/step`) on the matched JAC 94k protocol, MLX measured
-`1.8150 ms/step` for a `1.485x` wall ratio. See the
-[MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md)
-for the complete decision history. These timings cover fixed-cell NVT at the
-listed sizes and do not describe other sizes or NPT.
+The [fixed-cell benchmarks](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24)
+measure complete NVT steps on 5DFR, charged JAC and GPCRmd 729.
+The force-only measurements below exclude the rest of the integrator.
 
 The historical checkpoint numbers below (`historical-frozen` milestones from
 2026-08-14 through 2026-08-16) document the staged evidence that authorized
@@ -137,12 +130,12 @@ The transferable ideas are:
 - Neighbor admission, capacity, and overflow remain explicit correctness
   contracts.
 
-## Current Production Baseline
+## Tile backend used for comparison
 
-The retained spatial engine already implements the most important pieces at a
-smaller left-block granularity:
+The earlier tile backend used a smaller left block. The table describes the
+control in the historical measurements.
 
-| Stage | Production layout |
+| Stage | Tile layout |
 | --- | --- |
 | Spatial pruning | cached periodic cell-pair template |
 | Membership | one 32-lane group per coarse 8-by-8 tile |
@@ -152,13 +145,11 @@ smaller left-block granularity:
 | Force work | fused Lennard-Jones and Direct Space PME |
 | Schedule ownership | device inventory with sized host boundaries |
 
-The experimental engine must beat this complete baseline, including rebuild
-amortization and memory, rather than compare only against an old explicit-pair
-kernel.
+The comparison included rebuild costs and memory for the full schedule.
 
-## Proposed Data Model
+## Original 32-atom design
 
-A serious 32-atom candidate needs persistent device arrays for:
+The design called for persistent device arrays for the following data.
 
 - a canonical-to-packed atom permutation and its inverse;
 - packed position, charge, Lennard-Jones, and type records;
