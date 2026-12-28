@@ -9,6 +9,7 @@ from types import NotImplementedType
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._dihedral_geometry import (
     dihedral_forces_from_d_energy_d_phi_internal,
     dihedral_geometry,
@@ -83,6 +84,7 @@ from mlx_atomistic.nonbonded import (
 from mlx_atomistic.pme import (
     PMEConfig,
     PMEExecutionPlan,
+    _dense_real_space_bytes,
     _neutralizing_plasma_energy_mx,
     _pme_coulomb_reciprocal_energy_forces_virial,
     _prepared_pme_reciprocal_space_forces,
@@ -1390,6 +1392,17 @@ class CoulombPotential:
         return mx.sum(pair_energy), forces
 
 
+# Upper bounds per unique atom pair for one evaluation that lists every pair.
+# Host bytes cover the Python list (9 for its slot, 64 for the tuple, 32 for one
+# integer) and its 16-byte conversion. The other limits count 4-byte MLX values,
+# with every array of the energy and force graph live. Soft core needs most.
+_ALL_PAIRS_HOST_BYTES = 128
+_ALL_PAIRS_VALUES = 168
+_ORTHORHOMBIC_IMAGE_VALUES = 36
+_GENERAL_IMAGE_VALUES = 272  # 27 candidate images per pair.
+_NBFIX_ROW_VALUES = 4
+
+
 @dataclass(frozen=True)
 class NonbondedPotential:
     """Combined Lennard-Jones and Coulomb pair potential."""
@@ -1730,14 +1743,92 @@ class NonbondedPotential:
 
         return self.lambda_lj < 1.0 or self.lambda_electrostatics < 1.0
 
-    def _pairs_and_scales(self, positions: mx.array, pairs) -> tuple[mx.array, mx.array, mx.array]:
-        if self.topology is not None:
-            if pairs is None and self.topology.nonbonded_pair_policy == "lazy":
+    def _pair_backend(self, n_atoms: int, *, pairs_provided: bool) -> NonbondedBackend:
+        """Return the route cutoff electrostatics takes, after feature overrides."""
+
+        backend = choose_nonbonded_backend(
+            requested=self.backend,
+            n_atoms=n_atoms,
+            pairs_provided=pairs_provided,
+            estimated_dense_bytes=estimate_dense_nonbonded_bytes(n_atoms, components="combined"),
+            memory_budget_bytes=self.memory_budget_bytes,
+        )
+        if (
+            self.switch_distance is not None
+            or (self.has_exceptions and not self._exceptions_excluded_by_topology)
+            or self.has_nbfix
+            or self.has_soft_core
+        ):
+            return "mlx_pairs"
+        return backend
+
+    def _all_pairs_workspace_bytes(self, n_atoms: int, cell: Cell | None) -> int:
+        """Bound one evaluation that lists every atom pair, or refuse it.
+
+        Count the pair arrays in one forward graph, plus the dense real-space
+        sum for PME without a neighbor list. Strain differentiation can retain
+        a separate backward graph outside this estimate.
+
+        Raises:
+            MemoryError: If the bound exceeds ``memory_budget_bytes``.
+        """
+
+        # Even one ion has a periodic image sum on the dense PME route.
+        overrides = int(self.nbfix_pairs.shape[0]) + int(self.nbfix_type_pairs.shape[0])
+        values = _ALL_PAIRS_VALUES + _NBFIX_ROW_VALUES * overrides
+        if cell is not None:
+            values += _ORTHORHOMBIC_IMAGE_VALUES if cell.is_orthorhombic else _GENERAL_IMAGE_VALUES
+        estimate = n_atoms * (n_atoms - 1) // 2 * (_ALL_PAIRS_HOST_BYTES + 4 * values)
+        if self.electrostatics == "pme" and cell is not None and self.pme_config is not None:
+            heights = _validated_plan_cell(cell)[3]
+            estimate += _dense_real_space_bytes(
+                n_atoms, heights, _resolve_real_cutoff(self.pme_config, heights)
+            )
+        budget = self.memory_budget_bytes
+        if budget is not None and estimate > budget:
+            msg = (
+                f"all-pairs nonbonded evaluation of {n_atoms} atoms exceeds memory budget: "
+                f"estimated_bytes={estimate}, memory_budget_bytes={budget}. "
+                "Pass a neighbor manager or explicit pairs, or raise memory_budget_bytes."
+            )
+            raise MemoryError(msg)
+        return estimate
+
+    def _all_pairs_forecast_bytes(
+        self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
+    ) -> int:
+        """Return the all-pairs workspace of a run, or zero if no full list is built.
+
+        Dense and tiled routes check their own workspace. A lazy topology without
+        pairs keeps its own error at evaluation.
+        """
+
+        if pairs_provided or n_atoms < 1:
+            return 0
+        if self.topology is not None and self.topology.nonbonded_pair_policy == "lazy":
+            return 0
+        if (
+            self.electrostatics == "cutoff"
+            and self._pair_backend(n_atoms, pairs_provided=False) != "mlx_pairs"
+        ):
+            return 0
+        return self._all_pairs_workspace_bytes(n_atoms, cell)
+
+    def _pairs_and_scales(
+        self, positions: mx.array, pairs, *, cell: Cell | None = None
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        if pairs is None:
+            if self.topology is not None and self.topology.nonbonded_pair_policy == "lazy":
                 msg = (
                     "lazy topology requires a runtime nonbonded pair provider; "
                     "full dense pair materialization was not requested"
                 )
                 raise ValueError(msg)
+            # Check before the pair list exists. A run has already covered this.
+            workspace = self._all_pairs_workspace_bytes(int(positions.shape[0]), cell)
+            if workspace:
+                _admission.ensure_workspace(workspace)
+        if self.topology is not None:
             if pairs is not None:
                 cache_key = (self.lj_one_four_scale, self.coulomb_one_four_scale)
                 cache = self._pair_scale_cache
@@ -1785,6 +1876,8 @@ class NonbondedPotential:
                 empty_pairs = mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
                 return empty_pairs, as_mx_array([]), as_mx_array([])
             pair_array = mx.array(pairs, dtype=mx.int32)
+            # The Python list is far larger than the array. Free it before filtering.
+            del pairs
         else:
             pair_array = as_mx_array(pairs, dtype=mx.int32)
         pair_array = self._remove_exception_pairs(pair_array)
@@ -2363,7 +2456,7 @@ class NonbondedPotential:
             raise ValueError(msg)
         if isinstance(pairs, NeighborBlocks):
             pairs = self._neighbor_blocks_to_pairs(pairs)
-        pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs)
+        pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs, cell=cell)
         if pairs.shape[0] == 0:
             return self._exception_lambda_derivatives(positions, cell)
 
@@ -2447,25 +2540,10 @@ class NonbondedPotential:
         if isinstance(pairs, NeighborBlocks):
             return self._block_components(positions, cell, pairs)
 
-        estimated_bytes = estimate_dense_nonbonded_bytes(
+        concrete_backend = self._pair_backend(
             positions.shape[0],
-            components="combined",
-        )
-        concrete_backend = choose_nonbonded_backend(
-            requested=self.backend,
-            n_atoms=positions.shape[0],
             pairs_provided=pairs is not None,
-            estimated_dense_bytes=estimated_bytes,
-            memory_budget_bytes=self.memory_budget_bytes,
         )
-        if (
-            self.switch_distance is not None
-            or self.has_exceptions
-            and not self._exceptions_excluded_by_topology
-            or self.has_nbfix
-            or self.has_soft_core
-        ):
-            concrete_backend = "mlx_pairs"
         if concrete_backend in {"mlx_dense", "mlx_tiled"}:
             lj_energy, coulomb_energy, forces = dense_combined_energy_forces(
                 positions,
@@ -2486,7 +2564,7 @@ class NonbondedPotential:
             empty_scales = as_mx_array([])
             return empty_pairs, lj_energy, coulomb_energy, forces, empty_scales, empty_scales
 
-        pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs)
+        pairs, lj_scales, coulomb_scales = self._pairs_and_scales(positions, pairs, cell=cell)
         if pairs.shape[0] == 0:
             zero = _zero_energy(positions)
             return pairs, zero, zero, mx.zeros_like(positions), lj_scales, coulomb_scales
@@ -2583,7 +2661,7 @@ class NonbondedPotential:
         if isinstance(pairs, NeighborBlocks):
             return self._regular_lj_block_components(positions, cell, pairs)
 
-        pairs, lj_scales, _ = self._pairs_and_scales(positions, pairs)
+        pairs, lj_scales, _ = self._pairs_and_scales(positions, pairs, cell=cell)
         if pairs.shape[0] == 0:
             return _zero_energy(positions), mx.zeros_like(positions)
         if (
@@ -4683,7 +4761,7 @@ class NonbondedPotential:
             virial = mx.sum(flat_disp[:, :, None] * flat_forces[:, None, :], axis=0)
             return mx.sum(pair_energy), forces, virial
 
-        pair_indices, lj_scales, _ = self._pairs_and_scales(positions, pairs)
+        pair_indices, lj_scales, _ = self._pairs_and_scales(positions, pairs, cell=cell)
         if pair_indices.shape[0] == 0:
             return (
                 _zero_energy(positions),
@@ -5689,6 +5767,10 @@ class NonbondedPotential:
             msg = "dU/dlambda is currently available for cutoff electrostatics only"
             raise ValueError(msg)
         energy, forces = self.energy_forces(positions, cell, pairs)
+        if pairs is None:
+            # The derivative builds another pair list. Release the first graph
+            # before reusing its workspace for the second one.
+            mx.eval(energy, forces)
         dlj_dlambda, dcoulomb_dlambda = self._pair_lambda_derivatives(
             as_mx_array(positions),
             cell,
@@ -6019,6 +6101,15 @@ class SoftCoreNonbondedPotential:
         """Electrostatics mode of the wrapped potential."""
 
         return self.potential.electrostatics
+
+    def _all_pairs_forecast_bytes(
+        self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
+    ) -> int:
+        """Return the all-pairs workspace of the wrapped potential."""
+
+        return self.potential._all_pairs_forecast_bytes(
+            n_atoms, cell=cell, pairs_provided=pairs_provided
+        )
 
     def component_energies(
         self,

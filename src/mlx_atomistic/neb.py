@@ -943,7 +943,9 @@ def run_neb(
     # History arrays coexist with the final contiguous, read-only copies.
     record_bytes = xyz * (n_images + 3 * n_interior) + 8 * n_images
     history_bytes = 2 * (cfg.max_steps + 1) * record_bytes if cfg.record_history else 0
-    force_bytes = _lj_workspace_bytes(n_atoms, terms, neighbor_manager=neighbor_manager)
+    force_bytes = _lj_workspace_bytes(
+        n_atoms, terms, neighbor_manager=neighbor_manager, cell=cell
+    )
     _admission.admit(additional_bytes=state + history_bytes + force_bytes)
     _admission.cover_workspace(force_bytes)
     unwrapped = _unwrap_band(images_mx, cell)

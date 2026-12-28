@@ -11,7 +11,15 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_atomistic import RetentionPolicy, Simulation, artifacts, simulation
+from mlx_atomistic import (
+    RetentionPolicy,
+    Simulation,
+    _admission,
+    artifacts,
+    forcefields,
+    simulation,
+)
+from mlx_atomistic.core import Cell
 from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
 from mlx_atomistic.prep import _worker, _worker_input, synthetic_prepared_system
 
@@ -82,6 +90,38 @@ def test_pressure_recheck_stops_before_next_block_and_preserves_state(monkeypatc
     monkeypatch.setattr(simulation, "monotonic", lambda: 2.0)
     sim.run(2)
     assert sim.step == 6
+
+
+@pytest.mark.parametrize("limit", ["budget", "admission"])
+def test_all_pairs_refusal_leaves_the_session_ready(monkeypatch, grants, limit):
+    positions = np.array([[1, 1, 1], [2.2, 1, 1]], dtype=np.float32)
+
+    def session(budget):
+        term = forcefields.NonbondedPotential(
+            [1.0, 1.0], [0.5, 0.5], [0.5, -0.5],
+            cutoff=2.5, switch_distance=2.0, memory_budget_bytes=budget,
+        )
+        return Simulation(
+            positions, np.zeros_like(positions), cell=Cell.cubic(8), force_terms=term
+        )
+
+    def deny(*args, **kwargs):
+        raise MemoryError("exceeds memory budget of the host")
+
+    # The segment forecast covers every step, so no evaluation asks again.
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("second admission"))
+    sim = session(1 if limit == "budget" else None)
+    with monkeypatch.context() as patch:
+        built = "pair list built before the refusal"
+        patch.setattr(forcefields, "range", lambda *_: pytest.fail(built), raising=False)
+        if limit == "admission":
+            patch.setattr(simulation, "admit", deny)
+        with pytest.raises(MemoryError, match="exceeds memory budget"):
+            sim.run(2)
+    assert grants == [] and sim.step == 0 and not sim.advance_incomplete
+    if limit == "admission":
+        sim.run(2)
+        assert sim.step == 2 and len(grants) == 1
 
 
 @pytest.mark.parametrize("ceiling", [None, 2**40, 300])

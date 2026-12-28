@@ -670,6 +670,7 @@ def minimize_energy(
             atoms + (0 if virtual_sites is None else virtual_sites.n_virtual_sites),
             terms,
             neighbor_manager=neighbor_manager,
+            cell=cell,
         ),
     )
     if initial_positions is None:

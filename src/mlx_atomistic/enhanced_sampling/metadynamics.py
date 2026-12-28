@@ -1315,6 +1315,7 @@ def _admit_metadynamics_md(
     pace: int,
     grid_snapshot_interval: int | None,
     neighbor_manager: NeighborListManager | None,
+    cell: Cell | None,
 ) -> None:
     """Admit full NVT working set plus metadynamics telemetry once up front."""
 
@@ -1324,6 +1325,7 @@ def _admit_metadynamics_md(
         terms,
         reporters,
         neighbor_manager=neighbor_manager,
+        cell=cell,
     )
     dim = bias.cv.dim
     sample_count = 2 + (int(config.steps) // int(config.sample_interval))
@@ -1419,6 +1421,7 @@ def simulate_metadynamics_nvt(
         pace=pace_val,
         grid_snapshot_interval=snap_interval,
         neighbor_manager=neighbor_manager,
+        cell=cell,
     )
 
     active_thermostat: Thermostat = LangevinThermostat() if thermostat is None else thermostat

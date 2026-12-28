@@ -560,7 +560,8 @@ def _simulate_steered_nvt(
     reporters_tuple = _normalize_reporters(reporters)
     if _admit_public:
         _admit_direct_md(
-            positions, config, base_terms, reporters_tuple, neighbor_manager=neighbor_manager
+            positions, config, base_terms, reporters_tuple,
+            neighbor_manager=neighbor_manager, cell=cell,
         )
     keep_samples = (
         bool(config.retain_sampled_frames)

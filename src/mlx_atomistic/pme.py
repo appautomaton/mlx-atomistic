@@ -6,13 +6,14 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, prod
 from typing import Literal, cast
 
 import mlx.core as mx
 import numpy as np
 from scipy.special import erfc as _scipy_erfc
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.metal_kernels import (
     _pme_order5_energy_forces_from_normalized_real_grid,
@@ -43,6 +44,15 @@ PME_BACKGROUND_POLICIES = (
 )
 PME_EXECUTION_PLAN_SCHEMA_VERSION = 1
 _ENERGY_SUM_ROW = 1024
+# One image shift keeps at most 48 FP32 values per ordered atom pair, with the
+# pair virial included. Shifts share a lazy graph up to both group limits. The
+# usual 125 shifts of a small system fit in one graph.
+_DENSE_SHIFT_PAIR_BYTES = 48 * 4
+_DENSE_SHIFT_GROUP_BYTES = 256 << 20
+_DENSE_SHIFT_GROUP_COUNT = 128
+# Building the shift table takes a tuple, its list slot and an integer (105),
+# NumPy's sequence bookkeeping (about 40) and two FP64 rows (48), rounded up.
+_SHIFT_TABLE_BYTES = 256
 _COMPILED_RECIPROCAL_EVALUATORS: dict[
     tuple[tuple[int, int, int], int, str],
     object,
@@ -2604,6 +2614,18 @@ def _minimum_image_displacement(displacement: mx.array, cell_lengths: mx.array) 
     return displacement - image * cell_lengths
 
 
+def _real_space_shift_limits(perpendicular_heights: np.ndarray, cutoff: float) -> list[int]:
+    """Return the largest image index of the dense sum along each cell vector."""
+
+    return [int(ceil(float(cutoff) / float(height))) + 1 for height in perpendicular_heights]
+
+
+def _real_space_shift_count(perpendicular_heights: np.ndarray, cutoff: float) -> int:
+    """Count the rows of the shift table without building it."""
+
+    return prod(2 * limit + 1 for limit in _real_space_shift_limits(perpendicular_heights, cutoff))
+
+
 def _real_space_shifts(
     cell: Cell,
     perpendicular_heights: np.ndarray,
@@ -2611,11 +2633,8 @@ def _real_space_shifts(
 ) -> np.ndarray:
     matrix = np.asarray(cell.matrix, dtype=np.float64)
     ranges = [
-        range(
-            -int(ceil(float(cutoff) / float(height))) - 1,
-            int(ceil(float(cutoff) / float(height))) + 2,
-        )
-        for height in perpendicular_heights
+        range(-limit, limit + 1)
+        for limit in _real_space_shift_limits(perpendicular_heights, cutoff)
     ]
     integer_offsets = np.asarray(
         [
@@ -2747,6 +2766,23 @@ def _sum_pair_energies(pair_energy: mx.array) -> mx.array:
     return mx.sum(values)
 
 
+def _dense_shift_group(n_atoms: int) -> int:
+    """Return how many image shifts of the dense sum may share one lazy graph."""
+
+    fitting = _DENSE_SHIFT_GROUP_BYTES // (_DENSE_SHIFT_PAIR_BYTES * max(1, n_atoms) ** 2)
+    return max(1, min(fitting, _DENSE_SHIFT_GROUP_COUNT))
+
+
+def _dense_real_space_bytes(
+    n_atoms: int, perpendicular_heights: np.ndarray, cutoff: float
+) -> int:
+    """Bound the shift table and pair arrays that the dense real-space sum holds at once."""
+
+    count = _real_space_shift_count(perpendicular_heights, cutoff)
+    group = min(count, _dense_shift_group(n_atoms))
+    return _SHIFT_TABLE_BYTES * count + _DENSE_SHIFT_PAIR_BYTES * n_atoms**2 * group
+
+
 def _real_space_energy_forces_virial_mx(
     positions: mx.array,
     charges: mx.array,
@@ -2756,16 +2792,25 @@ def _real_space_energy_forces_virial_mx(
     alpha: float,
     cutoff: float,
     coulomb_constant: float,
+    include_virial: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    shifts = _real_space_shifts(cell, perpendicular_heights_np, cutoff)
     n_atoms = int(positions.shape[0])
+    # A long cutoff in a small cell needs a large table, so check before building it.
+    _admission.ensure_workspace(
+        _dense_real_space_bytes(n_atoms, perpendicular_heights_np, cutoff)
+    )
+    shifts = _real_space_shifts(cell, perpendicular_heights_np, cutoff)
+    group = _dense_shift_group(n_atoms)
     atom_index = mx.arange(n_atoms)
     cutoff2 = float(cutoff) * float(cutoff)
     total_energy = mx.array(0.0, dtype=mx.float32)
     forces = mx.zeros_like(positions)
     virial = mx.zeros((3, 3), dtype=mx.float32)
     qij = charges[:, None] * charges[None, :]
-    for shift in shifts:
+    for index, shift in enumerate(shifts):
+        if index and index % group == 0:
+            # Without this, every shift stays in memory until the caller evaluates.
+            mx.eval(total_energy, forces, virial)
         shift_value = mx.array(shift, dtype=mx.float32)
         displacement = positions[:, None, :] - positions[None, :, :] + shift_value
         r2 = mx.sum(displacement * displacement, axis=-1)
@@ -2786,10 +2831,11 @@ def _real_space_energy_forces_virial_mx(
         scalar = mx.where(pair_mask, scalar, 0.0)
         pair_forces = scalar[:, :, None] * displacement
         forces = forces + mx.sum(pair_forces, axis=1)
-        virial = virial + 0.5 * mx.sum(
-            displacement[:, :, :, None] * pair_forces[:, :, None, :],
-            axis=(0, 1),
-        )
+        if include_virial:
+            virial = virial + 0.5 * mx.sum(
+                displacement[:, :, :, None] * pair_forces[:, :, None, :],
+                axis=(0, 1),
+            )
         total_energy = total_energy + 0.5 * _sum_pair_energies(pair_energy)
     return total_energy, forces, virial
 
@@ -2812,6 +2858,7 @@ def _real_space_energy_forces_mx(
         alpha=alpha,
         cutoff=cutoff,
         coulomb_constant=coulomb_constant,
+        include_virial=False,
     )
     return energy, forces
 

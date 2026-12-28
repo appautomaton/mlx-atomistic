@@ -2848,6 +2848,7 @@ def _admit_direct_md(
     reporters: tuple[RuntimeReporter, ...],
     *,
     neighbor_manager: NeighborListManager | None,
+    cell: Cell | None,
     barostat: Barostat | None = None,
     barostat_state: dict[str, Any] | None = None,
 ) -> None:
@@ -2873,7 +2874,7 @@ def _admit_direct_md(
         effective_atoms += config.virtual_sites.n_virtual_sites
         state_bytes += 24 * effective_atoms
     force_bytes = _lj_workspace_bytes(
-        effective_atoms, terms, neighbor_manager=neighbor_manager,
+        effective_atoms, terms, neighbor_manager=neighbor_manager, cell=cell,
     )
 
     # Retained sample arrays coexist with their stacked or concatenated output.
@@ -3354,7 +3355,8 @@ def simulate_nve(
         force_terms = LennardJonesPotential()
     raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
     _admit_direct_md(
-        positions, config, raw_terms, reporters_tuple, neighbor_manager=neighbor_manager
+        positions, config, raw_terms, reporters_tuple,
+        neighbor_manager=neighbor_manager, cell=cell,
     )
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
@@ -4082,7 +4084,8 @@ def _simulate_nvt(
     raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
     if _admit_public:
         _admit_direct_md(
-            positions, config, raw_terms, reporters_tuple, neighbor_manager=neighbor_manager
+            positions, config, raw_terms, reporters_tuple,
+            neighbor_manager=neighbor_manager, cell=cell,
         )
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
@@ -5812,8 +5815,8 @@ def _simulate_npt(
     reporters_tuple = _normalize_reporters(reporters)
     if _admit_public:
         _admit_direct_md(
-            positions, config, terms, reporters_tuple,
-            neighbor_manager=neighbor_manager, barostat=barostat, barostat_state=barostat_state,
+            positions, config, terms, reporters_tuple, neighbor_manager=neighbor_manager,
+            cell=cell, barostat=barostat, barostat_state=barostat_state,
         )
     initial_positions = as_mx_array(positions)
     initial_positions_shape = initial_positions.shape

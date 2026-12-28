@@ -1,8 +1,8 @@
 """PME real-space energies must not drift when many FP32 pair energies are added.
 
-The neighbor routes use the whole box with about 800,000 pairs. The dense route builds
-every pair of atoms, which needs 17 GB for the whole box. It therefore uses the solute
-and the first 208 waters, where a plain FP32 sum already misses the energy by 0.4 kJ/mol.
+The neighbor routes use the whole box with about 800,000 pairs. The dense route visits
+every ordered pair once per image shift. To limit that work it uses the solute and the
+first 208 waters, where a plain FP32 sum already misses the energy by 0.4 kJ/mol.
 """
 
 import mlx.core as mx

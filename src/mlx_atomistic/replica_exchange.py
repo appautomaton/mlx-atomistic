@@ -418,6 +418,7 @@ def _replica_exchange_workspace_bytes(
                 len(state.positions),
                 terms,
                 neighbor_manager=neighbor_manager,
+                cell=cell,
             )
             for state, terms in zip(states, term_sets, strict=True)
         ),

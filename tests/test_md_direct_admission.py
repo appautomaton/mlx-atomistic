@@ -6,12 +6,14 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_atomistic import _admission, md
+from mlx_atomistic import _admission, forcefields, md, pme
 from mlx_atomistic.core import Cell
+from mlx_atomistic.forcefields import NonbondedPotential, SoftCoreNonbondedPotential
 from mlx_atomistic.io import RuntimeTraceReporter, StreamingDCDReporter
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
+from mlx_atomistic.topology import Topology
 
 _POSITIONS = np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0]], dtype=np.float32)
 _VELOCITIES = np.zeros_like(_POSITIONS)
@@ -25,6 +27,17 @@ class _HarmonicWell:
 class _UnexpectedForce:
     def energy_forces(self, positions, cell=None, pairs=None):
         pytest.fail("force evaluation ran before admission")
+
+
+def _nonbonded(**options):
+    settings = dict(sigma=[1.0, 1.0], epsilon=[0.5, 0.5], charges=[0.5, -0.5], cutoff=2.5)
+    return NonbondedPotential(**(settings | options))
+
+
+_PME = dict(
+    electrostatics="pme",
+    pme_config=pme.PMEConfig(mesh_shape=(8, 8, 8), alpha=0.4, real_cutoff=2.5),
+)
 
 
 @pytest.fixture
@@ -112,6 +125,192 @@ def test_lj_projection_distinguishes_dense_tiled_and_neighbor_paths(grants):
     expected = estimate_dense_nonbonded_bytes(len(_POSITIONS), components="lj")
     assert dense == neighbors + expected
     assert tiled == neighbors + expected // 2
+
+
+@pytest.mark.parametrize("route", ["pairs", "switch", "soft_core", "pme"])
+def test_all_pairs_nonbonded_work_is_admitted_once_per_run(grants, route):
+    term = potential = {
+        "pairs": lambda: _nonbonded(backend="mlx_pairs"),
+        "switch": lambda: _nonbonded(switch_distance=2.0),
+        "soft_core": _nonbonded,
+        "pme": lambda: _nonbonded(**_PME),
+    }[route]()
+    if route == "soft_core":
+        term = SoftCoreNonbondedPotential(potential, lambda_lj=0.5, lambda_electrostatics=0.5)
+        potential = term.potential
+    cell = Cell.cubic(8)
+    config = md.SimulationConfig.production(steps=2, dt=0.001)
+    for manager in (None, NeighborListManager(cell, cutoff=2.5)):
+        md.simulate_nve(
+            _POSITIONS, _VELOCITIES, cell=cell, config=config,
+            force_terms=term, neighbor_manager=manager,
+        )
+    listed, neighbors = grants
+    assert listed - neighbors == potential._all_pairs_workspace_bytes(2, cell) > 0
+
+
+def test_other_nonbonded_routes_forecast_no_pair_list():
+    cell = Cell.cubic(8)
+    lazy = Topology(n_atoms=2, eager_nonbonded_pair_limit=0)
+    for term, provided in (
+        (_nonbonded(), False),
+        (_nonbonded(memory_budget_bytes=1), False),
+        (_nonbonded(switch_distance=2.0, topology=lazy), False),
+        (_nonbonded(switch_distance=2.0, memory_budget_bytes=1), True),
+        (_nonbonded(memory_budget_bytes=1, **_PME), True),
+    ):
+        assert term._all_pairs_forecast_bytes(2, cell=cell, pairs_provided=provided) == 0
+
+
+@pytest.mark.parametrize("with_topology", [False, True])
+@pytest.mark.parametrize("route", ["switch", "pme"])
+@pytest.mark.parametrize("limit", ["budget", "admission"])
+def test_all_pairs_refusal_precedes_the_pair_list(monkeypatch, limit, route, with_topology):
+    def deny(*, additional_bytes):
+        raise MemoryError("test budget exhausted")
+
+    options = _PME if route == "pme" else dict(switch_distance=2.0)
+    term = _nonbonded(
+        topology=Topology(n_atoms=2) if with_topology else None,
+        memory_budget_bytes=1 if limit == "budget" else None,
+        **options,
+    )
+    monkeypatch.setattr(_admission, "admit", deny)
+    # The bare list is a comprehension over range. A topology supplies its own.
+    built = "pair list built before the refusal"
+    monkeypatch.setattr(forcefields, "range", lambda *_: pytest.fail(built), raising=False)
+    monkeypatch.setattr(Topology, "nonbonded_pairs", lambda *_: pytest.fail(built))
+    message = "exceeds memory budget" if limit == "budget" else "test budget exhausted"
+    with pytest.raises(MemoryError, match=message):
+        term.energy_forces(mx.array(_POSITIONS), cell=Cell.cubic(8))
+
+
+def test_all_pairs_estimate_follows_pairs_box_and_electrostatics():
+    atoms = 20_000
+    skewed = Cell([[8.0, 0.0, 0.0], [2.0, 8.0, 0.0], [1.0, 2.0, 8.0]])
+    switched = _nonbonded(switch_distance=2.0, memory_budget_bytes=None)
+    free = switched._all_pairs_workspace_bytes(atoms, None)
+    box = switched._all_pairs_workspace_bytes(atoms, Cell.cubic(8))
+    assert 0 < free < box < switched._all_pairs_workspace_bytes(atoms, skewed)
+    unlimited_pme = _nonbonded(memory_budget_bytes=None, **_PME)
+    # One image shift at this size already exceeds the shared graph limit.
+    assert unlimited_pme._all_pairs_workspace_bytes(atoms, Cell.cubic(8)) == (
+        box + pme._DENSE_SHIFT_PAIR_BYTES * atoms**2 + 125 * pme._SHIFT_TABLE_BYTES
+    )
+    with pytest.raises(MemoryError, match="neighbor manager"):
+        _nonbonded(switch_distance=2.0)._all_pairs_workspace_bytes(atoms, Cell.cubic(8))
+
+
+def test_single_ion_still_needs_the_pme_image_sum(monkeypatch):
+    term = NonbondedPotential(
+        [1.0], [0.5], [0.0], cutoff=2.5, memory_budget_bytes=1, **_PME
+    )
+    cell = Cell.cubic(8)
+    monkeypatch.setattr(pme, "_real_space_shifts", lambda *_: pytest.fail("built image table"))
+    with pytest.raises(MemoryError, match="exceeds memory budget"):
+        term._all_pairs_forecast_bytes(1, cell=cell, pairs_provided=False)
+    with pytest.raises(MemoryError, match="exceeds memory budget"):
+        term.energy_forces(mx.array(_POSITIONS[:1]), cell)
+
+
+def test_lambda_derivative_releases_the_previous_all_pairs_graph(monkeypatch):
+    events = []
+    evaluate = mx.eval
+    derivative = NonbondedPotential._pair_lambda_derivatives
+
+    def observe(*arrays):
+        if len(arrays) == 2 and arrays[0].shape == () and arrays[1].shape == (2, 3):
+            events.append("force")
+        evaluate(*arrays)
+
+    def record(*args, **kwargs):
+        events.append("derivative")
+        return derivative(*args, **kwargs)
+
+    term = _nonbonded(lambda_lj=0.5, lambda_electrostatics=0.5)
+    positions = mx.array(_POSITIONS)
+    explicit = mx.array([[0, 1]], dtype=mx.int32)
+    monkeypatch.setattr(mx, "eval", observe)
+    monkeypatch.setattr(NonbondedPotential, "_pair_lambda_derivatives", record)
+    energy, forces, derivatives = term.energy_forces_dlambda(positions)
+    assert events == ["force", "derivative"]
+    events.clear()
+    ref, force_ref, derivative_ref = term.energy_forces_dlambda(positions, pairs=explicit)
+    assert events == ["derivative"]
+    np.testing.assert_allclose(energy, ref)
+    np.testing.assert_allclose(forces, force_ref)
+    for name, value in derivatives.items():
+        np.testing.assert_allclose(value, derivative_ref[name])
+
+
+@pytest.mark.parametrize("cutoff", [2.5, 8.0, 9.0, 30.0])
+def test_shift_count_matches_the_table(cutoff):
+    cell = Cell([[8.0, 0.0, 0.0], [2.0, 10.0, 0.0], [1.0, 2.0, 12.0]])
+    heights = np.asarray(cell.perpendicular_heights, dtype=np.float64)
+    shifts = pme._real_space_shifts(cell, heights, cutoff)
+    assert len(shifts) == pme._real_space_shift_count(heights, cutoff)
+
+
+@pytest.mark.parametrize("limit", ["budget", "admission", "direct"])
+def test_long_pme_cutoff_is_refused_before_its_shift_table(monkeypatch, limit):
+    cell = Cell.cubic(8)
+    # This budget is exactly what the usual 125 shifts need.
+    budget = _nonbonded(**_PME)._all_pairs_workspace_bytes(2, cell)
+    # A cutoff of ten box lengths needs 23**3 shifts.
+    config = pme.PMEConfig(mesh_shape=(8, 8, 8), alpha=0.4, real_cutoff=80.0)
+
+    def grant(*, additional_bytes):
+        if additional_bytes > budget:
+            raise MemoryError("test budget exhausted")
+
+    def build(*_):
+        pytest.fail("shift table built before the refusal")
+
+    monkeypatch.setattr(_admission, "admit", grant)
+    monkeypatch.setattr(pme, "_real_space_shifts", build)
+    positions = mx.array(_POSITIONS)
+    message = "exceeds memory budget" if limit == "budget" else "test budget exhausted"
+    with pytest.raises(MemoryError, match=message):
+        if limit == "direct":
+            pme.pme_coulomb_direct_space_energy_forces(
+                positions, mx.array([0.5, -0.5]), cell, config=config
+            )
+        else:
+            _nonbonded(
+                electrostatics="pme", pme_config=config,
+                memory_budget_bytes=budget if limit == "budget" else None,
+            ).energy_forces(positions, cell=cell)
+
+
+def test_grouped_dense_pme_shifts_match_a_single_graph(monkeypatch, grants):
+    evaluations = []
+    evaluate = mx.eval
+
+    def count(*arrays):
+        evaluations.append(len(arrays))
+        evaluate(*arrays)
+
+    def dense(**options):
+        result = pme._real_space_energy_forces_virial_mx(
+            mx.array(_POSITIONS), mx.array([0.5, -0.5]), Cell.cubic(8), np.full(3, 8.0),
+            alpha=0.4, cutoff=2.5, coulomb_constant=1.0, **options,
+        )
+        return [np.asarray(value) for value in result]
+
+    monkeypatch.setattr(mx, "eval", count)
+    whole = dense()
+    assert not evaluations
+    monkeypatch.setattr(pme, "_DENSE_SHIFT_GROUP_BYTES", 1)
+    grouped = dense()
+    assert len(evaluations) == 124
+    for expected, actual in zip(whole, grouped, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    energy, forces, _ = dense(include_virial=False)
+    np.testing.assert_array_equal(energy, whole[0])
+    np.testing.assert_array_equal(forces, whole[1])
+    table = 125 * pme._SHIFT_TABLE_BYTES
+    one_shift = pme._DENSE_SHIFT_PAIR_BYTES * 2**2
+    assert grants == [table + 125 * one_shift, table + one_shift, table + one_shift]
 
 
 def test_nvt_reserves_collecting_reporter_output_without_retaining_frames(grants):

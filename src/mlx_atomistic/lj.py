@@ -28,11 +28,17 @@ def _lj_workspace_bytes(
     terms: tuple[object, ...],
     *,
     neighbor_manager: NeighborListManager | None,
+    cell: Cell | None,
 ) -> int:
-    """Estimate dense or tiled work for built-in Lennard-Jones forces."""
+    """Estimate built-in pair workspace for evaluations without a neighbor list."""
     estimate = estimate_dense_nonbonded_bytes(atoms, components="lj")
     total = 0
     for term in terms:
+        # The combined potentials live downstream of this module.
+        forecast = getattr(term, "_all_pairs_forecast_bytes", None)
+        if forecast is not None:
+            total += forecast(atoms, cell=cell, pairs_provided=neighbor_manager is not None)
+            continue
         if type(term) is not LennardJonesPotential:
             continue
         if term.topology is not None and term.topology.nonbonded_pair_policy == "lazy":

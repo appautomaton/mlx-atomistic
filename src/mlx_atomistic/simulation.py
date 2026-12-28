@@ -997,7 +997,8 @@ class Simulation:
         Pausing between segments does not insert off-stride frames unless
         ``record_final_frame=True`` is explicitly requested.
         Process admission covers observed MLX storage, planned frame buffers
-        and known Lennard-Jones workspace. Growth is checked at evaluation
+        and the known pair workspace of Lennard-Jones and nonbonded forces that
+        run without a neighbor list. Growth is checked at evaluation
         boundaries. Long runs also recheck host pressure at the first such
         boundary after a second, before advancing another block. Force terms
         and neighbor rebuilds can require more memory.
@@ -1025,6 +1026,8 @@ class Simulation:
             FloatingPointError: If the state that the next segment needs is not
                 finite. The advance is not committed. Restore a checkpoint taken
                 before it.
+            MemoryError: If the planned segment does not fit. A refusal before the
+                first step leaves the session ready for another call.
         """
 
         self._require_committed_state()
@@ -1066,6 +1069,7 @@ class Simulation:
             self._carry.n_atoms + (0 if sites is None else sites.n_virtual_sites),
             self._carry.force_terms,
             neighbor_manager=self._carry.neighbor_manager,
+            cell=self._carry.cell,
         )
 
         recheck_at = 0.0

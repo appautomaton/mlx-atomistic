@@ -449,6 +449,15 @@ On refusal it can clear idle MLX buffers in the requesting process once
 and recheck if that could satisfy the request. A refusal never causes
 an automatic spill to a file.
 
+Without a neighbor list or explicit pairs, `NonbondedPotential` can list
+every atom pair. This happens with PME or Ewald electrostatics, switching,
+NBFIX, soft core, explicit `mlx_pairs` or exceptions outside the topology
+exclusions. The forecast includes the pair list, forward force workspace
+and dense PME image groups. An estimate above `memory_budget_bytes`
+(32 GiB by default) raises `MemoryError` before list creation. Use a
+`NeighborListManager` for larger systems. The dense Ewald reference sum
+and differentiation through a retained graph require separate memory.
+
 This is cooperative admission of estimated peaks. It cannot enforce a
 kernel memory ceiling, prevent swap or isolate other software. Account
 for concurrent work in the same interpreter, external kernels, custom
