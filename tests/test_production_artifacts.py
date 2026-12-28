@@ -310,6 +310,194 @@ def test_pair_restricted_demo_term_validates_without_production_requirement(tmp_
         load_prepared_mlx_artifact(tmp_path, require_production=True)
 
 
+def test_pair_restricted_artifact_skips_full_pair_materialization_and_preserves_physics(
+    tmp_path, monkeypatch
+):
+    from dataclasses import asdict
+
+    import mlx.core as mx
+
+    from mlx_atomistic.prep import replicas as batched
+    from mlx_atomistic.prep.runner import _artifact_from_prepared_system
+    from mlx_atomistic.topology import Topology
+    from mlx_atomistic.units import MDUnitSystem
+
+    base = synthetic_prepared_system()
+    n_atoms = 6
+    positions = np.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [1.3, 0.0, 0.0],
+            [2.6, 0.4, 0.0],
+            [3.8, 0.1, 0.3],
+            [0.0, 3.2, 0.0],
+            [2.1, 3.2, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    metadata = replace(
+        base.metadata,
+        compatibility_report={
+            "production_force_field": False,
+            "supported_terms": [
+                "harmonic_bond",
+                "periodic_dihedral",
+                "nonbonded_exception",
+                "pair_restricted_lj_coulomb",
+            ],
+            "unsupported_terms": [],
+        },
+        protocol_metadata={"nonbonded": {"cutoff": 6.0}},
+    )
+    # Listed pairs include bonded (0, 1), 1-4 (0, 3), exception (4, 5), and ordinary (0, 4).
+    prepared = replace(
+        base,
+        metadata=metadata,
+        symbols=np.asarray(["C", "C", "C", "O", "N", "O"], dtype=str),
+        atom_names=np.asarray(["C1", "C2", "C3", "O4", "N5", "O6"], dtype=str),
+        atom_types=np.asarray(["C", "C", "C", "O", "N", "O"], dtype=str),
+        residue_names=np.asarray(["LIG"] * n_atoms, dtype=str),
+        residue_ids=np.ones(n_atoms, dtype=np.int32),
+        chain_ids=np.asarray(["A"] * n_atoms, dtype=str),
+        positions=positions,
+        velocities=np.zeros_like(positions),
+        masses=np.full(n_atoms, 12.0, dtype=np.float32),
+        charges=np.asarray([0.3, -0.1, 0.1, -0.3, 0.4, -0.4], dtype=np.float32),
+        sigma=np.asarray([3.2, 3.2, 3.2, 3.0, 3.1, 3.0], dtype=np.float32),
+        epsilon=np.asarray([0.2, 0.2, 0.2, 0.3, 0.25, 0.3], dtype=np.float32),
+        bonds=np.asarray([[0, 1], [1, 2], [2, 3]], dtype=np.int32),
+        bond_k=np.asarray([100.0, 100.0, 100.0], dtype=np.float32),
+        bond_length=np.asarray([1.3, 1.35, 1.25], dtype=np.float32),
+        dihedrals=np.asarray([[0, 1, 2, 3]], dtype=np.int32),
+        dihedral_k=np.asarray([1.5], dtype=np.float32),
+        dihedral_periodicity=np.asarray([2.0], dtype=np.float32),
+        dihedral_phase=np.asarray([0.0], dtype=np.float32),
+        nonbonded_pairs=np.asarray([[0, 1], [0, 3], [4, 5], [0, 4]], dtype=np.int32),
+        nonbonded_exception_pairs=np.asarray([[4, 5]], dtype=np.int32),
+        nonbonded_exception_charge_product=np.asarray([-0.08], dtype=np.float32),
+        nonbonded_exception_sigma=np.asarray([2.9], dtype=np.float32),
+        nonbonded_exception_epsilon=np.asarray([0.15], dtype=np.float32),
+        cell_lengths=np.asarray([20.0, 20.0, 20.0], dtype=np.float32),
+        ligand_mask=np.ones(n_atoms, dtype=bool),
+        receptor_mask=np.zeros(n_atoms, dtype=bool),
+        restraint_mask=np.zeros(n_atoms, dtype=bool),
+        reference_positions=positions.copy(),
+    )
+    artifact = _artifact_from_prepared_system(prepared, require_production=False)
+
+    # Build an unrestricted eager reference before guarding _materialize_nonbonded_pairs.
+    eager_topology = Topology.from_sequences(
+        n_atoms=n_atoms,
+        bonds=prepared.bonds,
+        dihedrals=prepared.dihedrals,
+        partial_charges=prepared.charges,
+        nonbonded_exception_pairs=prepared.nonbonded_exception_pairs,
+        exclude_bonds=True,
+        nonbonded_cutoff=6.0,
+        eager_nonbonded_pair_limit=2_000_000,
+    )
+    assert eager_topology._nonbonded_pairs is not None
+
+    monkeypatch.setattr(
+        Topology,
+        "_materialize_nonbonded_pairs",
+        lambda *args, **kwargs: pytest.fail("full pair table materialized on restricted route"),
+    )
+    system, terms, _ = build_mlx_system_from_artifact(artifact)
+    assert system.topology._nonbonded_pairs is None
+    assert system.topology.one_four_set == frozenset({(0, 3)})
+    assert {(0, 1), (1, 2), (2, 3), (4, 5)} <= system.topology.exclusion_set
+
+    restricted = next(term for term in terms if term.name == "pair_restricted_nonbonded")
+    assert restricted.potential.topology._nonbonded_pairs is None
+
+    pos_mx = mx.array(positions)
+    energy, forces = restricted.energy_forces(pos_mx, cell=system.cell)
+    components = restricted.component_energies(pos_mx, cell=system.cell)
+
+    ref_potential = replace(restricted.potential, topology=eager_topology)
+    ref_energy, ref_forces = ref_potential.energy_forces(
+        pos_mx,
+        cell=system.cell,
+        pairs=mx.array(prepared.nonbonded_pairs, dtype=mx.int32),
+    )
+    ref_components = ref_potential.component_energies(
+        pos_mx,
+        cell=system.cell,
+        pairs=mx.array(prepared.nonbonded_pairs, dtype=mx.int32),
+    )
+    np.testing.assert_allclose(np.asarray(energy), np.asarray(ref_energy), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(forces), np.asarray(ref_forces), rtol=1e-6, atol=1e-6)
+    for key in ("lj", "coulomb"):
+        np.testing.assert_allclose(
+            np.asarray(components[key]),
+            np.asarray(ref_components[key]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    # Also verify non-unit 1-4 scaling on (0, 3) without materializing full pairs.
+    scaled_restricted = replace(
+        restricted,
+        potential=replace(
+            restricted.potential,
+            lj_one_four_scale=0.5,
+            coulomb_one_four_scale=0.25,
+        ),
+    )
+    scaled_ref = replace(
+        ref_potential,
+        lj_one_four_scale=0.5,
+        coulomb_one_four_scale=0.25,
+    )
+    s_energy, s_forces = scaled_restricted.energy_forces(pos_mx, cell=system.cell)
+    sr_energy, sr_forces = scaled_ref.energy_forces(
+        pos_mx,
+        cell=system.cell,
+        pairs=mx.array(prepared.nonbonded_pairs, dtype=mx.int32),
+    )
+    assert not np.isclose(float(np.asarray(s_energy)), float(np.asarray(energy)))
+    np.testing.assert_allclose(np.asarray(s_energy), np.asarray(sr_energy), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(s_forces), np.asarray(sr_forces), rtol=1e-6, atol=1e-6)
+
+    # Batched replica runner also avoids _materialize_nonbonded_pairs on restricted input.
+    monkeypatch.setattr(
+        batched,
+        "validate_complete_solvated_ligand_receptor_system",
+        lambda _: None,
+    )
+    physical_prepared = replace(
+        prepared,
+        metadata=replace(prepared.metadata, units=asdict(MDUnitSystem())),
+    )
+    batched.run_ligand_receptor_replicas(
+        physical_prepared,
+        replicas=2,
+        steps=1,
+        equilibration_steps=0,
+        minimize_steps=0,
+    )
+
+    # A fully excluded two-atom system also avoids _materialize_nonbonded_pairs.
+    save_prepared_system(
+        replace(
+            base,
+            metadata=replace(
+                base.metadata,
+                compatibility_report={
+                    "production_force_field": False,
+                    "supported_terms": ["harmonic_bond", "pair_restricted_lj_coulomb"],
+                    "unsupported_terms": [],
+                },
+            ),
+            nonbonded_pairs=np.asarray([[0, 1]], dtype=np.int32),
+        ),
+        tmp_path,
+    )
+    two_atom = load_prepared_mlx_artifact(tmp_path, require_production=False)
+    build_mlx_system_from_artifact(two_atom)
+
+
 def test_core_artifact_loader_builds_production_system_terms_and_constraints(tmp_path):
     molecule_ids = np.asarray([0, 0], dtype=np.int32)
     fixture = _production_fixture()

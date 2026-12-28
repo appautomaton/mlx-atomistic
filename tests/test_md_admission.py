@@ -244,6 +244,88 @@ def test_charmm_nbfix_all_pairs_refusal_precedes_pairs_and_keeps_session_usable(
     assert with_neighbors.step == 0 and not with_neighbors.advance_incomplete
 
 
+@pytest.mark.parametrize("limit", ["budget", "admission"])
+@pytest.mark.parametrize("soft_core", [False, True])
+def test_pair_restricted_preflight_forecasts_listed_pairs_and_keeps_session_usable(
+    monkeypatch, grants, limit, soft_core
+):
+    from mlx_atomistic.forcefields import (
+        PairRestrictedNonbondedPotential,
+        SoftCoreNonbondedPotential,
+        _listed_pair_workspace,
+    )
+    from mlx_atomistic.lj import _lj_workspace_bytes
+    from mlx_atomistic.neighbors import NeighborListManager
+
+    positions = np.array(
+        [[1.0, 1.0, 1.0], [2.2, 1.0, 1.0], [1.0, 2.5, 1.0]],
+        dtype=np.float32,
+    )
+    cell = Cell.cubic(8.0)
+    base = forcefields.NonbondedPotential(
+        sigma=[1.0, 1.0, 1.0],
+        epsilon=[0.5, 0.5, 0.5],
+        charges=[0.4, -0.4, 0.2],
+        cutoff=2.5,
+        exception_pairs=[(0, 1)],
+        exception_charge_products=[-0.05],
+        exception_sigma=[0.95],
+        exception_epsilon=[0.2],
+        nbfix_pairs=[(1, 2)],
+        nbfix_sigma=[1.1],
+        nbfix_epsilon=[0.3],
+        memory_budget_bytes=1 if limit == "budget" else None,
+    )
+    inner = (
+        SoftCoreNonbondedPotential(base, lambda_lj=0.5, lambda_electrostatics=0.5)
+        if soft_core
+        else base
+    )
+    term = PairRestrictedNonbondedPotential(inner, pairs=[(0, 2), (1, 2)])
+    # Two listed pairs plus one explicit exception pair, with one NBFIX override.
+    expected = sum(_listed_pair_workspace(3, cell, 1))
+    if limit == "admission":
+        assert _lj_workspace_bytes(3, (term,), neighbor_manager=None, cell=cell) == expected
+        assert (
+            _lj_workspace_bytes(
+                3,
+                (term,),
+                neighbor_manager=NeighborListManager(cell, cutoff=2.5),
+                cell=cell,
+            )
+            == expected
+        )
+
+    sim = Simulation(positions, np.zeros_like(positions), cell=cell, force_terms=term)
+    monkeypatch.setattr(_admission, "admit", lambda **_: pytest.fail("second admission"))
+
+    def deny(*args, **kwargs):
+        raise MemoryError("host admission denied")
+
+    with monkeypatch.context() as patch:
+        if limit == "admission":
+            patch.setattr(simulation, "admit", deny)
+        with pytest.raises(MemoryError) as exc_info:
+            sim.run(2)
+    message = str(exc_info.value)
+    if limit == "admission":
+        assert "host admission denied" in message
+    else:
+        assert "exceeds memory budget" in message
+        assert f"estimated_bytes={expected}" in message
+        assert "memory_budget_bytes=1" in message
+    assert grants == [] and sim.step == 0 and not sim.advance_incomplete
+    assert sim.summary()["step"] == 0
+    assert sim.inspect().step == 0
+
+    if limit == "budget":
+        target = term.potential.potential if soft_core else term.potential
+        object.__setattr__(target, "memory_budget_bytes", None)
+    sim.run(2)
+    assert sim.step == 2 and not sim.advance_incomplete
+    assert len(grants) == 1 and grants[0][1] == expected
+
+
 @pytest.mark.parametrize("ceiling", [None, 2**40, 300])
 def test_first_block_growth_obeys_the_caller_ceiling_not_the_initial_grant(
     monkeypatch, grants, ceiling

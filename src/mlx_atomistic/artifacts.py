@@ -279,6 +279,30 @@ class _ArtifactPairRestrictedNonbondedPotential:
             raise ValueError(msg)
         object.__setattr__(self, "pairs", mx.array(pairs, dtype=mx.int32))
 
+    def _all_pairs_forecast_bytes(
+        self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
+    ) -> int:
+        del pairs_provided
+        if n_atoms < 1:
+            return 0
+        from mlx_atomistic.forcefields import _listed_pair_workspace
+
+        base = self.potential
+        while hasattr(base, "potential") and not hasattr(base, "exception_pairs"):
+            base = base.potential
+        count = int(self.pairs.shape[0]) + int(base.exception_pairs.shape[0])
+        overrides = int(base.nbfix_pairs.shape[0]) + int(base.nbfix_type_pairs.shape[0])
+        estimate = sum(_listed_pair_workspace(count, cell, overrides))
+        budget = base.memory_budget_bytes
+        if budget is not None and estimate > budget:
+            msg = (
+                f"pair-restricted nonbonded evaluation of {count} listed pairs exceeds "
+                f"memory budget: estimated_bytes={estimate}, memory_budget_bytes={budget}. "
+                "Reduce the pair list or raise memory_budget_bytes."
+            )
+            raise MemoryError(msg)
+        return estimate
+
     def component_energies(
         self,
         positions: mx.array,
@@ -1989,6 +2013,11 @@ def build_mlx_system_from_artifact(
     if switch_distance is None:
         switch_distance = nonbonded_metadata.get("switch_distance")
 
+    uses_pair_restricted = (
+        "pair_restricted_lj_coulomb" in requested_terms
+        and "charmm_force_switch_nonbonded" not in requested_terms
+    )
+    topology_pair_limit = 0 if uses_pair_restricted else eager_nonbonded_pair_limit
     virtual_sites, virtual_site_types = _virtual_sites_from_arrays(arrays)
     force_topology = Topology.from_sequences(
         n_atoms=n_atoms,
@@ -2003,7 +2032,7 @@ def build_mlx_system_from_artifact(
         nonbonded_exception_pairs=exception_pairs,
         exclude_bonds=True,
         nonbonded_cutoff=nonbonded_cutoff,
-        eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
+        eager_nonbonded_pair_limit=topology_pair_limit,
         virtual_sites=virtual_sites,
         virtual_site_types=virtual_site_types,
     )
@@ -2040,7 +2069,7 @@ def build_mlx_system_from_artifact(
             nonbonded_exception_pairs=_real_only_indices(exception_pairs, system_atom_count),
             exclude_bonds=True,
             nonbonded_cutoff=nonbonded_cutoff,
-            eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
+            eager_nonbonded_pair_limit=topology_pair_limit,
             virtual_sites=virtual_sites,
             virtual_site_types=virtual_site_types,
         )

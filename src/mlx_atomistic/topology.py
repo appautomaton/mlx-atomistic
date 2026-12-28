@@ -189,12 +189,16 @@ class Topology:
         nonbonded_pair_array = None
         nonbonded_one_four_mask = None
         if should_materialize:
-            nonbonded_pair_array, nonbonded_one_four_mask = self._materialize_nonbonded_pairs(
-                exclusion_pair_set,
-                one_four_pair_set,
-                exclusion_codes=exclusion_codes,
-                one_four_codes=one_four_codes,
-            )
+            if nonbonded_pair_count == 0:
+                nonbonded_pair_array = mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+                nonbonded_one_four_mask = as_mx_array(np.empty((0,), dtype=np.float32))
+            else:
+                nonbonded_pair_array, nonbonded_one_four_mask = self._materialize_nonbonded_pairs(
+                    exclusion_pair_set,
+                    one_four_pair_set,
+                    exclusion_codes=exclusion_codes,
+                    one_four_codes=one_four_codes,
+                )
 
         object.__setattr__(self, "bonds", bonds)
         object.__setattr__(self, "angles", angles)

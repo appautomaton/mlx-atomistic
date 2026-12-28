@@ -5788,6 +5788,43 @@ class PairRestrictedNonbondedPotential:
         )
         raise ValueError(msg)
 
+    def _base_nonbonded(self) -> NonbondedPotential:
+        base = self.potential
+        while hasattr(base, "potential") and not hasattr(base, "exception_pairs"):
+            base = base.potential
+        return base
+
+    def _listed_workspace_bytes(self, cell: Cell | None) -> int:
+        self._validate_scope_is_pair_restricted()
+        base = self._base_nonbonded()
+        count = int(self.pairs.shape[0]) + int(base.exception_pairs.shape[0])
+        overrides = int(base.nbfix_pairs.shape[0]) + int(base.nbfix_type_pairs.shape[0])
+        estimate = sum(_listed_pair_workspace(count, cell, overrides))
+        budget = base.memory_budget_bytes
+        if budget is not None and estimate > budget:
+            msg = (
+                f"pair-restricted nonbonded evaluation of {count} listed pairs exceeds "
+                f"memory budget: estimated_bytes={estimate}, memory_budget_bytes={budget}. "
+                "Reduce the pair list or raise memory_budget_bytes."
+            )
+            raise MemoryError(msg)
+        return estimate
+
+    def _ensure_listed_workspace(self, cell: Cell | None) -> None:
+        workspace = self._listed_workspace_bytes(cell)
+        if workspace:
+            _admission.ensure_workspace(workspace)
+
+    def _all_pairs_forecast_bytes(
+        self, n_atoms: int, *, cell: Cell | None, pairs_provided: bool
+    ) -> int:
+        """Forecast workspace for the fixed pair list and explicit exceptions."""
+
+        del pairs_provided
+        if n_atoms < 1:
+            return 0
+        return self._listed_workspace_bytes(cell)
+
     def component_energies(
         self,
         positions: mx.array,
@@ -5812,7 +5849,7 @@ class PairRestrictedNonbondedPotential:
         """
 
         del pairs
-        self._validate_scope_is_pair_restricted()
+        self._ensure_listed_workspace(cell)
         return self.potential.component_energies(positions, cell=cell, pairs=self.pairs)
 
     def force_scope_report(self, scope: str = "total") -> dict[str, object]:
@@ -5872,7 +5909,7 @@ class PairRestrictedNonbondedPotential:
         """
 
         del pairs
-        self._validate_scope_is_pair_restricted()
+        self._ensure_listed_workspace(cell)
         return self.potential.energy_forces(positions, cell=cell, pairs=self.pairs)
 
     def energy_forces_for_scope(
@@ -5910,6 +5947,7 @@ class PairRestrictedNonbondedPotential:
                 f"{self.potential.electrostatics!r}: {report['unsupported_reason']}"
             )
             raise ValueError(msg)
+        self._ensure_listed_workspace(cell)
         return self.potential.energy_forces_for_scope(
             positions,
             cell=cell,
@@ -5941,7 +5979,7 @@ class PairRestrictedNonbondedPotential:
         """
 
         del pairs
-        self._validate_scope_is_pair_restricted()
+        self._ensure_listed_workspace(cell)
         return self.potential.energy_forces_with_components(
             positions,
             cell=cell,
