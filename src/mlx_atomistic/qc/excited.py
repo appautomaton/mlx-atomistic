@@ -1929,12 +1929,14 @@ def _transform_b_mo_block(
         return out
     bytes_per_p = max(1, 8 * n_ao * max(n_l, n_r))
     p_blk = max(1, min(n_aux, _HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    c_left_t = np.ascontiguousarray(c_left.T, dtype=np.float64)
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
         b_blk = b_tensor[p0:p1]
         tmp = (b_blk.reshape(bp * n_ao, n_ao) @ c_right).reshape(bp, n_ao, n_r)
-        out[p0:p1] = np.einsum("ul,pur->plr", c_left, tmp)
+        # One DGEMM for each auxiliary row. An einsum here would run a scalar loop.
+        np.matmul(c_left_t, tmp, out=out[p0:p1])
     return out
 
 
