@@ -1323,6 +1323,8 @@ class XMLForceField:
         match: tuple[int, int, int, int, Any] | None = None
 
         for tordef in definitions:
+            # A wildcard is a fallback. An unrelated specific rule must not
+            # end the search for a later match on all four atom types.
             if match is not None and tordef.has_wildcard:
                 continue
             if type1 not in tordef.types1:
@@ -1386,8 +1388,6 @@ class XMLForceField:
                                 a2, a3 = a3, a2
                         match = (a2, a3, torsion[0], a4, tordef)
                         break
-            if match is not None and not tordef.has_wildcard:
-                break
         return match
 
     def create_prepared_system(

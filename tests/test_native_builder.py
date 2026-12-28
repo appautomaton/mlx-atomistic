@@ -873,6 +873,23 @@ def test_protonation_variants_and_his_tautomer_selection() -> None:
     assert out_hie.chains[0].residues[1].name == "HIE"
 
 
+def test_ff14sb_amide_impropers_prefer_specific_atom_types(tmp_path: Path) -> None:
+    """Reach the CX amide rule past a wildcard and a nonmatching CT rule."""
+
+    path = tmp_path / "amide.pdb"
+    _build_ideal_peptide_structure(["ALA", "GLY", "ALA", "GLY"]).write_pdb(path)
+    prepared = prepare_pdb(path, solvate=False)
+    amides = [
+        (tuple(prepared.atom_types[row]), float(k))
+        for row, k in zip(prepared.impropers, prepared.improper_k, strict=True)
+        if tuple(prepared.atom_names[row]) == ("C", "CA", "N", "H")
+    ]
+    assert len(amides) == 3
+    assert {types[1] for types, _ in amides} == {"protein-CX"}
+    for _, k in amides:
+        assert k == pytest.approx(4.6024)
+
+
 def test_native_ff14sb_solvated_pme_and_cpu_md(tmp_path: Path) -> None:
     # Charged peptide ALA-GLU-LYS-ASP-GLY (net charge -1 at pH 7.4 -> 1 NA counterion + NaCl).
     peptide = _build_ideal_peptide_structure(["ALA", "GLU", "LYS", "ASP", "GLY"])
