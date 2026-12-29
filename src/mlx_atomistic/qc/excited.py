@@ -3512,6 +3512,17 @@ def run_ri_cis_d(
     )
 
 
+def _adc2_iteration_bytes(dim: int, n_roots: int) -> int:
+    """Allow for simultaneous FP64 Newton, Davidson and complement buffers."""
+    roots = min(dim, n_roots + 1)
+    sub = min(dim, max(8 * roots, roots + 32, 48))
+    probe = min(dim, 256)
+    # Trial vectors, images and restart copies, complement basis and images,
+    # root guesses, accepted states, residuals and projected eigensystems.
+    columns = 12 * sub + 4 * probe + 16 * roots + 32
+    return 8 * (dim * columns + 16 * (sub + probe)**2)
+
+
 def _solve_folded_adc2_roots(
     m_eff_matvec: Callable[[np.ndarray, float], tuple[np.ndarray, float]],
     diag: np.ndarray,
@@ -3885,6 +3896,8 @@ def run_ri_adc2(
             cis_metal_op=ctx._cis_metal,
         )
         require_stable_reference(cis_evals, "RI-ADC(2)", "RHF", can_allow=False)
+        if ctx._adc2_metal is not None and ctx.n_dim > 256:
+            ctx._adc2_metal._prepare_m11(solver_bytes=_adc2_iteration_bytes(ctx.n_dim, n_req))
         vec_guesses = cis_amps.reshape(n_guess, ctx.n_dim).T
         omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
@@ -3908,6 +3921,9 @@ def run_ri_adc2(
             fp32_operator=resolved_backend == "metal",
             residuals_out=residuals,
         )
+        if ctx._adc2_metal is not None:
+            # Dipole evaluation can use the entire slab workspace again.
+            ctx._adc2_metal._release_m11()
         require_roots_above_mp2(roots, "RI-ADC(2)", "MP2")
         amplitudes = np.ascontiguousarray(
             x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),

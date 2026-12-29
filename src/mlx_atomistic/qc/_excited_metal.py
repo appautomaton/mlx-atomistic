@@ -42,6 +42,8 @@ _CIS_RESIDENT_CAP_BYTES = 256 << 20
 _CIS_SLAB_CAP_BYTES = 128 << 20
 _ADC2_SLAB_CAP_BYTES = 256 << 20
 _ADC2_PAIR_CAP_BYTES = 48 << 20
+_ADC2_M11_CAP_BYTES = 2 << 30
+_ADC2_SLAB_BYTES_PER_ELEMENT = 52
 _V_RESIDENT_CAP_BYTES = 256 << 20
 _POLE_SAFETY_GAP_F32 = 1e-5
 
@@ -393,8 +395,8 @@ def _admit_metal_adc2(
     pair_elements: int,
     accumulator_bytes: int,
     cis_workspace_bytes: int,
-) -> None:
-    """Charge new device factors, host self-energies and one live doubles tile."""
+) -> tuple[int, int, int]:
+    """Charge the peak and return setup, action and process budgets in bytes."""
     active = tuple(spin for spin in spins if spin[0] and spin[1])
     ov_bytes = 4 * n_aux * sum(no * nv for no, nv, _, _ in active)
     new_exchange = sum(
@@ -421,8 +423,31 @@ def _admit_metal_adc2(
     # operators' resident buffers remain live.
     # Up to four spin-block self-energies, each with at most one quarter
     # slab of partial matrices. Charge two more slabs for operand packing.
-    workspace = max(52 * slab_elements + ov_bytes, folded, cis_workspace_bytes)
-    _admission.admit(additional_bytes=resident + self_energies + workspace)
+    actions = max(folded, cis_workspace_bytes)
+    workspace = max(_ADC2_SLAB_BYTES_PER_ELEMENT * slab_elements + ov_bytes, actions)
+    grant = _admission.admit(additional_bytes=resident + self_energies + workspace)
+    return workspace, actions, grant
+
+
+def _m11_cache_slab(
+    no: int, nv: int, n_aux: int, *, available: int, actions: int, solver: int
+) -> int:
+    """Fit both FP32 matrices and the largest concurrent phase in the original grant."""
+    dim = no * nv
+    retained = 8 * dim**2
+    # Cache all occupied slabs or none. Keep room for the CIS and folded
+    # actions, both intermediate vectors, their slices and the final result.
+    if (
+        no < 2
+        or nv < 2
+        or retained > _ADC2_M11_CAP_BYTES
+        or retained + solver + max(actions, 32 * dim) > available
+    ):
+        return 0
+    # Build after MP2 using the existing slab forecast with a reduced width.
+    # The construction and the iterative actions run at different times.
+    scratch = available - retained - 4 * n_aux * dim
+    return max(0, min(no, scratch // (_ADC2_SLAB_BYTES_PER_ELEMENT * dim * nv)))
 
 
 def _cis_exchange_gpu(
@@ -1216,7 +1241,7 @@ class ClosedShellADC2MetalOps:
             self.nv,
             resident=self._resident_oovv,
         )
-        _admit_metal_adc2(
+        self._workspace_bytes, self._action_bytes, self._grant = _admit_metal_adc2(
             ((self.no, self.nv, self._p_blk_oovv, shared),),
             self.n_aux,
             resident_oovv=self._resident_oovv,
@@ -1229,6 +1254,7 @@ class ClosedShellADC2MetalOps:
         )
         self.sigma_oo = np.zeros((self.no, self.no), dtype=np.float64)
         self.sigma_vv = np.zeros((self.nv, self.nv), dtype=np.float64)
+        self._m11_tiles: list[tuple[mx.array, mx.array]] | None = None
 
         b_ov_iap = np.ascontiguousarray(self.b_ov.transpose(1, 2, 0), dtype=np.float32)
         with bounded_qc_allocator(), mx.stream(mx.gpu):
@@ -1276,6 +1302,7 @@ class ClosedShellADC2MetalOps:
             Tuple ``(e_mp2_corr, sigma_oo, sigma_vv)`` in float64.
         """
 
+        self._release_m11()
         assert self._b_ov_iap_gpu is not None and self._b_ov_2d_gpu is not None
         assert self._eps_act_gpu is not None and self._eps_vv_gpu is not None
 
@@ -1324,6 +1351,69 @@ class ClosedShellADC2MetalOps:
         self._precomputed = True
         return self.e_mp2_corr, self.sigma_oo, self.sigma_vv
 
+    def _m11_matrices(self, start: int, end: int) -> tuple[mx.array, mx.array]:
+        """Build the two spin-adapted occupied slabs shared by both passes."""
+        assert self._b_ov_iap_gpu is not None and self._b_ov_2d_gpu is not None
+        assert self._eps_act_gpu is not None and self._eps_vv_gpu is not None
+        rows = (end - start) * self.nv
+        b = self._b_ov_iap_gpu[start:end].reshape(rows, self.n_aux)
+        raw = gpu_matmul_nt_fp32(b, self._b_ov_2d_gpu)
+        g = mx.swapaxes(raw.reshape(end - start, self.nv, self.no, self.nv), 1, 2)
+        d = (
+            self._eps_act_gpu[start:end, None, None, None]
+            + self._eps_act_gpu[None, :, None, None]
+            - self._eps_vv_gpu[None, None, :, :]
+        )
+
+        def adapt(tensor: mx.array) -> mx.array:
+            if self.is_singlet:
+                tensor = mx.swapaxes(2.0 * tensor - mx.swapaxes(tensor, 2, 3), 1, 2)
+            else:
+                tensor = mx.transpose(tensor, (0, 3, 1, 2))
+            return tensor.reshape(rows, self.n_dim)
+
+        return adapt(g), adapt(g / d)
+
+    def _release_m11(self) -> None:
+        if self._m11_tiles is not None:
+            self._m11_tiles.clear()
+            self._m11_tiles = None
+
+    def _prepare_m11(self, *, solver_bytes: int) -> None:
+        """Reuse fixed matrices during one iterative ADC(2) solve when they fit."""
+        if self._m11_tiles is not None:
+            return
+        with bounded_qc_allocator(), mx.stream(mx.gpu):
+            try:
+                usage = _admission.process_usage(os.getpid())
+                allocator = mx.get_active_memory() + mx.get_cache_memory()
+                free = mx.get_memory_limit() - allocator
+            except (RuntimeError, MemoryError, OSError):
+                return
+            if usage is None:
+                return
+            remaining = self._grant - max(usage[1], allocator)
+            width = _m11_cache_slab(
+                self.no,
+                self.nv,
+                self.n_aux,
+                available=min(free, self._workspace_bytes, remaining),
+                actions=self._action_bytes,
+                solver=solver_bytes,
+            )
+            if not width:
+                return
+            tiles = []
+            try:
+                for start, end in _block_ranges(self.no, min(width, self.bi_slab)):
+                    tiles.append(tuple(mx.contiguous(m) for m in self._m11_matrices(start, end)))
+                    mx.eval(*tiles[-1])
+            except BaseException:
+                # A saved traceback must not hold every earlier slab alive.
+                tiles.clear()
+                raise
+            self._m11_tiles = tiles
+
     def apply_m11_2(self, x_mat: np.ndarray) -> np.ndarray:
         """Apply the second-order closed-shell ADC(2) block ``M_11^{(2)}`` on Metal GPU.
 
@@ -1339,125 +1429,60 @@ class ClosedShellADC2MetalOps:
         assert self._b_ov_iap_gpu is not None and self._b_ov_2d_gpu is not None
         assert self._eps_act_gpu is not None and self._eps_vv_gpu is not None
 
-        no, nv, n_aux = self.no, self.nv, self.n_aux
-        sig = np.ascontiguousarray(self.sigma_oo @ x_mat + x_mat @ self.sigma_vv, dtype=np.float64)
-
+        sig = self.sigma_oo @ x_mat + x_mat @ self.sigma_vv
         with bounded_qc_allocator(), mx.stream(mx.gpu):
-            x_vec = mx.array(
-                np.ascontiguousarray(x_mat, dtype=np.float32),
-                dtype=mx.float32,
+            x = mx.array(
+                np.ascontiguousarray(x_mat, dtype=np.float32), dtype=mx.float32
             ).reshape(self.n_dim, 1)
-            ranges = _block_ranges(no, self.bi_slab)
+            tiles = self._m11_tiles
+            if tiles is None and self.bi_slab >= self.no:
+                # The one-slab streaming path already shares both products
+                # between passes, but drops them when this action returns.
+                tiles = [self._m11_matrices(0, self.no)]
+            if tiles is not None:
 
-            if len(ranges) == 1:
-                g_flat = gpu_matmul_nt_fp32(self._b_ov_2d_gpu, self._b_ov_2d_gpu)
-                g_i = mx.transpose(g_flat.reshape(no, nv, no, nv), (0, 2, 1, 3))
-                del g_flat
-                d_i = (
-                    self._eps_act_gpu[:, None, None, None]
-                    + self._eps_act_gpu[None, :, None, None]
-                    - self._eps_vv_gpu[None, None, :, :]
-                )
-                t_i = g_i / d_i
-                del d_i
-                if self.is_singlet:
-                    g_eff = 2.0 * g_i - mx.swapaxes(g_i, 2, 3)
-                    t_eff = 2.0 * t_i - mx.swapaxes(t_i, 2, 3)
-                    del g_i, t_i
-                    m_g = mx.swapaxes(g_eff, 1, 2).reshape(self.n_dim, self.n_dim)
-                    m_t = mx.swapaxes(t_eff, 1, 2).reshape(self.n_dim, self.n_dim)
-                    del g_eff, t_eff
-                else:
-                    m_g = mx.transpose(g_i, (0, 3, 1, 2)).reshape(self.n_dim, self.n_dim)
-                    m_t = mx.transpose(t_i, (0, 3, 1, 2)).reshape(self.n_dim, self.n_dim)
-                    del g_i, t_i
-                y1 = gpu_matmul_fp32(m_g, x_vec)
-                y2 = gpu_matmul_fp32(m_t, x_vec)
-                sig_2 = 0.5 * (gpu_matmul_fp32(m_t, y1) + gpu_matmul_fp32(m_g, y2))
-                mx.eval(sig_2)
-                sig += np.asarray(sig_2.reshape(no, nv), dtype=np.float64)
-                del m_g, m_t, y1, y2, sig_2, x_vec
-                return sig
+                def join_rows(vectors: list[mx.array]) -> mx.array:
+                    return vectors[0] if len(vectors) == 1 else mx.concatenate(vectors, axis=0)
 
-            y1_slices: list[mx.array] = []
-            y2_slices: list[mx.array] = []
-            for k0, k1 in ranges:
-                bk = k1 - k0
-                b_k = self._b_ov_iap_gpu[k0:k1].reshape(bk * nv, n_aux)
-                g_flat = gpu_matmul_nt_fp32(b_k, self._b_ov_2d_gpu)
-                g_k = mx.transpose(g_flat.reshape(bk, nv, no, nv), (0, 2, 1, 3))
-                del g_flat
-                d_k = (
-                    self._eps_act_gpu[k0:k1, None, None, None]
-                    + self._eps_act_gpu[None, :, None, None]
-                    - self._eps_vv_gpu[None, None, :, :]
-                )
-                t_k = g_k / d_k
-                del d_k
-                if self.is_singlet:
-                    g_tk = 2.0 * g_k - mx.swapaxes(g_k, 2, 3)
-                    m_g = mx.swapaxes(g_tk, 1, 2).reshape(bk * nv, self.n_dim)
-                    y1_s = gpu_matmul_fp32(m_g, x_vec)
-                    del g_k, g_tk, m_g
-                    t_tk = 2.0 * t_k - mx.swapaxes(t_k, 2, 3)
-                    m_t = mx.swapaxes(t_tk, 1, 2).reshape(bk * nv, self.n_dim)
-                    y2_s = gpu_matmul_fp32(m_t, x_vec)
-                    del t_k, t_tk, m_t
-                else:
-                    m_g = mx.transpose(g_k, (0, 3, 1, 2)).reshape(bk * nv, self.n_dim)
-                    y1_s = gpu_matmul_fp32(m_g, x_vec)
-                    del g_k, m_g
-                    m_t = mx.transpose(t_k, (0, 3, 1, 2)).reshape(bk * nv, self.n_dim)
-                    y2_s = gpu_matmul_fp32(m_t, x_vec)
-                    del t_k, m_t
-                mx.eval(y1_s, y2_s)
-                y1_slices.append(y1_s)
-                y2_slices.append(y2_s)
-                del b_k
+                y1 = y2 = correction = None
+                try:
+                    y1 = join_rows([gpu_matmul_fp32(g, x) for g, _ in tiles])
+                    y2 = join_rows([gpu_matmul_fp32(t, x) for _, t in tiles])
+                    correction = join_rows(
+                        [
+                            0.5 * (gpu_matmul_fp32(t, y1) + gpu_matmul_fp32(g, y2))
+                            for g, t in tiles
+                        ]
+                    )
+                    mx.eval(correction)
+                    sig += np.asarray(correction.reshape(self.no, self.nv), dtype=np.float64)
+                finally:
+                    # Before eval, the lazy results also retain their input tiles.
+                    del tiles, y1, y2, correction
+                return np.ascontiguousarray(sig)
 
-            del x_vec
-            y1_vec = mx.concatenate(y1_slices, axis=0)
-            y2_vec = mx.concatenate(y2_slices, axis=0)
-            mx.eval(y1_vec, y2_vec)
-            y1_slices.clear()
-            y2_slices.clear()
-
-            for i0, i1 in ranges:
-                bi = i1 - i0
-                b_i = self._b_ov_iap_gpu[i0:i1].reshape(bi * nv, n_aux)
-                g_flat = gpu_matmul_nt_fp32(b_i, self._b_ov_2d_gpu)
-                g_i = mx.transpose(g_flat.reshape(bi, nv, no, nv), (0, 2, 1, 3))
-                del g_flat
-                d_i = (
-                    self._eps_act_gpu[i0:i1, None, None, None]
-                    + self._eps_act_gpu[None, :, None, None]
-                    - self._eps_vv_gpu[None, None, :, :]
-                )
-                t_i = g_i / d_i
-                del d_i
-                if self.is_singlet:
-                    g_ti = 2.0 * g_i - mx.swapaxes(g_i, 2, 3)
-                    m_g = mx.swapaxes(g_ti, 1, 2).reshape(bi * nv, self.n_dim)
-                    s_g = gpu_matmul_fp32(m_g, y2_vec)
-                    del g_i, g_ti, m_g
-                    t_ti = 2.0 * t_i - mx.swapaxes(t_i, 2, 3)
-                    m_t = mx.swapaxes(t_ti, 1, 2).reshape(bi * nv, self.n_dim)
-                    s_t = gpu_matmul_fp32(m_t, y1_vec)
-                    del t_i, t_ti, m_t
-                else:
-                    m_g = mx.transpose(g_i, (0, 3, 1, 2)).reshape(bi * nv, self.n_dim)
-                    s_g = gpu_matmul_fp32(m_g, y2_vec)
-                    del g_i, m_g
-                    m_t = mx.transpose(t_i, (0, 3, 1, 2)).reshape(bi * nv, self.n_dim)
-                    s_t = gpu_matmul_fp32(m_t, y1_vec)
-                    del t_i, m_t
-                s_blk = 0.5 * (s_t + s_g)
-                mx.eval(s_blk)
-                sig[i0:i1] += np.asarray(s_blk.reshape(bi, nv), dtype=np.float64)
-                del b_i, s_g, s_t, s_blk
-            del y1_vec, y2_vec
-
-        return sig
+            # Bound the live graph to one slab on each streaming pass.
+            ranges = _block_ranges(self.no, self.bi_slab)
+            first, second = [], []
+            for start, end in ranges:
+                g, t = self._m11_matrices(start, end)
+                y_g = gpu_matmul_fp32(g, x)
+                y_t = gpu_matmul_fp32(t, x)
+                mx.eval(y_g, y_t)
+                first.append(y_g)
+                second.append(y_t)
+                del g, t
+            y1 = mx.concatenate(first, axis=0)
+            y2 = mx.concatenate(second, axis=0)
+            mx.eval(y1, y2)
+            del first, second, x, y_g, y_t
+            for start, end in ranges:
+                g, t = self._m11_matrices(start, end)
+                block = 0.5 * (gpu_matmul_fp32(t, y1) + gpu_matmul_fp32(g, y2))
+                mx.eval(block)
+                sig[start:end] += np.asarray(block.reshape(end - start, self.nv), dtype=np.float64)
+                del g, t, block
+        return np.ascontiguousarray(sig)
 
     def apply_folded_doubles(
         self,
@@ -1741,6 +1766,7 @@ class ClosedShellADC2MetalOps:
     def close(self) -> None:
         """Release resident GPU buffers owned by this instance."""
 
+        self._release_m11()
         self._b_ov_iap_gpu = None
         self._b_ov_2d_gpu = None
         self._eps_act_gpu = None
