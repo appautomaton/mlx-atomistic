@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
+import mlx_atomistic.enhanced_sampling._mbar_helpers as mbar_helpers
 from mlx_atomistic.enhanced_sampling import (
     circular_statistical_inefficiency,
     pmf_2d_from_mbar,
@@ -166,6 +167,90 @@ def test_mbar_objective_gradient_and_hessian_match_finite_difference():
         fd_hess[:, i] = (gp - gm) / (2.0 * eps)
     np.testing.assert_allclose(grad, fd_grad, atol=1e-8)
     np.testing.assert_allclose(hess, fd_hess, atol=1e-8)
+
+
+def _count_mbar_evaluations(monkeypatch) -> dict[str, int]:
+    """Count objective evaluations, Hessian builds and Newton solves."""
+
+    calls = {"gradient": 0, "hessian": 0, "newton": 0}
+
+    def counted(name, original):
+        def call(*args, **kwargs):
+            calls[name] += 1
+            return original(*args, **kwargs)
+
+        return call
+
+    for name, attribute in (
+        ("gradient", "_mbar_objective_and_gradient"),
+        ("hessian", "_mbar_objective_grad_hessian"),
+        ("newton", "_newton_solve"),
+    ):
+        original = getattr(mbar_helpers, attribute)
+        monkeypatch.setattr(mbar_helpers, attribute, counted(name, original))
+    return calls
+
+
+def _shifted_wells(rng, n_states: int, spread: float) -> tuple[np.ndarray, np.ndarray]:
+    counts = rng.integers(20, 60, size=n_states)
+    centers = spread * np.arange(n_states)
+    x = np.concatenate([rng.normal(c, 1.0, size=n) for c, n in zip(centers, counts, strict=True)])
+    return 0.5 * (x[None, :] - centers[:, None]) ** 2, counts
+
+
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_mbar_gradient_only_evaluation_has_the_same_bits(with_reference):
+    rng = np.random.default_rng(12)
+    u_kn, n_k = _shifted_wells(rng, 6, 0.8)
+    u_kn = u_kn + 1e6 * rng.normal(size=u_kn.shape[1])
+    options = {"col_ref": np.min(u_kn, axis=0)} if with_reference else {}
+    f_free = rng.normal(size=5)
+    work = np.empty_like(u_kn)
+    obj, grad, hess = _mbar_objective_grad_hessian(f_free, u_kn, n_k, work=work, **options)
+    for buffer in (None, np.empty_like(u_kn)):
+        only = mbar_helpers._mbar_objective_and_gradient(f_free, u_kn, n_k, work=buffer, **options)
+        assert only[0] == obj
+        np.testing.assert_array_equal(only[1], grad)
+    # The work array keeps the normalized weights that the Hessian is built from.
+    full = (np.diag(work.sum(axis=1)) - work @ work.T) * (1.0 / u_kn.shape[1])
+    np.testing.assert_array_equal(hess, full[1:, 1:])
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        {"max_sc_iter": 40, "max_lbfgs_iter": 0},
+        {"max_sc_iter": 0, "max_lbfgs_iter": 200},
+        {"max_sc_iter": 5, "max_lbfgs_iter": 200},
+        {"max_sc_iter": 0, "max_lbfgs_iter": 0},
+    ],
+    ids=["warmup", "lbfgs", "both", "none"],
+)
+def test_mbar_builds_no_hessian_when_newton_is_off(monkeypatch, stages):
+    u_kn, n_k = _shifted_wells(np.random.default_rng(3), 7, 1.1)
+    calls = _count_mbar_evaluations(monkeypatch)
+    result = solve_mbar(u_kn, n_k, tol=1e-9, max_newton_iter=0, **stages)
+    assert calls["hessian"] == calls["newton"] == 0 and calls["gradient"] >= 1
+    # Covariance and overlap reporting do not depend on the solver Hessian.
+    assert result.covariance.shape == result.overlap_matrix.shape == (7, 7)
+    assert result.overlap_connected
+
+
+def test_mbar_builds_one_hessian_per_newton_step(monkeypatch):
+    u_kn, n_k = _shifted_wells(np.random.default_rng(3), 7, 1.1)
+    calls = _count_mbar_evaluations(monkeypatch)
+    # Far from the solution the line search also evaluates trial points.
+    newton = solve_mbar(u_kn, n_k, tol=1e-12, max_sc_iter=0, max_lbfgs_iter=0)
+    assert newton.converged and calls["hessian"] == calls["newton"] == newton.n_iterations > 1
+    # The first gradient, one inside each Hessian and at least one trial for each step.
+    assert calls["gradient"] >= 1 + 2 * newton.n_iterations
+
+    for key in calls:
+        calls[key] = 0
+    default = solve_mbar(u_kn, n_k)
+    assert default.converged and calls["hessian"] == calls["newton"] <= 3
+    np.testing.assert_allclose(default.free_energies, newton.free_energies, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(default.covariance, newton.covariance, rtol=0, atol=1e-10)
 
 
 def test_mbar_gauge_shift_invariance_and_window_permutation_equivariance():
