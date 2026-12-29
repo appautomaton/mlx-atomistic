@@ -255,3 +255,25 @@ def test_collapsed_angle_is_undefined_even_after_nonexact_lattice_translation(mo
         assert (len(result.triplets) == 1) == expected
         dense = compute_hbonds(xyz, [[0, 1]], [4], cell=[8] * 3, distance_mode=mode)
         assert dense.contacts[0, 0] == expected
+
+
+def test_candidate_cap_refuses_a_whole_layer_before_any_geometry(monkeypatch):
+    original = hbond_paths._active_edges
+    calls = []
+
+    def observe(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(hbond_paths, "_active_edges", observe)
+    xyz = _line(0, 1, 3, 4, 6)
+    for cap, expected in [(1, 0), (3, 1)]:
+        calls.clear()
+        with pytest.raises(HBondSearchLimitError, match="max_candidates"):
+            _query(max_candidates=cap).evaluate(xyz)
+        assert len(calls) == expected
+    for tile in [1, 2, 4096]:
+        monkeypatch.setattr(hbond_paths, "_TILE", tile)
+        result = _query(max_candidates=4).evaluate(xyz)
+        assert result.candidate_count == 4
+        assert result.triplets.tolist() == [[0, 1, 2], [2, 3, 4]]

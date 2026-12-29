@@ -254,3 +254,27 @@ def test_nonfinite_md_sample_preserves_integrator_error_type():
     with pytest.raises(FloatingPointError, match="finite"):
         online(event)
     assert online.summary().observed == 0
+
+
+def test_sequential_observers_reserve_the_largest_workspace_once(monkeypatch):
+    small, large = _query(max_paths=2), _query(max_paths=20)
+    params = dict(
+        n_atoms=5, cell=None, start_step=0, steps=1, sample_interval=1, include_initial=True
+    )
+    size = OnlineHBondPaths(large)._md_sample_workspace(**params)[1]
+    original = _admission.admit
+    grants = []
+
+    def record(*args, **kwargs):
+        grants.append(kwargs["additional_bytes"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", record)
+    for reporters in ([lambda event: None], [OnlineHBondPaths(small), OnlineHBondPaths(large)]):
+        simulate_nve(
+            *_inputs(),
+            force_terms=LennardJonesPotential(epsilon=0),
+            config=SimulationConfig(steps=1),
+            reporters=reporters,
+        )
+    assert len(grants) == 2 and grants[1] - grants[0] == size
