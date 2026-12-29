@@ -114,6 +114,7 @@ def test_phase1_minimize_nose_hoover_nvt_anisotropic_npt_records_finite_state():
         cell=cell,
         force_terms=force_term,
         constraints=constraints,
+        molecule_ids=[0, 0, 0, 1, 1, 1],
         config=SimulationConfig(dt=0.001, steps=4, sample_interval=2, diagnostic_interval=2),
         thermostat=NoseHooverThermostat(temperature=1.0, relaxation_time=0.2),
         barostat=MonteCarloBarostat(

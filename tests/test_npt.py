@@ -23,6 +23,7 @@ from mlx_atomistic.md import (
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig
 from mlx_atomistic.protocols import validate_md_protocol_request
+from mlx_atomistic.simulation import Simulation
 from mlx_atomistic.topology import Topology
 from tests.helpers.metal import metal_device
 
@@ -124,6 +125,7 @@ def test_monte_carlo_npt_path_scales_orthorhombic_volume_with_constraints():
             max_log_volume_scale=0.01,
         ),
         constraints=constraints,
+        molecule_ids=[0, 0],
     )
 
     assert result.final_state.step == 4
@@ -147,6 +149,114 @@ def test_monte_carlo_npt_path_scales_orthorhombic_volume_with_constraints():
         result.final_cell,
     )
     assert float(np.asarray(final_constraint_error)) < 1e-4
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_mc_dimer_uses_the_same_groups_for_strain_and_acceptance(grouped):
+    # A symmetric volume proposal at zero pressure and zero energy isolates the Jacobian.
+    positions = np.array([[1, 2, 3], [2, 2, 3]], dtype=np.float32)
+    result = simulate_npt(
+        positions,
+        np.zeros_like(positions),
+        masses=[1.0, 9.0],
+        cell=Cell.cubic(8.0),
+        force_terms=_ZeroForceTerm(),
+        config=SimulationConfig(steps=1),
+        thermostat=LangevinThermostat(temperature=1.0, friction=0.0, seed=1),
+        barostat=MonteCarloBarostat(
+            pressure=0, temperature=1.0, interval=1, seed=5, max_log_volume_scale=0.1
+        ),
+        constraints=DistanceConstraints([(0, 1)], [1.0]) if grouped else None,
+        molecule_ids=[0, 0] if grouped else None,
+    )
+    count = 1 if grouped else 2
+    assert result.barostat_metadata["molecule_count"] == count
+    (move,) = result.barostat_metadata["proposal_history"]
+    assert move["accepted"] and move["new_volume"] > move["old_volume"]
+    delta = np.array(move["scale_factors"]) - 1.0
+    expected = positions + (positions.mean(axis=0) if grouped else positions) * delta
+    np.testing.assert_allclose(result.final_state.positions, expected, atol=5e-7)
+    assert move["log_acceptance"] == pytest.approx(count * np.log(move["new_volume"] / 512))
+
+
+@pytest.mark.parametrize("ids", [None, [0, 1]])
+def test_mc_refuses_split_constraints_before_rng_or_session_advance(monkeypatch, ids):
+    from mlx_atomistic._session import carry
+
+    positions = np.array([[1, 1, 1], [2, 1, 1]], dtype=np.float32)
+    velocities = np.zeros_like(positions)
+    cell = Cell.cubic(8.0)
+    term = _ZeroForceTerm()
+    constraints = DistanceConstraints([(0, 1)], [1.0])
+    barostat = MonteCarloBarostat(interval=1)
+    kwargs = dict(
+        cell=cell, force_terms=term, constraints=constraints, molecule_ids=ids, barostat=barostat
+    )
+    rng = np.random.default_rng(7)
+    original = rng.bit_generator.state
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("uncovered pair reached random stream setup or integration")
+
+    monkeypatch.setattr(np.random, "default_rng", unexpected)
+    monkeypatch.setattr(md_module, "_local_prng_key", unexpected)
+    monkeypatch.setattr(carry, "_local_prng_key", unexpected)
+    monkeypatch.setattr(carry.NPTHotCarry, "advance", unexpected)
+    message = "molecule_ids covering all constrained bonds"
+    with pytest.raises(ValueError, match=message):
+        simulate_npt(positions, velocities, config=SimulationConfig(steps=0), **kwargs)
+    with pytest.raises(ValueError, match=message):
+        Simulation(positions, velocities, **kwargs)
+    state = SimulationState(mx.array(positions), mx.array(velocities), mx.ones(2), mx.zeros((2, 3)))
+    unchecked = md_module._prepare_barostat_topology(
+        ids, particle_count=2, dtype=mx.float32, constraints=None
+    )
+    for topology in (None, unchecked):
+        with pytest.raises(ValueError, match=message):
+            _attempt_barostat_move(
+                state, (term,), cell, barostat=barostat, rng=rng, volume_step=2.0,
+                constraints=constraints, boltzmann_constant=1.0, molecule_ids=ids,
+                barostat_topology=topology,
+            )
+        assert rng.bit_generator.state == original
+
+
+def test_mc_constrained_session_replays_covered_checkpoint_and_rejects_legacy_split(monkeypatch):
+    from dataclasses import replace
+
+    from mlx_atomistic._session import carry
+
+    positions = np.array([[1, 1, 1], [2, 1, 1]], dtype=np.float32)
+    terms = (_ZeroForceTerm(),)
+    constraints = DistanceConstraints([(0, 1)], [1.0])
+    sim = Simulation(
+        positions, np.zeros_like(positions), cell=Cell.cubic(8.0),
+        force_terms=terms, constraints=constraints, molecule_ids=[0, 0],
+        thermostat=LangevinThermostat(seed=2),
+        barostat=MonteCarloBarostat(pressure=0, interval=2, seed=5),
+    )
+    sim.run(1)
+    saved = sim.checkpoint()
+    restored = Simulation.from_checkpoint(saved, force_terms=terms, constraints=constraints)
+    sim.run(1)
+    restored.run(1)
+    actual, expected = restored.checkpoint(), sim.checkpoint()
+    np.testing.assert_array_equal(actual.positions, expected.positions)
+    np.testing.assert_array_equal(actual.velocities, expected.velocities)
+    np.testing.assert_array_equal(actual.prng_key, expected.prng_key)
+    np.testing.assert_array_equal(actual.cell, expected.cell)
+    assert actual.barostat["rng_state"] == expected.barostat["rng_state"]
+    assert actual.barostat["molecule_count"] == actual.barostat["attempts"] == 1
+
+    # A checksum-valid older boundary may have counted the constrained atoms separately.
+    legacy = replace(
+        saved, molecule_ids=np.array([0, 1], dtype=np.int32),
+        barostat={**saved.barostat, "molecule_count": 2}, metadata=dict(saved.metadata),
+    )
+    legacy.metadata["session_boundary_sha256"] = carry._session_boundary_identity(legacy)
+    monkeypatch.setattr(carry, "_restore_thermostat_and_prng", lambda *a, **kw: pytest.fail())
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        Simulation.from_checkpoint(legacy, force_terms=terms, constraints=constraints)
 
 
 def test_monte_carlo_npt_accepts_isotropic_orthorhombic_box_update(tmp_path):
@@ -1851,20 +1961,20 @@ def test_simulate_npt_avoids_clear_cache_hoists_topology_and_reuses_pipeline(mon
         prepare_calls += 1
         return orig_prepare(*args, **kwargs)
 
-    projection_check_calls = 0
-    orig_proj_check = md_module._barostat_constraint_projection_required
+    coverage_check_calls = 0
+    orig_coverage_check = md_module._require_barostat_constraint_coverage
 
-    def spy_proj_check(*args, **kwargs):
-        nonlocal projection_check_calls
-        projection_check_calls += 1
-        return orig_proj_check(*args, **kwargs)
+    def spy_coverage_check(*args, **kwargs):
+        nonlocal coverage_check_calls
+        coverage_check_calls += 1
+        return orig_coverage_check(*args, **kwargs)
 
     monkeypatch.setattr(mx, "clear_cache", spy_clear_cache)
     monkeypatch.setattr(_PreparedForcePipeline, "prepare", spy_prepare)
     monkeypatch.setattr(
         md_module,
-        "_barostat_constraint_projection_required",
-        spy_proj_check,
+        "_require_barostat_constraint_coverage",
+        spy_coverage_check,
     )
 
     result = simulate_npt(
@@ -1898,7 +2008,7 @@ def test_simulate_npt_avoids_clear_cache_hoists_topology_and_reuses_pipeline(mon
     assert result.barostat_attempts == 4
     assert clear_cache_calls == 0
     assert prepare_calls == 1
-    assert projection_check_calls == 1
+    assert coverage_check_calls == 1
     assert result.final_cell._from_1d is True
 
 

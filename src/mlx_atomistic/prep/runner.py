@@ -67,6 +67,7 @@ from mlx_atomistic.md import (
     _prng_key_from_words,
     _prng_key_to_words,
     _reject_unbudgeted_sample_reporters,
+    _require_barostat_constraint_coverage,
     _require_finite_boundary,
     _resolve_pressure_diagnostics,
     _simulate_npt,
@@ -1722,6 +1723,10 @@ def run_mlx(
             "direct NPT requires zero preparation steps. Use run_staged_protocol or --staged "
             "for minimization or equilibration"
         )
+    if use_npt:
+        _require_barostat_constraint_coverage(
+            prepared_system.constraints, prepared_system.molecule_ids
+        )
     selected_barostat_mode = str(protocol_report.metadata["barostat_mode"])
     if (
         barostat_mode is not None
@@ -2573,6 +2578,10 @@ def simulation_from_prepared(
         artifact = _artifact_from_prepared_system(
             prepared_system,
             require_production=require_production,
+        )
+    if use_npt:
+        _require_barostat_constraint_coverage(
+            prepared_system.constraints, prepared_system.molecule_ids
         )
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,

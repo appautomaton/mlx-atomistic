@@ -943,7 +943,7 @@ def test_periodic_pressure_rejects_uncovered_constraints_before_projection(integ
 
 @pytest.mark.parametrize(
     ("npt", "labels", "measured"),
-    [(False, [0, 0], False), (True, [0, 1], False), (True, [0, 0], True)]
+    [(False, [0, 0], False), (False, [0, 1], False), (True, [0, 0], True)]
 )
 def test_prepared_constrained_pressure_uses_only_effective_groups(
     monkeypatch, npt, labels, measured

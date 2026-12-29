@@ -601,9 +601,12 @@ An isotropic proposal scales all lengths together. An anisotropic proposal
 changes one enabled axis. A membrane proposal varies the area of the plane
 and the length along its normal independently under scalar pressure.
 With `molecule_ids`, a box change translates each molecule by the movement
-of its geometric center. Omitting these IDs in a direct `simulate_npt()`
-call treats every atom as its own molecule, which also changes the
-acceptance probability.
+of its geometric center. Both NPT barostats require the two atoms of every
+constrained pair to share a molecule ID, even with pressure diagnostics off.
+For a constrained dimer, pass `molecule_ids=[0, 0]`. A Monte Carlo move then
+scales one center and counts one molecule in the acceptance probability.
+Projecting a stretched bond after scaling two atoms would give the wrong
+volume factor. Unconstrained runs can omit IDs to scale each atom separately.
 
 The decision depends on a potential energy change at the scale of `kT`, about
 2.5 kJ/mol at 300 K. In PME the direct-space and exclusion subtotals reach
