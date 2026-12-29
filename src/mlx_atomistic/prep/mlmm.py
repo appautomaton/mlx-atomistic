@@ -695,7 +695,199 @@ def _require_unrepartitioned_active_masses(
         raise SoluteStripError("active region hydrogen masses were repartitioned")
 
 
-def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
+_COVALENT_BOND_TOLERANCE_A = 0.3
+_MIN_XH_EQUILIBRIUM_LENGTH_A = 0.5
+_XH_DUPLICATE_LENGTH_ATOL_A = 1.0e-3
+
+
+def _strict_covalent_edges(
+    prepared: PreparedSystem,
+    *,
+    symbols: Sequence[str],
+    to_angstrom: float,
+) -> np.ndarray:
+    """Recover covalent edges in bounded NumPy buffers with strict X-H checks."""
+    from mlx_atomistic.prep.builder._chemistry import COVALENT_RADII
+
+    n_atoms = prepared.atom_count
+    sym_list = list(symbols)
+    is_h = np.asarray([sym == "H" for sym in sym_list], dtype=bool)
+    radii = np.asarray([COVALENT_RADII.get(sym, np.nan) for sym in sym_list], dtype=np.float64)
+    r_h = COVALENT_RADII["H"]
+    hh_limit = 2.0 * r_h + _COVALENT_BOND_TOLERANCE_A
+
+    bonds_arr = np.asarray(prepared.bonds, dtype=np.int64).reshape((-1, 2))
+    constraints_arr = np.asarray(prepared.constraints, dtype=np.int64).reshape((-1, 2))
+    angles_arr = np.asarray(prepared.angles, dtype=np.int64).reshape((-1, 3))
+    if bonds_arr.size and np.any(bonds_arr[:, 0] == bonds_arr[:, 1]):
+        raise ValueError("bonds cannot contain self-edges")
+    if constraints_arr.size and np.any(constraints_arr[:, 0] == constraints_arr[:, 1]):
+        raise ValueError("constraints cannot contain self-edges")
+
+    bond_lengths_a = np.asarray(prepared.bond_length, dtype=np.float64) * to_angstrom
+    constraint_lengths_a = np.asarray(prepared.constraint_distance, dtype=np.float64) * to_angstrom
+    if bond_lengths_a.size and not np.all(np.isfinite(bond_lengths_a)):
+        raise ValueError("bond_length values must be finite")
+    if constraint_lengths_a.size and not np.all(np.isfinite(constraint_lengths_a)):
+        raise ValueError("constraint_distance values must be finite")
+
+    if angles_arr.size:
+        leg_u = np.concatenate(
+            [
+                np.minimum(angles_arr[:, 0], angles_arr[:, 1]),
+                np.minimum(angles_arr[:, 1], angles_arr[:, 2]),
+            ]
+        )
+        leg_v = np.concatenate(
+            [
+                np.maximum(angles_arr[:, 0], angles_arr[:, 1]),
+                np.maximum(angles_arr[:, 1], angles_arr[:, 2]),
+            ]
+        )
+        leg_keys = np.unique(leg_u * n_atoms + leg_v)
+        end_u = np.minimum(angles_arr[:, 0], angles_arr[:, 2])
+        end_v = np.maximum(angles_arr[:, 0], angles_arr[:, 2])
+        end_keys = np.unique(end_u * n_atoms + end_v)
+        only_end_keys = np.setdiff1d(end_keys, leg_keys, assume_unique=True)
+    else:
+        leg_keys = np.empty((0,), dtype=np.int64)
+        only_end_keys = np.empty((0,), dtype=np.int64)
+
+    kept_heavy_keys: list[np.ndarray] = []
+    kept_xh_keys: list[np.ndarray] = []
+    kept_xh_lengths: list[np.ndarray] = []
+
+    def _check_and_collect(
+        pairs: np.ndarray,
+        lengths_a: np.ndarray,
+        *,
+        is_constraint: bool,
+        table_name: str,
+    ) -> None:
+        if pairs.size == 0:
+            return
+        u = np.minimum(pairs[:, 0], pairs[:, 1])
+        v = np.maximum(pairs[:, 0], pairs[:, 1])
+        keys = u * n_atoms + v
+        hh_mask = is_h[u] & is_h[v]
+        if np.any(hh_mask):
+            hh_len = lengths_a[hh_mask]
+            if np.any(hh_len <= 0.0):
+                msg = f"{table_name} contains non-positive H-H equilibrium lengths"
+                raise ValueError(msg)
+            if np.any(hh_len <= hh_limit):
+                msg = (
+                    f"{table_name} contains short covalent H-H lengths (<= {hh_limit:.2f} A), "
+                    "which conflict with heavy-atom hydrogen parenting"
+                )
+                raise ValueError(msg)
+
+        xh_mask = is_h[u] ^ is_h[v]
+        if np.any(xh_mask):
+            xh_u = u[xh_mask]
+            xh_v = v[xh_mask]
+            xh_len = lengths_a[xh_mask]
+            if np.any(xh_len <= 0.0):
+                msg = f"{table_name} contains non-positive X-H equilibrium lengths"
+                raise ValueError(msg)
+            if np.any(xh_len < _MIN_XH_EQUILIBRIUM_LENGTH_A):
+                bad = float(np.min(xh_len))
+                msg = (
+                    f"{table_name} contains X-H equilibrium length {bad:.4g} A below "
+                    f"{_MIN_XH_EQUILIBRIUM_LENGTH_A:.2f} A, check coordinate and length units"
+                )
+                raise ValueError(msg)
+            heavy_idx = np.where(is_h[xh_u], xh_v, xh_u)
+            heavy_radii = radii[heavy_idx]
+            if np.any(np.isnan(heavy_radii)):
+                bad_atom = int(heavy_idx[np.flatnonzero(np.isnan(heavy_radii))[0]])
+                msg = (
+                    f"no covalent radius available to validate X-H bond for element "
+                    f"{sym_list[bad_atom]!r} at atom {bad_atom}"
+                )
+                raise ValueError(msg)
+            xh_limit = heavy_radii + r_h + _COVALENT_BOND_TOLERANCE_A
+            xh_keys = keys[xh_mask]
+            keep_xh = xh_len <= xh_limit
+            if is_constraint and only_end_keys.size:
+                keep_xh = keep_xh & ~np.isin(xh_keys, only_end_keys)
+            if np.any(keep_xh):
+                kept_xh_keys.append(xh_keys[keep_xh])
+                kept_xh_lengths.append(xh_len[keep_xh])
+
+        heavy_mask = ~(hh_mask | xh_mask)
+        if np.any(heavy_mask):
+            hu = u[heavy_mask]
+            hv = v[heavy_mask]
+            hlen = lengths_a[heavy_mask]
+            hkeys = keys[heavy_mask]
+            hlimit = radii[hu] + radii[hv] + _COVALENT_BOND_TOLERANCE_A
+            has_limit = ~np.isnan(hlimit)
+            if not is_constraint:
+                in_only_ends = (
+                    np.isin(hkeys, only_end_keys)
+                    if only_end_keys.size
+                    else np.zeros(hkeys.shape, dtype=bool)
+                )
+                drop = in_only_ends & has_limit & (hlen > hlimit)
+                kept_heavy_keys.append(hkeys[~drop])
+            elif leg_keys.size:
+                in_legs = np.isin(hkeys, leg_keys)
+                not_only_end = (
+                    ~np.isin(hkeys, only_end_keys)
+                    if only_end_keys.size
+                    else np.ones(hkeys.shape, dtype=bool)
+                )
+                keep_h = in_legs & not_only_end & has_limit & (hlen > 0.0) & (hlen <= hlimit)
+                if np.any(keep_h):
+                    kept_heavy_keys.append(hkeys[keep_h])
+
+    _check_and_collect(bonds_arr, bond_lengths_a, is_constraint=False, table_name="bonds")
+    _check_and_collect(
+        constraints_arr,
+        constraint_lengths_a,
+        is_constraint=True,
+        table_name="constraints",
+    )
+
+    all_parts: list[np.ndarray] = []
+    if kept_xh_keys:
+        merged_xh_keys = np.concatenate(kept_xh_keys)
+        merged_xh_len = np.concatenate(kept_xh_lengths)
+        order = np.argsort(merged_xh_keys)
+        sorted_keys = merged_xh_keys[order]
+        sorted_len = merged_xh_len[order]
+        same_prev = sorted_keys[1:] == sorted_keys[:-1]
+        if np.any(same_prev):
+            diff = np.abs(sorted_len[1:] - sorted_len[:-1])
+            bad_dup = np.flatnonzero(same_prev & (diff > _XH_DUPLICATE_LENGTH_ATOL_A))
+            if bad_dup.size:
+                dup_key = int(sorted_keys[bad_dup[0]])
+                a_idx, b_idx = divmod(dup_key, n_atoms)
+                msg = (
+                    f"conflicting X-H equilibrium lengths for atom pair ({a_idx}, {b_idx}): "
+                    f"{sorted_len[bad_dup[0]]:.4g} A vs {sorted_len[bad_dup[0] + 1]:.4g} A"
+                )
+                raise ValueError(msg)
+        all_parts.append(sorted_keys)
+    if kept_heavy_keys:
+        all_parts.extend(kept_heavy_keys)
+
+    if not all_parts:
+        return np.empty((0, 2), dtype=np.int64)
+    unique_keys = np.unique(np.concatenate(all_parts))
+    out_u = unique_keys // n_atoms
+    out_v = unique_keys % n_atoms
+    return np.stack([out_u, out_v], axis=1).astype(np.int64, copy=False)
+
+
+def _covalent_edges(
+    prepared: PreparedSystem,
+    *,
+    strict_xh: bool = False,
+    symbols: Sequence[str] | None = None,
+    to_angstrom: float | None = None,
+) -> np.ndarray:
     """Recover bond connectivity separately from the force and constraint rows.
 
     Some imports put Urey-Bradley springs in the bond force and store X-H
@@ -703,22 +895,40 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
     distances, to distinguish ambiguous rows. A real small-ring bond can
     be the end pair of an angle, so retain short bonds and known angle legs.
     """
+    if strict_xh:
+        resolved_symbols = prepared.symbols.tolist() if symbols is None else symbols
+        if to_angstrom is None:
+            units = prepared.metadata.units
+            length_unit = units.get("coordinates") or units.get("length") or "angstrom"
+            scale = 10.0 if length_unit in {"nanometer", "nm"} else 1.0
+        else:
+            scale = float(to_angstrom)
+        return _strict_covalent_edges(
+            prepared,
+            symbols=resolved_symbols,
+            to_angstrom=scale,
+        )
+
     from mlx_atomistic.prep.builder._chemistry import COVALENT_RADII
 
-    symbols = prepared.symbols.tolist()
+    raw_symbols = prepared.symbols.tolist() if symbols is None else list(symbols)
     units = prepared.metadata.units
     length_unit = units.get("coordinates") or units.get("length") or "angstrom"
-    to_angstrom = 10.0 if length_unit in {"nanometer", "nm"} else 1.0
+    scale = (
+        (10.0 if length_unit in {"nanometer", "nm"} else 1.0)
+        if to_angstrom is None
+        else float(to_angstrom)
+    )
 
     def pair(i: int, j: int) -> tuple[int, int]:
         return (i, j) if i < j else (j, i)
 
     def bond_length_limit(i: int, j: int) -> float | None:
-        r1 = COVALENT_RADII.get(symbols[i])
-        r2 = COVALENT_RADII.get(symbols[j])
+        r1 = COVALENT_RADII.get(raw_symbols[i])
+        r2 = COVALENT_RADII.get(raw_symbols[j])
         if r1 is None or r2 is None:
             return None
-        return r1 + r2 + 0.3
+        return r1 + r2 + _COVALENT_BOND_TOLERANCE_A
 
     legs = set()
     ends = set()
@@ -731,7 +941,7 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
         edge = pair(i, j)
         if edge in only_ends:
             limit = bond_length_limit(i, j)
-            if limit is not None and float(length) * to_angstrom > limit:
+            if limit is not None and float(length) * scale > limit:
                 continue
         edges[edge] = None
 
@@ -743,11 +953,11 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
             continue
         # Distance constraints need not be chemical bonds. Use angle legs
         # for constrained heavy pairs and short X-H lengths for rigid waters.
-        xh = (symbols[i] == "H") != (symbols[j] == "H")
-        if not xh and (edge not in legs or symbols[i] == "H"):
+        xh = (raw_symbols[i] == "H") != (raw_symbols[j] == "H")
+        if not xh and (edge not in legs or raw_symbols[i] == "H"):
             continue
         limit = bond_length_limit(i, j)
-        if limit is not None and 0.0 < float(length) * to_angstrom <= limit:
+        if limit is not None and 0.0 < float(length) * scale <= limit:
             edges[edge] = None
     return np.asarray(list(edges), dtype=np.int64).reshape((-1, 2))
 
