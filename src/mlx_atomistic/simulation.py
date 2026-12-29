@@ -188,8 +188,9 @@ class Simulation:
         barostat: Optional `MonteCarloBarostat` or `CRescaleBarostat`. When
             provided, the session runs in the NPT ensemble with an `NPTHotCarry`.
             Defaults to ``None`` (NVT ensemble).
-        molecule_ids: Optional contiguous per-atom molecule identifiers used for
-            NPT barostat scaling. Defaults to ``None``.
+        molecule_ids: Contiguous per-atom molecule identifiers for NPT scaling.
+            Required for constrained NPT, with both atoms of each constrained
+            pair in one molecule. Defaults to ``None`` for independent atoms.
         barostat_state: Optional serialized persistent barostat state used to
             initialize an NPT session. Defaults to ``None``.
         constraints: Optional distance constraints. Defaults to ``None``.

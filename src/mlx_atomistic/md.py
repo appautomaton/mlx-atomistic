@@ -2302,12 +2302,12 @@ def _require_finite_boundary(finite: mx.array, state: SimulationState) -> None:
 
 @dataclass(frozen=True)
 class _PreparedBarostatTopology:
-    """Immutable molecule-index metadata hoisted once per NPT run."""
+    """Molecular groups validated against the constraints once per NPT run."""
 
     molecule_labels: np.ndarray
     molecule_count: int
     reduction: _MoleculeReduction | None
-    constraint_projection_required: bool
+    constraints: DistanceConstraints | None
 
 
 def _resolve_pressure_diagnostics(
@@ -2340,25 +2340,17 @@ def _resolve_pressure_diagnostics(
                         "all parents of each virtual site"
                     )
                 return False, "disabled_virtual_sites_without_molecular_pressure"
-    if constraints is not None and constraints.pairs.shape[0]:
-        # Intramolecular constraints cancel only in the molecular tensor.
-        # Reuse the NPT coverage check when the barostat has already run it.
-        uncovered = (
-            topology.constraint_projection_required
-            if topology is not None
-            else molecule_ids is None or _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=len(molecule_ids),
+    # A prepared NPT topology already guarantees intramolecular constraints.
+    if (
+        constraints is not None
+        and (topology is None or topology.constraints is not constraints)
+        and _constraints_cross_molecules(constraints.pairs, molecule_ids)
+    ):
+        if requested:
+            raise ValueError(
+                "periodic pressure diagnostics require molecule_ids covering all constrained bonds"
             )
-        )
-        if uncovered:
-            if requested:
-                raise ValueError(
-                    "periodic pressure diagnostics require molecule_ids covering "
-                    "all constrained bonds"
-                )
-            return False, "disabled_constraints_without_molecular_pressure"
+        return False, "disabled_constraints_without_molecular_pressure"
     return True, None
 
 
@@ -2396,6 +2388,28 @@ class _NPTHotSegmentCarry:
     boundary_finite: mx.array | None = None
 
 
+def _constraints_cross_molecules(pairs: object, molecule_ids: object | None) -> bool:
+    indices = np.asarray(pairs, dtype=np.int32).reshape((-1, 2))
+    if not indices.size:
+        return False
+    if molecule_ids is None:
+        return True
+    labels = np.asarray(molecule_ids)
+    if labels.ndim != 1 or np.any(indices < 0) or np.any(indices >= labels.size):
+        return True
+    return bool(np.any(labels[indices[:, 0]] != labels[indices[:, 1]]))
+
+
+def _require_barostat_constraint_coverage(pairs: object, molecule_ids: object | None) -> None:
+    """Require one translation per constrained group before any NPT preparation."""
+
+    if _constraints_cross_molecules(pairs, molecule_ids):
+        raise ValueError(
+            "NPT requires molecule_ids covering all constrained bonds. "
+            "Assign both atoms of each constrained pair to the same molecule."
+        )
+
+
 def _prepare_barostat_topology(
     molecule_ids: object | None,
     *,
@@ -2409,22 +2423,17 @@ def _prepare_barostat_topology(
         molecule_ids,
         particle_count=particle_count,
     )
+    if constraints is not None:
+        _require_barostat_constraint_coverage(
+            constraints.pairs, None if molecule_ids is None else labels
+        )
     molecule_count = int(np.max(labels)) + 1 if labels.size else 0
     is_monatomic = bool(np.array_equal(labels, np.arange(particle_count, dtype=np.int32)))
-    projection_required = (
-        False
-        if constraints is None
-        else _barostat_constraint_projection_required(
-            constraints,
-            molecule_ids=labels,
-            particle_count=particle_count,
-        )
-    )
     return _PreparedBarostatTopology(
         molecule_labels=labels,
         molecule_count=molecule_count,
         reduction=None if is_monatomic else _MoleculeReduction.from_ids(labels, dtype=dtype),
-        constraint_projection_required=projection_required,
+        constraints=constraints,
     )
 
 
@@ -5773,8 +5782,9 @@ def simulate_npt(
             Defaults to ``None``, which evaluates forces at the initial frame.
         constraints: Optional distance constraints applied each step.
             Defaults to ``None``.
-        molecule_ids: Optional contiguous per-particle molecule identifiers.
-            When omitted, each particle is treated as a separate molecule.
+        molecule_ids: Contiguous per-particle molecule identifiers. Both atoms
+            of every constrained pair must belong to the same molecule. With
+            no constraints, omitting IDs treats each particle as a molecule.
             A molecule that the initial positions split across the cell is
             rejoined along its bonds and constraints before the first step.
         reporters: Optional runtime reporter(s). Defaults to ``None``.
@@ -5785,9 +5795,8 @@ def simulate_npt(
 
     Raises:
         ValueError: If ``cell`` is ``None``, a force term rejects NPT, or
-            `CRescaleBarostat` is paired with a force term lacking analytic
-            virial support, active virtual sites, or constraints not covered by
-            ``molecule_ids``.
+            ``molecule_ids`` do not cover all constrained pairs. `CRescaleBarostat`
+            also rejects active virtual sites and terms lacking analytic virial support.
     """
 
     return _simulate_npt(
@@ -5892,14 +5901,6 @@ def _simulate_npt(
             constraints=constraints,
             topology=barostat_topology,
         )
-    if isinstance(barostat, CRescaleBarostat) and barostat_topology.constraint_projection_required:
-        msg = (
-            "CRescaleBarostat requires molecule_ids covering all constrained bonds "
-            "so intramolecular constraint virials cancel identically in the molecular "
-            "pressure tensor. Pass molecule_ids covering every constrained bond or "
-            "use MonteCarloBarostat."
-        )
-        raise ValueError(msg)
     if config.pressure_diagnostics:
         _resolve_pressure_diagnostics(
             True, cell=cell, constraints=constraints, virtual_sites=config.virtual_sites,
@@ -7237,6 +7238,17 @@ def _attempt_barostat_move(
     bool,
     BarostatProposal,
 ]:
+    # The Jacobian counts exactly the groups whose centers are scaled. A
+    # subsequent bond projection would change that map. Check before drawing.
+    if barostat_topology is None:
+        barostat_topology = _prepare_barostat_topology(
+            molecule_ids,
+            particle_count=state.positions.shape[0],
+            dtype=state.positions.dtype,
+            constraints=constraints,
+        )
+    elif constraints is not None and barostat_topology.constraints is not constraints:
+        _require_barostat_constraint_coverage(constraints.pairs, barostat_topology.molecule_labels)
     proposal = _barostat_proposal(
         barostat,
         rng,
@@ -7266,45 +7278,17 @@ def _attempt_barostat_move(
             log_uniform_draw=None,
         )
         return state, cell, current_force_terms, False, proposal
-    if barostat_topology is not None:
-        proposed_positions = _strained_positions_from_topology(
-            state.positions,
-            source_cell=cell,
-            target_cell=proposed_cell,
-            masses=state.masses,
-            topology=barostat_topology,
-        )
-    else:
-        proposed_positions = molecularly_strained_positions(
-            state.positions,
-            source_cell=cell,
-            target_cell=proposed_cell,
-            masses=state.masses,
-            molecule_ids=molecule_ids,
-        )
+    proposed_positions = _strained_positions_from_topology(
+        state.positions,
+        source_cell=cell,
+        target_cell=proposed_cell,
+        masses=state.masses,
+        topology=barostat_topology,
+    )
     proposed_velocities = state.velocities
     constraint_error = _zero_constraint_error(proposed_positions)
     if constraints is not None:
-        projection_required = (
-            barostat_topology.constraint_projection_required
-            if barostat_topology is not None
-            else _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=state.positions.shape[0],
-            )
-        )
-        if projection_required:
-            proposed_positions, constraint_error = constraints.apply_positions(
-                proposed_positions,
-                state.masses,
-                proposed_cell,
-            )
-        else:
-            constraint_error = constraints.max_error(
-                proposed_positions,
-                proposed_cell,
-            )
+        constraint_error = constraints.max_error(proposed_positions, proposed_cell)
 
     proposed_eval_positions = _neighbor_evaluation_positions(
         proposed_positions,
@@ -7364,25 +7348,13 @@ def _attempt_barostat_move(
     old_volume = _cell_volume_float64(cell)
     new_volume = _cell_volume_float64(proposed_cell)
     beta = 1.0 / (boltzmann_constant * barostat.temperature)
-    molecule_count = (
-        barostat_topology.molecule_count
-        if barostat_topology is not None
-        else int(
-            np.unique(
-                normalize_molecule_ids(
-                    molecule_ids,
-                    particle_count=state.positions.shape[0],
-                )
-            ).size
-        )
-    )
     delta_energy = float(np.asarray(new_energy - old_energy))
     log_acceptance = _barostat_log_acceptance_probability(
         delta_energy=delta_energy,
         pressure=barostat.pressure,
         old_volume=old_volume,
         new_volume=new_volume,
-        molecule_count=molecule_count,
+        molecule_count=barostat_topology.molecule_count,
         beta=beta,
         log_reverse_over_forward=proposal.log_reverse_over_forward,
     )
@@ -7433,22 +7405,6 @@ def _barostat_log_acceptance_probability(
         - molecule_count / beta * log1p((new_volume - old_volume) / old_volume)
     )
     return -beta * acceptance_work + log_reverse_over_forward
-
-
-def _barostat_constraint_projection_required(
-    constraints: DistanceConstraints,
-    *,
-    molecule_ids: object | None,
-    particle_count: int,
-) -> bool:
-    pairs = np.asarray(constraints.pairs, dtype=np.int32).reshape((-1, 2))
-    if pairs.shape[0] == 0:
-        return False
-    labels = normalize_molecule_ids(
-        molecule_ids,
-        particle_count=particle_count,
-    )
-    return bool(np.any(labels[pairs[:, 0]] != labels[pairs[:, 1]]))
 
 
 def _auto_bind_pme_force_terms(
@@ -7765,6 +7721,13 @@ def _apply_crescale_barostat_step(
 ]:
     """Apply one stochastic cell-rescaling (Bernetti-Bussi C-rescale) update."""
 
+    if constraints is not None and (
+        barostat_topology is None or barostat_topology.constraints is not constraints
+    ):
+        _require_barostat_constraint_coverage(
+            constraints.pairs,
+            molecule_ids if barostat_topology is None else barostat_topology.molecule_labels,
+        )
     current_force_terms = _cell_bound_force_terms(
         force_terms,
         cell,
@@ -7857,29 +7820,7 @@ def _apply_crescale_barostat_step(
     )
     constraint_error = _zero_constraint_error(new_positions)
     if constraints is not None:
-        projection_required = (
-            barostat_topology.constraint_projection_required
-            if barostat_topology is not None
-            else _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=state.positions.shape[0],
-            )
-        )
-        if projection_required:
-            new_positions, constraint_error = constraints.apply_positions(
-                new_positions,
-                state.masses,
-                new_cell,
-            )
-            new_velocities = constraints.apply_velocities(
-                new_positions,
-                new_velocities,
-                state.masses,
-                new_cell,
-            )
-        else:
-            constraint_error = constraints.max_error(new_positions, new_cell)
+        constraint_error = constraints.max_error(new_positions, new_cell)
 
     new_eval_positions = _neighbor_evaluation_positions(
         new_positions,
