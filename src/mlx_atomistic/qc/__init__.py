@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.ccsd import (
         RICCSDConfig,
         RICCSDResult,
+        RICCSDTriplesAdmissionError,
         compute_riccsd_triples,
         run_riccsd,
     )
@@ -561,6 +562,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RHFStabilityChannel": ("mlx_atomistic.qc.stability", "RHFStabilityChannel"),
     "RICCSDConfig": ("mlx_atomistic.qc.ccsd", "RICCSDConfig"),
     "RICCSDResult": ("mlx_atomistic.qc.ccsd", "RICCSDResult"),
+    "RICCSDTriplesAdmissionError": ("mlx_atomistic.qc.ccsd", "RICCSDTriplesAdmissionError"),
     "RICISGradientResult": ("mlx_atomistic.qc.excited_grad", "RICISGradientResult"),
     "RIIntegrals": ("mlx_atomistic.qc.integrals", "RIIntegrals"),
     "RIMP2Config": ("mlx_atomistic.qc.mp2", "RIMP2Config"),
@@ -1109,6 +1111,7 @@ __all__ = [
     "RHFStabilityChannel",
     "RICCSDConfig",
     "RICCSDResult",
+    "RICCSDTriplesAdmissionError",
     "RICISGradientResult",
     "RIIntegrals",
     "RIMP2Config",

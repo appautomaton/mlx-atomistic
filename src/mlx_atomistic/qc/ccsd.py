@@ -27,6 +27,7 @@ from mlx_atomistic.qc.rhf import RHFResult
 __all__ = [
     "RICCSDConfig",
     "RICCSDResult",
+    "RICCSDTriplesAdmissionError",
     "compute_riccsd_triples",
     "run_riccsd",
 ]
@@ -278,6 +279,18 @@ class RICCSDResult:
             and np.array_equal(self.t1, other.t1)
             and np.array_equal(self.t2, other.t2)
         )
+
+
+class RICCSDTriplesAdmissionError(MemoryError):
+    """A resource check stopped triples after CCSD had converged.
+
+    Attributes:
+        ccsd_result: Completed CCSD result with no triples correction. Pass
+            it to `compute_riccsd_triples` with the same reference and factors
+            when resources permit.
+    """
+
+    ccsd_result: RICCSDResult
 
 
 class _VectorDIIS:
@@ -1030,6 +1043,10 @@ def run_riccsd(
         T1 diagnostic, and optional perturbative triples correction.
 
     Raises:
+        RICCSDTriplesAdmissionError: If the resource check at the start
+            of triples refuses to continue. The exception's ``ccsd_result``
+            preserves the converged amplitudes.
+        MemoryError: If the initial workspace estimate exceeds the budget.
         ValueError: If RHF is unconverged or does not match ``integrals`` or
             ``system``, orbital counts or matrices are invalid, frozen-core settings
             are inconsistent, HOMO-LUMO gaps are non-positive, or amplitudes diverge
@@ -1255,22 +1272,23 @@ def run_riccsd(
     e_corr = e_curr
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
+    stopped: MemoryError | None = None
     if cfg.include_triples and converged:
         del denom_1, denom_2, ovov_spin, r1, r2, diis, u_o, u_v
-        triples_energy = compute_triples_from_mo(
-            t1,
-            t2,
-            b_oo,
-            b_ov,
-            b_vv,
-            f_oo,
-            f_vv,
-            f_ov,
-            ovov=ovov,
-        )
+        if n_occ_active > 1 and n_virt > 1:
+            # The workspace is paid. Pressure can still change during CCSD.
+            try:
+                _admission.admit(additional_bytes=0, refresh=True)
+            except MemoryError as exc:
+                stopped = exc
+        if stopped is None:
+            triples_energy = compute_triples_from_mo(
+                t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov, ovov=ovov
+            )
+        del b_oo, b_ov, b_vv, ovov
 
     total_energy = rhf_energy + e_corr + (0.0 if triples_energy is None else triples_energy)
-    return RICCSDResult(
+    result = RICCSDResult(
         converged=converged,
         iterations=iterations,
         rhf_energy=rhf_energy,
@@ -1286,6 +1304,12 @@ def run_riccsd(
         n_occ_active=n_occ_active,
         n_virt=n_virt,
     )
+    if stopped is not None:
+        del t1, t2
+        error = RICCSDTriplesAdmissionError(f"CCSD converged, triples stopped. {stopped}")
+        error.ccsd_result = result
+        raise error from stopped
+    return result
 
 
 def compute_riccsd_triples(

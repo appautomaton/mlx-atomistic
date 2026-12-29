@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic import _admission
-from mlx_atomistic.qc import _ccsd_triples, ccsd
+from mlx_atomistic.qc import RICCSDTriplesAdmissionError, _ccsd_triples, ccsd
 from mlx_atomistic.qc.rhf import RHFResult
 
 
@@ -142,7 +142,37 @@ def test_smaller_triples_workspace_reuses_the_iteration_peak(reference, monkeypa
     result = ccsd.run_riccsd(rhf, b_tensor=factors, config=replace(config, include_triples=True))
     assert result.converged and result.triples_energy == 0
     assert result.correlation_energy == reference_result.correlation_energy
-    assert len(requests) == 2 and requests[0] == requests[1]
+    assert requests == [requests[0], requests[0], 0]
+
+
+def test_pressure_after_convergence_preserves_ccsd_for_separate_triples(reference, monkeypatch):
+    rhf, shape = reference
+    factors = np.random.default_rng(7).normal(scale=0.08, size=shape.shape)
+    factors = (factors + factors.transpose(0, 2, 1)) * 0.5
+    config = ccsd.RICCSDConfig(include_triples=True)
+    complete = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
+    assert complete.converged and abs(complete.triples_energy) > 1e-12
+    requests = []
+
+    def check(*, additional_bytes, refresh=False):
+        requests.append((additional_bytes, refresh))
+        if refresh:
+            raise MemoryError("pressure")
+        return 1 << 20
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_admission, "admit", check)
+        patch.setattr(ccsd, "compute_triples_from_mo", _unexpected)
+        with pytest.raises(RICCSDTriplesAdmissionError, match="pressure") as caught:
+            ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
+    assert len(requests) == 2 and requests[0][0] > 0 and requests[1] == (0, True)
+    partial = caught.value.ccsd_result
+    assert partial.converged and partial.triples_energy is None
+    assert partial.total_energy == complete.rhf_energy + complete.correlation_energy
+    np.testing.assert_array_equal(partial.t2, complete.t2)
+    assert not partial.t2.flags.writeable
+    correction = ccsd.compute_riccsd_triples(partial, rhf, b_tensor=factors)
+    assert correction == pytest.approx(complete.triples_energy, abs=1e-14)
 
 
 def test_pauli_forbidden_triples_skip_workspace(reference, monkeypatch):
@@ -163,7 +193,7 @@ def test_triples_lru_forecasts_three_cached_slices_and_incoming_slice(monkeypatc
     assert limited > 4 * slice_bytes
 
 
-def test_rotated_chunked_ccsd_and_triples_admit_once_per_solve(reference, monkeypatch):
+def test_rotated_chunked_ccsd_and_triples_request_growth_once(reference, monkeypatch):
     rhf, factor_shape = reference
     fock = rhf.fock_matrix.copy()
     fock[0, 1] = fock[1, 0] = 0.12
@@ -182,14 +212,14 @@ def test_rotated_chunked_ccsd_and_triples_admit_once_per_solve(reference, monkey
     config = ccsd.RICCSDConfig(include_triples=True)
     full = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
     assert full.converged and full.iterations > 1
-    assert len(requests) == 1
+    assert len(requests) == 2 and requests[0] > 0 and requests[1] == 0
 
     requests.clear()
     monkeypatch.setattr(ccsd, "_CCSD_HALF_TRANSFORM_CAP_BYTES", 1)
     monkeypatch.setattr(ccsd, "_CCSD_VVVV_SCRATCH_CAP_BYTES", 1)
     monkeypatch.setattr(_ccsd_triples, "_TRIPLES_OVVV_CAP_BYTES", 1)
     tiled = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
-    assert tiled.converged and len(requests) == 1
+    assert tiled.converged and len(requests) == 2 and requests[1] == 0
     assert tiled.correlation_energy == pytest.approx(full.correlation_energy, abs=1e-14)
     assert tiled.triples_energy == pytest.approx(full.triples_energy, abs=1e-14)
 
