@@ -95,6 +95,42 @@ mixed LJ and direct Coulomb terms, supports explicit nonbonded exceptions and
 independent LJ/Coulomb 1-4 scaling, and reports component energies as
 `nonbonded.lj` and `nonbonded.coulomb` in MD diagnostics.
 
+## Bias a distance without changing the bond list
+
+Adding a bond to a prepared system excludes that pair from ordinary
+nonbonded interactions, even when the bond's spring constant is zero.
+Keep the physical bonds and exceptions intact. Add the umbrella as a
+separate force term.
+
+For example, suppose atoms 0 and 1 in `prepared` should interact through
+ordinary Lennard-Jones and Coulomb terms. This example uses Å and kJ/mol
+and converts a spring constant of 20 kcal/mol/Å² to kJ/mol/Å².
+
+```python
+from mlx_atomistic.enhanced_sampling import HarmonicCVBiasPotential
+from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.prep import build_mlx_simulation_bundle
+
+bundle = build_mlx_simulation_bundle(prepared)
+(nonbonded,) = (term for term in bundle.force_terms if isinstance(term, NonbondedPotential))
+bias = HarmonicCVBiasPotential.for_nonbonded_distance(
+    (0, 1), nonbonded=nonbonded, center=3.0, spring_constant=20.0 * 4.184
+)
+biased_terms = (*bundle.force_terms, bias)
+```
+
+Pass `biased_terms` as the MD force terms and keep the original cell for
+minimum-image distances. With `run_umbrella_window`, pass
+`base_force_terms=bundle.force_terms` and `restraint=bias` so the spring
+is added exactly once. For an unbiased control use `bundle.force_terms`.
+
+The constructor checks the supplied `NonbondedPotential` once for exclusions,
+exceptions, non-unit 1-4 scaling and atom or type NBFIX overrides. It reports
+the affected pair before sampling. It does not check cutoffs, charge values
+or other force terms. To restrain an intentionally bonded or modified pair,
+use `HarmonicCVBiasPotential(DistanceCV((0, 1)), center=3.0, spring_constant=83.68)`
+with `DistanceCV` from `mlx_atomistic.enhanced_sampling`.
+
 ## Force-Field Imports
 
 The native importers in `mlx_atomistic.prep` return a `PreparedSystem`. They
