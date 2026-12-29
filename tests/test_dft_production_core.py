@@ -240,7 +240,9 @@ def test_finite_difference_pressure_is_negative_volume_derivative(monkeypatch, p
     system = DFTSystem.one_center(cell=(4.0, 6.0, 8.0), grid_shape=(4, 4, 4))
 
     def volume_energy(strained, **kwargs):
-        return SimpleNamespace(total_energy=-pressure * float(strained.cell.volume))
+        return SimpleNamespace(
+            total_energy=-pressure * float(strained.cell.volume), converged=True, residual=0.0
+        )
 
     monkeypatch.setattr("mlx_atomistic.dft.stress.run_scf", volume_energy)
     result = finite_difference_stress(system, displacement=0.125)
@@ -251,7 +253,7 @@ def test_finite_difference_pressure_is_negative_volume_derivative(monkeypatch, p
 
 def test_stress_restart_and_reference_comparison(tmp_path):
     system = DFTSystem.one_center(grid_shape=(4, 4, 4))
-    config = SCFConfig(max_iterations=1, solver="dense", seed=13)
+    config = SCFConfig(max_iterations=64, solver="dense", seed=13)
     result = run_scf(system, config=config)
     stress = finite_difference_stress(system, config=config, displacement=1e-3)
     restart_path = tmp_path / "restart.npz"

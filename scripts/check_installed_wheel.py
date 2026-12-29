@@ -101,9 +101,7 @@ def main() -> None:
         np.testing.assert_allclose(np.asarray(md.total_energy), 0.125, atol=1e-6)
 
         system = ma.DFTSystem.one_center(grid_shape=(4, 4, 4))
-        stress = ma.finite_difference_stress(
-            system, config=ma.SCFConfig(max_iterations=1, solver="dense", seed=13)
-        )
+        stress = ma.finite_difference_stress(system)
         np.testing.assert_equal(np.isfinite(stress.pressure), True)
         np.testing.assert_allclose(stress.pressure, np.asarray(stress.stress).mean(), atol=1e-8)
 
