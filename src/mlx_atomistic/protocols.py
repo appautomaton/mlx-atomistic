@@ -17,6 +17,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     _NVTSegmentCarry,
+    _reject_unbudgeted_sample_reporters,
     _resolve_pressure_diagnostics,
     _simulate_nvt,
     kinetic_energy,
@@ -345,6 +346,7 @@ def run_minimize_then_nvt(
     ``True`` to require support before minimization or ``False`` to skip them.
     """
 
+    _reject_unbudgeted_sample_reporters(reporters)
     if protocol is None:
         protocol = MinimizeThenNVTProtocol()
     protocol_report = protocol.compatibility_report(raise_on_blockers=True)

@@ -61,6 +61,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationState,
     Thermostat,
+    _preflight_sample_reporters,
     _resolve_pressure_diagnostics,
     _stored_restraint_force_is_unverifiable,
 )
@@ -1013,7 +1014,8 @@ class Simulation:
                 when ``True``. Defaults to ``False`` so misaligned segments
                 preserve exact sample parity with an unbroken run.
             max_working_set_bytes: Optional boundary limit for MLX active and cached
-                memory plus projected frame buffers. Checks run before stepping and
+                memory, projected frame buffers and declared sample analysis
+                scratch. Checks run before stepping and
                 at most every ``evaluation_interval`` steps. If usage grows past the
                 limit, the last completed step stays available. Transient allocations
                 between observations can exceed this limit.
@@ -1072,6 +1074,17 @@ class Simulation:
             cell=self._carry.cell,
         )
 
+        active_reporters = (self._frames, self._diagnostics, *self._sinks, *reporters)
+        workspaces = _preflight_sample_reporters(
+            active_reporters,
+            n_atoms=self._carry.n_atoms,
+            cell=self._carry.cell,
+            start_step=start_step,
+            steps=int(steps),
+            sample_interval=stride,
+            include_initial=include_initial,
+        )
+        reporter_bytes = max(workspaces.values(), default=0)
         recheck_at = 0.0
 
         def check_boundary(grant: int | None = None, *, final: bool = False) -> tuple[int, int]:
@@ -1083,12 +1096,12 @@ class Simulation:
                 self._memory.check(
                     usage,
                     step=self.step,
-                    projected_bytes=projected,
+                    projected_bytes=projected + (0 if final else reporter_bytes),
                     limit=limit,
                 )
             growth = 0 if final else max(0, projected - usage["frame_bytes"])
             if not final:
-                growth += force_bytes
+                growth += force_bytes + reporter_bytes
             planned = usage["total_bytes"] + growth + other_frames
             now = monotonic()
             growing = grant is None or planned > grant
@@ -1103,12 +1116,14 @@ class Simulation:
             available = grant - other_frames
             if limit is not None:
                 available = min(available, limit)
-            return grant, max(0, available - usage["mlx_active_bytes"] - projected - force_bytes)
+            scratch = force_bytes + reporter_bytes
+            return grant, max(0, available - usage["mlx_active_bytes"] - projected - scratch)
 
         grant, cache_limit = check_boundary()
         _admission.cover_workspace(force_bytes)
+        for workspace, size in workspaces.items():
+            workspace.cover(size)
         self._frames.preflight_segment(planned_frames)
-        active_reporters = (self._frames, self._diagnostics, *self._sinks, *reporters)
         remaining = int(steps)
         while True:
             count = min(remaining, self._evaluation_interval)

@@ -2813,6 +2813,51 @@ def _segment_sampled_frame_count(
     return count
 
 
+def _reject_unbudgeted_sample_reporters(
+    reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None,
+) -> None:
+    """Reject observers needing scratch in runners with no shared segment scope."""
+    for reporter in _normalize_reporters(reporters):
+        if hasattr(type(reporter), "_md_sample_workspace"):
+            raise ValueError(
+                "this staged runner cannot reserve sample analysis scratch before output. "
+                "Attach the reporter to Simulation.run or use simulate_nvt or simulate_npt"
+            )
+
+
+def _preflight_sample_reporters(
+    reporters: tuple[RuntimeReporter, ...],
+    *,
+    n_atoms: int,
+    cell: Cell | None,
+    start_step: int,
+    steps: int,
+    sample_interval: int,
+    include_initial: bool,
+) -> dict[_admission.Workspace, int]:
+    """Validate opt-in observers before advancing. Their scratch is sequential."""
+    plans: dict[_admission.Workspace, int] = {}
+    seen = set()
+    for reporter in reporters:
+        preflight = getattr(type(reporter), "_md_sample_workspace", None)
+        if preflight is None:
+            continue
+        if id(reporter) in seen:
+            raise ValueError("duplicate sample reporter in one segment")
+        seen.add(id(reporter))
+        workspace, size = preflight(
+            reporter,
+            n_atoms=n_atoms,
+            cell=cell,
+            start_step=start_step,
+            steps=steps,
+            sample_interval=sample_interval,
+            include_initial=include_initial,
+        )
+        plans[workspace] = max(size, plans.get(workspace, 0))
+    return plans
+
+
 def _reporter_workspace_bytes(
     reporters: tuple[RuntimeReporter, ...],
     *,
@@ -2902,7 +2947,16 @@ def _admit_direct_md(
 
     retained = sample_count * frame_bytes if config.retain_sampled_frames else 0
     retained += diagnostic_count * diagnostic_bytes if config.retain_diagnostics else 0
-    reporter_bytes = _reporter_workspace_bytes(
+    workspaces = _preflight_sample_reporters(
+        reporters,
+        n_atoms=atoms,
+        cell=cell,
+        start_step=start,
+        steps=int(config.steps),
+        sample_interval=config.sample_interval,
+        include_initial=True,
+    )
+    reporter_bytes = max(workspaces.values(), default=0) + _reporter_workspace_bytes(
         reporters,
         coordinate_bytes=coordinates,
         sample_count=sample_count,
@@ -2912,6 +2966,8 @@ def _admit_direct_md(
     total = int(state_bytes + force_bytes + retained + proposal_bytes + reporter_bytes)
     _admission.admit(additional_bytes=total)
     _admission.cover_workspace(force_bytes)
+    for workspace, size in workspaces.items():
+        workspace.cover(size)
 
 
 def _zero_constraint_error(positions: mx.array) -> mx.array:

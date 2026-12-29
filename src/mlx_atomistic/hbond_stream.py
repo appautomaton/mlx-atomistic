@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .analysis import _inspect_geometry_positions
+from . import _admission
+from .analysis import (
+    _image_cells,
+    _inspect_geometry_positions,
+    _NonFinitePositionsError,
+    _normalize_cells,
+)
 from .hbond_paths import HBondPathQuery, HBondSearchLimitError, _index
+
+if TYPE_CHECKING:
+    from ._md_state import ReporterEvent
+    from .core import Cell
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,8 +85,12 @@ class OnlineHBondPaths:
 
     A search limit makes a sample unresolved and ends both runs. Missing
     samples also break runs but do not enter occupancy denominators.
-    Counts are in samples, not lifetimes or water-exchange rates.
+    Counts are in samples. Use a new instance for each trajectory.
+    Attach this object directly so MD can validate and budget each segment.
+    Call clear() before reusing a reporter after a checkpoint rewind.
     """
+
+    _needs_energy_by_term = False
 
     def __init__(self, query: HBondPathQuery, *, stride_steps: int = 1) -> None:
         """Start an empty series.
@@ -105,6 +119,45 @@ class OnlineHBondPaths:
     def _check_layout(self, atoms: int, periodic: bool) -> None:
         if self._layout is not None and self._layout != (atoms, periodic):
             raise ValueError("atom count and periodicity must remain fixed within a series")
+
+    def _md_sample_workspace(
+        self,
+        *,
+        n_atoms: int,
+        cell: Cell | None,
+        start_step: int,
+        steps: int,
+        sample_interval: int,
+        include_initial: bool,
+    ) -> tuple[_admission.Workspace, int]:
+        """Check an MD segment without committing observations or requesting memory."""
+        if sample_interval != self._stride:
+            raise ValueError("sample_interval must equal the path reporter stride_steps")
+        self._check_layout(n_atoms, cell is not None)
+        previous = self._summary.last_step
+        initial = include_initial and start_step % self._stride == 0
+        if previous is not None and (start_step < previous or initial and start_step == previous):
+            raise ValueError("repeated or rewound samples require a new reporter or clear()")
+        _image_cells(_normalize_cells(cell, 1, is_single_frame=True))
+        # The integrators expose one FP32 real-atom frame per event. Forced
+        # off-grid final frames are ignored to keep split and whole runs equal.
+        size = self._query._forecast(n_atoms, cell, 12 * n_atoms, False)
+        if not initial and (start_step + steps) // self._stride == start_step // self._stride:
+            size = 0
+        return self._query._workspace, size
+
+    def __call__(self, event: ReporterEvent) -> None:
+        """Observe only on-grid MD samples with their actual periodic cells.
+
+        Args:
+            event: Integrator event for the current segment.
+        """
+        if event.event_type == "sample" and event.step % self._stride == 0:
+            try:
+                self.observe_frame(event.state.positions, step=event.step, cell=event.cell)
+            except _NonFinitePositionsError as exc:
+                # A sample can arrive before the integrator checks this boundary.
+                raise FloatingPointError("nonfinite MD sample positions") from exc
 
     def observe_frame(self, positions: Any, *, step: int, cell: Any = None) -> None:
         """Observe one frame. Invalid inputs and memory refusals leave the series unchanged.

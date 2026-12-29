@@ -65,6 +65,7 @@ from mlx_atomistic.md import (
     _NVTSegmentCarry,
     _prng_key_from_words,
     _prng_key_to_words,
+    _reject_unbudgeted_sample_reporters,
     _require_finite_boundary,
     _resolve_pressure_diagnostics,
     _simulate_npt,
@@ -1695,6 +1696,7 @@ def run_mlx(
             trajectory archive is written.
     """
 
+    _reject_unbudgeted_sample_reporters(reporters)
     del nonbonded_cutoff, coulomb_constant
     if receptor_mass_scale != 1.0:
         msg = "receptor_mass_scale is no longer supported for MLX production runs"

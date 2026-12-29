@@ -302,6 +302,14 @@ class HBondPathQuery:
             + paths * (192 + 96 * depth)
         )
 
+    def _forecast(self, atoms: int, cell: Any, stage: int, integer: bool) -> int:
+        if atoms < self._min_atoms or self.n_atoms is not None and atoms != self.n_atoms:
+            raise ValueError("frame atom count does not match the query selectors")
+        needed = stage + _geometry_validation_bytes(1, atoms, integer, cell)
+        needed += self._frame_bytes(atoms, cell is not None)
+        self._check_budget(needed)
+        return needed
+
     def evaluate(self, positions: Any, *, cell: Any = None) -> HBondPathFrameResult:
         """Find all qualifying paths in one frame using CPU float64 geometry.
 
@@ -320,11 +328,7 @@ class HBondPathQuery:
         _, atoms, single, stage, integer = _inspect_geometry_positions(positions)
         if not single:
             raise ValueError("positions must describe a single (n_atoms, 3) frame")
-        if atoms < self._min_atoms or self.n_atoms is not None and atoms != self.n_atoms:
-            raise ValueError("frame atom count does not match the query selectors")
-        needed = stage + _geometry_validation_bytes(1, atoms, integer, cell)
-        needed += self._frame_bytes(atoms, cell is not None)
-        self._check_budget(needed)
+        needed = self._forecast(atoms, cell, stage, integer)
         self._workspace.check(needed)
         cells = _image_cells(_normalize_cells(cell, 1, is_single_frame=True))
         box = (None, None, True) if cells is None else (cells[0][0], cells[1][0], bool(cells[2][0]))

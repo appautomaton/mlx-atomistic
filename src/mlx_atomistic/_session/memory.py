@@ -39,5 +39,6 @@ class SessionMemory:
             raise MemoryError(
                 f"Simulation at step {step}: {needed:,} bytes exceed "
                 f"max_working_set_bytes={limit:,} "
-                f"(MLX active {active:,}, cache {cache:,}, planned frames {projected_bytes:,})"
+                f"(MLX active {active:,}, cache {cache:,}, "
+                f"planned frames and sample scratch {projected_bytes:,})"
             )

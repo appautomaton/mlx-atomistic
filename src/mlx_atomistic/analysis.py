@@ -1483,6 +1483,10 @@ def _materialize_geometry_positions(
     return out, is_single
 
 
+class _NonFinitePositionsError(ValueError):
+    """Distinguish a nonfinite MD sample from invalid analysis selectors."""
+
+
 def _validate_positions_finite_bounded(raw_3d: np.ndarray) -> None:
     """Validate finiteness across all atoms and frames in bounded boolean chunks."""
 
@@ -1497,14 +1501,14 @@ def _validate_positions_finite_bounded(raw_3d: np.ndarray) -> None:
         for f0 in range(0, n_frames, frames_per_chunk):
             if not np.all(np.isfinite(raw_3d[f0 : f0 + frames_per_chunk])):
                 msg = "positions must be finite"
-                raise ValueError(msg)
+                raise _NonFinitePositionsError(msg)
         return
     for f_idx in range(n_frames):
         frame = raw_3d[f_idx]
         for a0 in range(0, n_atoms, atoms_per_chunk):
             if not np.all(np.isfinite(frame[a0 : a0 + atoms_per_chunk])):
                 msg = "positions must be finite"
-                raise ValueError(msg)
+                raise _NonFinitePositionsError(msg)
 
 
 def _peek_selector_count(
