@@ -119,6 +119,20 @@ def test_closed_shell_adc2_prices_actual_doubles_layout(monkeypatch, requests, s
     assert 8 * (5 * aux * vec.size + 2 * virt**2) <= streamed < dense
 
 
+def test_closed_shell_cpu_adc_prices_larger_scf_exchange_during_replay(requests):
+    occ, virt, scf, corr = 2, 3, 256, 2
+    n = occ + virt
+    rhf = SimpleNamespace(
+        n_occ=occ, n_mo=n, orbital_energies=np.arange(float(n)), mo_coefficients=np.eye(n)
+    )
+    ri = SimpleNamespace(b_tensor=np.zeros((scf, n, n)), b_tensor_mp2=np.zeros((corr, n, n)))
+    with excited._ClosedShellADC2Context(rhf, ri, n_frozen=0, spin_state="singlet") as ctx:
+        assert requests[-1] >= 2 * ctx.b_ov_scf.nbytes
+        assert len(requests) == 3
+        ctx.m_eff_matvec(np.ones(occ * virt), 0.1)
+        assert len(requests) == 3
+
+
 def test_cpu_uadc2_denies_before_reordering_the_correlation_factors(monkeypatch):
     integrals = _integrals()
     reserve = 0

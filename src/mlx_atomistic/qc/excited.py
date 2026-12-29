@@ -1455,7 +1455,9 @@ class ADC2Result:
         oscillator_strengths: Length-gauge oscillator strengths of shape
             ``(n_roots,)``, or ``None``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
-        converged: Whether every root converged within the requested tolerance.
+        converged: Whether all roots passed the backend's secular and
+            Davidson checks. Inspect ``folded_residual_norms`` separately
+            for an absolute residual requirement.
         iterations: Total number of nonlinear Newton-Davidson macro-iterations.
         rhf_energy: Ground-state RI-RHF energy in Hartree.
         mp2_correlation_energy: Ground-state RI-MP2 correlation energy in
@@ -2710,7 +2712,7 @@ def run_ri_cis(
 
 
 def _adc2_cpu_workspace_bytes(
-    occ: int, virt: int, aux: int, *, dense: bool, singlet: bool
+    occ: int, virt: int, aux: int, *, scf_aux: int, dense: bool, singlet: bool
 ) -> int:
     """Peak FP64 storage after the MO factors have been built."""
     ov = occ * virt
@@ -2729,7 +2731,9 @@ def _adc2_cpu_workspace_bytes(
         scratch = max(factor + 8 * occ * virt**2, 2 * factor + 10 * virt**2)
     # The final projection holds the dressed response, both matrix
     # products and their difference, after the doubles scratch is released.
-    return 8 * (retained + max(scratch, 4 * factor))
+    # The CIS exchange action needs two (SCF aux, occ, virt) matrices.
+    # The SCF fit can be larger than the separate correlation fit.
+    return 8 * (retained + max(scratch, 4 * factor, 2 * scf_aux * ov))
 
 
 class _ClosedShellADC2Context:
@@ -2863,6 +2867,7 @@ class _ClosedShellADC2Context:
         _admission.admit(
             additional_bytes=_adc2_cpu_workspace_bytes(
                 self.n_occ_act, self.n_virt, self.n_aux,
+                scf_aux=self.b_ov_scf.shape[0] if need_cis_op else 0,
                 dense=self._dense_4index, singlet=self.is_singlet,
             )
         )
@@ -3796,6 +3801,8 @@ def run_ri_adc2(
         Frozen `ADC2Result` with energies, singles amplitudes and weights,
         optional ISR(1) transition properties, the resolved backend, integral
         precision and folded residual norms per unit singles norm in Hartree.
+        For a CPU float64 check on the same factors use
+        ``evaluate_adc2_residuals`` with the original RHF result.
 
     Raises:
         ValueError: If inputs, orbital gaps, ``spin_state``, ``n_roots``,
