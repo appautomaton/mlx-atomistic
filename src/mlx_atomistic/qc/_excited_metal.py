@@ -288,6 +288,27 @@ def gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
     return _gpu_exact_matmul(a32, b32)
 
 
+def _self_energy_product(left: mx.array, right: mx.array) -> mx.array:
+    """Reduce equal-shaped self-energy factors without a single long FP32 dot."""
+    rows, k = left.shape
+    # Diagonal entries can sum millions of same-sign products. Once the
+    # running sum is large, small terms round away before the FP64 host sum.
+    # Limit partial matrices to a quarter of one factor, without padding K.
+    width = max(256, _padded(4 * rows, 32))
+    if k <= width:
+        return gpu_matmul_nt_fp32(left, right)
+    count, tail = divmod(k, width)
+    end = count * width
+
+    def tiles(x: mx.array) -> mx.array:
+        return mx.swapaxes(x[:, :end].reshape(rows, count, width), 0, 1)
+
+    sums = mx.sum(gpu_matmul_nt_fp32(tiles(left), tiles(right)), axis=0)
+    if tail:
+        sums = sums + gpu_matmul_nt_fp32(left[:, end:], right[:, end:])
+    return sums
+
+
 def _safe_inv_denom_gpu(denom: mx.array) -> mx.array:
     """Safely compute ``1 / denom`` on GPU where ``|denom| > 1e-5``."""
 
@@ -398,7 +419,9 @@ def _admit_metal_adc2(
     folded = 2 * ov_bytes + accumulator_bytes + max(exchange, 40 * pair_elements)
     # The CIS action and doubles contractions run sequentially while both
     # operators' resident buffers remain live.
-    workspace = max(40 * slab_elements + ov_bytes, folded, cis_workspace_bytes)
+    # Up to four spin-block self-energies, each with at most one quarter
+    # slab of partial matrices. Charge two more slabs for operand packing.
+    workspace = max(52 * slab_elements + ov_bytes, folded, cis_workspace_bytes)
     _admission.admit(additional_bytes=resident + self_energies + workspace)
 
 
@@ -1281,12 +1304,12 @@ class ClosedShellADC2MetalOps:
                 e_tile = mx.sum(g_i * tt_i, axis=(2, 3))
                 tt_no = mx.swapaxes(tt_i, 0, 1).reshape(no, bi * nv * nv)
                 g_no = mx.swapaxes(g_i, 0, 1).reshape(no, bi * nv * nv)
-                soo_s = gpu_matmul_nt_fp32(tt_no, g_no)
+                soo_s = _self_energy_product(tt_no, g_no)
                 del tt_no, g_no
 
                 tt_nv = mx.transpose(tt_i, (2, 0, 1, 3)).reshape(nv, bi * no * nv)
                 g_nv = mx.transpose(g_i, (2, 0, 1, 3)).reshape(nv, bi * no * nv)
-                svv_s = gpu_matmul_nt_fp32(tt_nv, g_nv)
+                svv_s = _self_energy_product(tt_nv, g_nv)
                 del tt_nv, g_nv
 
                 mx.eval(e_tile, soo_s, svv_s)
@@ -2033,12 +2056,12 @@ class OpenShellUADC2MetalOps:
             e_tile = mx.sum(g_as * t_i, axis=(2, 3))
             t_no = mx.swapaxes(t_i, 0, 1).reshape(no, bi * nv * nv)
             g_no = mx.swapaxes(g_as, 0, 1).reshape(no, bi * nv * nv)
-            soo_s = gpu_matmul_nt_fp32(t_no, g_no)
+            soo_s = _self_energy_product(t_no, g_no)
             del t_no, g_no
 
             t_nv = mx.transpose(t_i, (2, 0, 1, 3)).reshape(nv, bi * no * nv)
             g_nv = mx.transpose(g_as, (2, 0, 1, 3)).reshape(nv, bi * no * nv)
-            svv_s = gpu_matmul_nt_fp32(t_nv, g_nv)
+            svv_s = _self_energy_product(t_nv, g_nv)
             del t_nv, g_nv
 
             mx.eval(e_tile, soo_s, svv_s)
@@ -2136,7 +2159,7 @@ class OpenShellUADC2MetalOps:
                     e_tile = mx.sum(g_ab_i * t_ab_i, axis=(2, 3))
                     t_nb = mx.swapaxes(t_ab_i, 0, 1).reshape(self.nob, bi * self.nva * self.nvb)
                     g_nb = mx.swapaxes(g_ab_i, 0, 1).reshape(self.nob, bi * self.nva * self.nvb)
-                    soob_s = gpu_matmul_nt_fp32(t_nb, g_nb)
+                    soob_s = _self_energy_product(t_nb, g_nb)
                     del t_nb, g_nb
 
                     t_nva = mx.transpose(t_ab_i, (2, 0, 1, 3)).reshape(
@@ -2145,7 +2168,7 @@ class OpenShellUADC2MetalOps:
                     g_nva = mx.transpose(g_ab_i, (2, 0, 1, 3)).reshape(
                         self.nva, bi * self.nob * self.nvb
                     )
-                    svva_s = gpu_matmul_nt_fp32(t_nva, g_nva)
+                    svva_s = _self_energy_product(t_nva, g_nva)
                     del t_nva, g_nva
 
                     t_nvb = mx.transpose(t_ab_i, (3, 0, 1, 2)).reshape(
@@ -2154,13 +2177,13 @@ class OpenShellUADC2MetalOps:
                     g_nvb = mx.transpose(g_ab_i, (3, 0, 1, 2)).reshape(
                         self.nvb, bi * self.nob * self.nva
                     )
-                    svvb_s = gpu_matmul_nt_fp32(t_nvb, g_nvb)
+                    svvb_s = _self_energy_product(t_nvb, g_nvb)
                     del t_nvb, g_nvb
 
                     if single_ab_slab:
                         t_na = t_ab_i.reshape(self.noa, self.nob * self.nva * self.nvb)
                         g_na = g_ab_i.reshape(self.noa, self.nob * self.nva * self.nvb)
-                        sooa_s = gpu_matmul_nt_fp32(t_na, g_na)
+                        sooa_s = _self_energy_product(t_na, g_na)
                         del t_na, g_na
                         mx.eval(e_tile, sooa_s, soob_s, svva_s, svvb_s)
                         soo_a -= 0.5 * np.asarray(sooa_s, dtype=np.float64)
@@ -2193,7 +2216,7 @@ class OpenShellUADC2MetalOps:
                         del d_ab_j
                         t_na = t_ab_j.reshape(self.noa, bj * self.nva * self.nvb)
                         g_na = g_ab_j.reshape(self.noa, bj * self.nva * self.nvb)
-                        sooa_s = gpu_matmul_nt_fp32(t_na, g_na)
+                        sooa_s = _self_energy_product(t_na, g_na)
                         mx.eval(sooa_s)
                         soo_a -= 0.5 * np.asarray(sooa_s, dtype=np.float64)
                         del b_bj, g_ab_j, t_ab_j, t_na, g_na, sooa_s
