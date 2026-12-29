@@ -624,6 +624,80 @@ def test_chromophore_bla_circular_torsion_mean_and_hbonds() -> None:
         assert sym_summary.circular_mean_torsions_deg[0] == 0.0
 
 
+_TORSION_SPEC = ChromophoreModeSpec(((0, 1),), ((1, 2),), ((0, 1, 2, 3),))
+_BENT = np.array([[0.2, 1.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.7, -0.5, 0.9]])
+
+
+@pytest.mark.parametrize("turned", [False, True], ids=["axis", "rotated"])
+@pytest.mark.parametrize(
+    ("atom", "place", "reason"),
+    [
+        (0, [-1.2, 0.0, 0.0], "collinear bond vectors"),
+        (3, [2.6, 0.0, 0.0], "collinear bond vectors"),
+        (0, [0.6, 0.0, 0.0], "collinear bond vectors"),
+        (0, [0.0, 0.0, 0.0], "a zero-length bond"),
+        (3, [1.4, 0.0, 0.0], "a zero-length bond"),
+    ],
+    ids=["first-line", "last-line", "folded-line", "first-bond", "last-bond"],
+)
+def test_undefined_chromophore_torsions_name_the_frame(turned, atom, place, reason) -> None:
+    """A straight or collapsed torsion has no angle, whatever its orientation."""
+
+    bad = _BENT.copy()
+    bad[atom] = place
+    frames = np.stack([_BENT, bad, _BENT])
+    if turned:
+        frames = frames @ _rotation_matrix((0.3, -1.1, 0.7), 0.9).T
+    with pytest.raises(ValueError, match=rf"frame 1, index 0 \(atoms \(0, 1, 2, 3\)\).*{reason}"):
+        measure_chromophore_modes(frames, _TORSION_SPEC)
+    with pytest.raises(ValueError, match=reason):
+        measure_chromophore_modes(frames[1], _TORSION_SPEC)
+
+
+def test_real_zero_and_half_turn_torsions_are_kept() -> None:
+    """Planar torsions are valid. A half turn is +180 degrees for both signs of zero."""
+
+    angles = np.array([0.0, 180.0, -180.0, 90.0, -90.0, 179.5, -179.5])
+    frames = np.repeat(_BENT[None], angles.size, axis=0)
+    turn = np.radians(angles)
+    frames[:, 0] = [0.2, 1.0, 0.0]
+    frames[:, 3] = np.stack([np.full(angles.size, 1.7), np.cos(turn), np.sin(turn)], axis=1)
+    # Exact planar coordinates, with a negative zero in the third frame.
+    frames[:3, 3, 1:] = [[1.0, 0.0], [-1.0, 0.0], [-1.0, -0.0]]
+    summary = measure_chromophore_modes(frames, _TORSION_SPEC)
+    got = summary.torsions_deg[:, 0]
+    assert got[0] == 0.0 and not np.signbit(got[0])
+    assert got[1] == got[2] == 180.0
+    np.testing.assert_allclose(np.abs(got[3:]), np.abs(angles[3:]), rtol=0, atol=1e-12)
+    np.testing.assert_array_equal(np.sign(got[3::2]), -np.sign(got[4::2]))
+    single = measure_chromophore_modes(frames[0], _TORSION_SPEC)
+    assert single.circular_mean_torsions_deg[0] == 0.0
+    assert single.circular_resultant_length[0] == 1.0
+
+
+def test_chromophore_torsions_use_bounded_admitted_memory(monkeypatch) -> None:
+    """Long ensembles stream through the shared geometry blocks."""
+
+    frames = np.repeat(_BENT[None], 40_000, axis=0)
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        summary = measure_chromophore_modes(frames, _TORSION_SPEC)
+        peak = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        tracemalloc.stop()
+    # One float64 copy of the positions, ten numbers per frame and two scratch blocks.
+    assert peak < frames.nbytes + 80 * len(frames) + (4 << 20)
+    np.testing.assert_array_equal(summary.torsions_deg, summary.torsions_deg[0, 0])
+
+    def refuse(**kwargs):
+        raise MemoryError("refused")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    with pytest.raises(MemoryError, match="refused"):
+        measure_chromophore_modes(frames[:2], _TORSION_SPEC)
+
+
 def test_batched_ensemble_spectrum_cpu_parity_chunking_and_sum_rule() -> None:
     """Verify batched CPU spectrum matches frame-by-frame broadened_spectrum to < 1e-12."""
 

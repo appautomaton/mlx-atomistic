@@ -17,6 +17,7 @@ from mlx_atomistic._autocorrelation import (
     conversion_bytes,
     series_length,
 )
+from mlx_atomistic.analysis import compute_dihedrals
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.photophysics import (
@@ -1270,31 +1271,6 @@ def _pair_distances(
     return np.ascontiguousarray(np.linalg.norm(disp, axis=-1), dtype=np.float64)
 
 
-def _quadruplet_dihedrals_deg(
-    positions_3d: np.ndarray,
-    quadruplets: tuple[tuple[int, int, int, int], ...],
-) -> np.ndarray:
-    n_frames = int(positions_3d.shape[0])
-    if not quadruplets:
-        return np.empty((n_frames, 0), dtype=np.float64)
-    quad_arr = np.asarray(quadruplets, dtype=np.int64)
-    b1 = positions_3d[:, quad_arr[:, 1], :] - positions_3d[:, quad_arr[:, 0], :]
-    b2 = positions_3d[:, quad_arr[:, 2], :] - positions_3d[:, quad_arr[:, 1], :]
-    b3 = positions_3d[:, quad_arr[:, 3], :] - positions_3d[:, quad_arr[:, 2], :]
-    b2_norm = np.linalg.norm(b2, axis=-1)
-    if bool(np.any(b2_norm == 0.0)):
-        msg = "torsion quadruplet has coincident central bond atoms"
-        raise ValueError(msg)
-    c1 = np.cross(b1, b2)
-    c2 = np.cross(b2, b3)
-    sin_term = b2_norm * np.sum(b1 * c2, axis=-1)
-    cos_term = np.sum(c1 * c2, axis=-1)
-    sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
-    angles_deg = np.degrees(np.arctan2(sin_term, cos_term))
-    angles_deg = np.where(angles_deg <= -180.0, 180.0, angles_deg)
-    return np.ascontiguousarray(angles_deg, dtype=np.float64)
-
-
 def measure_chromophore_modes(
     positions_angstrom: np.ndarray,
     spec: ChromophoreModeSpec,
@@ -1323,8 +1299,11 @@ def measure_chromophore_modes(
         ensemble moments.
 
     Raises:
-        ValueError: If coordinate shapes, ``spec`` indices, torsion geometry,
-            or ``weights`` are invalid.
+        ValueError: If coordinate shapes, ``spec`` indices or ``weights`` are
+            invalid, or if a torsion is undefined because a bond has no length
+            or neighbouring bonds lie on one line. The message names the frame
+            and the atoms.
+        MemoryError: If the torsions do not fit the shared memory budget.
     """
 
     if not isinstance(spec, ChromophoreModeSpec):
@@ -1374,7 +1353,8 @@ def measure_chromophore_modes(
     var_bla = float(math.fsum(w_norm * ((bla - mean_bla) ** 2)))
     std_bla = math.sqrt(max(0.0, var_bla))
 
-    torsions_deg = _quadruplet_dihedrals_deg(pos_3d, spec.torsion_quadruplets)
+    quadruplets = np.asarray(spec.torsion_quadruplets, dtype=np.int64).reshape(-1, 4)
+    torsions_deg = compute_dihedrals(pos_3d, quadruplets, degrees=True)
     n_torsions = int(torsions_deg.shape[1])
     circ_mean_deg = np.empty((n_torsions,), dtype=np.float64)
     circ_r = np.empty((n_torsions,), dtype=np.float64)
