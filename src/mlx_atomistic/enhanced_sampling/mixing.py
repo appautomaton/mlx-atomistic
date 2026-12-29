@@ -99,10 +99,12 @@ class HiddenStateComparison:
             for the share of frames between the cores. ``None`` for an estimate.
         value: Share or estimate of the group, or the share in the first halves.
         reference: The same quantity for the second side.
-        lower: Lower limit of ``value - reference`` at the requested confidence.
-            For starts and estimates that agree or stay unresolved, the limits
-            belong to the lowest and highest value and cover every pair.
-        upper: Upper limit of ``value - reference`` at the requested confidence.
+        lower: Lower limit of ``value - reference``. For starts, windows and
+            estimates that agree or stay unresolved, these are the lowest and
+            highest value with the widest error bars of all. No pair then differs
+            by more than ``-lower`` in either direction.
+        upper: Upper limit of ``value - reference``. It describes the two reported
+            sides only.
         effective_samples: Effective samples behind ``value`` and ``reference``.
             Both are ``nan`` for an estimate.
         status: ``"agree"`` when the limits lie within the tolerance and
@@ -141,7 +143,8 @@ class HiddenStateMixingResult:
         windows: Window identifiers in order of first appearance.
         coordinate_edges: Bin edges, shape ``(B + 1,)``.
         start_effective_samples: Independent hidden-state evidence of each start
-            in each bin, shape ``(S, B)``. Only frames in a core count.
+            in each bin, shape ``(S, B)``. Only frames in a core count, and no run
+            adds more than its number of state changes inside the range.
         window_effective_samples: The same for each window, shape ``(W, B)``.
     """
 
@@ -177,16 +180,6 @@ class _Tests:
     # Effective samples of both sides, or their standard errors for estimates.
     first: np.ndarray
     second: np.ndarray
-    # Tests that these rows stand for. An extreme pair represents all pairs.
-    family: int
-
-    def take(self, index: np.ndarray) -> _Tests:
-        columns = [
-            getattr(self, name)[index]
-            for name in ("rows", "others", "states", "bins", "value", "reference", "first",
-                         "second")
-        ]
-        return _Tests(self.kind, *columns, self.family)
 
     def limits(self, z: float) -> tuple[np.ndarray, np.ndarray]:
         difference = self.value - self.reference
@@ -209,8 +202,8 @@ class _Shares:
 
     ``claimed`` counts the effective samples that a run reports for itself. A run
     that never leaves its core claims many. ``proven`` never exceeds the number
-    of independent hidden-state observations, and is zero for such a run. Claims
-    reveal a contradiction. Only proven samples support a pass.
+    of times that the state changed inside the reported range, and is zero for
+    such a run. Claims reveal a contradiction. Only proven samples support a pass.
     The arrays have the shape ``(groups, 2, B)``. The two rows hold the share of
     state 1 among the frames in a core and the share of frames between cores.
     """
@@ -386,7 +379,9 @@ def _measure_shares(
     claimed = np.zeros((2, n_bins))
     shares = np.zeros((2, n_bins))
     observations = _hidden_observations(core)
-    changes = observations > 1.0
+    # Changes outside the range say nothing about the shares inside it.
+    seen = state[(bins >= 0) & (state >= 0)]
+    changes = float(np.count_nonzero(seen[1:] != seen[:-1]))
     for row, (counted, marked) in enumerate(((state >= 0, state == 1), (None, state == -1))):
         inside = bins >= 0 if counted is None else (bins >= 0) & counted
         counts = np.bincount(bins[inside], minlength=n_bins)
@@ -399,10 +394,10 @@ def _measure_shares(
                 here = inside & (bins == index)
                 g = max(g, _geyer_ips_1d(np.where(here, marked - share, 0.0)))
             claimed[row, index] = counts[index] / g
-        if changes:
+        if observations > 1.0:
             # A slow hidden state limits the evidence in every bin.
             np.minimum(claimed[row], observations, out=claimed[row])
-    return claimed, np.minimum(claimed, observations if changes else 0.0), shares
+    return claimed, np.minimum(claimed, min(observations, changes)), shares
 
 
 def _select(
@@ -411,46 +406,51 @@ def _select(
     others: np.ndarray,
     value: tuple[np.ndarray, np.ndarray],
     reference: tuple[np.ndarray, np.ndarray],
-    family: int,
 ) -> _Tests:
     """Build tests from ``(share, size)`` pairs."""
 
     rows, states, bins = index
-    return _Tests(
-        kind, rows, others, states, bins, value[0], reference[0], value[1], reference[1], family
-    )
+    return _Tests(kind, rows, others, states, bins, value[0], reference[0], value[1], reference[1])
+
+
+def _group_family(size: np.ndarray, floor: float) -> int:
+    """Count the tests that `_compare_groups` stands for."""
+
+    count = np.count_nonzero(size >= floor, axis=0)
+    return int(np.sum(count * (count - 1) // 2) + np.sum(count[count > 2]))
 
 
 def _compare_groups(
-    kind: str, size: np.ndarray, share: np.ndarray, floor: float
+    kind: str, size: np.ndarray, share: np.ndarray, floor: float, z: float
 ) -> list[_Tests]:
-    """Compare the groups that have enough samples in each bin.
+    """Screen the groups that have enough samples in each bin for a conflict.
 
-    The lowest share is tested against the highest one, so that two clusters of
-    groups cannot hide behind their mean. With more than two groups, each one is
-    also tested against all others together.
+    Each group has limits of its own. The highest lower limit is tested against
+    the lowest upper limit. If any two groups are apart by more than the
+    tolerance beyond both of their error bars, so is this pair. An uncertain
+    outlier therefore cannot hide two precise groups. With more than two groups,
+    each one is also tested against all others together. The cost is linear.
     """
 
     enough = size >= floor
     count = np.count_nonzero(enough, axis=0)
+    tests = []
+    low, high = _wilson_interval(share, np.where(enough, size, 1.0), z)
     states, bins = np.nonzero(count >= 2)
-    if not states.size:
-        return []
-    low = np.argmin(np.where(enough, share, np.inf), axis=0)[states, bins]
-    # The last maximum differs from the first minimum if all shares are equal.
-    high = np.argmax(np.where(enough, share, -np.inf)[::-1], axis=0)[states, bins]
-    high = size.shape[0] - 1 - high
-    pairs = count[states, bins]
-    tests = [
-        _select(
-            kind,
-            (low, states, bins),
-            high,
-            (share[low, states, bins], size[low, states, bins]),
-            (share[high, states, bins], size[high, states, bins]),
-            int(np.sum(pairs * (pairs - 1) // 2)),
+    if states.size:
+        above = np.argmax(np.where(enough, low, -np.inf), axis=0)[states, bins]
+        below = np.argmin(np.where(enough, high, np.inf), axis=0)[states, bins]
+        apart = above != below
+        above, below, states, bins = above[apart], below[apart], states[apart], bins[apart]
+        tests.append(
+            _select(
+                kind,
+                (above, states, bins),
+                below,
+                (share[above, states, bins], size[above, states, bins]),
+                (share[below, states, bins], size[below, states, bins]),
+            )
         )
-    ]
     index = np.nonzero(enough & (count > 2))
     if index[0].size:
         kept = np.where(enough, size, 0.0)
@@ -463,7 +463,6 @@ def _compare_groups(
                 np.full(index[0].size, -1),
                 (share[index], size[index]),
                 (np.clip(weighted / rest, 0.0, 1.0), rest),
-                index[0].size,
             )
         )
     return tests
@@ -489,88 +488,79 @@ def _compare_halves(
             np.full(index[0].size, -1),
             first,
             second,
-            index[0].size,
         )
     ]
 
 
-def _compare_estimates(value: np.ndarray, error: np.ndarray) -> _Tests | None:
-    """Compare the lowest estimate with the highest one."""
-
-    if value.size < 2:
-        return None
-    low = np.array([np.argmin(value)])
-    high = np.array([value.size - 1 - np.argmax(value[::-1])])
-    blank = np.array([-1])
-    pairs = value.size * (value.size - 1) // 2
+def _estimate_pair(value: np.ndarray, error: np.ndarray, one: int, two: int) -> _Tests:
+    rows, others, blank = np.array([one]), np.array([two]), np.array([-1])
     return _Tests(
-        "estimate", low, high, blank, blank, value[low], value[high], error[low], error[high], pairs
+        "estimate", rows, others, blank, blank, value[rows], value[others], error[rows],
+        error[others],
     )
 
 
-def _start_range(
-    size: np.ndarray, share: np.ndarray, floor: float, z: float
-) -> tuple[_Tests, tuple[np.ndarray, np.ndarray]] | None:
-    """Return the lowest and highest share in each bin with limits for every pair.
+def _range_tests(
+    kind: str, size: np.ndarray, share: np.ndarray, member: np.ndarray, z: float
+) -> list[tuple[_Tests, tuple[np.ndarray, np.ndarray]]]:
+    """Return the lowest and highest share of the members in each bin.
 
-    The limits combine the full range with the widest error bar on either side,
-    so no pair of groups can differ by more. The cost is linear in the groups.
+    The limits hold the full range plus the widest error bar on each side. They
+    bound the difference of every pair of members at linear cost.
     """
 
-    found = _compare_groups("start", size, share, floor)
-    if not found:
-        return None
-    pair = found[0]
-    enough = size >= floor
-    low, high = _wilson_interval(share, np.where(enough, size, 1.0), z)
-    below = np.max(np.where(enough, share - low, 0.0), axis=0)[pair.states, pair.bins]
-    above = np.max(np.where(enough, high - share, 0.0), axis=0)[pair.states, pair.bins]
-    difference, half = pair.value - pair.reference, np.hypot(below, above)
-    return pair, (difference - half, difference + half)
+    states, bins = np.nonzero(np.count_nonzero(member, axis=0) >= 2)
+    if not states.size:
+        return []
+    kept = np.where(member, share, np.nan)[:, states, bins]
+    counted = np.where(member, size, 1.0)[:, states, bins]
+    column = np.arange(states.size)
+    low = np.nanargmin(kept, axis=0)
+    # The last maximum differs from the first minimum if all shares are equal.
+    high = size.shape[0] - 1 - np.nanargmax(kept[::-1], axis=0)
+    lower, upper = _wilson_interval(kept, counted, z)
+    half = np.hypot(np.nanmax(kept - lower, axis=0), np.nanmax(upper - kept, axis=0))
+    span = kept[low, column] - kept[high, column]
+    pair = _select(
+        kind,
+        (low, states, bins),
+        high,
+        (kept[low, column], counted[low, column]),
+        (kept[high, column], counted[high, column]),
+    )
+    return [(pair, (span - half, span + half))]
 
 
-def _window_links(
-    size: np.ndarray, share: np.ndarray, floor: float, z: float, tolerance: float
-) -> tuple[list[_Tests], np.ndarray]:
-    """Link windows through bins in which a pair demonstrably agrees.
+def _plan_window_links(evidence: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndarray]:
+    """Choose the bins that link the windows from the evidence alone.
 
-    A pair needs enough samples and agreement for every reported quantity.
-    Returns the links and a mask of the windows that they reach from the first.
+    The plan never looks at the shares. Searching for a bin that happens to agree
+    would need a correction for every candidate. In each bin the window with the
+    most evidence leads, and the strongest links that connect all windows are
+    kept. Returns the members of each bin, shape ``(W, B)``, and a mask of the
+    windows that the plan connects to the first one.
     """
 
-    present = np.all(size >= floor, axis=1)
-    reached = np.zeros(size.shape[0], dtype=bool)
-    reached[0] = True
-    waiting, links = [0], []
-    while waiting:
-        row = waiting.pop()
-        other, bins = np.nonzero(present & present[row] & ~reached[:, None])
-        if not other.size:
-            continue
-        states = np.tile(np.arange(size.shape[1]), other.size)
-        other, bins = np.repeat(other, size.shape[1]), np.repeat(bins, size.shape[1])
-        index = np.full(other.size, row), states, bins
-        pairs = _select(
-            "window",
-            index,
-            other,
-            (share[index], size[index]),
-            (share[other, states, bins], size[other, states, bins]),
-            0,
-        )
-        lower, upper = pairs.limits(z)
-        agree = np.all(
-            ((lower >= -tolerance) & (upper <= tolerance)).reshape(-1, size.shape[1]), axis=1
-        )
-        rows, first = np.unique(other[:: size.shape[1]][agree], return_index=True)
-        if not rows.size:
-            continue
-        # Keep one bin for each new link.
-        chosen = np.flatnonzero(agree)[first][:, None] * size.shape[1] + np.arange(size.shape[1])
-        links.append(pairs.take(chosen.reshape(-1)))
-        reached[rows] = True
-        waiting.extend(rows.tolist())
-    return links, reached
+    present = evidence >= floor
+    lead = np.argmax(evidence, axis=0)
+    rows, bins = np.nonzero(present & (np.arange(evidence.shape[0])[:, None] != lead))
+    order = np.argsort(-evidence[rows, bins], kind="stable")
+    root = list(range(evidence.shape[0]))
+
+    def find(row: int) -> int:
+        while root[row] != row:
+            root[row] = root[root[row]]
+            row = root[row]
+        return row
+
+    member = np.zeros_like(present)
+    for row, column in zip(rows[order].tolist(), bins[order].tolist(), strict=True):
+        one, two = find(row), find(int(lead[column]))
+        if one != two:
+            root[one] = two
+            member[[row, lead[column]], column] = True
+    first = find(0)
+    return member, np.array([find(row) == first for row in range(len(root))])
 
 
 def _bin_names(edges: np.ndarray, indices: np.ndarray) -> str:
@@ -617,14 +607,17 @@ def diagnose_hidden_state_mixing(
 
     - At least two starts that each cover every bin. In each bin the full range
       over the starts, with its error bars, fits the tolerance.
-    - Bins in which two windows agree link all windows.
+    - Shared bins link all windows. The links with the most evidence are chosen
+      before any share is compared. The full range of the windows linked in a bin,
+      with its error bars, fits the tolerance. Other overlaps are only screened
+      for a conflict.
     - The first and second halves of all runs together agree in every bin.
     - Each start has ``min_passages`` in both directions.
     - The supplied estimates of the starts agree, if there are any.
 
-    Only independent observations of the hidden state inside a core support a
-    pass. A run that never changes its core supports none, so a range in which
-    the state never changes stays insufficient. Such a run can still conflict.
+    Only changes between the cores that show inside the reported range support a
+    pass. A run or half without one supports none there, so a range in which the
+    state never changes stays insufficient. Such a run can still conflict.
 
     The criteria depend on the system and on the accuracy you need, so they have
     no defaults. Fix them before you look at the result.
@@ -723,7 +716,6 @@ def diagnose_hidden_state_mixing(
         "window": np.array([window_rows[key[1]] for key in keys]),
         "run": np.arange(len(keys)),
     }
-    estimates: _Tests | None = None
     table = np.empty((0, 2))
     if start_estimates is not None:
         if set(start_estimates) != set(starts):
@@ -733,7 +725,6 @@ def diagnose_hidden_state_mixing(
             raise ValueError("start_estimates needs a finite value and error for each start")
         if np.any(table[:, 1] < 0.0):
             raise ValueError("start_estimates needs nonnegative errors")
-        estimates = _compare_estimates(table[:, 0], table[:, 1])
 
     # Whole runs, first halves and second halves.
     claimed, proven, shares = np.zeros((3, 3, len(runs), 2, n_bins))
@@ -793,13 +784,10 @@ def diagnose_hidden_state_mixing(
     normal = NormalDist()
     tail = 0.5 * (1.0 - confidence)
     z_agree = -normal.inv_cdf(tail)
-    screens = [] if estimates is None else [estimates]
     # Comparisons that a pass requires, with their limits.
     needs: list[tuple[_Tests, tuple[np.ndarray, np.ndarray]]] = []
-    if estimates is not None:
-        half = z_agree * float(np.hypot(*np.sort(table[:, 1])[-2:]))
-        difference = estimates.value - estimates.reference
-        needs.append((estimates, (difference - half, difference + half)))
+    halves: list[_Tests] = []
+    screened: dict[str, _Shares] = {}
     support = {}
     linked = np.ones(1, dtype=bool)
     for level in _LEVELS:
@@ -808,26 +796,23 @@ def diagnose_hidden_state_mixing(
             if level == "run"
             else [part.grouped(codes[level], len(labels[level])) for part in parts]
         )
-        screens += _compare_groups(level, whole.claimed, whole.claimed_share, floor)
-        screens += _compare_halves(
+        screened[level] = whole
+        halves += _compare_halves(
             f"{level}_drift",
             (early.claimed, late.claimed),
             (early.claimed_share, late.claimed_share),
             floor,
         )
-        if level == "start":
-            span = _start_range(whole.proven, whole.proven_share, floor, z_agree)
-            if span is not None:
-                needs.append(span)
-        elif level == "window":
-            links, linked = _window_links(
-                whole.proven, whole.proven_share, floor, z_agree, tolerance
-            )
-            needs += [(item, item.limits(z_agree)) for item in links]
-        if level != "run":
-            support[level] = _freeze_array(np.min(whole.proven, axis=1), dtype=np.float64)
+        if level == "run":
+            continue
+        support[level] = _freeze_array(np.min(whole.proven, axis=1), dtype=np.float64)
+        member = whole.proven >= floor
+        if level == "window":
+            planned, linked = _plan_window_links(support[level], floor)
+            member = np.broadcast_to(planned[:, None, :], member.shape)
+        needs += _range_tests(level, whole.proven, whole.proven_share, member, z_agree)
     _, early, late = (part.grouped(np.zeros(len(runs), dtype=np.int64), 1) for part in parts)
-    screens += _compare_halves(
+    halves += _compare_halves(
         "drift", (early.claimed, late.claimed), (early.claimed_share, late.claimed_share), floor
     )
     needs += [
@@ -836,7 +821,26 @@ def diagnose_hidden_state_mixing(
             "drift", (early.proven, late.proven), (early.proven_share, late.proven_share), floor
         )
     ]
-    z_conflict = -normal.inv_cdf(tail / max(1, sum(item.family for item in screens)))
+    n_tables = table.shape[0]
+    family = (
+        sum(_group_family(item.claimed, floor) for item in screened.values())
+        + sum(item.rows.size for item in halves)
+        + n_tables * (n_tables - 1) // 2
+    )
+    z_conflict = -normal.inv_cdf(tail / max(1, family))
+    screens = halves
+    for level, item in screened.items():
+        screens += _compare_groups(level, item.claimed, item.claimed_share, floor, z_conflict)
+    if n_tables > 1:
+        value, error = table.T
+        above = int(np.argmax(value - z_conflict * error))
+        below = int(np.argmin(value + z_conflict * error))
+        if above != below:
+            screens.append(_estimate_pair(value, error, above, below))
+        low, high = int(np.argmin(value)), n_tables - 1 - int(np.argmax(value[::-1]))
+        half = z_agree * float(np.hypot(*np.sort(error)[-2:]))
+        span = np.array([value[low] - value[high]])
+        needs.append((_estimate_pair(value, error, low, high), (span - half, span + half)))
     comparisons: list[HiddenStateComparison] = []
     conflicts: dict[str, list[HiddenStateComparison]] = {}
     unresolved: dict[str, int] = {}
@@ -930,7 +934,7 @@ def diagnose_hidden_state_mixing(
         """Explain which required comparisons are missing or unresolved."""
 
         found = [item for item, _ in needs if item.kind == kind]
-        if kind != "estimate":
+        if kind in ("start", "drift"):
             filled = np.zeros((n_quantities, n_bins), dtype=bool)
             for item in found:
                 filled[item.states, item.bins] = True
@@ -951,9 +955,9 @@ def diagnose_hidden_state_mixing(
         judge(
             "windows",
             ("window",),
-            f"no agreement in a shared bin links {_names(apart)} to {windows[0]!r}."
+            f"no bin with enough evidence links {_names(apart)} to {windows[0]!r}."
             if apart
-            else "",
+            else gap("window"),
         )
     # Single runs are screened for contradictions only. Agreement rests on the
     # pooled groups, so runs that are too short to compare do not block a pass.

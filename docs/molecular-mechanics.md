@@ -156,17 +156,25 @@ start must show the same share of each hidden state.
 passages in both directions and looks for drift.
 
 This example assumes that `records` holds one entry for each run. `distance`
-is the biased coordinate in Å and `torsion` is the hidden one in radians.
+is the biased coordinate in Å and `torsion` is the hidden one in radians, with
+any number of full turns.
 
 ```python
 import numpy as np
 
-from mlx_atomistic.enhanced_sampling import HiddenStateRun, diagnose_hidden_state_mixing
+from mlx_atomistic.enhanced_sampling import (
+    HiddenStateRun,
+    diagnose_hidden_state_mixing,
+    wrap_periodic_angle,
+)
 
 
 def torsion_state(angle):
-    """Label the two cores 0 and 1, and everything between them -1."""
-    return np.where(np.abs(angle) < 0.7, 0, np.where(np.abs(angle) > 2.4, 1, -1))
+    """Label the cores around 0 and pi as 0 and 1, and all other angles -1."""
+    if not np.all(np.isfinite(angle)):
+        raise ValueError("torsions must be finite")
+    turn = np.abs(wrap_periodic_angle(angle))  # 0 at 0 and at 2 pi, pi at pi
+    return np.where(turn < 0.7, 0, np.where(turn > 2.4, 1, -1))
 
 
 runs = [
@@ -193,9 +201,10 @@ for reason in result.reasons:
 ```
 
 - **`pass`**: at least two starts each cover every bin. In each bin the full
-  range over the starts, with its error bars, fits the tolerance. Bins in which
-  two windows agree link all windows, the halves of the runs agree, and each
-  start crossed often enough in both directions.
+  range over the starts, with its error bars, fits the tolerance. Shared bins
+  link all windows, and the windows linked in a bin agree in the same way. The
+  halves of the runs agree, and each start crossed often enough in both
+  directions.
 - **`conflict`**: parts of the data that agree in a mixed ensemble differ by
   more than the tolerance and their own error bars. This includes a start, a
   window or a run whose own halves differ. Longer runs help only if the hidden
@@ -203,10 +212,15 @@ for reason in result.reasons:
 - **`insufficient`**: the data cannot decide. One start alone always gives
   this result unless its own data already conflict.
 
-Only a run that changes its hidden state supports a pass. A run that stays in
-one core, or that visits the bin only between the cores, supports none, but it
-can still reveal a conflict. A range in which the state never changes
-therefore stays `insufficient`, even if one state is truly dominant there.
+Only changes of the hidden state that show inside the reported range support a
+pass. A run that stays in one core there, or that is always between the cores,
+supports none, but it can still reveal a conflict. A range in which the state
+never changes therefore stays `insufficient`, even if one state is truly
+dominant there. No run counts for more than its number of changes in the range.
+
+The links between windows are planned from the amount of evidence, before any
+share is compared. Other overlaps are screened for a conflict, but a small
+difference there that stays unresolved does not block a pass.
 
 `result.comparisons` lists what a pass requires and every conflict, with
 confidence limits. `result.runs` lists effective samples and passages for each

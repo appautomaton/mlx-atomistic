@@ -22,6 +22,7 @@ from mlx_atomistic.enhanced_sampling import (
     pmf_1d_from_mbar,
     solve_mbar,
 )
+from mlx_atomistic.enhanced_sampling.mixing import _plan_window_links, _range_tests
 
 SEEDS = tuple(range(20))
 X = np.linspace(-2.0, 2.0, 401)
@@ -213,7 +214,7 @@ def test_reference_shares_match_across_windows_only_in_equilibrium():
     x, h = _independent(0, 20_000)
     result = diagnose_hidden_state_mixing(_runs(x, h), **CRITERIA)
     links = [item for item in result.comparisons if item.kind == "window" and item.state == 1]
-    assert len(links) == CENTERS.size - 1
+    assert {name for item in links for name in (item.label, item.reference_label)} == set(range(6))
     for item in links:
         column = int(np.searchsorted(EDGES, np.mean(item.coordinate_bin))) - 1
         error = 0.5 * (item.upper - item.lower)
@@ -290,7 +291,7 @@ def test_opposite_trapped_starts_conflict_at_matched_coordinate():
     assert result.verdict == result.checks["starts"] == "conflict"
     worst = [c for c in result.comparisons if c.kind == "start" and c.state == 1]
     assert len(worst) == EDGES.size - 1 and {c.status for c in worst} == {"conflict"}
-    assert all((c.value, c.reference) == (0.0, 1.0) for c in worst)
+    assert all({c.value, c.reference} == {0.0, 1.0} for c in worst)
     assert any(reason.startswith("starts: ") for reason in result.reasons)
 
 
@@ -312,19 +313,15 @@ def test_short_mixed_runs_are_insufficient_rather_than_conflicting(frames):
 
 
 def test_many_short_runs_can_pass_on_pooled_evidence():
-    x, h = _independent(9, 400, n_starts=16)
-    criteria = {
-        **CRITERIA,
-        "coordinate_edges": [EDGES[0], EDGES[5], EDGES[-1]],
-        "population_tolerance": 0.3,
-        "min_effective_samples": 410.0,
-    }
-    result = diagnose_hidden_state_mixing(_runs(x, h), **criteria)
-    # No run has 410 frames, so only starts and windows can be compared.
+    shares = {(start, window): np.full(150, 0.5) for start in range(16) for window in range(4)}
+    result = diagnose_hidden_state_mixing(
+        _coin_runs(shares, seed=19),
+        **{**ONE_BIN, "population_tolerance": 0.3, "min_effective_samples": 160.0},
+    )
+    # No run has 160 frames, so only starts and windows can be compared.
     assert result.checks["runs"] == "not_applicable" and result.passed
-    assert {item.kind for item in result.comparisons} == {"start", "window", "drift"}
-    # Every pair of starts is covered, and the report stays linear in their number.
-    assert len(result.comparisons) == 2 * (2 + (CENTERS.size - 1) + 2)
+    # One record covers every pair, so the report does not grow with the runs.
+    assert [item.kind for item in result.comparisons] == ["start", "window", "drift"]
 
 
 def test_changing_shares_within_every_run_are_reported_as_drift():
@@ -496,6 +493,114 @@ def test_runs_that_never_change_state_support_no_pass():
     assert result.verdict == "insufficient" and np.all(result.start_effective_samples == 0.0)
 
 
+def test_changes_outside_the_range_support_no_pass_inside_it():
+    # The state changes only while the coordinate is outside the reported range.
+    state = np.tile([0] * 4 + [1] * 4, 1_000)
+    runs = [
+        HiddenStateRun(start, "w", np.where(state == 0, 0.5, 1.5) + offset, state)
+        for start, offset in (("a", 0.0), ("b", 0.1))
+    ]
+    criteria = {**ONE_BIN, "min_dwell_samples": 4}
+    result = diagnose_hidden_state_mixing(runs, **criteria)
+    assert result.verdict == result.checks["coverage"] == result.checks["drift"] == "insufficient"
+    assert np.all(result.start_effective_samples == 0.0)
+    # The full trajectory still counts for passages and correlation times.
+    assert result.checks["passages"] == "pass"
+    assert result.runs[0].forward_passages == 1_000 and result.runs[0].effective_samples > 1_000
+
+    # Changes inside the range in one half only support neither half comparison.
+    first = np.tile([0] * 4 + [1] * 4, 500)
+    late = [
+        HiddenStateRun(
+            run.start, "w",
+            np.concatenate([np.full(first.size, 0.5), run.coordinate[first.size :]])
+            + 1e-3 * index, state,
+        )
+        for index, run in enumerate(runs)
+    ]
+    result = diagnose_hidden_state_mixing(late, **criteria)
+    assert result.checks["drift"] != "pass" and not result.passed
+
+    # A single change inside the range is one observation, not thousands.
+    x = np.where(state == 0, 0.5, 1.5)
+    x[np.flatnonzero(state == 1)[2_000]] = 0.5
+    single = [replace(run, coordinate=x + 0.1 * index) for index, run in enumerate(runs)]
+    result = diagnose_hidden_state_mixing(single, **criteria)
+    assert result.verdict == "insufficient" and np.max(result.start_effective_samples) == 2.0
+
+
+def _five_windows(levels, frames, seed):
+    shares = {
+        (start, window): np.full(size, level)
+        for start in "ab"
+        for window, (level, size) in enumerate(zip(levels, frames, strict=True))
+    }
+    return _coin_runs(shares, seed=seed)
+
+
+def test_uncertain_outliers_cannot_hide_a_precise_conflict():
+    runs = _five_windows(
+        (0.40, 0.41, 0.50, 0.59, 0.60), (400, 100_000, 100_000, 100_000, 400), seed=15
+    )
+    result = diagnose_hidden_state_mixing(runs, **ONE_BIN)
+    assert result.verdict == result.checks["windows"] == "conflict"
+    pairs = {
+        frozenset((c.label, c.reference_label))
+        for c in result.comparisons
+        if c.kind == "window" and c.status == "conflict"
+    }
+    assert frozenset((1, 3)) in pairs
+
+    # The same holds for the estimates of the starts.
+    levels = {start: (value, error) for start, value, error in (
+        (0, -0.1, 0.5), (1, 0.0, 0.001), (2, 0.5, 0.001), (3, 1.0, 0.001), (4, 1.1, 0.5),
+    )}
+    runs = _coin_runs({(start, 0): np.full(6_000, 0.5) for start in levels}, seed=16)
+    result = diagnose_hidden_state_mixing(
+        runs, **ONE_BIN, start_estimates=levels, estimate_tolerance=0.6
+    )
+    assert result.verdict == result.checks["estimates"] == "conflict"
+    found = [c for c in result.comparisons if c.kind == "estimate" and c.status == "conflict"]
+    assert [{c.label, c.reference_label} for c in found] == [{1, 3}]
+
+
+def test_a_chain_of_small_steps_does_not_link_windows_that_differ():
+    # The ends differ by 0.18. The error bars are too wide to call it a conflict.
+    runs = _five_windows((0.41, 0.50, 0.59), (1_200, 1_200, 1_200), seed=17)
+    result = diagnose_hidden_state_mixing(runs, **ONE_BIN)
+    assert result.verdict == result.checks["windows"] == "insufficient"
+
+
+def _links(size, share, floor, z, tolerance):
+    """Return whether the planned links agree for shares of shape ``(W, 1, B)``."""
+
+    member, linked = _plan_window_links(size[:, 0], floor)
+    ((_, (lower, _)),) = _range_tests("window", size, share, member[:, None], z)
+    return bool(np.all(linked)) and bool(np.all(lower >= -tolerance))
+
+
+def test_searching_many_bins_does_not_create_a_link():
+    # Two windows differ by exactly the tolerance in every bin. Any link is false.
+    rng = np.random.default_rng(18)
+    n_bins, size = 20, 4_000
+    false_links = 0
+    for _ in range(400):
+        share = np.stack([
+            rng.binomial(size, level, n_bins) / size for level in (0.425, 0.575)
+        ])[:, None, :]
+        false_links += _links(np.full(share.shape, float(size)), share, 100.0, 1.96, 0.15)
+    assert false_links <= 0.05 * 400
+
+
+def test_links_use_the_bin_with_the_most_evidence_and_connect_every_window():
+    evidence = np.array([[900.0, 300.0, 0.0], [500.0, 800.0, 90.0], [0.0, 400.0, 700.0]])
+    member, linked = _plan_window_links(evidence, 100.0)
+    # The first two windows share two bins. The left one has more evidence.
+    assert member.tolist() == [[True, False, False], [True, True, False], [False, True, False]]
+    assert linked.tolist() == [True, True, True]
+    assert _plan_window_links(evidence, 450.0)[1].tolist() == [True, True, False]
+
+
 def test_two_starts_must_cover_the_whole_reported_range():
     half = np.full(6_000, 0.5)
 
@@ -549,8 +654,13 @@ def test_an_unresolved_overlap_does_not_link_windows():
     result = diagnose_hidden_state_mixing(_coin_runs(shares, seed=10, coordinate=place), **criteria)
     assert np.all(result.window_effective_samples[:, 1] >= 100.0)
     assert result.checks["windows"] == "insufficient"
-    links = {(c.label, c.reference_label) for c in result.comparisons if c.kind == "window"}
-    assert links == {(0, 1)}
+    links = {
+        frozenset((c.label, c.reference_label)): c.status
+        for c in result.comparisons
+        if c.kind == "window"
+    }
+    assert links[frozenset((0, 1))] == links[frozenset((2, 3))] == "agree"
+    assert sorted(links.values()) == ["agree", "agree", "unresolved"]
 
 
 def test_the_range_over_all_starts_must_fit_the_tolerance():
