@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from math import floor, pi, sqrt
+from math import floor, isqrt, pi, sqrt
 
 import numpy as np
 from scipy.special import erfc
@@ -13,6 +13,8 @@ from scipy.special import erfc
 from mlx_atomistic.core import Cell
 
 _EWALD_LATTICE_CACHE_LIMIT = 32
+# Maximum entries per real-space array (pairs, or pairs times half-translations).
+# A vector entry has three FP64 components. Opposite images run sequentially.
 _REAL_PAIR_CHUNK_BUDGET = 250_000
 _RECIPROCAL_PHASE_CHUNK_BUDGET = 2_000_000
 _COINCIDENT_SITE_TOL_BOHR = 1.0e-10
@@ -373,78 +375,148 @@ def _validated_ewald_parameters(
 
 def _minimum_image_pair_displacements(
     parameters: _EwaldParameters,
+    row: int,
+    column: int,
+    count: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return upper-triangle pair indices, minimum-image vectors and squared distances."""
+    """Build one row-major interval of the strict upper triangle, even within a row."""
 
-    n_ions = int(parameters.centers.shape[0])
-    i_upper, j_upper = np.triu_indices(n_ions, k=1)
-    if i_upper.size == 0:
-        return (
-            i_upper,
-            j_upper,
-            np.empty((0, 3), dtype=np.float64),
-            np.empty((0,), dtype=np.float64),
-        )
-    delta_frac = (
-        parameters.wrapped_fractional[i_upper] - parameters.wrapped_fractional[j_upper]
-    )
-    delta_frac -= np.rint(delta_frac)
-    diff_upper = delta_frac @ parameters.direct_matrix
-    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
-    tol2 = _COINCIDENT_SITE_TOL_BOHR * _COINCIDENT_SITE_TOL_BOHR
-    if np.any(norm2_upper <= tol2):
-        idx = int(np.argmin(norm2_upper))
-        distance = sqrt(float(norm2_upper[idx]))
+    n_ions = len(parameters.centers)
+    if not 0 <= row < column < n_ions:
+        raise ValueError("invalid Ewald upper-triangle start")
+    trailing = n_ions - row - 1
+    available = n_ions - column + trailing * (trailing - 1) // 2
+    if not 0 < count <= min(_REAL_PAIR_CHUNK_BUDGET, available):
+        raise ValueError("invalid Ewald pair block size")
+    left = np.empty(count, dtype=np.intp)
+    right = np.empty(count, dtype=np.intp)
+    offset = 0
+    while offset < count:
+        take = min(n_ions - column, count - offset)
+        left[offset : offset + take] = row
+        right[offset : offset + take] = np.arange(column, column + take)
+        offset += take
+        row += 1
+        column = row + 1
+
+    delta = parameters.wrapped_fractional[left] - parameters.wrapped_fractional[right]
+    delta -= np.rint(delta)
+    vectors = delta @ parameters.direct_matrix
+    norm2 = np.sum(vectors * vectors, axis=1)
+    if np.any(norm2 <= _COINCIDENT_SITE_TOL_BOHR * _COINCIDENT_SITE_TOL_BOHR):
+        idx = int(np.argmin(norm2))
+        distance = sqrt(float(norm2[idx]))
         msg = (
             "periodic ionic sites must not coincide modulo the lattice "
-            f"(ions {int(i_upper[idx])} and {int(j_upper[idx])} are separated by "
+            f"(ions {int(left[idx])} and {int(right[idx])} are separated by "
             f"{distance:.3e} bohr)"
         )
         raise ValueError(msg)
-    return i_upper, j_upper, diff_upper, norm2_upper
+    return left, right, vectors, norm2
+
+
+def _real_image_blocks(
+    parameters: _EwaldParameters,
+    vectors: np.ndarray,
+    norm2: np.ndarray,
+    *,
+    need_vectors: bool,
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None]]:
+    """Yield in-cutoff pair offsets, distances and optional signed image vectors."""
+
+    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
+    central = np.flatnonzero((norm2 > 1.0e-28) & (norm2 <= cutoff2))
+    if central.size:
+        yield central, np.sqrt(norm2[central]), vectors[central] if need_vectors else None
+    del central
+
+    # Limit the Cartesian product before forming dot products or masks. The
+    # final pair block can use a wider translation slice than the others.
+    shifts = parameters.lattice.half_real_translations
+    shift_norm2 = parameters.lattice.half_real_norm2
+    width = _REAL_PAIR_CHUNK_BUDGET // len(norm2)
+    for start in range(0, len(shifts), width):
+        stop = start + width
+        translations = shifts[start:stop]
+        twice_dot = vectors @ translations.T
+        twice_dot *= 2.0
+        base = norm2[:, None] + shift_norm2[None, start:stop]
+        for sign in (1.0, -1.0):
+            dist2 = base + twice_dot if sign > 0 else base - twice_dot
+            pair, image = np.nonzero((dist2 > 1.0e-28) & (dist2 <= cutoff2))
+            if pair.size:
+                distances = np.sqrt(dist2[pair, image])
+                displacement = None
+                if need_vectors:
+                    displacement = vectors[pair] + sign * translations[image]
+                yield pair, distances, displacement
+                del distances, displacement
+            del dist2, pair, image
+        del twice_dot, base
+
+
+def _ewald_real_pairs(
+    parameters: _EwaldParameters,
+    *,
+    forces: np.ndarray | None = None,
+    stress: np.ndarray | None = None,
+) -> float:
+    """Sum distinct-pair energy or add the requested derivatives to their outputs."""
+
+    n_ions = len(parameters.centers)
+    remaining = n_ions * (n_ions - 1) // 2
+    # Reserve room for a useful translation block even when the lattice
+    # alone exceeds the budget. A zero-shift-only sum can use the whole tile.
+    budget = _REAL_PAIR_CHUNK_BUDGET
+    shift_count = len(parameters.lattice.half_real_translations)
+    pair_limit = budget // max(1, min(shift_count, isqrt(budget)))
+    eta = parameters.eta
+    eta_coeff = 2.0 * eta / sqrt(pi)
+    derivative = forces is not None or stress is not None
+    energy = 0.0
+    row, column = 0, 1
+    while remaining:
+        count = min(remaining, pair_limit)
+        left, right, vectors, norm2 = _minimum_image_pair_displacements(
+            parameters, row, column, count
+        )
+        products = parameters.charge[left] * parameters.charge[right]
+        for pair, distances, displacement in _real_image_blocks(
+            parameters, vectors, norm2, need_vectors=derivative
+        ):
+            eta_d = eta * distances
+            if displacement is None:
+                energy += float(np.sum(products[pair] * erfc(eta_d) / distances))
+            else:
+                inv_d2 = 1.0 / (distances * distances)
+                coeff = products[pair] * (
+                    erfc(eta_d) * inv_d2 / distances
+                    + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
+                )
+                pair_forces = coeff[:, None] * displacement
+                if forces is not None:
+                    # Scatter repeated ions without a full-length bincount for each tile.
+                    np.add.at(forces, left[pair], pair_forces)
+                    np.subtract.at(forces, right[pair], pair_forces)
+                if stress is not None:
+                    stress += (pair_forces.T @ displacement) / parameters.volume
+                del inv_d2, coeff, pair_forces
+            del pair, distances, displacement, eta_d
+
+        remaining -= count
+        row, column = int(left[-1]), int(right[-1]) + 1
+        if column == n_ions:
+            row += 1
+            column = row + 1
+        # Drop all tile references before constructing the next block.
+        del left, right, vectors, norm2, products
+    return energy
 
 
 def _ewald_real_energy(parameters: _EwaldParameters) -> float:
     charge = parameters.charge
-    eta = parameters.eta
-    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
-    energy = float(np.dot(charge, charge)) * parameters.lattice.self_image_energy_factor
-
-    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
-        parameters
-    )
-    n_pairs = int(i_upper.size)
-    if n_pairs == 0:
-        return energy
-    q_upper = charge[i_upper] * charge[j_upper]
-
-    mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
-    if np.any(mask0):
-        d0 = np.sqrt(norm2_upper[mask0])
-        energy += float(np.sum(q_upper[mask0] * erfc(eta * d0) / d0))
-
-    shifts = parameters.lattice.half_real_translations
-    shift_norm2 = parameters.lattice.half_real_norm2
-    n_shifts = int(shifts.shape[0])
-    if n_shifts == 0:
-        return energy
-    chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
-    for start in range(0, n_pairs, chunk_pairs):
-        end = start + chunk_pairs
-        du = diff_upper[start:end]
-        n2 = norm2_upper[start:end]
-        qu = q_upper[start:end]
-        dot = du @ shifts.T
-        base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
-        for sign in (1.0, -1.0):
-            dist2 = base_plus_shift2 + (2.0 * sign) * dot
-            mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
-            if not np.any(mask):
-                continue
-            p_idx, s_idx = np.nonzero(mask)
-            distances = np.sqrt(dist2[p_idx, s_idx])
-            energy += float(np.sum(qu[p_idx] * erfc(eta * distances) / distances))
-    return energy
+    self_images = float(np.dot(charge, charge)) * parameters.lattice.self_image_energy_factor
+    return self_images + _ewald_real_pairs(parameters)
 
 
 def _ewald_reciprocal_energy(parameters: _EwaldParameters) -> float:
@@ -469,87 +541,9 @@ def _ewald_reciprocal_energy(parameters: _EwaldParameters) -> float:
     return energy * (4.0 * pi / parameters.volume)
 
 
-def _accumulate_pair_forces(
-    forces: np.ndarray,
-    i_idx: np.ndarray,
-    j_idx: np.ndarray,
-    pair_forces: np.ndarray,
-    n_ions: int,
-) -> None:
-    for axis in range(3):
-        column = pair_forces[:, axis]
-        forces[:, axis] += np.bincount(i_idx, weights=column, minlength=n_ions)
-        forces[:, axis] -= np.bincount(j_idx, weights=column, minlength=n_ions)
-
-
 def _ewald_real_forces(parameters: _EwaldParameters) -> np.ndarray:
-    charge = parameters.charge
-    n_ions = int(parameters.centers.shape[0])
     forces = np.zeros_like(parameters.centers)
-    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
-        parameters
-    )
-    n_pairs = int(i_upper.size)
-    if n_pairs == 0:
-        return forces
-
-    eta = parameters.eta
-    eta_coeff = 2.0 * eta / sqrt(pi)
-    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
-    q_upper = charge[i_upper] * charge[j_upper]
-
-    mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
-    if np.any(mask0):
-        d0 = np.sqrt(norm2_upper[mask0])
-        eta_d = eta * d0
-        inv_d2 = 1.0 / (d0 * d0)
-        coeff = q_upper[mask0] * (
-            erfc(eta_d) * inv_d2 / d0 + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
-        )
-        _accumulate_pair_forces(
-            forces,
-            i_upper[mask0],
-            j_upper[mask0],
-            coeff[:, None] * diff_upper[mask0],
-            n_ions,
-        )
-
-    shifts = parameters.lattice.half_real_translations
-    shift_norm2 = parameters.lattice.half_real_norm2
-    n_shifts = int(shifts.shape[0])
-    if n_shifts == 0:
-        return forces
-    chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
-    for start in range(0, n_pairs, chunk_pairs):
-        end = start + chunk_pairs
-        iu = i_upper[start:end]
-        ju = j_upper[start:end]
-        du = diff_upper[start:end]
-        n2 = norm2_upper[start:end]
-        qu = q_upper[start:end]
-        dot = du @ shifts.T
-        base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
-        for sign in (1.0, -1.0):
-            dist2 = base_plus_shift2 + (2.0 * sign) * dot
-            mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
-            if not np.any(mask):
-                continue
-            p_idx, s_idx = np.nonzero(mask)
-            distances = np.sqrt(dist2[p_idx, s_idx])
-            disp = du[p_idx] + sign * shifts[s_idx]
-            eta_d = eta * distances
-            inv_d2 = 1.0 / (distances * distances)
-            coeff = qu[p_idx] * (
-                erfc(eta_d) * inv_d2 / distances
-                + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
-            )
-            _accumulate_pair_forces(
-                forces,
-                iu[p_idx],
-                ju[p_idx],
-                coeff[:, None] * disp,
-                n_ions,
-            )
+    _ewald_real_pairs(parameters, forces=forces)
     return forces
 
 
@@ -593,56 +587,8 @@ def _ewald_analytic_stress(parameters: _EwaldParameters) -> np.ndarray:
     n_ions = int(centers.shape[0])
     volume = parameters.volume
     eta = parameters.eta
-    eta_coeff = 2.0 * eta / sqrt(pi)
-    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
     stress = float(np.dot(charge, charge)) * parameters.lattice.self_image_stress_matrix
-
-    i_upper, j_upper, diff_upper, norm2_upper = _minimum_image_pair_displacements(
-        parameters
-    )
-    n_pairs = int(i_upper.size)
-    if n_pairs > 0:
-        q_upper = charge[i_upper] * charge[j_upper]
-
-        mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
-        if np.any(mask0):
-            d0 = np.sqrt(norm2_upper[mask0])
-            disp0 = diff_upper[mask0]
-            eta_d = eta * d0
-            inv_d2 = 1.0 / (d0 * d0)
-            coeff = q_upper[mask0] * (
-                erfc(eta_d) * inv_d2 / d0
-                + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
-            )
-            stress += ((coeff[:, None] * disp0).T @ disp0) / volume
-
-        shifts = parameters.lattice.half_real_translations
-        shift_norm2 = parameters.lattice.half_real_norm2
-        n_shifts = int(shifts.shape[0])
-        if n_shifts > 0:
-            chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
-            for start in range(0, n_pairs, chunk_pairs):
-                end = start + chunk_pairs
-                du = diff_upper[start:end]
-                n2 = norm2_upper[start:end]
-                qu = q_upper[start:end]
-                dot = du @ shifts.T
-                base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
-                for sign in (1.0, -1.0):
-                    dist2 = base_plus_shift2 + (2.0 * sign) * dot
-                    mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
-                    if not np.any(mask):
-                        continue
-                    p_idx, s_idx = np.nonzero(mask)
-                    distances = np.sqrt(dist2[p_idx, s_idx])
-                    disp = du[p_idx] + sign * shifts[s_idx]
-                    eta_d = eta * distances
-                    inv_d2 = 1.0 / (distances * distances)
-                    coeff = qu[p_idx] * (
-                        erfc(eta_d) * inv_d2 / distances
-                        + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
-                    )
-                    stress += ((coeff[:, None] * disp).T @ disp) / volume
+    _ewald_real_pairs(parameters, stress=stress)
 
     g_vectors = parameters.lattice.g_vectors
     g_damping = parameters.lattice.g_damping
