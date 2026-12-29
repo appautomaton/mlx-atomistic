@@ -77,7 +77,10 @@ def _build_ideal_peptide_structure(
             n_pos = nerf_place(prev_n, prev_ca, prev_c, 1.335, 116.6, 135.0)
             ca_pos = nerf_place(prev_ca, prev_c, n_pos, 1.458, 121.7, 180.0)
             c_pos = nerf_place(prev_c, n_pos, ca_pos, 1.525, 111.2, -135.0)
-        o_pos = nerf_place(n_pos, ca_pos, c_pos, 1.231, 120.8, 180.0)
+        # Keep the carbonyl opposite the next N in the peptide plane.
+        # At the free end there is no following N to define that plane.
+        o_dihedral = 135.0 - 180.0 if idx + 1 < len(sequence) else 180.0
+        o_pos = nerf_place(n_pos, ca_pos, c_pos, 1.231, 120.8, o_dihedral)
 
         atoms = [
             AtomRecord(name="N", element="N", position=n_pos),
@@ -99,6 +102,17 @@ def _build_ideal_peptide_structure(
     # Rebuild all canonical sidechain heavy atoms and C-terminal OXT cleanly.
     cleaned = clean_structure(st, rebuild_missing_atoms=True, detect_disulfides=False)
     return cleaned.structure
+
+
+def test_ideal_peptide_carbonyls_are_opposite_the_next_nitrogen() -> None:
+    residues = _build_ideal_peptide_structure(["ALA"] * 5).residues()
+    for current, following in zip(residues[:-1], residues[1:], strict=True):
+        c = current.get_atom("C").position
+        co = current.get_atom("O").position - c
+        cn = following.get_atom("N").position - c
+        angle = np.degrees(np.arccos(co @ cn / (np.linalg.norm(co) * np.linalg.norm(cn))))
+        assert angle == pytest.approx(122.6)
+        assert np.linalg.norm(co - cn) > 2.2
 
 
 def test_bundled_ff_data_notices_and_hashes() -> None:
