@@ -1100,7 +1100,8 @@ def test_nlcc_mixed_ram_continuation_unavailable_routes(nlcc_ram_case, tmp_path,
 
 @pytest.mark.gpu
 @pytest.mark.usefixtures("forbid_persistence")
-def test_nlcc_mixed_ram_continuation_metal_parity_and_limits(nlcc_ram_case, monkeypatch):
+@pytest.mark.parametrize("stop", ["pause", "pressure"])
+def test_nlcc_mixed_ram_continuation_metal_parity_and_limits(nlcc_ram_case, monkeypatch, stop):
     """Verify mixed NLCC RAM pause/continue on real Metal with active+cache and limit restore."""
 
     if not mx.metal.is_available():
@@ -1163,11 +1164,18 @@ def test_nlcc_mixed_ram_continuation_metal_parity_and_limits(nlcc_ram_case, monk
             scoped.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", _spy_core)
 
             mx.reset_peak_memory()
-            paused = run_periodic_scf(**call_kwargs, pause_after_iteration=2)
-            assert paused.continuation is not None and paused.iterations == 2
+            if stop == "pressure":
+                with monkeypatch.context() as pressure:
+                    _refuse_pressure(pressure, after=2)
+                    with pytest.raises(PeriodicSCFAdmissionError) as caught:
+                        run_periodic_scf(**call_kwargs)
+                    handle = caught.value.continuation
+            else:
+                handle = run_periodic_scf(**call_kwargs, pause_after_iteration=2).continuation
+            assert handle is not None and handle.completed_iteration == 2
             assert core_builds == 1
 
-            resumed = run_periodic_scf(**call_kwargs, continue_from=paused.continuation)
+            resumed = run_periodic_scf(**call_kwargs, continue_from=handle)
             peak_bytes = mx.get_peak_memory()
             live_plus_cache = mx.get_active_memory() + mx.get_cache_memory()
             assert resumed.converged and resumed.continuation is None
