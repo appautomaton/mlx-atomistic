@@ -34,6 +34,8 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 _ERI3C_GRAD_SCRATCH_CAP_BYTES = 64 << 20
 _ERI2C_GRAD_SCRATCH_CAP_BYTES = 32 << 20
 _NUC_GRAD_SCRATCH_CAP_BYTES = 32 << 20
+# Each packed entry needs at most two FP64 values and one flat index at once.
+_GAMMA_GATHER_ENTRIES = 32_768
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,45 @@ class _GradSubShell:
     ao_start: int
     ao_stop: int
     spherical: bool
+
+
+class _ThreeCenterPairs:
+    """AO offsets and symmetry factors for one screened shell-pair chunk."""
+
+    def __init__(
+        self, subs: list[_GradSubShell], pairs: list[tuple[int, int]], n_ao: int
+    ) -> None:
+        # Every pair in a chunk has the same angular momenta and contraction widths.
+        first, second = (subs[i] for i in pairs[0])
+        a = np.array([subs[i].ao_start for i, _ in pairs], dtype=np.intp)
+        b = np.array([subs[j].ao_start for _, j in pairs], dtype=np.intp)
+        left = a[:, None, None] + np.arange(first.ao_stop - first.ao_start)[None, :, None]
+        right = b[:, None, None] + np.arange(second.ao_stop - second.ao_start)[None, None, :]
+        self.forward = (left * n_ao + right).ravel()
+        self.reverse = (right * n_ao + left).ravel()
+        self.weight = np.array([1.0 if i == j else 2.0 for i, j in pairs])
+
+    def gather(self, gamma: np.ndarray, auxiliary: np.ndarray, chunk_bytes: int) -> np.ndarray:
+        """Pack (shell pair, AO product, auxiliary) without copying full AO planes."""
+        # The public entry points already ensure a C-contiguous FP64 density.
+        flat = gamma.reshape(-1)
+        offsets = auxiliary * (gamma.shape[1] * gamma.shape[2])
+        width = self.forward.size
+        out = np.empty((width, auxiliary.size), dtype=np.float64)
+        limit = max(1, min(_GAMMA_GATHER_ENTRIES, chunk_bytes // 32))
+        step = max(1, limit // width)
+        for p in range(0, width, limit):
+            sl = slice(p, p + limit)
+            for q in range(0, offsets.size, step):
+                base = offsets[q : q + step, None]
+                values = flat[base + self.forward[sl]]
+                values += flat[base + self.reverse[sl]]
+                out[sl, q : q + step] = values.T
+                del values
+        packed = out.reshape(self.weight.size, -1, auxiliary.size)
+        packed *= 0.5
+        packed *= self.weight[:, None, None]
+        return packed
 
 
 @dataclass(frozen=True)
@@ -1528,6 +1569,7 @@ def contract_eri_3c_gradient(
             atoms_a = np.array([ao_subs[ia].atom_index for ia, _ in chunk_kept], dtype=np.intp)
             atoms_b = np.array([ao_subs[ib].atom_index for _, ib in chunk_kept], dtype=np.intp)
 
+            shell_pairs = _ThreeCenterPairs(ao_subs, chunk_kept, n_ao)
             for gq in aux_groups:
                 lq = gq.ang
                 n_fq = gq.n_func
@@ -1573,23 +1615,11 @@ def contract_eri_3c_gradient(
                     exp_q = gq.exponents[qp0:qp1]
                     cen_q = gq.centers[qp0:qp1]
 
-                    # Gather weighted symmetric gamma_3c chunk directly without full-AO copy.
-                    g_chunk = np.empty((n_sp, n_ab, n_fq, n_qsh), dtype=np.float64)
-                    for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
-                        sa = ao_subs[ia_sh]
-                        sb = ao_subs[ib_sh]
-                        blk_g = g3[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop]
-                        blk_g_sym = 0.5 * (
-                            blk_g
-                            + g3[
-                                q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop
-                            ].transpose(0, 2, 1)
-                        )
-                        weight = 1.0 if ia_sh == ib_sh else 2.0
-                        g_chunk[s_i] = (
-                            weight
-                            * blk_g_sym.reshape(n_qsh, n_fq, n_ab).transpose(2, 1, 0)
-                        )
+                    # The CPU reduction traverses shells inside each auxiliary component.
+                    q_columns = q_ao_idx.reshape(n_qsh, n_fq).T.ravel()
+                    g_chunk = shell_pairs.gather(
+                        g3, q_columns, _ERI3C_GRAD_SCRATCH_CAP_BYTES
+                    ).reshape(n_sp, n_ab, n_fq, n_qsh)
 
                     with np.errstate(**_IGNORE_FP):
                         pq_sum = p_c[:, None] + exp_q[None, :]
