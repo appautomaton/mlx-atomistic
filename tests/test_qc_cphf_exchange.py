@@ -9,7 +9,7 @@ from mlx_atomistic.qc import grad
 from tests.helpers.metal import metal_device
 
 
-@pytest.mark.parametrize("width", [1, 3, 11])
+@pytest.mark.parametrize("width", [1, 3, 10, 12])
 @pytest.mark.parametrize("symmetric", [True, False])
 def test_exchange_matches_independent_sum_and_releases_panels(monkeypatch, width, symmetric):
     rng = np.random.default_rng(200)
@@ -23,7 +23,9 @@ def test_exchange_matches_independent_sum_and_releases_panels(monkeypatch, width
     expected = sum(row.T @ m @ row for row in b) * 0.5
     for value in (b, u, c):
         value.flags.writeable = False
-    monkeypatch.setattr(grad, "_RHF_HOST_BUFFER_CAP_BYTES", 2 * 8 * n * occ * width)
+    # A 9 x 9 dense row buys 1.5 pairs of 3 x 9 panels.
+    dense_rows = (2 * width + 2) // 3
+    monkeypatch.setattr(grad, "_RHF_HOST_BUFFER_CAP_BYTES", 8 * n**2 * dense_rows)
 
     class Projection(np.ndarray):
         def __matmul__(self, slab):
@@ -40,6 +42,26 @@ def test_exchange_matches_independent_sum_and_releases_panels(monkeypatch, width
     assert rows == [min(width, aux - start) for start in range(0, aux, width) for _ in range(2)]
     assert all(ref() is None for ref in panels)
     np.testing.assert_allclose(got, expected, atol=1e-12, rtol=1e-13)
+
+
+def test_projected_width_respects_the_rounded_dense_allowance(monkeypatch):
+    # At 3072 AOs a 128 MiB cap buys one 72 MiB dense row. An independent
+    # round-down would let two projected panels consume 120 MiB instead.
+    assert grad._cphf_exchange_words(5, 3072) * 8 == 72 << 20
+    # Scale the same shape ratio down and observe actual panel widths.
+    n, occ, aux = 12, 2, 5
+    monkeypatch.setattr(grad, "_RHF_HOST_BUFFER_CAP_BYTES", 5 * 2 * 8 * n * occ)
+    observed = []
+
+    class Projection(np.ndarray):
+        def __matmul__(self, slab):
+            observed.append(len(slab))
+            return np.asarray(self) @ slab
+
+    b = np.zeros((aux, n, n))
+    c = np.ones((n, occ))
+    grad._cphf_exchange_half(b, c.view(Projection), c)
+    assert observed == [3, 2]
 
 
 def _problem(occ, *, scale=0.02):

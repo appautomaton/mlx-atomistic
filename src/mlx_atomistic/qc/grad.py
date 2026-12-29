@@ -1947,6 +1947,12 @@ def _semicanonicalize_block(
     )
 
 
+def _cphf_exchange_words(n_aux: int, n_ao: int) -> int:
+    """Return the number of FP64 values reserved for one whole-row density slab."""
+    rows = max(1, min(n_aux, _RHF_HOST_BUFFER_CAP_BYTES // (8 * n_ao**2)))
+    return rows * n_ao**2
+
+
 def _cphf_exchange_half(
     b_tensor: np.ndarray, response: np.ndarray, occupied: np.ndarray
 ) -> np.ndarray:
@@ -1956,8 +1962,9 @@ def _cphf_exchange_half(
     Two occupied-by-AO panels together fit the dense exchange scratch limit.
     """
     n_aux, n_ao, _ = b_tensor.shape
-    row_bytes = 2 * 8 * n_ao * occupied.shape[1]
-    width = max(1, _RHF_HOST_BUFFER_CAP_BYTES // row_bytes)
+    # The forecast rounds down to *whole dense rows* before budgeting either
+    # contraction. Do not spend the unused fraction of the nominal cap.
+    width = _cphf_exchange_words(n_aux, n_ao) // (2 * n_ao * occupied.shape[1])
     exchange = np.zeros((n_ao, n_ao), dtype=np.float64)
     for start in range(0, n_aux, width):
         slab = b_tensor[start : start + width]
@@ -2650,7 +2657,7 @@ def _mp2_amplitude_bytes(
     # The Lagrangian and relaxation keep about sixteen dense matrices per spin.
     words += 16 * len(channels) * n_ao**2
     if len(channels) == 1:
-        words += n_ao**2 * max(1, min(n_aux_scf, _RHF_HOST_BUFFER_CAP_BYTES // (8 * n_ao**2)))
+        words += _cphf_exchange_words(n_aux_scf, n_ao)
     return int(8 * words)
 
 
