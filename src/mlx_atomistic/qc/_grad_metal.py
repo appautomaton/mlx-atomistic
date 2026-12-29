@@ -1520,9 +1520,11 @@ def _eval_eri3c_grad_bucket_cpu_f64(
         g_chunk = shell_pairs.gather(g3, q_ao_idx, chunk_bytes)
 
         if not np.any(g_chunk):
+            del g_chunk
             continue
 
         g_stack = np.matmul(e_stack, g_chunk[sp_of_pp]).reshape(n_pp, n_h_tot, n_qsh, n_fq)
+        del g_chunk
         g0_pp = g_stack[:, :n_tuv_ab, :, :]
         gds_pp = g_stack[:, n_tuv_ab:, :, :].reshape(n_pp, n_tuv_ab1, 3, n_qsh, n_fq)
 
@@ -2038,6 +2040,7 @@ def contract_eri_3c_gradient_metal(
 
                         g_scale = float(np.max(np.abs(g_chunk)))
                         if g_scale == 0.0:
+                            del g_chunk
                             continue
 
                         if aux_basis.spherical:
@@ -2048,11 +2051,13 @@ def contract_eri_3c_gradient_metal(
                             q_slice = cart_h_full[qp0:qp1]
                         q_scale_norm = float(np.max(np.abs(q_slice)))
                         if q_scale_norm == 0.0:
+                            del g_chunk
                             continue
 
                         g_unit_gpu = mx.array(
                             (g_chunk / g_scale).astype(np.float32), dtype=mx.float32
                         )
+                        del g_chunk
                         gamma_pp_gpu = mx.take(g_unit_gpu, sp_of_pp_gpu, axis=0)
                         if n_ab == 1:
                             g_stack_gpu = mx.contiguous(e_stack_gpu * gamma_pp_gpu)

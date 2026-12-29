@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+from weakref import ref
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -35,8 +38,10 @@ def _reference(gamma, subs, pairs, indices):
 
 
 @pytest.mark.parametrize("spherical", [True, False])
-@pytest.mark.parametrize("limit", [7, 73, 32768])
-def test_asymmetric_density_and_bounded_indices(spherical, limit, monkeypatch):
+@pytest.mark.parametrize(
+    ("limit", "budget"), [(7, 1 << 20), (32768, 73 * 32 + 1), (32768, 1 << 20)]
+)
+def test_asymmetric_density_and_bounded_indices(spherical, limit, budget, monkeypatch):
     basis, _ = _bases(spherical)
     subs = kernels._expand_basis_grad(basis)
     rng = np.random.default_rng(232)
@@ -57,13 +62,56 @@ def test_asymmetric_density_and_bounded_indices(spherical, limit, monkeypatch):
         # Reuse each AO map for different auxiliary orders and partial tiles.
         for q in (np.array([8, 3, 9, 0]), np.arange(16, -1, -1)):
             reads.clear()
-            packed = rows.gather(gamma.view(Observed), q, 64 << 20)
+            packed = rows.gather(gamma.view(Observed), q, budget)
             assert packed.flags.c_contiguous and not np.shares_memory(packed, gamma)
-            assert max(reads) <= limit and sum(reads) == 2 * packed.size
+            assert max(reads) <= min(limit, budget // 32) and sum(reads) == 2 * packed.size
             np.testing.assert_array_equal(packed, _reference(gamma, subs, pairs, q))
 
 
+@pytest.fixture
+def packed_lifetime(monkeypatch):
+    """Check the underlying storage because the CPU uses a reshaped view."""
+    gather = kernels._ThreeCenterPairs.gather
+    buffers = []
+
+    def observed(*args):
+        assert not buffers or buffers[-1]() is None
+        result = gather(*args)
+        buffers.append(ref(result.base if result.base is not None else result))
+        return result
+
+    monkeypatch.setattr(kernels._ThreeCenterPairs, "gather", observed)
+    yield
+    assert len(buffers) > 1 and buffers[-1]() is None
+
+
+@pytest.mark.parametrize("lengths", [(1, 1, 1), (1, 5, 2, 1, 9, 3), (233,)])
+def test_primitive_reduction_handles_mixed_contractions(lengths):
+    values = np.random.default_rng(451).normal(size=(sum(lengths), 3, 5, 17))
+    values.flags.writeable = False
+    bounds = np.cumsum([0, *lengths])
+    reduced = kernels._sum_pair_primitives(values, list(pairwise(bounds.tolist())))
+    expected = np.add.reduceat(values, bounds[:-1], axis=0)
+    np.testing.assert_allclose(reduced, expected, rtol=3e-14, atol=5e-14)
+    assert np.shares_memory(reduced, values) == (max(lengths) == 1)
+
+
 @pytest.mark.parametrize("spherical", [True, False])
+def test_shifted_bra_rows_equal_direct_auxiliary_indices(spherical):
+    for order, aux in ((0, 0), (1, 2), (3, 1), (4, 3), (7, 4)):
+        table = kernels._tuv_add_table(order + 1, aux, ket_exact_deg=spherical)
+        for axis in range(3):
+            indices = kernels._tuv_add_table_shifted(
+                order, 0, axis, bra_exact_deg=False, ket_exact_deg=True
+            )[:, 0]
+            direct = kernels._tuv_add_table_shifted(
+                order, aux, axis, bra_exact_deg=False, ket_exact_deg=spherical
+            )
+            np.testing.assert_array_equal(table[indices], direct)
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+@pytest.mark.usefixtures("packed_lifetime")
 def test_cpu_gradient_matches_explicit_shell_slices(monkeypatch, spherical):
     basis, aux = _bases(spherical)
     rng = np.random.default_rng(567)
@@ -85,6 +133,7 @@ def test_cpu_gradient_matches_explicit_shell_slices(monkeypatch, spherical):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("spherical", [True, False])
+@pytest.mark.usefixtures("packed_lifetime")
 def test_metal_and_fallback_use_the_same_density(monkeypatch, spherical):
     basis, aux = _bases(spherical)
     gamma = np.random.default_rng(256).normal(size=(aux.n_ao, basis.n_ao, basis.n_ao))
@@ -114,5 +163,9 @@ def test_metal_and_fallback_use_the_same_density(monkeypatch, spherical):
     monkeypatch.setattr(metal, "_eval_eri3c_grad_bucket_cpu_f64", on_cpu)
     with metal_device(monkeypatch):
         actual = metal.contract_eri_3c_gradient_metal(basis, aux, gamma, chunk_bytes=128 << 10)
+        zero = metal.contract_eri_3c_gradient_metal(
+            basis, aux, np.zeros_like(gamma), chunk_bytes=128 << 10
+        )
     assert launches and fallbacks
+    np.testing.assert_array_equal(zero, np.zeros_like(zero))
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
