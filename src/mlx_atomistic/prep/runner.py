@@ -62,6 +62,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     _finite_boundary,
+    _MDPressureCheck,
     _NPTHotSegmentCarry,
     _NVTSegmentCarry,
     _prng_key_from_words,
@@ -2136,6 +2137,7 @@ def run_mlx(
                 barostat_state=barostat_state,
                 _resume_forces=resume_forces,
                 segment_carry=captured_npt_carry,
+                pressure_check=_MDPressureCheck("NPT"),
                 constraints=constraints,
                 neighbor_manager=neighbor_manager,
                 molecule_ids=system.molecule_ids,
@@ -2217,6 +2219,7 @@ def run_mlx(
                 reporters=active_reporters,
                 segment_carry=captured_nvt_carry,
                 resumed_boundary=checkpoint is not None,
+                pressure_check=_MDPressureCheck("NVT"),
                 initial_forces=None if resume_forces is None else mx.array(resume_forces),
             )
         final_state = getattr(result, "final_state", None)

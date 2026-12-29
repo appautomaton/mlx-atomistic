@@ -51,7 +51,8 @@ class LinearMixer:
 
         return {"name": self.name, "beta": self.beta}
 
-    def _checkpoint_state(self) -> _MixerCheckpointState:
+    def _checkpoint_state(self, *, copy: bool = True) -> _MixerCheckpointState:
+        del copy  # Linear mixing stores no arrays.
         return _MixerCheckpointState(
             name=self.name,
             beta=self.beta,
@@ -304,17 +305,23 @@ class PulayDIISMixer:
             "last_coefficients": list(self._last_coefficients),
         }
 
-    def _checkpoint_state(self) -> _MixerCheckpointState:
+    def _checkpoint_state(self, *, copy: bool = True) -> _MixerCheckpointState:
         if len(self._densities) != len(self._residuals):
             msg = "DIIS density and residual histories are inconsistent"
             raise RuntimeError(msg)
+        # The history is already evaluated float32. A finished mixer hands it over.
+        histories = (self._densities, self._residuals)
+        densities, residuals = (
+            tuple(_owned_float32(values) for values in history) if copy else tuple(history)
+            for history in histories
+        )
         return _MixerCheckpointState(
             name=self.name,
             beta=self.beta,
             history_size=self.history_size,
             regularization=self.regularization,
-            densities=tuple(_owned_float32(values) for values in self._densities),
-            residuals=tuple(_owned_float32(values) for values in self._residuals),
+            densities=densities,
+            residuals=residuals,
             last_coefficients=tuple(self._last_coefficients),
         )
 

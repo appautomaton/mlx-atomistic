@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from io import BytesIO, StringIO
 from math import exp, log1p, sqrt
-from time import perf_counter
+from time import monotonic, perf_counter
 from types import NotImplementedType
 from typing import Any, Literal
 
@@ -2897,6 +2897,38 @@ def _reporter_workspace_bytes(
     return estimate
 
 
+class _MDPressureCheck:
+    """One clock per direct call, shared across its integration segments.
+
+    Live sessions leave this unset. Only Simulation.run can check after the
+    carry has committed its state and cleared the incomplete-advance flag.
+    """
+
+    def __init__(self, phase: str) -> None:
+        self.phase = phase
+        self._last_boundary = monotonic()
+        self._recheck_at = self._last_boundary + 1.0
+        self._largest_gap = 0.0
+
+    def before_continuation(self, step: int) -> None:
+        """Refresh only after evaluation and only if more steps remain."""
+        now = monotonic()
+        self._largest_gap = max(self._largest_gap, now - self._last_boundary)
+        self._last_boundary = now
+        if now < self._recheck_at:
+            return
+        try:
+            _admission.admit(refresh=True)
+        except MemoryError as exc:
+            msg = (
+                f"{self.phase} stopped after evaluated step {step} before further integration "
+                f"(longest boundary interval {self._largest_gap:.3f} s). "
+                f"No partial result or checkpoint is returned. {exc}"
+            )
+            raise MemoryError(msg) from exc
+        self._recheck_at = now + 1.0
+
+
 def _admit_direct_md(
     positions: Any,
     config: SimulationConfig,
@@ -3429,6 +3461,7 @@ def simulate_nve(
         positions, config, raw_terms, reporters_tuple,
         neighbor_manager=neighbor_manager, cell=cell,
     )
+    pressure_check = _MDPressureCheck("NVE")
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
@@ -3999,6 +4032,8 @@ def simulate_nve(
                 )
             monitor.check(current_step)
             pending_diagnostic_eval.clear()
+            if local_step < config.steps:
+                pressure_check.before_continuation(current_step)
     _flush_reporters(reporters_tuple)
     virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
         virials,
@@ -4140,6 +4175,7 @@ def _simulate_nvt(
     segment_carry: _NVTSegmentCarry | None = None,
     block_route: _LangevinBlockRoute | None = None,
     _admit_public: bool = False,
+    pressure_check: _MDPressureCheck | None = None,
 ) -> NVTResult:
     """Run the NVT core with optional NPT boundary-diagnostic reuse."""
 
@@ -4170,6 +4206,7 @@ def _simulate_nvt(
             positions, config, raw_terms, reporters_tuple,
             neighbor_manager=neighbor_manager, cell=cell,
         )
+        pressure_check = _MDPressureCheck("NVT")
     bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
     terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
@@ -5037,6 +5074,8 @@ def _simulate_nvt(
                     *pending_diagnostic_eval,
                 )
                 pending_diagnostic_eval.clear()
+                if pressure_check is not None and not is_final_local:
+                    pressure_check.before_continuation(current_step)
             return (
                 state,
                 block_state.key,
@@ -5690,6 +5729,8 @@ def _simulate_nvt(
                 )
             monitor.check(current_step)
             pending_diagnostic_eval.clear()
+            if pressure_check is not None and not is_final_local:
+                pressure_check.before_continuation(current_step)
 
     if segment_carry is not None:
         # Nonempty runs already evaluate these at the final step or compiled block.
@@ -5888,6 +5929,7 @@ def _simulate_npt(
     resumed_boundary: bool = False,
     segment_carry: _NPTHotSegmentCarry | None = None,
     _admit_public: bool = False,
+    pressure_check: _MDPressureCheck | None = None,
 ) -> NPTResult:
     """Run the NPT core with optional hot segment carry across misaligned splits."""
 
@@ -5930,6 +5972,7 @@ def _simulate_npt(
             positions, config, terms, reporters_tuple, neighbor_manager=neighbor_manager,
             cell=cell, barostat=barostat, barostat_state=barostat_state,
         )
+        pressure_check = _MDPressureCheck("NPT")
     initial_positions = as_mx_array(positions)
     initial_positions_shape = initial_positions.shape
     if segment_carry is not None and segment_carry.barostat_topology is not None:
@@ -6211,6 +6254,7 @@ def _simulate_npt(
             boundary_energy_term_names=boundary_term_names,
             segment_carry=nvt_segment_carry,
             block_route=block_route,
+            pressure_check=pressure_check,
         )
         live_prng_key = nvt_segment_carry.prng_key
         live_prepared_pipeline = nvt_segment_carry.prepared_force_pipeline
@@ -6446,6 +6490,10 @@ def _simulate_npt(
         del segment, segment_cells, buffered_events, boundary_energy_by_term
         if current_step >= end_step:
             break
+        # The last NVT step belongs to the volume move until the proposal,
+        # materialization and deferred reporter events above are complete.
+        if pressure_check is not None:
+            pressure_check.before_continuation(current_step)
 
     production = accumulator.finalize_production()
     cell_matrix = accumulator.finalize_cell_matrix()

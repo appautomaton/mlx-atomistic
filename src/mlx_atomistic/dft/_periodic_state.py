@@ -46,7 +46,7 @@ class _PeriodicSCFContinuationState:
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class PeriodicSCFContinuation:
-    """Opaque same-process handle returned by a paused periodic SCF run.
+    """Opaque same-process handle from a paused or resource-stopped periodic SCF run.
 
     Pass this handle to ``run_periodic_scf(continue_from=...)`` with the same
     calculation inputs. The handle owns the next iteration's numerical state.
@@ -89,3 +89,22 @@ class PeriodicSCFContinuation:
     def __reduce_ex__(self, _protocol: int) -> object:
         msg = "periodic SCF continuation handles are process-local"
         raise TypeError(msg)
+
+
+class PeriodicSCFAdmissionError(MemoryError):
+    """A host memory check stopped periodic SCF between two iterations.
+
+    Attributes:
+        completed_iteration: Last accepted iteration. The next one never started.
+        continuation: Handle for ``run_periodic_scf(continue_from=...)`` with
+            the same inputs, or ``None`` if this calculation cannot resume in
+            memory. Custom functionals, transported plane-wave bases and
+            inputs that changed during the run cannot.
+    """
+
+    completed_iteration: int = 0
+    continuation: PeriodicSCFContinuation | None = None
+
+    def __reduce__(self) -> tuple[object, ...]:
+        # A worker process can report the refusal. Its handle stays behind.
+        return type(self), self.args, {"completed_iteration": self.completed_iteration}

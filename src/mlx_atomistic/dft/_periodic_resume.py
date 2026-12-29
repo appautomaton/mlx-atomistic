@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -24,6 +24,15 @@ def _owned_device_copy(values: mx.array, *, dtype: mx.Dtype) -> mx.array:
     return copied
 
 
+def _transferred_array(values: mx.array, *, dtype: mx.Dtype) -> mx.array:
+    """Hand over an accepted array itself, because ``mx.array(values)`` would copy it."""
+    if values.dtype != dtype:
+        msg = f"accepted SCF state has dtype {values.dtype}, expected {dtype}"
+        raise RuntimeError(msg)
+    mx.eval(values)
+    return values
+
+
 def _continuation_state_from_boundary(
     *,
     completed_iteration: int,
@@ -40,7 +49,9 @@ def _continuation_state_from_boundary(
     magnetization_mixer: LinearMixer | None = None,
     max_array_bytes: int | None = None,
     started_with_density_and_orbitals: bool = False,
+    copy: bool = True,
 ) -> _PeriodicSCFContinuationState:
+    own = _owned_device_copy if copy else _transferred_array
     if max_array_bytes is not None:
         array_bytes = (1 + len(spin_densities or ())) * density.size * 4
         array_bytes += sum(
@@ -55,7 +66,7 @@ def _continuation_state_from_boundary(
                 f"exceeding the {max_array_bytes}-byte limit"
             )
             raise MemoryError(msg)
-    owned_coefficients, owned_lanes = _capture_owned_results(owned_results)
+    owned_coefficients, owned_lanes = _capture_owned_results(owned_results, own)
     if spin_densities is None:
         down_owned_coefficients: tuple[tuple[int, mx.array], ...] = ()
         down_owned_lanes: tuple[dict[str, object], ...] = ()
@@ -64,26 +75,26 @@ def _continuation_state_from_boundary(
         if magnetization_mixer is None:
             raise RuntimeError("spin checkpoint requires a magnetization mixer")
         down_owned_coefficients, down_owned_lanes = _capture_owned_results(
-            down_owned_results
+            down_owned_results, own
         )
-        magnetization_mixer_state = magnetization_mixer._checkpoint_state()
+        magnetization_mixer_state = magnetization_mixer._checkpoint_state(copy=copy)
     return _PeriodicSCFContinuationState(
         completed_iteration=completed_iteration,
-        density=_owned_device_copy(density, dtype=mx.float32),
+        density=own(density, dtype=mx.float32),
         owned_coefficients=owned_coefficients,
         owned_lanes=owned_lanes,
         previous_energy=float(previous_energy),
         energy_by_term=dict(energy_by_term),
         history=tuple(dict(row) for row in history),
-        mixer_state=mixer._checkpoint_state(),
+        mixer_state=mixer._checkpoint_state(copy=copy),
         ownership=ownership.to_dict(),
         lineage=lineage,
         spin_densities=(
             None
             if spin_densities is None
             else (
-                _owned_device_copy(spin_densities[0], dtype=mx.float32),
-                _owned_device_copy(spin_densities[1], dtype=mx.float32),
+                own(spin_densities[0], dtype=mx.float32),
+                own(spin_densities[1], dtype=mx.float32),
             )
         ),
         down_owned_coefficients=down_owned_coefficients,
@@ -95,6 +106,7 @@ def _continuation_state_from_boundary(
 
 def _capture_owned_results(
     owned_results: Sequence[PeriodicKPointResult],
+    own: Callable[..., mx.array],
 ) -> tuple[tuple[tuple[int, mx.array], ...], tuple[dict[str, object], ...]]:
     owned_coefficients: list[tuple[int, mx.array]] = []
     owned_lanes: list[dict[str, object]] = []
@@ -109,7 +121,7 @@ def _capture_owned_results(
         owned_coefficients.append(
             (
                 result.explicit_index,
-                _owned_device_copy(compact.values, dtype=mx.complex64),
+                own(compact.values, dtype=mx.complex64),
             )
         )
         owned_lanes.append(

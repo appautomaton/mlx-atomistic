@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import os
+from collections import Counter
+from dataclasses import replace
+
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mlx_atomistic import _admission
+from mlx_atomistic._admission_host import HostMemory
 from mlx_atomistic.dft import (
     BandPath,
     GTHProjectorChannel,
@@ -13,6 +19,7 @@ from mlx_atomistic.dft import (
     PeriodicDFTSystem,
     PeriodicFrozenDensity,
     PeriodicKohnShamOperator,
+    PeriodicSCFAdmissionError,
     PeriodicSCFConfig,
     PlaneWaveBasis,
     PseudopotentialData,
@@ -40,6 +47,7 @@ from mlx_atomistic.dft._periodic_davidson_scheduler import (
     _DavidsonScheduler,
 )
 from mlx_atomistic.dft._periodic_orthonormalization import _Complex64RankPolicy
+from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 
 
 def _unexpected(*_args, **_kwargs):
@@ -93,6 +101,8 @@ def budget(monkeypatch):
 
     value = FakeBudget()
     monkeypatch.setattr(_admission, "admit", value.admit)
+    # These tests count requests for bytes. Hold the pressure clock still.
+    monkeypatch.setattr(engine, "monotonic", lambda: 0.0)
     return value
 
 
@@ -127,6 +137,109 @@ def test_periodic_admission_occurs_at_setup_for_fresh_and_resumed_cpu_scf(
     monkeypatch.setattr(engine, "_periodic_nonlocal_operator", _unexpected)
     with pytest.raises(MemoryError, match="test budget"):
         run_periodic_scf(**periodic_problem, continue_from=paused.continuation)
+
+
+@pytest.mark.parametrize(
+    ("stop", "seconds", "checked"),
+    [
+        ("max_iterations", 2.0, [1, 2, 3]),
+        ("max_iterations", 0.6, [2]),
+        ("converged", 2.0, [1]),
+        ("paused", 2.0, [1, 2]),
+    ],
+)
+def test_pressure_checks_only_precede_more_iterations(
+    monkeypatch, periodic_problem, stop, seconds, checked
+):
+    config = replace(periodic_problem["config"], max_iterations=4, min_iterations=4)
+    if stop == "converged":
+        config = replace(config, min_iterations=2, density_tolerance=1.0, energy_tolerance=1.0)
+    problem = periodic_problem | {"config": config}
+    pause = {"pause_after_iteration": 3} if stop == "paused" else {}
+    reserve = _admission.admit
+
+    def solve(step):
+        clock, completed, checks, calls = [0.0], [0], [], Counter()
+
+        def advance(event):
+            if event["event"] == "scf_iteration" and event["status"] == "completed":
+                clock[0] += step
+                completed[0] = event["iteration"]
+
+        def admit(*, additional_bytes, refresh=False):
+            if refresh:
+                assert additional_bytes == 0
+                checks.append(completed[0])
+            return reserve(additional_bytes=additional_bytes, refresh=refresh)
+
+        def counted(name, original):
+            def call(*args, **kwargs):
+                calls[name] += 1
+                return original(*args, **kwargs)
+
+            return call
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "monotonic", lambda: clock[0])
+            patch.setattr(_admission, "admit", admit)
+            for name in ("eval", "async_eval", "synchronize"):
+                patch.setattr(mx, name, counted(name, getattr(mx, name)))
+            result = run_periodic_scf(
+                **problem, **pause, observer=RuntimeObserver(callback=advance)
+            )
+        return result, checks, calls
+
+    unchecked, checks, work = solve(0.0)
+    assert checks == [] and work["eval"] > 0
+    result, checks, checked_work = solve(seconds)
+    assert checks == checked
+    assert result.status == unchecked.status == stop
+    # The checks add no device boundary and leave the numbers alone.
+    assert checked_work == work
+    assert result.history == unchecked.history
+    np.testing.assert_array_equal(result.density, unchecked.density)
+
+
+def test_pressure_policy_can_stop_an_unchanged_scf_grant(monkeypatch, periodic_problem):
+    """Use the real admission decision with a private ledger and injected host counters."""
+    gib = 1 << 30
+    host = {"pressure": False, "swap": False}
+    clock, ledger = [0.0], {}
+
+    def transact(_name, decide):
+        rows = ledger.copy()
+        receipt = decide(rows)
+        ledger.update(rows)
+        return receipt
+
+    def advance(event):
+        if event["event"] == "scf_iteration" and event["status"] == "completed":
+            clock[0] += 2.0
+            # A swap-out alone cannot stop a grant that asks for nothing new.
+            host["swap"] = True
+            host["pressure"] = event["iteration"] == 2
+
+    monkeypatch.setattr(_admission, "transact", transact)
+    monkeypatch.setattr(_admission, "process_usage", lambda _pid: (100, 3 * gib))
+    monkeypatch.setattr(_admission, "recent_swapout", lambda *_a, **_k: host["swap"])
+    monkeypatch.setattr(
+        _admission, "host_memory", lambda: HostMemory(128 * gib, 60 * gib, host["pressure"], 7)
+    )
+    monkeypatch.setattr(_admission, "_local", (0, 0))
+    monkeypatch.setattr(_admission, "_deferred", (0, 0, 0))
+    monkeypatch.setattr(engine, "monotonic", lambda: clock[0])
+    problem = periodic_problem | {
+        "config": replace(periodic_problem["config"], max_iterations=4, min_iterations=4)
+    }
+    with pytest.raises(PeriodicSCFAdmissionError, match="elevated pressure True") as caught:
+        run_periodic_scf(**problem, observer=RuntimeObserver(callback=advance))
+    assert caught.value.continuation.completed_iteration == 2
+    grant = ledger[os.getpid()][1]
+    assert grant > 3 * gib and _admission._local == (os.getpid(), grant)
+
+    host.update(pressure=False, swap=False)
+    resumed = run_periodic_scf(**problem, continue_from=caught.value.continuation)
+    assert resumed.iterations == 4
 
 
 def test_disk_resume_admission_precedes_checkpoint_array_decode(
