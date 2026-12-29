@@ -1,4 +1,4 @@
-"""Check directed hydrogen-bond searches against slow, independent enumeration.
+"""Check hydrogen-bond paths and water bridges against slow, independent enumeration.
 
 The oracle tries every lattice image of every donor, hydrogen and acceptor, then
 every ordering of the heavy atoms. It shares no geometry or graph code with the
@@ -106,6 +106,25 @@ def _oracle_paths(edges, target, sources, shortest, longest):
             if sources is None or starts[0] in sources:
                 found += product(*(witnesses[step] for step in pairwise((*starts, target))))
     return sorted(found)
+
+
+def _oracle_bridges(edges, target, sources, water, longest):
+    """Order the waters first, then join neighbors by any bond without repeating a hydrogen."""
+    joins = defaultdict(list)
+    for d, h, a in edges:
+        joins[frozenset((d, a))].append((d, h, a))
+    found = []
+    for length in range(2, longest + 1):
+        for source, middle in product(sources, permutations(water, length - 1)):
+            steps = pairwise((source, *middle, target))
+            choices = product(*(joins[frozenset(step)] for step in steps))
+            found += [path for path in choices if len({h for _, h, _ in path}) == length]
+    return sorted(found)
+
+
+def _words(text, edges):
+    """Spell each path with letters for the edges in link order."""
+    return [tuple(edges["abcdefg".index(name)] for name in word) for word in text.split()]
 
 
 def _wet(paths, water):
@@ -295,7 +314,7 @@ def test_small_graphs(links, target, sources, lengths, water, expected, wet) -> 
     links = [tuple(map(int, link)) for link in links.split()]
     heavy = max(4, target + 1, *(max(link) + 1 for link in links))
     xyz, pairs, edges = _embed(links, heavy, idle=sources or ())
-    words = [tuple(edges["abcdefg".index(name)] for name in word) for word in expected.split()]
+    words = _words(expected, edges)
     assert _oracle_paths(edges, target, sources, *lengths) == words
     paths, flags = _search(
         xyz, pairs, range(heavy), target, lengths[1],
@@ -322,6 +341,64 @@ def test_random_graphs_are_complete() -> None:
         )
         assert result == (expected, _wet(expected, water))
     assert min(sizes[length] for length in range(1, 6)) > 5, "fixture has too few chains"
+
+
+# Source 0 meets water 1, and waters 1, 2 and 3 form a ring. Water 2 donates to target 4
+# while target 4 donates to water 3, so both ways around the ring reach the target.
+TRIANGLE = "01 12 23 31 43 24"
+
+
+@pytest.mark.parametrize(
+    ("links", "water", "expected"),
+    [
+        # Two waters between 0 and 3 with every choice of donor, including 0>1<2>3.
+        *(
+            (" ".join(steps), [1, 2], "abc")
+            for steps in product(("01", "10"), ("12", "21"), ("23", "32"))
+        ),
+        (TRIANGLE, [1, 2, 3], "abce abf adcf ade"),
+        # A ring member that is not water cannot carry the bridge.
+        (TRIANGLE, [1, 3], "ade"),
+        (TRIANGLE, [1, 2], "abf"),
+        (TRIANGLE, [2, 3], ""),
+    ],
+)
+def test_bridges_cross_waters_in_either_bond_direction(links, water, expected) -> None:
+    links = [tuple(map(int, link)) for link in links.split()]
+    last = max(map(max, links))
+    xyz, pairs, edges = _embed(links, last + 1)
+    assert _oracle_bridges(edges, last, [0], water, last) == _words(expected, edges)
+    # Neither atom numbering nor the end where the search starts may matter.
+    for ids in (np.arange(len(xyz)), np.random.default_rng(3).permutation(len(xyz))):
+        frame = np.empty_like(xyz)
+        frame[ids] = xyz
+        bonds = [tuple(ids[list(edge)].tolist()) for edge in edges]
+        for source, target in (ids[[0, last]].tolist(), ids[[last, 0]].tolist()):
+            bridges = _oracle_bridges(bonds, target, [source], ids[water].tolist(), last)
+            assert len(bridges) == len(expected.split())
+            assert _search(
+                frame, ids[np.array(pairs)], ids[: last + 1], target, last, kind="water_bridge",
+                min_edges=2, sources=[source], water_oxygens=ids[water], **STRICT,
+            ) == (bridges, [True] * len(bridges))  # fmt: skip
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_bridge_water_needs_a_different_hydrogen_on_each_side(mode) -> None:
+    # In 0>1<2>3, either hydrogen of water 2 bonds to both water 1 and target 3.
+    xyz = np.array(
+        [[3, 4, 0], [3, 1, 0], [0, 0, 0], [3, -1, 0], [3, 3, 0], [1, 0, 0], [0.9, 0, 0.5]]
+    )
+    pairs = [(0, 4), (2, 5), (2, 6)]
+    start, a, b, c, d = (0, 4, 1), (2, 5, 1), (2, 5, 3), (2, 6, 1), (2, 6, 3)
+    assert _oracle_edges(xyz, pairs, range(4), None, mode, 3.5, 120.0) == [start, a, b, c, d]
+    box = 12 * np.eye(3)
+    moved = xyz + np.array(list(product((-1, 2), (0, 1), (1, -2))))[:7] @ box
+    for frame, cell in ((xyz, None), (moved, box)):
+        for hydrogens, expected in ((2, []), (3, [(start, a, d), (start, c, b)])):
+            assert _search(
+                frame, pairs[:hydrogens], range(4), 3, 3, cell=cell, kind="water_bridge",
+                min_edges=2, sources=[0], water_oxygens=[1, 2], distance_mode=mode,
+            ) == (expected, [True] * len(expected))  # fmt: skip
 
 
 def test_every_bond_must_exist_in_the_same_frame_and_cell() -> None:
