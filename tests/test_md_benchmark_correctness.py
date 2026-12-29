@@ -283,6 +283,7 @@ def test_md_suite_stops_on_failed_rehearsal_or_repeat_and_continues_other_cases(
         measured_steps=4,
         rehearsal_steps=2,
         runner=stub_runner,
+        host_reader=dict,
     )
 
     assert payload["schema"] == SUITE_SCHEMA

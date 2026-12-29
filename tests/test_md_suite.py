@@ -184,8 +184,7 @@ def test_md_suite_runner_blocks_unstable_timing_samples(tmp_path: Path):
     assert payload["passed"] is False
     assert payload["cases"][0]["relative_timing_spread"] == pytest.approx(0.4)
     assert any(
-        blocker.startswith("timing_spread_exceeded:")
-        for blocker in payload["cases"][0]["blockers"]
+        blocker.startswith("timing_spread_exceeded:") for blocker in payload["cases"][0]["blockers"]
     )
 
 
@@ -294,6 +293,68 @@ def test_md_suite_comparison_requires_5dfr_non_regression_and_jac_improvement():
     failed = compare_suites(baseline, regressed)
     assert failed["passed"] is False
     assert "dhfr-5dfr-pme:regression" in failed["blockers"]
+
+
+def test_duplicate_case_cannot_overwrite_a_failed_repeat(tmp_path):
+    ids = ("dhfr-5dfr-pme", "jac-94k-pme", "jac-94k-pme")
+    with pytest.raises(ValueError, match="duplicate"):
+        run_suite(
+            repo_root=tmp_path,
+            out=tmp_path / "suite.json",
+            case_ids=ids,
+            runner=lambda **kw: pytest.fail("started an ambiguous workload"),
+        )
+    assert not list(tmp_path.iterdir())
+    for arm in ("baseline", "candidate"):
+        pair = {
+            "baseline": _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="before"),
+            "candidate": _suite_payload(five_seconds=1.0, jac_seconds=1.0, commit="after"),
+        }
+        cases = pair[arm]["cases"]
+        cases.insert(1, {**cases[1], "passed": False})
+        result = compare_suites(**pair)
+        assert not result["passed"]
+        assert f"duplicate_case_id:{arm}:jac-94k-pme" in result["blockers"]
+        assert all(row["speedup_fraction"] is None for row in result["cases"])
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "hardware",
+        "runtime",
+        "contract_fingerprint",
+        "prepared_fingerprint",
+        "chip",
+        "power_source",
+        "power_mode",
+    ],
+)
+def test_two_unknown_values_do_not_prove_matching_conditions(field):
+    pair = [
+        _suite_payload(five_seconds=1.0, jac_seconds=cost, commit=str(cost)) for cost in (2.0, 1.0)
+    ]
+    for run in pair:
+        row = run["cases"][1]
+        if field in row:
+            del row[field]
+        else:
+            for reading in row["host_observations"]:
+                reading[field] = "unknown"
+    result = compare_suites(*pair)
+    assert not result["passed"]
+    assert not result["cases"][1]["eligible"]
+    assert result["cases"][1]["speedup_fraction"] is None
+
+
+def test_incompatible_repeat_contract_cannot_report_an_eligible_row():
+    before = _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="before")
+    after = _suite_payload(five_seconds=1.0, jac_seconds=1.0, commit="after")
+    after["repeats"] = 4
+    result = compare_suites(before, after)
+    assert "repeats_mismatch" in result["blockers"]
+    assert all(row["status"] == "blocked" for row in result["cases"])
+    assert all(row["speedup_fraction"] is None for row in result["cases"])
 
 
 @pytest.mark.parametrize(
@@ -499,10 +560,15 @@ def test_md_suite_run_stops_when_the_active_power_mode_changes(tmp_path: Path):
 def test_md_suite_run_reports_feed_the_compare_command(
     tmp_path: Path, capsys, host, exit_code, status
 ):
+    for case in resolve_cases(registry=load_case_registry(), suite="local"):
+        prepared = tmp_path / case.prepared_path
+        prepared.mkdir(parents=True)
+        (prepared / "prepared_system.json").write_text("{}")
+        np.savez(prepared / "prepared_system.npz", n_atoms=case.expected_atom_count)
     paths = [tmp_path / "baseline.json", tmp_path / "candidate.json"]
     for path, seconds in zip(paths, (0.2, 0.1), strict=True):
         payload = run_suite(
-            repo_root=Path.cwd(),
+            repo_root=tmp_path,
             out=path,
             runner=partial(_steady_runner, seconds=seconds),
             host_reader=_host if host == "known" else dict,

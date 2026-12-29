@@ -56,6 +56,11 @@ goes unseen.
 | `diagnostic_only` | A condition was not recorded in at least one run. The gate does not pass. | `diagnostic_speedup_fraction` |
 | `blocked` | The runs conflict, a run failed or its set of readings is incomplete. The blockers name the reason. | None |
 
+Each case ID must be unique within a run. Repeating an ID would overwrite
+the first case's raw results. Duplicate IDs, missing input fingerprints,
+missing hardware or runtime records and incompatible measurement settings
+block the affected comparisons, including their per-case speedup ratios.
+
 Reports written before the suite recorded host conditions stay readable as
 `diagnostic_only`. To get an eligible pair against an older commit, measure that
 commit again with the current suite code.

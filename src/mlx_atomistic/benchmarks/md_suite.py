@@ -141,6 +141,8 @@ def resolve_cases(
     unknown = [case_id for case_id in selected if case_id not in cases]
     if unknown:
         raise ValueError(f"unknown MD benchmark cases: {unknown}")
+    if len(set(selected)) != len(selected):
+        raise ValueError("duplicate MD benchmark case ids would overwrite the same raw output")
     return tuple(cases[case_id] for case_id in selected)
 
 
@@ -580,8 +582,24 @@ def compare_suites(
     ):
         if baseline.get(name) != candidate.get(name):
             blockers.append(f"{name}_mismatch")
-    baseline_rows = {row.get("case_id"): row for row in baseline.get("cases", ())}
-    candidate_rows = {row.get("case_id"): row for row in candidate.get("cases", ())}
+
+    def index_cases(payload, arm):
+        repeats = payload.get("repeats")
+        if type(repeats) is not int or repeats <= 0:
+            blockers.append(f"invalid_repeats:{arm}")
+        indexed = {}
+        for row in payload.get("cases", ()):
+            key = row.get("case_id")
+            if not isinstance(key, str) or not key.strip():
+                blockers.append(f"missing_case_id:{arm}")
+            elif key in indexed:
+                blockers.append(f"duplicate_case_id:{arm}:{key}")
+            else:
+                indexed[key] = row
+        return indexed
+
+    baseline_rows = index_cases(baseline, "baseline")
+    candidate_rows = index_cases(candidate, "candidate")
     if set(baseline_rows) != set(candidate_rows):
         blockers.append("case_set_mismatch")
 
@@ -589,15 +607,14 @@ def compare_suites(
     for case_id in baseline_rows.keys() & candidate_rows.keys():
         before = baseline_rows[case_id]
         after = candidate_rows[case_id]
-        row_blockers = []
-        if before.get("contract_fingerprint") != after.get("contract_fingerprint"):
-            row_blockers.append("contract_fingerprint_mismatch")
-        if before.get("prepared_fingerprint") != after.get("prepared_fingerprint"):
-            row_blockers.append("prepared_fingerprint_mismatch")
-        if before.get("hardware") != after.get("hardware"):
-            row_blockers.append("hardware_mismatch")
-        if before.get("runtime") != after.get("runtime"):
-            row_blockers.append("runtime_mismatch")
+        # Per-case ratios are consumed independently of the suite verdict.
+        row_blockers = blockers.copy()
+        for name in ("contract_fingerprint", "prepared_fingerprint", "hardware", "runtime"):
+            expected = Mapping if name in ("hardware", "runtime") else str
+            if before.get(name) != after.get(name):
+                row_blockers.append(f"{name}_mismatch")
+            elif not isinstance(before.get(name), expected) or not before.get(name):
+                row_blockers.append(f"{name}_missing")
         if not before.get("passed") or not after.get("passed"):
             row_blockers.append("case_not_passed")
         host_conditions, host_blockers, host_gaps = _compare_hosts(
@@ -685,7 +702,15 @@ def _observe_host(reader: Callable[[], Mapping[str, Any]]) -> dict[str, str | No
 def _host_condition(observations: Sequence[Mapping[str, Any]], name: str) -> tuple[str, str | None]:
     """Return one condition's state across a run and the only value seen, if any."""
 
-    values = [observation.get(name) or None for observation in observations]
+    values = []
+    for observation in observations:
+        raw = observation.get(name)
+        value = raw.strip() if isinstance(raw, str) else ""
+        if name == "power_source" and value not in ("AC Power", "Battery Power"):
+            value = ""
+        if name == "power_mode" and value not in _POWER_MODES.values():
+            value = ""
+        values.append(None if value.lower() in ("", "unknown", "unavailable") else value)
     known = {value for value in values if value is not None}
     if len(known) > 1:
         return "changed", None
