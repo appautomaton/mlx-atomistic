@@ -1467,6 +1467,14 @@ class ADC2Result:
         n_frozen: Number of frozen occupied spatial orbitals.
         n_occ_active: Number of active occupied spatial orbitals.
         n_virt: Number of virtual spatial orbitals.
+        backend_used: Backend of the folded operator, ``"cpu"`` or ``"metal"``.
+        eri_precision: Precision of the three-center integrals. This is
+            ``"fp32"`` if any SCF or MP2 block used FP32 and ``"fp64"`` otherwise.
+        folded_residual_norms: Read-only array of shape ``(n_roots,)`` in Hartree.
+            Each entry is ``||M_eff(omega) X_1 - omega X_1||_2 / ||X_1||_2``
+            at the returned energy, including for unconverged roots. It uses
+            the solver's operator and precision. Manually constructed results
+            may omit these three diagnostics.
     """
 
     excitation_energies: np.ndarray
@@ -1486,6 +1494,9 @@ class ADC2Result:
     n_frozen: int
     n_occ_active: int
     n_virt: int
+    backend_used: Literal["cpu", "metal"] | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
+    folded_residual_norms: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -1543,6 +1554,19 @@ class ADC2Result:
             self, "n_occ_active", _require_pos_int(self.n_occ_active, "n_occ_active")
         )
         object.__setattr__(self, "n_virt", _require_pos_int(self.n_virt, "n_virt"))
+        object.__setattr__(
+            self, "backend_used", _validate_optional_resolved_backend(self.backend_used)
+        )
+        object.__setattr__(
+            self, "eri_precision", _validate_optional_eri_precision(self.eri_precision)
+        )
+        if self.folded_residual_norms is not None:
+            residuals = _freeze_array(self.folded_residual_norms, "folded_residual_norms")
+            if residuals.ndim != 1 or residuals.shape != self.excitation_energies.shape:
+                raise ValueError("folded_residual_norms must have one entry per root")
+            if np.any(residuals < 0):
+                raise ValueError("folded_residual_norms must be nonnegative")
+            object.__setattr__(self, "folded_residual_norms", residuals)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `ADC2Result` instances by exact value equality."""
@@ -1550,7 +1574,10 @@ class ADC2Result:
         if not isinstance(other, ADC2Result):
             return NotImplemented
         return (
-            self.spin_state == other.spin_state
+            self.backend_used == other.backend_used
+            and self.eri_precision == other.eri_precision
+            and _opt_array_equal(self.folded_residual_norms, other.folded_residual_norms)
+            and self.spin_state == other.spin_state
             and self.converged == other.converged
             and self.iterations == other.iterations
             and self.rhf_energy == other.rhf_energy
@@ -3491,8 +3518,9 @@ def _solve_folded_adc2_roots(
     tol: float,
     max_iter: int,
     fp32_operator: bool = False,
+    residuals_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
-    """Solve strict folded ADC(2) eigenpairs via monotone Newton-Davidson iteration."""
+    """Solve folded ADC(2) roots and optionally fill residuals in returned root order."""
 
     n_dim = diag.shape[0]
     roots = np.empty(n_roots, dtype=np.float64)
@@ -3652,6 +3680,9 @@ def _solve_folded_adc2_roots(
         roots[k] = eval_omega
         singles_n2[k] = s2
         x1_vecs[:, k] = cur_evecs[:, k] * math.sqrt(s2)
+        if residuals_out is not None:
+            # Use the final operator action before scaling to the full ADC(2) norm.
+            residuals_out[k] = fp_res / np.linalg.norm(xk)
 
         # Accept exact-degenerate partner roots at the same omega directly only
         # when strictly below the doubles pole and certified at eval_omega.
@@ -3674,10 +3705,14 @@ def _solve_folded_adc2_roots(
             roots[k_next] = eval_omega
             singles_n2[k_next] = s2_p
             x1_vecs[:, k_next] = xp * math.sqrt(s2_p)
+            if residuals_out is not None:
+                residuals_out[k_next] = fp_res_p / np.linalg.norm(xp)
             k_next += 1
         k = k_next
 
     order = np.argsort(roots, kind="mergesort")
+    if residuals_out is not None:
+        residuals_out[:] = residuals_out[order]
     return roots[order], x1_vecs[:, order], singles_n2[order], all_conv, total_iters
 
 
@@ -3758,9 +3793,9 @@ def run_ri_adc2(
             float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
-        Frozen `ADC2Result` with excitation energies, normalized singles
-        amplitudes, ``singles_norm_sq``, MP2 ground-state energy, and optional
-        ISR(1) transition dipoles and oscillator strengths.
+        Frozen `ADC2Result` with energies, singles amplitudes and weights,
+        optional ISR(1) transition properties, the resolved backend, integral
+        precision and folded residual norms per unit singles norm in Hartree.
 
     Raises:
         ValueError: If inputs, orbital gaps, ``spin_state``, ``n_roots``,
@@ -3853,6 +3888,7 @@ def run_ri_adc2(
             omega_guesses[k] = ok + e_ind + e_dir
 
         omega_guesses = np.sort(omega_guesses)
+        residuals = np.empty(n_req, dtype=np.float64)
         roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
             ctx.m_eff_matvec,
             ctx.diag_estimate(),
@@ -3863,6 +3899,7 @@ def run_ri_adc2(
             tol=tol_val,
             max_iter=max_it,
             fp32_operator=resolved_backend == "metal",
+            residuals_out=residuals,
         )
         require_roots_above_mp2(roots, "RI-ADC(2)", "MP2")
         amplitudes = np.ascontiguousarray(
@@ -3907,6 +3944,9 @@ def run_ri_adc2(
         n_frozen=n_frz,
         n_occ_active=n_occ_act,
         n_virt=n_virt,
+        backend_used=resolved_backend,
+        eri_precision=ri_ints.eri_precision,
+        folded_residual_norms=residuals,
     )
 
 
