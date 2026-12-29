@@ -48,3 +48,43 @@ def test_long_self_energy_keeps_small_same_sign_products(monkeypatch):
         mx.eval(result)
         mx.synchronize()
         np.testing.assert_allclose(np.asarray(result), reference, atol=2e-5, rtol=0)
+
+
+@pytest.mark.gpu
+def test_metal_self_energy_uses_both_reductions_including_last_slab(monkeypatch):
+    """Compare the actual MP2 self-energy matrices to direct float64 contractions."""
+    no, nv, aux = 5, 71, 13
+    rng = np.random.default_rng(2026)
+    oo = np.zeros((aux, no, no))
+    vv = np.zeros((aux, nv, nv))
+    ov = rng.standard_normal((aux, no, nv)) * 0.01
+    occupied, virtual = -np.linspace(0.2, 0.9, no), np.linspace(0.1, 1.7, nv)
+    gap = occupied[:, None] - virtual[None, :]
+    g = np.einsum("pia,pjb->ijab", ov, ov)
+    t = g / (gap[:, None, :, None] + gap[None, :, None, :])
+    t = 2 * t - t.swapaxes(2, 3)
+    ref_oo = -0.5 * np.einsum("ikcd,jkcd->ij", t, g)
+    ref_vv = -0.5 * np.einsum("klac,klbc->ab", t, g)
+    lengths = []
+    original = kernels._self_energy_product
+
+    def measure(a, b):
+        lengths.append(a.shape)
+        return original(a, b)
+
+    monkeypatch.setattr(kernels, "_self_energy_product", measure)
+    monkeypatch.setattr(kernels, "_ADC2_SLAB_CAP_BYTES", 2 * 4 * no * nv**2)
+    eye = np.eye(no + nv)
+    with (
+        metal_device(monkeypatch),
+        kernels.ClosedShellADC2MetalOps(
+            eye[:, :no], eye[:, no:], occupied, virtual, oo, ov, vv, is_singlet=True
+        ) as op,
+    ):
+        _, actual_oo, actual_vv = op.precompute_mp2_and_self_energies()
+        mx.synchronize()
+    assert lengths == [
+        shape for slab in (2, 2, 1) for shape in ((no, slab * nv**2), (nv, slab * no * nv))
+    ]
+    np.testing.assert_allclose(actual_oo, ref_oo + ref_oo.T, atol=1e-8, rtol=2e-6)
+    np.testing.assert_allclose(actual_vv, ref_vv + ref_vv.T, atol=1e-8, rtol=2e-6)
