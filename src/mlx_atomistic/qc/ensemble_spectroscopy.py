@@ -17,6 +17,7 @@ from mlx_atomistic._autocorrelation import (
     conversion_bytes,
     series_length,
 )
+from mlx_atomistic.analysis import compute_dihedrals
 from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.photophysics import (
@@ -49,8 +50,11 @@ __all__ = [
 ]
 
 _PAIRWISE_RMSD_SCRATCH_CAP_BYTES: int = 32 << 20
+_TORSION_CHECK_ROWS: int = 4096
 _SPECTRUM_BATCH_CAP_BYTES: int = 64 << 20
 _SPECTRUM_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
+# Largest error of the float32 route from its energy differences, relative to a line's peak.
+_SPECTRUM_FP32_PEAK_ERROR: float = 1e-5
 _DEFAULT_WAVELENGTH_GRID_POINTS: int = 512
 _MEDOID_TIE_TOL: float = 1e-14
 _CIRCULAR_ZERO_RESULTANT_TOL: float = 1e-14
@@ -1270,29 +1274,45 @@ def _pair_distances(
     return np.ascontiguousarray(np.linalg.norm(disp, axis=-1), dtype=np.float64)
 
 
-def _quadruplet_dihedrals_deg(
-    positions_3d: np.ndarray,
-    quadruplets: tuple[tuple[int, int, int, int], ...],
-) -> np.ndarray:
-    n_frames = int(positions_3d.shape[0])
-    if not quadruplets:
-        return np.empty((n_frames, 0), dtype=np.float64)
-    quad_arr = np.asarray(quadruplets, dtype=np.int64)
-    b1 = positions_3d[:, quad_arr[:, 1], :] - positions_3d[:, quad_arr[:, 0], :]
-    b2 = positions_3d[:, quad_arr[:, 2], :] - positions_3d[:, quad_arr[:, 1], :]
-    b3 = positions_3d[:, quad_arr[:, 3], :] - positions_3d[:, quad_arr[:, 2], :]
-    b2_norm = np.linalg.norm(b2, axis=-1)
-    if bool(np.any(b2_norm == 0.0)):
-        msg = "torsion quadruplet has coincident central bond atoms"
-        raise ValueError(msg)
-    c1 = np.cross(b1, b2)
-    c2 = np.cross(b2, b3)
-    sin_term = b2_norm * np.sum(b1 * c2, axis=-1)
-    cos_term = np.sum(c1 * c2, axis=-1)
-    sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
-    angles_deg = np.degrees(np.arctan2(sin_term, cos_term))
-    angles_deg = np.where(angles_deg <= -180.0, 180.0, angles_deg)
-    return np.ascontiguousarray(angles_deg, dtype=np.float64)
+def _require_torsions_resolved_in_fp32(positions: np.ndarray, quadruplets: np.ndarray) -> None:
+    """Refuse torsions that float32 coordinates cannot tell from a straight line.
+
+    Rounding moves a float32 atom by at most ``2**-24`` times its distance from the origin.
+    For two neighbouring bonds, the shifts of their end atoms divided by the bond lengths
+    bound the sine that a straight line can show. A sine within that bound does not define a
+    torsion. Only triples whose nine coordinates are all exact float32 numbers are judged this
+    way, which also finds float32 frames that were converted to float64. Other coordinates
+    keep the float64 limit of `compute_dihedrals`.
+    """
+
+    n_frames, n_torsions = int(positions.shape[0]), int(quadruplets.shape[0])
+    width = max(1, min(n_torsions, _TORSION_CHECK_ROWS))
+    depth = max(1, _TORSION_CHECK_ROWS // width)
+    # About 50 float64 numbers for each torsion in a block.
+    _admission.ensure_workspace(512 * min(depth, n_frames) * width)
+    for start in range(0, n_frames, depth):
+        for first in range(0, n_torsions, width):
+            points = positions[start : start + depth][:, quadruplets[first : first + width]]
+            shifts = 2.0**-24 * np.linalg.norm(points, axis=-1)
+            bonds = np.diff(points, axis=2)
+            lengths = np.linalg.norm(bonds, axis=-1)
+            blur = (shifts[..., :-1] + shifts[..., 1:]) / lengths
+            normals = np.linalg.norm(np.cross(bonds[:, :, :-1], bonds[:, :, 1:]), axis=-1)
+            sines = normals / (lengths[..., :-1] * lengths[..., 1:])
+            doubtful = sines <= blur[..., :-1] + blur[..., 1:]
+            if not np.any(doubtful):
+                continue
+            exact = np.all(points.astype(np.float32) == points, axis=-1)
+            doubtful &= exact[..., :-2] & exact[..., 1:-1] & exact[..., 2:]
+            found = np.argwhere(np.any(doubtful, axis=-1))
+            if found.size:
+                frame, item = int(found[0, 0]) + start, int(found[0, 1]) + first
+                atoms = tuple(quadruplets[item].tolist())
+                msg = (
+                    f"dihedral angle at frame {frame}, index {item} (atoms {atoms}) is undefined "
+                    "because its float32 coordinates cannot be told from collinear bond vectors"
+                )
+                raise ValueError(msg)
 
 
 def measure_chromophore_modes(
@@ -1323,8 +1343,12 @@ def measure_chromophore_modes(
         ensemble moments.
 
     Raises:
-        ValueError: If coordinate shapes, ``spec`` indices, torsion geometry,
-            or ``weights`` are invalid.
+        ValueError: If coordinate shapes, ``spec`` indices or ``weights`` are
+            invalid, or if a torsion is undefined because a bond has no length
+            or neighbouring bonds lie on one line. For float32 coordinates this
+            includes bonds that are straight within their rounding. The message
+            names the frame and the atoms.
+        MemoryError: If the torsions do not fit the shared memory budget.
     """
 
     if not isinstance(spec, ChromophoreModeSpec):
@@ -1374,7 +1398,9 @@ def measure_chromophore_modes(
     var_bla = float(math.fsum(w_norm * ((bla - mean_bla) ** 2)))
     std_bla = math.sqrt(max(0.0, var_bla))
 
-    torsions_deg = _quadruplet_dihedrals_deg(pos_3d, spec.torsion_quadruplets)
+    quadruplets = np.asarray(spec.torsion_quadruplets, dtype=np.int64).reshape(-1, 4)
+    torsions_deg = compute_dihedrals(pos_3d, quadruplets, degrees=True)
+    _require_torsions_resolved_in_fp32(pos_3d, quadruplets)
     n_torsions = int(torsions_deg.shape[1])
     circ_mean_deg = np.empty((n_torsions,), dtype=np.float64)
     circ_r = np.empty((n_torsions,), dtype=np.float64)
@@ -1518,6 +1544,30 @@ def _evaluate_spectrum_cpu(
     return np.ascontiguousarray((scale * gamma_over_pi) * acc, dtype=np.float64), n_chunks
 
 
+def _split_fp32(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split float64 values into float32 parts whose sum keeps about 48 bits."""
+
+    high = np.ascontiguousarray(values, dtype=np.float32)
+    return high, np.ascontiguousarray(values - high, dtype=np.float32)
+
+
+def _require_resolved_fp32_width(e_max: float, fwhm_ev: float) -> None:
+    """Refuse lines too narrow for energies held as two float32 parts.
+
+    Splitting two energies and subtracting their small parts leaves an error of at most
+    ``2**-46`` times the energy. The steepest slope of either line shape is below 1.43 peak
+    heights per width, which turns that error into a height.
+    """
+
+    narrowest = 1.43 * 2.0**-46 * e_max / _SPECTRUM_FP32_PEAK_ERROR
+    if fwhm_ev < narrowest:
+        msg = (
+            f"backend='mlx_fp32' cannot resolve fwhm_ev={fwhm_ev:.3g} at energies up to "
+            f"{e_max:.6g} eV. Use a width of at least {narrowest:.3g} eV, or backend='cpu'"
+        )
+        raise ValueError(msg)
+
+
 def _evaluate_spectrum_mlx_fp32(
     e_grid: np.ndarray,
     e_sticks: np.ndarray,
@@ -1533,6 +1583,7 @@ def _evaluate_spectrum_mlx_fp32(
     if not mx.metal.is_available():
         msg = "evaluate_batched_ensemble_spectrum backend='mlx_fp32' requires Apple Silicon Metal"
         raise RuntimeError(msg)
+    _require_resolved_fp32_width(max(float(np.max(e_grid)), float(np.max(e_sticks))), fwhm_ev)
 
     n_grid = int(e_grid.shape[0])
     n_sticks = int(e_sticks.shape[0])
@@ -1541,8 +1592,8 @@ def _evaluate_spectrum_mlx_fp32(
         return np.zeros((n_grid,), dtype=np.float64), 1
 
     f_scaled = np.ascontiguousarray(f_sticks / f_scale, dtype=np.float32).reshape(n_sticks, 1)
-    e_grid_f32 = np.ascontiguousarray(e_grid, dtype=np.float32)
-    e_sticks_f32 = np.ascontiguousarray(e_sticks, dtype=np.float32)
+    e_grid_hi, e_grid_lo = _split_fp32(e_grid)
+    e_sticks_hi, e_sticks_lo = _split_fp32(e_sticks)
 
     bytes_per_col = max(1, 32 * n_grid)
     k_chunk = max(1, max_chunk_bytes // bytes_per_col)
@@ -1562,8 +1613,8 @@ def _evaluate_spectrum_mlx_fp32(
         host_prefactor = scale * f_scale / (math.pi * gamma)
 
     with bounded_qc_allocator(), bounded_qc_cache(cache_cap), mx.stream(mx.gpu):
-        e_grid_gpu = mx.array(e_grid_f32, dtype=mx.float32)
-        e_sticks_gpu = mx.array(e_sticks_f32, dtype=mx.float32)
+        grid_hi_gpu, grid_lo_gpu = mx.array(e_grid_hi), mx.array(e_grid_lo)
+        sticks_hi_gpu, sticks_lo_gpu = mx.array(e_sticks_hi), mx.array(e_sticks_lo)
         f_sticks_gpu = mx.array(f_scaled, dtype=mx.float32)
         inv_w_gpu = mx.array(inv_width, dtype=mx.float32)
         neg_half_gpu = mx.array(-0.5, dtype=mx.float32)
@@ -1573,10 +1624,12 @@ def _evaluate_spectrum_mlx_fp32(
 
         for m0 in range(0, n_grid, m_chunk):
             m1 = min(n_grid, m0 + m_chunk)
-            e_m_gpu = e_grid_gpu[m0:m1]
             for s0 in range(0, n_sticks, k_chunk):
                 s1 = min(n_sticks, s0 + k_chunk)
-                delta = e_m_gpu[:, None] - e_sticks_gpu[None, s0:s1]
+                # Subtract the leading parts first. Near a line this step is exact, and the
+                # small parts then restore what float32 energies cannot represent.
+                delta = grid_hi_gpu[m0:m1, None] - sticks_hi_gpu[None, s0:s1]
+                delta = delta + (grid_lo_gpu[m0:m1, None] - sticks_lo_gpu[None, s0:s1])
                 scaled = delta * inv_w_gpu
                 if lineshape == "gaussian":
                     scaled = mx.minimum(
@@ -1630,7 +1683,8 @@ def evaluate_batched_ensemble_spectrum(
             ``"strickler_berg"``, ``"none"``, or ``"lorentz"``. Defaults to
             ``"strickler_berg"``.
         backend: Execution backend, ``"cpu"`` or ``"mlx_fp32"``. Defaults to
-            ``"cpu"``.
+            ``"cpu"``. The float32 route keeps each energy in two parts, so it
+            also resolves lines narrower than the float32 spacing.
         max_chunk_bytes: Tile scratch cap in bytes (strictly positive).
             Defaults to 64 MiB.
 
@@ -1640,7 +1694,10 @@ def evaluate_batched_ensemble_spectrum(
 
     Raises:
         ValueError: If any input array, parameter, ``lineshape``,
-            ``local_field``, or ``backend`` is invalid.
+            ``local_field``, or ``backend`` is invalid. Also if ``backend`` is
+            ``"mlx_fp32"`` and ``fwhm_ev`` is below about ``2e-9`` times the
+            largest energy, where the line height could be wrong by more than
+            ``1e-5`` of its peak. The backend is never changed silently.
         RuntimeError: If ``backend="mlx_fp32"`` is requested when Metal GPU is
             unavailable.
     """

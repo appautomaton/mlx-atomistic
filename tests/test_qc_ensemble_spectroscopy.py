@@ -624,6 +624,148 @@ def test_chromophore_bla_circular_torsion_mean_and_hbonds() -> None:
         assert sym_summary.circular_mean_torsions_deg[0] == 0.0
 
 
+_TORSION_SPEC = ChromophoreModeSpec(((0, 1),), ((1, 2),), ((0, 1, 2, 3),))
+_BENT = np.array([[0.2, 1.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.7, -0.5, 0.9]])
+
+
+@pytest.mark.parametrize("turned", [False, True], ids=["axis", "rotated"])
+@pytest.mark.parametrize(
+    ("atom", "place", "reason"),
+    [
+        (0, [-1.2, 0.0, 0.0], "collinear bond vectors"),
+        (3, [2.6, 0.0, 0.0], "collinear bond vectors"),
+        (0, [0.6, 0.0, 0.0], "collinear bond vectors"),
+        (0, [0.0, 0.0, 0.0], "a zero-length bond"),
+        (3, [1.4, 0.0, 0.0], "a zero-length bond"),
+    ],
+    ids=["first-line", "last-line", "folded-line", "first-bond", "last-bond"],
+)
+def test_undefined_chromophore_torsions_name_the_frame(turned, atom, place, reason) -> None:
+    """A straight or collapsed torsion has no angle, whatever its orientation."""
+
+    bad = _BENT.copy()
+    bad[atom] = place
+    frames = np.stack([_BENT, bad, _BENT])
+    if turned:
+        frames = frames @ _rotation_matrix((0.3, -1.1, 0.7), 0.9).T
+    with pytest.raises(ValueError, match=rf"frame 1, index 0 \(atoms \(0, 1, 2, 3\)\).*{reason}"):
+        measure_chromophore_modes(frames, _TORSION_SPEC)
+    with pytest.raises(ValueError, match=reason):
+        measure_chromophore_modes(frames[1], _TORSION_SPEC)
+
+
+def _turned_torsion(rng, bend: float, origin: float) -> np.ndarray:
+    """Return a randomly turned and shifted torsion whose first angle is off by ``bend``."""
+
+    points = np.array([[-1.2, 0.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.7, -0.5, 0.9]])
+    points[0] = [-1.2 * math.cos(bend), 1.2 * math.sin(bend), 0.0]
+    turn, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    return points @ turn.T + origin * rng.uniform(-1.0, 1.0, size=3)
+
+
+@pytest.mark.parametrize("origin", [0.0, 20.0, 300.0])
+def test_float32_straight_torsions_are_refused_at_their_own_precision(origin) -> None:
+    """Rounding bends a stored straight line, by more when it lies far from the origin."""
+
+    rng = np.random.default_rng(41)
+    hidden = 0
+    for _ in range(60):
+        exact = _turned_torsion(rng, 0.0, origin)
+        stored = exact.astype(np.float32)
+        for frame in (stored, stored.astype(np.float64), mx.array(stored)):
+            with pytest.raises(ValueError, match="collinear bond vectors"):
+                measure_chromophore_modes(frame, _TORSION_SPEC)
+        with contextlib.suppress(ValueError):
+            compute_dihedrals(stored, _TORSION_SPEC.torsion_quadruplets)
+            hidden += 1
+
+        # Four times the largest possible rounding is resolved, in both precisions.
+        norms = np.linalg.norm(exact, axis=1)
+        blur = 2.0**-24 * ((norms[0] + norms[1]) / 1.2 + (norms[1] + norms[2]) / 1.4)
+        near = _turned_torsion(rng, 0.0, 0.0)
+        near[0] += 4.0 * 1.2 * max(blur, 1e-6) * _perpendicular(near[1] - near[0])
+        near = (near + exact[1] - near[1]).astype(np.float32)
+        got = measure_chromophore_modes(near, _TORSION_SPEC).torsions_deg[0]
+        np.testing.assert_array_equal(
+            got, compute_dihedrals(near, _TORSION_SPEC.torsion_quadruplets, degrees=True)
+        )
+    assert hidden > 40
+
+
+def _perpendicular(vector: np.ndarray) -> np.ndarray:
+    axis = np.eye(3)[int(np.argmin(np.abs(vector)))]
+    normal = np.cross(vector, axis)
+    return normal / np.linalg.norm(normal)
+
+
+def test_float32_limit_leaves_float64_and_other_torsions_alone(monkeypatch) -> None:
+    rng = np.random.default_rng(43)
+    # The same small bend is resolved in float64 and lost in float32.
+    fine = _turned_torsion(rng, 1e-9, 20.0)
+    assert measure_chromophore_modes(fine, _TORSION_SPEC).n_frames == 1
+    with pytest.raises(ValueError, match="float32 coordinates cannot be told"):
+        measure_chromophore_modes(fine.astype(np.float32), _TORSION_SPEC)
+
+    # Blocks of one torsion find the right frame and quadruplet among regular ones.
+    regular = _turned_torsion(rng, 0.7, 5.0)
+    frames = np.repeat(np.concatenate([regular, regular + 3.0])[None], 5, axis=0)
+    spec = ChromophoreModeSpec(((0, 1),), ((1, 2),), ((0, 1, 2, 3), (4, 5, 6, 7)))
+    frames = frames.astype(np.float32)
+    monkeypatch.setattr(ensemble_mod, "_TORSION_CHECK_ROWS", 1)
+    np.testing.assert_array_equal(
+        measure_chromophore_modes(frames, spec).torsions_deg,
+        compute_dihedrals(frames, spec.torsion_quadruplets, degrees=True),
+    )
+    frames[3, 4:] = _turned_torsion(rng, 0.0, 20.0)
+    message = r"frame 3, index 1 \(atoms \(4, 5, 6, 7\)\) is undefined because its float32"
+    with pytest.raises(ValueError, match=message):
+        measure_chromophore_modes(frames, spec)
+
+
+def test_real_zero_and_half_turn_torsions_are_kept() -> None:
+    """Planar torsions are valid. A half turn is +180 degrees for both signs of zero."""
+
+    angles = np.array([0.0, 180.0, -180.0, 90.0, -90.0, 179.5, -179.5])
+    frames = np.repeat(_BENT[None], angles.size, axis=0)
+    turn = np.radians(angles)
+    frames[:, 0] = [0.2, 1.0, 0.0]
+    frames[:, 3] = np.stack([np.full(angles.size, 1.7), np.cos(turn), np.sin(turn)], axis=1)
+    # Exact planar coordinates, with a negative zero in the third frame.
+    frames[:3, 3, 1:] = [[1.0, 0.0], [-1.0, 0.0], [-1.0, -0.0]]
+    summary = measure_chromophore_modes(frames, _TORSION_SPEC)
+    got = summary.torsions_deg[:, 0]
+    assert got[0] == 0.0 and not np.signbit(got[0])
+    assert got[1] == got[2] == 180.0
+    np.testing.assert_allclose(np.abs(got[3:]), np.abs(angles[3:]), rtol=0, atol=1e-12)
+    np.testing.assert_array_equal(np.sign(got[3::2]), -np.sign(got[4::2]))
+    single = measure_chromophore_modes(frames[0], _TORSION_SPEC)
+    assert single.circular_mean_torsions_deg[0] == 0.0
+    assert single.circular_resultant_length[0] == 1.0
+
+
+def test_chromophore_torsions_use_bounded_admitted_memory(monkeypatch) -> None:
+    """Long ensembles stream through the shared geometry blocks."""
+
+    frames = np.repeat(_BENT[None], 40_000, axis=0)
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        summary = measure_chromophore_modes(frames, _TORSION_SPEC)
+        peak = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        tracemalloc.stop()
+    # One float64 copy of the positions, ten numbers per frame and two scratch blocks.
+    assert peak < frames.nbytes + 80 * len(frames) + (4 << 20)
+    np.testing.assert_array_equal(summary.torsions_deg, summary.torsions_deg[0, 0])
+
+    def refuse(**kwargs):
+        raise MemoryError("refused")
+
+    monkeypatch.setattr(_admission, "admit", refuse)
+    with pytest.raises(MemoryError, match="refused"):
+        measure_chromophore_modes(frames[:2], _TORSION_SPEC)
+
+
 def test_batched_ensemble_spectrum_cpu_parity_chunking_and_sum_rule() -> None:
     """Verify batched CPU spectrum matches frame-by-frame broadened_spectrum to < 1e-12."""
 
@@ -1101,6 +1243,105 @@ def test_mlx_fp32_dispatch_structure_chunking_and_cache_restoration_on_cpu(
     assert all(r_shape[1] == 1 and l_shape[1] == r_shape[0] for l_shape, r_shape in gemm_shapes)
     assert all(32 * l_shape[0] * l_shape[1] <= 8192 for l_shape, _ in gemm_shapes)
     assert cache_history[-1] == 128 << 20
+
+
+@contextlib.contextmanager
+def _fp32_route_on_cpu(monkeypatch):
+    """Run the float32 route of the spectrum on the MLX CPU device."""
+
+    def gemm(lhs: mx.array, rhs: mx.array) -> mx.array:
+        assert lhs.dtype == mx.float32 and rhs.dtype == mx.float32
+        return mx.array(np.asarray(lhs) @ np.asarray(rhs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: True)
+        patch.setattr(mx, "stream", lambda target: contextlib.nullcontext())
+        patch.setattr(ensemble_mod, "bounded_qc_allocator", contextlib.nullcontext)
+        patch.setattr(ensemble_mod, "bounded_qc_cache", contextlib.nullcontext)
+        patch.setattr(ensemble_mod, "_gpu_gemm_fp32_nn", gemm)
+        yield
+
+
+def _line_spectrum(centers, offsets, fwhm, lineshape, backend, **options) -> np.ndarray:
+    """Evaluate lines at ``centers`` on grid points at ``offsets`` widths from each one."""
+
+    centers = np.asarray(centers, dtype=np.float64)
+    grid = (centers[:, None] + fwhm * np.asarray(offsets, dtype=np.float64)).ravel()
+    frame = EnsembleFrameExcitation("f", "r", centers, np.linspace(0.5, 1.0, centers.size))
+    result = evaluate_batched_ensemble_spectrum(
+        [frame], EV_NM_PRODUCT / grid, fwhm_ev=fwhm, lineshape=lineshape, backend=backend, **options
+    )
+    assert result.backend_used == backend
+    return result.cross_section_cm2
+
+
+def _check_line_accuracy(lineshape: str) -> None:
+    """Compare both routes for lines from far below the float32 spacing to broad ones."""
+
+    # At one width from the center a Gaussian falls to 1/16 and a Lorentzian to 1/5.
+    peak, side = _line_spectrum([8.0], [0.0, 1.0], 4e-7, lineshape, "mlx_fp32")
+    assert np.float32(8.0) == np.float32(8.0 + 4e-7)
+    assert side / peak == pytest.approx(0.0625 if lineshape == "gaussian" else 0.2, rel=1e-5)
+
+    offsets = np.linspace(-6.0, 6.0, 401)
+    for centers, fwhm in (
+        ([2.3456789012], 0.25),
+        ([2.3456789012], 1e-3),
+        ([2.3456789012], 4e-7),
+        ([2.3456789012], 5e-9),
+        # Lines closer than one float32 spacing, and lines that share no scale.
+        ([2.4, 2.4 + 1e-7, 2.4 + 3e-7], 1e-7),
+        ([0.0312345678, 2.3456789012, 8.0000004, 512.3456789012], 2e-6),
+        ([0.5123456789, 2.3456789012, 8.0000004, 512.3456789012], 0.05),
+    ):
+        cpu = _line_spectrum(centers, offsets, fwhm, lineshape, "cpu")
+        fp32 = _line_spectrum(centers, offsets, fwhm, lineshape, "mlx_fp32", max_chunk_bytes=65536)
+        peak = float(np.max(cpu))
+        limit = 1.43 * 2.0**-46 * max(centers) / fwhm + 5e-7
+        assert np.max(np.abs(fp32 - cpu)) <= limit * peak
+        assert limit <= 1.05e-5
+
+
+@pytest.mark.parametrize("lineshape", ["gaussian", "lorentzian"])
+def test_fp32_spectrum_resolves_lines_below_the_float32_spacing(monkeypatch, lineshape) -> None:
+    with _fp32_route_on_cpu(monkeypatch):
+        _check_line_accuracy(lineshape)
+
+
+def test_fp32_spectrum_refuses_unresolvable_widths_without_switching(monkeypatch) -> None:
+    narrowest = 1.43 * 2.0**-46 * 8.0 / 1e-5
+    offsets = [-1.0, 0.0]
+    with _fp32_route_on_cpu(monkeypatch):
+        _line_spectrum([8.0], offsets, 1.001 * narrowest, "gaussian", "mlx_fp32")
+        arrays = []
+        monkeypatch.setattr(mx, "array", lambda *args, **kwargs: arrays.append(args))
+        for lineshape in ("gaussian", "lorentzian"):
+            with pytest.raises(ValueError, match=r"cannot resolve fwhm_ev=.*backend='cpu'"):
+                _line_spectrum([8.0], offsets, 0.999 * narrowest, lineshape, "mlx_fp32")
+        # A distant line or grid point at high energy also counts.
+        with pytest.raises(ValueError, match="up to 800"):
+            _line_spectrum([8.0, 800.0], offsets, 10.0 * narrowest, "gaussian", "mlx_fp32")
+        assert arrays == []
+    side, peak = _line_spectrum([8.0], offsets, 0.999 * narrowest, "gaussian", "cpu")
+    assert side / peak == pytest.approx(0.0625, rel=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("lineshape", ["gaussian", "lorentzian"])
+def test_metal_spectrum_resolves_lines_below_the_float32_spacing(monkeypatch, lineshape) -> None:
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+    streams = []
+    stream = mx.stream
+    monkeypatch.setattr(mx, "stream", lambda target: streams.append(target) or stream(target))
+    limit = mx.set_cache_limit(64 << 20)
+    try:
+        _check_line_accuracy(lineshape)
+        assert streams and all(target == mx.gpu for target in streams)
+        assert mx.set_cache_limit(64 << 20) == 64 << 20
+    finally:
+        mx.clear_cache()
+        mx.set_cache_limit(limit)
 
 
 @pytest.mark.gpu
