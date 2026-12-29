@@ -366,6 +366,7 @@ class HarmonicCVBiasPotential:
         """Build a distance bias for a pair expected to use ordinary LJ and Coulomb rules.
 
         Checks the supplied force term once, including at zero spring strength.
+        Both ``lambda_lj`` and ``lambda_electrostatics`` must equal one.
         For intentional bonded or modified pairs, construct the bias directly
         with `DistanceCV`. Neither route changes the topology.
 
@@ -396,6 +397,13 @@ class HarmonicCVBiasPotential:
         n_atoms = int(nonbonded.charges.shape[0])
         if not 0 <= i < j < n_atoms:
             raise ValueError(f"pair {(i, j)} must contain distinct atom indices in [0, {n_atoms})")
+        if nonbonded.has_soft_core:
+            raise ValueError(
+                f"Ordinary nonbonded pair {(i, j)} requires both lambdas to equal 1. "
+                f"Got lambda_lj={nonbonded.lambda_lj} and "
+                f"lambda_electrostatics={nonbonded.lambda_electrostatics}. "
+                "For intentional scaling, use HarmonicCVBiasPotential(DistanceCV(pair), ...)."
+            )
         reason = _nonbonded_pair_override(nonbonded, i, j)
         if reason is not None:
             raise ValueError(

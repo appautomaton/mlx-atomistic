@@ -164,6 +164,26 @@ def test_only_the_requested_pair_is_checked_on_lazy_topology(
     assert top.nonbonded_pair_policy == "lazy"
 
 
+@pytest.mark.parametrize("parameter", ["lambda_lj", "lambda_electrostatics"])
+def test_global_scaling_changes_an_ordinary_pair_and_requires_explicit_bias(parameter):
+    # Only the first pair lies within the cutoff, with no topology or exceptions.
+    positions = mx.array([[0, 0, 0], [1.5, 0, 0], [9, 0, 0]], dtype=mx.float32)
+    term = _term(**{parameter: 0.5})
+    base_e, base_f = term.energy_forces(positions)
+    full_e, full_f = _term().energy_forces(positions)
+    assert float(base_e) != pytest.approx(float(full_e))
+    assert not np.allclose(base_f, full_f)
+    with pytest.raises(ValueError, match=rf"{parameter}=0\.5.*DistanceCV"):
+        HarmonicCVBiasPotential.for_nonbonded_distance(
+            (0, 1), nonbonded=term, center=1.0, spring_constant=0.0
+        )
+
+    deliberate = HarmonicCVBiasPotential(DistanceCV((0, 1)), center=1.0, spring_constant=2.0)
+    energy, forces = _energy_forces_from_terms(positions, (term, deliberate), cell=None, pairs=None)
+    assert float(energy - base_e) == pytest.approx(0.25, abs=1e-6)
+    np.testing.assert_allclose(forces - base_f, [[1, 0, 0], [-1, 0, 0], [0, 0, 0]], atol=1e-6)
+
+
 def test_pair_policy_is_explicit_and_indices_are_checked_before_narrowing():
     top = Topology.from_sequences(
         n_atoms=3, bonds=[(0, 1)], exclude_bonds=False, one_four_pairs=[(0, 2)]

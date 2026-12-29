@@ -124,8 +124,9 @@ minimum-image distances. With `run_umbrella_window`, pass
 `base_force_terms=bundle.force_terms` and `restraint=bias` so the spring
 is added exactly once. For an unbiased control use `bundle.force_terms`.
 
-The constructor checks the supplied `NonbondedPotential` once for exclusions,
-exceptions, non-unit 1-4 scaling and atom or type NBFIX overrides. It reports
+The constructor requires `lambda_lj` and `lambda_electrostatics` to equal 1.
+It checks the supplied `NonbondedPotential` once for exclusions, exceptions,
+non-unit 1-4 scaling and atom or type NBFIX overrides. It reports
 the affected pair before sampling. It does not check cutoffs, charge values
 or other force terms. To restrain an intentionally bonded or modified pair,
 use `HarmonicCVBiasPotential(DistanceCV((0, 1)), center=3.0, spring_constant=83.68)`
