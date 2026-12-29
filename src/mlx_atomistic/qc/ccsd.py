@@ -1175,7 +1175,7 @@ def run_riccsd(
     t1 = np.zeros((n_occ_active, n_virt), dtype=np.float64)
     r2_init = np.ascontiguousarray(ovov.transpose(0, 2, 1, 3), dtype=np.float64)
     _, t2 = _apply_fock_preconditioner(t1, r2_init, denom_1, denom_2, u_o, u_v)
-    del r2_init
+    del _, r2_init
     mp2_energy = _ccsd_energy(f_ov, ovov_spin, t1, t2)
     e_curr = mp2_energy
 
