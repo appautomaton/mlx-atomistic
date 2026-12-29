@@ -3108,9 +3108,8 @@ class _ClosedShellADC2Context:
         sig = np.sum(np.matmul(v_qia, self.b_vv) - np.matmul(self.b_oo, v_qia), axis=0)
         return sig, e_fold, x2_n2
 
-    def m_eff_matvec(self, vec: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
-        """Apply ``M_eff(omega)`` to ``vec`` and return ``(sigma, ||X_2||^2)``."""
-
+    def _singles_sigma(self, vec: np.ndarray) -> np.ndarray:
+        """Apply the CIS and second-order singles blocks in the same spin space."""
         x_mat = vec.reshape(self.n_occ_act, self.n_virt)
         if self._adc2_metal is not None:
             if self._cis_metal is None:
@@ -3132,10 +3131,26 @@ class _ClosedShellADC2Context:
                 self.b_vv_scf,
                 is_singlet=self.is_singlet,
             ).reshape(self.n_occ_act, self.n_virt)
-        sig_2 = self.apply_m11_2(x_mat)
-        sig_fold, _, x2_n2 = self.apply_folded_doubles(x_mat, omega, return_sigma=True)
+        return sig_cis + self.apply_m11_2(x_mat)
+
+    def _metal_davidson_sigma(self, vec: np.ndarray, omega: float) -> np.ndarray:
+        """Apply the Metal operator without the unused energy and doubles norm."""
+        assert self._adc2_metal is not None
+        sigma = self._singles_sigma(vec)
+        sig_fold, _, _ = self._adc2_metal._folded_action(
+            vec.reshape(self.n_occ_act, self.n_virt), omega, return_sigma=True, reduce_scalars=False
+        )
         assert sig_fold is not None
-        return np.ascontiguousarray((sig_cis + sig_2 + sig_fold).ravel(), dtype=np.float64), x2_n2
+        return np.ascontiguousarray((sigma + sig_fold).ravel(), dtype=np.float64)
+
+    def m_eff_matvec(self, vec: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
+        """Apply ``M_eff(omega)`` to ``vec`` and return ``(sigma, ||X_2||^2)``."""
+        sigma = self._singles_sigma(vec)
+        sig_fold, _, x2_n2 = self.apply_folded_doubles(
+            vec.reshape(self.n_occ_act, self.n_virt), omega, return_sigma=True
+        )
+        assert sig_fold is not None
+        return np.ascontiguousarray((sigma + sig_fold).ravel(), dtype=np.float64), x2_n2
 
     def diag_estimate(self) -> np.ndarray:
         diag = _cis_diag_closed_shell(
@@ -3669,6 +3684,17 @@ def run_ri_cis_d(
     )
 
 
+def _adc2_iteration_bytes(dim: int, n_roots: int) -> int:
+    """Allow for simultaneous FP64 Newton, Davidson and complement buffers."""
+    roots = min(dim, n_roots + 1)
+    sub = min(dim, max(8 * roots, roots + 32, 48))
+    probe = min(dim, 256)
+    # Trial vectors, images and restart copies, complement basis and images,
+    # root guesses, accepted states, residuals and projected eigensystems.
+    columns = 12 * sub + 4 * probe + 16 * roots + 32
+    return 8 * (dim * columns + 16 * (sub + probe)**2)
+
+
 def _solve_folded_adc2_roots(
     m_eff_matvec: Callable[[np.ndarray, float], tuple[np.ndarray, float]],
     diag: np.ndarray,
@@ -3681,6 +3707,7 @@ def _solve_folded_adc2_roots(
     max_iter: int,
     fp32_operator: bool = False,
     residuals_out: np.ndarray | None = None,
+    sigma_only: Callable[[np.ndarray, float], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
     """Solve folded ADC(2) roots and optionally fill residuals in returned root order."""
 
@@ -3728,6 +3755,9 @@ def _solve_folded_adc2_roots(
             eval_omega = omega_cur
 
             def mv(vec: np.ndarray, om: float = omega_cur) -> np.ndarray:
+                # Newton updates and certified roots below still need the full action.
+                if sigma_only is not None:
+                    return sigma_only(vec, om)
                 return m_eff_matvec(vec, om)[0]
 
             # Use inexact Newton tolerances only on iterative Davidson steps while
@@ -4042,6 +4072,8 @@ def run_ri_adc2(
             cis_metal_op=ctx._cis_metal,
         )
         require_stable_reference(cis_evals, "RI-ADC(2)", "RHF", can_allow=False)
+        if ctx._adc2_metal is not None and ctx.n_dim > 256:
+            ctx._adc2_metal._prepare_m11(solver_bytes=_adc2_iteration_bytes(ctx.n_dim, n_req))
         vec_guesses = cis_amps.reshape(n_guess, ctx.n_dim).T
         omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
@@ -4064,7 +4096,11 @@ def run_ri_adc2(
             max_iter=max_it,
             fp32_operator=resolved_backend == "metal",
             residuals_out=residuals,
+            sigma_only=ctx._metal_davidson_sigma if ctx._adc2_metal is not None else None,
         )
+        if ctx._adc2_metal is not None:
+            # Dipole evaluation can use the entire slab workspace again.
+            ctx._adc2_metal._release_m11()
         require_roots_above_mp2(roots, "RI-ADC(2)", "MP2")
         amplitudes = np.ascontiguousarray(
             x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),

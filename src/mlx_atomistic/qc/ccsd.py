@@ -27,6 +27,7 @@ from mlx_atomistic.qc.rhf import RHFResult
 __all__ = [
     "RICCSDConfig",
     "RICCSDResult",
+    "RICCSDTriplesAdmissionError",
     "compute_riccsd_triples",
     "run_riccsd",
 ]
@@ -278,6 +279,18 @@ class RICCSDResult:
             and np.array_equal(self.t1, other.t1)
             and np.array_equal(self.t2, other.t2)
         )
+
+
+class RICCSDTriplesAdmissionError(MemoryError):
+    """A resource check stopped triples after CCSD had converged.
+
+    Attributes:
+        ccsd_result: Completed CCSD result with no triples correction. Pass
+            it to `compute_riccsd_triples` with the same reference and factors
+            when resources permit.
+    """
+
+    ccsd_result: RICCSDResult
 
 
 class _VectorDIIS:
@@ -1008,6 +1021,11 @@ def run_riccsd(
     The ``rhf`` of a `PolarizableRHFResult` is accepted. Its induced dipoles then
     stay as the RHF density made them, so their response to correlation is left out.
 
+    With ``include_triples=True``, the initial workspace check includes
+    the larger of the CCSD and triples peaks. To keep a CCSD result when
+    only that stage fits, request CCSD alone and call `compute_riccsd_triples`
+    separately on the converged result.
+
     Args:
         rhf: Converged closed-shell `RHFResult`.
         integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
@@ -1025,6 +1043,10 @@ def run_riccsd(
         T1 diagnostic, and optional perturbative triples correction.
 
     Raises:
+        RICCSDTriplesAdmissionError: If the resource check at the start
+            of triples refuses to continue. The exception's ``ccsd_result``
+            preserves the converged amplitudes.
+        MemoryError: If the initial workspace estimate exceeds the budget.
         ValueError: If RHF is unconverged or does not match ``integrals`` or
             ``system``, orbital counts or matrices are invalid, frozen-core settings
             are inconsistent, HOMO-LUMO gaps are non-positive, or amplitudes diverge
@@ -1110,13 +1132,24 @@ def run_riccsd(
     eps_o, eps_v, u_o, u_v = _build_fock_preconditioner(f_oo, f_vv)
     n_aux, n_ao, _ = resolved_b.shape
     history = min(cfg.diis_space, max(0, cfg.max_iterations - max(1, cfg.diis_start) + 1))
+    work_bytes = _ccsd_workspace_bytes(
+        n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
+    )
+    if cfg.include_triples and n_occ_active > 1 and n_virt > 1:
+        # At the handoff only t1, t2 and ovov survive above the existing
+        # Fock blocks and the MO factors charged below. The two stages run
+        # sequentially, so a large DIIS history can cover all triples scratch.
+        singles = n_occ_active * n_virt
+        live = 8 * (singles + 2 * singles**2)
+        triples = _triples_workspace_bytes(
+            n_aux, n_occ_active, n_virt, has_ovov=True, rotate=u_o is not None
+        )
+        work_bytes = max(work_bytes, live + triples)
     _memory.admit_mo_blocks(
         ((n_occ_active, n_virt),),
         exchange_aux=n_aux,
         transition_aux=n_aux,
-        extra_bytes=_ccsd_workspace_bytes(
-            n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
-        ),
+        extra_bytes=work_bytes,
     )
     denom_1 = eps_o[:, None] - eps_v[None, :]
     denom_2 = (
@@ -1142,7 +1175,7 @@ def run_riccsd(
     t1 = np.zeros((n_occ_active, n_virt), dtype=np.float64)
     r2_init = np.ascontiguousarray(ovov.transpose(0, 2, 1, 3), dtype=np.float64)
     _, t2 = _apply_fock_preconditioner(t1, r2_init, denom_1, denom_2, u_o, u_v)
-    del r2_init
+    del _, r2_init
     mp2_energy = _ccsd_energy(f_ov, ovov_spin, t1, t2)
     e_curr = mp2_energy
 
@@ -1239,30 +1272,23 @@ def run_riccsd(
     e_corr = e_curr
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
+    stopped: MemoryError | None = None
     if cfg.include_triples and converged:
-        rotate = u_o is not None
         del denom_1, denom_2, ovov_spin, r1, r2, diis, u_o, u_v
         if n_occ_active > 1 and n_virt > 1:
-            # The current amplitudes, MO factors and ovov already contribute to RSS.
-            _admission.admit(
-                additional_bytes=_triples_workspace_bytes(
-                    n_aux, n_occ_active, n_virt, has_ovov=True, rotate=rotate
-                )
+            # The workspace is paid. Pressure can still change during CCSD.
+            try:
+                _admission.admit(additional_bytes=0, refresh=True)
+            except MemoryError as exc:
+                stopped = exc
+        if stopped is None:
+            triples_energy = compute_triples_from_mo(
+                t1, t2, b_oo, b_ov, b_vv, f_oo, f_vv, f_ov, ovov=ovov
             )
-        triples_energy = compute_triples_from_mo(
-            t1,
-            t2,
-            b_oo,
-            b_ov,
-            b_vv,
-            f_oo,
-            f_vv,
-            f_ov,
-            ovov=ovov,
-        )
+        del b_oo, b_ov, b_vv, ovov
 
     total_energy = rhf_energy + e_corr + (0.0 if triples_energy is None else triples_energy)
-    return RICCSDResult(
+    result = RICCSDResult(
         converged=converged,
         iterations=iterations,
         rhf_energy=rhf_energy,
@@ -1278,6 +1304,12 @@ def run_riccsd(
         n_occ_active=n_occ_active,
         n_virt=n_virt,
     )
+    if stopped is not None:
+        del t1, t2
+        error = RICCSDTriplesAdmissionError(f"CCSD converged, triples stopped. {stopped}")
+        error.ccsd_result = result
+        raise error from stopped
+    return result
 
 
 def compute_riccsd_triples(

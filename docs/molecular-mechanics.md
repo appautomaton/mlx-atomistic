@@ -95,6 +95,53 @@ mixed LJ and direct Coulomb terms, supports explicit nonbonded exceptions and
 independent LJ/Coulomb 1-4 scaling, and reports component energies as
 `nonbonded.lj` and `nonbonded.coulomb` in MD diagnostics.
 
+## Bias a distance without changing the bond list
+
+Adding a bond to a prepared system excludes that pair from ordinary
+nonbonded interactions, even when the bond's spring constant is zero.
+Keep the physical bonds and exceptions intact. Add the umbrella as a
+separate force term.
+
+Use zero-based indices in the **runtime order of the actual force term**.
+Choose real atoms from `bundle.system`. The builder moves virtual sites after
+the real atoms, so an index from `prepared` can point to a different atom at
+runtime. This example assumes exactly one real atom named C1 and one named
+C9, with ordinary Lennard-Jones and Coulomb interactions between them.
+It converts a spring constant of 20 kcal/mol/Å² to kJ/mol/Å².
+
+```python
+from mlx_atomistic.enhanced_sampling import HarmonicCVBiasPotential
+from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.prep import build_mlx_simulation_bundle
+
+bundle = build_mlx_simulation_bundle(prepared)
+(nonbonded,) = (term for term in bundle.force_terms if isinstance(term, NonbondedPotential))
+names = bundle.system.atom_names
+(i,) = (index for index, name in enumerate(names) if name == "C1")
+(j,) = (index for index, name in enumerate(names) if name == "C9")
+bias = HarmonicCVBiasPotential.for_nonbonded_distance(
+    (i, j), nonbonded=nonbonded, center=3.0, spring_constant=20.0 * 4.184
+)
+biased_terms = (*bundle.force_terms, bias)
+```
+
+Pass `biased_terms` as the MD force terms and keep the original cell for
+minimum-image distances. With `run_umbrella_window`, pass
+`base_force_terms=bundle.force_terms` and `restraint=bias` so the spring
+is added exactly once. For an unbiased control use `bundle.force_terms`.
+
+This opt-in constructor requires `lambda_lj` and `lambda_electrostatics` to
+equal 1. It checks the supplied `NonbondedPotential` once for exclusions,
+exceptions, non-unit 1-4 scaling and atom or type NBFIX overrides. It cannot
+verify other force terms, cutoffs or charge values. Passing the inner
+`potential` of a `PairRestrictedNonbondedPotential` cannot establish that
+the wrapper's pair list includes `(i, j)`.
+
+Callers that bypass `for_nonbonded_distance` receive no such check. For a
+deliberate restraint on a bonded or modified pair, use
+`HarmonicCVBiasPotential(DistanceCV((i, j)), center=3.0, spring_constant=83.68)`
+with `DistanceCV` from `mlx_atomistic.enhanced_sampling`.
+
 ## Force-Field Imports
 
 The native importers in `mlx_atomistic.prep` return a `PreparedSystem`. They

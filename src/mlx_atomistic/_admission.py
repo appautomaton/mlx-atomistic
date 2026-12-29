@@ -29,6 +29,9 @@ _GIB = 1 << 30
 # A floor for small jobs, not a claim that it covers an arbitrary workload.
 _SMALL_JOB = 128 << 20
 _local = (0, 0)
+# Future output pages cannot be inferred from changes to RSS. Carry them
+# across exclusive stages in this interpreter, independently of fast paths.
+_deferred = (0, 0, 0)  # PID, birth, bytes
 _lock = threading.RLock()
 _generation = 0
 
@@ -45,8 +48,10 @@ def _task() -> object | None:
 
 
 class _Stage(AbstractContextManager[None]):
-    def __init__(self, additional: int) -> None:
+    def __init__(self, additional: int, retained: int | None, materialized: int) -> None:
         self.additional = additional
+        self.retained = retained
+        self.materialized = materialized
         self.pid: int | None = None
 
     def __enter__(self) -> None:
@@ -57,13 +62,13 @@ class _Stage(AbstractContextManager[None]):
                 raise RuntimeError("temporary compute stages are single-use")
             self.parent = _stage
             pid = os.getpid()
-            if self.parent is None:
-                usage = process_usage(pid)
-                if usage is None:
-                    raise RuntimeError("cannot identify temporary compute stage owner")
-                self.birth = usage[0]
-                self.floor = status()["grant_bytes"]
-            admit(additional_bytes=self.additional, refresh=True)
+            scope = _workspace.get()
+            if self.retained is not None and (
+                self.parent is not None or (scope is not None and scope.thread is not None)
+            ):
+                raise RuntimeError("declare retained_bytes outside all stages and workspaces")
+            # Capture the baseline in the same transaction that admits the peak.
+            _admit(0, self.additional, True, None, entry=self if self.parent is None else None)
             self.thread = threading.current_thread()
             self.task = _task()
             self.pid = pid
@@ -83,7 +88,7 @@ class _Stage(AbstractContextManager[None]):
                 raise RuntimeError("exit the stage in its original context") from exc
         try:
             if self.parent is None:
-                _retire(self)
+                _retire(self, completed=exc_type is None)
         finally:
             with _lock:
                 if _stage is self:
@@ -103,10 +108,11 @@ _current_stage: ContextVar[_Stage | None] = ContextVar("temporary_compute_stage"
 
 
 def _after_fork() -> None:
-    global _lock, _stage, _local
+    global _lock, _stage, _local, _deferred
     _lock = threading.RLock()
     _stage = None
     _local = (0, 0)
+    _deferred = (0, 0, 0)
     _current_stage.set(None)
 
 
@@ -119,7 +125,7 @@ class Workspace:
 
     def check(self, workspace_bytes: int) -> None:
         scope = _workspace.get()
-        if scope is None:
+        if scope is None or not scope.owns():
             admit(additional_bytes=workspace_bytes)
             return
         pid = os.getpid()
@@ -134,7 +140,7 @@ class Workspace:
     def cover(self, workspace_bytes: int) -> None:
         """Record scratch explicitly included in a successful stage forecast."""
         scope = _workspace.get()
-        if scope is None:
+        if scope is None or not scope.owns():
             return
         pid = os.getpid()
         with _lock:
@@ -149,7 +155,14 @@ class _Scope:
 
     def __init__(self) -> None:
         self.default = Workspace()
+        self.thread: threading.Thread | None = threading.current_thread()
+        self.task = _task()
         self.covered: WeakKeyDictionary[Workspace, tuple[int, int, int]] = WeakKeyDictionary()
+
+    def owns(self) -> bool:
+        # Task creation and copy_context can propagate a scope beyond its
+        # original sequential calculation. Such work needs its own admission.
+        return self.thread is threading.current_thread() and self.task is _task()
 
 
 _workspace: ContextVar[_Scope | None] = ContextVar("compute_workspace", default=None)
@@ -158,10 +171,12 @@ _workspace: ContextVar[_Scope | None] = ContextVar("compute_workspace", default=
 @contextmanager
 def workspace_scope() -> Iterator[None]:
     """Reuse sequential scratch only within the current calculation."""
-    token = _workspace.set(_Scope())
+    scope = _Scope()
+    token = _workspace.set(scope)
     try:
         yield
     finally:
+        scope.thread = scope.task = None
         _workspace.reset(token)
 
 
@@ -196,6 +211,8 @@ def _decide(
     additional: int,
     allocator: int = 0,
     included_cache: int = 0,
+    *,
+    entry: _Stage | None = None,
 ) -> dict:
     pid = os.getpid()
     sizes = {}
@@ -238,10 +255,23 @@ def _decide(
             sizes[pid] = usage[1]
             rows[pid] = (usage[0], 0)
         birth, held = rows[pid]
+        prior = _deferred[2] if _deferred[:2] == (pid, birth) else 0
+        observed = max(sizes[pid], allocator)
         floor = max(held, min(_SMALL_JOB, total // 64), planned - included_cache)
+        if entry is not None:
+            if entry.materialized > prior:
+                raise ValueError("materialized_bytes exceeds prior deferred output capacity")
+            entry.birth = birth
+            entry.prior = prior
+            entry.floor = held
+            if entry.retained is not None or prior:
+                # The old grant may cover untouched pages. The new outputs
+                # coexist with those promises, even if neither appears in RSS.
+                floor = max(floor, held + additional)
+                entry.floor = max(held, observed + prior)
         # The OS and MLX observe overlapping pages. Treat the allocator as
         # another lower bound, never as an independent pool of physical RAM.
-        grant = max(floor, planned, max(sizes[pid], allocator) + additional)
+        grant = max(floor, planned, observed + prior + additional)
         steady = host.swapouts is not None and grant == held and additional == 0
         rows[pid] = (birth, grant)
 
@@ -259,6 +289,7 @@ def _decide(
             f"compute admission denied: project {committed:,}/{cap:,} bytes, "
             f"unallocated reservations {pending:,}, host available {available:,}, "
             f"reserve {reserve:,}, elevated pressure {pressure}, recent swap-out {swapping}. "
+            f"Grant in bytes (previous {held:,}, requested {grant:,}, increase {grant - held:,}). "
             "Reduce the workload or wait for memory to become available.",
             shortfall=shortfall,
             reclaimable=grant - floor,
@@ -339,6 +370,8 @@ def _admit(
     additional_bytes: int,
     refresh: bool,
     mlx_sample: tuple[int, int] | None,
+    *,
+    entry: _Stage | None = None,
 ) -> int:
     global _local
     if any(type(n) is not int or n < 0 for n in (planned_bytes, additional_bytes)):
@@ -357,7 +390,12 @@ def _admit(
         return transact(
             _NAME,
             lambda rows: _decide(
-                rows, fixed + included, additional_bytes, active_bytes + idle_bytes, included
+                rows,
+                fixed + included,
+                additional_bytes,
+                active_bytes + idle_bytes,
+                included,
+                entry=entry,
             ),
         )["grant_bytes"]
 
@@ -376,9 +414,13 @@ def _admit(
     return grant
 
 
-def _retire(stage: _Stage) -> None:
+def _retire(stage: _Stage, *, completed: bool) -> None:
     """Return only growth above the entry grant after the caller's work is complete."""
-    global _local, _generation
+    global _local, _generation, _deferred
+    # A failed drain or publication must not confirm any prior pages as
+    # filled. Keep the conservative amount until retirement succeeds.
+    new_pages = stage.retained or 0
+    _deferred = (stage.pid, stage.birth, stage.prior + new_pages)
     # Drain outside the admission lock. A failing drain leaves the original grant intact.
     mx = sys.modules.get("mlx.core")
     if mx is not None:
@@ -406,19 +448,35 @@ def _retire(stage: _Stage) -> None:
             # Every ledger entry must be positive, even on a first admission
             # with zero reported RSS. Other processes can see RSS but cannot
             # see this MLX allocator, so publish any uncovered bytes first.
-            overrun = allocator > max(expected[1], usage[1])
-            keep = max(1, stage.floor, usage[1], allocator)
+            # Unrelated live pages can grow while new output capacity is
+            # still untouched. Never spend that capacity on resident data.
+            observed = max(usage[1], allocator)
+            prior = stage.prior - stage.materialized if completed else stage.prior
+            keep = max(1, stage.floor + new_pages, observed + prior + new_pages)
+            overrun = keep > max(expected[1], usage[1])
+            if overrun:
+                # A failed exit cannot consume a confirmation. Preserve the
+                # same full promise in the ledger and in the owner process.
+                keep = max(keep, observed + stage.prior + new_pages)
+            if stage.retained is not None and not completed:
+                # A traceback or partially built output may still own the peak.
+                keep = max(keep, expected[1])
             rows[stage.pid] = (stage.birth, keep)
             return {"overrun": overrun}
 
         # Invalidate before publication, even if a signal interrupts the return.
         _local = (0, 0)
         _generation += 1
-        if transact(_NAME, finish)["overrun"]:
-            raise MemoryError("MLX active and cached bytes exceeded the stage reservation")
+        outcome = transact(_NAME, finish)
+        if outcome["overrun"]:
+            raise MemoryError("live memory and retained capacity exceeded the stage reservation")
+        if completed:
+            _deferred = (stage.pid, stage.birth, stage.prior - stage.materialized + new_pages)
 
 
-def temporary_compute_stage(*, additional_bytes: int) -> AbstractContextManager[None]:
+def temporary_compute_stage(
+    *, additional_bytes: int, retained_bytes: int | None = None, materialized_bytes: int = 0
+) -> AbstractContextManager[None]:
     """Reserve temporary growth for one synchronous, exclusive calculation.
 
     Enter before building temporary arrays. Finish all work, including any
@@ -426,20 +484,43 @@ def temporary_compute_stage(*, additional_bytes: int) -> AbstractContextManager[
     lazy outputs inside the block. Exclude concurrent work in this process.
     The outermost stage keeps the entry grant and the final observed usage.
     Nested stages share its lifetime. Ordinary unscoped grants never shrink.
+    When reserving new capacity that will outlive the stage, declare it
+    before entering the outermost stage, outside any running calculation.
 
     Args:
         additional_bytes: Estimated peak growth above the current footprint
             in bytes, including scratch, outputs and overlapping allocations.
+        retained_bytes: Part of that growth reserved for additional pages that
+            may be touched after return. If specified,
+            reserve the peak above the largest of the entry grant, process
+            footprint and MLX active plus cached bytes. Keep the retained
+            increment above both that baseline and observed exit usage on
+            success. Keep the full grant on exception. Earlier deferred
+            outputs are protected automatically, even if this is omitted.
+        materialized_bytes: Prior deferred capacity known to be fully backed
+            by live pages on successful exit. Declare only with retained_bytes
+            on the outer stage. Leave at zero when unsure. The original grant
+            remains a floor. An exception confirms no pages.
 
     Returns:
         A single-use context manager. Admission happens on entry.
 
     Raises:
-        ValueError: If the forecast is not a positive integer.
-        MemoryError: If admission refuses growth or MLX exceeds the reservation
-            and the observed process footprint on exit.
-        RuntimeError: If ownership, accounting or synchronization fails.
+        ValueError: If the peak or output counts are invalid, or more pages
+            are confirmed than were previously deferred.
+        MemoryError: If admission refuses growth or uncovered allocator use
+            or retained capacity exceeds the reservation on exit.
+        RuntimeError: If ownership, accounting or synchronization fails, or
+            retained capacity is declared in a nested stage or workspace.
     """
     if type(additional_bytes) is not int or additional_bytes <= 0:
         raise ValueError("additional_bytes must be a positive integer")
-    return _Stage(additional_bytes)
+    if retained_bytes is not None and (
+        type(retained_bytes) is not int or not 0 <= retained_bytes <= additional_bytes
+    ):
+        raise ValueError("retained_bytes must be an integer from zero to additional_bytes")
+    if type(materialized_bytes) is not int or materialized_bytes < 0:
+        raise ValueError("materialized_bytes must be a nonnegative integer")
+    if materialized_bytes and retained_bytes is None:
+        raise ValueError("materialized_bytes requires an explicit retained_bytes declaration")
+    return _Stage(additional_bytes, retained_bytes, materialized_bytes)

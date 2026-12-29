@@ -37,7 +37,7 @@ from mlx_atomistic.enhanced_sampling.cv import (
     wrap_periodic_angle,
 )
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms
-from mlx_atomistic.forcefields import _explicit_intramolecular_zero_virial
+from mlx_atomistic.forcefields import NonbondedPotential, _explicit_intramolecular_zero_virial
 from mlx_atomistic.md import (
     NVTResult,
     RuntimeReporter,
@@ -289,6 +289,37 @@ class PeriodicTorsionBiasPotential:
         return np.asarray(energy, dtype=np.float64)
 
 
+def _nonbonded_pair_override(term: NonbondedPotential, i: int, j: int) -> str | None:
+    """Check one normalized pair against the force term's existing rules."""
+
+    if (i, j) in term._exception_pair_set:
+        return "has an explicit nonbonded exception"
+    topology = term.topology
+    if topology is not None:
+        if (i, j) in topology.exclusion_set:
+            return (
+                "is excluded by the topology (bond, exclusion or exception). "
+                "Restore the original topology and remove any added umbrella bond, "
+                "even at zero strength"
+            )
+        if (i, j) in topology.one_four_set and (
+            term.lj_one_four_scale != 1.0 or term.coulomb_one_four_scale != 1.0
+        ):
+            return "has 1-4 scaling"
+    if term.has_nbfix:
+        # Inspect only listed overrides. The runtime uses compact type IDs.
+        def listed(rows: mx.array, a: int, b: int) -> bool:
+            return any((x == a and y == b) or (x == b and y == a) for x, y in np.asarray(rows))
+
+        if listed(term.nbfix_pairs, i, j):
+            return "has an atom-pair NBFIX override"
+        if term.nbfix_type_pairs.size:
+            types = np.asarray(term._nbfix_atom_type_ids)
+            if listed(term._nbfix_type_pair_ids, types[i], types[j]):
+                return "has an atom-type NBFIX override"
+    return None
+
+
 @dataclass(frozen=True)
 class HarmonicCVBiasPotential:
     """Harmonic or flat-bottom harmonic restraint on any ``CollectiveVariable``.
@@ -326,6 +357,67 @@ class HarmonicCVBiasPotential:
     _spring_constant_np: np.ndarray = field(init=False, repr=False, compare=False)
     _flat_bottom_radius_np: np.ndarray = field(init=False, repr=False, compare=False)
     _period: float | None = field(init=False, repr=False, compare=False)
+
+    @classmethod
+    def for_nonbonded_distance(
+        cls,
+        pair: tuple[int, int],
+        *,
+        nonbonded: NonbondedPotential,
+        center: float,
+        spring_constant: float,
+    ) -> HarmonicCVBiasPotential:
+        """Build a distance bias for a pair expected to use ordinary LJ and Coulomb rules.
+
+        Checks the supplied force term once, including at zero spring strength.
+        Both ``lambda_lj`` and ``lambda_electrostatics`` must equal one.
+        For intentional bonded or modified pairs, construct the bias directly
+        with `DistanceCV`. Neither route changes the topology.
+
+        Args:
+            pair: Two distinct, zero-based indices in the force term's runtime
+                order. For prepared systems, use real atoms from ``bundle.system``.
+                The builder moves virtual sites after real atoms.
+            nonbonded: The combined nonbonded term used in the calculation.
+            center: Target distance in the model's length unit.
+            spring_constant: Nonnegative energy per squared length.
+
+        Returns:
+            A separate harmonic force term using minimum-image distances when
+            a periodic cell is supplied.
+
+        Raises:
+            TypeError: If ``nonbonded`` is not a `NonbondedPotential`.
+            ValueError: If the pair or bias parameters are invalid, or the pair
+                is excluded, scaled or overridden.
+        """
+
+        if not isinstance(nonbonded, NonbondedPotential):
+            raise TypeError("nonbonded must be the NonbondedPotential used in the calculation")
+        indices = np.asarray(pair)
+        if indices.shape != (2,) or _contains_bool(pair) or not np.issubdtype(
+            indices.dtype, np.integer
+        ):
+            raise ValueError("pair must contain two integer atom indices")
+        i, j = sorted(map(int, indices))
+        n_atoms = int(nonbonded.charges.shape[0])
+        if not 0 <= i < j < n_atoms:
+            raise ValueError(f"pair {(i, j)} must contain distinct atom indices in [0, {n_atoms})")
+        if nonbonded.has_soft_core:
+            raise ValueError(
+                f"Ordinary nonbonded pair {(i, j)} requires both lambdas to equal 1. "
+                f"Got lambda_lj={nonbonded.lambda_lj} and "
+                f"lambda_electrostatics={nonbonded.lambda_electrostatics}. "
+                "For intentional scaling, use HarmonicCVBiasPotential(DistanceCV(pair), ...)."
+            )
+        reason = _nonbonded_pair_override(nonbonded, i, j)
+        if reason is not None:
+            raise ValueError(
+                f"Expected an ordinary nonbonded pair, but {(i, j)} {reason}. "
+                "For an intentional restraint on a bonded or modified pair, "
+                "use HarmonicCVBiasPotential(DistanceCV(pair), ...)."
+            )
+        return cls(DistanceCV(indices), center=center, spring_constant=spring_constant)
 
     def __post_init__(self) -> None:
         if not isinstance(self.cv, CollectiveVariable):
