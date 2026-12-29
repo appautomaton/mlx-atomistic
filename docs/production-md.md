@@ -156,20 +156,29 @@ The simulation owner keeps the live state and sends only requested samples.
 
 ### When memory pressure stops a run
 
-During integration, the runtime rechecks the
+`Simulation.run`, `simulate_nve`, `simulate_nvt`, `simulate_npt` and the
+integration phases of `run_minimize_then_nvt` and `prep.run_mlx` recheck the
 [shared compute budget](runtime-boundaries.md#shared-compute-budget) after
 about a second, at the next evaluation boundary with steps left to run.
 A long force evaluation or compiled block can delay the check. An NPT step
 with a volume proposal finishes the move and forwards its events first.
 The timer alone never rejects the last requested step.
 
-- If `Simulation.run` stops at this check, inspect `sim.step` and
-  `sim.advance_incomplete`. When the advance is complete, you can checkpoint
-  the committed state or run the remaining steps on the same object once
-  memory is available. The live random streams stay with the simulation.
-- For `simulate_nve`, `simulate_nvt`, `simulate_npt` and `prep.run_mlx`, a
-  pressure refusal raises `MemoryError` with the last evaluated step and the
-  longest observed interval between boundaries. Resumed steps use the
+The MD timer does not cover standalone steered MD, metadynamics,
+replica exchange, batched ligand/receptor runs and minimization loops.
+
+- After a `Simulation.run` error, check `sim.advance_incomplete` first.
+  If it is false, inspect `sim.step`. A refusal at a committed boundary
+  preserves the state and random streams, even if a request for more memory
+  fails after the final step. You can checkpoint that state or run only the
+  remaining steps on the same object once memory is available.
+- If `sim.advance_incomplete` is true, restore a checkpoint taken before
+  the failed advance. A force evaluation can fail inside a step, including
+  when periodic SCF stops for memory pressure. An SCF continuation can
+  resume the electronic calculation alone. It cannot restore the MD step.
+- For the direct and prepared calls above, a refusal at the timed MD check
+  raises `MemoryError` with the last evaluated step and the longest observed
+  interval between boundaries. Resumed steps use the
   checkpoint's numbering. NVT equilibration and production each count from
   zero. These calls return no partial trajectory or restart at that step.
   Start again from the original input or an earlier compatible checkpoint.
