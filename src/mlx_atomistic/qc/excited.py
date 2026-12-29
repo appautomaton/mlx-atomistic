@@ -1303,7 +1303,8 @@ class CISDResult:
         oscillator_strengths: Oscillator strengths evaluated with CIS(D)
             excitation energies and CIS transition dipoles, or ``None``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
-        converged: Whether the underlying CIS solver converged.
+        converged: Whether the underlying CIS solver converged. It does not judge
+            the size of the doubles correction.
         iterations: Number of Davidson iterations used by CIS.
         rhf_energy: Ground-state RI-RHF energy in Hartree.
         mp2_correlation_energy: Ground-state RI-MP2 correlation energy in
@@ -3235,6 +3236,112 @@ class _ClosedShellADC2Context:
         return tdip
 
 
+def _doubles_coupling_sq(
+    ctx: _ClosedShellADC2Context, x_mat: np.ndarray, channels: np.ndarray
+) -> np.ndarray:
+    """Return squared couplings of a CIS state to doubles ``(i, j, a, b)`` in float64.
+
+    Each channel with ``i <= j`` and ``a <= b`` includes all orders of its orbitals. Only the
+    rows and columns in use leave the RI factors, in bounded auxiliary blocks.
+    """
+
+    i, j, a, b = channels
+    occ, rows = np.unique(np.concatenate((i, j)), return_inverse=True)
+    vir, cols = np.unique(np.concatenate((a, b)), return_inverse=True)
+    (i_at, j_at), (a_at, b_at) = np.split(rows, 2), np.split(cols, 2)
+    width = max(ctx.n_occ_act, ctx.n_virt)
+    per_aux = 8 * max(width * max(occ.size, vir.size), 4 * i.size)
+    step = max(1, _HALF_TRANSFORM_CAP_BYTES // per_aux)
+    _admission.ensure_workspace(4 * min(step, ctx.n_aux) * per_aux)
+    w = np.zeros((4, i.size), dtype=np.float64)
+    for q in range(0, ctx.n_aux, step):
+        block = slice(q, q + step)
+        bare = ctx.b_ov[block][:, occ][:, :, vir].astype(np.float64)
+        dressed = x_mat[occ] @ ctx.b_vv[block][:, :, vir].astype(np.float64)
+        dressed -= ctx.b_oo[block][:, occ].astype(np.float64) @ x_mat[:, vir]
+        for n, (left, c, right, d) in enumerate(
+            (
+                (i_at, a_at, j_at, b_at),
+                (i_at, b_at, j_at, a_at),
+                (j_at, a_at, i_at, b_at),
+                (j_at, b_at, i_at, a_at),
+            )
+        ):
+            w[n] += np.einsum("qn,qn->n", dressed[:, left, c], bare[:, right, d])
+    same = w[0] - w[1] - w[2] + w[3]
+    direct = w[0] + ctx.spin_sign * w[3]
+    exchanged = w[1] + ctx.spin_sign * w[2]
+    orders = (1 + (i != j)) * (1 + (a != b))
+    return 0.25 * orders * (same**2 + direct**2 + exchanged**2)
+
+
+def _require_unmasked_doubles(
+    ctx: _ClosedShellADC2Context, amplitudes: np.ndarray, energies: np.ndarray
+) -> None:
+    """Refuse CIS(D) roots whose correction would leave out doubles they couple to.
+
+    The direct correction drops each double within ``_POLE_SAFETY_GAP`` of the root. The
+    exact shift from such doubles is at most about their combined coupling, so a coupling
+    below the same energy is negligible. This includes zeros by spin or symmetry. A larger one
+    exceeds its own denominator, and no perturbative correction exists.
+
+    The check runs in float64 for every backend and only for roots that reach the lowest
+    coupled pole. The Metal mask uses float32 denominators, so the window also covers their
+    rounding. All backends then make the same decision.
+    """
+
+    eo, ev = ctx.eps_act, ctx.eps_vir
+
+    def window(omega: float, occ: np.ndarray, vir: np.ndarray) -> float:
+        # Five float32 conversions and four sums, each rounding at most these magnitudes.
+        size = omega + 2.0 * float(np.max(np.abs(occ))) + 2.0 * float(np.max(np.abs(vir)))
+        return _POLE_SAFETY_GAP + 3.0 * float(np.finfo(np.float32).eps) * size
+
+    for root, omega in enumerate(energies.tolist()):
+        reach = window(omega, eo, ev)
+        if omega + reach < ctx.d2_min:
+            continue
+        # Only orbitals that can take part in a double this low.
+        occ = np.flatnonzero(eo >= 2.0 * ev.min() - eo.max() - omega - reach)
+        vir = np.flatnonzero(ev <= omega + 2.0 * eo.max() - ev.min() + reach)
+        if occ.size == 0 or vir.size == 0:
+            continue
+        reach = window(omega, eo[occ], ev[vir])
+        _admission.ensure_workspace(32 * (occ.size + 1) ** 2 + 32 * (vir.size + 1) ** 2)
+        i, j = (occ[n] for n in np.triu_indices(occ.size))
+        a, b = (vir[n] for n in np.triu_indices(vir.size))
+        order = np.argsort(ev[a] + ev[b])
+        a, b = a[order], b[order]
+        pair_sums = ev[a] + ev[b]
+        level = omega + eo[i] + eo[j]
+        first = np.searchsorted(pair_sums, level - reach, side="left")
+        last = np.searchsorted(pair_sums, level + reach, side="right")
+        hits = np.flatnonzero(last > first)
+        if hits.size == 0:
+            continue
+        vir_at = np.concatenate([np.arange(first[n], last[n]) for n in hits])
+        occ_at = np.repeat(hits, last[hits] - first[hits])
+        channels = np.array([i[occ_at], j[occ_at], a[vir_at], b[vir_at]])
+        weights = _doubles_coupling_sq(ctx, amplitudes[root], channels)
+        coupling = math.sqrt(float(np.sum(weights)))
+        if coupling <= _POLE_SAFETY_GAP:
+            continue
+        top = int(np.argmax(weights))
+        denom = float(pair_sums[vir_at[top]] - level[occ_at[top]])
+        i1, j1 = (channels[:2, top] + ctx.n_frozen + 1).tolist()
+        a1, b1 = (channels[2:, top] + ctx.n_frozen + ctx.n_occ_act + 1).tolist()
+        msg = (
+            f"RI-CIS(D) {ctx.spin_state} root {root + 1} at {omega:.6f} Ha lies on a doubles "
+            f"pole, so its perturbative correction is undefined. The strongest double excites "
+            f"orbitals ({i1}, {j1}) to ({a1}, {b1}), counted from one, with denominator "
+            f"{denom:.2e} Ha. The coupling to doubles on this pole is {coupling:.2e} Ha. The "
+            "CIS root itself stays valid."
+        )
+        if root:
+            msg += f" Use n_roots={root} for the roots below it."
+        raise ValueError(msg)
+
+
 def run_ri_cis_d(
     rhf: RHFResult | MolecularSystem | None = None,
     integrals: RIIntegrals | str | BasisSet | None = None,
@@ -3321,7 +3428,12 @@ def run_ri_cis_d(
         ValueError: If inputs, ``schwarz_tol``, ``eri_precision``,
             ``eri_backend``, ``backend``, or precomputed ``cis_result`` are
             invalid or inconsistent, or if a CIS root is not above the RHF
-            reference by more than ``1e-6`` Hartree.
+            reference by more than ``1e-6`` Hartree. Also if a root lies within
+            about ``1e-5`` Hartree of a doubles pole and couples to it by more than
+            ``1e-5`` Hartree. The message names the root, the double, its
+            denominator and the coupling. A root farther from a pole is returned,
+            but a large direct correction still shows that perturbation theory is
+            unreliable there.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -3460,6 +3572,7 @@ def run_ri_cis_d(
         need_cis_op=False,
         precomputed_scf_blocks=precomputed_scf_blocks,
     ) as ctx:
+        _require_unmasked_doubles(ctx, amps, e_cis)
         for k in range(n_req):
             xk = amps[k]
             omega_k = float(e_cis[k])
