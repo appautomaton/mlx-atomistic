@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -15,6 +16,7 @@ from mlx_atomistic.qc import (
     run_rhf,
     run_ri_adc2,
 )
+from mlx_atomistic.qc import _excited_metal as metal
 from tests.helpers.metal import metal_device
 
 
@@ -229,21 +231,44 @@ def test_diagnostic_order_and_action_count(partner):
 @pytest.mark.gpu
 def test_adc2_metal_diagnostics_on_same_fp64_factors(water, monkeypatch):
     cpu = run_ri_adc2(*water, n_roots=2, backend="cpu", tol=1e-9)
-    actions = 0
-    original = excited.ClosedShellADC2MetalOps.apply_folded_doubles
+    calls = {"seed": 0, "sigma": 0, "full": 0}
+    original = excited.ClosedShellADC2MetalOps._folded_action
 
-    def counted(self, *args, **kwargs):
-        nonlocal actions
-        out = original(self, *args, **kwargs)
-        if out[0] is not None:
-            actions += 1
-        return out
+    def counted(self, *args, return_sigma, reduce_scalars):
+        if not return_sigma:
+            assert reduce_scalars
+            calls["seed"] += 1
+        else:
+            calls["full" if reduce_scalars else "sigma"] += 1
+        return original(self, *args, return_sigma=return_sigma, reduce_scalars=reduce_scalars)
 
-    monkeypatch.setattr(excited.ClosedShellADC2MetalOps, "apply_folded_doubles", counted)
+    monkeypatch.setattr(excited.ClosedShellADC2MetalOps, "_folded_action", counted)
     with metal_device(monkeypatch):
         gpu = run_ri_adc2(*water, n_roots=2, backend="metal")
-        assert actions > 0 and gpu.backend_used == "metal" and gpu.eri_precision == "fp64"
+        assert calls["seed"] == 2 and calls["sigma"] > 0 and calls["full"] >= 2
+        assert gpu.backend_used == "metal" and gpu.eri_precision == "fp64"
         assert cpu.converged and gpu.converged
+        # Hold factors and precision fixed. Force the original full-action
+        # callback for every inner product, including complement probes.
+        solve = excited._solve_folded_adc2_roots
+
+        def full_actions(*args, **kwargs):
+            assert kwargs.pop("sigma_only") is not None
+            return solve(*args, **kwargs)
+
+        inner_calls = calls["sigma"]
+        with monkeypatch.context() as patch:
+            patch.setattr(excited, "_solve_folded_adc2_roots", full_actions)
+            baseline = run_ri_adc2(*water, n_roots=2, backend="metal")
+        assert calls["sigma"] == inner_calls
+        assert baseline.converged and baseline.iterations == gpu.iterations
+        for field in (
+            "excitation_energies",
+            "amplitudes",
+            "singles_norm_sq",
+            "folded_residual_norms",
+        ):
+            np.testing.assert_array_equal(getattr(gpu, field), getattr(baseline, field))
         np.testing.assert_allclose(
             gpu.excitation_energies, cpu.excitation_energies, rtol=0, atol=1e-4
         )
@@ -255,3 +280,80 @@ def test_adc2_metal_diagnostics_on_same_fp64_factors(water, monkeypatch):
     checked = evaluate_adc2_residuals(*water, gpu)
     assert max(row.residual_norm for row in checked) < 1e-4
     assert max(row.normalization_error for row in checked) < 1e-4
+
+
+@pytest.mark.parametrize("dim", [2, 65], ids=["direct", "davidson"])
+def test_sigma_only_preserves_newton_and_partner_norms(dim):
+    # A nonzero frequency derivative makes the Newton step depend on X2.
+    # An exactly degenerate partner needs a separate norm at the accepted root.
+    diag = np.linspace(0.6, 0.9, dim)
+    diag[:2] = 0.2
+    full_omegas = []
+    inner_omegas = []
+
+    def sigma(x, omega):
+        return (diag - 0.25 * (omega - 0.2)) * x
+
+    def action(x, omega):
+        full_omegas.append(omega)
+        return sigma(x, omega), 0.25
+
+    def vector(x, omega):
+        inner_omegas.append(omega)
+        return sigma(x, omega)
+
+    args = action, diag, 2, np.full(2, 0.18), np.eye(dim, 2), 1.0
+    before, after = np.empty(2), np.empty(2)
+    baseline = excited._solve_folded_adc2_roots(*args, tol=1e-7, max_iter=5, residuals_out=before)
+    calls = len(full_omegas)
+    full_omegas.clear()
+    actual = excited._solve_folded_adc2_roots(
+        *args, tol=1e-7, max_iter=5, residuals_out=after, sigma_only=vector
+    )
+    assert inner_omegas and len(inner_omegas) + len(full_omegas) == calls
+    assert actual[3] and len(full_omegas) == actual[4] + 1
+    np.testing.assert_allclose(full_omegas[:2], [0.18, 0.2], atol=1e-14, rtol=0)
+    np.testing.assert_allclose(actual[2], 0.8, atol=1e-15, rtol=0)
+    np.testing.assert_array_equal(before, after)
+    for a, b in zip(baseline, actual, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("spin", ["singlet", "triplet"])
+@pytest.mark.parametrize("host", [False, True], ids=["device", "host"])
+def test_metal_inner_action_omits_both_tile_reductions(water, monkeypatch, spin, host):
+    # Split 5 occupied rows as 2 + 2 + 1. The rectangular tails require both
+    # directions, and the host accumulator must still read the vector blocks.
+    monkeypatch.setattr(metal, "_ADC2_PAIR_CAP_BYTES", 4 * (2 * 2) ** 2)
+    if host:
+        monkeypatch.setattr(metal, "_V_RESIDENT_CAP_BYTES", 0)
+    vec = np.random.default_rng(94).normal(size=10)
+    vec /= np.linalg.norm(vec)
+    options = dict(n_frozen=0, spin_state=spin, need_cis_op=True)
+    with excited._ClosedShellADC2Context(*water, backend="cpu", **options) as ctx:
+        reference, norm = ctx.m_eff_matvec(vec, 0.18)
+
+    reductions = []
+    original = mx.sum
+
+    def record(array, *args, **kwargs):
+        if array.ndim == 4 and kwargs.get("axis") == (2, 3):
+            reductions.append(array.shape)
+        return original(array, *args, **kwargs)
+
+    with (
+        metal_device(monkeypatch),
+        excited._ClosedShellADC2Context(*water, backend="metal", **options) as ctx,
+    ):
+        assert ctx._adc2_metal.bi_pair == 2
+        monkeypatch.setattr(mx, "sum", record)
+        full, n2 = ctx.m_eff_matvec(vec, 0.18)
+        assert len(reductions) == 2 * 6
+        reductions.clear()
+        fast = ctx._metal_davidson_sigma(vec, 0.18)
+        mx.synchronize()
+        assert not reductions
+    np.testing.assert_array_equal(fast, full)
+    np.testing.assert_allclose(fast, reference, rtol=1e-5, atol=2e-6)
+    np.testing.assert_allclose(n2, norm, rtol=1e-5, atol=2e-6)

@@ -1480,6 +1480,22 @@ class ClosedShellADC2MetalOps:
             ``False``.
         """
 
+        sigma, energy, norm = self._folded_action(
+            x_mat, omega, return_sigma=return_sigma, reduce_scalars=True
+        )
+        assert energy is not None and norm is not None
+        return sigma, energy, norm
+
+    def _folded_action(
+        self,
+        x_mat: np.ndarray,
+        omega: float,
+        *,
+        return_sigma: bool,
+        reduce_scalars: bool,
+    ) -> tuple[np.ndarray | None, float | None, float | None]:
+        """Skip tile reductions and readbacks when Davidson needs only the action."""
+        assert return_sigma or reduce_scalars
         assert self._b_ov_iap_gpu is not None
         assert self._eps_act_gpu is not None and self._eps_vv_gpu is not None
 
@@ -1553,10 +1569,14 @@ class ClosedShellADC2MetalOps:
                     inv_d = _safe_inv_denom_gpu(d_ij)
                     del d_ij
 
-                    u2 = 0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)
-                    e_tile = mx.sum(u2 * inv_d, axis=(2, 3))
-                    x2_tile = mx.sum(u2 * (inv_d * inv_d), axis=(2, 3))
-                    del u2
+                    scalars = ()
+                    if reduce_scalars:
+                        u2 = 0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)
+                        scalars = (
+                            mx.sum(u2 * inv_d, axis=(2, 3)),
+                            mx.sum(u2 * (inv_d * inv_d), axis=(2, 3)),
+                        )
+                        del u2
 
                     if return_sigma:
                         z_ij = -(u_aa + u_ab) * inv_d
@@ -1578,26 +1598,27 @@ class ClosedShellADC2MetalOps:
                             v_blocks[ib] = v_blocks[ib] + dv_i
                             if dv_j is not None:
                                 v_blocks[jb] = v_blocks[jb] + dv_j
-                                mx.eval(e_tile, x2_tile, v_blocks[ib], v_blocks[jb])
+                                mx.eval(*scalars, v_blocks[ib], v_blocks[jb])
                             else:
-                                mx.eval(e_tile, x2_tile, v_blocks[ib])
+                                mx.eval(*scalars, v_blocks[ib])
                         else:
                             assert v_iap_host is not None
                             if dv_j is not None:
-                                mx.eval(e_tile, x2_tile, dv_i, dv_j)
+                                mx.eval(*scalars, dv_i, dv_j)
                                 v_iap_host[j0:j1] += np.asarray(dv_j, dtype=np.float64)
                             else:
-                                mx.eval(e_tile, x2_tile, dv_i)
+                                mx.eval(*scalars, dv_i)
                             v_iap_host[i0:i1] += np.asarray(dv_i, dtype=np.float64)
                         del dv_i, dv_j
                     else:
                         del u_aa, u_ab, inv_d
-                        mx.eval(e_tile, x2_tile)
+                        mx.eval(*scalars)
 
-                    weight = 1.0 if ib == jb else 2.0
-                    e_fold -= weight * float(np.sum(np.asarray(e_tile, dtype=np.float64)))
-                    x2_n2 += weight * float(np.sum(np.asarray(x2_tile, dtype=np.float64)))
-                    del e_tile, x2_tile
+                    if scalars:
+                        weight = 1.0 if ib == jb else 2.0
+                        e_fold -= weight * float(np.sum(np.asarray(scalars[0], dtype=np.float64)))
+                        x2_n2 += weight * float(np.sum(np.asarray(scalars[1], dtype=np.float64)))
+                    del scalars
                     if ib != jb:
                         del bt_j, bo_j
                 del bt_i, bo_i
@@ -1623,7 +1644,7 @@ class ClosedShellADC2MetalOps:
             )
             del v_iap_gpu
 
-        return sig, e_fold, x2_n2
+        return (sig, e_fold, x2_n2) if reduce_scalars else (sig, None, None)
 
     def isr1_transition_dipole(
         self,
