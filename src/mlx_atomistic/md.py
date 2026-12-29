@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from io import BytesIO, StringIO
@@ -2910,15 +2911,20 @@ class _MDPressureCheck:
         self._recheck_at = self._last_boundary + 1.0
         self._largest_gap = 0.0
 
-    def before_continuation(self, step: int) -> None:
-        """Refresh only after evaluation and only if more steps remain."""
+    def before_continuation(
+        self, step: int, *, admit_next: Callable[[], None] | None = None
+    ) -> None:
+        """Use a required next-phase admission in place of a timed refresh."""
         now = monotonic()
         self._largest_gap = max(self._largest_gap, now - self._last_boundary)
         self._last_boundary = now
-        if now < self._recheck_at:
+        if admit_next is None and now < self._recheck_at:
             return
         try:
-            _admission.admit(refresh=True)
+            if admit_next is None:
+                _admission.admit(refresh=True)
+            else:
+                admit_next()
         except MemoryError as exc:
             msg = (
                 f"{self.phase} stopped after evaluated step {step} before further integration "

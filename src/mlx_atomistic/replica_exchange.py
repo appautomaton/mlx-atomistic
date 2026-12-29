@@ -34,6 +34,7 @@ from mlx_atomistic.md import (
     _evaluate_energy_forces_for_neighbor_list,
     _finite_boundary,
     _local_prng_key,
+    _MDPressureCheck,
     _NVTSegmentCarry,
     _simulate_nvt,
     _validate_compact_nonbonded_backend,
@@ -236,6 +237,7 @@ def simulate_replica_exchange(
     _admission.admit(additional_bytes=workspace_bytes)
     if force_bytes:
         _admission.cover_workspace(force_bytes)
+    pressure_check = _MDPressureCheck("Replica exchange")
     term_sets = _bind_replica_force_terms(term_sets, cell)
     rng = np.random.default_rng(seed)
     carries = _initial_replica_carries(len(states), seed=seed)
@@ -304,6 +306,9 @@ def simulate_replica_exchange(
         attempts.extend(chunk_attempts)
         energy_history.append(energies)
         state_index_history.append(list(state_indices))
+        # Single-replica chunks are out of step until the entire swap round ends.
+        if completed < config.steps:
+            pressure_check.before_continuation(config.initial_step + completed)
 
     return ReplicaExchangeResult(
         replica_states=current_states,

@@ -35,6 +35,7 @@ from mlx_atomistic.md import (
     _dense_pair_count,
     _energy_forces_by_term,
     _energy_forces_from_terms,
+    _MDPressureCheck,
     _named_force_terms,
     _temperature_degrees_of_freedom,
 )
@@ -399,6 +400,7 @@ def run_ligand_receptor_replicas(
     positions_batch = np.repeat(positions[None, :, :], replicas, axis=0)
 
     run_started = time.perf_counter()
+    pressure_check = _MDPressureCheck("Batched replica equilibration")
     if equilibration_steps > 0:
         equilibration = _simulate_batched_nvt(
             positions_batch,
@@ -419,10 +421,14 @@ def run_ligand_receptor_replicas(
             retain_sampled_frames=False,
             retain_diagnostics=False,
             retain_all_replicas=False,
+            pressure_check=pressure_check,
         )
+        if steps > 0:
+            pressure_check.before_continuation(equilibration.final_state.step)
         positions_batch = np.asarray(equilibration.final_state.positions, dtype=np.float32)
         velocities = np.asarray(equilibration.final_state.velocities, dtype=np.float32)
 
+    pressure_check.phase = "Batched replica production"
     result = _simulate_batched_nvt(
         positions_batch,
         velocities,
@@ -442,6 +448,7 @@ def run_ligand_receptor_replicas(
         retain_sampled_frames=effective_retain_frames,
         retain_diagnostics=effective_retain_diagnostics,
         retain_all_replicas=effective_retain_all_replicas,
+        pressure_check=pressure_check,
     )
     mx.eval(
         result.sampled_positions,
@@ -745,6 +752,7 @@ def _simulate_batched_nvt(
     retain_sampled_frames: bool = True,
     retain_diagnostics: bool = True,
     retain_all_replicas: bool = True,
+    pressure_check: _MDPressureCheck | None = None,
 ) -> _BatchedNVTResult:
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
@@ -991,6 +999,8 @@ def _simulate_batched_nvt(
                 )
                 monitor.check(step)
                 pending_eval.clear()
+                if pressure_check is not None and step < steps:
+                    pressure_check.before_continuation(step)
 
     if pending_eval:
         mx.eval(*pending_eval)

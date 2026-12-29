@@ -29,6 +29,7 @@ from mlx_atomistic.md import (
     _admit_direct_md,
     _flush_reporters,
     _LangevinBlockRoute,
+    _MDPressureCheck,
     _NPTSegmentAccumulator,
     _NVTSegmentCarry,
     _reporters_need_energy_by_term,
@@ -1424,6 +1425,7 @@ def simulate_metadynamics_nvt(
         cell=cell,
     )
 
+    pressure_check = _MDPressureCheck("Metadynamics")
     active_thermostat: Thermostat = LangevinThermostat() if thermostat is None else thermostat
     start_step = int(cfg.initial_step)
     start_time = float(cfg.initial_time)
@@ -1547,6 +1549,7 @@ def simulate_metadynamics_nvt(
             segment_carry=carry,
             block_route=resolved_block_route,
             _admit_public=False,
+            pressure_check=pressure_check,
         )
 
         if is_first_chunk and resolved_block_route is None:
@@ -1611,6 +1614,9 @@ def simulate_metadynamics_nvt(
         del segment
         if chunk_start_local >= total_steps:
             break
+        # Interior evaluations use the same clock. The last step of a chunk
+        # is complete only after its hill and any matching grid snapshot.
+        pressure_check.before_continuation(chunk_end_step)
 
     _flush_reporters(user_reporters)
     nvt_result = accumulator.finalize_production()

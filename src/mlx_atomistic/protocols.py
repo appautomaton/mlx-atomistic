@@ -348,6 +348,32 @@ def run_minimize_then_nvt(
     ``True`` to require support before minimization or ``False`` to skip them.
     """
 
+    result, _ = _run_nvt_protocol(
+        positions, velocities, masses, force_terms,
+        protocol=protocol, cell=cell, constraints=constraints, unit_system=unit_system,
+        neighbor_manager=neighbor_manager, virtual_sites=virtual_sites,
+        pressure_diagnostics=pressure_diagnostics, reporters=reporters, segment_carry=segment_carry,
+    )
+    return result
+
+
+def _run_nvt_protocol(
+    positions,
+    velocities,
+    masses,
+    force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...],
+    *,
+    protocol: MinimizeThenNVTProtocol | None,
+    cell: Cell | None,
+    constraints: DistanceConstraints | None,
+    unit_system: MDUnitSystem | None,
+    pressure_diagnostics: bool | None,
+    neighbor_manager: NeighborListManager | None = None,
+    virtual_sites: VirtualSiteManager | None = None,
+    reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
+    segment_carry: _NVTSegmentCarry | None = None,
+) -> tuple[ProtocolResult, _MDPressureCheck]:
+    """Keep the integration clock available for a following steered phase."""
     _reject_unbudgeted_sample_reporters(reporters)
     if protocol is None:
         protocol = MinimizeThenNVTProtocol()
@@ -449,7 +475,8 @@ def run_minimize_then_nvt(
         seed=protocol.seed,
         rng_step_offset=protocol.equilibration_steps,
     )
-    pressure_check.phase = "NVT production"
+    if protocol.production_steps > 0:
+        pressure_check.phase = "NVT production"
     production = _simulate_nvt(
         start_positions,
         start_velocities,
@@ -476,7 +503,7 @@ def run_minimize_then_nvt(
         segment_carry=active_carry,
         pressure_check=pressure_check,
     )
-    return ProtocolResult(
+    result = ProtocolResult(
         minimization=minimized,
         equilibration=equilibration,
         production=production,
@@ -486,6 +513,7 @@ def run_minimize_then_nvt(
             "pressure_diagnostics_reason": pressure_reason,
         },
     )
+    return result, pressure_check
 
 
 def _simulation_unit_kwargs(unit_system: MDUnitSystem | None) -> dict[str, float]:

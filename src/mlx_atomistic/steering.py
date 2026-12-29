@@ -46,6 +46,7 @@ from mlx_atomistic.md import (
     _finite_boundary,
     _flush_reporters,
     _is_diagnostic_step,
+    _MDPressureCheck,
     _normalize_reporters,
     _notify_reporters,
     _record_diagnostic_value,
@@ -462,8 +463,6 @@ class _SteeredSegmentCarry:
     boundary_finite: mx.array | None = None
 
 
-@_bounded_metal_md_cache()
-@_admission.workspace_scope()
 def simulate_steered_nvt(
     positions,
     velocities,
@@ -491,7 +490,7 @@ def simulate_steered_nvt(
     coordinates are wrapped as configured.
     """
 
-    return _simulate_steered_nvt(
+    return _run_direct_steered_nvt(
         positions,
         velocities,
         masses=masses,
@@ -507,8 +506,14 @@ def simulate_steered_nvt(
         config=config,
         thermostat=thermostat,
         constraints=constraints,
-        _admit_public=True,
     )
+
+
+@_bounded_metal_md_cache()
+@_admission.workspace_scope()
+def _run_direct_steered_nvt(positions, velocities, **options) -> SteeredNVTResult:
+    """Own cache and workspace scopes for standalone and prepared steering."""
+    return _simulate_steered_nvt(positions, velocities, _admit_public=True, **options)
 
 
 def _simulate_steered_nvt(
@@ -538,6 +543,7 @@ def _simulate_steered_nvt(
     retain_diagnostics: bool | None = None,
     segment_carry: _SteeredSegmentCarry | None = None,
     _admit_public: bool = False,
+    after_equilibration: tuple[_MDPressureCheck, int] | None = None,
 ) -> SteeredNVTResult:
     """Run steered Langevin NVT with optional hot continuation and streaming reporters."""
 
@@ -563,11 +569,24 @@ def _simulate_steered_nvt(
     _validate_neighbor_coverage(base_terms, cell=cell, neighbor_manager=neighbor_manager)
     named_base_terms = _named_force_terms(base_terms)
     reporters_tuple = _normalize_reporters(reporters)
+    pressure_check = None
     if _admit_public:
-        _admit_direct_md(
-            positions, config, base_terms, reporters_tuple,
-            neighbor_manager=neighbor_manager, cell=cell,
-        )
+        def admit_steering() -> None:
+            _admit_direct_md(
+                positions, config, base_terms, reporters_tuple,
+                neighbor_manager=neighbor_manager, cell=cell,
+            )
+
+        if after_equilibration is None:
+            admit_steering()
+            pressure_check = _MDPressureCheck("Steered NVT")
+        else:
+            pressure_check, step = after_equilibration
+            if step > 0 and config.steps > 0:
+                pressure_check.before_continuation(step, admit_next=admit_steering)
+            else:
+                admit_steering()
+            pressure_check.phase = "Steered NVT"
     keep_samples = (
         bool(config.retain_sampled_frames)
         if retain_sampled_frames is None
@@ -1075,6 +1094,8 @@ def _simulate_steered_nvt(
                 *monitor.values(),
             )
             monitor.check(current_step)
+            if pressure_check is not None and local_step < config.steps:
+                pressure_check.before_continuation(current_step)
 
     if segment_carry is not None:
         accumulated_work_mx = mx.array(accumulated_work_f64, dtype=positions.dtype)
