@@ -14,6 +14,7 @@ CHECKS = {
             "test_overrun_cannot_consume_confirmation_twice_on_retry",
         ),
         "md": (
+            "tests/test_md_suite.py::test_md_suite_comparison_blocks_different_host_conditions",
             "tests/test_md_direct_admission.py::test_allowed_refresh_preserves_nvt_evaluations_and_state",
             "tests/test_neighbors.py::"
             "test_tuned_mlx_scalar_neighbor_policy_covers_cutoff_pairs_during_motion",
@@ -50,11 +51,14 @@ CHECKS = {
     "metal": {
         "md": (
             "tests/test_interaction32_admission.py::test_real_two_level_replacement_fits_forecast",
+            "tests/test_interaction_engine_gpu.py::"
+            "test_interaction32_energy_forces_and_compact_nbfix_match_reference",
         ),
         "dft": (
             "tests/test_dft_runtime_metal.py::"
             "test_compact_batched_fft_executes_real_metal_op_and_restores_runtime",
             "tests/test_dft_runtime_metal.py::test_compact_gth_hpsi_cache_executes_on_real_metal",
+            "tests/test_dft_gth_local_only.py::test_gth_local_only_and_mixed_metal_parity_and_dispatch",
         ),
         "mlip": (
             "tests/test_mlip_train.py::"
