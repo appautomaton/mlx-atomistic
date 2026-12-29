@@ -66,6 +66,40 @@ def test_cold_estimate_tracks_box_density_and_only_counts_topology_rows():
     assert special._schedule_growth_bytes(n, advancing=True) > small
 
 
+@pytest.mark.parametrize(
+    ("atoms", "box", "rows", "tiles", "groups", "special", "two_level"),
+    [
+        (23558, [62.23] * 3, 34709, 36288, 13056, 4416, False),
+        (94232, [123.28944, 123.28944, 61.64472], 138836, 162240, 57856, 19392, True),
+        (92001, [87.17032, 87.15242, 118.58050], 237483, 157120, 56064, 22272, True),
+    ],
+)
+def test_cold_estimate_covers_recorded_molecular_schedules_without_pair_expansion(
+    atoms, box, rows, tiles, groups, special, two_level,
+):
+    # Historical 5DFR, JAC and GPCRmd builder profiles, 2026-08-23.
+    # Compare packed capacities, not allocator peaks or force scratch.
+    manager = NeighborListManager(
+        Cell.orthorhombic(box), cutoff=9.0, skin=5.5, backend="mlx_interaction32",
+        interaction32_exclusion_pairs=range(rows),
+    )
+    packed = (
+        4 * ((atoms + 31) // 32) * 32
+        + (1 + int(two_level)) * (136 * tiles + 8 * groups)
+        + 792 * special
+    )
+    forecast = manager._schedule_growth_bytes(atoms, advancing=True)
+    assert 2 * packed <= forecast <= 4 * packed
+
+
+def test_dense_custom_topology_can_exceed_the_molecular_allowance():
+    normal = _manager(interaction32_exclusion_pairs=range(32000))
+    dense = _manager(interaction32_exclusion_pairs=range(320000))
+    assert dense._schedule_growth_bytes(32000, advancing=True) > normal._schedule_growth_bytes(
+        32000, advancing=True,
+    )
+
+
 def test_simulation_schedule_refusal_precedes_first_advance(monkeypatch):
     manager = _manager()
     pos = np.zeros((3, 3), dtype=np.float32)

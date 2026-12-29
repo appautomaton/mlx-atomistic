@@ -1328,7 +1328,10 @@ def _interaction32_schedule_bytes(
             fraction = min(1.0, (4 * pi / 3) * radius**3 / volume)
         tiles = ceil(pairs * fraction) + 2 * left
         groups = min(tiles, (tiles + 3 * left * (tiles_per_group - 1)) // tiles_per_group)
-        special = max_special
+        # Local exclusions and 1-4 terms share block pairs after spatial
+        # sorting. Allow eight special tiles per block (the molecular fixtures
+        # use up to 6.3), or more for dense tables at eight rows per tile.
+        special = min(max_special, max(8 * blocks, blocks + (topology_rows + 7) // 8))
     else:
         # Budget the next overflow quantum of each retained column. A retry
         # after a larger density change can grow more than one quantum.

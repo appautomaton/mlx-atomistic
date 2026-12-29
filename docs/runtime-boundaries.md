@@ -593,8 +593,9 @@ advancing. A cell proposal or neighbor rebuild can hold two generations
 at once. The forecast counts shared atom order and special work once per
 generation, and credits the live schedule already in the allocator sample.
 The initial estimate uses box density, the search radius and topology row
-counts. A live manager uses retained capacities and the next growth increment.
-Clustering or a large change in density can exceed this estimate. It covers
+counts. It assumes nearby exclusions and 1–4 pairs usually share blocks.
+A live manager uses retained capacities and the next growth increment.
+Nonlocal exclusions, clustering or rapid compression can exceed this estimate. It covers
 the packed arrays only. Sorting, build temporaries and force scratch have
 separate costs. The estimate does not construct a neighbor list.
 

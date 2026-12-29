@@ -381,8 +381,11 @@ nonperiodic systems so that all frames share the same box convention.
 
 For a boundary check, pass `max_working_set_bytes` to `sim.run`. It counts
 process-wide MLX active and cached bytes plus this session's projected NumPy
-frame allocation, including unused capacity. The first check precedes frame
-allocation. Subsequent checks occur at most `evaluation_interval` steps apart.
+frame allocation, including unused capacity. It also includes declared
+sample scratch and the [Interaction32 replacement schedule](runtime-boundaries.md#shared-compute-budget).
+A ceiling that covered only the current schedule can now fail before the
+first step. The first check precedes frame allocation. Subsequent checks
+occur at most `evaluation_interval` steps apart.
 On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
 from the last committed step. The sampled peak excludes temporary allocations
 between checks, other host allocations and OS swap.
