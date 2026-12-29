@@ -504,6 +504,50 @@ If MLX exceeds both the reservation and measured process usage, the
 controller records that larger commitment and raises `MemoryError`.
 An existing unscoped grant cannot be reduced by opening a new stage.
 
+### Retaining output capacity between stages
+
+Declare `retained_bytes` on the outermost stage for new capacity that can
+materialize after exit. Include this amount in `additional_bytes`. For example, a
+workflow can keep a bounded result buffer while returning larger scratch.
+
+```python
+import numpy as np
+from mlx_atomistic import temporary_compute_stage
+
+capacity = 8192
+output_bytes = capacity * np.dtype(np.float64).itemsize
+with temporary_compute_stage(
+    additional_bytes=output_bytes + scratch_bytes,
+    retained_bytes=output_bytes,
+):
+    energies = np.empty(capacity, dtype=np.float64)
+    count = evaluate_into(energies)
+```
+
+With this option the baseline is the largest of the existing grant, the
+process footprint and MLX active plus cached memory. The peak request is
+the baseline plus `additional_bytes`. After a clean exit the grant covers
+the largest of the baseline and both exit observations, plus
+`retained_bytes`. Unrelated cache growth cannot replace the reservation
+for untouched pages. If the exact remaining capacity is unknown, use the
+whole output size and allow for any pages also resident at exit. A
+shortfall is recorded before raising `MemoryError`.
+An exception escaping the outer block keeps the full grant because a
+partial output or traceback may still own storage. Return an explicit
+status for an expected failure and handle it after a clean exit. Avoid
+retry loops that keep adding a new peak to a failed reservation.
+
+Count outputs from nested calls in the outer declaration. Declare each
+increment once. While prior buffers have untouched pages, enclose each
+subsequent calculation in a stage with `retained_bytes=0` if it adds no
+further capacity. This keeps its new scratch above the existing grant.
+Omitting the argument preserves the original scratch behavior, which
+can reuse headroom in that grant. The retained commitment survives until
+the owner exits. No data is written on release.
+Both modes obtain the starting grant and reserve the peak in one ledger
+transaction. A shared scratch check can reuse its local coverage only
+within the same active scope, process, thread, task and generation.
+
 ### What admission guarantees
 
 Requests are serialized before the covered allocations. The controller
