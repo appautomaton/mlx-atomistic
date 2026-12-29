@@ -107,12 +107,13 @@ from mlx_atomistic.prep.schema import (
 from mlx_atomistic.protocols import (
     MinimizeThenNVTProtocol,
     ProtocolCompatibilityError,
+    _run_nvt_protocol,
     protocol_readiness_report,
     run_minimize_then_nvt,
     validate_md_protocol_request,
 )
 from mlx_atomistic.runtime import get_platform_boundary_report
-from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
+from mlx_atomistic.steering import SteeredCOMBiasPotential, _run_direct_steered_nvt
 from mlx_atomistic.topology import DEFAULT_EAGER_NONBONDED_PAIR_LIMIT
 from mlx_atomistic.trajectory_adapters import _StreamingXTCReporter
 from mlx_atomistic.units import (
@@ -3462,6 +3463,7 @@ def run_steered_mlx(
     direction = direction / np.linalg.norm(direction)
 
     run_started = time.perf_counter()
+    after_equilibration = None
     if minimize_steps > 0 or equilibration_steps > 0:
         protocol = MinimizeThenNVTProtocol(
             minimize_steps=minimize_steps,
@@ -3480,7 +3482,7 @@ def run_steered_mlx(
             npt_barostat=protocol_report.metadata["npt_barostat"],
             membrane_barostat=protocol_report.metadata["membrane_barostat"],
         )
-        protocol_result = run_minimize_then_nvt(
+        protocol_result, pressure_check = _run_nvt_protocol(
             np.asarray(system.positions, dtype=np.float32),
             velocities,
             masses=masses,
@@ -3492,6 +3494,7 @@ def run_steered_mlx(
             pressure_diagnostics=False,
         )
         minimize_steps = int(protocol_result.minimization.steps)
+        after_equilibration = (pressure_check, equilibration_steps)
         start_state = protocol_result.production.final_state
         start_positions = start_state.positions
         start_velocities = start_state.velocities
@@ -3510,9 +3513,10 @@ def run_steered_mlx(
             ).collective_variable(start_positions, cell=system.cell)
         )
     )
-    result = simulate_steered_nvt(
+    result = _run_direct_steered_nvt(
         start_positions,
         start_velocities,
+        after_equilibration=after_equilibration,
         masses=masses,
         ligand_indices=ligand_indices,
         direction=direction,

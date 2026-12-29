@@ -156,16 +156,26 @@ The simulation owner keeps the live state and sends only requested samples.
 
 ### When memory pressure stops a run
 
-`Simulation.run`, `simulate_nve`, `simulate_nvt`, `simulate_npt` and the
-integration phases of `run_minimize_then_nvt` and `prep.run_mlx` recheck the
+During MD integration, the runtime rechecks the
 [shared compute budget](runtime-boundaries.md#shared-compute-budget) after
 about a second, at the next evaluation boundary with steps left to run.
-A long force evaluation or compiled block can delay the check. An NPT step
-with a volume proposal finishes the move and forwards its events first.
-The timer alone never rejects the last requested step.
+This applies to `Simulation.run`, `simulate_nve`, `simulate_nvt`,
+`simulate_npt`, `run_minimize_then_nvt`, `prep.run_mlx` and the runners below.
+A long force evaluation, compiled block or exchange round can delay the
+check. The timer skips minimization and never rejects the final step.
 
-The MD timer does not cover standalone steered MD, metadynamics,
-replica exchange, batched ligand/receptor runs and minimization loops.
+- NPT finishes a volume proposal and forwards its events first.
+  `simulate_steered_nvt` and `prep.run_steered_mlx` finish accumulating
+  steering work. The prepared runner uses the required steering memory
+  request as its check when moving from equilibration to steering.
+- `prep.run_ligand_receptor_replicas` checks the whole batch together at
+  evaluations every 25 steps and before continuing from equilibration.
+- `simulate_metadynamics_nvt` checks at evaluations between hill deposits.
+  On a deposit step it finishes the hill and any scheduled grid snapshot
+  first. `simulate_replica_exchange` waits until every replica has advanced
+  and the entire swap round has been recorded.
+
+#### Recovering after a refusal
 
 - After a `Simulation.run` error, check `sim.advance_incomplete` first.
   If it is false, inspect `sim.step`. A refusal at a committed boundary
@@ -178,13 +188,18 @@ replica exchange, batched ligand/receptor runs and minimization loops.
   resume the electronic calculation alone. It cannot restore the MD step.
 - For the direct and prepared calls above, a refusal at the timed MD check
   raises `MemoryError` with the last evaluated step and the longest observed
-  interval between boundaries. Resumed steps use the
-  checkpoint's numbering. NVT equilibration and production each count from
+  interval between boundaries. Resumed steps use the checkpoint's
+  numbering. Equilibration and production each count from
   zero. These calls return no partial trajectory or restart at that step.
   Start again from the original input or an earlier compatible checkpoint.
   Requested streams and reporters can already contain observations, so
   avoid appending duplicate samples when replaying. A sample alone cannot
   restore the random streams.
+- Metadynamics updates the caller's bias in place. Completed hills remain
+  after a refusal. To replay, restore the bias from the start of the run
+  along with the original MD inputs. Depositing those hills twice changes
+  the forces. For replica exchange, replay from the original ensemble and
+  seed. A new call starts new random streams.
 
 ### Continue from another Python client
 
