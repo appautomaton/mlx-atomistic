@@ -22,6 +22,8 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
 
 MixingStatus = Literal["pass", "conflict", "insufficient", "not_applicable"]
 _LEVELS = ("start", "window", "run")
+# Just below sqrt(1/2), so that rounding cannot break the bound it is used for.
+_HALF_ROOT = 0.7071
 
 
 @dataclass(frozen=True, eq=False)
@@ -420,35 +422,77 @@ def _group_family(size: np.ndarray, floor: float) -> int:
     return int(np.sum(count * (count - 1) // 2) + np.sum(count[count > 2]))
 
 
+def _strongest_pairs(
+    value: np.ndarray, below: np.ndarray, above: np.ndarray, tolerance: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the pair with the highest lower limit in each column of ``(G, C)``.
+
+    ``below`` and ``above`` are the error bars, infinite for a group that takes no
+    part. The lower limit of a pair is ``value_i - value_j - hypot(below_i,
+    above_j)``, which is what `_Tests.limits` returns. As ``hypot(a, b)`` is at
+    least ``(a + b) / sqrt(2)``, one number for each group bounds all its pairs.
+    Groups are compared with all others one at a time, from the highest bound
+    down. A column stops when no pair left can exceed the tolerance or the best
+    pair so far. If none exceeds the tolerance, the first candidate is returned.
+    No array is larger than ``value``.
+    """
+
+    reach = value - _HALF_ROOT * below
+    base = value + _HALF_ROOT * above
+    order = np.argsort(-reach, axis=0)
+    active = np.arange(value.shape[1])
+    lowest = np.min(base, axis=0)
+    high = order[0].copy()
+    base[high, active] = np.inf
+    low = np.argmin(base, axis=0)
+    best = np.full(active.size, tolerance)
+    for ranked in order:
+        active = active[reach[ranked[active], active] - lowest[active] > best[active]]
+        if not active.size:
+            break
+        row = ranked[active]
+        limit = value[row, active] - value[:, active]
+        limit -= np.hypot(below[row, active], above[:, active])
+        other = np.argmax(limit, axis=0)
+        found = limit[other, np.arange(active.size)]
+        better = found > best[active]
+        column = active[better]
+        high[column], low[column], best[column] = row[better], other[better], found[better]
+    return high, low
+
+
 def _compare_groups(
-    kind: str, size: np.ndarray, share: np.ndarray, floor: float, z: float
+    kind: str, size: np.ndarray, share: np.ndarray, floor: float, z: float, tolerance: float
 ) -> list[_Tests]:
     """Screen the groups that have enough samples in each bin for a conflict.
 
-    Each group has limits of its own. The highest lower limit is tested against
-    the lowest upper limit. If any two groups are apart by more than the
-    tolerance beyond both of their error bars, so is this pair. An uncertain
-    outlier therefore cannot hide two precise groups. With more than two groups,
-    each one is also tested against all others together. The cost is linear.
+    Each bin reports the pair whose shares are apart the most beyond both of
+    their error bars. An uncertain outlier therefore cannot hide two precise
+    groups, and a precise pair cannot hide an uncertain one. With more than two
+    groups, each one is also tested against all others together.
     """
 
     enough = size >= floor
     count = np.count_nonzero(enough, axis=0)
     tests = []
-    low, high = _wilson_interval(share, np.where(enough, size, 1.0), z)
     states, bins = np.nonzero(count >= 2)
     if states.size:
-        above = np.argmax(np.where(enough, low, -np.inf), axis=0)[states, bins]
-        below = np.argmin(np.where(enough, high, np.inf), axis=0)[states, bins]
-        apart = above != below
-        above, below, states, bins = above[apart], below[apart], states[apart], bins[apart]
+        member = enough[:, states, bins]
+        value = share[:, states, bins]
+        low, high = _wilson_interval(value, np.where(member, size[:, states, bins], 1.0), z)
+        one, two = _strongest_pairs(
+            value,
+            np.where(member, value - low, np.inf),
+            np.where(member, high - value, np.inf),
+            tolerance,
+        )
         tests.append(
             _select(
                 kind,
-                (above, states, bins),
-                below,
-                (share[above, states, bins], size[above, states, bins]),
-                (share[below, states, bins], size[below, states, bins]),
+                (one, states, bins),
+                two,
+                (share[one, states, bins], size[one, states, bins]),
+                (share[two, states, bins], size[two, states, bins]),
             )
         )
     index = np.nonzero(enough & (count > 2))
@@ -830,13 +874,14 @@ def diagnose_hidden_state_mixing(
     z_conflict = -normal.inv_cdf(tail / max(1, family))
     screens = halves
     for level, item in screened.items():
-        screens += _compare_groups(level, item.claimed, item.claimed_share, floor, z_conflict)
-    if n_tables > 1:
+        screens += _compare_groups(
+            level, item.claimed, item.claimed_share, floor, z_conflict, tolerance
+        )
+    if n_tables > 1 and estimate_tolerance is not None:
         value, error = table.T
-        above = int(np.argmax(value - z_conflict * error))
-        below = int(np.argmin(value + z_conflict * error))
-        if above != below:
-            screens.append(_estimate_pair(value, error, above, below))
+        bar = z_conflict * error[:, None]
+        one, two = _strongest_pairs(value[:, None], bar, bar, estimate_tolerance)
+        screens.append(_estimate_pair(value, error, int(one[0]), int(two[0])))
         low, high = int(np.argmin(value)), n_tables - 1 - int(np.argmax(value[::-1]))
         half = z_agree * float(np.hypot(*np.sort(error)[-2:]))
         span = np.array([value[low] - value[high]])

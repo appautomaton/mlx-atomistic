@@ -10,6 +10,7 @@ from __future__ import annotations
 import tracemalloc
 from dataclasses import dataclass, replace
 from functools import cache
+from math import hypot, sqrt
 
 import numpy as np
 import pytest
@@ -22,7 +23,12 @@ from mlx_atomistic.enhanced_sampling import (
     pmf_1d_from_mbar,
     solve_mbar,
 )
-from mlx_atomistic.enhanced_sampling.mixing import _plan_window_links, _range_tests
+from mlx_atomistic.enhanced_sampling.mixing import (
+    _compare_groups,
+    _plan_window_links,
+    _range_tests,
+    _strongest_pairs,
+)
 
 SEEDS = tuple(range(20))
 X = np.linspace(-2.0, 2.0, 401)
@@ -562,6 +568,119 @@ def test_uncertain_outliers_cannot_hide_a_precise_conflict():
     assert result.verdict == result.checks["estimates"] == "conflict"
     found = [c for c in result.comparisons if c.kind == "estimate" and c.status == "conflict"]
     assert [{c.label, c.reference_label} for c in found] == [{1, 3}]
+
+
+def _wilson_bars(share, size, z):
+    """Return the error bars from the roots of ``(p - share)^2 = z^2 p (1 - p) / size``."""
+
+    ratio = z * z / size
+    a, b, c = 1.0 + ratio, 2.0 * share + ratio, share * share
+    root = sqrt(max(b * b - 4.0 * a * c, 0.0))
+    return share - (b - root) / (2.0 * a), (b + root) / (2.0 * a) - share
+
+
+def _all_pairs(value, bars):
+    """Return the lower limit of every ordered pair, one pair at a time."""
+
+    return {
+        (one, two): value[one] - value[two] - hypot(bars[one][0], bars[two][1])
+        for one in bars
+        for two in bars
+        if one != two
+    }
+
+
+def test_the_reported_pair_is_the_strongest_of_all_pairs():
+    # The most precise pair is not the strongest one in either case.
+    share = np.array([0.36, 0.50, 0.59, 0.677])
+    size = np.array([300.0, 100_000.0, 100_000.0, 260.0])
+    limits = _all_pairs(share, {row: _wilson_bars(share[row], size[row], 3.5) for row in range(4)})
+    assert limits[2, 0] < 0.15 < limits[3, 0] == max(limits.values())
+    tests = _compare_groups("window", size[:, None, None], share[:, None, None], 100.0, 3.5, 0.15)
+    assert (tests[0].rows[0], tests[0].others[0]) == (3, 0)
+    value, bar = np.array([[0.0], [0.22], [0.31]]), np.array([[0.1], [0.0], [0.1]])
+    assert [int(row[0]) for row in _strongest_pairs(value, bar, bar, 0.15)] == [2, 0]
+
+    rng = np.random.default_rng(19)
+    conflicts = quiet = by_single_limits = 0
+    for case in range(150):
+        shape = (4 if case % 2 else int(rng.integers(2, 8)), 2, 4)
+        # Precise and uncertain groups together, with differences near the tolerance.
+        size = np.where(rng.random(shape) < 0.5, 1e5, rng.uniform(60.0, 500.0, shape))
+        share = np.where(size == 1e5, rng.normal(0.5, 0.05, shape), rng.normal(0.5, 0.12, shape))
+        if case % 2:
+            # Variations of the four groups above.
+            size = np.array([300.0, 1e5, 1e5, 260.0])[:, None, None] * rng.uniform(0.8, 1.2, shape)
+            share = np.array([0.36, 0.50, 0.59, 0.677])[:, None, None] + rng.normal(0, 0.01, shape)
+        share = np.clip(share, 0.0, 1.0)
+        share[rng.random(shape) < 0.03] = 0.0
+        tests = _compare_groups("window", size, share, 100.0, 3.5, 0.15)
+        found = {}
+        if tests:
+            pair = tests[0]
+            lower = pair.limits(3.5)[0]
+            found = {
+                (int(state), int(column)): (int(one), int(two), float(limit))
+                for one, two, state, column, limit in zip(
+                    pair.rows, pair.others, pair.states, pair.bins, lower, strict=True
+                )
+            }
+        for cell in np.ndindex(2, 4):
+            values, sizes = share[:, *cell], size[:, *cell]
+            bars = {
+                row: _wilson_bars(values[row], sizes[row], 3.5)
+                for row in np.flatnonzero(sizes >= 100.0).tolist()
+            }
+            limits = _all_pairs(values, bars)
+            assert (cell in found) == bool(limits)
+            if not limits:
+                continue
+            one, two, limit = found[cell]
+            assert limit == pytest.approx(limits[one, two], abs=1e-12)
+            if max(limits.values()) <= 0.15:
+                assert limit <= 0.15
+                quiet += 1
+                continue
+            assert limit == pytest.approx(max(limits.values()), abs=1e-12)
+            conflicts += 1
+            top = max(bars, key=lambda row: values[row] - bars[row][0])
+            bottom = min(bars, key=lambda row: values[row] + bars[row][1])
+            by_single_limits += limits.get((top, bottom), -1.0) <= 0.15
+    # The cases include pairs that the separate limits of each group would miss.
+    assert conflicts > 100 and quiet > 100 and by_single_limits > 50
+
+
+def test_the_strongest_pair_decides_even_if_it_is_not_the_most_precise():
+    # All windows agree in the left bin, which links them. They differ in the right one.
+    rng = np.random.default_rng(20)
+    runs = []
+    for start in "ab":
+        for window, (ones, frames) in enumerate(
+            ((54, 150), (25_000, 50_000), (29_500, 50_000), (88, 130))
+        ):
+            left = np.arange(60_000) % 2
+            right = np.arange(frames) < ones
+            x = np.concatenate([rng.random(left.size), 1.0 + rng.random(frames)])
+            mixed = rng.permutation(x.size)
+            state = np.concatenate([left, right]).astype(np.int64)[mixed]
+            runs.append(HiddenStateRun(start, window, x[mixed], state))
+    criteria = {**ONE_BIN, "coordinate_edges": [0.0, 1.0, 2.0]}
+    result = diagnose_hidden_state_mixing(runs, **criteria)
+    assert result.verdict == result.checks["windows"] == "conflict"
+    (found,) = [c for c in result.comparisons if c.status == "conflict"]
+    assert (found.kind, found.label, found.reference_label) == ("window", 3, 0)
+    assert found.coordinate_bin == (1.0, 2.0)
+
+    runs = _coin_runs({(start, 0): np.full(6_000, 0.5) for start in range(3)}, seed=21)
+    result = diagnose_hidden_state_mixing(
+        runs,
+        **ONE_BIN,
+        start_estimates={0: (0.0, 0.033), 1: (0.22, 0.0), 2: (0.31, 0.033)},
+        estimate_tolerance=0.15,
+    )
+    assert result.verdict == result.checks["estimates"] == "conflict"
+    (found,) = [c for c in result.comparisons if c.status == "conflict"]
+    assert (found.label, found.reference_label) == (2, 0)
 
 
 def test_a_chain_of_small_steps_does_not_link_windows_that_differ():
