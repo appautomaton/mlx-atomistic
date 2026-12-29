@@ -127,8 +127,13 @@ def test_staging_never_aliases_the_caller(monkeypatch, layout) -> None:
 @pytest.mark.parametrize(
     ("open_shell", "resident"), [(False, True), (True, True), (True, False)],
 )
-def test_private_factor_lifetime_and_copy_fallback(monkeypatch, open_shell, resident):
+@pytest.mark.parametrize("split_exchange", [False, True], ids=["whole", "sub-slabs"])
+def test_private_factor_lifetime_and_copy_fallback(
+    monkeypatch, open_shell, resident, split_exchange,
+):
     b, m = _inputs()
+    if split_exchange:
+        monkeypatch.setattr(_grad_metal, "_CPHF_EXCH_SCRATCH_CAP_BYTES", 4 * 10 * _N_AO**2)
     matrices = (m, -0.35 * m) if open_shell else (m,)
     cls = (
         _grad_metal.OpenShellCPHFMetalOperator
