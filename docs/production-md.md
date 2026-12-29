@@ -154,6 +154,29 @@ For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
 The simulation owner keeps the live state and sends only requested samples.
 
+### When memory pressure stops a run
+
+During integration, the runtime rechecks the
+[shared compute budget](runtime-boundaries.md#shared-compute-budget) after
+about a second, at the next evaluation boundary with steps left to run.
+A long force evaluation or compiled block can delay the check. An NPT step
+with a volume proposal finishes the move and forwards its events first.
+The timer alone never rejects the last requested step.
+
+- If `Simulation.run` stops at this check, inspect `sim.step` and
+  `sim.advance_incomplete`. When the advance is complete, you can checkpoint
+  the committed state or run the remaining steps on the same object once
+  memory is available. The live random streams stay with the simulation.
+- For `simulate_nve`, `simulate_nvt`, `simulate_npt` and `prep.run_mlx`, a
+  pressure refusal raises `MemoryError` with the last evaluated step and the
+  longest observed interval between boundaries. Resumed steps use the
+  checkpoint's numbering. NVT equilibration and production each count from
+  zero. These calls return no partial trajectory or restart at that step.
+  Start again from the original input or an earlier compatible checkpoint.
+  Requested streams and reporters can already contain observations, so
+  avoid appending duplicate samples when replaying. A sample alone cannot
+  restore the random streams.
+
 ### Continue from another Python client
 
 Use the optional local MD worker when the Python client needs to exit between

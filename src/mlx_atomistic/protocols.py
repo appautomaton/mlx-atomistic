@@ -17,6 +17,7 @@ from mlx_atomistic.md import (
     NVTResult,
     RuntimeReporter,
     SimulationConfig,
+    _MDPressureCheck,
     _NVTSegmentCarry,
     _reject_unbudgeted_sample_reporters,
     _resolve_pressure_diagnostics,
@@ -395,6 +396,7 @@ def run_minimize_then_nvt(
         unit_system=unit_system,
     )
     active_carry = _NVTSegmentCarry() if segment_carry is None else segment_carry
+    pressure_check = _MDPressureCheck("NVT equilibration")
     if protocol.equilibration_steps > 0:
         equilibration = _simulate_nvt(
             start_positions,
@@ -419,7 +421,10 @@ def run_minimize_then_nvt(
             constraints=constraints,
             neighbor_manager=neighbor_manager,
             segment_carry=active_carry,
+            pressure_check=pressure_check,
         )
+        if protocol.production_steps > 0:
+            pressure_check.before_continuation(equilibration.final_state.step)
         start_positions = equilibration.final_state.positions
         start_velocities = equilibration.final_state.velocities
         if constraints is not None:
@@ -444,6 +449,7 @@ def run_minimize_then_nvt(
         seed=protocol.seed,
         rng_step_offset=protocol.equilibration_steps,
     )
+    pressure_check.phase = "NVT production"
     production = _simulate_nvt(
         start_positions,
         start_velocities,
@@ -468,6 +474,7 @@ def run_minimize_then_nvt(
         neighbor_manager=neighbor_manager,
         reporters=reporters,
         segment_carry=active_carry,
+        pressure_check=pressure_check,
     )
     return ProtocolResult(
         minimization=minimized,

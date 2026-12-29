@@ -17,6 +17,7 @@ from mlx_atomistic import (
     _admission,
     artifacts,
     forcefields,
+    md,
     simulation,
 )
 from mlx_atomistic.core import Cell
@@ -48,6 +49,7 @@ def _session():
     return Simulation(
         positions,
         np.zeros_like(positions),
+        thermostat=md.LangevinThermostat(seed=12),
         evaluation_interval=2,
         sample_interval=1,
         retention=RetentionPolicy.ring(max_bytes=512),
@@ -71,6 +73,7 @@ def test_one_process_request_per_segment_includes_other_live_frames(grants):
 
 
 def test_pressure_recheck_stops_before_next_block_and_preserves_state(monkeypatch, grants):
+    monkeypatch.setattr(md, "monotonic", lambda: pytest.fail("direct clock inside live advance"))
     sim = _session()
     times = iter([0.0, 0.5, 1.0])
     monkeypatch.setattr(simulation, "monotonic", lambda: next(times))
@@ -90,6 +93,11 @@ def test_pressure_recheck_stops_before_next_block_and_preserves_state(monkeypatc
     monkeypatch.setattr(simulation, "monotonic", lambda: 2.0)
     sim.run(2)
     assert sim.step == 6
+    whole = _session()
+    whole.run(6)
+    actual, expected = sim.checkpoint(), whole.checkpoint()
+    for name in ("positions", "velocities", "forces", "prng_key"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
 
 
 @pytest.mark.parametrize("limit", ["budget", "admission"])
