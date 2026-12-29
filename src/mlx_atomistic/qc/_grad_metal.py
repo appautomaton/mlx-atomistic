@@ -728,7 +728,8 @@ class _BaseCPHFMetalOperator:
         )
 
         # One admission covers every response of the solve. The upload holds a host and a
-        # GPU copy of the resident tensor or slab. Exchange then works in smaller sub-slabs.
+        # GPU copy of the resident tensor or slab. A borrowed slab needs only one, but the
+        # copy stays reserved for the fallback. Exchange then works in smaller sub-slabs.
         row_bytes = 4 * self._n_ao**2
         held = (self._n_aux if self._resident else self._slab_size) * row_bytes
         exchange = min(held, max(row_bytes, _CPHF_EXCH_SCRATCH_CAP_BYTES))
@@ -833,7 +834,9 @@ class ClosedShellCPHFMetalOperator(_BaseCPHFMetalOperator):
                 k_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
                 for p0 in range(0, self._n_aux, self._slab_size):
                     p1 = min(self._n_aux, p0 + self._slab_size)
-                    b_slab = mx.array(
+                    # The factor is float64, so this cast always owns new memory. MLX borrows
+                    # it for the life of the slab, or copies it if Metal cannot wrap it.
+                    b_slab = mx.asarray(
                         np.ascontiguousarray(self._b_host[p0:p1], dtype=np.float32),
                         dtype=mx.float32,
                     )
