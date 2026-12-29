@@ -25,6 +25,7 @@ from mlx_atomistic.io import (
 from mlx_atomistic.md import (
     LangevinThermostat,
     MonteCarloBarostat,
+    _require_barostat_constraint_coverage,
     simulate_npt,
     simulate_nvt,
 )
@@ -301,6 +302,13 @@ def run_staged_protocol(
     if ensemble == "npt" and not has_cell:
         msg = "NPT ensemble requires a periodic system with a 3D unit cell"
         raise ValueError(msg)
+    if ensemble == "npt":
+        # Check the original atom order before heating, opening logs or exporting a topology.
+        if prepared_path is None:
+            prepared_system.validate()
+        _require_barostat_constraint_coverage(
+            prepared_system.constraints, prepared_system.molecule_ids
+        )
 
     input_base = (
         (prepared_path.parent if prepared_path.is_file() else prepared_path)
@@ -433,10 +441,16 @@ def run_staged_protocol(
             )
             min_pos = min_res.positions
             if bundle.constraints is not None:
-                min_pos, _ = bundle.constraints.apply_positions(
+                from mlx_atomistic.constraints import _require_valid_distances
+
+                min_pos, error = bundle.constraints.apply_positions(
                     min_pos,
                     bundle.system.masses,
                     bundle.system.cell,
+                )
+                _require_valid_distances(
+                    bundle.constraints, min_pos, bundle.system.cell,
+                    label="minimized prepared system", error=error,
                 )
             current_prepared = stage_state(
                 current_prepared,

@@ -552,6 +552,25 @@ distance solver in a partitioned system cap the requested limit at eight.
 A standalone distance solver keeps the requested limit. These are
 configured limits. They do not measure iterations taken to converge.
 
+MD checks the final pair distances against each solver's absolute
+`tolerance` in coordinate units (Å for prepared systems). A failed
+projection raises `FloatingPointError`. An unsampled failure stays
+flagged until the next evaluation or sampled-state boundary even if a
+later step repairs the distance. Reported residuals remain the actual
+absolute errors. The acceptance check accounts for rounding when storing
+each pair of FP32 coordinates. For endpoints x and y and the lattice
+shift t used by that bond, the allowance is
+`2^-24 × norm(abs(x) + abs(y) + abs(t))`. Here `abs` acts componentwise.
+The allowance applies only while it is at most 1/4096 of the target
+length. Beyond that limit the raw tolerance must pass. Check the
+geometry, time step and iteration budget after a failure.
+
+A fresh input can need an initial projection. Restoring an initialized
+checkpoint validates its distances without another projection. Failed
+advances cannot publish a new checkpoint. Volume moves check distances
+before committing a new neighbor list. The low-level projection routines
+still return their coordinates and residual for inspection.
+
 Project-defined NPT transfer runs use `run_mlx(..., protocol_overrides=...)`
 instead of rewriting prepared source metadata. Trajectories and checkpoints
 record the raw and resolved source protocol, the effective validation protocol,
@@ -569,6 +588,22 @@ In NPT molecular dynamics, particle count stays fixed. A thermostat controls
 temperature and a barostat samples changes in box volume at a target pressure.
 Instantaneous temperature and pressure fluctuate.
 
+For `N` integrated atoms with `C` independent distance constraints, the
+default temperature uses total kinetic energy and `3N − C` degrees of
+freedom. A positive `center_of_mass_motion_interval` selects internal
+temperature. Each measurement then subtracts the mass-weighted mean
+velocity and uses `3N − C − 3` modes, even between scheduled removals.
+A single atom keeps three modes. Kinetic and total energy still include
+translation. Nosé–Hoover uses the same thermal modes for both feedback
+steps, velocity scaling and the default thermal mass. Langevin noise
+continues to use the specified bath temperature.
+
+Select a removal interval when the initial center-of-mass momentum is
+fixed and should stay excluded. A centered starting draw alone does
+not select internal temperature. When comparing older outputs, check
+the convention. Earlier runs used total kinetic energy but subtracted
+three modes for every multi-atom system.
+
 `run_mlx()` resolves the protocol and builds the system, constraints and
 force terms. For NPT it calls `simulate_npt()`, which advances fixed-cell
 segments with the NVT integrator. When the barostat interval is two steps,
@@ -585,9 +620,12 @@ An isotropic proposal scales all lengths together. An anisotropic proposal
 changes one enabled axis. A membrane proposal varies the area of the plane
 and the length along its normal independently under scalar pressure.
 With `molecule_ids`, a box change translates each molecule by the movement
-of its geometric center. Omitting these IDs in a direct `simulate_npt()`
-call treats every atom as its own molecule, which also changes the
-acceptance probability.
+of its geometric center. Both NPT barostats require the two atoms of every
+constrained pair to share a molecule ID, even with pressure diagnostics off.
+For a constrained dimer, pass `molecule_ids=[0, 0]`. A Monte Carlo move then
+scales one center and counts one molecule in the acceptance probability.
+Projecting a stretched bond after scaling two atoms would give the wrong
+volume factor. Unconstrained runs can omit IDs to scale each atom separately.
 
 The decision depends on a potential energy change at the scale of `kT`, about
 2.5 kJ/mol at 300 K. In PME the direct-space and exclusion subtotals reach

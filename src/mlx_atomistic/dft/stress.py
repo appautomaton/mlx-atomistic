@@ -8,7 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.core import Cell
-from mlx_atomistic.dft.scf import SCFConfig, run_scf
+from mlx_atomistic.dft.scf import SCFConfig, _require_derivative_state, run_scf
 from mlx_atomistic.dft.system import DFTSystem
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
@@ -51,12 +51,15 @@ def finite_difference_stress(
     Returns:
         The diagonal stresses and their mean, the pressure ``-dE/dV`` under
         uniform scaling. Both use the periodic solver's sign convention.
+
+    Raises:
+        RuntimeError: A strained SCF failed to converge or returned nonfinite data.
     """
 
-    if displacement <= 0.0:
+    if not np.isfinite(displacement) or displacement <= 0.0:
         msg = "displacement must be positive"
         raise ValueError(msg)
-    config = SCFConfig(max_iterations=2, solver="dense", seed=41) if config is None else config
+    config = SCFConfig(max_iterations=64, solver="dense", seed=41) if config is None else config
     lengths = np.array(system.cell.lengths, dtype=np.float64)
     volume = float(np.prod(lengths))
     stress = np.zeros(3, dtype=np.float64)
@@ -74,11 +77,13 @@ def finite_difference_stress(
             config=config,
             xc_functional=xc_functional,
         )
+        _require_derivative_state(plus, f"stress axis {axis} (+)")
         minus = run_scf(
             system.with_cell(Cell.orthorhombic(minus_lengths), scale_centers=True),
             config=config,
             xc_functional=xc_functional,
         )
+        _require_derivative_state(minus, f"stress axis {axis} (-)")
         derivative = (plus.total_energy - minus.total_energy) / (2.0 * displacement)
         stress[axis] = -lengths[axis] * derivative / volume
         samples.append(
@@ -86,6 +91,8 @@ def finite_difference_stress(
                 "axis": axis,
                 "energy_plus": plus.total_energy,
                 "energy_minus": minus.total_energy,
+                "residual_plus": plus.residual,
+                "residual_minus": minus.residual,
                 "dE_dL": float(derivative),
             }
         )

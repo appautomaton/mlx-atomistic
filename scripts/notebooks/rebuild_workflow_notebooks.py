@@ -1500,7 +1500,7 @@ analytic stress tensor.
             r"""
 stress = finite_difference_stress(
     system,
-    config=SCFConfig(max_iterations=2, solver="dense", seed=5, convergence_mode="either"),
+    config=SCFConfig(max_iterations=64, solver="dense", seed=5, convergence_mode="either"),
     displacement=1e-2,
 )
 print(stress.to_dict())

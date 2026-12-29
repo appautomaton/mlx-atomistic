@@ -14,7 +14,7 @@ import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._session.model_contracts import model_inputs, require_verifiable_models
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _require_valid_distances
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.forcefields import NonbondedPotential
@@ -433,6 +433,10 @@ class NVTHotCarry:
             )
 
         state = checkpoint.state()
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
@@ -1379,17 +1383,6 @@ class NPTHotCarry:
             dtype=pos_mx.dtype,
             constraints=constraints,
         )
-        if isinstance(active_barostat, CRescaleBarostat) and (
-            barostat_topology.constraint_projection_required
-        ):
-            msg = (
-                "CRescaleBarostat requires molecule_ids covering all constrained bonds "
-                "so intramolecular constraint virials cancel identically in the molecular "
-                "pressure tensor. Pass molecule_ids covering every constrained bond or "
-                "use MonteCarloBarostat."
-            )
-            raise ValueError(msg)
-
         pos_mx = _continuous_molecule_positions(
             pos_mx,
             cell=cell,
@@ -1538,11 +1531,6 @@ class NPTHotCarry:
 
         cell = _restore_cell_from_checkpoint(checkpoint, required=True)
         assert cell is not None
-        active_thermostat, live_key, resolved_offset = _restore_thermostat_and_prng(
-            checkpoint,
-            thermostat,
-            allow_nose_hoover=True,
-        )
         active_barostat = _restore_barostat_from_checkpoint(checkpoint, barostat)
         for term in terms:
             if getattr(term, "supports_npt", None) is False:
@@ -1593,16 +1581,11 @@ class NPTHotCarry:
                 topology=barostat_topology,
             ),
         )
-        if isinstance(active_barostat, CRescaleBarostat) and (
-            barostat_topology.constraint_projection_required
-        ):
-            msg = (
-                "CRescaleBarostat requires molecule_ids covering all constrained bonds "
-                "so intramolecular constraint virials cancel identically in the molecular "
-                "pressure tensor. Pass molecule_ids covering every constrained bond or "
-                "use MonteCarloBarostat."
-            )
-            raise ValueError(msg)
+        active_thermostat, live_key, resolved_offset = _restore_thermostat_and_prng(
+            checkpoint,
+            thermostat,
+            allow_nose_hoover=True,
+        )
 
         resolved_barostat_state = (
             dict(barostat_state)
@@ -1697,6 +1680,10 @@ class NPTHotCarry:
             ),
             barostat_state_initialized=True,
         )
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
@@ -2404,6 +2391,10 @@ class SteeredHotCarry:
             protocol_time=protocol_time,
             last_diagnostic_step=int(checkpoint.diagnostic_cursor),
         )
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
@@ -2509,7 +2500,7 @@ class SteeredHotCarry:
     ) -> SteeredNVTResult:
         """Advance steered NVT dynamics by ``steps`` while preserving protocol continuity."""
 
-        del block_size, center_of_mass_motion_interval
+        del block_size
         _validate_steered_pressure(pressure_diagnostics)
         if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
             msg = "steps must be a non-negative integer"
@@ -2524,6 +2515,7 @@ class SteeredHotCarry:
                 "boltzmann_constant": self.unit_system.boltzmann_constant,
             }
         config = SimulationConfig(
+            center_of_mass_motion_interval=center_of_mass_motion_interval,
             dt=dt,
             steps=steps_int,
             sample_interval=sample_interval,

@@ -62,6 +62,8 @@ from mlx_atomistic.constraints import (
     DistanceConstraints,
     SettleWaterConstraints,
     _constraint_step_displacement,
+    _ConstraintMonitor,
+    _require_valid_distances,
 )
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.force_evaluation import (
@@ -2302,12 +2304,12 @@ def _require_finite_boundary(finite: mx.array, state: SimulationState) -> None:
 
 @dataclass(frozen=True)
 class _PreparedBarostatTopology:
-    """Immutable molecule-index metadata hoisted once per NPT run."""
+    """Molecular groups validated against the constraints once per NPT run."""
 
     molecule_labels: np.ndarray
     molecule_count: int
     reduction: _MoleculeReduction | None
-    constraint_projection_required: bool
+    constraints: DistanceConstraints | None
 
 
 def _resolve_pressure_diagnostics(
@@ -2340,25 +2342,17 @@ def _resolve_pressure_diagnostics(
                         "all parents of each virtual site"
                     )
                 return False, "disabled_virtual_sites_without_molecular_pressure"
-    if constraints is not None and constraints.pairs.shape[0]:
-        # Intramolecular constraints cancel only in the molecular tensor.
-        # Reuse the NPT coverage check when the barostat has already run it.
-        uncovered = (
-            topology.constraint_projection_required
-            if topology is not None
-            else molecule_ids is None or _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=len(molecule_ids),
+    # A prepared NPT topology already guarantees intramolecular constraints.
+    if (
+        constraints is not None
+        and (topology is None or topology.constraints is not constraints)
+        and _constraints_cross_molecules(constraints.pairs, molecule_ids)
+    ):
+        if requested:
+            raise ValueError(
+                "periodic pressure diagnostics require molecule_ids covering all constrained bonds"
             )
-        )
-        if uncovered:
-            if requested:
-                raise ValueError(
-                    "periodic pressure diagnostics require molecule_ids covering "
-                    "all constrained bonds"
-                )
-            return False, "disabled_constraints_without_molecular_pressure"
+        return False, "disabled_constraints_without_molecular_pressure"
     return True, None
 
 
@@ -2396,6 +2390,28 @@ class _NPTHotSegmentCarry:
     boundary_finite: mx.array | None = None
 
 
+def _constraints_cross_molecules(pairs: object, molecule_ids: object | None) -> bool:
+    indices = np.asarray(pairs, dtype=np.int32).reshape((-1, 2))
+    if not indices.size:
+        return False
+    if molecule_ids is None:
+        return True
+    labels = np.asarray(molecule_ids)
+    if labels.ndim != 1 or np.any(indices < 0) or np.any(indices >= labels.size):
+        return True
+    return bool(np.any(labels[indices[:, 0]] != labels[indices[:, 1]]))
+
+
+def _require_barostat_constraint_coverage(pairs: object, molecule_ids: object | None) -> None:
+    """Require one translation per constrained group before any NPT preparation."""
+
+    if _constraints_cross_molecules(pairs, molecule_ids):
+        raise ValueError(
+            "NPT requires molecule_ids covering all constrained bonds. "
+            "Assign both atoms of each constrained pair to the same molecule."
+        )
+
+
 def _prepare_barostat_topology(
     molecule_ids: object | None,
     *,
@@ -2409,22 +2425,17 @@ def _prepare_barostat_topology(
         molecule_ids,
         particle_count=particle_count,
     )
+    if constraints is not None:
+        _require_barostat_constraint_coverage(
+            constraints.pairs, None if molecule_ids is None else labels
+        )
     molecule_count = int(np.max(labels)) + 1 if labels.size else 0
     is_monatomic = bool(np.array_equal(labels, np.arange(particle_count, dtype=np.int32)))
-    projection_required = (
-        False
-        if constraints is None
-        else _barostat_constraint_projection_required(
-            constraints,
-            molecule_ids=labels,
-            particle_count=particle_count,
-        )
-    )
     return _PreparedBarostatTopology(
         molecule_labels=labels,
         molecule_count=molecule_count,
         reduction=None if is_monatomic else _MoleculeReduction.from_ids(labels, dtype=dtype),
-        constraint_projection_required=projection_required,
+        constraints=constraints,
     )
 
 
@@ -2979,14 +2990,18 @@ def _materialize_sampled_state(
     *,
     runtime_sync: _RuntimeSyncRecorder | None = None,
     reason: str = "explicit_user_output",
+    monitor: _ConstraintMonitor | None = None,
 ) -> None:
     # Sampled frames may be retained until trajectory serialization; force
     # evaluation so long sampled runs do not retain unevaluated step graphs.
+    extra = () if monitor is None else monitor.values()
     if runtime_sync is None:
-        mx.eval(state.positions, state.velocities)
-        return
-    runtime_sync.record_sync(reason, state.positions, state.velocities)
-    runtime_sync.record_materialization(reason)
+        mx.eval(state.positions, state.velocities, *extra)
+    else:
+        runtime_sync.record_sync(reason, state.positions, state.velocities, *extra)
+        runtime_sync.record_materialization(reason)
+    if monitor is not None:
+        monitor.check(state.step)
 
 
 def _local_prng_key(seed: int | None) -> mx.array:
@@ -3440,7 +3455,12 @@ def simulate_nve(
     if constraints is not None:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    monitor = _ConstraintMonitor(constraints, cell)
+    _require_valid_distances(
+        constraints, positions, cell, label="initial NVE state", error=constraint_error
+    )
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_list = (
@@ -3542,6 +3562,7 @@ def simulate_nve(
             state.velocities,
             masses,
             dof=temperature_dof,
+            remove_com=remove_com,
             kinetic_energy_scale=config.kinetic_energy_scale,
             boltzmann_constant=config.boltzmann_constant,
         )
@@ -3809,6 +3830,8 @@ def simulate_nve(
                 masses,
                 cell,
             )
+        if remove_com and current_step % config.center_of_mass_motion_interval == 0:
+            next_velocities = _remove_center_of_mass_velocity(next_velocities, masses)
         state = SimulationState(
             positions=next_positions,
             velocities=next_velocities,
@@ -3818,11 +3841,13 @@ def simulate_nve(
             time=current_time,
         )
 
+        monitor.observe(next_positions, constraint_error if diagnostic_step else None)
         sampled_state_evaluated = False
         if current_step % config.sample_interval == 0 or local_step == config.steps:
             if config.retain_sampled_frames or reporters_tuple or local_step == config.steps:
                 _materialize_sampled_state(
                     state,
+                    monitor=monitor,
                     runtime_sync=runtime_sync,
                     reason=(
                         "final_state" if local_step == config.steps else "explicit_user_output"
@@ -3872,6 +3897,7 @@ def simulate_nve(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
+                    remove_com=remove_com,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
                 ),
@@ -3944,7 +3970,7 @@ def simulate_nve(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
-            pending_extra = tuple(pending_diagnostic_eval)
+            pending_extra = (*pending_diagnostic_eval, *monitor.values())
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -3971,6 +3997,7 @@ def simulate_nve(
                     sync_reason="failure_check",
                     extra_values=pending_extra,
                 )
+            monitor.check(current_step)
             pending_diagnostic_eval.clear()
     _flush_reporters(reporters_tuple)
     virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
@@ -4207,7 +4234,13 @@ def _simulate_nvt(
                 cell,
                 route_profiler,
             )
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    monitor = _ConstraintMonitor(constraints, cell)
+    if not reuse_boundary or resumed_boundary:
+        _require_valid_distances(
+            constraints, positions, cell, label="initial NVT state", error=constraint_error
+        )
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_started = None if route_profiler is None else route_profiler.start()
@@ -4527,6 +4560,7 @@ def _simulate_nvt(
                 state.velocities,
                 masses,
                 dof=temperature_dof,
+                remove_com=remove_com,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
             ),
@@ -4860,6 +4894,7 @@ def _simulate_nvt(
                             state.velocities,
                             masses,
                             dof=temperature_dof,
+                            remove_com=remove_com,
                             kinetic_energy_scale=config.kinetic_energy_scale,
                             boltzmann_constant=config.boltzmann_constant,
                         ),
@@ -5045,7 +5080,7 @@ def _simulate_nvt(
         )
     )
     center_of_mass_total_mass = (
-        None if config.center_of_mass_motion_interval is None else mx.sum(masses)
+        mx.sum(masses) if remove_com else None
     )
     for local_step in step_range:
         integration_started = None if route_profiler is None else route_profiler.start()
@@ -5085,8 +5120,13 @@ def _simulate_nvt(
                     metal_counts,
                 )
         else:
+            thermal = state.velocities
+            if remove_com:
+                thermal = _remove_center_of_mass_velocity(
+                    thermal, masses, total_mass=center_of_mass_total_mass
+                )
             current_kinetic = kinetic_energy(
-                state.velocities,
+                thermal,
                 masses,
                 kinetic_energy_scale=config.kinetic_energy_scale,
             )
@@ -5094,7 +5134,10 @@ def _simulate_nvt(
                 (2.0 * current_kinetic - nh_target_kinetic) / nh_thermal_mass
             )
             thermostat_scale = mx.exp(-0.5 * config.dt * nh_chain_velocity)
-            scaled_velocities = state.velocities * thermostat_scale
+            scaled_velocities = (
+                state.velocities + (thermostat_scale - 1.0) * thermal
+                if remove_com else state.velocities * thermostat_scale
+            )
             velocities_half = scaled_velocities + half_dt_acc_scale * state.forces
             next_positions = state.positions + config.dt * velocities_half
         if cell is not None and config.wrap_positions and metal_langevin_drift is None:
@@ -5390,8 +5433,7 @@ def _simulate_nvt(
                 )
         post_integration_started = None if route_profiler is None else route_profiler.start()
         if (
-            config.center_of_mass_motion_interval is not None
-            and current_step % config.center_of_mass_motion_interval == 0
+            remove_com and current_step % config.center_of_mass_motion_interval == 0
         ):
             next_velocities = _remove_center_of_mass_velocity(
                 next_velocities,
@@ -5399,10 +5441,18 @@ def _simulate_nvt(
                 total_mass=center_of_mass_total_mass,
             )
         if isinstance(thermostat, NoseHooverThermostat):
-            next_velocities = next_velocities * mx.exp(-0.5 * config.dt * nh_chain_velocity)
+            thermostat_scale = mx.exp(-0.5 * config.dt * nh_chain_velocity)
+            thermal = next_velocities
+            if remove_com:
+                thermal = _remove_center_of_mass_velocity(
+                    thermal, masses, total_mass=center_of_mass_total_mass
+                )
+                next_velocities = next_velocities + (thermostat_scale - 1.0) * thermal
+            else:
+                next_velocities = next_velocities * thermostat_scale
             nh_chain_position = nh_chain_position + config.dt * nh_chain_velocity
             next_kinetic = kinetic_energy(
-                next_velocities,
+                thermal * thermostat_scale if remove_com else next_velocities,
                 masses,
                 kinetic_energy_scale=config.kinetic_energy_scale,
             )
@@ -5447,11 +5497,13 @@ def _simulate_nvt(
                 nh_chain_velocity,
             )
 
+        monitor.observe(next_positions, constraint_error if validate_constraint_step else None)
         sampled_state_evaluated = False
         if sample_step:
             if config.retain_sampled_frames or reporters_tuple or is_final_local:
                 _materialize_sampled_state(
                     state,
+                    monitor=monitor,
                     runtime_sync=runtime_sync,
                     reason="final_state" if is_final_local else "explicit_user_output",
                 )
@@ -5500,6 +5552,7 @@ def _simulate_nvt(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
+                    remove_com=remove_com,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
                 ),
@@ -5602,7 +5655,9 @@ def _simulate_nvt(
                 thermostat_eval_values = (key,)
             else:
                 thermostat_eval_values = ()
-            extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
+            extra_eval_values = (
+                *thermostat_eval_values, *pending_diagnostic_eval, *monitor.values()
+            )
             if segment_carry is not None and local_step == config.steps:
                 chain = () if nh_chain_position is None else (nh_chain_position, nh_chain_velocity)
                 segment_carry.boundary_finite = _finite_boundary(state, *chain)
@@ -5633,6 +5688,7 @@ def _simulate_nvt(
                     sync_reason="failure_check",
                     extra_values=extra_eval_values,
                 )
+            monitor.check(current_step)
             pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
@@ -5773,8 +5829,9 @@ def simulate_npt(
             Defaults to ``None``, which evaluates forces at the initial frame.
         constraints: Optional distance constraints applied each step.
             Defaults to ``None``.
-        molecule_ids: Optional contiguous per-particle molecule identifiers.
-            When omitted, each particle is treated as a separate molecule.
+        molecule_ids: Contiguous per-particle molecule identifiers. Both atoms
+            of every constrained pair must belong to the same molecule. With
+            no constraints, omitting IDs treats each particle as a molecule.
             A molecule that the initial positions split across the cell is
             rejoined along its bonds and constraints before the first step.
         reporters: Optional runtime reporter(s). Defaults to ``None``.
@@ -5785,9 +5842,8 @@ def simulate_npt(
 
     Raises:
         ValueError: If ``cell`` is ``None``, a force term rejects NPT, or
-            `CRescaleBarostat` is paired with a force term lacking analytic
-            virial support, active virtual sites, or constraints not covered by
-            ``molecule_ids``.
+            ``molecule_ids`` do not cover all constrained pairs. `CRescaleBarostat`
+            also rejects active virtual sites and terms lacking analytic virial support.
     """
 
     return _simulate_npt(
@@ -5892,14 +5948,6 @@ def _simulate_npt(
             constraints=constraints,
             topology=barostat_topology,
         )
-    if isinstance(barostat, CRescaleBarostat) and barostat_topology.constraint_projection_required:
-        msg = (
-            "CRescaleBarostat requires molecule_ids covering all constrained bonds "
-            "so intramolecular constraint virials cancel identically in the molecular "
-            "pressure tensor. Pass molecule_ids covering every constrained bond or "
-            "use MonteCarloBarostat."
-        )
-        raise ValueError(msg)
     if config.pressure_diagnostics:
         _resolve_pressure_diagnostics(
             True, cell=cell, constraints=constraints, virtual_sites=config.virtual_sites,
@@ -7105,11 +7153,17 @@ def _npt_production_with_final_barostat_state(
         final_state.masses,
         kinetic_energy_scale=config.kinetic_energy_scale,
     )
-    temperature_dof = _temperature_degrees_of_freedom(final_state.positions, constraints)
+    remove_com = (
+        config.center_of_mass_motion_interval is not None and final_state.positions.shape[0] > 1
+    )
+    temperature_dof = _temperature_degrees_of_freedom(
+        final_state.positions, constraints, remove_com=remove_com
+    )
     temperature_value = instantaneous_temperature(
         final_state.velocities,
         final_state.masses,
         dof=temperature_dof,
+        remove_com=remove_com,
         kinetic_energy_scale=config.kinetic_energy_scale,
         boltzmann_constant=config.boltzmann_constant,
     )
@@ -7237,6 +7291,17 @@ def _attempt_barostat_move(
     bool,
     BarostatProposal,
 ]:
+    # The Jacobian counts exactly the groups whose centers are scaled. A
+    # subsequent bond projection would change that map. Check before drawing.
+    if barostat_topology is None:
+        barostat_topology = _prepare_barostat_topology(
+            molecule_ids,
+            particle_count=state.positions.shape[0],
+            dtype=state.positions.dtype,
+            constraints=constraints,
+        )
+    elif constraints is not None and barostat_topology.constraints is not constraints:
+        _require_barostat_constraint_coverage(constraints.pairs, barostat_topology.molecule_labels)
     proposal = _barostat_proposal(
         barostat,
         rng,
@@ -7266,45 +7331,17 @@ def _attempt_barostat_move(
             log_uniform_draw=None,
         )
         return state, cell, current_force_terms, False, proposal
-    if barostat_topology is not None:
-        proposed_positions = _strained_positions_from_topology(
-            state.positions,
-            source_cell=cell,
-            target_cell=proposed_cell,
-            masses=state.masses,
-            topology=barostat_topology,
-        )
-    else:
-        proposed_positions = molecularly_strained_positions(
-            state.positions,
-            source_cell=cell,
-            target_cell=proposed_cell,
-            masses=state.masses,
-            molecule_ids=molecule_ids,
-        )
+    proposed_positions = _strained_positions_from_topology(
+        state.positions,
+        source_cell=cell,
+        target_cell=proposed_cell,
+        masses=state.masses,
+        topology=barostat_topology,
+    )
     proposed_velocities = state.velocities
     constraint_error = _zero_constraint_error(proposed_positions)
     if constraints is not None:
-        projection_required = (
-            barostat_topology.constraint_projection_required
-            if barostat_topology is not None
-            else _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=state.positions.shape[0],
-            )
-        )
-        if projection_required:
-            proposed_positions, constraint_error = constraints.apply_positions(
-                proposed_positions,
-                state.masses,
-                proposed_cell,
-            )
-        else:
-            constraint_error = constraints.max_error(
-                proposed_positions,
-                proposed_cell,
-            )
+        constraint_error = constraints.max_error(proposed_positions, proposed_cell)
 
     proposed_eval_positions = _neighbor_evaluation_positions(
         proposed_positions,
@@ -7364,25 +7401,13 @@ def _attempt_barostat_move(
     old_volume = _cell_volume_float64(cell)
     new_volume = _cell_volume_float64(proposed_cell)
     beta = 1.0 / (boltzmann_constant * barostat.temperature)
-    molecule_count = (
-        barostat_topology.molecule_count
-        if barostat_topology is not None
-        else int(
-            np.unique(
-                normalize_molecule_ids(
-                    molecule_ids,
-                    particle_count=state.positions.shape[0],
-                )
-            ).size
-        )
-    )
     delta_energy = float(np.asarray(new_energy - old_energy))
     log_acceptance = _barostat_log_acceptance_probability(
         delta_energy=delta_energy,
         pressure=barostat.pressure,
         old_volume=old_volume,
         new_volume=new_volume,
-        molecule_count=molecule_count,
+        molecule_count=barostat_topology.molecule_count,
         beta=beta,
         log_reverse_over_forward=proposal.log_reverse_over_forward,
     )
@@ -7398,9 +7423,12 @@ def _attempt_barostat_move(
     )
     if not accepted:
         return state, cell, current_force_terms, False, proposal
+    mx.eval(proposed_positions, proposed_velocities, new_forces, constraint_error)
+    _require_valid_distances(
+        constraints, proposed_positions, proposed_cell, label="MC proposal", error=constraint_error
+    )
     if neighbor_manager is not None and candidate_neighbor_manager is not None:
         neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
-    mx.eval(proposed_positions, proposed_velocities, new_forces, constraint_error)
     return (
         SimulationState(
             positions=proposed_positions,
@@ -7433,22 +7461,6 @@ def _barostat_log_acceptance_probability(
         - molecule_count / beta * log1p((new_volume - old_volume) / old_volume)
     )
     return -beta * acceptance_work + log_reverse_over_forward
-
-
-def _barostat_constraint_projection_required(
-    constraints: DistanceConstraints,
-    *,
-    molecule_ids: object | None,
-    particle_count: int,
-) -> bool:
-    pairs = np.asarray(constraints.pairs, dtype=np.int32).reshape((-1, 2))
-    if pairs.shape[0] == 0:
-        return False
-    labels = normalize_molecule_ids(
-        molecule_ids,
-        particle_count=particle_count,
-    )
-    return bool(np.any(labels[pairs[:, 0]] != labels[pairs[:, 1]]))
 
 
 def _auto_bind_pme_force_terms(
@@ -7765,6 +7777,13 @@ def _apply_crescale_barostat_step(
 ]:
     """Apply one stochastic cell-rescaling (Bernetti-Bussi C-rescale) update."""
 
+    if constraints is not None and (
+        barostat_topology is None or barostat_topology.constraints is not constraints
+    ):
+        _require_barostat_constraint_coverage(
+            constraints.pairs,
+            molecule_ids if barostat_topology is None else barostat_topology.molecule_labels,
+        )
     current_force_terms = _cell_bound_force_terms(
         force_terms,
         cell,
@@ -7857,29 +7876,7 @@ def _apply_crescale_barostat_step(
     )
     constraint_error = _zero_constraint_error(new_positions)
     if constraints is not None:
-        projection_required = (
-            barostat_topology.constraint_projection_required
-            if barostat_topology is not None
-            else _barostat_constraint_projection_required(
-                constraints,
-                molecule_ids=molecule_ids,
-                particle_count=state.positions.shape[0],
-            )
-        )
-        if projection_required:
-            new_positions, constraint_error = constraints.apply_positions(
-                new_positions,
-                state.masses,
-                new_cell,
-            )
-            new_velocities = constraints.apply_velocities(
-                new_positions,
-                new_velocities,
-                state.masses,
-                new_cell,
-            )
-        else:
-            constraint_error = constraints.max_error(new_positions, new_cell)
+        constraint_error = constraints.max_error(new_positions, new_cell)
 
     new_eval_positions = _neighbor_evaluation_positions(
         new_positions,
@@ -7911,6 +7908,9 @@ def _apply_crescale_barostat_step(
     )
     assert new_forces is not None
     mx.eval(new_positions, new_velocities, new_forces, constraint_error)
+    _require_valid_distances(
+        constraints, new_positions, new_cell, label="C-rescale proposal", error=constraint_error
+    )
     if neighbor_manager is not None:
         neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
     proposal = BarostatProposal(

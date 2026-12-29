@@ -85,6 +85,41 @@ def test_equilibrated_export_never_becomes_the_production_input(monkeypatch, ens
     np.testing.assert_array_equal(a.prng_key, b.prng_key)
 
 
+@pytest.mark.parametrize("ids", [[], [0, 1]])
+def test_prepared_npt_checks_groups_before_velocities_stages_and_output(monkeypatch, tmp_path, ids):
+    source = _prepared("npt")
+    prepared = replace(
+        source,
+        constraints=source.bonds,
+        constraint_distance=source.bond_length,
+        molecule_ids=np.asarray(ids, dtype=np.int32),
+    )
+    outputs = dict(topology_out=tmp_path / "view.pdb", thermo_log_out=tmp_path / "thermo.log")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid NPT groups reached velocity initialization or a preparation stage")
+
+    monkeypatch.setattr(runner, "_initialize_system_velocities", unexpected)
+    monkeypatch.setattr(cli, "build_mlx_simulation_bundle", unexpected)
+    message = "molecule_ids covering all constrained bonds"
+    with pytest.raises(ValueError, match=message):
+        runner.simulation_from_prepared(prepared, ensemble="npt")
+    with pytest.raises(ValueError, match=message):
+        runner.run_mlx(
+            prepared,
+            steps=1,
+            protocol_overrides=cli._production_protocol("npt", "isotropic"),
+            **outputs,
+        )
+    with pytest.raises(ValueError, match=message):
+        cli.run_staged_protocol(
+            prepared,
+            config=cli.StagedProtocolConfig(ensemble="npt", require_production=False),
+            **outputs,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def test_prepared_npt_checkpoint_resumes_both_random_streams_without_replay(monkeypatch):
     import mlx_atomistic.md as md
 

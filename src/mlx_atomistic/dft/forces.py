@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.dft.scf import SCFConfig, SCFResult, run_scf
+from mlx_atomistic.dft.scf import SCFConfig, SCFResult, _require_derivative_state, run_scf
 from mlx_atomistic.dft.system import DFTSystem
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
@@ -40,7 +40,7 @@ class SCFForceConsistencyResult:
 
 def _default_force_check_config() -> SCFConfig:
     return SCFConfig(
-        max_iterations=6,
+        max_iterations=64,
         tolerance=1e-8,
         mixing=0.45,
         solver="dense",
@@ -63,16 +63,24 @@ def scf_total_energy_forces(
     electronic local-pseudopotential forces and center-center repulsion for a
     `DFTSystem`. The finite-difference force is
     ``-[E(R + δ) - E(R - δ)] / 2δ`` after re-running SCF for each displacement.
+
+    Raises:
+        RuntimeError: The reference or any displaced SCF failed to converge
+            or returned nonfinite data.
     """
 
-    if displacement <= 0.0:
+    if not np.isfinite(displacement) or displacement <= 0.0:
         msg = "displacement must be positive"
         raise ValueError(msg)
     config = _default_force_check_config() if config is None else config
     base = run_scf(system, config=config, xc_functional=xc_functional)
+    _require_derivative_state(base, "force reference")
     if base.forces is None:
         msg = "SCF result did not include center forces"
         raise ValueError(msg)
+    analytic = np.array(base.forces, dtype=np.float64)
+    if not np.isfinite(analytic).all():
+        raise RuntimeError("force reference contains nonfinite forces")
 
     centers = np.array(system.centers, dtype=np.float64)
     finite_difference = np.zeros_like(centers)
@@ -93,6 +101,8 @@ def scf_total_energy_forces(
                 initial_orbitals=initial_orbitals,
                 xc_functional=xc_functional,
             )
+            label = f"force center {center_index} axis {axis}"
+            _require_derivative_state(plus, f"{label} (+)")
             minus = run_scf(
                 system.with_centers(minus_centers),
                 config=config,
@@ -100,6 +110,7 @@ def scf_total_energy_forces(
                 initial_orbitals=initial_orbitals,
                 xc_functional=xc_functional,
             )
+            _require_derivative_state(minus, f"{label} (-)")
             force = -(plus.total_energy - minus.total_energy) / (2.0 * displacement)
             finite_difference[center_index, axis] = force
             samples.append(
@@ -108,11 +119,12 @@ def scf_total_energy_forces(
                     "axis": axis,
                     "energy_plus": plus.total_energy,
                     "energy_minus": minus.total_energy,
+                    "residual_plus": plus.residual,
+                    "residual_minus": minus.residual,
                     "force": float(force),
                 }
             )
 
-    analytic = np.array(base.forces, dtype=np.float64)
     delta = analytic - finite_difference
     max_abs_error = float(np.max(np.abs(delta)))
     rms_abs_error = float(np.sqrt(np.mean(delta * delta)))

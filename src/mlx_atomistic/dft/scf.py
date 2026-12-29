@@ -205,6 +205,16 @@ class SCFResult:
         }
 
 
+def _require_derivative_state(state: SCFResult, label: str) -> None:
+    """Reject a failed SCF before using its energy or density for a derivative."""
+    if not state.converged or not np.isfinite([state.total_energy, state.residual]).all():
+        raise RuntimeError(
+            f"{label} needs a converged finite SCF state "
+            f"(status={state.status}, iterations={state.iterations}, "
+            f"residual={state.residual:.6g}, energy={state.total_energy:.10g})"
+        )
+
+
 def _orbital_count(electron_count: float, n_orbitals: int | None) -> int:
     if electron_count <= 0.0:
         msg = "electron_count must be positive"

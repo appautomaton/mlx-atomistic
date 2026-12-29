@@ -1375,8 +1375,8 @@ def test_constrained_rigid_bond_tremd_and_hremd_preserve_distances_velocities_an
         constraints=constraints,
         seed=5,
     )
-    # 4 atoms -> 3*4 - 2 constraints - 3 COM = 7 DOF per replica.
-    assert observed_initial_dofs == [7, 7]
+    # Translation is free. Only the two distance constraints remove modes.
+    assert observed_initial_dofs == [10, 10]
     for state in zero_step.replica_states:
         err = float(np.asarray(constraints.max_error(state.positions, cell)))
         vel_res = _max_velocity_constraint_residual(
@@ -1408,7 +1408,7 @@ def test_constrained_rigid_bond_tremd_and_hremd_preserve_distances_velocities_an
                 remd_mod.instantaneous_temperature(
                     res.final_state.velocities,
                     res.final_state.masses,
-                    dof=7,
+                    dof=10,
                     kinetic_energy_scale=kwargs["config"].kinetic_energy_scale,
                     boltzmann_constant=kwargs["config"].boltzmann_constant,
                 )

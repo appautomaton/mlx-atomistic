@@ -79,8 +79,19 @@ important physical contribution.
 the local electron-ion force, the center-center force, and the fixed-orbital
 nonlocal finite-difference correction when nonlocal projectors are active.
 
-`scf_total_energy_forces(...)` reruns SCF after displacing each center and
-compares:
+The small-grid diagnostics `scf_total_energy_forces(...)` and
+`finite_difference_stress(...)` require converged, finite SCF results.
+Each solve defaults to at most 64 iterations. A failed reference or
+displacement raises `RuntimeError` identifying the calculation. Successful
+samples include the two SCF residuals. Tighten the SCF tolerances and
+check the displacement before interpreting a small difference.
+
+`FermiDiracOccupations.resolve` checks the electron count in FP64 before
+returning the FP32 occupations. Exhausting the bisection budget raises
+`RuntimeError`.
+
+`scf_total_energy_forces(...)` compares the analytic force against the
+change in total energy after displacing each center.
 
 ```text
 F_A ≈ -[E(R_A + δ) - E(R_A - δ)] / 2δ

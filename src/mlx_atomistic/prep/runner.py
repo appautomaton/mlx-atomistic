@@ -20,6 +20,7 @@ import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
+from mlx_atomistic._md_thermodynamics import _thermal_dof
 from mlx_atomistic._session.npz import write_archive
 from mlx_atomistic._session.retention import estimate_export_bytes, planned_sample_count
 from mlx_atomistic.artifacts import (
@@ -66,6 +67,7 @@ from mlx_atomistic.md import (
     _prng_key_from_words,
     _prng_key_to_words,
     _reject_unbudgeted_sample_reporters,
+    _require_barostat_constraint_coverage,
     _require_finite_boundary,
     _resolve_pressure_diagnostics,
     _simulate_npt,
@@ -507,29 +509,11 @@ def initialize_velocities(
 ) -> np.ndarray:
     """Create deterministic Maxwell-like velocities if none are stored."""
 
-    velocities = np.asarray(prepared.velocities, dtype=np.float32).copy()
-    if not np.allclose(velocities, 0.0) or temperature <= 0.0:
-        return velocities
-
-    rng = np.random.default_rng(seed)
-    dynamic_mask = np.ones((prepared.atom_count,), dtype=bool)
-    variance = (
-        boltzmann_constant
-        * temperature
-        / (kinetic_energy_scale * np.maximum(masses[dynamic_mask], 1e-6))
+    return _initialize_system_velocities(
+        prepared, masses, temperature=temperature, seed=seed,
+        kinetic_energy_scale=kinetic_energy_scale, boltzmann_constant=boltzmann_constant,
+        remove_com=True,
     )
-    random_velocities = rng.normal(
-        0.0,
-        1.0,
-        size=(int(np.count_nonzero(dynamic_mask)), 3),
-    )
-    velocities[dynamic_mask] = random_velocities * np.sqrt(variance)[:, None]
-    total_mass = float(np.sum(masses[dynamic_mask]))
-    com_velocity = (
-        np.sum(velocities[dynamic_mask] * masses[dynamic_mask, None], axis=0) / total_mass
-    )
-    velocities[dynamic_mask] -= com_velocity
-    return velocities.astype(np.float32)
 
 
 def _initialize_system_velocities(
@@ -538,6 +522,7 @@ def _initialize_system_velocities(
     *,
     temperature: float,
     seed: int | None,
+    remove_com: bool = False,
     kinetic_energy_scale: float = 1.0,
     boltzmann_constant: float = 1.0,
 ) -> np.ndarray:
@@ -558,6 +543,8 @@ def _initialize_system_velocities(
         size=(int(np.count_nonzero(dynamic_mask)), 3),
     )
     velocities[dynamic_mask] = random_velocities * np.sqrt(variance)[:, None]
+    if not remove_com or len(masses) == 1:
+        return velocities
     total_mass = float(np.sum(masses[dynamic_mask]))
     com_velocity = (
         np.sum(velocities[dynamic_mask] * masses[dynamic_mask, None], axis=0) / total_mass
@@ -593,13 +580,6 @@ def _npt_sampled_frame_count(
     return int(recorded)
 
 
-def _temperature_degrees_of_freedom(atom_count: int, constraint_count: int) -> int:
-    dof = 3 * int(atom_count) - int(constraint_count)
-    if atom_count > 1:
-        dof -= 3
-    return max(1, dof)
-
-
 def _project_and_rescale_velocities(
     velocities: np.ndarray,
     *,
@@ -611,6 +591,7 @@ def _project_and_rescale_velocities(
     kinetic_energy_scale: float,
     boltzmann_constant: float,
     rescale: bool = True,
+    remove_com: bool = False,
 ) -> np.ndarray:
     if constraints is not None:
         velocities = np.asarray(
@@ -620,12 +601,16 @@ def _project_and_rescale_velocities(
     if temperature <= 0.0 or not rescale:
         return velocities.astype(np.float32)
     constraint_count = 0 if constraints is None else int(constraints.pairs.shape[0])
-    dof = _temperature_degrees_of_freedom(len(masses), constraint_count)
-    current_ke = kinetic_energy_scale * 0.5 * float(np.sum(masses[:, None] * velocities**2))
+    dof = _thermal_dof(len(masses), constraint_count, remove_com=remove_com)
+    thermal = velocities
+    if remove_com and len(masses) > 1:
+        thermal = velocities - np.average(velocities.astype(np.float64), axis=0, weights=masses)
+    current_ke = kinetic_energy_scale * 0.5 * float(np.sum(masses[:, None] * thermal**2))
     target_ke = 0.5 * dof * boltzmann_constant * temperature
     if current_ke <= 0.0 or target_ke <= 0.0:
         return velocities.astype(np.float32)
-    velocities = velocities * np.sqrt(target_ke / current_ke)
+    scale = np.sqrt(target_ke / current_ke)
+    velocities = velocities + (scale - 1.0) * thermal if remove_com else velocities * scale
     return velocities.astype(np.float32)
 
 
@@ -1738,6 +1723,10 @@ def run_mlx(
             "direct NPT requires zero preparation steps. Use run_staged_protocol or --staged "
             "for minimization or equilibration"
         )
+    if use_npt:
+        _require_barostat_constraint_coverage(
+            prepared_system.constraints, prepared_system.molecule_ids
+        )
     selected_barostat_mode = str(protocol_report.metadata["barostat_mode"])
     if (
         barostat_mode is not None
@@ -2001,6 +1990,7 @@ def run_mlx(
             _initialize_system_velocities(
                 system,
                 masses,
+                remove_com=cmm_interval is not None,
                 temperature=temperature,
                 seed=seed,
                 kinetic_energy_scale=kinetic_energy_scale,
@@ -2011,6 +2001,7 @@ def run_mlx(
         )
         velocities = _project_and_rescale_velocities(
             velocities,
+            remove_com=cmm_interval is not None,
             positions=run_positions,
             masses=masses,
             constraints=constraints,
@@ -2588,6 +2579,10 @@ def simulation_from_prepared(
             prepared_system,
             require_production=require_production,
         )
+    if use_npt:
+        _require_barostat_constraint_coverage(
+            prepared_system.constraints, prepared_system.molecule_ids
+        )
     system, force_terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
@@ -2604,10 +2599,12 @@ def simulation_from_prepared(
     unit_system = artifact.unit_system
     ke_scale = 1.0 if unit_system is None else unit_system.kinetic_energy_scale
     kb = 1.0 if unit_system is None else unit_system.boltzmann_constant
+    cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     velocities = (
         _initialize_system_velocities(
             system,
             masses,
+            remove_com=cmm_interval is not None,
             temperature=temperature,
             seed=seed,
             kinetic_energy_scale=ke_scale,
@@ -2618,6 +2615,7 @@ def simulation_from_prepared(
     )
     velocities = _project_and_rescale_velocities(
         velocities,
+        remove_com=cmm_interval is not None,
         positions=np.asarray(system.positions, dtype=np.float32),
         masses=masses,
         constraints=constraints,
@@ -2648,7 +2646,6 @@ def simulation_from_prepared(
         if use_npt
         else None
     )
-    cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     return Simulation(
         system.positions,
         velocities,

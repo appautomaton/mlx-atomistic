@@ -13,11 +13,16 @@ import numpy as np
 
 from mlx_atomistic import _admission
 from mlx_atomistic._md_thermodynamics import (
+    _remove_center_of_mass_velocity,
     _temperature_degrees_of_freedom,
     instantaneous_temperature,
     kinetic_energy,
 )
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import (
+    DistanceConstraints,
+    _ConstraintMonitor,
+    _require_valid_distances,
+)
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import (
     ForceTerm,
@@ -598,7 +603,13 @@ def _simulate_steered_nvt(
     elif constraints is not None and not reuse_boundary:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    monitor = _ConstraintMonitor(constraints, cell)
+    if not reuse_boundary or resumed_boundary:
+        _require_valid_distances(
+            constraints, positions, cell, label="initial steering state", error=constraint_error
+        )
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     if neighbor_manager is None:
         neighbor_list = None
@@ -801,6 +812,7 @@ def _simulate_steered_nvt(
             state.velocities,
             masses,
             dof=temperature_dof,
+            remove_com=remove_com,
             kinetic_energy_scale=config.kinetic_energy_scale,
             boltzmann_constant=config.boltzmann_constant,
         )
@@ -931,6 +943,8 @@ def _simulate_steered_nvt(
                 masses,
                 cell,
             )
+        if remove_com and current_step % config.center_of_mass_motion_interval == 0:
+            next_velocities = _remove_center_of_mass_velocity(next_velocities, masses)
         state = SimulationState(
             positions=next_positions,
             velocities=next_velocities,
@@ -957,10 +971,12 @@ def _simulate_steered_nvt(
             if (sample_step or diagnostic_step)
             else None
         )
+        monitor.observe(next_positions, constraint_error)
         eval_step = current_step % config.evaluation_interval == 0 or local_step == config.steps
         if sample_step:
             if keep_samples or reporters_tuple or is_final_local:
-                mx.eval(state.positions, state.velocities, frame.positions)
+                mx.eval(state.positions, state.velocities, frame.positions, *monitor.values())
+                monitor.check(current_step)
             if keep_samples:
                 assert target_arr is not None
                 sampled_positions.append(frame.positions)
@@ -996,6 +1012,7 @@ def _simulate_steered_nvt(
                 state.velocities,
                 masses,
                 dof=temperature_dof,
+                remove_com=remove_com,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
             )
@@ -1055,7 +1072,9 @@ def _simulate_steered_nvt(
                 potential_energy,
                 cv,
                 key,
+                *monitor.values(),
             )
+            monitor.check(current_step)
 
     if segment_carry is not None:
         accumulated_work_mx = mx.array(accumulated_work_f64, dtype=positions.dtype)

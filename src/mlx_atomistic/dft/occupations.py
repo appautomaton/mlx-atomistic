@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from numbers import Integral, Real
 from typing import Literal
 
 import mlx.core as mx
@@ -81,33 +82,46 @@ class FermiDiracOccupations:
     max_iterations: int = 100
 
     def __post_init__(self) -> None:
-        if self.electron_count <= 0.0:
-            msg = "electron_count must be positive"
-            raise ValueError(msg)
-        if self.temperature <= 0.0:
-            msg = "temperature must be positive"
-            raise ValueError(msg)
+        for name in ("electron_count", "temperature", "tolerance"):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, Real)
+                or isinstance(value, bool)
+                or not np.isfinite(value)
+                or value <= 0.0
+            ):
+                raise ValueError(f"{name} must be finite and positive")
+        if (
+            not isinstance(self.max_iterations, Integral)
+            or isinstance(self.max_iterations, bool)
+            or self.max_iterations <= 0
+        ):
+            raise ValueError("max_iterations must be a positive integer")
         if self.spin_mode not in {"unpolarized", "polarized"}:
             msg = "spin_mode must be 'unpolarized' or 'polarized'"
             raise ValueError(msg)
 
     def resolve(self, eigenvalues: Sequence[float] | mx.array) -> OccupationResult:
-        """Return Fermi-Dirac occupations for sorted or unsorted eigenvalues."""
+        """Return occupations after verifying the FP64 electron-count residual.
+
+        Raises:
+            RuntimeError: Bisection exhausted its iteration budget.
+        """
 
         values = np.asarray(eigenvalues, dtype=np.float64).reshape(-1)
         if values.size == 0:
             msg = "eigenvalues cannot be empty"
             raise ValueError(msg)
+        if not np.isfinite(values).all():
+            raise ValueError("eigenvalues must be finite")
         degeneracy = 2.0 if self.spin_mode == "unpolarized" else 1.0
         if self.electron_count > degeneracy * values.size + 1e-12:
             msg = "not enough orbitals for requested electron count"
             raise ValueError(msg)
         low = float(np.min(values) - 100.0 * self.temperature - 10.0)
         high = float(np.max(values) + 100.0 * self.temperature + 10.0)
-        mu = 0.5 * (low + high)
-        occupations = np.zeros_like(values)
         for _ in range(self.max_iterations):
-            mu = 0.5 * (low + high)
+            mu = 0.5 * low + 0.5 * high
             x = np.clip((values - mu) / self.temperature, -80.0, 80.0)
             occupations = degeneracy / (np.exp(x) + 1.0)
             count = float(np.sum(occupations))
@@ -117,9 +131,15 @@ class FermiDiracOccupations:
                 high = mu
             else:
                 low = mu
+        else:
+            raise RuntimeError(
+                f"Fermi-Dirac electron count did not converge in {self.max_iterations} "
+                f"iterations (requested={self.electron_count}, actual={count}, "
+                f"residual={abs(count - self.electron_count):.6g})"
+            )
         return OccupationResult(
             occupations=mx.array(occupations.astype(np.float32)),
-            electron_count=float(np.sum(occupations)),
+            electron_count=count,
             chemical_potential=mu,
             temperature=self.temperature,
             spin_mode=self.spin_mode,

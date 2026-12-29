@@ -144,10 +144,10 @@ class DistanceConstraints:
         if distances.shape != (pairs.shape[0],):
             msg = "constraint distances must be scalar or have shape (n_constraints,)"
             raise ValueError(msg)
-        if np.any(distances <= 0.0):
+        if not np.isfinite(distances).all() or np.any(distances <= 0.0):
             msg = "constraint distances must be positive"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "constraint tolerance must be positive"
             raise ValueError(msg)
         if self.max_iterations <= 0:
@@ -656,10 +656,10 @@ class _ShakeClusterConstraints:
         if distances.shape != (cluster_atoms.shape[0],):
             msg = "SHAKE distances must be scalar or have shape (n_clusters,)"
             raise ValueError(msg)
-        if np.any(distances <= 0.0):
+        if not np.isfinite(distances).all() or np.any(distances <= 0.0):
             msg = "SHAKE distances must be positive"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "SHAKE tolerance must be positive"
             raise ValueError(msg)
         if self.max_iterations <= 0:
@@ -1273,7 +1273,7 @@ class SettleWaterConstraints:
         if self.hh_distance >= 2.0 * self.oh_distance:
             msg = "SETTLE H-H distance must be shorter than twice the O-H distance"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "SETTLE tolerance must be positive"
             raise ValueError(msg)
         if self.max_velocity_iterations <= 0:
@@ -2168,6 +2168,108 @@ class CompositeConstraints:
                 cell,
             )
         return constrained
+
+
+def _distance_check(
+    constraints: object,
+    positions: mx.array,
+    cell: Cell | None,
+    error: mx.array | None = None,
+) -> mx.array:
+    """Check each stored bond against its own tolerance and FP32 resolution."""
+    if isinstance(constraints, CompositeConstraints):
+        checks = [_distance_check(c, positions, cell) for c in constraints.constraints]
+        return mx.all(mx.stack(checks))
+    tolerance = getattr(constraints, "tolerance", 1e-5)
+    pairs = getattr(constraints, "_pair_constraints", constraints)
+    if not isinstance(pairs, DistanceConstraints):
+        # Third-party projectors need only expose their maximum error.
+        if error is None:
+            error = constraints.max_error(positions, cell)
+        return mx.all(mx.isfinite(error) & (error <= tolerance))
+    if not pairs.pairs.shape[0]:
+        return mx.array(True)
+
+    # Check even unsampled drifts on device. A scalar maximum cannot tell
+    # which endpoints were rounded, especially on an unwrapped trajectory.
+    left = positions[..., pairs.pairs[:, 0], :]
+    right = positions[..., pairs.pairs[:, 1], :]
+    delta = left - right
+    image = delta if cell is None else cell.minimum_image(delta)
+    length = mx.sqrt(mx.sum(image * image, axis=-1))
+    residual = mx.abs(length - pairs.distances)
+    valid = residual <= tolerance
+    if positions.dtype == mx.float32:
+        # Each rounded endpoint contributes at most one unit roundoff
+        # times its coordinate magnitude. Include a periodic translation
+        # only on bonds that actually use an image. The triangle inequality
+        # bounds the resulting change in length by the norm of this vector.
+        magnitude = mx.abs(left) + mx.abs(right)
+        if cell is not None:
+            magnitude = magnitude + mx.abs(delta - image)
+        uncertainty = (2.0 ** -24) * mx.sqrt(mx.sum(magnitude * magnitude, axis=-1))
+        # Never excuse a large distortion just because coordinates have
+        # drifted far from the origin. Require 12 bits of bond resolution
+        # before allowing for storage rounding (half the FP32 significand).
+        resolved = uncertainty <= (2.0 ** -12) * pairs.distances
+        valid = valid | (resolved & (residual <= tolerance + uncertainty))
+    return mx.all(valid)
+
+
+def _require_valid_distances(
+    constraints: object | None,
+    positions: mx.array,
+    cell: Cell | None,
+    *,
+    label: str,
+    error: mx.array | None = None,
+) -> None:
+    """Validate one synchronous boundary without reprojecting its coordinates."""
+    if constraints is None or not constraints.pairs.shape[0]:
+        return
+    if error is not None:
+        # Initialization and cell proposals already supply the maximum.
+        # Only resolve individual bonds when this scalar is inconclusive.
+        children = getattr(constraints, "constraints", (constraints,))
+        minimum = min(getattr(c, "tolerance", 0.0) for c in children)
+        measured = float(error)
+        if not np.isfinite(measured):
+            raise FloatingPointError(f"{label} has a nonfinite distance constraint error")
+        if measured <= minimum:
+            return
+    if not bool(_distance_check(constraints, positions, cell, error)):
+        if error is None:
+            error = constraints.max_error(positions, cell)
+        raise FloatingPointError(
+            f"{label} failed the distance constraint tolerance "
+            f"(maximum absolute error {float(error):.8g})"
+        )
+
+
+class _ConstraintMonitor:
+    """Carry one failure flag across lazy steps, including unsampled drifts."""
+
+    def __init__(self, constraints: object | None, cell: Cell | None):
+        self.constraints = constraints
+        self.cell = cell
+        self.pending: mx.array | None = None
+
+    def observe(self, positions: mx.array, error: mx.array | None) -> None:
+        if self.constraints is None or not self.constraints.pairs.shape[0]:
+            return
+        ok = _distance_check(self.constraints, positions, self.cell, error)
+        self.pending = ok if self.pending is None else self.pending & ok
+
+    def values(self) -> tuple[mx.array, ...]:
+        return () if self.pending is None else (self.pending,)
+
+    def check(self, step: int) -> None:
+        if self.pending is not None and not bool(self.pending):
+            raise FloatingPointError(
+                f"distance constraint tolerance failed at or before step {step}. "
+                "Check coordinates and constraint iterations or reduce the time step"
+            )
+        self.pending = None
 
 
 def _constraint_step_displacement(

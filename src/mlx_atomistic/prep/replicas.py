@@ -19,7 +19,7 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic._session.retention import planned_sample_count
 from mlx_atomistic.compatibility import normalize_compatibility_report
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _ConstraintMonitor
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.forcefields import _all_pairs_workspace_components, _listed_pair_workspace
 from mlx_atomistic.io import (
@@ -49,10 +49,10 @@ from mlx_atomistic.prep._inspect import _read_npy_header
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
     _artifact_from_prepared_system,
+    _initialize_system_velocities,
     _project_and_rescale_velocities,
     _protected_prepared_inputs,
     _validate_output_paths,
-    initialize_velocities,
 )
 from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.prep.solvated_example import (
@@ -764,13 +764,16 @@ def _simulate_batched_nvt(
         cell=cell,
         replicas=replicas,
     )
+    monitor = _ConstraintMonitor(constraints, cell)
     constraint_error = _zero_constraint_error_batch(positions)
     if constraints is not None:
         positions, constraint_error = project_positions(positions)
+        monitor.observe(positions, constraint_error)
+        monitor.check(0)
         velocities = project_velocities(positions, velocities)
     potential_energy, forces = force_evaluator(positions)
 
-    temperature_dof = _temperature_degrees_of_freedom(positions[0], constraints)
+    temperature_dof = _temperature_degrees_of_freedom(positions[0], constraints, remove_com=False)
     kinetic_energy_scale = unit_system.kinetic_energy_scale
     force_to_acceleration_scale = unit_system.force_to_acceleration_scale
     boltzmann_constant = unit_system.boltzmann_constant
@@ -926,6 +929,7 @@ def _simulate_batched_nvt(
                 else stepper(state.positions, state.velocities, state.forces, key)
             )
             first_step = None
+            monitor.observe(next_positions, constraint_error)
 
             state = SimulationState(
                 positions=next_positions,
@@ -983,7 +987,9 @@ def _simulate_batched_nvt(
                     running_max_constraint_error,
                     key,
                     *pending_eval,
+                    *monitor.values(),
                 )
+                monitor.check(step)
                 pending_eval.clear()
 
     if pending_eval:
@@ -1340,7 +1346,7 @@ def _initial_replica_velocities(
 ) -> np.ndarray:
     velocities = []
     for replica in range(replicas):
-        replica_velocities = initialize_velocities(
+        replica_velocities = _initialize_system_velocities(
             prepared,
             masses,
             temperature=temperature,

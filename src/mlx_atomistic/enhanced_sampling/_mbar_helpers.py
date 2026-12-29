@@ -398,21 +398,22 @@ def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.nda
     return u, counts
 
 
-def _mbar_objective_grad_hessian(
+def _mbar_objective_and_gradient(
     f_free: np.ndarray,
     u_kn: np.ndarray,
     n_k: np.ndarray,
     *,
     col_ref: np.ndarray | None = None,
     work: np.ndarray | None = None,
-) -> tuple[float, np.ndarray, np.ndarray]:
-    """Return the MBAR dual objective, gradient, and Hessian on free states.
+) -> tuple[float, np.ndarray]:
+    """Return the MBAR dual objective and gradient on free states in ``O(K N)`` work.
 
     Assumes all states in ``n_k`` have positive sample counts and fixes the
     gauge ``f[0] = 0.0``. When ``col_ref`` is supplied, per-column offsets are
     cancelled before adding ``log(N_k) + f_k`` so large absolute potentials
     retain full float64 precision without copying ``u_kn``. When ``work`` is
-    supplied, all ``(K, N)`` intermediates run in place inside ``work``.
+    supplied, all ``(K, N)`` intermediates run in place inside ``work``, which
+    holds ``q_{k, n} = N_k W_{n, k}`` on return.
     """
 
     k_states, n_total = u_kn.shape
@@ -443,8 +444,27 @@ def _mbar_objective_grad_hessian(
     buf /= col_sum[None, :]
     row_sums = np.sum(buf, axis=1)
     grad_full = row_sums * inv_n - counts_f * inv_n
-    hess_full = (np.diag(row_sums) - buf @ buf.T) * inv_n
-    return objective, grad_full[1:], hess_full[1:, 1:]
+    return objective, grad_full[1:]
+
+
+def _mbar_objective_grad_hessian(
+    f_free: np.ndarray,
+    u_kn: np.ndarray,
+    n_k: np.ndarray,
+    *,
+    col_ref: np.ndarray | None = None,
+    work: np.ndarray | None = None,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Return the MBAR dual objective, gradient, and Hessian on free states.
+
+    The Hessian adds a ``K x K`` product over all samples, ``O(K^2 N)`` work. Only a
+    Newton step needs it. The arguments are those of ``_mbar_objective_and_gradient``.
+    """
+
+    buf = np.empty(u_kn.shape, dtype=np.float64) if work is None else work
+    objective, grad = _mbar_objective_and_gradient(f_free, u_kn, n_k, col_ref=col_ref, work=buf)
+    hess_full = (np.diag(np.sum(buf, axis=1)) - buf @ buf.T) * (1.0 / float(u_kn.shape[1]))
+    return objective, grad, hess_full[1:, 1:]
 
 
 def _woodbury_null_tol(n_sampled: int, *, eig_tol: float = _EIG_TOL) -> float:
@@ -1035,7 +1055,7 @@ def _solve_mbar_sampled(
     work = np.empty((k_s, int(u_s.shape[1])), dtype=np.float64)
     total_iters = 0
     f_free = np.zeros(k_s - 1, dtype=np.float64)
-    obj, grad, _ = _mbar_objective_grad_hessian(f_free, u_s, n_s, col_ref=col_ref, work=work)
+    obj, grad = _mbar_objective_and_gradient(f_free, u_s, n_s, col_ref=col_ref, work=work)
     max_grad = float(np.max(np.abs(grad)))
 
     # Stage 1: damped self-consistent warm start reusing work in place.
@@ -1060,14 +1080,14 @@ def _solve_mbar_sampled(
         f_sc = -(row_max + np.log(np.sum(work, axis=1)))
         f_sc -= f_sc[0]
         sc_free = f_sc[1:]
-        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+        cand_obj, cand_grad = _mbar_objective_and_gradient(
             sc_free, u_s, n_s, col_ref=col_ref, work=work
         )
         if np.isfinite(cand_obj) and cand_obj <= obj:
             f_free, obj, grad = sc_free, cand_obj, cand_grad
         else:
             half_free = 0.5 * (f_free + sc_free)
-            half_obj, half_grad, _ = _mbar_objective_grad_hessian(
+            half_obj, half_grad = _mbar_objective_and_gradient(
                 half_free, u_s, n_s, col_ref=col_ref, work=work
             )
             if np.isfinite(half_obj) and half_obj <= obj:
@@ -1080,8 +1100,7 @@ def _solve_mbar_sampled(
     if max_grad >= tol and max_lbfgs_iter > 0:
 
         def _obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
-            value, g, _ = _mbar_objective_grad_hessian(x, u_s, n_s, col_ref=col_ref, work=work)
-            return value, g
+            return _mbar_objective_and_gradient(x, u_s, n_s, col_ref=col_ref, work=work)
 
         opt = minimize(
             _obj_and_grad,
@@ -1095,7 +1114,7 @@ def _solve_mbar_sampled(
             },
         )
         total_iters += int(opt.nit)
-        cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+        cand_obj, cand_grad = _mbar_objective_and_gradient(
             opt.x, u_s, n_s, col_ref=col_ref, work=work
         )
         if np.isfinite(cand_obj) and (
@@ -1120,7 +1139,7 @@ def _solve_mbar_sampled(
         accepted = False
         while step >= 1e-10:
             cand_free = f_free + step * direction
-            cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(
+            cand_obj, cand_grad = _mbar_objective_and_gradient(
                 cand_free, u_s, n_s, col_ref=col_ref, work=work
             )
             cand_max_grad = float(np.max(np.abs(cand_grad)))

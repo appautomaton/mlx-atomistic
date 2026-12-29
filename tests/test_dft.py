@@ -629,7 +629,7 @@ def test_scf_total_energy_force_check_works_for_gth_ion_system():
 
     check = scf_total_energy_forces(
         system,
-        config=SCFConfig(max_iterations=2, solver="dense", seed=9),
+        config=SCFConfig(max_iterations=64, solver="dense", seed=9),
         xc_functional=DiracExchange(),
         displacement=1e-3,
     )
@@ -745,7 +745,7 @@ def test_scf_total_energy_force_check_is_json_safe_for_symmetric_one_center():
     )
     check = scf_total_energy_forces(
         system,
-        config=SCFConfig(max_iterations=2, solver="dense", seed=7),
+        config=SCFConfig(max_iterations=64, solver="dense", seed=7),
         xc_functional=DiracExchange(),
         displacement=1e-3,
     )
