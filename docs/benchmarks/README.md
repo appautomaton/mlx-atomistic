@@ -25,7 +25,7 @@ to a different check.
 | `cpu --domain qc` | Run only QC checks. Use `cpu --list` for the other domains. |
 | `sampling` | Run separate CPU controls for mixed and trapped samples. |
 | `metal --argv` | Preview pytest arguments without a device probe. |
-| `metal` | Run the GPU checks. Run this mode alone on a Metal host. |
+| `metal` | Check MD, DFT, model forces, QC and replica exchange. Run this mode alone on a Metal host. |
 
 The runner uses the installed pytest in one process, limits CPU math libraries
 to one thread, disables TF32 and ignores `PYTEST_ADDOPTS`. A missing GPU,

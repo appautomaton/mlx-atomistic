@@ -31,6 +31,7 @@ CHECKS = {
         "mlip": (
             "tests/test_mlip_graph.py::test_reused_list_never_misses_an_edge_during_motion",
             "tests/test_mlip_graph.py::test_forces_and_strain_match_finite_differences",
+            "tests/test_wave_e_gpu_residency.py::test_mlip_graph_and_pet_avoid_host_follow_on_cache_hit",
             "tests/test_tensornet2.py::test_energy_and_forces_trace_without_host_reads",
         ),
         "qc": (
@@ -55,9 +56,16 @@ CHECKS = {
             "test_compact_batched_fft_executes_real_metal_op_and_restores_runtime",
             "tests/test_dft_runtime_metal.py::test_compact_gth_hpsi_cache_executes_on_real_metal",
         ),
+        "mlip": (
+            "tests/test_mlip_train.py::"
+            "test_metal_gpu_parity_for_inference_forces_training_and_tiny_distances",
+        ),
         "qc": (
             "tests/test_qc_cphf_exchange.py::test_metal_candidate_and_cpu_match_for_identical_rhs",
             "tests/test_qc_three_center_packing.py::test_metal_and_fallback_use_the_same_density",
+        ),
+        "sampling": (
+            "tests/test_replica_exchange.py::test_periodic_constrained_tremd_metal_matches_cpu",
         ),
     },
     "sampling": {

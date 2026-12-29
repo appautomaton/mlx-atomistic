@@ -32,7 +32,7 @@ def test_preview_selects_domain_without_probing_metal(monkeypatch, capsys):
     assert any("ragged_lanes_with_one_fft_pair" in a for a in args)
 
 
-@pytest.mark.parametrize("argv", [["metal", "--domain", "mlip"], ["unknown"], ["--run-gpu"]])
+@pytest.mark.parametrize("argv", [["metal", "--domain", "runtime"], ["unknown"], ["--run-gpu"]])
 def test_invalid_selection_cannot_fall_back_to_daily_suite(argv):
     with pytest.raises(SystemExit) as err:
         checks.main(argv)
