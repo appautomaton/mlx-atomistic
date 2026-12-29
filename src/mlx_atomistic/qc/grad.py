@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import mlx.core as mx
@@ -118,6 +119,9 @@ _DEFAULT_GRAD_UHF_CONFIG = UHFConfig(
     grad_tol=1e-10,
 )
 _FROZEN_ACTIVE_GAP_TOL = 1e-12
+# Refine a Metal CPHF candidate only below this share of the right-hand side. The Metal
+# solve targets 1e-5, so a larger float64 residual marks a biased or stalled candidate.
+_CPHF_REFINE_RESIDUAL = 1e-3
 _EIGH_GAP_TOL = 1e-14
 _SEMICANON_OFFDIAG_TOL = 1e-12
 _FROZEN_COUPLE_TOL = 1e-8
@@ -2004,6 +2008,10 @@ def _ri_uhf_jk_response(
         return local_op.apply_spin_pair(matrix_a, matrix_b)
 
 
+class _CPHFCurvatureError(ValueError):
+    """Report nonpositive or nonfinite curvature in the closed-shell CPU response solve."""
+
+
 def _solve_cphf_zvector(
     b_scf: np.ndarray,
     c_occ: np.ndarray,
@@ -2016,8 +2024,13 @@ def _solve_cphf_zvector(
     max_iter: int,
     backend: GradBackend = "cpu",
     metal_op: ClosedShellCPHFMetalOperator | None = None,
+    start: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, bool, int, float]:
-    """Solve ``H_CPHF Z = -L`` via Jacobi-preconditioned conjugate gradient."""
+    """Solve ``H_CPHF Z = -L`` via Jacobi-preconditioned conjugate gradient.
+
+    ``start`` holds a finite iterate and its true float64 residual. The solve then opens
+    with a fresh search direction instead of the Jacobi guess.
+    """
 
     backend_req = validate_grad_backend(backend)
     resolved = (
@@ -2048,13 +2061,11 @@ def _solve_cphf_zvector(
     def _certify_metal_solution(
         x_cand: np.ndarray,
         iters_used: int,
+        *,
+        refine: bool = True,
     ) -> tuple[np.ndarray, bool, int, float]:
-        if np.all(np.isfinite(x_cand)):
-            r_cpu = rhs - matvec_cpu(x_cand)
-            res_cpu = float(np.max(np.abs(r_cpu)))
-            if np.isfinite(res_cpu) and res_cpu <= cert_tol:
-                return x_cand, True, iters_used, res_cpu
-        return _solve_cphf_zvector(
+        solve_cpu = partial(
+            _solve_cphf_zvector,
             b_scf,
             c_occ,
             c_vir,
@@ -2064,8 +2075,20 @@ def _solve_cphf_zvector(
             tol=cert_tol,
             max_iter=max_iter,
             backend="cpu",
-            metal_op=None,
         )
+        if np.all(np.isfinite(x_cand)):
+            r_cpu = rhs - matvec_cpu(x_cand)
+            res_cpu = float(np.max(np.abs(r_cpu)))
+            if np.isfinite(res_cpu) and res_cpu <= cert_tol:
+                return x_cand, True, iters_used, res_cpu
+            if refine and res_cpu <= _CPHF_REFINE_RESIDUAL * rhs_norm:
+                # A float32 candidate rarely certifies, but it is a good float64 start.
+                # Bad curvature or no convergence falls through to the cold solve.
+                with suppress(_CPHFCurvatureError):
+                    refined = solve_cpu(start=(x_cand, r_cpu))
+                    if refined[1]:
+                        return refined
+        return solve_cpu()
 
     with ExitStack() as stack:
         active_op = metal_op
@@ -2086,6 +2109,8 @@ def _solve_cphf_zvector(
             rhs_vec = rhs.ravel()
             inv_vec = inv_diag.ravel()
             gmres_iters = [0]
+            # Nonpositive curvature brought us here, so only a cold solve may replace this one.
+            solve_after_gmres = partial(_certify_metal_solution, refine=False)
 
             def mv_flat(vec: np.ndarray) -> np.ndarray:
                 gmres_iters[0] += 1
@@ -2115,17 +2140,20 @@ def _solve_cphf_zvector(
             )
             if not np.all(np.isfinite(sol)):
                 if resolved == "metal":
-                    return _certify_metal_solution(sol.reshape(n_v, n_o), gmres_iters[0])
+                    return solve_after_gmres(sol.reshape(n_v, n_o), gmres_iters[0])
                 msg = "CPHF linear solver diverged to non-finite values"
                 raise ValueError(msg)
             x_sol = sol.reshape(n_v, n_o)
             if resolved == "metal":
-                return _certify_metal_solution(x_sol, gmres_iters[0])
+                return solve_after_gmres(x_sol, gmres_iters[0])
             res_g = float(np.max(np.abs(rhs - matvec(x_sol))))
             return x_sol, res_g <= cert_tol, gmres_iters[0], res_g
 
-        x = inv_diag * rhs
-        r = rhs - matvec(x)
+        if start is None:
+            x = inv_diag * rhs
+            r = rhs - matvec(x)
+        else:
+            x, r = start
         res_max = float(np.max(np.abs(r)))
         if res_max <= inner_tol:
             if resolved == "metal":
@@ -2154,7 +2182,7 @@ def _solve_cphf_zvector(
                 if resolved == "metal":
                     return _certify_metal_solution(x, iters)
                 msg = f"CPHF orbital Hessian is not positive definite (p^T H p = {p_ap:.3e})"
-                raise ValueError(msg)
+                raise _CPHFCurvatureError(msg)
             alpha = rz_old / p_ap
             x = x + alpha * p
             r = r - alpha * ap
