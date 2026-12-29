@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic.qc import grad
+from tests.helpers.metal import metal_device
 
 
 @pytest.mark.parametrize("width", [1, 3, 11])
@@ -113,3 +114,39 @@ def test_suspect_curvature_is_rechecked_with_dense_exchange(monkeypatch):
     result = grad._solve_cphf_zvector(b, c, v, eo, ev, -rhs, tol=1e-11, max_iter=40)
     assert calls > 1 and result[1] and result[3] <= 1e-11
     np.testing.assert_allclose(result[0], expected[0], rtol=0, atol=1e-12)
+
+
+@pytest.mark.gpu
+def test_metal_candidate_and_cpu_match_for_identical_rhs(monkeypatch):
+    b, c, v, eo, ev, rhs = _problem(4)
+    problem = b, c, v, eo, ev, -rhs
+    kwargs = dict(tol=1e-11, max_iter=80)
+    cpu, ok, _, _ = grad._solve_cphf_zvector(*problem, **kwargs, backend="cpu")
+    assert ok
+    actions = []
+    original = grad._ri_jk_response
+
+    def track(*args, **options):
+        actions.append("projected" if options.get("exchange_factors") else "full")
+        return original(*args, **options)
+
+    with metal_device(monkeypatch), grad.ClosedShellCPHFMetalOperator(b) as op:
+        metal = op.response
+
+        def candidate(matrix):
+            actions.append("metal")
+            return metal(matrix)
+
+        monkeypatch.setattr(op, "response", candidate)
+        monkeypatch.setattr(grad, "_ri_jk_response", track)
+        z, ok, _, residual = grad._solve_cphf_zvector(
+            *problem, **kwargs, backend="metal", metal_op=op,
+        )
+    assert ok and actions[0] == "metal" and actions[-1] == "full"
+    assert actions.index("full") < actions.index("projected")
+    half = v @ z @ c.T
+    g = original(b, half + half.T, backend="cpu")
+    actual = np.max(np.abs((ev[:, None] - eo) * z + 2 * (v.T @ g @ c) - rhs))
+    assert actual <= kwargs["tol"] * max(1, np.max(np.abs(rhs)))
+    assert residual == pytest.approx(actual, abs=1e-14)
+    np.testing.assert_allclose(z, cpu, rtol=0, atol=2e-10)
