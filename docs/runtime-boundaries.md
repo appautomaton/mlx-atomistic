@@ -426,8 +426,8 @@ omitted, this wrapper conservatively reserves the stated ceiling.
 The reservation survives `exec`. Workers such as pytest processes register
 separately. An idle worker keeps its grant after the client disconnects.
 Smaller nested requests cannot shrink a living process's high-water mark.
-Exit releases the reservation at the next inspection or grant decision.
-Release needs proof that the owner has exited. If the operating system denies
+The next inspection or grant decision removes an ordinary reservation
+only after confirming the owner's exit. If the operating system denies
 that query, for example because another account now uses the same process ID,
 the record stays. Inspection and new reservations then fail with a permission
 error until that process ends.
@@ -439,6 +439,44 @@ the primary launcher's `scripts/worktree.py` from the old checkout and
 specify `--memory-mib`. An old copy of the launcher or unmodified Python
 code run directly cannot enforce the new protocol. Launch independent
 children through the same entry point.
+
+### Temporary scratch in an interactive process
+
+Use `temporary_compute_stage` for a synchronous calculation with a known
+end. Reserve the maximum simultaneous growth, including new outputs,
+intermediates and any overlapping workspaces. For example, a process
+that already holds a small molecule's inputs can budget its next solve
+and retain only evaluated energies.
+
+```python
+from mlx_atomistic import temporary_compute_stage
+from mlx_atomistic.qc import run_ri_adc2
+
+with temporary_compute_stage(additional_bytes=scratch_and_outputs_bytes):
+    result = run_ri_adc2(rhf, integrals, n_roots=2, backend="cpu")
+    if not result.converged:
+        raise RuntimeError("ADC(2) did not converge")
+    energies_ev = result.excitation_energies_ev.copy()
+    del result
+```
+
+Use one thread and one task. Finish independent work before entry. Do
+not suspend the stage or run another calculation concurrently. Evaluate
+lazy results, close objects that could allocate later under a previous
+grant, and synchronize custom streams before leaving. The context drains
+the default CPU and available Metal streams. It cannot discover outstanding
+work on other streams. Use ordinary process reservations when those
+conditions cannot be met.
+
+Nested stages keep the highest grant until the outermost exit, including
+on exceptions. Exit in reverse order in the original context. The process
+retains its entry grant, including the launcher forecast. The controller
+accounts for the larger of the process footprint and MLX active plus
+cached bytes. It invalidates previous scratch coverage before returning
+unused capacity. A synchronization or ownership failure prevents release.
+If MLX exceeds both the reservation and measured process usage, the
+controller records that larger commitment and raises `MemoryError`.
+An existing unscoped grant cannot be reduced by opening a new stage.
 
 ### What admission guarantees
 

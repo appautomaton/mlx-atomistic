@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
 
@@ -28,6 +29,89 @@ _GIB = 1 << 30
 # A floor for small jobs, not a claim that it covers an arbitrary workload.
 _SMALL_JOB = 128 << 20
 _local = (0, 0)
+_lock = threading.RLock()
+_generation = 0
+
+
+def _task() -> object | None:
+    """Identify a task only if asyncio is already in use."""
+    current = getattr(sys.modules.get("asyncio"), "current_task", None)
+    if current is not None:
+        try:
+            return current()
+        except RuntimeError:  # No running loop in this thread.
+            pass
+    return None
+
+
+class _Stage(AbstractContextManager[None]):
+    def __init__(self, additional: int) -> None:
+        self.additional = additional
+        self.pid: int | None = None
+
+    def __enter__(self) -> None:
+        global _stage
+        with _lock:
+            _check_owner()
+            if self.pid is not None:
+                raise RuntimeError("temporary compute stages are single-use")
+            self.parent = _stage
+            pid = os.getpid()
+            if self.parent is None:
+                usage = process_usage(pid)
+                if usage is None:
+                    raise RuntimeError("cannot identify temporary compute stage owner")
+                self.birth = usage[0]
+                self.floor = status()["grant_bytes"]
+            admit(additional_bytes=self.additional, refresh=True)
+            self.thread = threading.current_thread()
+            self.task = _task()
+            self.pid = pid
+            self.token = _current_stage.set(self)
+            _stage = self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        global _stage
+        with _lock:
+            if self is not _stage or not self.owns():
+                raise RuntimeError("only the current stage owner can exit in reverse entry order")
+            # A copied Context can contain the very same stage. Only the
+            # original context may reset this token. Validate before draining.
+            try:
+                _current_stage.reset(self.token)
+            except ValueError as exc:
+                raise RuntimeError("exit the stage in its original context") from exc
+        try:
+            if self.parent is None:
+                _retire(self)
+        finally:
+            with _lock:
+                if _stage is self:
+                    _stage = self.parent
+
+    def owns(self) -> bool:
+        return (
+            self.pid == os.getpid()
+            and self.thread is threading.current_thread()
+            and self.task is _task()
+            and _current_stage.get() is self
+        )
+
+
+_stage: _Stage | None = None
+_current_stage: ContextVar[_Stage | None] = ContextVar("temporary_compute_stage", default=None)
+
+
+def _after_fork() -> None:
+    global _lock, _stage, _local
+    _lock = threading.RLock()
+    _stage = None
+    _local = (0, 0)
+    _current_stage.set(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 class Workspace:
@@ -39,11 +123,13 @@ class Workspace:
             admit(additional_bytes=workspace_bytes)
             return
         pid = os.getpid()
-        owner, covered_bytes = scope.covered.get(self, (0, -1))
-        if owner == pid and workspace_bytes <= covered_bytes:
-            return
-        admit(additional_bytes=workspace_bytes)
-        self.cover(workspace_bytes)
+        with _lock:
+            _check_owner()
+            owner, generation, covered_bytes = scope.covered.get(self, (0, -1, -1))
+            if owner == pid and generation == _generation and workspace_bytes <= covered_bytes:
+                return
+            admit(additional_bytes=workspace_bytes)
+            self.cover(workspace_bytes)
 
     def cover(self, workspace_bytes: int) -> None:
         """Record scratch explicitly included in a successful stage forecast."""
@@ -51,9 +137,11 @@ class Workspace:
         if scope is None:
             return
         pid = os.getpid()
-        owner, covered_bytes = scope.covered.get(self, (0, -1))
-        if owner != pid or workspace_bytes > covered_bytes:
-            scope.covered[self] = (pid, workspace_bytes)
+        with _lock:
+            _check_owner()
+            owner, generation, covered_bytes = scope.covered.get(self, (0, -1, -1))
+            if owner != pid or generation != _generation or workspace_bytes > covered_bytes:
+                scope.covered[self] = (pid, _generation, workspace_bytes)
 
 
 class _Scope:
@@ -61,7 +149,7 @@ class _Scope:
 
     def __init__(self) -> None:
         self.default = Workspace()
-        self.covered: WeakKeyDictionary[Workspace, tuple[int, int]] = WeakKeyDictionary()
+        self.covered: WeakKeyDictionary[Workspace, tuple[int, int, int]] = WeakKeyDictionary()
 
 
 _workspace: ContextVar[_Scope | None] = ContextVar("compute_workspace", default=None)
@@ -236,6 +324,22 @@ def admit(
         Total bytes granted to this process. Smaller requests cannot release
         storage that a different solver in the process still owns.
     """
+    with _lock:
+        _check_owner()
+        return _admit(planned_bytes, additional_bytes, refresh, mlx_sample)
+
+
+def _check_owner() -> None:
+    if _stage is not None and not _stage.owns():
+        raise RuntimeError("temporary compute stage requires exclusive use of this process")
+
+
+def _admit(
+    planned_bytes: int,
+    additional_bytes: int,
+    refresh: bool,
+    mlx_sample: tuple[int, int] | None,
+) -> int:
     global _local
     if any(type(n) is not int or n < 0 for n in (planned_bytes, additional_bytes)):
         raise ValueError("compute admission requires nonnegative integer byte counts")
@@ -270,3 +374,72 @@ def admit(
         grant = reserve(*_allocator_bytes())
     _local = pid, grant
     return grant
+
+
+def _retire(stage: _Stage) -> None:
+    """Return only growth above the entry grant after the caller's work is complete."""
+    global _local, _generation
+    # Drain outside the admission lock. A failing drain leaves the original grant intact.
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        mx.synchronize(mx.cpu)
+        if mx.metal.is_available():
+            mx.synchronize(mx.gpu)
+        allocator = int(mx.get_active_memory()) + int(mx.get_cache_memory())
+    else:
+        allocator = 0
+    with _lock:
+        if stage is not _stage or stage.pid != os.getpid():
+            raise RuntimeError("only the owner can finish a temporary compute stage")
+        expected = _local
+
+        def finish(rows: dict[int, tuple[int, int]]) -> dict:
+            current = rows.get(stage.pid)
+            usage = process_usage(stage.pid)
+            if (
+                usage is None
+                or usage[0] != stage.birth
+                or expected[0] != stage.pid
+                or current != (stage.birth, expected[1])
+            ):
+                raise RuntimeError("cannot verify temporary compute stage reservation")
+            # Every ledger entry must be positive, even on a first admission
+            # with zero reported RSS. Other processes can see RSS but cannot
+            # see this MLX allocator, so publish any uncovered bytes first.
+            overrun = allocator > max(expected[1], usage[1])
+            keep = max(1, stage.floor, usage[1], allocator)
+            rows[stage.pid] = (stage.birth, allocator if overrun else min(expected[1], keep))
+            return {"overrun": overrun}
+
+        # Invalidate before publication, even if a signal interrupts the return.
+        _local = (0, 0)
+        _generation += 1
+        if transact(_NAME, finish)["overrun"]:
+            raise MemoryError("MLX active and cached bytes exceeded the stage reservation")
+
+
+def temporary_compute_stage(*, additional_bytes: int) -> AbstractContextManager[None]:
+    """Reserve temporary growth for one synchronous, exclusive calculation.
+
+    Enter before building temporary arrays. Finish all work, including any
+    custom streams, before leaving. Close deferred workspaces and evaluate
+    lazy outputs inside the block. Exclude concurrent work in this process.
+    The outermost stage keeps the entry grant and the final observed usage.
+    Nested stages share its lifetime. Ordinary unscoped grants never shrink.
+
+    Args:
+        additional_bytes: Estimated peak growth above the current footprint
+            in bytes, including scratch, outputs and overlapping allocations.
+
+    Returns:
+        A single-use context manager. Admission happens on entry.
+
+    Raises:
+        ValueError: If the forecast is not a positive integer.
+        MemoryError: If admission refuses growth or MLX exceeds the reservation
+            and the observed process footprint on exit.
+        RuntimeError: If ownership, accounting or synchronization fails.
+    """
+    if type(additional_bytes) is not int or additional_bytes <= 0:
+        raise ValueError("additional_bytes must be a positive integer")
+    return _Stage(additional_bytes)

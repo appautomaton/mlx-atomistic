@@ -7,6 +7,7 @@ from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mlx_atomistic._admission import temporary_compute_stage
     from mlx_atomistic.analysis import (
         KJ_MOL_ANGSTROM_E_TO_MV_CM,
         DCDTrajectoryData,
@@ -831,6 +832,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.replica_exchange",
         "temperature_exchange_probability",
     ),
+    "temporary_compute_stage": ("mlx_atomistic._admission", "temporary_compute_stage"),
     "trajectory_record_from_result": ("mlx_atomistic.io", "trajectory_record_from_result"),
     "trajectory_record_to_ase": ("mlx_atomistic.ase", "trajectory_record_to_ase"),
     "trajectory_record_to_mdanalysis": (
@@ -1214,6 +1216,7 @@ __all__ = [
     "stark_shift_from_field",
     "summarize_validation_results",
     "temperature_exchange_probability",
+    "temporary_compute_stage",
     "trajectory_record_from_result",
     "trajectory_record_to_ase",
     "trajectory_record_to_mdanalysis",
