@@ -587,6 +587,17 @@ the forecast is refused before the first step, the session remains usable.
 The batched replica runner counts shared pair data once and reserves the
 position-dependent workspace for every replica.
 
+For `mlx_interaction32`, `Simulation.run`, the direct NVE, NVT and NPT
+functions and `prep.run_mlx` estimate packed neighbor schedules before
+advancing. A cell proposal or neighbor rebuild can hold two generations
+at once. The forecast counts shared atom order and special work once per
+generation, and credits the live schedule already in the allocator sample.
+The initial estimate uses box density, the search radius and topology row
+counts. A live manager uses retained capacities and the next growth increment.
+Clustering or a large change in density can exceed this estimate. It covers
+the packed arrays only. Sorting, build temporaries and force scratch have
+separate costs. The estimate does not construct a neighbor list.
+
 This is cooperative admission of estimated peaks. It cannot enforce a
 kernel memory ceiling, prevent swap or isolate other software. Account
 for concurrent work in the same interpreter, external kernels, custom

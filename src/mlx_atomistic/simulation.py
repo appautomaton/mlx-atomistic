@@ -1004,7 +1004,8 @@ class Simulation:
         ``record_final_frame=True`` is explicitly requested.
         Process admission covers observed MLX storage, planned frame buffers
         and the known pair workspace of Lennard-Jones and nonbonded forces that
-        run without a neighbor list. Growth is checked at evaluation
+        run without a neighbor list. For Interaction32 it also forecasts
+        overlapping current and replacement schedules. Growth is checked at evaluation
         boundaries. Long runs also recheck host pressure at the first such
         boundary after a second, before advancing another block. Force terms
         and neighbor rebuilds can require more memory.
@@ -1019,8 +1020,8 @@ class Simulation:
                 when ``True``. Defaults to ``False`` so misaligned segments
                 preserve exact sample parity with an unbroken run.
             max_working_set_bytes: Optional boundary limit for MLX active and cached
-                memory, projected frame buffers and declared sample analysis
-                scratch. Checks run before stepping and
+                memory, projected frame buffers, Interaction32 schedules and
+                declared sample analysis scratch. Checks run before stepping and
                 at most every ``evaluation_interval`` steps. If usage grows past the
                 limit, the last completed step stays available. Transient allocations
                 between observations can exceed this limit.
@@ -1072,8 +1073,9 @@ class Simulation:
             _frame_stores.add(self._frames)
         other_frames = sum(s.allocated_bytes for s in _frame_stores if s is not self._frames)
         sites = self._carry.virtual_sites
+        effective_atoms = self._carry.n_atoms + (0 if sites is None else sites.n_virtual_sites)
         force_bytes = _lj_workspace_bytes(
-            self._carry.n_atoms + (0 if sites is None else sites.n_virtual_sites),
+            effective_atoms,
             self._carry.force_terms,
             neighbor_manager=self._carry.neighbor_manager,
             cell=self._carry.cell,
@@ -1097,16 +1099,22 @@ class Simulation:
             # A caller ceiling is fixed. A process grant can grow at a committed
             # boundary, for example after the first neighbor list is built.
             usage = self.memory_usage()
+            manager = self._carry.neighbor_manager
+            schedule_bytes = 0
+            if not final and manager is not None:
+                schedule_bytes = manager._schedule_growth_bytes(
+                    effective_atoms, advancing=steps > 0,
+                )
             if limit is not None:
                 self._memory.check(
                     usage,
                     step=self.step,
-                    projected_bytes=projected + (0 if final else reporter_bytes),
+                    projected_bytes=projected + (0 if final else reporter_bytes + schedule_bytes),
                     limit=limit,
                 )
             growth = 0 if final else max(0, projected - usage["frame_bytes"])
             if not final:
-                growth += force_bytes + reporter_bytes
+                growth += force_bytes + reporter_bytes + schedule_bytes
             planned = usage["total_bytes"] + growth + other_frames
             now = monotonic()
             growing = grant is None or planned > grant
@@ -1121,7 +1129,7 @@ class Simulation:
             available = grant - other_frames
             if limit is not None:
                 available = min(available, limit)
-            scratch = force_bytes + reporter_bytes
+            scratch = force_bytes + reporter_bytes + schedule_bytes
             return grant, max(0, available - usage["mlx_active_bytes"] - projected - scratch)
 
         grant, cache_limit = check_boundary()

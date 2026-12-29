@@ -18,6 +18,7 @@ from typing import Any, TextIO
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
 from mlx_atomistic._md_thermodynamics import _thermal_dof
@@ -2024,6 +2025,14 @@ def run_mlx(
             None if checkpoint is None else checkpoint.neighbor_policy.get("backend")
         ),
     )
+    if neighbor_manager is not None:
+        # The prepared path uses private integrators. Check before rebuilding
+        # a checkpoint generation or opening any output streams.
+        schedule_bytes = neighbor_manager._schedule_growth_bytes(
+            artifact.atom_count, advancing=steps + equilibration_steps + minimize_steps > 0,
+        )
+        if schedule_bytes:
+            _admission.admit(additional_bytes=schedule_bytes)
     if checkpoint is not None:
         _restore_checkpoint_neighbor_state(
             checkpoint,
