@@ -2975,6 +2975,10 @@ def _admit_direct_md(
         attempt_count=attempts,
     )
     total = int(state_bytes + force_bytes + retained + proposal_bytes + reporter_bytes)
+    if neighbor_manager is not None:
+        total += neighbor_manager._schedule_growth_bytes(
+            effective_atoms, advancing=config.steps > 0,
+        )
     _admission.admit(additional_bytes=total)
     _admission.cover_workspace(force_bytes)
     for workspace, size in workspaces.items():

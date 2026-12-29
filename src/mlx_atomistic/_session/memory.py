@@ -40,5 +40,5 @@ class SessionMemory:
                 f"Simulation at step {step}: {needed:,} bytes exceed "
                 f"max_working_set_bytes={limit:,} "
                 f"(MLX active {active:,}, cache {cache:,}, "
-                f"planned frames and sample scratch {projected_bytes:,})"
+                f"planned frames, schedules and sample scratch {projected_bytes:,})"
             )

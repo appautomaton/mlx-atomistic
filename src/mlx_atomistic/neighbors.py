@@ -28,6 +28,7 @@ from mlx_atomistic.cell_list import (
 from mlx_atomistic.core import Atoms, Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.interaction_engine import (
     _DeviceFusedHalfSchedule32,
+    _interaction32_schedule_bytes,
 )
 from mlx_atomistic.metal_kernels import (
     _TILE_PME_COLUMN_DESCRIPTOR_INDEX_MASK,
@@ -1195,6 +1196,36 @@ class NeighborListManager:
         ):
             return _INTERACTION32_TWO_LEVEL_INNER_SKIN
         return None
+
+    def _schedule_growth_bytes(self, atom_count: int, *, advancing: bool) -> int:
+        """Forecast packed storage beyond the live generation in the MLX sample."""
+        if self.backend != "mlx_interaction32":
+            return 0
+        lifecycle = self._interaction32
+        rows = len(self.interaction32_exclusion_pairs) + len(self.interaction32_one_four_pairs)
+        volume = None
+        if lifecycle.capacity is None:
+            volume = float(np.prod(np.diag(np.asarray(self.cell.matrix, dtype=np.float64))))
+        replacement = _interaction32_schedule_bytes(
+            atom_count,
+            topology_rows=rows,
+            tiles_per_group=self.interaction32_ordinary_tiles_per_group,
+            current=lifecycle.capacity,
+            inner=self._interaction32_inner_skin(atom_count) is not None,
+            search_radius=self.cutoff + self.skin,
+            volume=volume,
+        )
+        # An overflow retry materializes only the successful candidate. During
+        # integration two successive rebuilds can precede the next observation.
+        if not advancing:
+            return replacement
+        outer = lifecycle.outer_neighbor_list
+        if outer is None or outer.interaction32 is None or lifecycle.capacity is None:
+            return 2 * replacement
+        live = lifecycle.capacity.packed_bytes(
+            outer.interaction32.padded_atom_count, inner=lifecycle.inner_neighbor_list is not None,
+        )
+        return replacement + max(0, replacement - live)
 
     def needs_rebuild(self, positions) -> bool:
         """Return true when positions have moved too far from the reference frame."""
