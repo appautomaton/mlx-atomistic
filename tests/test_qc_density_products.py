@@ -23,7 +23,8 @@ def test_closed_shell_density_products(monkeypatch, drop, n_occ, width):
     # columns have a non-unit stride and the last auxiliary block can be short.
     raw = rng.normal(size=(n_aux, n_ao, n_ao))
     b = factor.apply_inv_sqrt(raw.reshape(n_aux, -1)).reshape(-1, n_ao, n_ao)
-    c = rng.normal(size=(n_ao, 2 * n_occ))[:, ::2] / np.sqrt(n_ao)
+    c = rng.normal(scale=1 / np.sqrt(n_ao), size=(n_ao, 2 * n_occ))[:, ::2]
+    assert c.strides[1] == 2 * c.itemsize
     d = 2 * c @ c.T
     p = rng.normal(size=d.shape)
     p = (p + p.T) / 2
