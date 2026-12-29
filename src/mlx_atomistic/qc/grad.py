@@ -2704,7 +2704,8 @@ def _build_rhf_2e_densities(
         p1 = min(n_eff, p0 + p_blk)
         bp = p1 - p0
         tmp = (b_scf[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
-        b_pij[p0:p1] = np.einsum("ui,puj->pij", c_occ, tmp)
+        np.matmul(c_occ.T, tmp, out=b_pij[p0:p1])
+        del tmp
     tilde_c_2d = factor_scf.apply_inv_sqrt_t(b_pij.reshape(n_eff, n_occ * n_occ))
     tilde_c = tilde_c_2d.reshape(n_aux, n_occ, n_occ)
 
@@ -2714,8 +2715,9 @@ def _build_rhf_2e_densities(
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
         tc_c = (tilde_c[p0:p1].reshape(bp * n_occ, n_occ) @ c_occ.T).reshape(bp, n_occ, n_ao)
-        exch_blk = np.einsum("ui,piv->puv", c_occ, tc_c)
+        exch_blk = np.matmul(c_occ, tc_c)
         gamma_3c[p0:p1] -= exch_blk + exch_blk.transpose(0, 2, 1)
+        del tc_c, exch_blk
 
     # 2-center: gamma_2c[P, Q] = 0.5 * c_hf[P] * c_hf[Q] - sum_{ij} tilde_c[P,ij] tilde_c[Q,ij].
     gamma_2c = 0.5 * np.outer(c_hf, c_hf) - (tilde_c_2d @ tilde_c_2d.T)
@@ -2731,7 +2733,8 @@ def _build_rhf_2e_densities(
             tmp = (eri_3c_scf_raw[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(
                 bp, n_ao, n_occ
             )
-            e_ij_raw[p0:p1] = np.einsum("ui,puj->pij", c_occ, tmp)
+            np.matmul(c_occ.T, tmp, out=e_ij_raw[p0:p1])
+            del tmp
         gamma_2c += factor_scf.dropped_2c_correction(e_ij_raw, e_ij_raw, coeff=-1.0)
 
     gamma_2c = 0.5 * gamma_2c + 0.5 * gamma_2c.T
@@ -2778,8 +2781,9 @@ def _build_mp2_separable_scf_densities(
     gamma_3c = c_hf[:, None, None] * p_rel_ao[None, :, :] + c_p2[:, None, None] * d_hf[None, :, :]
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
-        exch_blk = np.einsum("ui,pvi->puv", c_occ, m_pum[p0:p1])
+        exch_blk = np.matmul(c_occ, m_pum[p0:p1].swapaxes(1, 2))
         gamma_3c[p0:p1] -= exch_blk + exch_blk.transpose(0, 2, 1)
+        del exch_blk
 
     # 2-center: 0.5 * (c_hf c_p2^T + c_p2 c_hf^T) - sum_{u,m} tilde_e[P,u,m] m_pum[Q,u,m].
     te_2d = tilde_e.reshape(n_aux, n_ao * n_occ)
