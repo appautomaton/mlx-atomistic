@@ -569,6 +569,22 @@ In NPT molecular dynamics, particle count stays fixed. A thermostat controls
 temperature and a barostat samples changes in box volume at a target pressure.
 Instantaneous temperature and pressure fluctuate.
 
+For `N` integrated atoms with `C` independent distance constraints, the
+default temperature uses total kinetic energy and `3N − C` degrees of
+freedom. A positive `center_of_mass_motion_interval` selects internal
+temperature. Each measurement then subtracts the mass-weighted mean
+velocity and uses `3N − C − 3` modes, even between scheduled removals.
+A single atom keeps three modes. Kinetic and total energy still include
+translation. Nosé–Hoover uses the same thermal modes for both feedback
+steps, velocity scaling and the default thermal mass. Langevin noise
+continues to use the specified bath temperature.
+
+Select a removal interval when the initial center-of-mass momentum is
+fixed and should stay excluded. A centered starting draw alone does
+not select internal temperature. When comparing older outputs, check
+the convention. Earlier runs used total kinetic energy but subtracted
+three modes for every multi-atom system.
+
 `run_mlx()` resolves the protocol and builds the system, constraints and
 force terms. For NPT it calls `simulate_npt()`, which advances fixed-cell
 segments with the NVT integrator. When the barostat interval is two steps,

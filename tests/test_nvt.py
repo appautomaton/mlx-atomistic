@@ -1378,7 +1378,7 @@ def test_nose_hoover_free_particles_follow_the_exact_thermostat_equations():
     rng = np.random.default_rng(3)
     velocities = rng.normal(size=(count, 3)) / np.sqrt(masses)[:, None]
     velocities -= (masses[:, None] * velocities).sum(axis=0) / masses.sum()
-    freedom = 3 * count - 3
+    freedom = 3 * count
     kinetic = 0.5 * np.sum(masses[:, None] * velocities**2)
     velocities *= np.sqrt(4.0 * 0.5 * freedom * temperature / kinetic)
     result = simulate_nvt(
@@ -1437,7 +1437,7 @@ def test_nose_hoover_conserves_the_extended_energy_of_harmonic_wells():
         )
         chain = result.thermostat_metadata
         reservoir = 0.5 * chain["thermal_mass"] * chain["chain_velocity"] ** 2
-        reservoir += 57 * temperature * chain["chain_position"]
+        reservoir += 60 * temperature * chain["chain_position"]
         return float(np.asarray(result.total_energy)[-1]) + reservoir, reservoir
 
     # The reservoir starts empty, so the first value needs no run.
@@ -1463,7 +1463,7 @@ def test_nose_hoover_extended_hamiltonian_is_second_order_and_time_reversible():
     velocities = (velocities - velocities.mean(axis=0)).astype(np.float32)
     temperature = 1.0
     relaxation_time = 0.3
-    dof = 57
+    dof = 60
     start = float(
         2.0 * np.sum(positions.astype(np.float64) ** 2)
         + 0.5 * np.sum(velocities.astype(np.float64) ** 2)

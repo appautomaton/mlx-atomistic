@@ -891,11 +891,13 @@ def _evaluate_initial_states(
             masses,
             kinetic_energy_scale=config.kinetic_energy_scale,
         )
-        dof = _temperature_degrees_of_freedom(positions, constraints)
+        remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+        dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
         temp = instantaneous_temperature(
             velocities,
             masses,
             dof=dof,
+            remove_com=remove_com,
             kinetic_energy_scale=config.kinetic_energy_scale,
             boltzmann_constant=config.boltzmann_constant,
         )

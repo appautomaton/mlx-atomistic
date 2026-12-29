@@ -8,6 +8,7 @@ from typing import Any
 
 import mlx.core as mx
 
+from mlx_atomistic._md_thermodynamics import _remove_center_of_mass_velocity, _thermal_dof
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -385,6 +386,7 @@ def run_minimize_then_nvt(
     start_velocities = _rescale_velocities_to_temperature(
         start_velocities,
         masses,
+        remove_com=protocol.center_of_mass_motion_interval is not None,
         temperature=protocol.temperature,
         constraints=constraints,
         unit_system=unit_system,
@@ -427,6 +429,7 @@ def run_minimize_then_nvt(
         start_velocities = _rescale_velocities_to_temperature(
             start_velocities,
             masses,
+            remove_com=protocol.center_of_mass_motion_interval is not None,
             temperature=protocol.temperature,
             constraints=constraints,
             unit_system=unit_system,
@@ -490,6 +493,7 @@ def _rescale_velocities_to_temperature(
     masses,
     *,
     temperature: float,
+    remove_com: bool,
     constraints: DistanceConstraints | None,
     unit_system: MDUnitSystem | None,
 ):
@@ -499,15 +503,18 @@ def _rescale_velocities_to_temperature(
     kinetic_energy_scale = units.get("kinetic_energy_scale", 1.0)
     boltzmann_constant = units.get("boltzmann_constant", 1.0)
     constraint_count = 0 if constraints is None else int(constraints.pairs.shape[0])
-    dof = max(1, int(masses.shape[0]) * 3 - constraint_count - 3)
+    dof = _thermal_dof(masses.shape[0], constraint_count, remove_com=remove_com)
+    thermal = velocities
+    if remove_com and masses.shape[0] > 1:
+        thermal = _remove_center_of_mass_velocity(velocities, masses)
     current_ke = kinetic_energy(
-        velocities,
+        thermal,
         masses,
         kinetic_energy_scale=kinetic_energy_scale,
     )
     target_ke = 0.5 * dof * boltzmann_constant * temperature
     scale = mx.sqrt(mx.maximum(target_ke / mx.maximum(current_ke, 1e-12), 0.0))
-    return velocities * scale
+    return velocities + (scale - 1.0) * thermal if remove_com else velocities * scale
 
 
 def _first_present(*values):

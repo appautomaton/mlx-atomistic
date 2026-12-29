@@ -49,10 +49,10 @@ from mlx_atomistic.prep._inspect import _read_npy_header
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
     _artifact_from_prepared_system,
+    _initialize_system_velocities,
     _project_and_rescale_velocities,
     _protected_prepared_inputs,
     _validate_output_paths,
-    initialize_velocities,
 )
 from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.prep.solvated_example import (
@@ -770,7 +770,7 @@ def _simulate_batched_nvt(
         velocities = project_velocities(positions, velocities)
     potential_energy, forces = force_evaluator(positions)
 
-    temperature_dof = _temperature_degrees_of_freedom(positions[0], constraints)
+    temperature_dof = _temperature_degrees_of_freedom(positions[0], constraints, remove_com=False)
     kinetic_energy_scale = unit_system.kinetic_energy_scale
     force_to_acceleration_scale = unit_system.force_to_acceleration_scale
     boltzmann_constant = unit_system.boltzmann_constant
@@ -1340,7 +1340,7 @@ def _initial_replica_velocities(
 ) -> np.ndarray:
     velocities = []
     for replica in range(replicas):
-        replica_velocities = initialize_velocities(
+        replica_velocities = _initialize_system_velocities(
             prepared,
             masses,
             temperature=temperature,

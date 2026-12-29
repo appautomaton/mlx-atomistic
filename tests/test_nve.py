@@ -140,8 +140,9 @@ def test_dynamic_neighbor_nve_matches_static_neighbor_for_short_run():
 
 
 @pytest.mark.parametrize("constrained", [False, True])
-def test_temperature_counts_the_free_degrees_of_freedom(constrained):
-    """T = 2 K / (g k), where g leaves out the center of mass and each constraint."""
+@pytest.mark.parametrize("interval", [None, 2])
+def test_temperature_counts_the_free_degrees_of_freedom(constrained, interval):
+    """T = 2 K / (g k), excluding each constraint and any removed translation."""
 
     class ZeroForce:
         def energy_forces(self, positions, cell=None, pairs=None):
@@ -156,9 +157,11 @@ def test_temperature_counts_the_free_degrees_of_freedom(constrained):
         masses=np.array([1.0, 2.0, 1.0], dtype=np.float32),
         force_terms=ZeroForce(),
         constraints=DistanceConstraints([(0, 1)], [1.0]) if constrained else None,
-        config=SimulationConfig(dt=1.0e-6, steps=1, boltzmann_constant=0.5),
+        config=SimulationConfig(
+            dt=1.0e-6, steps=1, boltzmann_constant=0.5, center_of_mass_motion_interval=interval
+        ),
     )
     assert float(np.asarray(result.kinetic_energy)[0]) == pytest.approx(6.0, rel=1.0e-5)
-    freedom = 5 if constrained else 6
+    freedom = 9 - int(constrained) - (3 if interval else 0)
     temperature = float(np.asarray(result.temperature)[0])
     assert temperature == pytest.approx(2.0 * 6.0 / (freedom * 0.5), rel=1.0e-5)

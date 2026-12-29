@@ -13,6 +13,7 @@ import numpy as np
 
 from mlx_atomistic import _admission
 from mlx_atomistic._md_thermodynamics import (
+    _remove_center_of_mass_velocity,
     _temperature_degrees_of_freedom,
     instantaneous_temperature,
     kinetic_energy,
@@ -598,7 +599,8 @@ def _simulate_steered_nvt(
     elif constraints is not None and not reuse_boundary:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     if neighbor_manager is None:
         neighbor_list = None
@@ -801,6 +803,7 @@ def _simulate_steered_nvt(
             state.velocities,
             masses,
             dof=temperature_dof,
+            remove_com=remove_com,
             kinetic_energy_scale=config.kinetic_energy_scale,
             boltzmann_constant=config.boltzmann_constant,
         )
@@ -931,6 +934,8 @@ def _simulate_steered_nvt(
                 masses,
                 cell,
             )
+        if remove_com and current_step % config.center_of_mass_motion_interval == 0:
+            next_velocities = _remove_center_of_mass_velocity(next_velocities, masses)
         state = SimulationState(
             positions=next_positions,
             velocities=next_velocities,
@@ -996,6 +1001,7 @@ def _simulate_steered_nvt(
                 state.velocities,
                 masses,
                 dof=temperature_dof,
+                remove_com=remove_com,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
             )

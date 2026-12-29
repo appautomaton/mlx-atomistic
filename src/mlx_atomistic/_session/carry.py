@@ -2509,7 +2509,7 @@ class SteeredHotCarry:
     ) -> SteeredNVTResult:
         """Advance steered NVT dynamics by ``steps`` while preserving protocol continuity."""
 
-        del block_size, center_of_mass_motion_interval
+        del block_size
         _validate_steered_pressure(pressure_diagnostics)
         if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
             msg = "steps must be a non-negative integer"
@@ -2524,6 +2524,7 @@ class SteeredHotCarry:
                 "boltzmann_constant": self.unit_system.boltzmann_constant,
             }
         config = SimulationConfig(
+            center_of_mass_motion_interval=center_of_mass_motion_interval,
             dt=dt,
             steps=steps_int,
             sample_interval=sample_interval,

@@ -3440,7 +3440,8 @@ def simulate_nve(
     if constraints is not None:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_list = (
@@ -3542,6 +3543,7 @@ def simulate_nve(
             state.velocities,
             masses,
             dof=temperature_dof,
+            remove_com=remove_com,
             kinetic_energy_scale=config.kinetic_energy_scale,
             boltzmann_constant=config.boltzmann_constant,
         )
@@ -3809,6 +3811,8 @@ def simulate_nve(
                 masses,
                 cell,
             )
+        if remove_com and current_step % config.center_of_mass_motion_interval == 0:
+            next_velocities = _remove_center_of_mass_velocity(next_velocities, masses)
         state = SimulationState(
             positions=next_positions,
             velocities=next_velocities,
@@ -3872,6 +3876,7 @@ def simulate_nve(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
+                    remove_com=remove_com,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
                 ),
@@ -4207,7 +4212,8 @@ def _simulate_nvt(
                 cell,
                 route_profiler,
             )
-    temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
+    remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
+    temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
     eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_started = None if route_profiler is None else route_profiler.start()
@@ -4527,6 +4533,7 @@ def _simulate_nvt(
                 state.velocities,
                 masses,
                 dof=temperature_dof,
+                remove_com=remove_com,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 boltzmann_constant=config.boltzmann_constant,
             ),
@@ -4860,6 +4867,7 @@ def _simulate_nvt(
                             state.velocities,
                             masses,
                             dof=temperature_dof,
+                            remove_com=remove_com,
                             kinetic_energy_scale=config.kinetic_energy_scale,
                             boltzmann_constant=config.boltzmann_constant,
                         ),
@@ -5045,7 +5053,7 @@ def _simulate_nvt(
         )
     )
     center_of_mass_total_mass = (
-        None if config.center_of_mass_motion_interval is None else mx.sum(masses)
+        mx.sum(masses) if remove_com else None
     )
     for local_step in step_range:
         integration_started = None if route_profiler is None else route_profiler.start()
@@ -5085,8 +5093,13 @@ def _simulate_nvt(
                     metal_counts,
                 )
         else:
+            thermal = state.velocities
+            if remove_com:
+                thermal = _remove_center_of_mass_velocity(
+                    thermal, masses, total_mass=center_of_mass_total_mass
+                )
             current_kinetic = kinetic_energy(
-                state.velocities,
+                thermal,
                 masses,
                 kinetic_energy_scale=config.kinetic_energy_scale,
             )
@@ -5094,7 +5107,10 @@ def _simulate_nvt(
                 (2.0 * current_kinetic - nh_target_kinetic) / nh_thermal_mass
             )
             thermostat_scale = mx.exp(-0.5 * config.dt * nh_chain_velocity)
-            scaled_velocities = state.velocities * thermostat_scale
+            scaled_velocities = (
+                state.velocities + (thermostat_scale - 1.0) * thermal
+                if remove_com else state.velocities * thermostat_scale
+            )
             velocities_half = scaled_velocities + half_dt_acc_scale * state.forces
             next_positions = state.positions + config.dt * velocities_half
         if cell is not None and config.wrap_positions and metal_langevin_drift is None:
@@ -5390,8 +5406,7 @@ def _simulate_nvt(
                 )
         post_integration_started = None if route_profiler is None else route_profiler.start()
         if (
-            config.center_of_mass_motion_interval is not None
-            and current_step % config.center_of_mass_motion_interval == 0
+            remove_com and current_step % config.center_of_mass_motion_interval == 0
         ):
             next_velocities = _remove_center_of_mass_velocity(
                 next_velocities,
@@ -5399,10 +5414,18 @@ def _simulate_nvt(
                 total_mass=center_of_mass_total_mass,
             )
         if isinstance(thermostat, NoseHooverThermostat):
-            next_velocities = next_velocities * mx.exp(-0.5 * config.dt * nh_chain_velocity)
+            thermostat_scale = mx.exp(-0.5 * config.dt * nh_chain_velocity)
+            thermal = next_velocities
+            if remove_com:
+                thermal = _remove_center_of_mass_velocity(
+                    thermal, masses, total_mass=center_of_mass_total_mass
+                )
+                next_velocities = next_velocities + (thermostat_scale - 1.0) * thermal
+            else:
+                next_velocities = next_velocities * thermostat_scale
             nh_chain_position = nh_chain_position + config.dt * nh_chain_velocity
             next_kinetic = kinetic_energy(
-                next_velocities,
+                thermal * thermostat_scale if remove_com else next_velocities,
                 masses,
                 kinetic_energy_scale=config.kinetic_energy_scale,
             )
@@ -5500,6 +5523,7 @@ def _simulate_nvt(
                     state.velocities,
                     masses,
                     dof=temperature_dof,
+                    remove_com=remove_com,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     boltzmann_constant=config.boltzmann_constant,
                 ),
@@ -7105,11 +7129,17 @@ def _npt_production_with_final_barostat_state(
         final_state.masses,
         kinetic_energy_scale=config.kinetic_energy_scale,
     )
-    temperature_dof = _temperature_degrees_of_freedom(final_state.positions, constraints)
+    remove_com = (
+        config.center_of_mass_motion_interval is not None and final_state.positions.shape[0] > 1
+    )
+    temperature_dof = _temperature_degrees_of_freedom(
+        final_state.positions, constraints, remove_com=remove_com
+    )
     temperature_value = instantaneous_temperature(
         final_state.velocities,
         final_state.masses,
         dof=temperature_dof,
+        remove_com=remove_com,
         kinetic_energy_scale=config.kinetic_energy_scale,
         boltzmann_constant=config.boltzmann_constant,
     )

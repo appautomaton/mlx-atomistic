@@ -2667,8 +2667,8 @@ def test_starting_velocities_get_the_kinetic_energy_of_the_free_degrees_of_freed
         boltzmann_constant=boltzmann,
     )
     kinetic = 0.5 * kinetic_scale * np.sum(masses[:, None] * velocities.astype(np.float64) ** 2)
-    # Four atoms have 12 coordinates. The center of mass takes 3 and the constraint takes 1.
-    freedom = 8 if constrained else 9
+    # All translation modes are sampled when COM removal is disabled.
+    freedom = 11 if constrained else 12
     assert kinetic == pytest.approx(0.5 * freedom * boltzmann * temperature, rel=1.0e-5)
 
 

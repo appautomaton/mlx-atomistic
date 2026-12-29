@@ -51,6 +51,13 @@ class SimulationResult:
 class SimulationConfig:
     """Configuration for molecular dynamics.
 
+    With no center-of-mass removal, temperature includes translation.
+    A positive ``center_of_mass_motion_interval`` selects internal temperature
+    at every sample, including between drift removals. Nosé–Hoover then
+    thermostats only motion relative to the mass-weighted mean velocity.
+    A single particle retains all three modes. Reported kinetic and total
+    energies always include the actual translational motion.
+
     When ``retain_sampled_frames`` is ``False``, ``sampled_positions`` and
     ``sampled_velocities`` have shape ``(0, n_particles, 3)``, ``sampled_steps``
     and ``sampled_time`` have shape ``(0,)``, and NPT ``cell_matrix`` has shape

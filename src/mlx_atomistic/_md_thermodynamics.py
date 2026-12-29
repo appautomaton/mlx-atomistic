@@ -50,6 +50,7 @@ def instantaneous_temperature(
     masses: mx.array,
     *,
     dof: int | None = None,
+    remove_com: bool = False,
     kinetic_energy_scale: float = 1.0,
     boltzmann_constant: float = 1.0,
 ) -> mx.array:
@@ -58,8 +59,10 @@ def instantaneous_temperature(
     Args:
         velocities: Per-particle velocities, shape ``(n_particles, 3)``.
         masses: Per-particle masses, shape ``(n_particles,)``.
-        dof: Degrees of freedom in the equipartition denominator; ``None``
-            uses ``velocities.size`` (no constraints removed). Defaults to ``None``.
+        dof: Number of thermal degrees of freedom after all exclusions.
+            By default only the requested translation modes are excluded.
+        remove_com: Subtract mass-weighted center-of-mass motion for two
+            or more particles before evaluating thermal kinetic energy.
         kinetic_energy_scale: Energy-unit factor forwarded to
             `kinetic_energy`. Defaults to ``1.0``.
         boltzmann_constant: Boltzmann constant in the configured units.
@@ -70,7 +73,9 @@ def instantaneous_temperature(
     """
 
     if dof is None:
-        dof = velocities.size
+        dof = _temperature_degrees_of_freedom(velocities, None, remove_com=remove_com)
+    if remove_com and velocities.shape[0] > 1:
+        velocities = _remove_center_of_mass_velocity(as_mx_array(velocities), as_mx_array(masses))
     return (
         2.0
         * kinetic_energy(
@@ -258,11 +263,14 @@ def _temperature_degrees_of_freedom(
     positions: mx.array,
     constraints: DistanceConstraints | None,
     *,
-    remove_com: bool = True,
+    remove_com: bool,
 ) -> int:
-    dof = int(positions.size)
-    if constraints is not None:
-        dof -= int(constraints.pairs.shape[0])
-    if remove_com and positions.shape[0] > 1:
-        dof -= 3
-    return max(1, dof)
+    return _thermal_dof(
+        positions.shape[0], 0 if constraints is None else constraints.pairs.shape[0],
+        remove_com=remove_com,
+    )
+
+
+def _thermal_dof(n_atoms: int, n_constraints: int, *, remove_com: bool) -> int:
+    removed = 3 if remove_com and n_atoms > 1 else 0
+    return max(1, 3 * n_atoms - n_constraints - removed)
