@@ -239,6 +239,11 @@ if TYPE_CHECKING:
         PositionalRestraintPotential,
         RBDihedralPotential,
     )
+    from mlx_atomistic.hbond_paths import (
+        HBondPathFrameResult,
+        HBondPathQuery,
+        HBondSearchLimitError,
+    )
     from mlx_atomistic.io import (
         DCDTrajectory,
         ScalarLogReporter,
@@ -463,6 +468,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "GeometryOptimizationResult": ("mlx_atomistic.dft", "GeometryOptimizationResult"),
     "GeometryOptimizationStep": ("mlx_atomistic.dft", "GeometryOptimizationStep"),
     "HBondAnalysisResult": ("mlx_atomistic.analysis", "HBondAnalysisResult"),
+    "HBondPathFrameResult": ("mlx_atomistic.hbond_paths", "HBondPathFrameResult"),
+    "HBondPathQuery": ("mlx_atomistic.hbond_paths", "HBondPathQuery"),
+    "HBondSearchLimitError": ("mlx_atomistic.hbond_paths", "HBondSearchLimitError"),
     "HarmonicAnglePotential": ("mlx_atomistic.forcefields", "HarmonicAnglePotential"),
     "HarmonicBondPotential": ("mlx_atomistic.forcefields", "HarmonicBondPotential"),
     "ImproperDihedralPotential": ("mlx_atomistic.forcefields", "ImproperDihedralPotential"),
@@ -905,6 +913,9 @@ __all__ = [
     "GeometryOptimizationResult",
     "GeometryOptimizationStep",
     "HBondAnalysisResult",
+    "HBondPathFrameResult",
+    "HBondPathQuery",
+    "HBondSearchLimitError",
     "HarmonicAnglePotential",
     "HarmonicBondPotential",
     "ImproperDihedralPotential",

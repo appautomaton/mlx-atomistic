@@ -1977,6 +1977,37 @@ def _hbond_triplets(
     return sites, triplets
 
 
+def _eval_hbonds_fp64(
+    frame_pos_f64: np.ndarray,
+    sub_trip: np.ndarray,
+    mat_f64: np.ndarray | None,
+    inv_f64: np.ndarray | None,
+    is_ortho: bool,
+    *,
+    donor_mode: bool,
+    dist_cut: float,
+    ang_cut: float,
+) -> np.ndarray:
+    """Test one block of triples using a single consistent periodic triangle."""
+    origin = sub_trip[:, 0 if donor_mode else 1]
+    b_raw_dist = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[origin]
+    b_raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
+    if mat_f64 is not None and inv_f64 is not None:
+        b_raw_dist = _minimum_image_single(b_raw_dist, mat_f64, inv_f64, is_ortho)
+        b_raw_hd = _minimum_image_single(b_raw_hd, mat_f64, inv_f64, is_ortho)
+        b_raw_ha = b_raw_hd + b_raw_dist if donor_mode else b_raw_dist
+    else:
+        b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
+    b_dist = np.linalg.norm(b_raw_dist, axis=-1)
+    b_ang = np.degrees(
+        np.arctan2(
+            np.linalg.norm(np.cross(b_raw_hd, b_raw_ha), axis=-1),
+            np.sum(b_raw_hd * b_raw_ha, axis=-1),
+        )
+    )
+    return (b_dist <= dist_cut) & (b_ang >= ang_cut)
+
+
 def compute_hbonds(
     positions: Any,
     donor_hydrogen_pairs: Any,
@@ -2124,31 +2155,6 @@ def compute_hbonds(
         best = mx.argmin(dist2, axis=-1)
         return base + shifts[best]
 
-    def _eval_hbonds_fp64(
-        frame_pos_f64: np.ndarray,
-        sub_trip: np.ndarray,
-        mat_f64: np.ndarray | None,
-        inv_f64: np.ndarray | None,
-        is_ortho: bool,
-    ) -> np.ndarray:
-        origin = sub_trip[:, 0 if donor_mode else 1]
-        b_raw_dist = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[origin]
-        b_raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
-        if mat_f64 is not None and inv_f64 is not None:
-            b_raw_dist = _minimum_image_single(b_raw_dist, mat_f64, inv_f64, is_ortho)
-            b_raw_hd = _minimum_image_single(b_raw_hd, mat_f64, inv_f64, is_ortho)
-            b_raw_ha = b_raw_hd + b_raw_dist if donor_mode else b_raw_dist
-        else:
-            b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
-        b_dist = np.linalg.norm(b_raw_dist, axis=-1)
-        b_ang = np.degrees(
-            np.arctan2(
-                np.linalg.norm(np.cross(b_raw_hd, b_raw_ha), axis=-1),
-                np.sum(b_raw_hd * b_raw_ha, axis=-1),
-            )
-        )
-        return (b_dist <= dist_cut) & (b_ang >= ang_cut)
-
     for fi in range(n_frames):
         frame_pos_f64 = np.asarray(pos_3d[fi, sites], dtype=np.float64)
         use_fp64_frame = False
@@ -2188,7 +2194,8 @@ def compute_hbonds(
             sub_trip = triplets[c0:c1]
             if use_fp64_frame:
                 contacts[fi, c0:c1] = _eval_hbonds_fp64(
-                    frame_pos_f64, sub_trip, mat_f64, inv_f64, is_ortho
+                    frame_pos_f64, sub_trip, mat_f64, inv_f64, is_ortho,
+                    donor_mode=donor_mode, dist_cut=dist_cut, ang_cut=ang_cut,
                 )
                 continue
 
@@ -2242,7 +2249,8 @@ def compute_hbonds(
             if bool(any_borderline_mx.item()):
                 b_idx = np.flatnonzero(np.asarray(borderline_mx, dtype=bool))
                 chunk_contacts[b_idx] = _eval_hbonds_fp64(
-                    frame_pos_f64, sub_trip[b_idx], mat_f64, inv_f64, is_ortho
+                    frame_pos_f64, sub_trip[b_idx], mat_f64, inv_f64, is_ortho,
+                    donor_mode=donor_mode, dist_cut=dist_cut, ang_cut=ang_cut,
                 )
 
             contacts[fi, c0:c1] = chunk_contacts
