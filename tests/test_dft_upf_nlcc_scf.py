@@ -635,6 +635,7 @@ def test_nlcc_core_reuse_no_per_iteration_transforms_and_identity_binding(
     monkeypatch.setattr(periodic_upf, "_upf_core_charge_density_grid_impl", record_density)
     monkeypatch.setattr(periodic_upf, "_upf_core_charge_radial_transform", record_radial)
     monkeypatch.setattr(_admission, "admit", record_admit)
+    monkeypatch.setattr("mlx_atomistic.dft._periodic_scf_engine.monotonic", lambda: 0.0)
     monkeypatch.setattr(mx, "clear_cache", forbid_clear_cache)
 
     res = run_periodic_scf(
@@ -1583,6 +1584,7 @@ def test_nlcc_metal_mixed_scf_and_forces_parity_against_cpu(
                 )
                 scoped.setattr(_admission, "admit", spy_admit)
                 scoped.setattr(mx, "clear_cache", spy_clear_cache)
+                scoped.setattr("mlx_atomistic.dft._periodic_scf_engine.monotonic", lambda: 0.0)
 
                 mx.reset_peak_memory()
                 scf_gpu = run_periodic_scf(
@@ -2900,6 +2902,7 @@ def test_nlcc_collinear_spin_metal_matches_cpu_and_verifies_device(
             scoped.setattr(periodic_upf, "_upf_core_charge_radial_transform", spy_radial)
             scoped.setattr(_admission, "admit", spy_admit)
             scoped.setattr(mx, "clear_cache", spy_clear_cache)
+            scoped.setattr("mlx_atomistic.dft._periodic_scf_engine.monotonic", lambda: 0.0)
 
             # 1. Disallowed spin+NLCC routes must refuse before GPU Hpsi or core build.
             with pytest.raises(ValueError, match="standard Hpsi precision"):

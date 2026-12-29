@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import mlx.core as mx
 import numpy as np
@@ -74,7 +74,11 @@ from mlx_atomistic.dft._periodic_spin_occupations import (
     _PeriodicSpinOccupationResult,
     _resolve_periodic_spin_occupations,
 )
-from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
+from mlx_atomistic.dft._periodic_state import (
+    PeriodicSCFAdmissionError,
+    PeriodicSCFContinuation,
+    _PeriodicSCFContinuationState,
+)
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft._runtime_observer import (
     RuntimeObserver,
@@ -128,6 +132,7 @@ _ORIGINAL_BUILD_TIME_REVERSAL = build_time_reversal_ownership
 _ORIGINAL_ADMIT_TIME_REVERSAL = admit_time_reversal_bases
 _ORIGINAL_BUILD_DENSITY_SYMMETRY_PLAN = _build_density_symmetry_plan
 _FIXED_CELL_PLAN_CACHE_LIMIT = 2
+_PRESSURE_CHECK_SECONDS = 1.0
 
 
 @dataclass
@@ -642,6 +647,9 @@ class _PeriodicSCFPause:
     capture: Callable[[_PeriodicSCFContinuationState], None]
 
 
+_ContinuationHandoff = Callable[[_PeriodicSCFContinuationState], PeriodicSCFContinuation]
+
+
 class _PeriodicSCFController:
     """Own setup, iteration transitions, continuation, and finalization."""
 
@@ -653,12 +661,15 @@ class _PeriodicSCFController:
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None,
         checkpoint_iteration: int | None,
         pause: _PeriodicSCFPause | None,
+        handoff: _ContinuationHandoff | None = None,
     ) -> None:
         self.setup = setup
         self.progress = progress
         self.checkpoint_callback = checkpoint_callback
         self.checkpoint_iteration = checkpoint_iteration
         self.pause = pause
+        self.handoff = handoff
+        self._pressure_check_at = 0.0
 
     @classmethod
     def create(
@@ -681,6 +692,7 @@ class _PeriodicSCFController:
         pause: _PeriodicSCFPause | None,
         allow_in_process_resume: bool = False,
         initial_spin_densities: Sequence[mx.array] | None = None,
+        handoff: _ContinuationHandoff | None = None,
     ) -> _PeriodicSCFController:
         scf_config = PeriodicSCFConfig() if config is None else config
         compact_policy = scf_config._compact_batch_policy()
@@ -1153,6 +1165,7 @@ class _PeriodicSCFController:
             checkpoint_callback=checkpoint_callback,
             checkpoint_iteration=checkpoint_iteration,
             pause=pause,
+            handoff=handoff,
         )
 
     @staticmethod
@@ -1395,6 +1408,7 @@ class _PeriodicSCFController:
 
     def run(self) -> PeriodicSCFResult:
         total_start = perf_counter()
+        self._pressure_check_at = monotonic() + _PRESSURE_CHECK_SECONDS
         iteration = self.progress.iteration_start - 1
         for iteration in range(
             self.progress.iteration_start,
@@ -1409,6 +1423,8 @@ class _PeriodicSCFController:
             if self._stop_at_boundary(iteration):
                 self.progress.stopped_at_boundary = True
                 break
+            if iteration < self.setup.config.max_iterations:
+                self._recheck_host_pressure(iteration)
         self.progress.timings["total"] = (perf_counter() - total_start) * 1000.0
         return self._finalize(iteration)
 
@@ -2420,11 +2436,55 @@ class _PeriodicSCFController:
             )
         return stop_after_checkpoint
 
+    def _recheck_host_pressure(self, iteration: int) -> None:
+        """Recheck the existing grant before starting another iteration.
+
+        Call only after the boundary is accepted. The check reads host and
+        allocator counters. It requests no bytes and evaluates no arrays. On
+        refusal this controller is finished, so its accepted state moves into
+        the handle without a copy.
+        """
+
+        if monotonic() < self._pressure_check_at:
+            return
+        try:
+            _admission.admit(additional_bytes=0, refresh=True)
+        except MemoryError as error:
+            # Keep only the text. The traceback would hold solver arrays.
+            reason = str(error)
+        else:
+            self._pressure_check_at = monotonic() + _PRESSURE_CHECK_SECONDS
+            return
+        message = f"periodic SCF stopped after iteration {iteration}. {reason}"
+        continuation = None
+        if self.handoff is not None:
+            limit = None if self.pause is None else self.pause.max_array_bytes
+            try:
+                continuation = self.handoff(
+                    self._capture_boundary(iteration, max_array_bytes=limit, copy=False)
+                )
+            except (MemoryError, ValueError) as error:
+                message = f"{message} No continuation is available: {error}"
+        observer = self.setup.observer
+        if observer is not None:
+            observer.emit(
+                "failure",
+                stage="host_pressure",
+                scf_iteration=iteration,
+                failure_message=message,
+                resume_eligible=continuation is not None,
+            )
+        failure = PeriodicSCFAdmissionError(message)
+        failure.completed_iteration = iteration
+        failure.continuation = continuation
+        raise failure
+
     def _capture_boundary(
         self,
         iteration: int,
         *,
         max_array_bytes: int | None = None,
+        copy: bool = True,
     ) -> _PeriodicSCFContinuationState:
         spin_owned = self.progress.final_spin_owned_results
         return _periodic_resume._continuation_state_from_boundary(
@@ -2444,6 +2504,7 @@ class _PeriodicSCFController:
             magnetization_mixer=self.setup.magnetization_mixer,
             max_array_bytes=max_array_bytes,
             started_with_density_and_orbitals=self.setup.started_with_density_and_orbitals,
+            copy=copy,
         )
 
     def _finalize(self, iteration: int) -> PeriodicSCFResult:
@@ -2670,6 +2731,7 @@ def _run_periodic_scf_with_projector_cache(
     pause: _PeriodicSCFPause | None = None,
     allow_in_process_resume: bool = False,
     initial_spin_densities: Sequence[mx.array] | None = None,
+    handoff: _ContinuationHandoff | None = None,
 ) -> PeriodicSCFResult:
     """Run periodic SCF inside a caller-owned projector-cache lifetime."""
 
@@ -2691,6 +2753,7 @@ def _run_periodic_scf_with_projector_cache(
         pause=pause,
         allow_in_process_resume=allow_in_process_resume,
         initial_spin_densities=initial_spin_densities,
+        handoff=handoff,
     ).run()
 
 
@@ -2712,24 +2775,30 @@ def _run_periodic_scf_controlled(
     pause: _PeriodicSCFPause | None = None,
     allow_in_process_resume: bool = False,
     initial_spin_densities: Sequence[mx.array] | None = None,
+    handoff: _ContinuationHandoff | None = None,
 ) -> PeriodicSCFResult:
-    with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
-        return _run_periodic_scf_with_projector_cache(
-            system,
-            cutoff_hartree=cutoff_hartree,
-            kpoint_mesh=kpoint_mesh,
-            n_bands=n_bands,
-            config=config,
-            xc_functional=xc_functional,
-            initial_density=initial_density,
-            initial_coefficients=initial_coefficients,
-            basis_integer_g=basis_integer_g,
-            observer=observer,
-            projector_cache=projector_cache,
-            resume_state=resume_state,
-            checkpoint_callback=checkpoint_callback,
-            checkpoint_iteration=checkpoint_iteration,
-            pause=pause,
-            allow_in_process_resume=allow_in_process_resume,
-            initial_spin_densities=initial_spin_densities,
-        )
+    try:
+        with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
+            return _run_periodic_scf_with_projector_cache(
+                system,
+                cutoff_hartree=cutoff_hartree,
+                kpoint_mesh=kpoint_mesh,
+                n_bands=n_bands,
+                config=config,
+                xc_functional=xc_functional,
+                initial_density=initial_density,
+                initial_coefficients=initial_coefficients,
+                basis_integer_g=basis_integer_g,
+                observer=observer,
+                projector_cache=projector_cache,
+                resume_state=resume_state,
+                checkpoint_callback=checkpoint_callback,
+                checkpoint_iteration=checkpoint_iteration,
+                pause=pause,
+                allow_in_process_resume=allow_in_process_resume,
+                initial_spin_densities=initial_spin_densities,
+                handoff=handoff,
+            )
+    except PeriodicSCFAdmissionError as error:
+        # Drop the solver frames so that a saved error keeps only its handle.
+        raise error.with_traceback(None) from None

@@ -63,6 +63,9 @@ from mlx_atomistic.dft._periodic_scf_engine import (
     _run_periodic_scf_controlled,
 )
 from mlx_atomistic.dft._periodic_state import (
+    PeriodicSCFAdmissionError as PeriodicSCFAdmissionError,
+)
+from mlx_atomistic.dft._periodic_state import (
     PeriodicSCFContinuation as PeriodicSCFContinuation,
 )
 from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
@@ -150,7 +153,11 @@ def run_periodic_scf(
         TypeError: If a continuation handle has the wrong type.
         ValueError: If continuation inputs differ, or the pause controls or the
             starting densities are invalid.
-        MemoryError: If the requested snapshot would exceed its array storage limit.
+        PeriodicSCFAdmissionError: If a host memory check refuses another
+            iteration. Production PBE runs keep the last accepted iteration in
+            its ``continuation``.
+        MemoryError: If the calculation does not fit before it starts, or the
+            requested snapshot would exceed its array storage limit.
 
     Examples:
         Use the same physical and solver inputs for both calls. Supply any
@@ -175,12 +182,33 @@ def run_periodic_scf(
     resume_state = None
     pause = None
     captured = None
-    if pause_after_iteration is not None or continue_from is not None:
+    fingerprint: str | None = None
+
+    def calculation_fingerprint() -> str:
         from mlx_atomistic.dft._periodic_artifact_contracts import (
             _calculation_fingerprint,
             _periodic_scf_calculation_contract,
         )
 
+        calculation = _periodic_scf_calculation_contract(
+            system,
+            cutoff_hartree=cutoff_hartree,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=n_bands,
+            config=config,
+            xc_functional=xc_functional,
+            allow_in_process_nlcc=True,
+        )
+        return _calculation_fingerprint(calculation)
+
+    def handoff(state: _PeriodicSCFContinuationState) -> PeriodicSCFContinuation:
+        current = calculation_fingerprint()
+        if fingerprint is not None and current != fingerprint:
+            msg = "periodic SCF calculation identity changed before the pause boundary"
+            raise ValueError(msg)
+        return PeriodicSCFContinuation._capture(state, current)
+
+    if pause_after_iteration is not None or continue_from is not None:
         config = PeriodicSCFConfig() if config is None else config
         if pause_after_iteration is not None and (
             type(pause_after_iteration) is not int
@@ -206,18 +234,6 @@ def run_periodic_scf(
                 msg = "pause_after_iteration must follow the continued iteration"
                 raise ValueError(msg)
 
-        def calculation_fingerprint() -> str:
-            calculation = _periodic_scf_calculation_contract(
-                system,
-                cutoff_hartree=cutoff_hartree,
-                kpoint_mesh=kpoint_mesh,
-                n_bands=n_bands,
-                config=config,
-                xc_functional=xc_functional,
-                allow_in_process_nlcc=True,
-            )
-            return _calculation_fingerprint(calculation)
-
         fingerprint = calculation_fingerprint()
         if continue_from is not None:
             if continue_from.calculation_fingerprint != fingerprint:
@@ -228,10 +244,7 @@ def run_periodic_scf(
 
         def capture(state: _PeriodicSCFContinuationState) -> None:
             nonlocal captured
-            if calculation_fingerprint() != fingerprint:
-                msg = "periodic SCF calculation identity changed before the pause boundary"
-                raise ValueError(msg)
-            captured = PeriodicSCFContinuation._capture(state, fingerprint)
+            captured = handoff(state)
 
         if pause_after_iteration is not None:
             pause = _PeriodicSCFPause(pause_after_iteration, continuation_max_array_bytes, capture)
@@ -250,6 +263,7 @@ def run_periodic_scf(
         pause=pause,
         allow_in_process_resume=continue_from is not None,
         initial_spin_densities=initial_spin_densities,
+        handoff=handoff,
     )
     return result if captured is None else replace(result, continuation=captured)
 

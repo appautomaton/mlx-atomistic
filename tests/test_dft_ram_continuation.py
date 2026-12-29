@@ -3,7 +3,9 @@ from __future__ import annotations
 import builtins
 import os
 import pickle
+import weakref
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +26,7 @@ from mlx_atomistic.dft import (
     PeriodicDFTSystem,
     PeriodicFermiDiracSmearing,
     PeriodicKohnShamOperator,
+    PeriodicSCFAdmissionError,
     PeriodicSCFConfig,
     PeriodicSCFContinuation,
     ProductionPBEExchangeCorrelation,
@@ -45,6 +48,7 @@ from mlx_atomistic.dft import _periodic_artifact_contracts as artifact_contracts
 from mlx_atomistic.dft import _periodic_checkpoint_codec as checkpoint_codec
 from mlx_atomistic.dft import _periodic_checkpoint_runner as checkpoint_runner
 from mlx_atomistic.dft import _periodic_resume as periodic_resume
+from mlx_atomistic.dft import _periodic_scf_engine as scf_engine
 from mlx_atomistic.dft import _periodic_state as periodic_state
 from mlx_atomistic.dft import periodic_scf as periodic_scf_module
 from mlx_atomistic.dft._periodic_scf_engine import _run_periodic_scf_controlled
@@ -360,6 +364,154 @@ def test_checkpoint_boundary_still_calls_explicit_publisher():
         "started",
         "completed",
     ]
+
+
+def _refuse_pressure(patch, *, after: int) -> None:
+    """Check at every boundary and refuse the existing grant after one iteration."""
+    ticks = count(step=2)
+    checks = count(1)
+    reserve = _admission.admit
+
+    def admit(*, additional_bytes, refresh=False):
+        if not refresh:
+            return reserve(additional_bytes=additional_bytes)
+        assert additional_bytes == 0
+        if next(checks) == after:
+            raise MemoryError("elevated pressure")
+
+    patch.setattr(scf_engine, "monotonic", lambda: float(next(ticks)))
+    patch.setattr(_admission, "admit", admit)
+
+
+def _boundary_arrays(state):
+    return (
+        state.density,
+        *(state.spin_densities or ()),
+        *(values for _, values in (*state.owned_coefficients, *state.down_owned_coefficients)),
+        *state.mixer_state.densities,
+        *state.mixer_state.residuals,
+    )
+
+
+def _assert_same_boundary(moved, copied):
+    """Compare every array and record that the next iteration reads."""
+    for name in ("completed_iteration", "previous_energy", "history", "owned_lanes", "ownership"):
+        assert getattr(moved, name) == getattr(copied, name), name
+    assert moved.mixer_state.last_coefficients == copied.mixer_state.last_coefficients
+    for a, b in zip(_boundary_arrays(moved), _boundary_arrays(copied), strict=True):
+        assert a.dtype == b.dtype
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+@pytest.mark.parametrize("mixer", ["diis", "linear", "spin_diis"])
+def test_pressure_refusal_moves_the_last_iteration_into_a_continuation(monkeypatch, mixer):
+    problem = _problem()
+    if mixer != "diis":
+        smeared = mixer == "linear"  # The paired mixer needs fixed occupations.
+        problem["n_bands"] = 2
+        problem["config"] = replace(
+            problem["config"],
+            mixer=mixer,
+            spin=PeriodicCollinearSpinConfig(magnetization=0.4 if smeared else 2.0),
+            smearing=PeriodicFermiDiracSmearing(width_hartree=0.1) if smeared else None,
+        )
+    baseline = run_periodic_scf(**problem)
+    paused = run_periodic_scf(**problem, pause_after_iteration=2).continuation
+    events: list[dict[str, object]] = []
+    controllers = []
+    capture = scf_engine._PeriodicSCFController._capture_boundary
+
+    def capture_boundary(controller, iteration, **options):
+        controllers.append(weakref.ref(controller))
+        state = capture(controller, iteration, **options)
+        # The stopped solver hands over its own arrays. Pressure is the wrong time to copy.
+        live = controller.progress
+        channels = live.final_spin_owned_results or (live.final_owned_results, ())
+        mixer = controller.setup.mixer
+        held = [
+            live.density,
+            *(live.spin_densities or ()),
+            *(point.eigen._compact_coefficients.values for points in channels for point in points),
+            *getattr(mixer, "_densities", ()),
+            *getattr(mixer, "_residuals", ()),
+        ]
+        assert all(a is b for a, b in zip(_boundary_arrays(state), held, strict=True))
+        return state
+
+    with monkeypatch.context() as patch:
+        _refuse_pressure(patch, after=2)
+        patch.setattr(scf_engine._PeriodicSCFController, "_capture_boundary", capture_boundary)
+        with pytest.raises(
+            PeriodicSCFAdmissionError, match="after iteration 2.*elevated pressure"
+        ) as caught:
+            run_periodic_scf(**problem, observer=RuntimeObserver(callback=events.append))
+    error = caught.value
+    handle = error.continuation
+    assert isinstance(handle, PeriodicSCFContinuation)
+    assert error.completed_iteration == handle.completed_iteration == 2
+    _assert_same_boundary(handle._state, paused._state)
+    iterations = [e["iteration"] for e in events if e["event"] == "scf_iteration"]
+    assert iterations == [1, 1, 2, 2]
+    assert events[-1]["event"] == "failure" and events[-1]["resume_eligible"]
+    # A saved error must not keep the potentials, projectors and subspaces alive.
+    assert [controller() for controller in controllers] == [None]
+    reported = pickle.loads(pickle.dumps(error))
+    assert type(reported) is PeriodicSCFAdmissionError and str(reported) == str(error)
+    assert reported.completed_iteration == 2 and reported.continuation is None
+
+    for _ in range(2):  # Continuing must leave the handle reusable.
+        resumed = run_periodic_scf(**problem, continue_from=handle)
+        assert resumed.lineage == (handle.provenance_id,)
+        assert resumed.status == baseline.status and resumed.iterations == baseline.iterations
+        assert resumed.total_energy == pytest.approx(baseline.total_energy, abs=2e-6, rel=0.0)
+        np.testing.assert_allclose(resumed.density, baseline.density, atol=2e-6, rtol=0.0)
+        for channel, expected in zip(resumed.spin_channels, baseline.spin_channels, strict=True):
+            np.testing.assert_allclose(channel.density, expected.density, atol=2e-6, rtol=0.0)
+            _assert_kpoint_values(channel.kpoints, expected.kpoints)
+        _assert_kpoint_values(resumed.kpoints, baseline.kpoints)
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_pressure_can_stop_a_continued_run_again(monkeypatch):
+    problem = _problem()
+    baseline = run_periodic_scf(**problem)
+    first = run_periodic_scf(**problem, pause_after_iteration=1).continuation
+    with monkeypatch.context() as patch:
+        _refuse_pressure(patch, after=1)
+        with pytest.raises(PeriodicSCFAdmissionError) as caught:
+            run_periodic_scf(**problem, continue_from=first)
+    second = caught.value.continuation
+    assert second.completed_iteration == 2
+    resumed = run_periodic_scf(**problem, continue_from=second)
+    assert resumed.lineage == (first.provenance_id, second.provenance_id)
+    np.testing.assert_allclose(resumed.density, baseline.density, atol=2e-6, rtol=0.0)
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_pressure_refusal_reports_routes_that_cannot_continue(monkeypatch):
+    problem = _problem()
+    for options, reason in (
+        ({"xc_functional": LDAExchangeCorrelation()}, "No continuation.*production PBE"),
+        (
+            {"pause_after_iteration": 3, "continuation_max_array_bytes": 1},
+            "No continuation.*1-byte limit",
+        ),
+    ):
+        with monkeypatch.context() as patch:
+            _refuse_pressure(patch, after=1)
+            with pytest.raises(PeriodicSCFAdmissionError, match=reason) as caught:
+                run_periodic_scf(**problem, **options)
+        assert caught.value.completed_iteration == 1
+        assert caught.value.continuation is None
+
+    # A refusal before the requested boundary never publishes an earlier checkpoint.
+    _refuse_pressure(monkeypatch, after=1)
+    with pytest.raises(PeriodicSCFAdmissionError, match="elevated pressure") as caught:
+        _run_periodic_scf_controlled(
+            **problem, checkpoint_iteration=3, checkpoint_callback=_unexpected
+        )
+    assert caught.value.continuation is None
 
 
 def _boundary_density(first: float, second: float) -> mx.array:
@@ -1149,6 +1301,8 @@ def test_nlcc_spin_ram_continuation_cpu_parity_budget_and_closures(
         "config": cfg,
     }
 
+    # Count requests for bytes only. Hold the pressure clock still.
+    monkeypatch.setattr(scf_engine, "monotonic", lambda: 0.0)
     admit_requests: list[int] = []
     orig_admit = _admission.admit
 
