@@ -408,7 +408,7 @@ def _retire(stage: _Stage) -> None:
             # see this MLX allocator, so publish any uncovered bytes first.
             overrun = allocator > max(expected[1], usage[1])
             keep = max(1, stage.floor, usage[1], allocator)
-            rows[stage.pid] = (stage.birth, allocator if overrun else min(expected[1], keep))
+            rows[stage.pid] = (stage.birth, keep)
             return {"overrun": overrun}
 
         # Invalidate before publication, even if a signal interrupts the return.

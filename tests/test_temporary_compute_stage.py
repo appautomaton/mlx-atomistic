@@ -102,6 +102,15 @@ def test_release_keeps_live_memory_once(table, rss, active, cached, expected):
     assert gate.status()["grant_bytes"] == expected * GIB
 
 
+def test_footprint_above_forecast_does_not_hide_retained_mlx_after_rss_falls(table):
+    with temporary_compute_stage(additional_bytes=5 * GIB):
+        assert gate.status()["grant_bytes"] == 8 * GIB
+        table.usage = 10 * GIB
+        table.active = 9 * GIB
+    table.usage = 7 * GIB
+    assert gate.status()["committed_bytes"] == 10 * GIB
+
+
 def test_outer_failure_and_stale_workspace_must_revalidate(table):
     w = gate.Workspace()
     with gate.workspace_scope():
