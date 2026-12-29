@@ -654,6 +654,74 @@ def test_undefined_chromophore_torsions_name_the_frame(turned, atom, place, reas
         measure_chromophore_modes(frames[1], _TORSION_SPEC)
 
 
+def _turned_torsion(rng, bend: float, origin: float) -> np.ndarray:
+    """Return a randomly turned and shifted torsion whose first angle is off by ``bend``."""
+
+    points = np.array([[-1.2, 0.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.7, -0.5, 0.9]])
+    points[0] = [-1.2 * math.cos(bend), 1.2 * math.sin(bend), 0.0]
+    turn, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    return points @ turn.T + origin * rng.uniform(-1.0, 1.0, size=3)
+
+
+@pytest.mark.parametrize("origin", [0.0, 20.0, 300.0])
+def test_float32_straight_torsions_are_refused_at_their_own_precision(origin) -> None:
+    """Rounding bends a stored straight line, by more when it lies far from the origin."""
+
+    rng = np.random.default_rng(41)
+    hidden = 0
+    for _ in range(60):
+        exact = _turned_torsion(rng, 0.0, origin)
+        stored = exact.astype(np.float32)
+        for frame in (stored, stored.astype(np.float64), mx.array(stored)):
+            with pytest.raises(ValueError, match="collinear bond vectors"):
+                measure_chromophore_modes(frame, _TORSION_SPEC)
+        with contextlib.suppress(ValueError):
+            compute_dihedrals(stored, _TORSION_SPEC.torsion_quadruplets)
+            hidden += 1
+
+        # Four times the largest possible rounding is resolved, in both precisions.
+        norms = np.linalg.norm(exact, axis=1)
+        blur = 2.0**-24 * ((norms[0] + norms[1]) / 1.2 + (norms[1] + norms[2]) / 1.4)
+        near = _turned_torsion(rng, 0.0, 0.0)
+        near[0] += 4.0 * 1.2 * max(blur, 1e-6) * _perpendicular(near[1] - near[0])
+        near = (near + exact[1] - near[1]).astype(np.float32)
+        got = measure_chromophore_modes(near, _TORSION_SPEC).torsions_deg[0]
+        np.testing.assert_array_equal(
+            got, compute_dihedrals(near, _TORSION_SPEC.torsion_quadruplets, degrees=True)
+        )
+    assert hidden > 40
+
+
+def _perpendicular(vector: np.ndarray) -> np.ndarray:
+    axis = np.eye(3)[int(np.argmin(np.abs(vector)))]
+    normal = np.cross(vector, axis)
+    return normal / np.linalg.norm(normal)
+
+
+def test_float32_limit_leaves_float64_and_other_torsions_alone(monkeypatch) -> None:
+    rng = np.random.default_rng(43)
+    # The same small bend is resolved in float64 and lost in float32.
+    fine = _turned_torsion(rng, 1e-9, 20.0)
+    assert measure_chromophore_modes(fine, _TORSION_SPEC).n_frames == 1
+    with pytest.raises(ValueError, match="float32 coordinates cannot be told"):
+        measure_chromophore_modes(fine.astype(np.float32), _TORSION_SPEC)
+
+    # Blocks of one torsion find the right frame and quadruplet among regular ones.
+    regular = _turned_torsion(rng, 0.7, 5.0)
+    frames = np.repeat(np.concatenate([regular, regular + 3.0])[None], 5, axis=0)
+    spec = ChromophoreModeSpec(((0, 1),), ((1, 2),), ((0, 1, 2, 3), (4, 5, 6, 7)))
+    frames = frames.astype(np.float32)
+    monkeypatch.setattr(ensemble_mod, "_TORSION_CHECK_ROWS", 1)
+    np.testing.assert_array_equal(
+        measure_chromophore_modes(frames, spec).torsions_deg,
+        compute_dihedrals(frames, spec.torsion_quadruplets, degrees=True),
+    )
+    frames[3, 4:] = _turned_torsion(rng, 0.0, 20.0)
+    message = r"frame 3, index 1 \(atoms \(4, 5, 6, 7\)\) is undefined because its float32"
+    with pytest.raises(ValueError, match=message):
+        measure_chromophore_modes(frames, spec)
+
+
 def test_real_zero_and_half_turn_torsions_are_kept() -> None:
     """Planar torsions are valid. A half turn is +180 degrees for both signs of zero."""
 

@@ -50,6 +50,7 @@ __all__ = [
 ]
 
 _PAIRWISE_RMSD_SCRATCH_CAP_BYTES: int = 32 << 20
+_TORSION_CHECK_ROWS: int = 4096
 _SPECTRUM_BATCH_CAP_BYTES: int = 64 << 20
 _SPECTRUM_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 # Largest error of the float32 route from its energy differences, relative to a line's peak.
@@ -1273,6 +1274,47 @@ def _pair_distances(
     return np.ascontiguousarray(np.linalg.norm(disp, axis=-1), dtype=np.float64)
 
 
+def _require_torsions_resolved_in_fp32(positions: np.ndarray, quadruplets: np.ndarray) -> None:
+    """Refuse torsions that float32 coordinates cannot tell from a straight line.
+
+    Rounding moves a float32 atom by at most ``2**-24`` times its distance from the origin.
+    For two neighbouring bonds, the shifts of their end atoms divided by the bond lengths
+    bound the sine that a straight line can show. A sine within that bound does not define a
+    torsion. Only triples whose nine coordinates are all exact float32 numbers are judged this
+    way, which also finds float32 frames that were converted to float64. Other coordinates
+    keep the float64 limit of `compute_dihedrals`.
+    """
+
+    n_frames, n_torsions = int(positions.shape[0]), int(quadruplets.shape[0])
+    width = max(1, min(n_torsions, _TORSION_CHECK_ROWS))
+    depth = max(1, _TORSION_CHECK_ROWS // width)
+    # About 50 float64 numbers for each torsion in a block.
+    _admission.ensure_workspace(512 * min(depth, n_frames) * width)
+    for start in range(0, n_frames, depth):
+        for first in range(0, n_torsions, width):
+            points = positions[start : start + depth][:, quadruplets[first : first + width]]
+            shifts = 2.0**-24 * np.linalg.norm(points, axis=-1)
+            bonds = np.diff(points, axis=2)
+            lengths = np.linalg.norm(bonds, axis=-1)
+            blur = (shifts[..., :-1] + shifts[..., 1:]) / lengths
+            normals = np.linalg.norm(np.cross(bonds[:, :, :-1], bonds[:, :, 1:]), axis=-1)
+            sines = normals / (lengths[..., :-1] * lengths[..., 1:])
+            doubtful = sines <= blur[..., :-1] + blur[..., 1:]
+            if not np.any(doubtful):
+                continue
+            exact = np.all(points.astype(np.float32) == points, axis=-1)
+            doubtful &= exact[..., :-2] & exact[..., 1:-1] & exact[..., 2:]
+            found = np.argwhere(np.any(doubtful, axis=-1))
+            if found.size:
+                frame, item = int(found[0, 0]) + start, int(found[0, 1]) + first
+                atoms = tuple(quadruplets[item].tolist())
+                msg = (
+                    f"dihedral angle at frame {frame}, index {item} (atoms {atoms}) is undefined "
+                    "because its float32 coordinates cannot be told from collinear bond vectors"
+                )
+                raise ValueError(msg)
+
+
 def measure_chromophore_modes(
     positions_angstrom: np.ndarray,
     spec: ChromophoreModeSpec,
@@ -1303,8 +1345,9 @@ def measure_chromophore_modes(
     Raises:
         ValueError: If coordinate shapes, ``spec`` indices or ``weights`` are
             invalid, or if a torsion is undefined because a bond has no length
-            or neighbouring bonds lie on one line. The message names the frame
-            and the atoms.
+            or neighbouring bonds lie on one line. For float32 coordinates this
+            includes bonds that are straight within their rounding. The message
+            names the frame and the atoms.
         MemoryError: If the torsions do not fit the shared memory budget.
     """
 
@@ -1357,6 +1400,7 @@ def measure_chromophore_modes(
 
     quadruplets = np.asarray(spec.torsion_quadruplets, dtype=np.int64).reshape(-1, 4)
     torsions_deg = compute_dihedrals(pos_3d, quadruplets, degrees=True)
+    _require_torsions_resolved_in_fp32(pos_3d, quadruplets)
     n_torsions = int(torsions_deg.shape[1])
     circ_mean_deg = np.empty((n_torsions,), dtype=np.float64)
     circ_r = np.empty((n_torsions,), dtype=np.float64)
