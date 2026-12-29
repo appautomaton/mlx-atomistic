@@ -18,6 +18,7 @@ from typing import Any, TextIO
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
 from mlx_atomistic._md_thermodynamics import _thermal_dof
@@ -62,6 +63,7 @@ from mlx_atomistic.md import (
     RuntimeReporter,
     SimulationConfig,
     _finite_boundary,
+    _MDPressureCheck,
     _NPTHotSegmentCarry,
     _NVTSegmentCarry,
     _prng_key_from_words,
@@ -2023,6 +2025,14 @@ def run_mlx(
             None if checkpoint is None else checkpoint.neighbor_policy.get("backend")
         ),
     )
+    if neighbor_manager is not None:
+        # The prepared path uses private integrators. Check before rebuilding
+        # a checkpoint generation or opening any output streams.
+        schedule_bytes = neighbor_manager._schedule_growth_bytes(
+            artifact.atom_count, advancing=steps + equilibration_steps + minimize_steps > 0,
+        )
+        if schedule_bytes:
+            _admission.admit(additional_bytes=schedule_bytes)
     if checkpoint is not None:
         _restore_checkpoint_neighbor_state(
             checkpoint,
@@ -2136,6 +2146,7 @@ def run_mlx(
                 barostat_state=barostat_state,
                 _resume_forces=resume_forces,
                 segment_carry=captured_npt_carry,
+                pressure_check=_MDPressureCheck("NPT"),
                 constraints=constraints,
                 neighbor_manager=neighbor_manager,
                 molecule_ids=system.molecule_ids,
@@ -2217,6 +2228,7 @@ def run_mlx(
                 reporters=active_reporters,
                 segment_carry=captured_nvt_carry,
                 resumed_boundary=checkpoint is not None,
+                pressure_check=_MDPressureCheck("NVT"),
                 initial_forces=None if resume_forces is None else mx.array(resume_forces),
             )
         final_state = getattr(result, "final_state", None)

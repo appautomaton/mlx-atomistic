@@ -13,6 +13,7 @@ from mlx_atomistic.io import RuntimeTraceReporter, StreamingDCDReporter
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
+from mlx_atomistic.prep import run_mlx, synthetic_prepared_system
 from mlx_atomistic.topology import Topology
 
 _POSITIONS = np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0]], dtype=np.float32)
@@ -43,6 +44,7 @@ _PME = dict(
 @pytest.fixture
 def grants(monkeypatch):
     issued = []
+    monkeypatch.setattr(md, "monotonic", lambda: 0.0)
 
     def grant(*, additional_bytes):
         assert additional_bytes > 0
@@ -51,6 +53,145 @@ def grants(monkeypatch):
 
     monkeypatch.setattr(_admission, "admit", grant)
     return issued
+
+
+def _deny_refresh(monkeypatch, *times):
+    clock = iter(times)
+    monkeypatch.setattr(md, "monotonic", lambda: next(clock))
+    original = _admission.admit
+
+    def reserve(*args, **kwargs):
+        if kwargs.get("refresh"):
+            assert not args and kwargs == {"refresh": True}
+            raise MemoryError("test pressure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", reserve)
+
+
+@pytest.mark.parametrize("ensemble", ["nve", "nvt", "npt"])
+def test_continuing_evaluations_only_use_absolute_steps(monkeypatch, grants, ensemble):
+    events = []
+    _deny_refresh(monkeypatch, 0.0, 0.6, 1.0)
+    options = {}
+    if ensemble == "npt":
+        # Both checks fall inside the first barostat interval.
+        options["barostat"] = md.MonteCarloBarostat(interval=10, seed=6)
+    with pytest.raises(MemoryError, match=rf"{ensemble.upper()} .*step 6 .*0.600 s.*test pressure"):
+        getattr(md, f"simulate_{ensemble}")(
+            _POSITIONS, _VELOCITIES, cell=Cell.cubic(8), force_terms=_HarmonicWell(),
+            config=md.SimulationConfig(
+                initial_step=3, steps=5, evaluation_interval=2, sample_interval=1,
+            ),
+            reporters=events.append, **options,
+        )
+    assert len(grants) == 1
+    assert [e.step for e in events if e.event_type == "sample"] == [3, 4, 5, 6]
+
+
+def test_compiled_langevin_checks_completed_blocks_between_recordings(monkeypatch, grants):
+    _deny_refresh(monkeypatch, 0.0, 1.2)
+    cell = Cell.cubic(8)
+    with pytest.raises(MemoryError, match="NVT .*step 2 .*test pressure"):
+        md.simulate_nvt(
+            _POSITIONS, _VELOCITIES, cell=cell,
+            force_terms=md.LennardJonesPotential(cutoff=2.5),
+            neighbor_manager=NeighborListManager(cell, cutoff=2.5, skin=0.6),
+            config=md.SimulationConfig(
+                steps=6, block_size=2, evaluation_interval=6, sample_interval=6,
+                diagnostic_interval=6,
+            ),
+        )
+
+
+def test_allowed_refresh_preserves_nvt_evaluations_and_state(monkeypatch, grants):
+    options = dict(
+        force_terms=_HarmonicWell(),
+        thermostat=md.LangevinThermostat(seed=22),
+        config=md.SimulationConfig(
+            steps=10, evaluation_interval=2, sample_interval=10, diagnostic_interval=10,
+        ),
+    )
+    evaluations = []
+    evaluate = mx.eval
+
+    def record(*values):
+        evaluations.append(len(values))
+        return evaluate(*values)
+
+    monkeypatch.setattr(mx, "eval", record)
+    reference = md._simulate_nvt(_POSITIONS, _VELOCITIES, **options)
+    baseline = evaluations.copy()
+    evaluations.clear()
+    clock = iter([0.0, 1.0, 1.8, 2.0, 2.1])
+    monkeypatch.setattr(md, "monotonic", lambda: next(clock))
+    admit = _admission.admit
+    refreshes = []
+
+    def reserve(**kwargs):
+        if kwargs == {"refresh": True}:
+            refreshes.append(len(evaluations))
+            return 2**30
+        return admit(**kwargs)
+
+    monkeypatch.setattr(_admission, "admit", reserve)
+    result = md.simulate_nvt(_POSITIONS, _VELOCITIES, **options)
+    assert len(grants) == 1 and len(refreshes) == 2
+    assert 0 < refreshes[0] < refreshes[1] < len(evaluations)
+    assert evaluations == baseline
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            getattr(result.final_state, name), getattr(reference.final_state, name)
+        )
+
+
+def test_npt_checks_after_barostat_events_and_before_next_segment(monkeypatch, grants):
+    events = []
+    _deny_refresh(monkeypatch, 0.0, 0.7, 1.1)
+    with pytest.raises(MemoryError, match="NPT .*step 4 .*test pressure"):
+        md.simulate_npt(
+            _POSITIONS, _VELOCITIES, cell=Cell.cubic(8), force_terms=_HarmonicWell(),
+            barostat=md.MonteCarloBarostat(interval=2, seed=6),
+            config=md.SimulationConfig(steps=6, sample_interval=2, evaluation_interval=25),
+            reporters=events.append,
+        )
+    assert [(e.event_type, e.step) for e in events if e.event_type != "diagnostic"] == [
+        ("sample", 0), ("sample", 2), ("barostat", 2), ("sample", 4), ("barostat", 4),
+    ]
+
+
+@pytest.mark.parametrize("ensemble", ["nve", "nvt", "npt"])
+@pytest.mark.parametrize("steps", [0, 1])
+def test_no_continuation_check_after_final_step(monkeypatch, grants, ensemble, steps):
+    _deny_refresh(monkeypatch, 0.0, 5.0)
+    options = {}
+    if ensemble == "npt":
+        options["barostat"] = md.MonteCarloBarostat(interval=1, seed=6)
+    result = getattr(md, f"simulate_{ensemble}")(
+        _POSITIONS, _VELOCITIES, cell=Cell.cubic(8), force_terms=_HarmonicWell(),
+        config=md.SimulationConfig(steps=steps, evaluation_interval=1), **options,
+    )
+    assert result.final_state.step == steps
+    assert len(grants) == 1
+
+
+@pytest.mark.parametrize(
+    ("equilibrate", "times", "boundary"),
+    [
+        (0, (0.0, 1.1), "NVT stopped after evaluated step 25"),
+        (2, (0.0, 1.1), "NVT equilibration stopped after evaluated step 2"),
+        (2, (0.0, 0.6, 1.1), "NVT production stopped after evaluated step 25"),
+    ],
+)
+def test_prepared_nvt_one_clock_across_phases(monkeypatch, equilibrate, times, boundary):
+    _deny_refresh(monkeypatch, *times)
+    outputs = {}
+    with pytest.raises(MemoryError, match=boundary):
+        run_mlx(
+            synthetic_prepared_system(), steps=26, temperature=1.0, minimize_steps=0,
+            equilibration_steps=equilibrate, _capture_outputs=outputs,
+        )
+    assert "checkpoint" not in outputs and "trajectory" not in outputs
 
 
 @pytest.mark.parametrize("ensemble", ["nve", "nvt", "npt", "minimize"])

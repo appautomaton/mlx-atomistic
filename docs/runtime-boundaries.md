@@ -40,7 +40,7 @@ Use the smallest handoff that preserves the required state.
 | --- | --- | --- |
 | Inspect and advance MD | [`sim.inspect()` and `sim.run(steps)`](production-md.md#interactive-in-memory-simulation-runtime) | Keep the same live session. Check the current step and time. |
 | Analyze samples in a child process | [`sim.attach_sink(ring)`](md-shared-memory.md) | Pass the reader its anonymous pipes at launch. Finish all array use before acknowledging the sample. Only the simulation owner advances the integrator. |
-| Resume periodic PBE | `run_periodic_scf(..., continue_from=result.continuation)` | Require a paused result and the same process and calculation inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
+| Resume periodic PBE | `run_periodic_scf(..., continue_from=handle)` | Use a nonempty continuation from a paused result or a [pressure refusal](dft-scf-core.md#host-memory-pressure-during-a-run) in the same process with unchanged inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
 | Move a molecule to a nearby geometry | [`project_scf_guess`](#molecular-scf-results-and-starting-guesses) | Use the same atom order, coordinate frame, charge, spin and orbital basis. Build the target integrals for the new coordinates. |
 | Change a molecular embedding field | `vacuum.with_point_charges(system, basis, field)` | Keep the quantum geometry, electron count and bases fixed. Solve the electronic state for each field. |
 
@@ -586,6 +586,18 @@ This also covers the standalone `CHARMMNBFIXPairOverridePotential`. If
 the forecast is refused before the first step, the session remains usable.
 The batched replica runner counts shared pair data once and reserves the
 position-dependent workspace for every replica.
+
+For `mlx_interaction32`, `Simulation.run`, the direct NVE, NVT and NPT
+functions and `prep.run_mlx` estimate packed neighbor schedules before
+advancing. A cell proposal or neighbor rebuild can hold two generations
+at once. The forecast counts shared atom order and special work once per
+generation, and credits the live schedule already in the allocator sample.
+The initial estimate uses box density, the search radius and topology row
+counts. It assumes nearby exclusions and 1–4 pairs usually share blocks.
+A live manager uses retained capacities and the next growth increment.
+Nonlocal exclusions, clustering or rapid compression can exceed this estimate. It covers
+the packed arrays only. Sorting, build temporaries and force scratch have
+separate costs. The estimate does not construct a neighbor list.
 
 This is cooperative admission of estimated peaks. It cannot enforce a
 kernel memory ceiling, prevent swap or isolate other software. Account

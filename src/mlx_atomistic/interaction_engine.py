@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
-from math import ceil, isfinite
+from math import ceil, isfinite, pi
 from time import perf_counter
 
 import mlx.core as mx
@@ -643,6 +643,12 @@ class _Interaction32ScheduleCapacity:
     def special_work(self) -> int:
         return 2 * self.special_tiles
 
+    def packed_bytes(self, padded_atoms: int, *, inner: bool = False) -> int:
+        """Count allocated schedule columns, sharing order and special work across skins."""
+        ordinary = self.ordinary_tiles * (4 + 32 * 4 + 4) + self.ordinary_groups * 8
+        special = self.special_work * (4 + 4 + 32 * 4 + 32 * 4 + 32 * 4 + 4)
+        return 4 * padded_atoms + special + (2 if inner else 1) * ordinary
+
 
 @dataclass(frozen=True)
 class _Interaction32Generation:
@@ -782,16 +788,7 @@ class _DeviceFusedHalfSchedule32:
         """Estimate resident schedule storage from its packed device arrays."""
 
         if self.generation is not None:
-            capacity = self.generation.capacity
-            ordinary_tile_bytes = 4 + 32 * 4 + 4
-            ordinary_group_bytes = 2 * 4
-            special_work_bytes = 4 + 4 + 32 * 4 + 32 * 4 + 32 * 4 + 4
-            return (
-                self.padded_atom_count * 4
-                + capacity.ordinary_tiles * ordinary_tile_bytes
-                + capacity.ordinary_groups * ordinary_group_bytes
-                + capacity.special_work * special_work_bytes
-            )
+            return self.generation.capacity.packed_bytes(self.padded_atom_count)
         arrays = (
             self.atom_order,
             self.ordinary_left_blocks,
@@ -1278,16 +1275,21 @@ def _interaction32_capacity_for_inventory(
 ) -> _Interaction32ScheduleCapacity:
     """Return retained or grown capacity for one logical inventory."""
 
+    return _interaction32_capacity_for_counts(
+        inventory.ordinary_tile_count,
+        inventory.ordinary_group_count,
+        inventory.special_tile_count,
+        current,
+    )
+
+
+def _interaction32_capacity_for_counts(
+    tiles: int, groups: int, special: int, current: _Interaction32ScheduleCapacity | None,
+) -> _Interaction32ScheduleCapacity:
     required = _Interaction32ScheduleCapacity(
-        ordinary_tiles=_interaction32_reserved_capacity(
-            inventory.ordinary_tile_count
-        ),
-        ordinary_groups=_interaction32_reserved_capacity(
-            inventory.ordinary_group_count
-        ),
-        special_tiles=_interaction32_reserved_capacity(
-            inventory.special_tile_count
-        ),
+        _interaction32_reserved_capacity(tiles),
+        _interaction32_reserved_capacity(groups),
+        _interaction32_reserved_capacity(special),
     )
     if current is None:
         return required
@@ -1296,6 +1298,48 @@ def _interaction32_capacity_for_inventory(
         ordinary_groups=max(current.ordinary_groups, required.ordinary_groups),
         special_tiles=max(current.special_tiles, required.special_tiles),
     )
+
+
+def _interaction32_schedule_bytes(
+    atoms: int,
+    *,
+    topology_rows: int,
+    tiles_per_group: int,
+    current: _Interaction32ScheduleCapacity | None,
+    inner: bool,
+    search_radius: float,
+    volume: float | None,
+) -> int:
+    """Estimate one packed generation without building a spatial inventory."""
+    blocks = (atoms + _INTERACTION_TILE_SIZE - 1) // _INTERACTION_TILE_SIZE
+    pairs = blocks * (blocks - 1) // 2
+    # Each right atom enters at most one of three buckets per left block.
+    # Rounding three buckets to whole tiles costs at most two extra tiles.
+    left = max(0, blocks - 1)
+    max_tiles = pairs + 2 * left
+    max_special = blocks + min(topology_rows, pairs)
+    if current is None:
+        # Cold estimate for a spatially sorted, roughly uniform box. Expand
+        # the search sphere by one mean block width for the two block radii.
+        # Clustering can exceed this estimate. Never build pairs to size it.
+        fraction = 1.0
+        if volume is not None and volume > 0 and blocks:
+            radius = search_radius + (volume / blocks) ** (1.0 / 3.0)
+            fraction = min(1.0, (4 * pi / 3) * radius**3 / volume)
+        tiles = ceil(pairs * fraction) + 2 * left
+        groups = min(tiles, (tiles + 3 * left * (tiles_per_group - 1)) // tiles_per_group)
+        # Local exclusions and 1-4 terms share block pairs after spatial
+        # sorting. Allow eight special tiles per block (the molecular fixtures
+        # use up to 6.3), or more for dense tables at eight rows per tile.
+        special = min(max_special, max(8 * blocks, blocks + (topology_rows + 7) // 8))
+    else:
+        # Budget the next overflow quantum of each retained column. A retry
+        # after a larger density change can grow more than one quantum.
+        tiles = min(max_tiles, current.ordinary_tiles + 1)
+        groups = min(max_tiles, current.ordinary_groups + 1)
+        special = min(max_special, current.special_tiles + 1)
+    capacity = _interaction32_capacity_for_counts(tiles, groups, special, current)
+    return capacity.packed_bytes(blocks * _INTERACTION_TILE_SIZE, inner=inner)
 
 
 def _interaction32_capacity_overflow_fields(

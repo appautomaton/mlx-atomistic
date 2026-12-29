@@ -154,6 +154,38 @@ For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
 The simulation owner keeps the live state and sends only requested samples.
 
+### When memory pressure stops a run
+
+`Simulation.run`, `simulate_nve`, `simulate_nvt`, `simulate_npt` and the
+integration phases of `run_minimize_then_nvt` and `prep.run_mlx` recheck the
+[shared compute budget](runtime-boundaries.md#shared-compute-budget) after
+about a second, at the next evaluation boundary with steps left to run.
+A long force evaluation or compiled block can delay the check. An NPT step
+with a volume proposal finishes the move and forwards its events first.
+The timer alone never rejects the last requested step.
+
+The MD timer does not cover standalone steered MD, metadynamics,
+replica exchange, batched ligand/receptor runs and minimization loops.
+
+- After a `Simulation.run` error, check `sim.advance_incomplete` first.
+  If it is false, inspect `sim.step`. A refusal at a committed boundary
+  preserves the state and random streams, even if a request for more memory
+  fails after the final step. You can checkpoint that state or run only the
+  remaining steps on the same object once memory is available.
+- If `sim.advance_incomplete` is true, restore a checkpoint taken before
+  the failed advance. A force evaluation can fail inside a step, including
+  when periodic SCF stops for memory pressure. An SCF continuation can
+  resume the electronic calculation alone. It cannot restore the MD step.
+- For the direct and prepared calls above, a refusal at the timed MD check
+  raises `MemoryError` with the last evaluated step and the longest observed
+  interval between boundaries. Resumed steps use the
+  checkpoint's numbering. NVT equilibration and production each count from
+  zero. These calls return no partial trajectory or restart at that step.
+  Start again from the original input or an earlier compatible checkpoint.
+  Requested streams and reporters can already contain observations, so
+  avoid appending duplicate samples when replaying. A sample alone cannot
+  restore the random streams.
+
 ### Continue from another Python client
 
 Use the optional local MD worker when the Python client needs to exit between
@@ -349,8 +381,11 @@ nonperiodic systems so that all frames share the same box convention.
 
 For a boundary check, pass `max_working_set_bytes` to `sim.run`. It counts
 process-wide MLX active and cached bytes plus this session's projected NumPy
-frame allocation, including unused capacity. The first check precedes frame
-allocation. Subsequent checks occur at most `evaluation_interval` steps apart.
+frame allocation, including unused capacity. It also includes declared
+sample scratch and the [Interaction32 replacement schedule](runtime-boundaries.md#shared-compute-budget).
+A ceiling that covered only the current schedule can now fail before the
+first step. The first check precedes frame allocation. Subsequent checks
+occur at most `evaluation_interval` steps apart.
 On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
 from the last committed step. The sampled peak excludes temporary allocations
 between checks, other host allocations and OS swap.

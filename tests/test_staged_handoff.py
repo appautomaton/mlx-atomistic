@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mlx_atomistic import md
+from mlx_atomistic import _admission, md
 from mlx_atomistic.forcefields import PositionalRestraintPotential
 from mlx_atomistic.prep import cli, runner
 from mlx_atomistic.prep.io import synthetic_prepared_system
@@ -121,9 +121,8 @@ def test_prepared_npt_checks_groups_before_velocities_stages_and_output(monkeypa
 
 
 def test_prepared_npt_checkpoint_resumes_both_random_streams_without_replay(monkeypatch):
-    import mlx_atomistic.md as md
-
     prepared = _prepared("npt")
+    monkeypatch.setattr(md, "monotonic", lambda: 0.0)
 
     def run(steps, checkpoint=None):
         outputs = {}
@@ -160,7 +159,26 @@ def test_prepared_npt_checkpoint_resumes_both_random_streams_without_replay(monk
         pytest.fail("restoring a live key must not replay earlier Langevin steps")
 
     monkeypatch.setattr(md, "_advance_prng_key", no_replay)
+    # Start the two attempts at the same saved step 3. Check at completed
+    # barostat steps 4 and 6 even though the evaluation interval is 25.
+    times = iter([0.0, 0.6, 1.1, 5.0, 6.1, 6.9])
+    monkeypatch.setattr(md, "monotonic", lambda: next(times))
+    original = _admission.admit
+    refreshes = []
+
+    def reserve(*args, **kwargs):
+        if kwargs.get("refresh"):
+            refreshes.append(kwargs)
+            if len(refreshes) == 1:
+                raise MemoryError("test pressure")
+            return 2**30
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_admission, "admit", reserve)
+    with pytest.raises(MemoryError, match="NPT .*step 6 .*test pressure"):
+        run(4, boundary)
     resumed, actual = run(4, boundary)
+    assert refreshes == [{"refresh": True}] * 2
     assert resumed.step == whole.step == 7
     for key in ("positions", "velocities", "forces"):
         np.testing.assert_array_equal(
