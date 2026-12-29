@@ -542,6 +542,7 @@ def test_pressure_handle_is_bound_to_the_inputs_at_entry(nlcc_ram_case, monkeypa
         assert caught.value.continuation is None
         assert "identity changed during the run" in str(caught.value)
     else:
+        assert caught.value.continuation is not None
         resumed = run_periodic_scf(**problem, continue_from=caught.value.continuation)
         assert resumed.converged
 

@@ -69,9 +69,9 @@ net magnetization stays without spin polarization.
 Periodic SCF reserves its estimated peak before the first iteration. Other
 programs can still use up host memory later. After an accepted iteration,
 `run_periodic_scf(...)` rechecks host pressure if more iterations remain and
-at least a second has passed since the last check. The check requests no
-memory and evaluates no arrays. A converged, paused or final iteration returns
-its result without another check.
+at least a second has passed since the last check. A successful refresh
+requests no additional memory and evaluates no arrays. A converged, paused
+or final iteration returns its result without another check.
 
 A refusal raises `PeriodicSCFAdmissionError`, a `MemoryError`, before the next
 iteration starts. Its `continuation` holds the density, orbitals and mixing
@@ -94,15 +94,19 @@ if saved is not None:
     result = run_periodic_scf(**inputs, continue_from=saved)
 ```
 
-Pass a starting guess only to the first call. The continued run reserves its
-own workspace, so it can also be refused. The handle stays valid.
+Pass a starting guess only to the first call. Keep the calculation inputs
+unchanged throughout the solve, including during observer callbacks. The
+identity check compares the inputs at entry and handoff. It cannot detect
+an edit that was undone in between. Keep the handle alone after a refusal
+so the exception traceback can release caller data. The continued run
+reserves its own workspace, so it can also be refused. The handle stays valid.
 Nothing is written to disk, and the state ends with the process.
 
 `continuation` is `None` for a custom functional, for the fixed plane-wave
 bases inside variable-cell work and for `run_periodic_scf_checkpointed(...)`.
 It is also `None` if the handle would exceed `continuation_max_array_bytes`, if
-an input changed during the run, or if an input has no stable identity, such as
-a NumPy scalar in a GTH parameter. The error message gives the reason.
+the input identities differ, or if an input has no stable identity, such as
+a NumPy float32 scalar in a GTH parameter.
 Relaxation, phonon and MD drivers pass the error on, and the last accepted
 step of a relaxation survives only in its own checkpoint. A check can happen
 only between complete SCF iterations over every k-point and spin channel, so

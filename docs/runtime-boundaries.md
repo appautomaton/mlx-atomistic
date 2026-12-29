@@ -40,7 +40,7 @@ Use the smallest handoff that preserves the required state.
 | --- | --- | --- |
 | Inspect and advance MD | [`sim.inspect()` and `sim.run(steps)`](production-md.md#interactive-in-memory-simulation-runtime) | Keep the same live session. Check the current step and time. |
 | Analyze samples in a child process | [`sim.attach_sink(ring)`](md-shared-memory.md) | Pass the reader its anonymous pipes at launch. Finish all array use before acknowledging the sample. Only the simulation owner advances the integrator. |
-| Resume periodic PBE | `run_periodic_scf(..., continue_from=result.continuation)` | Require a paused result and the same process and calculation inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
+| Resume periodic PBE | `run_periodic_scf(..., continue_from=handle)` | Use a nonempty continuation from a paused result or a [pressure refusal](dft-scf-core.md#host-memory-pressure-during-a-run) in the same process with unchanged inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
 | Move a molecule to a nearby geometry | [`project_scf_guess`](#molecular-scf-results-and-starting-guesses) | Use the same atom order, coordinate frame, charge, spin and orbital basis. Build the target integrals for the new coordinates. |
 | Change a molecular embedding field | `vacuum.with_point_charges(system, basis, field)` | Keep the quantum geometry, electron count and bases fixed. Solve the electronic state for each field. |
 
