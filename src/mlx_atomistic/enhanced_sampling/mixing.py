@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
-from itertools import combinations
-from math import inf, isfinite, nan, sqrt
+from math import isclose, nan
 from statistics import NormalDist
 from typing import Literal
 
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic._autocorrelation import autocorrelation_bytes, series_length
+from mlx_atomistic._autocorrelation import _declared_shape, autocorrelation_bytes
 from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _as_real_float64_array,
     _freeze_array,
@@ -22,32 +21,35 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
 )
 
 MixingStatus = Literal["pass", "conflict", "insufficient", "not_applicable"]
-_Kind = Literal["start", "window", "run", "drift", "estimate"]
+_LEVELS = ("start", "window", "run")
 
 
 @dataclass(frozen=True, eq=False)
 class HiddenStateRun:
     """One continuous trajectory of a biased coordinate and a hidden state.
 
+    The frames must be consecutive and evenly spaced, without gaps. All runs in
+    one analysis must share the same spacing.
+
     Args:
-        start: Identifier of the independent starting point. Runs that share a
-            starting structure or continue one another share an identifier.
-        window: Identifier of the bias. Unbiased runs form a window as well.
+        start: Name or number of the independent starting point. Runs that share
+            a starting structure or continue one another share an identifier.
+        window: Name or number of the bias. Unbiased runs form a window as well.
         coordinate: Biased coordinate for each stored frame, shape ``(N,)``.
         state: Hidden state for each stored frame, shape ``(N,)``. Use the
             integers 0 and 1 for the two state cores and -1 between them.
-        sample_interval: Optional time between stored frames, in any unit.
-            Defaults to ``None``.
+        sample_interval: Optional time between stored frames, in any unit. Give
+            it for every run or for none. Defaults to ``None``.
     """
 
-    start: Hashable
-    window: Hashable
+    start: str | int
+    window: str | int
     coordinate: np.ndarray
     state: np.ndarray
     sample_interval: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HiddenStateRunSummary:
     """Hidden-state evidence contained in one run.
 
@@ -67,8 +69,8 @@ class HiddenStateRunSummary:
             stays with one core.
     """
 
-    start: Hashable
-    window: Hashable
+    start: str | int
+    window: str | int
     n_samples: int
     effective_samples: float
     forward_passages: int
@@ -77,35 +79,41 @@ class HiddenStateRunSummary:
     independent_sample_time: float | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HiddenStateComparison:
-    """Difference between two estimates that agree in a mixed ensemble.
+    """Difference between two values that agree in a mixed ensemble.
 
     Args:
-        kind: ``"start"``, ``"window"`` and ``"run"`` compare one group with the
-            other groups in the same coordinate bin. ``"drift"`` compares the
-            first halves of all runs with the second halves. ``"estimate"``
-            compares the supplied estimates of two starts.
-        label: Identifier of the group. A run uses ``(start, window)``, an
-            estimate the two start identifiers and a drift ``None``.
+        kind: ``"start"``, ``"window"`` and ``"run"`` compare groups of runs in
+            one coordinate bin. ``"drift"`` compares the first and second halves
+            of all runs, and ``"start_drift"``, ``"window_drift"`` and
+            ``"run_drift"`` those of one group. ``"estimate"`` compares the
+            supplied estimates.
+        label: Identifier of the group. A run uses ``(start, window)``. ``None``
+            stands for all runs.
+        reference_label: Identifier of the second group. ``None`` stands for all
+            other groups, or for the second halves of the same runs.
         coordinate_bin: Lower and upper edge of the bin, or ``None`` for an
             estimate.
-        state: Hidden state whose share is compared, or ``None`` for an
-            estimate.
-        value: Share in the group, share in the first halves, or first estimate.
-        reference: Share in the other groups, share in the second halves, or
-            second estimate.
+        state: ``1`` for the share of state 1 among the frames in a core. ``-1``
+            for the share of frames between the cores. ``None`` for an estimate.
+        value: Share or estimate of the group, or the share in the first halves.
+        reference: The same quantity for the second side.
         lower: Lower limit of ``value - reference`` at the requested confidence.
+            For starts and estimates that agree or stay unresolved, the limits
+            belong to the lowest and highest value and cover every pair.
         upper: Upper limit of ``value - reference`` at the requested confidence.
         effective_samples: Effective samples behind ``value`` and ``reference``.
             Both are ``nan`` for an estimate.
-        status: ``"agree"`` when the limits lie within the tolerance,
-            ``"conflict"`` when the difference exceeds the tolerance after a
-            correction for the number of comparisons, else ``"unresolved"``.
+        status: ``"agree"`` when the limits lie within the tolerance and
+            ``"unresolved"`` when they do not. ``"conflict"`` when the difference
+            exceeds the tolerance after a correction for the number of tests. A
+            conflict uses the error bars that the runs report themselves.
     """
 
-    kind: _Kind
-    label: Hashable
+    kind: str
+    label: str | int | tuple[str | int, str | int] | None
+    reference_label: str | int | tuple[str | int, str | int] | None
     coordinate_bin: tuple[float, float] | None
     state: int | None
     value: float
@@ -127,15 +135,14 @@ class HiddenStateMixingResult:
             ``"runs"``, ``"drift"``, ``"passages"``, ``"coverage"`` and
             ``"estimates"``. A check that has no input is ``"not_applicable"``.
         reasons: One sentence for each check that did not pass.
-        comparisons: Every comparison that the verdict rests on.
+        comparisons: Every comparison that a pass requires, and every conflict.
         runs: Hidden-state evidence of each run, in input order.
         starts: Start identifiers in order of first appearance.
         windows: Window identifiers in order of first appearance.
         coordinate_edges: Bin edges, shape ``(B + 1,)``.
-        start_effective_samples: Effective samples of each start in each bin,
-            shape ``(S, B)``.
-        window_effective_samples: Effective samples of each window in each bin,
-            shape ``(W, B)``. Two windows overlap where both have enough.
+        start_effective_samples: Independent hidden-state evidence of each start
+            in each bin, shape ``(S, B)``. Only frames in a core count.
+        window_effective_samples: The same for each window, shape ``(W, B)``.
     """
 
     verdict: Literal["pass", "conflict", "insufficient"]
@@ -143,8 +150,8 @@ class HiddenStateMixingResult:
     reasons: tuple[str, ...]
     comparisons: tuple[HiddenStateComparison, ...]
     runs: tuple[HiddenStateRunSummary, ...]
-    starts: tuple[Hashable, ...]
-    windows: tuple[Hashable, ...]
+    starts: tuple[str | int, ...]
+    windows: tuple[str | int, ...]
     coordinate_edges: np.ndarray = field(repr=False)
     start_effective_samples: np.ndarray = field(repr=False)
     window_effective_samples: np.ndarray = field(repr=False)
@@ -157,42 +164,85 @@ class HiddenStateMixingResult:
 
 
 @dataclass(frozen=True)
-class _Difference:
-    """One comparison before the number of comparisons is known."""
+class _Tests:
+    """Comparisons of one kind as columns. Row ``-1`` stands for pooled runs."""
 
-    kind: _Kind
-    label: Hashable
-    groups: tuple[Hashable, ...]
-    bin_index: int | None
-    state: int | None
-    value: float
-    reference: float
-    sizes: tuple[float, float]
-    tolerance: float
-    standard_error: float | None = None
-    comparable: bool = True
+    kind: str
+    rows: np.ndarray
+    others: np.ndarray
+    states: np.ndarray
+    bins: np.ndarray
+    value: np.ndarray
+    reference: np.ndarray
+    # Effective samples of both sides, or their standard errors for estimates.
+    first: np.ndarray
+    second: np.ndarray
+    # Tests that these rows stand for. An extreme pair represents all pairs.
+    family: int
 
-    def limits(self, z: float) -> tuple[float, float]:
+    def take(self, index: np.ndarray) -> _Tests:
+        columns = [
+            getattr(self, name)[index]
+            for name in ("rows", "others", "states", "bins", "value", "reference", "first",
+                         "second")
+        ]
+        return _Tests(self.kind, *columns, self.family)
+
+    def limits(self, z: float) -> tuple[np.ndarray, np.ndarray]:
         difference = self.value - self.reference
-        if self.standard_error is not None:
-            return difference - z * self.standard_error, difference + z * self.standard_error
-        if not min(self.sizes) > 0.0:
-            return -1.0, 1.0
+        if self.kind == "estimate":
+            half = z * np.hypot(self.first, self.second)
+            return difference - half, difference + half
         # Newcombe's interval from two Wilson intervals. It keeps a nonzero
         # width when a share is exactly 0 or 1.
-        low_a, high_a = _wilson_interval(self.value, self.sizes[0], z)
-        low_b, high_b = _wilson_interval(self.reference, self.sizes[1], z)
+        low_a, high_a = _wilson_interval(self.value, self.first, z)
+        low_b, high_b = _wilson_interval(self.reference, self.second, z)
         return (
-            difference - sqrt((self.value - low_a) ** 2 + (high_b - self.reference) ** 2),
-            difference + sqrt((high_a - self.value) ** 2 + (self.reference - low_b) ** 2),
+            difference - np.hypot(self.value - low_a, high_b - self.reference),
+            difference + np.hypot(high_a - self.value, self.reference - low_b),
         )
 
 
-def _wilson_interval(share: float, size: float, z: float) -> tuple[float, float]:
-    scale = 1.0 + z * z / size
-    center = (share + 0.5 * z * z / size) / scale
-    half = z * sqrt(share * (1.0 - share) / size + 0.25 * z * z / size**2) / scale
-    return max(0.0, center - half), min(1.0, center + half)
+@dataclass(frozen=True)
+class _Shares:
+    """Shares of all runs, or of groups of runs, for one part of each trajectory.
+
+    ``claimed`` counts the effective samples that a run reports for itself. A run
+    that never leaves its core claims many. ``proven`` never exceeds the number
+    of independent hidden-state observations, and is zero for such a run. Claims
+    reveal a contradiction. Only proven samples support a pass.
+    The arrays have the shape ``(groups, 2, B)``. The two rows hold the share of
+    state 1 among the frames in a core and the share of frames between cores.
+    """
+
+    claimed: np.ndarray
+    proven: np.ndarray
+    claimed_share: np.ndarray
+    proven_share: np.ndarray
+
+    def grouped(self, code: np.ndarray, n_groups: int) -> _Shares:
+        """Pool runs with weights equal to their effective samples."""
+
+        def pool(size: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            total = np.zeros((n_groups, *size.shape[1:]))
+            weighted = np.zeros_like(total)
+            np.add.at(total, code, size)
+            np.add.at(weighted, code, size * share)
+            np.divide(weighted, total, out=weighted, where=total > 0.0)
+            return total, np.clip(weighted, 0.0, 1.0, out=weighted)
+
+        claimed, claimed_share = pool(self.claimed, self.claimed_share)
+        proven, proven_share = pool(self.proven, self.proven_share)
+        return _Shares(claimed, proven, claimed_share, proven_share)
+
+
+def _wilson_interval(
+    share: np.ndarray, size: np.ndarray, z: float
+) -> tuple[np.ndarray, np.ndarray]:
+    ratio = z * z / size
+    center = (share + 0.5 * ratio) / (1.0 + ratio)
+    half = np.sqrt(ratio * (share * (1.0 - share) + 0.25 * ratio)) / (1.0 + ratio)
+    return np.maximum(center - half, 0.0), np.minimum(center + half, 1.0)
 
 
 def _validate_count(value: object, *, name: str) -> int:
@@ -204,29 +254,47 @@ def _validate_count(value: object, *, name: str) -> int:
     return count
 
 
-def _validate_fraction(value: object, *, name: str) -> float:
+def _validate_fraction(value: object, *, name: str, above: float = 0.0) -> float:
     fraction = _validate_positive_scalar(value, name=name)
-    if fraction >= 1.0:
-        raise ValueError(f"{name} must be between 0 and 1")
+    if not above < fraction < 1.0:
+        raise ValueError(f"{name} must be between {above:g} and 1")
     return fraction
+
+
+def _validate_identifier(value: object, *, name: str) -> str | int:
+    """Accept text and integers. Other types can compare equal by accident."""
+
+    if isinstance(value, str) and value.strip():
+        return str(value)
+    if isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)):
+        return int(value)
+    raise ValueError(f"{name} must be an integer or a non-empty string, got {value!r}")
 
 
 def _validate_edges(value: object, period: float | None) -> np.ndarray:
     edges = _as_real_float64_array(value, name="coordinate_edges")
-    if edges.ndim != 1 or edges.size < 2 or not np.all(np.isfinite(edges)):
-        raise ValueError("coordinate_edges must be a finite 1D array with at least two edges")
-    if np.any(np.diff(edges) <= 0.0):
-        raise ValueError("coordinate_edges must increase strictly")
+    if edges.ndim != 1 or not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0.0):
+        raise ValueError("coordinate_edges must be finite and increase strictly")
     if period is not None and edges[-1] - edges[0] > period * (1.0 + 1e-12):
         raise ValueError("coordinate_edges must not span more than coordinate_period")
     return edges
 
 
-def _read_run(run: HiddenStateRun) -> tuple[np.ndarray, np.ndarray]:
-    name = f"run {(run.start, run.window)!r}"
+def _declared_length(run: HiddenStateRun, name: str) -> int:
+    """Return the number of frames without reading or converting them."""
+
+    shape = _declared_shape(run.coordinate)
+    if len(shape) != 1 or shape[0] < 1:
+        raise ValueError(f"coordinate of {name} must be a non-empty 1D array")
+    if _declared_shape(run.state) != shape:
+        raise ValueError(f"state of {name} must have the shape of its coordinate")
+    return shape[0]
+
+
+def _read_run(run: HiddenStateRun, name: str) -> tuple[np.ndarray, np.ndarray]:
     coordinate = _as_real_float64_array(run.coordinate, name=f"coordinate of {name}")
-    if coordinate.ndim != 1 or coordinate.size < 1 or not np.all(np.isfinite(coordinate)):
-        raise ValueError(f"coordinate of {name} must be a finite, non-empty 1D array")
+    if not np.all(np.isfinite(coordinate)):
+        raise ValueError(f"coordinate of {name} must be finite")
     raw = np.asarray(run.state)
     if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
         raise ValueError(f"state of {name} must contain integers")
@@ -234,20 +302,43 @@ def _read_run(run: HiddenStateRun) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"state of {name} must have the shape of its coordinate")
     if np.any((raw < -1) | (raw > 1)):
         raise ValueError(f"state of {name} must contain only -1, 0 and 1")
-    return coordinate, raw.astype(np.int8)
+    return np.ascontiguousarray(coordinate), raw.astype(np.int8)
+
+
+def _workspace_bytes(
+    n_runs: int, n_bins: int, longest: int, n_frames: int, floor: float
+) -> int:
+    """Forecast every array and object that is alive at the same time.
+
+    A group needs ``floor`` effective samples in a bin before it is compared, and
+    all groups share the stored frames. That bounds the comparisons as well.
+    """
+
+    cells = n_runs * n_bins
+    compared = min(cells, int(min(n_frames / floor, cells)) + 1) + n_bins
+    return (
+        autocorrelation_bytes(longest)
+        + 96 * longest
+        # Tables for each run and bin, and their sums over groups.
+        + 1024 * cells
+        # Two quantities on three levels, each with whole runs and halves. A
+        # test and its public record take about 512 bytes.
+        + 8192 * compared
+        + 4096 * n_runs
+        + 65_536
+    )
 
 
 def _sustained_passages(state: np.ndarray, min_dwell: int) -> tuple[int, int]:
-    """Count passages between visits that last, ignoring brief recrossings."""
+    """Count passages between visits with enough frames inside the core."""
 
-    visited = np.flatnonzero(state >= 0)
-    if visited.size == 0:
+    labels = state[state >= 0]
+    if labels.size == 0:
         return 0, 0
-    labels = state[visited]
     changed = np.flatnonzero(labels[1:] != labels[:-1]) + 1
     first = np.concatenate(([0], changed))
     last = np.concatenate((changed - 1, [labels.size - 1]))
-    kept = labels[first][visited[last] - visited[first] + 1 >= min_dwell]
+    kept = labels[first][last - first + 1 >= min_dwell]
     steps = np.diff(kept)
     return int(np.count_nonzero(steps == 1)), int(np.count_nonzero(steps == -1))
 
@@ -266,6 +357,14 @@ def _last_core(state: np.ndarray) -> np.ndarray:
     return state[visited[np.maximum(latest, 0)]].astype(np.float64)
 
 
+def _hidden_observations(core: np.ndarray) -> float:
+    """Return the independent observations of the hidden state in a series."""
+
+    if np.all(core == core[0]):
+        return 1.0
+    return max(1.0, core.size / _geyer_ips_1d(core))
+
+
 def _coordinate_inefficiency(coordinate: np.ndarray, period: float | None) -> float:
     if period is None:
         return _geyer_ips_1d(coordinate)
@@ -273,211 +372,216 @@ def _coordinate_inefficiency(coordinate: np.ndarray, period: float | None) -> fl
     return max(_geyer_ips_1d(np.cos(angle)), _geyer_ips_1d(np.sin(angle)))
 
 
-def _matched_shares(
-    bins: np.ndarray,
-    indicators: Sequence[np.ndarray],
-    core: np.ndarray,
-    *,
-    n_bins: int,
-    coordinate_g: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return effective samples per bin and the share of each state per bin.
+def _measure_shares(
+    bins: np.ndarray, state: np.ndarray, core: np.ndarray, coordinate_g: float, n_bins: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return claimed samples, proven samples and shares, each with shape ``(2, B)``.
 
-    The share in a bin is a ratio of two correlated sums. Its variance follows
-    from the series that is zero outside the bin and holds the deviation from
-    the share inside it. If the state never changes in the bin, that series has
-    no correlation to measure, so the biased coordinate sets the minimum.
+    A share is a ratio of two correlated sums. Its variance follows from the
+    series that is zero outside the bin and holds the deviation from the share
+    inside it. If the share is 0 or 1, that series has no correlation to
+    measure, so the biased coordinate sets the minimum.
     """
 
-    counts = np.bincount(bins[bins >= 0], minlength=n_bins).astype(np.float64)
-    # A slow hidden state limits the evidence in every bin.
-    sizes = np.minimum(counts / coordinate_g, bins.size / _geyer_ips_1d(core))
-    shares = np.full((len(indicators), n_bins), nan)
-    for row, indicator in enumerate(indicators):
+    claimed = np.zeros((2, n_bins))
+    shares = np.zeros((2, n_bins))
+    observations = _hidden_observations(core)
+    changes = observations > 1.0
+    for row, (counted, marked) in enumerate(((state >= 0, state == 1), (None, state == -1))):
+        inside = bins >= 0 if counted is None else (bins >= 0) & counted
+        counts = np.bincount(bins[inside], minlength=n_bins)
+        marks = np.bincount(bins[inside & marked], minlength=n_bins)
         for index in np.flatnonzero(counts):
-            inside = bins == index
-            share = float(np.mean(indicator[inside]))
+            share = marks[index] / counts[index]
             shares[row, index] = share
+            g = coordinate_g
             if 0.0 < share < 1.0:
-                deviation = np.where(inside, indicator - share, 0.0)
-                sizes[index] = min(sizes[index], counts[index] / _geyer_ips_1d(deviation))
-    return sizes, shares
+                here = inside & (bins == index)
+                g = max(g, _geyer_ips_1d(np.where(here, marked - share, 0.0)))
+            claimed[row, index] = counts[index] / g
+        if changes:
+            # A slow hidden state limits the evidence in every bin.
+            np.minimum(claimed[row], observations, out=claimed[row])
+    return claimed, np.minimum(claimed, observations if changes else 0.0), shares
 
 
-def _pool(sizes: np.ndarray, shares: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Combine runs with weights equal to their effective samples."""
+def _select(
+    kind: str,
+    index: tuple[np.ndarray, np.ndarray, np.ndarray],
+    others: np.ndarray,
+    value: tuple[np.ndarray, np.ndarray],
+    reference: tuple[np.ndarray, np.ndarray],
+    family: int,
+) -> _Tests:
+    """Build tests from ``(share, size)`` pairs."""
 
-    total = np.sum(sizes, axis=0)
-    weighted = np.sum(sizes[:, None, :] * np.nan_to_num(shares), axis=0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return total, np.where(total > 0.0, np.clip(weighted / total, 0.0, 1.0), nan)
-
-
-def _connected(present: np.ndarray) -> bool:
-    """Return whether every row reaches the first one through shared columns."""
-
-    linked = present @ present.T
-    reached = np.zeros(present.shape[0], dtype=bool)
-    reached[0] = True
-    while True:
-        grown = reached | np.any(linked[reached], axis=0)
-        if np.array_equal(grown, reached):
-            return bool(np.all(reached)) and bool(np.any(present[0]))
-        reached = grown
+    rows, states, bins = index
+    return _Tests(
+        kind, rows, others, states, bins, value[0], reference[0], value[1], reference[1], family
+    )
 
 
-def _group_differences(
-    kind: _Kind,
-    groups: Mapping[Hashable, list[int]],
-    sizes: np.ndarray,
-    shares: np.ndarray,
-    *,
-    states: Sequence[int],
-    floor: float,
-    tolerance: float,
-) -> list[_Difference]:
-    """Compare each group with the other groups that have enough samples in a bin."""
+def _compare_groups(
+    kind: str, size: np.ndarray, share: np.ndarray, floor: float
+) -> list[_Tests]:
+    """Compare the groups that have enough samples in each bin.
 
-    found = []
-    totals = {label: np.sum(sizes[rows], axis=0) for label, rows in groups.items()}
-    for index in range(sizes.shape[1]):
-        labels = [label for label in groups if totals[label][index] >= floor]
-        if len(labels) < 2:
-            continue
-        # With two groups, the second comparison would repeat the first.
-        for label in labels[:1] if len(labels) == 2 else labels:
-            others = [row for other in labels if other != label for row in groups[other]]
-            size, share = _pool(sizes[groups[label]], shares[groups[label]])
-            other_size, other_share = _pool(sizes[others], shares[others])
-            found.extend(
-                _Difference(
-                    kind=kind,
-                    label=label,
-                    groups=tuple(labels) if len(labels) == 2 else (label,),
-                    bin_index=index,
-                    state=state,
-                    value=float(share[row, index]),
-                    reference=float(other_share[row, index]),
-                    sizes=(float(size[index]), float(other_size[index])),
-                    tolerance=tolerance,
-                )
-                for row, state in enumerate(states)
-            )
-    return found
-
-
-def _drift_differences(
-    sizes: np.ndarray,
-    shares: np.ndarray,
-    *,
-    states: Sequence[int],
-    floor: float,
-    tolerance: float,
-) -> list[_Difference]:
-    """Compare the first and second halves of all runs in each bin.
-
-    Runs that drift in opposite directions cancel here, but they then disagree
-    with each other. The other comparisons cover that case. Each half measures
-    its own correlation, because a drift makes a whole run look correlated.
+    The lowest share is tested against the highest one, so that two clusters of
+    groups cannot hide behind their mean. With more than two groups, each one is
+    also tested against all others together.
     """
 
-    whole = np.sum(sizes[0], axis=0)
-    early_size, early = _pool(sizes[1], shares[1])
-    late_size, late = _pool(sizes[2], shares[2])
-    enough = np.minimum(early_size, late_size) >= floor
-    return [
-        _Difference(
-            kind="drift",
-            label=None,
-            groups=(),
-            bin_index=int(index),
-            state=state,
-            value=float(early[row, index]),
-            reference=float(late[row, index]),
-            sizes=(float(early_size[index]), float(late_size[index])),
-            tolerance=tolerance,
-            comparable=bool(enough[index]),
+    enough = size >= floor
+    count = np.count_nonzero(enough, axis=0)
+    states, bins = np.nonzero(count >= 2)
+    if not states.size:
+        return []
+    low = np.argmin(np.where(enough, share, np.inf), axis=0)[states, bins]
+    # The last maximum differs from the first minimum if all shares are equal.
+    high = np.argmax(np.where(enough, share, -np.inf)[::-1], axis=0)[states, bins]
+    high = size.shape[0] - 1 - high
+    pairs = count[states, bins]
+    tests = [
+        _select(
+            kind,
+            (low, states, bins),
+            high,
+            (share[low, states, bins], size[low, states, bins]),
+            (share[high, states, bins], size[high, states, bins]),
+            int(np.sum(pairs * (pairs - 1) // 2)),
         )
-        for index in np.flatnonzero(enough | (whole >= 2.0 * floor))
-        for row, state in enumerate(states)
     ]
-
-
-def _estimate_differences(
-    estimates: Mapping[Hashable, tuple[float, float]],
-    starts: Sequence[Hashable],
-    tolerance: float,
-) -> list[_Difference]:
-    if set(estimates) != set(starts):
-        raise ValueError("start_estimates must hold one estimate for each start")
-    checked = {}
-    for start in starts:
-        value, error = (float(item) for item in estimates[start])
-        if not isfinite(value) or not isfinite(error) or error < 0.0:
-            raise ValueError(f"estimate of start {start!r} needs a finite value and error")
-        checked[start] = value, error
-    return [
-        _Difference(
-            kind="estimate",
-            label=(one, two),
-            groups=(one, two),
-            bin_index=None,
-            state=None,
-            value=checked[one][0],
-            reference=checked[two][0],
-            sizes=(nan, nan),
-            tolerance=tolerance,
-            standard_error=sqrt(checked[one][1] ** 2 + checked[two][1] ** 2),
-        )
-        for one, two in combinations(starts, 2)
-    ]
-
-
-def _judge(
-    differences: Sequence[_Difference],
-    edges: np.ndarray,
-    confidence: float,
-) -> list[tuple[_Difference, HiddenStateComparison]]:
-    # A pass needs every comparison to agree, so each one keeps the requested
-    # confidence. A conflict needs only one, so the error rate is shared.
-    normal = NormalDist()
-    z_agree = normal.inv_cdf(0.5 + 0.5 * confidence)
-    z_conflict = normal.inv_cdf(1.0 - 0.5 * (1.0 - confidence) / max(1, len(differences)))
-    judged = []
-    for item in differences:
-        lower, upper = item.limits(z_agree)
-        strict_lower, strict_upper = item.limits(z_conflict)
-        status: Literal["agree", "conflict", "unresolved"] = "unresolved"
-        if item.comparable:
-            if strict_lower > item.tolerance or strict_upper < -item.tolerance:
-                status = "conflict"
-            elif lower >= -item.tolerance and upper <= item.tolerance:
-                status = "agree"
-        bounds = None
-        if item.bin_index is not None:
-            bounds = float(edges[item.bin_index]), float(edges[item.bin_index + 1])
-        judged.append(
-            (
-                item,
-                HiddenStateComparison(
-                    kind=item.kind,
-                    label=item.label,
-                    coordinate_bin=bounds,
-                    state=item.state,
-                    value=item.value,
-                    reference=item.reference,
-                    lower=lower,
-                    upper=upper,
-                    effective_samples=item.sizes,
-                    status=status,
-                ),
+    index = np.nonzero(enough & (count > 2))
+    if index[0].size:
+        kept = np.where(enough, size, 0.0)
+        rest = np.sum(kept, axis=0)[index[1:]] - size[index]
+        weighted = np.sum(kept * share, axis=0)[index[1:]] - size[index] * share[index]
+        tests.append(
+            _select(
+                kind,
+                index,
+                np.full(index[0].size, -1),
+                (share[index], size[index]),
+                (np.clip(weighted / rest, 0.0, 1.0), rest),
+                index[0].size,
             )
         )
-    return judged
+    return tests
 
 
-def _bin_names(edges: np.ndarray, indices: Sequence[int]) -> str:
-    return ", ".join(f"[{edges[index]:g}, {edges[index + 1]:g})" for index in indices)
+def _compare_halves(
+    kind: str,
+    sizes: tuple[np.ndarray, np.ndarray],
+    shares: tuple[np.ndarray, np.ndarray],
+    floor: float,
+) -> list[_Tests]:
+    """Compare the first and second halves of each group that has enough of both."""
+
+    index = np.nonzero(np.minimum(*sizes) >= floor)
+    if not index[0].size:
+        return []
+    rows = np.full(index[0].size, -1) if kind == "drift" else index[0]
+    first, second = ((share[index], size[index]) for share, size in zip(shares, sizes, strict=True))
+    return [
+        _select(
+            kind,
+            (rows, index[1], index[2]),
+            np.full(index[0].size, -1),
+            first,
+            second,
+            index[0].size,
+        )
+    ]
+
+
+def _compare_estimates(value: np.ndarray, error: np.ndarray) -> _Tests | None:
+    """Compare the lowest estimate with the highest one."""
+
+    if value.size < 2:
+        return None
+    low = np.array([np.argmin(value)])
+    high = np.array([value.size - 1 - np.argmax(value[::-1])])
+    blank = np.array([-1])
+    pairs = value.size * (value.size - 1) // 2
+    return _Tests(
+        "estimate", low, high, blank, blank, value[low], value[high], error[low], error[high], pairs
+    )
+
+
+def _start_range(
+    size: np.ndarray, share: np.ndarray, floor: float, z: float
+) -> tuple[_Tests, tuple[np.ndarray, np.ndarray]] | None:
+    """Return the lowest and highest share in each bin with limits for every pair.
+
+    The limits combine the full range with the widest error bar on either side,
+    so no pair of groups can differ by more. The cost is linear in the groups.
+    """
+
+    found = _compare_groups("start", size, share, floor)
+    if not found:
+        return None
+    pair = found[0]
+    enough = size >= floor
+    low, high = _wilson_interval(share, np.where(enough, size, 1.0), z)
+    below = np.max(np.where(enough, share - low, 0.0), axis=0)[pair.states, pair.bins]
+    above = np.max(np.where(enough, high - share, 0.0), axis=0)[pair.states, pair.bins]
+    difference, half = pair.value - pair.reference, np.hypot(below, above)
+    return pair, (difference - half, difference + half)
+
+
+def _window_links(
+    size: np.ndarray, share: np.ndarray, floor: float, z: float, tolerance: float
+) -> tuple[list[_Tests], np.ndarray]:
+    """Link windows through bins in which a pair demonstrably agrees.
+
+    A pair needs enough samples and agreement for every reported quantity.
+    Returns the links and a mask of the windows that they reach from the first.
+    """
+
+    present = np.all(size >= floor, axis=1)
+    reached = np.zeros(size.shape[0], dtype=bool)
+    reached[0] = True
+    waiting, links = [0], []
+    while waiting:
+        row = waiting.pop()
+        other, bins = np.nonzero(present & present[row] & ~reached[:, None])
+        if not other.size:
+            continue
+        states = np.tile(np.arange(size.shape[1]), other.size)
+        other, bins = np.repeat(other, size.shape[1]), np.repeat(bins, size.shape[1])
+        index = np.full(other.size, row), states, bins
+        pairs = _select(
+            "window",
+            index,
+            other,
+            (share[index], size[index]),
+            (share[other, states, bins], size[other, states, bins]),
+            0,
+        )
+        lower, upper = pairs.limits(z)
+        agree = np.all(
+            ((lower >= -tolerance) & (upper <= tolerance)).reshape(-1, size.shape[1]), axis=1
+        )
+        rows, first = np.unique(other[:: size.shape[1]][agree], return_index=True)
+        if not rows.size:
+            continue
+        # Keep one bin for each new link.
+        chosen = np.flatnonzero(agree)[first][:, None] * size.shape[1] + np.arange(size.shape[1])
+        links.append(pairs.take(chosen.reshape(-1)))
+        reached[rows] = True
+        waiting.extend(rows.tolist())
+    return links, reached
+
+
+def _bin_names(edges: np.ndarray, indices: np.ndarray) -> str:
+    names = [f"[{edges[index]:g}, {edges[index + 1]:g})" for index in indices[:4]]
+    more = f" and {indices.size - 4} more" if indices.size > 4 else ""
+    return ", ".join(names) + more
+
+
+def _names(labels: Sequence[object]) -> str:
+    more = f" and {len(labels) - 4} more" if len(labels) > 4 else ""
+    return ", ".join(map(repr, labels[:4])) + more
 
 
 def diagnose_hidden_state_mixing(
@@ -490,7 +594,7 @@ def diagnose_hidden_state_mixing(
     min_dwell_samples: int,
     coordinate_period: float | None = None,
     confidence: float = 0.95,
-    start_estimates: Mapping[Hashable, tuple[float, float]] | None = None,
+    start_estimates: Mapping[str | int, tuple[float, float]] | None = None,
     estimate_tolerance: float | None = None,
 ) -> HiddenStateMixingResult:
     """Check whether a known hidden state mixed under a bias on one coordinate.
@@ -506,21 +610,28 @@ def diagnose_hidden_state_mixing(
     find a slow motion that ``state`` does not describe.
 
     **Conflict** means that parts of the data which agree in a mixed ensemble
-    differ by more than the tolerance and their own error bars. **Insufficient**
-    means that the evidence is too weak to decide. A **pass** needs all of these:
+    differ by more than the tolerance and their own error bars. Starts, windows,
+    single runs and the two halves of each of these are screened for it wherever
+    both sides have enough samples. **Insufficient** means that the evidence is
+    too weak to decide. A **pass** needs all of these:
 
-    - At least two starts, which agree in every bin.
-    - Every window agrees with the others in some bin, and shared bins link all
-      windows. No single run contradicts the rest where it can be compared.
-    - The first and second halves of the runs agree in every bin.
+    - At least two starts that each cover every bin. In each bin the full range
+      over the starts, with its error bars, fits the tolerance.
+    - Bins in which two windows agree link all windows.
+    - The first and second halves of all runs together agree in every bin.
     - Each start has ``min_passages`` in both directions.
     - The supplied estimates of the starts agree, if there are any.
+
+    Only independent observations of the hidden state inside a core support a
+    pass. A run that never changes its core supports none, so a range in which
+    the state never changes stays insufficient. Such a run can still conflict.
 
     The criteria depend on the system and on the accuracy you need, so they have
     no defaults. Fix them before you look at the result.
 
     Args:
-        runs: Recorded runs. Each pair of start and window appears once.
+        runs: Recorded runs with a common frame spacing. Each pair of start and
+            window appears once.
         coordinate_edges: Strictly increasing bin edges over the range that the
             verdict covers. Frames outside it count only as passages. The bias
             varies inside a bin and shifts the shares slightly, so keep the bins
@@ -528,13 +639,14 @@ def diagnose_hidden_state_mixing(
         population_tolerance: Largest acceptable difference between two shares,
             between 0 and 1.
         min_effective_samples: Effective samples that a group needs in a bin
-            before it is compared.
+            before it is compared, and in each half before a drift is tested.
         min_passages: Sustained passages that each start needs in each direction.
-        min_dwell_samples: Frames that a visit to a state core must span to count
-            in a passage.
+        min_dwell_samples: Frames inside a core that a visit needs to count in a
+            passage. Frames between the cores do not count.
         coordinate_period: Period of the coordinate, such as ``2 * pi`` for a
             torsion. Defaults to ``None``.
-        confidence: Two-sided confidence of the comparisons. Defaults to ``0.95``.
+        confidence: Two-sided confidence of the comparisons, above 0.5 and below
+            1. Defaults to ``0.95``.
         start_estimates: Optional final result from each start alone, as a value
             and its standard error. Defaults to ``None``.
         estimate_tolerance: Largest acceptable difference between two of these
@@ -554,117 +666,236 @@ def diagnose_hidden_state_mixing(
     runs = tuple(runs)
     if not runs:
         raise ValueError("runs must not be empty")
-    keys = [(run.start, run.window) for run in runs]
+    tolerance = _validate_fraction(population_tolerance, name="population_tolerance")
+    floor = _validate_positive_scalar(min_effective_samples, name="min_effective_samples")
+    needed = _validate_count(min_passages, name="min_passages")
+    dwell = _validate_count(min_dwell_samples, name="min_dwell_samples")
+    confidence = _validate_fraction(confidence, name="confidence", above=0.5)
+    period = None
+    if coordinate_period is not None:
+        period = _validate_positive_scalar(coordinate_period, name="coordinate_period")
+    if (start_estimates is None) != (estimate_tolerance is None):
+        raise ValueError("start_estimates and estimate_tolerance must be given together")
+    if estimate_tolerance is not None:
+        estimate_tolerance = _validate_positive_scalar(
+            estimate_tolerance, name="estimate_tolerance"
+        )
+    edge_shape = _declared_shape(coordinate_edges)
+    if len(edge_shape) != 1 or edge_shape[0] < 2:
+        raise ValueError("coordinate_edges must be a 1D array with at least two edges")
+    n_bins = edge_shape[0] - 1
+
+    # Identifiers and declared lengths need no conversion. The forecast comes
+    # before anything that grows with the frames, bins, runs or starts.
+    longest = n_frames = 0
+    for run in runs:
+        _validate_identifier(run.start, name="start")
+        _validate_identifier(run.window, name="window")
+        if (run.sample_interval is None) != (runs[0].sample_interval is None):
+            raise ValueError("give sample_interval for every run or for none")
+        if run.sample_interval is not None:
+            interval = _validate_positive_scalar(run.sample_interval, name="sample_interval")
+            if not isclose(interval, float(runs[0].sample_interval), rel_tol=1e-6):
+                raise ValueError("all runs must share one sample_interval")
+        length = _declared_length(run, f"run {(run.start, run.window)!r}")
+        longest, n_frames = max(longest, length), n_frames + length
+    _admission.admit(
+        additional_bytes=_workspace_bytes(len(runs), n_bins, longest, n_frames, floor)
+    )
+
+    edges = _validate_edges(coordinate_edges, period)
+    keys = [
+        (_validate_identifier(run.start, name="start"),
+         _validate_identifier(run.window, name="window"))
+        for run in runs
+    ]
     if len(set(keys)) != len(keys):
         raise ValueError(
             "each start and window pair must appear once. Join the segments of one run, "
             "and give an independent repeat its own start"
         )
-    tolerance = _validate_fraction(population_tolerance, name="population_tolerance")
-    floor = _validate_positive_scalar(min_effective_samples, name="min_effective_samples")
-    needed = _validate_count(min_passages, name="min_passages")
-    dwell = _validate_count(min_dwell_samples, name="min_dwell_samples")
-    confidence = _validate_fraction(confidence, name="confidence")
-    period = None
-    if coordinate_period is not None:
-        period = _validate_positive_scalar(coordinate_period, name="coordinate_period")
-    edges = _validate_edges(coordinate_edges, period)
-    if (start_estimates is None) != (estimate_tolerance is None):
-        raise ValueError("start_estimates and estimate_tolerance must be given together")
-    starts = tuple(dict.fromkeys(run.start for run in runs))
-    windows = tuple(dict.fromkeys(run.window for run in runs))
-    estimates: list[_Difference] = []
+    start_rows = {name: row for row, name in enumerate(dict.fromkeys(key[0] for key in keys))}
+    window_rows = {name: row for row, name in enumerate(dict.fromkeys(key[1] for key in keys))}
+    starts, windows = tuple(start_rows), tuple(window_rows)
+    labels = {"start": starts, "window": windows, "run": keys}
+    codes = {
+        "start": np.array([start_rows[key[0]] for key in keys]),
+        "window": np.array([window_rows[key[1]] for key in keys]),
+        "run": np.arange(len(keys)),
+    }
+    estimates: _Tests | None = None
+    table = np.empty((0, 2))
     if start_estimates is not None:
-        limit = _validate_positive_scalar(estimate_tolerance, name="estimate_tolerance")
-        estimates = _estimate_differences(start_estimates, starts, limit)
+        if set(start_estimates) != set(starts):
+            raise ValueError("start_estimates must hold one estimate for each start")
+        table = np.array([[float(item) for item in start_estimates[name]] for name in starts])
+        if table.shape != (len(starts), 2) or not np.all(np.isfinite(table)):
+            raise ValueError("start_estimates needs a finite value and error for each start")
+        if np.any(table[:, 1] < 0.0):
+            raise ValueError("start_estimates needs nonnegative errors")
+        estimates = _compare_estimates(table[:, 0], table[:, 1])
 
-    # Runs are processed one at a time, so the longest one sets the peak.
-    longest = max(series_length(run.coordinate) for run in runs)
-    _admission.admit(additional_bytes=autocorrelation_bytes(longest) + 96 * longest)
-
-    n_bins = edges.size - 1
-    # Both states are compared if some frames belong to neither. Otherwise the
-    # two shares add up to one and carry the same information.
-    between = any(bool(np.any(np.asarray(run.state) == -1)) for run in runs)
-    states = (1, 0) if between else (1,)
     # Whole runs, first halves and second halves.
-    sizes = np.zeros((3, len(runs), n_bins))
-    shares = np.full((3, len(runs), len(states), n_bins), nan)
-    summaries = []
-    seen: dict[bytes, tuple[Hashable, Hashable]] = {}
+    claimed, proven, shares = np.zeros((3, 3, len(runs), 2, n_bins))
+    summaries: list[HiddenStateRunSummary] = []
+    seen: dict[bytes, tuple[str | int, str | int]] = {}
+    between = False
     for row, run in enumerate(runs):
-        coordinate, state = _read_run(run)
-        digest = sha256(np.ascontiguousarray(coordinate))
+        coordinate, state = _read_run(run, f"run {keys[row]!r}")
+        digest = sha256(coordinate)
         digest.update(state)
         twin = seen.setdefault(digest.digest(), keys[row])
         if twin != keys[row]:
             raise ValueError(f"runs {twin!r} and {keys[row]!r} hold identical data")
-        interval = run.sample_interval
-        if interval is not None:
-            interval = _validate_positive_scalar(interval, name="sample_interval")
-
         coordinate_g = _coordinate_inefficiency(coordinate, period)
         if period is not None:
             coordinate = edges[0] + np.mod(coordinate - edges[0], period)
         bins = np.searchsorted(edges, coordinate, side="right") - 1
         bins[coordinate == edges[-1]] = n_bins - 1
         bins[bins >= n_bins] = -1
-        indicators = [(state == label).astype(np.float64) for label in states]
+        between = between or bool(np.any(state == -1))
         core = _last_core(state)
         half = state.size // 2
         for part, cut in enumerate((slice(None), slice(None, half), slice(half, None))):
             if bins[cut].size:
-                sizes[part, row], shares[part, row] = _matched_shares(
-                    bins[cut],
-                    [indicator[cut] for indicator in indicators],
-                    core[cut],
-                    n_bins=n_bins,
-                    coordinate_g=coordinate_g,
+                claimed[part, row], proven[part, row], shares[part, row] = _measure_shares(
+                    bins[cut], state[cut], core[cut], coordinate_g, n_bins
                 )
-        changes = bool(np.any(core != core[0]))
-        hidden_g = _geyer_ips_1d(core) if changes else inf
+        observations = _hidden_observations(core)
         forward, reverse = _sustained_passages(state, dwell)
+        interval = None if run.sample_interval is None else float(run.sample_interval)
         summaries.append(
             HiddenStateRunSummary(
-                start=run.start,
-                window=run.window,
+                start=keys[row][0],
+                window=keys[row][1],
                 n_samples=state.size,
-                effective_samples=max(1.0, state.size / hidden_g),
+                effective_samples=observations,
                 forward_passages=forward,
                 reverse_passages=reverse,
                 duration=None if interval is None else interval * (state.size - 1),
                 independent_sample_time=(
-                    None if interval is None or not changes else interval * hidden_g
+                    None
+                    if interval is None or np.all(core == core[0])
+                    else interval * state.size / observations
                 ),
             )
         )
 
-    by_start = {start: [i for i, key in enumerate(keys) if key[0] == start] for start in starts}
-    by_window = {name: [i for i, key in enumerate(keys) if key[1] == name] for name in windows}
-    by_run: dict[Hashable, list[int]] = {key: [i] for i, key in enumerate(keys)}
-    kinds: tuple[tuple[_Kind, dict[Hashable, list[int]]], ...] = (
-        ("start", by_start),
-        ("window", by_window),
-        ("run", by_run),
-    )
-    differences = list(estimates)
-    for kind, groups in kinds:
-        differences += _group_differences(
-            kind,
-            groups,
-            sizes[0],
-            shares[0],
-            states=states,
-            floor=floor,
-            tolerance=tolerance,
+    # Without frames between the cores, the second quantity is zero everywhere.
+    kept = slice(None) if between else slice(1)
+    parts = [
+        _Shares(claimed[part, :, kept], proven[part, :, kept], *[shares[part, :, kept]] * 2)
+        for part in range(3)
+    ]
+    # A pass needs every comparison to agree, so each one keeps the requested
+    # confidence. One conflict is enough, so all screens share the error rate.
+    # The lower tail stays accurate where one minus a small number does not.
+    normal = NormalDist()
+    tail = 0.5 * (1.0 - confidence)
+    z_agree = -normal.inv_cdf(tail)
+    screens = [] if estimates is None else [estimates]
+    # Comparisons that a pass requires, with their limits.
+    needs: list[tuple[_Tests, tuple[np.ndarray, np.ndarray]]] = []
+    if estimates is not None:
+        half = z_agree * float(np.hypot(*np.sort(table[:, 1])[-2:]))
+        difference = estimates.value - estimates.reference
+        needs.append((estimates, (difference - half, difference + half)))
+    support = {}
+    linked = np.ones(1, dtype=bool)
+    for level in _LEVELS:
+        whole, early, late = (
+            parts
+            if level == "run"
+            else [part.grouped(codes[level], len(labels[level])) for part in parts]
         )
-    differences += _drift_differences(
-        sizes, shares, states=states, floor=floor, tolerance=tolerance
+        screens += _compare_groups(level, whole.claimed, whole.claimed_share, floor)
+        screens += _compare_halves(
+            f"{level}_drift",
+            (early.claimed, late.claimed),
+            (early.claimed_share, late.claimed_share),
+            floor,
+        )
+        if level == "start":
+            span = _start_range(whole.proven, whole.proven_share, floor, z_agree)
+            if span is not None:
+                needs.append(span)
+        elif level == "window":
+            links, linked = _window_links(
+                whole.proven, whole.proven_share, floor, z_agree, tolerance
+            )
+            needs += [(item, item.limits(z_agree)) for item in links]
+        if level != "run":
+            support[level] = _freeze_array(np.min(whole.proven, axis=1), dtype=np.float64)
+    _, early, late = (part.grouped(np.zeros(len(runs), dtype=np.int64), 1) for part in parts)
+    screens += _compare_halves(
+        "drift", (early.claimed, late.claimed), (early.claimed_share, late.claimed_share), floor
     )
-    judged = _judge(differences, edges, confidence)
+    needs += [
+        (item, item.limits(z_agree))
+        for item in _compare_halves(
+            "drift", (early.proven, late.proven), (early.proven_share, late.proven_share), floor
+        )
+    ]
+    z_conflict = -normal.inv_cdf(tail / max(1, sum(item.family for item in screens)))
+    comparisons: list[HiddenStateComparison] = []
+    conflicts: dict[str, list[HiddenStateComparison]] = {}
+    unresolved: dict[str, int] = {}
 
-    start_sizes = np.stack([np.sum(sizes[0][rows], axis=0) for rows in by_start.values()])
-    window_sizes = np.stack([np.sum(sizes[0][rows], axis=0) for rows in by_window.values()])
+    def describe(
+        item: _Tests,
+        limits: tuple[np.ndarray, np.ndarray],
+        picked: np.ndarray,
+        status: Sequence[Literal["agree", "conflict", "unresolved"]],
+    ) -> None:
+        """Turn the chosen rows into public records."""
+
+        names = labels.get(item.kind.removesuffix("_drift"), starts)
+        is_estimate = item.kind == "estimate"
+        for index in picked:
+            other, column = int(item.others[index]), int(item.bins[index])
+            entry = HiddenStateComparison(
+                kind=item.kind,
+                label=None if item.rows[index] < 0 else names[item.rows[index]],
+                reference_label=None if other < 0 else names[other],
+                coordinate_bin=(
+                    None if is_estimate else (float(edges[column]), float(edges[column + 1]))
+                ),
+                state=None if is_estimate else (1, -1)[item.states[index]],
+                value=float(item.value[index]),
+                reference=float(item.reference[index]),
+                lower=float(limits[0][index]),
+                upper=float(limits[1][index]),
+                effective_samples=(
+                    (nan, nan)
+                    if is_estimate
+                    else (float(item.first[index]), float(item.second[index]))
+                ),
+                status=status[index],
+            )
+            comparisons.append(entry)
+            if entry.status == "conflict":
+                conflicts.setdefault(item.kind, []).append(entry)
+
+    def allowed(item: _Tests) -> float:
+        if item.kind == "estimate" and estimate_tolerance is not None:
+            return estimate_tolerance
+        return tolerance
+
+    for item in screens:
+        lower, upper = item.limits(z_conflict)
+        found = np.flatnonzero((lower > allowed(item)) | (upper < -allowed(item)))
+        if found.size:
+            describe(item, item.limits(z_agree), found, ["conflict"] * item.rows.size)
+    for item, limits in needs:
+        agree = (limits[0] >= -allowed(item)) & (limits[1] <= allowed(item))
+        unresolved[item.kind] = unresolved.get(item.kind, 0) + int(np.count_nonzero(~agree))
+        describe(
+            item,
+            limits,
+            np.arange(agree.size),
+            ["agree" if shown else "unresolved" for shown in agree],
+        )
+
     checks: dict[str, MixingStatus] = {}
     reasons: list[str] = []
 
@@ -673,88 +904,106 @@ def diagnose_hidden_state_mixing(
         if reason:
             reasons.append(f"{name}: {reason}")
 
-    def compared(name: str, kind: _Kind, missing: str = "", *, all_agree: bool = True) -> None:
-        """Record one check from its comparisons. A missing one lacks evidence."""
+    def judge(name: str, kinds: Sequence[str], missing: str) -> None:
+        """Report a conflict first, then missing evidence."""
 
-        found = [entry for item, entry in judged if item.kind == kind]
-        conflicts = [entry for entry in found if entry.status == "conflict"]
-        unresolved = [entry for entry in found if entry.status == "unresolved"]
-        if conflicts:
-            worst = max(conflicts, key=lambda entry: abs(entry.value - entry.reference))
-            whose = "" if worst.label is None else f" for {worst.label!r}"
-            where = ""
-            if worst.coordinate_bin is not None:
-                where = " in [{:g}, {:g})".format(*worst.coordinate_bin)
-            record(
-                name,
-                "conflict",
-                f"{len(conflicts)} of {len(found)} comparisons conflict. The largest is "
-                f"{worst.value:.3g} against {worst.reference:.3g}{whose}{where}.",
-            )
-        elif missing or not found:
-            record(name, "insufficient", missing or "no bin has enough effective samples.")
-        elif unresolved and all_agree:
-            record(
-                name,
-                "insufficient",
-                f"{len(unresolved)} of {len(found)} comparisons cannot exclude a difference "
-                "above the tolerance.",
-            )
-        else:
-            record(name, "pass")
+        found = [entry for kind in kinds for entry in conflicts.get(kind, ())]
+        if not found:
+            record(name, "insufficient" if missing else "pass", missing)
+            return
+        worst = max(found, key=lambda entry: abs(entry.value - entry.reference))
+        whose = "" if worst.label is None else f" for {worst.label!r}"
+        where = ""
+        if worst.coordinate_bin is not None:
+            where = " in [{:g}, {:g})".format(*worst.coordinate_bin)
+        share = " between the cores" if worst.state == -1 else ""
+        record(
+            name,
+            "conflict",
+            f"{len(found)} tests conflict. The largest ({worst.kind}) is {worst.value:.3g} "
+            f"against {worst.reference:.3g}{share}{whose}{where}.",
+        )
+
+    n_quantities = parts[0].proven.shape[1]
+
+    def gap(kind: str) -> str:
+        """Explain which required comparisons are missing or unresolved."""
+
+        found = [item for item, _ in needs if item.kind == kind]
+        if kind != "estimate":
+            filled = np.zeros((n_quantities, n_bins), dtype=bool)
+            for item in found:
+                filled[item.states, item.bins] = True
+            empty = np.flatnonzero(~np.all(filled, axis=0))
+            if empty.size:
+                return f"no comparison has enough evidence in {_bin_names(edges, empty)}."
+        left, total = unresolved.get(kind, 0), sum(item.rows.size for item in found)
+        if not left:
+            return ""
+        return f"{left} of {total} comparisons cannot exclude a difference above the tolerance."
 
     one_start = "one start cannot show that the result is independent of the start."
-    compared("starts", "start", one_start if len(starts) < 2 else "")
+    judge("starts", ("start",), one_start if len(starts) < 2 else gap("start"))
     if len(windows) < 2:
         record("windows", "not_applicable")
     else:
-        agreed = {
-            label
-            for item, entry in judged
-            if item.kind == "window" and entry.status == "agree"
-            for label in item.groups
-        }
-        lone = [label for label in windows if label not in agreed]
-        compared(
+        apart = [name for name, found in zip(windows, linked, strict=True) if not found]
+        judge(
             "windows",
-            "window",
-            f"no bin shows agreement for {', '.join(map(repr, lone))}." if lone else "",
-            all_agree=False,
+            ("window",),
+            f"no agreement in a shared bin links {_names(apart)} to {windows[0]!r}."
+            if apart
+            else "",
         )
     # Single runs are screened for contradictions only. Agreement rests on the
     # pooled groups, so runs that are too short to compare do not block a pass.
-    if any(item.kind == "run" for item, _ in judged):
-        compared("runs", "run", all_agree=False)
+    if any(item.kind == "run" for item in screens):
+        judge("runs", ("run",), "")
     else:
         record("runs", "not_applicable")
-    compared("drift", "drift")
+    judge(
+        "drift",
+        ("drift", *(f"{level}_drift" for level in _LEVELS)),
+        gap("drift"),
+    )
 
-    short = []
-    for start, rows in by_start.items():
-        forward = sum(summaries[row].forward_passages for row in rows)
-        reverse = sum(summaries[row].reverse_passages for row in rows)
-        if min(forward, reverse) < needed:
-            short.append(f"start {start!r} has {forward} forward and {reverse} reverse")
-    if short:
-        record("passages", "insufficient", f"{', '.join(short)}, and {needed} each are needed.")
+    passages = np.zeros((len(starts), 2), dtype=np.int64)
+    np.add.at(
+        passages,
+        codes["start"],
+        [(item.forward_passages, item.reverse_passages) for item in summaries],
+    )
+    short = np.flatnonzero(np.min(passages, axis=1) < needed)
+    if short.size:
+        worst = short[np.argmin(np.min(passages[short], axis=1))]
+        record(
+            "passages",
+            "insufficient",
+            f"{short.size} of {len(starts)} starts have fewer than {needed} in a direction. "
+            f"Start {starts[worst]!r} has {passages[worst, 0]} forward and "
+            f"{passages[worst, 1]} reverse.",
+        )
     else:
         record("passages", "pass")
-
-    gaps = np.flatnonzero(np.count_nonzero(start_sizes >= floor, axis=0) < 2)
-    if gaps.size:
+    covered = support["start"] >= floor
+    common = int(np.count_nonzero(np.all(covered, axis=1)))
+    if common < 2:
+        thin = np.flatnonzero(np.count_nonzero(covered, axis=0) < 2)
+        where = f" Fewer than two reach {_bin_names(edges, thin)}." if thin.size else ""
         record(
             "coverage",
             "insufficient",
-            f"fewer than two starts have enough effective samples in {_bin_names(edges, gaps)}.",
+            f"{common} of {len(starts)} starts have enough evidence in every bin, and two are "
+            f"needed.{where}",
         )
-    elif not _connected(window_sizes >= floor):
-        record("coverage", "insufficient", "shared bins do not link all windows.")
     else:
         record("coverage", "pass")
     if start_estimates is None:
         record("estimates", "not_applicable")
     else:
-        compared("estimates", "estimate", one_start if len(starts) < 2 else "")
+        judge(
+            "estimates", ("estimate",), one_start if len(starts) < 2 else gap("estimate")
+        )
 
     statuses = checks.values()
     verdict: Literal["pass", "conflict", "insufficient"] = "pass"
@@ -766,13 +1015,13 @@ def diagnose_hidden_state_mixing(
         verdict=verdict,
         checks=checks,
         reasons=tuple(reasons),
-        comparisons=tuple(entry for _, entry in judged),
+        comparisons=tuple(comparisons),
         runs=tuple(summaries),
         starts=starts,
         windows=windows,
         coordinate_edges=_freeze_array(edges, dtype=np.float64),
-        start_effective_samples=_freeze_array(start_sizes, dtype=np.float64),
-        window_effective_samples=_freeze_array(window_sizes, dtype=np.float64),
+        start_effective_samples=support["start"],
+        window_effective_samples=support["window"],
     )
 
 

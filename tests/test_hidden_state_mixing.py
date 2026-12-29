@@ -7,6 +7,7 @@ samples come from that same grid, so the reference has no discretization error.
 
 from __future__ import annotations
 
+import tracemalloc
 from dataclasses import dataclass, replace
 from functools import cache
 
@@ -21,7 +22,6 @@ from mlx_atomistic.enhanced_sampling import (
     pmf_1d_from_mbar,
     solve_mbar,
 )
-from mlx_atomistic.enhanced_sampling import mixing as mixing_module
 
 SEEDS = tuple(range(20))
 X = np.linspace(-2.0, 2.0, 401)
@@ -147,13 +147,13 @@ def _runs(x: np.ndarray, h: np.ndarray, **kwargs) -> list[HiddenStateRun]:
 
 
 def _exact_shares() -> np.ndarray:
-    """Return the share of state 1 in each window and bin, shape ``(windows, bins)``."""
+    """Return state 1 as a share of the core frames, shape ``(windows, bins)``."""
 
     log_density = -ENERGY[None] - BIAS[:, :, None]
     density = np.exp(log_density - np.max(log_density, axis=(1, 2), keepdims=True))
     inside = np.searchsorted(EDGES, X, side="right")[None, :] == np.arange(1, EDGES.size)[:, None]
     state_one = np.einsum("bx,wxh->wb", inside, density[:, :, STATE == 1])
-    return state_one / np.einsum("bx,wxh->wb", inside, density)
+    return state_one / np.einsum("bx,wxh->wb", inside, density[:, :, STATE >= 0])
 
 
 @dataclass(frozen=True)
@@ -212,13 +212,13 @@ def test_reference_shares_match_across_windows_only_in_equilibrium():
 
     x, h = _independent(0, 20_000)
     result = diagnose_hidden_state_mixing(_runs(x, h), **CRITERIA)
-    for item in result.comparisons:
-        if item.kind != "run" or item.state != 1:
-            continue
-        window = item.label[1]
+    links = [item for item in result.comparisons if item.kind == "window" and item.state == 1]
+    assert len(links) == CENTERS.size - 1
+    for item in links:
         column = int(np.searchsorted(EDGES, np.mean(item.coordinate_bin))) - 1
         error = 0.5 * (item.upper - item.lower)
-        assert abs(item.value - shares[window, column]) < 2.5 * error
+        assert abs(item.value - shares[item.label, column]) < 1.5 * error
+        assert abs(item.reference - shares[item.reference_label, column]) < 1.5 * error
 
 
 def test_mixed_runs_pass_for_independent_and_correlated_draws():
@@ -276,18 +276,21 @@ def test_trapped_windows_conflict_although_mbar_converges_and_both_starts_agree(
         assert result.verdict == "conflict" and not result.passed
         assert result.checks["windows"] == "conflict"
         # Repeating the same setup from a second start hides the error.
-        assert result.checks["starts"] == result.checks["estimates"] == "pass"
+        assert result.checks["starts"] != "conflict"
+        assert result.checks["estimates"] == "pass"
         assert result.checks["passages"] == "insufficient"
         assert all(run.effective_samples == 1.0 for run in result.runs)
         assert not any(run.forward_passages or run.reverse_passages for run in result.runs)
+        assert np.all(result.start_effective_samples == 0.0)
 
 
 def test_opposite_trapped_starts_conflict_at_matched_coordinate():
     x, h = _chains((3,), 1_000, OPPOSITE_STARTS, hop=0.0)
     result = diagnose_hidden_state_mixing(_runs(x[0], h[0]), **CRITERIA)
     assert result.verdict == result.checks["starts"] == "conflict"
-    worst = [c for c in result.comparisons if c.kind == "start" and c.status == "conflict"]
-    assert worst and all(abs(c.value - c.reference) > 0.8 for c in worst)
+    worst = [c for c in result.comparisons if c.kind == "start" and c.state == 1]
+    assert len(worst) == EDGES.size - 1 and {c.status for c in worst} == {"conflict"}
+    assert all((c.value, c.reference) == (0.0, 1.0) for c in worst)
     assert any(reason.startswith("starts: ") for reason in result.reasons)
 
 
@@ -308,24 +311,6 @@ def test_short_mixed_runs_are_insufficient_rather_than_conflicting(frames):
         assert diagnose_hidden_state_mixing(runs, **CRITERIA).verdict == "insufficient"
 
 
-def test_windows_without_shared_bins_lack_evidence():
-    x, h = _independent(4, 6_000)
-    runs = [run for run in _runs(x, h) if run.window in (0, 1, 4, 5)]
-    result = diagnose_hidden_state_mixing(
-        [run for run in runs if run.window in (0, 5)], **CRITERIA
-    )
-    assert result.verdict == result.checks["coverage"] == "insufficient"
-    assert "fewer than two starts" in " ".join(result.reasons)
-    # Two bins hold enough samples each, but no window reaches both of them.
-    result = diagnose_hidden_state_mixing(
-        runs, **{**CRITERIA, "coordinate_edges": [EDGES[0], EDGES[5], EDGES[-1]]}
-    )
-    assert result.verdict == result.checks["coverage"] == "insufficient"
-    assert result.checks["starts"] == result.checks["windows"] == "pass"
-    assert result.reasons == ("coverage: shared bins do not link all windows.",)
-    assert result.window_effective_samples.shape == (4, 2)
-
-
 def test_many_short_runs_can_pass_on_pooled_evidence():
     x, h = _independent(9, 400, n_starts=16)
     criteria = {
@@ -338,6 +323,8 @@ def test_many_short_runs_can_pass_on_pooled_evidence():
     # No run has 410 frames, so only starts and windows can be compared.
     assert result.checks["runs"] == "not_applicable" and result.passed
     assert {item.kind for item in result.comparisons} == {"start", "window", "drift"}
+    # Every pair of starts is covered, and the report stays linear in their number.
+    assert len(result.comparisons) == 2 * (2 + (CENTERS.size - 1) + 2)
 
 
 def test_changing_shares_within_every_run_are_reported_as_drift():
@@ -370,9 +357,14 @@ def test_estimates_of_the_starts_can_conflict_lack_precision_or_be_left_out():
             estimate_tolerance=0.6,
             **CRITERIA,
         )
-        assert result.verdict == result.checks["estimates"] == expected
+        assert result.checks["estimates"] == expected
+        assert result.verdict == expected
         entry = next(c for c in result.comparisons if c.kind == "estimate")
-        assert entry.label == ("start 0", "start 1") and entry.coordinate_bin is None
+        assert {entry.label, entry.reference_label} == {"start 0", "start 1"}
+        assert entry.coordinate_bin is None
+
+
+ONE_BIN = {**CRITERIA, "coordinate_edges": [0.0, 1.0], "min_dwell_samples": 1}
 
 
 def _two_runs(coordinate, state, other_state=None, **kwargs):
@@ -383,21 +375,196 @@ def _two_runs(coordinate, state, other_state=None, **kwargs):
     ]
 
 
-def test_sustained_passages_ignore_recrossings_and_one_direction_is_not_enough():
+def _coin_runs(shares, *, seed=0, coordinate=None):
+    """Build runs of independent frames from ``{(start, window): share per frame}``."""
+
+    rng = np.random.default_rng(seed)
+    runs = []
+    for (start, window), share in shares.items():
+        share = np.asarray(share, dtype=np.float64)
+        x = rng.random(share.size) if coordinate is None else coordinate(rng, window, share.size)
+        runs.append(HiddenStateRun(start, window, x, (rng.random(share.size) < share).astype(int)))
+    return runs
+
+
+def test_visits_count_core_frames_only_and_both_directions_are_needed():
     state = np.array([0] * 6 + [-1, 1, -1] + [0] * 6 + [-1, -1] + [1] * 3 + [-1] + [1] * 3)
-    coordinate = np.linspace(0.0, 1.0, state.size)
-    criteria = {**CRITERIA, "coordinate_edges": [0.0, 1.0], "min_passages": 1}
-    brief = diagnose_hidden_state_mixing(
-        _two_runs(coordinate, state), **{**criteria, "min_dwell_samples": 1}
+
+    def passages(dwell, state=state):
+        coordinate = np.linspace(0.0, 1.0, state.size)
+        result = diagnose_hidden_state_mixing(
+            _two_runs(coordinate, state), **{**ONE_BIN, "min_dwell_samples": dwell}
+        )
+        assert result.checks["passages"] == "insufficient"
+        return result.runs[0].forward_passages, result.runs[0].reverse_passages
+
+    assert passages(1) == (2, 1)
+    # The last visit spans seven frames, and six of them lie in the core.
+    assert passages(6) == (1, 0)
+    assert passages(7) == (0, 0)
+    # Each visit spans four frames and holds two in the core.
+    gaps = np.tile([0, -1, -1, 0, 1, -1, -1, 1], 5)
+    assert passages(2, gaps) == (5, 4)
+    assert passages(3, gaps) == (0, 0)
+
+
+def test_opposite_drifts_cannot_cancel():
+    n = 4_000
+    flat, falling = np.full(2 * n, 0.5), np.repeat([0.85, 0.15], n)
+    # The two drifting runs cancel in every pooled half and look too correlated
+    # as a whole to contradict anything.
+    runs = _coin_runs(
+        {(0, 0): falling, (0, 1): flat, (1, 0): flat, (1, 1): falling[::-1]}, seed=3
     )
-    assert (brief.runs[0].forward_passages, brief.runs[0].reverse_passages) == (2, 1)
-    lasting = diagnose_hidden_state_mixing(
-        _two_runs(coordinate, state), **{**criteria, "min_dwell_samples": 5}
+    result = diagnose_hidden_state_mixing(runs, **ONE_BIN)
+    assert result.verdict == result.checks["drift"] == "conflict"
+    assert {c.kind for c in result.comparisons if c.status == "conflict"} >= {"run_drift"}
+    assert [c.status for c in result.comparisons if c.kind == "drift"] == ["agree"]
+
+    # A repeating pattern and its complement, in one window.
+    pattern = np.tile([0] * 8 + [1] * 4, 400)
+    x = np.random.default_rng(4).random(2 * pattern.size)
+    runs = _two_runs(
+        x, np.concatenate([pattern, 1 - pattern]), np.concatenate([1 - pattern, pattern])
     )
-    # The last visit spans seven frames although it leaves the core once.
-    assert (lasting.runs[0].forward_passages, lasting.runs[0].reverse_passages) == (1, 0)
-    assert lasting.checks["passages"] == "insufficient"
-    assert lasting.checks["windows"] == "not_applicable"
+    result = diagnose_hidden_state_mixing(runs, **ONE_BIN)
+    assert result.verdict == result.checks["drift"] == "conflict"
+
+
+def test_opposite_drifts_in_short_runs_are_found_in_their_group():
+    # Each run is too short to test alone. One start rises and the other falls.
+    rising = np.repeat([0.2, 0.8], 90)
+    shares = {
+        (start, window): rising if start else rising[::-1]
+        for start in range(2)
+        for window in range(20)
+    }
+    result = diagnose_hidden_state_mixing(_coin_runs(shares, seed=5), **ONE_BIN)
+    assert result.checks["runs"] == "not_applicable"
+    assert result.verdict == result.checks["drift"] == "conflict"
+    assert {c.kind for c in result.comparisons if c.status == "conflict"} == {"start_drift"}
+
+
+def test_frames_between_the_cores_are_no_evidence_for_either_state():
+    # The cores are visited only outside the bin, which holds frames between them.
+    state = np.tile([0] * 4 + [-1] * 4 + [1] * 4 + [-1] * 4, 500)
+    rng = np.random.default_rng(6)
+    runs = [
+        HiddenStateRun(start, "w", np.where(state < 0, 0.5, 2.0) + 0.1 * rng.random(state.size),
+                       state)
+        for start in ("a", "b")
+    ]
+    result = diagnose_hidden_state_mixing(runs, **{**ONE_BIN, "min_dwell_samples": 4})
+    assert result.checks["passages"] == "pass"
+    assert result.verdict == result.checks["coverage"] == result.checks["starts"] == "insufficient"
+    assert result.checks["drift"] == "insufficient"
+    assert np.all(result.start_effective_samples == 0.0)
+
+
+def test_unequal_time_between_the_cores_is_a_conflict():
+    rng = np.random.default_rng(7)
+    runs = []
+    for start, between in (("a", 0.1), ("b", 0.6)):
+        state = np.where(rng.random(6_000) < between, -1, rng.integers(0, 2, 6_000))
+        runs.append(HiddenStateRun(start, "w", rng.random(6_000), state))
+    result = diagnose_hidden_state_mixing(runs, **ONE_BIN)
+    assert result.verdict == result.checks["starts"] == "conflict"
+    assert {c.state for c in result.comparisons if c.status == "conflict"} == {-1}
+    assert "between the cores" in result.reasons[0]
+
+
+def test_runs_that_never_change_state_support_no_pass():
+    # The share of the second window is small, so nothing contradicts the first.
+    rng = np.random.default_rng(8)
+    pattern = np.tile([0] * 60 + [1] * 4, 200)
+    runs = [
+        HiddenStateRun(start, window, rng.random(pattern.size), state)
+        for start in ("a", "b")
+        for window, state in (("stuck", np.zeros_like(pattern)), ("mixed", pattern))
+    ]
+    result = diagnose_hidden_state_mixing(runs, **{**ONE_BIN, "min_dwell_samples": 4})
+    assert result.verdict == result.checks["windows"] == "insufficient"
+    assert np.all(result.window_effective_samples[0] == 0.0)
+    assert np.all(result.window_effective_samples[1] > 100.0)
+    # Many stuck windows from one start do not add up to evidence either.
+    stuck = [
+        HiddenStateRun(start, window, rng.random(500), np.zeros(500, dtype=int))
+        for start in ("a", "b")
+        for window in range(150)
+    ]
+    result = diagnose_hidden_state_mixing(stuck, **ONE_BIN)
+    assert result.verdict == "insufficient" and np.all(result.start_effective_samples == 0.0)
+
+
+def test_two_starts_must_cover_the_whole_reported_range():
+    half = np.full(6_000, 0.5)
+
+    def one_side(rng, window, size):
+        return 0.5 * rng.random(size) + (0.5 if window == "right" else 0.0)
+
+    def run(pairs, **options):
+        runs = _coin_runs(dict.fromkeys(pairs, half), seed=9, coordinate=one_side)
+        return diagnose_hidden_state_mixing(
+            runs, **{**ONE_BIN, "coordinate_edges": [0.0, 0.5, 1.0], **options}
+        )
+
+    result = run([("a", "left"), ("b", "left"), ("c", "right"), ("d", "right")])
+    assert result.verdict == result.checks["coverage"] == result.checks["windows"] == "insufficient"
+    assert result.checks["starts"] == "pass"
+    assert "0 of 4 starts" in " ".join(result.reasons)
+    # The same runs in one window have no missing link, only different starts.
+    runs = _coin_runs(
+        {("a", "left"): half, ("b", "left"): half, ("c", "right"): half, ("d", "right"): half},
+        seed=9,
+        coordinate=one_side,
+    )
+    result = diagnose_hidden_state_mixing(
+        [replace(item, window="free") for item in runs],
+        **{**ONE_BIN, "coordinate_edges": [0.0, 0.5, 1.0]},
+    )
+    assert result.verdict == result.checks["coverage"] == "insufficient"
+    assert [name for name, status in result.checks.items() if status == "insufficient"] == [
+        "coverage"
+    ]
+    # Two starts over the range are not enough if no bin links the windows.
+    result = run([(start, side) for start in "ab" for side in ("left", "right")])
+    assert result.checks["coverage"] == "pass"
+    assert result.verdict == result.checks["windows"] == "insufficient"
+    assert "'right' to 'left'" in " ".join(result.reasons)
+
+
+def test_an_unresolved_overlap_does_not_link_windows():
+    # Two groups of windows meet in the middle bin with about 200 samples each.
+    def place(rng, window, size):
+        side = 2.0 if window >= 2 else 0.0
+        return np.where(np.arange(size) % 40 == 0, 1.0, side) + rng.random(size)
+
+    shares = {}
+    for start in "ab":
+        for window in range(4):
+            share = np.full(4_000, 0.5)
+            share[::40] = 0.43 if window < 2 else 0.57
+            shares[start, window] = share
+    criteria = {**ONE_BIN, "coordinate_edges": [0.0, 1.0, 2.0, 3.0]}
+    result = diagnose_hidden_state_mixing(_coin_runs(shares, seed=10, coordinate=place), **criteria)
+    assert np.all(result.window_effective_samples[:, 1] >= 100.0)
+    assert result.checks["windows"] == "insufficient"
+    links = {(c.label, c.reference_label) for c in result.comparisons if c.kind == "window"}
+    assert links == {(0, 1)}
+
+
+def test_the_range_over_all_starts_must_fit_the_tolerance():
+    def run(*levels):
+        shares = {(row, 0): np.full(40_000, level) for row, level in enumerate(levels)}
+        return diagnose_hidden_state_mixing(_coin_runs(shares, seed=11), **ONE_BIN)
+
+    # Each start lies within 0.135 of the mean of the others.
+    result = run(0.41, 0.50, 0.59)
+    assert result.verdict == result.checks["starts"] != "pass"
+    # Two clusters of starts differ, although each one is close to the mean.
+    result = run(*[0.41] * 5, *[0.59] * 5)
+    assert result.verdict == result.checks["starts"] != "pass"
+    assert run(0.45, 0.50, 0.55).passed
 
 
 def test_effective_samples_match_a_known_chain_and_convert_to_time():
@@ -444,33 +611,67 @@ def test_verdict_does_not_depend_on_order_labels_or_the_origin_of_a_torsion():
 def test_invalid_input_is_refused():
     x = np.linspace(0.0, 1.0, 8)
     s = np.array([0, 0, 1, 1, 0, 0, 1, 1])
-    runs = _two_runs(x, s)
-    criteria = {**CRITERIA, "coordinate_edges": [0.0, 1.0]}
+    runs = _two_runs(x, s, sample_interval=0.5)
 
     def refuse(match, changed=runs, **options):
         with pytest.raises(ValueError, match=match):
-            diagnose_hidden_state_mixing(changed, **{**criteria, **options})
+            diagnose_hidden_state_mixing(changed, **{**ONE_BIN, **options})
+
+    def first(**changes):
+        return [replace(runs[0], **changes), runs[1]]
 
     refuse("must not be empty", [])
     refuse("must appear once", [runs[0], runs[0]])
     refuse("identical data", [runs[0], replace(runs[0], start="copy")])
-    refuse("finite, non-empty", [replace(runs[0], coordinate=np.full(8, np.nan)), runs[1]])
-    refuse("shape of its coordinate", [replace(runs[0], state=s[:4]), runs[1]])
-    refuse("only -1, 0 and 1", [replace(runs[0], state=s + 1), runs[1]])
-    refuse("must contain integers", [replace(runs[0], state=s == 1), runs[1]])
-    refuse("sample_interval", [replace(runs[0], sample_interval=0.0), runs[1]])
+    for bad in (float("nan"), 1.0, True, None, "", "  ", ("a", 1), ["a"], np.float64(2.0)):
+        refuse("start must be an integer or a non-empty string", first(start=bad))
+        refuse("window must be an integer or a non-empty string", first(window=bad))
+    refuse("must be finite", first(coordinate=np.full(8, np.nan)))
+    refuse("non-empty 1D", first(coordinate=np.zeros((8, 1))))
+    refuse("non-empty 1D", first(coordinate=np.zeros(0), state=np.zeros(0, dtype=int)))
+    refuse("shape of its coordinate", first(state=s[:4]))
+    refuse("only -1, 0 and 1", first(state=s + 1))
+    refuse("must contain integers", first(state=s == 1))
+    refuse("sample_interval", first(sample_interval=0.0))
+    refuse("every run or for none", first(sample_interval=None))
+    refuse("share one sample_interval", first(sample_interval=0.25))
     refuse("increase strictly", coordinate_edges=[0.0, 0.0])
+    refuse("at least two edges", coordinate_edges=[0.0])
     refuse("more than coordinate_period", coordinate_period=0.5)
     refuse("population_tolerance", population_tolerance=1.0)
     refuse("min_effective_samples", min_effective_samples=0.0)
     refuse("min_passages", min_passages=0)
     refuse("min_dwell_samples", min_dwell_samples=2.0)
-    refuse("confidence", confidence=1.0)
+    for bad in (1.0, 0.5, float("nan")):
+        refuse("confidence", confidence=bad)
     refuse("given together", start_estimates={"a": (0.0, 1.0), "b": (0.0, 1.0)})
     refuse("one estimate for each", start_estimates={"a": (0.0, 1.0)}, estimate_tolerance=1.0)
+    for bad in ((np.nan, 1.0), (0.0, np.inf)):
+        refuse("finite value and error", start_estimates={"a": bad, "b": (0.0, 1.0)},
+               estimate_tolerance=1.0)
 
 
-def test_memory_refusal_precedes_the_analysis(monkeypatch):
+def test_confidence_next_to_one_keeps_a_finite_and_growing_interval():
+    runs = _coin_runs({("a", 0): np.full(9_000, 0.5), ("b", 0): np.full(9_000, 0.5)}, seed=12)
+    widths = []
+    for confidence in (0.95, 1.0 - 1e-9, float(np.nextafter(1.0, 0.0))):
+        result = diagnose_hidden_state_mixing(runs, **ONE_BIN, confidence=confidence)
+        entry = next(c for c in result.comparisons if c.kind == "start")
+        widths.append(entry.upper - entry.lower)
+    assert np.all(np.isfinite(widths)) and widths[0] < widths[1] < widths[2] < 1.0
+
+
+class _Untouchable:
+    """An array that declares its shape and refuses to be read."""
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+    def __array__(self, *_args, **_kwargs):
+        pytest.fail("data was read before the forecast")
+
+
+def test_memory_is_forecast_before_any_data_is_read(monkeypatch):
     requests = []
 
     def deny(*, additional_bytes):
@@ -478,10 +679,70 @@ def test_memory_refusal_precedes_the_analysis(monkeypatch):
         raise MemoryError("denied")
 
     monkeypatch.setattr(_admission, "admit", deny)
-    monkeypatch.setattr(mixing_module, "_geyer_ips_1d", lambda *_: pytest.fail("analysis ran"))
-    with pytest.raises(MemoryError, match="denied"):
-        diagnose_hidden_state_mixing(
-            _two_runs(np.linspace(0.0, 1.0, 4_096), np.zeros(4_096, dtype=np.int64)),
-            **{**CRITERIA, "coordinate_edges": [0.0, 1.0]},
-        )
-    assert len(requests) == 1 and requests[0] > 96 * 4_096
+
+    def request(n_starts, n_windows, n_frames, n_bins):
+        runs = [
+            HiddenStateRun(start, window, _Untouchable(n_frames), _Untouchable(n_frames))
+            for start in range(n_starts)
+            for window in range(n_windows)
+        ]
+        with pytest.raises(MemoryError, match="denied"):
+            diagnose_hidden_state_mixing(
+                runs,
+                start_estimates=_Untouchable(n_starts),
+                estimate_tolerance=1.0,
+                **{**CRITERIA, "coordinate_edges": _Untouchable(n_bins + 1)},
+            )
+        return requests.pop()
+
+    base = request(2, 3, 1_000, 10)
+    assert request(2, 3, 100_000, 10) > base + 96 * 99_000
+    assert request(2, 3, 1_000, 1_000) > base + 1_024 * 6 * 990
+    assert request(20, 30, 1_000, 10) > base + 4_096 * 594
+    # A wrong length is found from the declared shapes alone.
+    bad = [HiddenStateRun("a", 0, _Untouchable(9), _Untouchable(8))]
+    with pytest.raises(ValueError, match="shape of its coordinate"):
+        diagnose_hidden_state_mixing(bad, **CRITERIA)
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    ("n_starts", "n_windows", "n_frames", "n_bins", "floor", "records"),
+    [(2, 2, 60_000, 4, 100.0, 40), (20, 2, 1_500, 50, 1.0, 1_000), (200, 1, 40, 60, 0.5, 200)],
+    ids=["long", "many-conflicts", "many-short"],
+)
+def test_forecast_covers_the_measured_peak(
+    monkeypatch, n_starts, n_windows, n_frames, n_bins, floor, records
+):
+    rng = np.random.default_rng(13)
+    runs = []
+    for start in range(n_starts):
+        # Alternating starts disagree, which records as many conflicts as possible.
+        rare = rng.random((n_windows, n_frames)) < 0.05
+        between = rng.random((n_windows, n_frames)) < 0.1 * (1 + 3 * (start % 2))
+        state = np.where(between, -1, np.where(rare, 1 - start % 2, start % 2))
+        runs += [
+            HiddenStateRun(start, window, rng.random(n_frames), state[window])
+            for window in range(n_windows)
+        ]
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda *, additional_bytes: requests.append(additional_bytes)
+    )
+    criteria = {
+        **CRITERIA,
+        "coordinate_edges": np.linspace(0.0, 1.0, n_bins + 1),
+        "min_effective_samples": floor,
+        "population_tolerance": 1e-6,
+    }
+    diagnose_hidden_state_mixing(runs[:2], **criteria)
+    requests.clear()
+    tracemalloc.start()
+    try:
+        result = diagnose_hidden_state_mixing(runs, **criteria)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(requests) == 1 and len(result.comparisons) > records
+    assert peak < requests[0] < 30 * peak
+    assert result.start_effective_samples.shape == (n_starts, n_bins)

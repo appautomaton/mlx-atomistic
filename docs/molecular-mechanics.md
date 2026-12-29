@@ -192,43 +192,57 @@ for reason in result.reasons:
     print(reason)
 ```
 
-- **`pass`**: at least two starts agree in every bin, the windows agree and
-  are linked by shared bins, the halves of the runs agree, and each start
-  crossed often enough in both directions.
+- **`pass`**: at least two starts each cover every bin. In each bin the full
+  range over the starts, with its error bars, fits the tolerance. Bins in which
+  two windows agree link all windows, the halves of the runs agree, and each
+  start crossed often enough in both directions.
 - **`conflict`**: parts of the data that agree in a mixed ensemble differ by
-  more than the tolerance and their own error bars. Longer runs help only if
-  the hidden state starts to cross. Otherwise bias the hidden motion as well.
+  more than the tolerance and their own error bars. This includes a start, a
+  window or a run whose own halves differ. Longer runs help only if the hidden
+  state starts to cross. Otherwise bias the hidden motion as well.
 - **`insufficient`**: the data cannot decide. One start alone always gives
-  this result unless its windows already conflict.
+  this result unless its own data already conflict.
 
-`result.comparisons` lists each difference with its confidence limits, and
-`result.runs` lists effective samples and passages for each run. With a
-`sample_interval` it also gives the time between independent observations.
+Only a run that changes its hidden state supports a pass. A run that stays in
+one core, or that visits the bin only between the cores, supports none, but it
+can still reveal a conflict. A range in which the state never changes
+therefore stays `insufficient`, even if one state is truly dominant there.
+
+`result.comparisons` lists what a pass requires and every conflict, with
+confidence limits. `result.runs` lists effective samples and passages for each
+run. With a `sample_interval` it also gives the time between independent
+observations.
 
 **Choose the criteria for your system before you look at the result.** The
 numbers above are placeholders, and the function has no defaults for them.
 
-- Cover only the range that you will report. Each bin needs two starts with
-  enough effective samples.
+- Cover only the range that you will report. The verdict holds for all of it
+  or for none, so analyze a narrower range separately.
 - Two shares near one half typically need `4 / population_tolerance**2`
-  effective samples each to agree. That is about 180 here, and more when many
-  bins must agree.
+  effective samples each to agree. That is about 180 here, and more with many
+  bins or starts.
 - With `n` passages in each direction, a two-state free-energy difference
   has an error of about `kT * sqrt(2 / n)`. Twelve give 0.24 kcal/mol at
   300 K. The error bars run narrow when a run holds only a few passages, so
   do not set this number low.
+- `min_dwell_samples` counts frames inside a core during one visit. Frames
+  between the cores do not count.
 - The bias still varies inside a bin and shifts the shares slightly. Wide
   bins can therefore show a conflict between windows that did mix.
 
-To compare the final result from each start as well, pass `start_estimates`
-as `{start: (value, standard_error)}` with an `estimate_tolerance`. Give
-every independent run its own start identifier. Parts of one trajectory are
-one run, and a copy with new velocities is independent only if it has
+Pass consecutive frames without gaps, with the same spacing in every run. The
+function can check a supplied `sample_interval`, but it cannot detect a gap.
+Give every independent run its own start identifier. Parts of one trajectory
+are one run, and a copy with new velocities is independent only if it has
 lost the memory of its starting structure.
 
-For a periodic coordinate, set `coordinate_period`. The function reads recorded
-values only and writes nothing. It cannot find a slow motion that you did
-not record, so a pass covers the named hidden state and the chosen
+To compare the final result from each start as well, pass `start_estimates`
+as `{start: (value, standard_error)}` with an `estimate_tolerance`. For a
+periodic coordinate, set `coordinate_period`.
+
+The function reads recorded values only and writes nothing. It cannot find a
+slow motion that you did not record, and it does not flag a run with too few
+effective samples to test. A pass covers the named hidden state and the chosen
 range of the coordinate.
 
 ## Force-Field Imports
