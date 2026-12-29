@@ -62,6 +62,7 @@ def table(monkeypatch):
     monkeypatch.setattr(gate, "process_usage", lambda p: (state.birth, state.usage))
     monkeypatch.setattr(gate, "recent_swapout", lambda *a, **k: state.swap)
     monkeypatch.setattr(gate, "_local", (0, 0))
+    monkeypatch.setattr(gate, "_deferred", (0, 0, 0))
     monkeypatch.setattr(gate, "_generation", 0)
     yield state
     assert gate._stage is None
@@ -231,6 +232,7 @@ def test_forked_child_forgets_parent_and_workspace(monkeypatch, table):
     def child():
         with monkeypatch.context() as patch:
             patch.setattr(gate, "_local", gate._local)
+            patch.setattr(gate, "_deferred", gate._deferred)
             patch.setattr(gate, "_stage", gate._stage)
             patch.setattr(gate, "_lock", gate._lock)
             patch.setattr(gate.os, "getpid", lambda: table.pid + 1)
@@ -323,10 +325,33 @@ def test_untouched_output_does_not_fund_the_next_stage(table):
     with temporary_compute_stage(additional_bytes=8 * GIB, retained_bytes=2 * GIB):
         table.usage = 6 * GIB
     assert gate.status()["outstanding_bytes"] == 2 * GIB
-    with temporary_compute_stage(additional_bytes=3 * GIB, retained_bytes=0):
+    with temporary_compute_stage(
+        additional_bytes=3 * GIB, retained_bytes=0, materialized_bytes=2 * GIB
+    ):
         assert table.rows[table.pid] == (100, 11 * GIB)
         table.usage += 2 * GIB  # Fill the retained output while scratch is live.
     assert table.rows[table.pid] == (100, 8 * GIB)
+
+
+@pytest.mark.parametrize("declaration", [None, 0])
+def test_prior_untouched_output_survives_unrelated_growth_and_blocks_second_owner(
+    table, monkeypatch, declaration
+):
+    with temporary_compute_stage(additional_bytes=8 * GIB, retained_bytes=2 * GIB):
+        table.usage = 6 * GIB
+    with temporary_compute_stage(additional_bytes=3 * GIB, retained_bytes=declaration):
+        table.usage = 8 * GIB  # Unrelated buffers. No output page has been written.
+    assert table.rows[table.pid] == (100, 10 * GIB)
+    assert gate.status()["outstanding_bytes"] == 2 * GIB
+    table.available = 4 * GIB  # 2 GiB reserve, 2 GiB already promised.
+    other = table.pid + 1
+    table.rows[other] = (200, GIB)
+    monkeypatch.setattr(
+        gate, "process_usage", lambda p: (100, table.usage) if p == table.pid else (200, GIB)
+    )
+    monkeypatch.setattr(gate, "os", SimpleNamespace(getpid=lambda: other))
+    with pytest.raises(MemoryError):
+        gate.transact(gate._NAME, lambda rows: gate._decide(rows, 0, 1))
 
 
 def test_deferred_output_overrun_published_before_reporting_failure(table):
@@ -337,6 +362,77 @@ def test_deferred_output_overrun_published_before_reporting_failure(table):
         table.usage = 7 * GIB
     assert table.rows[table.pid] == (100, 9 * GIB)
     assert gate._local == (0, 0)
+
+
+def test_overrun_cannot_consume_confirmation_twice_on_retry(table):
+    with temporary_compute_stage(additional_bytes=8 * GIB, retained_bytes=2 * GIB):
+        table.usage = 6 * GIB
+    with (
+        pytest.raises(MemoryError, match="retained capacity"),
+        temporary_compute_stage(
+            additional_bytes=2 * GIB, retained_bytes=2 * GIB, materialized_bytes=2 * GIB
+        ),
+    ):
+        table.usage = 9 * GIB
+    assert table.rows[table.pid] == (100, 13 * GIB)
+    assert gate.status()["outstanding_bytes"] == 4 * GIB
+    with temporary_compute_stage(
+        additional_bytes=4 * GIB, retained_bytes=0, materialized_bytes=2 * GIB
+    ):
+        table.usage = 12 * GIB
+    assert table.rows[table.pid] == (100, 14 * GIB)
+    assert gate.status()["outstanding_bytes"] == 2 * GIB
+    with temporary_compute_stage(additional_bytes=GIB):
+        table.active = 10 * GIB
+        table.cache = 3 * GIB
+    assert table.rows[table.pid] == (100, 15 * GIB)
+
+
+@pytest.mark.parametrize("failure", ["body", "drain", "denied"])
+def test_failed_stage_cannot_confirm_prior_pages(table, failure):
+    with temporary_compute_stage(additional_bytes=4 * GIB, retained_bytes=GIB):
+        pass
+    table.pressure = failure == "denied"
+    with (
+        pytest.raises(MemoryError if table.pressure else RuntimeError),
+        temporary_compute_stage(
+            additional_bytes=2 * GIB, retained_bytes=0, materialized_bytes=GIB
+        ),
+    ):
+        if failure == "body":
+            raise RuntimeError("partial output")
+        if failure == "drain":
+            table.error = True
+    table.error = table.pressure = False
+    table.usage = 8 * GIB
+    with temporary_compute_stage(additional_bytes=GIB):
+        assert table.rows[table.pid] == (100, 10 * GIB)
+    assert gate.status()["outstanding_bytes"] == GIB
+
+
+def test_confirmation_requires_prior_capacity_and_valid_counts(table):
+    for bad in (-1, False, 0.5, 1):
+        with (
+            pytest.raises(ValueError, match="materialized_bytes"),
+            temporary_compute_stage(additional_bytes=GIB, retained_bytes=0, materialized_bytes=bad),
+        ):
+            pytest.fail("invalid confirmation")
+    with pytest.raises(ValueError, match="retained_bytes"):
+        temporary_compute_stage(additional_bytes=GIB, materialized_bytes=1)
+    assert table.rows == {table.pid: (100, 4 * GIB)}
+
+
+def test_prior_capacity_stays_protected_on_unscoped_growth_and_resets_at_fork(table, monkeypatch):
+    with temporary_compute_stage(additional_bytes=4 * GIB, retained_bytes=2 * GIB):
+        pass
+    table.usage = 7 * GIB
+    assert gate.admit(additional_bytes=GIB) == 10 * GIB
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "_lock", gate._lock)
+        patch.setattr(gate.os, "getpid", lambda: table.pid + 1)
+        gate._after_fork()
+        assert gate._deferred == (0, 0, 0)
+        assert gate.admit(additional_bytes=GIB) == 8 * GIB
 
 
 def test_uncertain_retained_output_cannot_release_peak(table):

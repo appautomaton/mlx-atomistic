@@ -29,6 +29,9 @@ _GIB = 1 << 30
 # A floor for small jobs, not a claim that it covers an arbitrary workload.
 _SMALL_JOB = 128 << 20
 _local = (0, 0)
+# Future output pages cannot be inferred from changes to RSS. Carry them
+# across exclusive stages in this interpreter, independently of fast paths.
+_deferred = (0, 0, 0)  # PID, birth, bytes
 _lock = threading.RLock()
 _generation = 0
 
@@ -45,9 +48,10 @@ def _task() -> object | None:
 
 
 class _Stage(AbstractContextManager[None]):
-    def __init__(self, additional: int, retained: int | None) -> None:
+    def __init__(self, additional: int, retained: int | None, materialized: int) -> None:
         self.additional = additional
         self.retained = retained
+        self.materialized = materialized
         self.pid: int | None = None
 
     def __enter__(self) -> None:
@@ -104,10 +108,11 @@ _current_stage: ContextVar[_Stage | None] = ContextVar("temporary_compute_stage"
 
 
 def _after_fork() -> None:
-    global _lock, _stage, _local
+    global _lock, _stage, _local, _deferred
     _lock = threading.RLock()
     _stage = None
     _local = (0, 0)
+    _deferred = (0, 0, 0)
     _current_stage.set(None)
 
 
@@ -250,18 +255,23 @@ def _decide(
             sizes[pid] = usage[1]
             rows[pid] = (usage[0], 0)
         birth, held = rows[pid]
+        prior = _deferred[2] if _deferred[:2] == (pid, birth) else 0
+        observed = max(sizes[pid], allocator)
         floor = max(held, min(_SMALL_JOB, total // 64), planned - included_cache)
         if entry is not None:
+            if entry.materialized > prior:
+                raise ValueError("materialized_bytes exceeds prior deferred output capacity")
             entry.birth = birth
+            entry.prior = prior
             entry.floor = held
-            if entry.retained is not None:
+            if entry.retained is not None or prior:
                 # The old grant may cover untouched pages. The new outputs
                 # coexist with those promises, even if neither appears in RSS.
                 floor = max(floor, held + additional)
-                entry.floor = max(held, sizes[pid], allocator)
+                entry.floor = max(held, observed + prior)
         # The OS and MLX observe overlapping pages. Treat the allocator as
         # another lower bound, never as an independent pool of physical RAM.
-        grant = max(floor, planned, max(sizes[pid], allocator) + additional)
+        grant = max(floor, planned, observed + prior + additional)
         steady = host.swapouts is not None and grant == held and additional == 0
         rows[pid] = (birth, grant)
 
@@ -406,7 +416,11 @@ def _admit(
 
 def _retire(stage: _Stage, *, completed: bool) -> None:
     """Return only growth above the entry grant after the caller's work is complete."""
-    global _local, _generation
+    global _local, _generation, _deferred
+    # A failed drain or publication must not confirm any prior pages as
+    # filled. Keep the conservative amount until retirement succeeds.
+    new_pages = stage.retained or 0
+    _deferred = (stage.pid, stage.birth, stage.prior + new_pages)
     # Drain outside the admission lock. A failing drain leaves the original grant intact.
     mx = sys.modules.get("mlx.core")
     if mx is not None:
@@ -436,9 +450,14 @@ def _retire(stage: _Stage, *, completed: bool) -> None:
             # see this MLX allocator, so publish any uncovered bytes first.
             # Unrelated live pages can grow while new output capacity is
             # still untouched. Never spend that capacity on resident data.
-            pending = stage.retained or 0
-            keep = max(1, max(stage.floor, usage[1], allocator) + pending)
+            observed = max(usage[1], allocator)
+            prior = stage.prior - stage.materialized if completed else stage.prior
+            keep = max(1, stage.floor + new_pages, observed + prior + new_pages)
             overrun = keep > max(expected[1], usage[1])
+            if overrun:
+                # A failed exit cannot consume a confirmation. Preserve the
+                # same full promise in the ledger and in the owner process.
+                keep = max(keep, observed + stage.prior + new_pages)
             if stage.retained is not None and not completed:
                 # A traceback or partially built output may still own the peak.
                 keep = max(keep, expected[1])
@@ -448,12 +467,15 @@ def _retire(stage: _Stage, *, completed: bool) -> None:
         # Invalidate before publication, even if a signal interrupts the return.
         _local = (0, 0)
         _generation += 1
-        if transact(_NAME, finish)["overrun"]:
+        outcome = transact(_NAME, finish)
+        if outcome["overrun"]:
             raise MemoryError("live memory and retained capacity exceeded the stage reservation")
+        if completed:
+            _deferred = (stage.pid, stage.birth, stage.prior - stage.materialized + new_pages)
 
 
 def temporary_compute_stage(
-    *, additional_bytes: int, retained_bytes: int | None = None
+    *, additional_bytes: int, retained_bytes: int | None = None, materialized_bytes: int = 0
 ) -> AbstractContextManager[None]:
     """Reserve temporary growth for one synchronous, exclusive calculation.
 
@@ -473,15 +495,19 @@ def temporary_compute_stage(
             reserve the peak above the largest of the entry grant, process
             footprint and MLX active plus cached bytes. Keep the retained
             increment above both that baseline and observed exit usage on
-            success. Keep the full grant on exception. Use zero when new
-            scratch must coexist with an earlier unmaterialized commitment.
+            success. Keep the full grant on exception. Earlier deferred
+            outputs are protected automatically, even if this is omitted.
+        materialized_bytes: Prior deferred capacity known to be fully backed
+            by live pages on successful exit. Declare only with retained_bytes
+            on the outer stage. Leave at zero when unsure. The original grant
+            remains a floor. An exception confirms no pages.
 
     Returns:
         A single-use context manager. Admission happens on entry.
 
     Raises:
-        ValueError: If the peak is not a positive integer or the retained
-            count is not an integer between zero and the peak.
+        ValueError: If the peak or output counts are invalid, or more pages
+            are confirmed than were previously deferred.
         MemoryError: If admission refuses growth or uncovered allocator use
             or retained capacity exceeds the reservation on exit.
         RuntimeError: If ownership, accounting or synchronization fails, or
@@ -493,4 +519,8 @@ def temporary_compute_stage(
         type(retained_bytes) is not int or not 0 <= retained_bytes <= additional_bytes
     ):
         raise ValueError("retained_bytes must be an integer from zero to additional_bytes")
-    return _Stage(additional_bytes, retained_bytes)
+    if type(materialized_bytes) is not int or materialized_bytes < 0:
+        raise ValueError("materialized_bytes must be a nonnegative integer")
+    if materialized_bytes and retained_bytes is None:
+        raise ValueError("materialized_bytes requires an explicit retained_bytes declaration")
+    return _Stage(additional_bytes, retained_bytes, materialized_bytes)

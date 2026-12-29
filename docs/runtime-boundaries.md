@@ -524,26 +524,40 @@ with temporary_compute_stage(
     count = evaluate_into(energies)
 ```
 
-With this option the baseline is the largest of the existing grant, the
-process footprint and MLX active plus cached memory. The peak request is
-the baseline plus `additional_bytes`. After a clean exit the grant covers
-the largest of the baseline and both exit observations, plus
-`retained_bytes`. Unrelated cache growth cannot replace the reservation
-for untouched pages. If the exact remaining capacity is unknown, use the
-whole output size and allow for any pages also resident at exit. A
-shortfall is recorded before raising `MemoryError`.
+The controller uses the larger of process footprint and MLX active plus
+cached bytes as observed usage. It adds previously deferred capacity to
+that observation and takes the larger of the sum and the existing grant
+as the baseline. The peak request is this baseline plus `additional_bytes`.
+After a clean exit the grant covers both the baseline and observed exit
+usage plus any still-deferred prior pages, with the new `retained_bytes`
+added once. If the exact remaining capacity is unknown, use the whole
+output size and allow for any pages also resident at exit. A shortfall
+is recorded before raising `MemoryError`.
 An exception escaping the outer block keeps the full grant because a
 partial output or traceback may still own storage. Return an explicit
 status for an expected failure and handle it after a clean exit. Avoid
 retry loops that keep adding a new peak to a failed reservation.
 
 Count outputs from nested calls in the outer declaration. Declare each
-increment once. While prior buffers have untouched pages, enclose each
-subsequent calculation in a stage with `retained_bytes=0` if it adds no
-further capacity. This keeps its new scratch above the existing grant.
-Omitting the argument preserves the original scratch behavior, which
-can reuse headroom in that grant. The retained commitment survives until
-the owner exits. No data is written on release.
+increment once. The same interpreter carries it across later stages,
+even if they omit `retained_bytes`. Cache growth cannot confirm that
+output pages were written. If a later stage fills a previously reserved
+buffer, specify only the portion known to be backed on successful return.
+
+```python
+with temporary_compute_stage(
+    additional_bytes=scratch_bytes,
+    retained_bytes=0,
+    materialized_bytes=output_bytes,
+):
+    fill_entire_buffer(energies)
+```
+
+Leave `materialized_bytes` at zero if the fill is uncertain. Confirm
+each prior byte only once. A failed entry, interrupted body, failed
+drain or overrun confirms no pages. The existing grant remains a floor
+until process exit. The deferred count belongs to this interpreter, so
+finish the handoff before replacing it. No data is written on release.
 Both modes obtain the starting grant and reserve the peak in one ledger
 transaction. A shared scratch check can reuse its local coverage only
 within the same active scope, process, thread, task and generation.
