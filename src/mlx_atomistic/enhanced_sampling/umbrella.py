@@ -297,7 +297,11 @@ def _nonbonded_pair_override(term: NonbondedPotential, i: int, j: int) -> str | 
     topology = term.topology
     if topology is not None:
         if (i, j) in topology.exclusion_set:
-            return "is excluded by the topology (bond, exclusion or exception)"
+            return (
+                "is excluded by the topology (bond, exclusion or exception). "
+                "Restore the original topology and remove any added umbrella bond, "
+                "even at zero strength"
+            )
         if (i, j) in topology.one_four_set and (
             term.lj_one_four_scale != 1.0 or term.coulomb_one_four_scale != 1.0
         ):
@@ -371,7 +375,9 @@ class HarmonicCVBiasPotential:
         with `DistanceCV`. Neither route changes the topology.
 
         Args:
-            pair: Two distinct, zero-based atom indices in the force term.
+            pair: Two distinct, zero-based indices in the force term's runtime
+                order. For prepared systems, use real atoms from ``bundle.system``.
+                The builder moves virtual sites after real atoms.
             nonbonded: The combined nonbonded term used in the calculation.
             center: Target distance in the model's length unit.
             spring_constant: Nonnegative energy per squared length.
@@ -408,9 +414,8 @@ class HarmonicCVBiasPotential:
         if reason is not None:
             raise ValueError(
                 f"Expected an ordinary nonbonded pair, but {(i, j)} {reason}. "
-                "Restore the original topology and remove any added umbrella bond, "
-                "even at zero strength. For an intentional restraint on a bonded or "
-                "modified pair, use HarmonicCVBiasPotential(DistanceCV(pair), ...)."
+                "For an intentional restraint on a bonded or modified pair, "
+                "use HarmonicCVBiasPotential(DistanceCV(pair), ...)."
             )
         return cls(DistanceCV(indices), center=center, spring_constant=spring_constant)
 

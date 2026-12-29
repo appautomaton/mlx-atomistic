@@ -158,8 +158,9 @@ def test_only_the_requested_pair_is_checked_on_lazy_topology(
     top = Topology.from_sequences(n_atoms=3, eager_nonbonded_pair_limit=0, **topology)
     term = _term(topology=top, **options)
     make = HarmonicCVBiasPotential.for_nonbonded_distance
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match=reason) as caught:
         make((1, 0), nonbonded=term, center=1.0, spring_constant=0.0)
+    assert ("remove any added umbrella bond" in str(caught.value)) == (reason == "excluded")
     make((0, 2), nonbonded=term, center=1.0, spring_constant=1.0)
     assert top.nonbonded_pair_policy == "lazy"
 
@@ -173,10 +174,11 @@ def test_global_scaling_changes_an_ordinary_pair_and_requires_explicit_bias(para
     full_e, full_f = _term().energy_forces(positions)
     assert float(base_e) != pytest.approx(float(full_e))
     assert not np.allclose(base_f, full_f)
-    with pytest.raises(ValueError, match=rf"{parameter}=0\.5.*DistanceCV"):
+    with pytest.raises(ValueError, match=rf"{parameter}=0\.5.*DistanceCV") as caught:
         HarmonicCVBiasPotential.for_nonbonded_distance(
             (0, 1), nonbonded=term, center=1.0, spring_constant=0.0
         )
+    assert "umbrella bond" not in str(caught.value)
 
     deliberate = HarmonicCVBiasPotential(DistanceCV((0, 1)), center=1.0, spring_constant=2.0)
     energy, forces = _energy_forces_from_terms(positions, (term, deliberate), cell=None, pairs=None)
