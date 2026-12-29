@@ -1008,6 +1008,11 @@ def run_riccsd(
     The ``rhf`` of a `PolarizableRHFResult` is accepted. Its induced dipoles then
     stay as the RHF density made them, so their response to correlation is left out.
 
+    With ``include_triples=True``, the initial workspace check includes
+    the larger of the CCSD and triples peaks. To keep a CCSD result when
+    only that stage fits, request CCSD alone and call `compute_riccsd_triples`
+    separately on the converged result.
+
     Args:
         rhf: Converged closed-shell `RHFResult`.
         integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
@@ -1110,13 +1115,24 @@ def run_riccsd(
     eps_o, eps_v, u_o, u_v = _build_fock_preconditioner(f_oo, f_vv)
     n_aux, n_ao, _ = resolved_b.shape
     history = min(cfg.diis_space, max(0, cfg.max_iterations - max(1, cfg.diis_start) + 1))
+    work_bytes = _ccsd_workspace_bytes(
+        n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
+    )
+    if cfg.include_triples and n_occ_active > 1 and n_virt > 1:
+        # At the handoff only t1, t2 and ovov survive above the existing
+        # Fock blocks and the MO factors charged below. The two stages run
+        # sequentially, so a large DIIS history can cover all triples scratch.
+        singles = n_occ_active * n_virt
+        live = 8 * (singles + 2 * singles**2)
+        triples = _triples_workspace_bytes(
+            n_aux, n_occ_active, n_virt, has_ovov=True, rotate=u_o is not None
+        )
+        work_bytes = max(work_bytes, live + triples)
     _memory.admit_mo_blocks(
         ((n_occ_active, n_virt),),
         exchange_aux=n_aux,
         transition_aux=n_aux,
-        extra_bytes=_ccsd_workspace_bytes(
-            n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
-        ),
+        extra_bytes=work_bytes,
     )
     denom_1 = eps_o[:, None] - eps_v[None, :]
     denom_2 = (
@@ -1240,15 +1256,7 @@ def run_riccsd(
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
     if cfg.include_triples and converged:
-        rotate = u_o is not None
         del denom_1, denom_2, ovov_spin, r1, r2, diis, u_o, u_v
-        if n_occ_active > 1 and n_virt > 1:
-            # The current amplitudes, MO factors and ovov already contribute to RSS.
-            _admission.admit(
-                additional_bytes=_triples_workspace_bytes(
-                    n_aux, n_occ_active, n_virt, has_ovov=True, rotate=rotate
-                )
-            )
         triples_energy = compute_triples_from_mo(
             t1,
             t2,

@@ -104,25 +104,52 @@ def test_direct_triples_denial_precedes_mo_factor_transform(reference, monkeypat
         ccsd.compute_riccsd_triples(result, rhf, b_tensor=factors)
 
 
-def test_included_triples_admits_once_after_ccsd_and_before_triples(reference, monkeypatch):
+@pytest.mark.parametrize("rotate", [False, True])
+def test_included_triples_peak_denied_before_ccsd(reference, monkeypatch, rotate):
     rhf, factors = reference
-    requests = []
+    if rotate:
+        fock = rhf.fock_matrix.copy()
+        fock[0, 1] = fock[1, 0] = 0.1
+        rhf = replace(rhf, fock_matrix=fock)
+    mo_bytes = 8 * 4 * (2**2 + 2 * 3 + 3**2)
+    amplitudes_and_ovov = 8 * (6 + 2 * 6**2)
+    scratch = 1 << 20
 
-    def grant(*, additional_bytes, refresh=False):
-        requests.append(additional_bytes)
-        if len(requests) > 1:
-            raise MemoryError("test headroom exhausted")
-        return 1 << 20
+    def forecast(n_aux, occ, virt, *, has_ovov, rotate):
+        assert (n_aux, occ, virt, has_ovov, rotate) == (4, 2, 3, True, expect_rotation)
+        return scratch
 
-    monkeypatch.setattr(_admission, "admit", grant)
-    monkeypatch.setattr(_ccsd_triples, "_semicanonicalize_for_triples", _unexpected)
+    def deny(*, additional_bytes, refresh):
+        assert additional_bytes == mo_bytes + amplitudes_and_ovov + scratch
+        raise MemoryError("test headroom exhausted")
+
+    expect_rotation = rotate
+    monkeypatch.setattr(ccsd, "_triples_workspace_bytes", forecast)
+    monkeypatch.setattr(ccsd, "_transform_b_to_mo_blocks", _unexpected)
+    monkeypatch.setattr(_admission, "admit", deny)
     with pytest.raises(MemoryError, match="headroom exhausted"):
         ccsd.run_riccsd(rhf, b_tensor=factors, config=ccsd.RICCSDConfig(include_triples=True))
-    assert len(requests) == 2
-    # The already-live ovov and MO factors should not be charged again.
-    assert requests[1] == _ccsd_triples._triples_workspace_bytes(
-        4, 2, 3, has_ovov=True, rotate=False
+
+
+def test_smaller_triples_workspace_reuses_the_iteration_peak(reference, monkeypatch):
+    rhf, factors = reference
+    requests = []
+    monkeypatch.setattr(
+        _admission, "admit", lambda **kw: requests.append(kw["additional_bytes"])
     )
+    config = ccsd.RICCSDConfig(diis_space=12)
+    reference_result = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
+    result = ccsd.run_riccsd(rhf, b_tensor=factors, config=replace(config, include_triples=True))
+    assert result.converged and result.triples_energy == 0
+    assert result.correlation_energy == reference_result.correlation_energy
+    assert len(requests) == 2 and requests[0] == requests[1]
+
+
+def test_pauli_forbidden_triples_skip_workspace(reference, monkeypatch):
+    rhf, factors = reference
+    monkeypatch.setattr(ccsd, "_triples_workspace_bytes", _unexpected)
+    config = ccsd.RICCSDConfig(include_triples=True, n_frozen=1)
+    assert ccsd.run_riccsd(rhf, b_tensor=factors, config=config).triples_energy == 0
 
 
 def test_triples_lru_forecasts_three_cached_slices_and_incoming_slice(monkeypatch):
@@ -136,7 +163,7 @@ def test_triples_lru_forecasts_three_cached_slices_and_incoming_slice(monkeypatc
     assert limited > 4 * slice_bytes
 
 
-def test_rotated_chunked_ccsd_and_triples_admit_once_per_stage(reference, monkeypatch):
+def test_rotated_chunked_ccsd_and_triples_admit_once_per_solve(reference, monkeypatch):
     rhf, factor_shape = reference
     fock = rhf.fock_matrix.copy()
     fock[0, 1] = fock[1, 0] = 0.12
@@ -155,14 +182,14 @@ def test_rotated_chunked_ccsd_and_triples_admit_once_per_stage(reference, monkey
     config = ccsd.RICCSDConfig(include_triples=True)
     full = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
     assert full.converged and full.iterations > 1
-    assert len(requests) == 2
+    assert len(requests) == 1
 
     requests.clear()
     monkeypatch.setattr(ccsd, "_CCSD_HALF_TRANSFORM_CAP_BYTES", 1)
     monkeypatch.setattr(ccsd, "_CCSD_VVVV_SCRATCH_CAP_BYTES", 1)
     monkeypatch.setattr(_ccsd_triples, "_TRIPLES_OVVV_CAP_BYTES", 1)
     tiled = ccsd.run_riccsd(rhf, b_tensor=factors, config=config)
-    assert tiled.converged and len(requests) == 2
+    assert tiled.converged and len(requests) == 1
     assert tiled.correlation_energy == pytest.approx(full.correlation_energy, abs=1e-14)
     assert tiled.triples_energy == pytest.approx(full.triples_energy, abs=1e-14)
 
