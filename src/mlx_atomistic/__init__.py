@@ -244,6 +244,11 @@ if TYPE_CHECKING:
         HBondPathQuery,
         HBondSearchLimitError,
     )
+    from mlx_atomistic.hbond_stream import (
+        HBondOccupancy,
+        OnlineHBondPaths,
+        OnlineHBondPathSummary,
+    )
     from mlx_atomistic.io import (
         DCDTrajectory,
         ScalarLogReporter,
@@ -468,6 +473,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "GeometryOptimizationResult": ("mlx_atomistic.dft", "GeometryOptimizationResult"),
     "GeometryOptimizationStep": ("mlx_atomistic.dft", "GeometryOptimizationStep"),
     "HBondAnalysisResult": ("mlx_atomistic.analysis", "HBondAnalysisResult"),
+    "HBondOccupancy": ("mlx_atomistic.hbond_stream", "HBondOccupancy"),
     "HBondPathFrameResult": ("mlx_atomistic.hbond_paths", "HBondPathFrameResult"),
     "HBondPathQuery": ("mlx_atomistic.hbond_paths", "HBondPathQuery"),
     "HBondSearchLimitError": ("mlx_atomistic.hbond_paths", "HBondSearchLimitError"),
@@ -520,6 +526,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "OptionalTrajectoryDependencyError",
     ),
     "OutOfPlane": ("mlx_atomistic.virtual_sites", "OutOfPlane"),
+    "OnlineHBondPathSummary": ("mlx_atomistic.hbond_stream", "OnlineHBondPathSummary"),
+    "OnlineHBondPaths": ("mlx_atomistic.hbond_stream", "OnlineHBondPaths"),
     "PBEExchangeCorrelation": ("mlx_atomistic.dft", "PBEExchangeCorrelation"),
     "PERIODIC_SCF_CHECKPOINT_KIND": ("mlx_atomistic.dft", "PERIODIC_SCF_CHECKPOINT_KIND"),
     "PERIODIC_SCF_CHECKPOINT_SCHEMA": ("mlx_atomistic.dft", "PERIODIC_SCF_CHECKPOINT_SCHEMA"),
@@ -913,6 +921,7 @@ __all__ = [
     "GeometryOptimizationResult",
     "GeometryOptimizationStep",
     "HBondAnalysisResult",
+    "HBondOccupancy",
     "HBondPathFrameResult",
     "HBondPathQuery",
     "HBondSearchLimitError",
@@ -962,6 +971,8 @@ __all__ = [
     "OccupationResult",
     "OptionalTrajectoryDependencyError",
     "OutOfPlane",
+    "OnlineHBondPathSummary",
+    "OnlineHBondPaths",
     "PBEExchangeCorrelation",
     "PERIODIC_SCF_CHECKPOINT_KIND",
     "PERIODIC_SCF_CHECKPOINT_SCHEMA",
