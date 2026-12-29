@@ -112,6 +112,32 @@ such check, because its target states can lie below the high-spin reference by
 design. `minimize_energy` shortens a trial step that reaches a refused geometry
 and raises the error only for the starting geometry.
 
+For a closed-shell ADC(2) calculation, inspect `backend_used` for the
+folded operator and `eri_precision` for the supplied integral factors.
+The two can differ. The read-only `folded_residual_norms` array reports
+each returned root's residual in Hartree per unit singles norm on that
+operator. Metal uses separate limits for the secular equation and the
+antisymmetric component of the projected matrix. Check the residual
+explicitly when a study requires a tighter limit.
+
+Keep the original RHF orbitals and RI factors to check selected roots
+in CPU float64. This example uses a study limit of 1e-5 Hartree.
+
+```python
+from mlx_atomistic import qc
+
+states = qc.run_ri_adc2(rhf, integrals, n_roots=2, backend="metal")
+first, = qc.evaluate_adc2_residuals(rhf, integrals, states, state_indices=[1])
+if not states.converged or max(states.folded_residual_norms[0], first.residual_norm) > 1e-5:
+    raise RuntimeError("The first ADC(2) state failed the numerical check")
+```
+
+State indices start at one. A single call transforms the supplied factors
+once and evaluates one folded action per selected state. It runs no SCF or
+eigensolver. This check can detect a discrepancy between the two operators.
+It cannot test the accuracy of the original integral fit, the charge
+environment or the assignment of a state across geometries.
+
 A Kohn–Sham state also needs its molecule and basis, because the search
 integrates the exchange-correlation response on the SCF grid. Call
 [`qc.analyze_rks_stability`](../src/mlx_atomistic/qc/ks_stability.py) or

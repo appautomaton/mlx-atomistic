@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         compute_schwarz_shell_pair_bounds,
     )
     from mlx_atomistic.qc._reference_stability import UnstableReferenceError
+    from mlx_atomistic.qc.adc2_validation import ADC2Residual, evaluate_adc2_residuals
     from mlx_atomistic.qc.basis import (
         BasisSet,
         BasisShell,
@@ -410,6 +411,7 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "ADC2Residual": ("mlx_atomistic.qc.adc2_validation", "ADC2Residual"),
     "ADC2Result": ("mlx_atomistic.qc.excited", "ADC2Result"),
     "ApplicabilityReport": ("mlx_atomistic.qc.model_eval", "ApplicabilityReport"),
     "BasisSet": ("mlx_atomistic.qc.basis", "BasisSet"),
@@ -844,6 +846,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "eval_ao_on_grid_deriv2": ("mlx_atomistic.qc.mol_ks_grad", "eval_ao_on_grid_deriv2"),
     "eval_xc_rks": ("mlx_atomistic.qc.mol_xc", "eval_xc_rks"),
     "eval_xc_uks": ("mlx_atomistic.qc.mol_xc", "eval_xc_uks"),
+    "evaluate_adc2_residuals": ("mlx_atomistic.qc.adc2_validation", "evaluate_adc2_residuals"),
     "evaluate_batched_ensemble_spectrum": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
         "evaluate_batched_ensemble_spectrum",
@@ -1013,6 +1016,7 @@ _SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "ADC2Residual",
     "ADC2Result",
     "ApplicabilityReport",
     "BasisSet",
@@ -1264,6 +1268,7 @@ __all__ = [
     "eval_ao_on_grid_deriv2",
     "eval_xc_rks",
     "eval_xc_uks",
+    "evaluate_adc2_residuals",
     "evaluate_batched_ensemble_spectrum",
     "evaluate_candidate_panel",
     "evaluate_ensemble_stokes_shift",

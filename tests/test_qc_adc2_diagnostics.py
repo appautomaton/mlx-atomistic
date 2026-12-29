@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from mlx_atomistic.qc import (
+    ADC2Residual,
     MolecularSystem,
     RHFConfig,
     build_ri_integrals,
+    evaluate_adc2_residuals,
     excited,
     run_rhf,
     run_ri_adc2,
@@ -66,6 +68,105 @@ def test_folded_residuals_at_returned_energies(water, spin, budget):
     assert norms.shape == (3,) and norms.dtype == np.float64 and not norms.flags.writeable
     np.testing.assert_allclose(norms, _reapply(water, result, "cpu"), rtol=0, atol=2e-14)
     assert (max(norms) <= 1e-9) == result.converged
+    checks = evaluate_adc2_residuals(*water, result)
+    assert [r.state_index for r in checks] == [1, 2, 3]
+    for r, norm, weight in zip(checks, norms, result.singles_norm_sq, strict=True):
+        assert isinstance(r, ADC2Residual)
+        assert r.residual_norm == pytest.approx(norm, abs=2e-14, rel=0)
+        assert abs(r.rayleigh_defect) <= r.residual_norm + 1e-15
+        assert r.doubles_norm_sq == pytest.approx(1 - weight, abs=1e-12, rel=0)
+        assert r.normalization_error < 1e-12
+        assert r.doubles_pole_min > result.excitation_energies.max()
+
+
+def test_selected_states_share_one_streaming_context_without_resolving(water, monkeypatch):
+    result = run_ri_adc2(*water, n_roots=3, backend="cpu", tol=1e-9)
+    original = excited._ClosedShellADC2Context.m_eff_matvec
+    calls = []
+
+    def count(ctx, x, omega):
+        assert ctx.backend == "cpu" and not ctx._dense_4index
+        calls.append((ctx, omega))
+        return original(ctx, x, omega)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("residual check attempted to solve or rebuild the reference")
+
+    monkeypatch.setattr(excited, "_DENSE_4INDEX_CAP_BYTES", 0)
+    monkeypatch.setattr(excited._ClosedShellADC2Context, "m_eff_matvec", count)
+    for name in ("run_rhf", "build_ri_integrals", "_solve_folded_adc2_roots"):
+        monkeypatch.setattr(excited, name, forbidden)
+    measured = evaluate_adc2_residuals(*water, result, state_indices=np.array([3, 1]))
+    assert [r.state_index for r in measured] == [3, 1]
+    assert calls[0][0] is calls[1][0]
+    assert [w for _, w in calls] == list(result.excitation_energies[[2, 0]])
+    assert max(r.residual_norm for r in measured) < 1e-9
+
+
+def test_replay_does_not_trust_native_diagnostics_or_convergence(water):
+    result = run_ri_adc2(*water, n_roots=2, backend="cpu", tol=1e-9)
+    assert result.converged
+    shifted = replace(
+        result,
+        excitation_energies=result.excitation_energies + 5e-5,
+        folded_residual_norms=np.zeros(2),
+    )
+    (check,) = evaluate_adc2_residuals(*water, shifted, state_indices=[1])
+    assert check.residual_norm > 4.9e-5
+    assert check.rayleigh_defect < -4.9e-5
+    assert shifted.converged and not shifted.folded_residual_norms.any()
+
+
+def test_cpu_residual_rejects_mismatches_and_invalid_states(water):
+    result = run_ri_adc2(*water, n_roots=2, backend="cpu")
+    for indices in ((), (0,), (3,), (1, 1), (True,), (1.0,), 1, np.array(1), np.array([[1]])):
+        with pytest.raises(ValueError, match="state_indices"):
+            evaluate_adc2_residuals(*water, result, state_indices=indices)
+    for changes in (
+        dict(rhf_energy=result.rhf_energy + 0.001),
+        dict(n_virt=result.n_virt + 1),
+        dict(amplitudes=result.amplitudes[:1]),
+        dict(amplitudes=np.zeros_like(result.amplitudes)),
+        dict(singles_norm_sq=0.5 * result.singles_norm_sq),
+        dict(excitation_energies=np.full(2, 1e4)),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_adc2_residuals(*water, replace(result, **changes))
+    with pytest.raises(ValueError, match="overlap"):
+        evaluate_adc2_residuals(water[0], replace(water[1], overlap=water[1].overlap * 1.1), result)
+    with pytest.raises(ValueError, match="RHFResult"):
+        evaluate_adc2_residuals(None, water[1], result)
+    with pytest.raises(ValueError, match="ADC2Result"):
+        evaluate_adc2_residuals(*water, None)
+    for changes in (
+        dict(total_energy=np.nan),
+        dict(orbital_energies=water[0].orbital_energies[:-1]),
+        dict(orbital_energies=water[0].orbital_energies * np.inf),
+        dict(mo_coefficients=water[0].mo_coefficients.astype(complex) + 1j),
+        dict(mo_coefficients=water[0].mo_coefficients[:-1]),
+        dict(eri_precision="fp32"),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_adc2_residuals(replace(water[0], **changes), water[1], result)
+    with pytest.raises(ValueError, match="precision"):
+        evaluate_adc2_residuals(*water, replace(result, eri_precision="fp32"))
+    legacy = replace(result, eri_precision=None, folded_residual_norms=None)
+    assert len(evaluate_adc2_residuals(*water, legacy)) == 2
+
+
+def test_cpu_check_normalizes_before_evaluating_a_tiny_singles_component(water):
+    original = run_ri_adc2(*water, n_roots=1, backend="cpu")
+    small = replace(
+        original,
+        amplitudes=original.amplitudes * 1e-155,
+        singles_norm_sq=original.singles_norm_sq * 1e-310,
+        excitation_energies=original.excitation_energies + 1e-7,
+    )
+    (measured,) = evaluate_adc2_residuals(*water, small)
+    assert measured.residual_norm > 1e-8 and measured.normalization_error > 0.99
+    for weight in (0.0, -1e-310):
+        with pytest.raises(ValueError, match="singles"):
+            evaluate_adc2_residuals(*water, replace(small, singles_norm_sq=np.array([weight])))
 
 
 def test_diagnostic_validation_and_copy(water):
@@ -151,4 +252,6 @@ def test_adc2_metal_diagnostics_on_same_fp64_factors(water, monkeypatch):
             gpu.folded_residual_norms, _reapply(water, gpu, "metal"), rtol=0, atol=1e-7
         )
     # Independently check the Metal roots with the CPU operator on the same RI factors.
-    assert np.max(_reapply(water, gpu, "cpu")) < 1e-4
+    checked = evaluate_adc2_residuals(*water, gpu)
+    assert max(row.residual_norm for row in checked) < 1e-4
+    assert max(row.normalization_error for row in checked) < 1e-4
