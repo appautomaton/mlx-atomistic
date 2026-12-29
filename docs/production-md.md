@@ -556,9 +556,14 @@ MD checks the final pair distances against each solver's absolute
 `tolerance` in coordinate units (Å for prepared systems). A failed
 projection raises `FloatingPointError`. An unsampled failure stays
 flagged until the next evaluation or sampled-state boundary even if a
-later step repairs the distance. Measurement uses the stored coordinates,
-so a requested tolerance below FP32 resolution can also fail. Inspect
-the geometry, time step and iteration budget before continuing.
+later step repairs the distance. Reported residuals remain the actual
+absolute errors. The acceptance check accounts for rounding when storing
+each pair of FP32 coordinates. For endpoints x and y and the lattice
+shift t used by that bond, the allowance is
+`2^-24 × norm(abs(x) + abs(y) + abs(t))`. Here `abs` acts componentwise.
+The allowance applies only while it is at most 1/4096 of the target
+length. Beyond that limit the raw tolerance must pass. Check the
+geometry, time step and iteration budget after a failure.
 
 A fresh input can need an initial projection. Restoring an initialized
 checkpoint validates its distances without another projection. Failed

@@ -2176,33 +2176,44 @@ def _distance_check(
     cell: Cell | None,
     error: mx.array | None = None,
 ) -> mx.array:
-    """Return a lazy flag for the stored geometry, including mixed tolerances."""
+    """Check each stored bond against its own tolerance and FP32 resolution."""
     if isinstance(constraints, CompositeConstraints):
-        children = constraints.constraints
-        tolerances = {getattr(c, "tolerance", None) for c in children}
-        if error is None or len(tolerances) != 1 or None in tolerances:
-            if positions.ndim == 3:
-                return mx.all(mx.stack([
-                    _distance_check(constraints, frame, cell) for frame in positions
-                ]))
-            return mx.all(mx.stack([_distance_check(c, positions, cell) for c in children]))
-        tolerance = children[0].tolerance
-    else:
-        tolerance = getattr(constraints, "tolerance", 1e-5)
-    if error is not None:
-        valid = mx.isfinite(error) & (error <= tolerance)
-        return mx.all(valid) if valid.ndim else valid
-    # Unsampled drifts need only a Boolean. Avoid the diagnostic maximum
-    # and keep failures on device until the next evaluation boundary.
+        checks = [_distance_check(c, positions, cell) for c in constraints.constraints]
+        return mx.all(mx.stack(checks))
+    tolerance = getattr(constraints, "tolerance", 1e-5)
     pairs = getattr(constraints, "_pair_constraints", constraints)
-    if isinstance(pairs, DistanceConstraints):
-        if not pairs.pairs.shape[0]:
-            return mx.array(True)
-        delta = pairs._displacements(positions, cell)
-        distance = mx.sqrt(mx.sum(delta * delta, axis=-1))
-        return mx.all(mx.abs(distance - pairs.distances) <= tolerance)
-    error = constraints.max_error(positions, cell)
-    return mx.isfinite(error) & (error <= tolerance)
+    if not isinstance(pairs, DistanceConstraints):
+        # Third-party projectors need only expose their maximum error.
+        if error is None:
+            error = constraints.max_error(positions, cell)
+        return mx.all(mx.isfinite(error) & (error <= tolerance))
+    if not pairs.pairs.shape[0]:
+        return mx.array(True)
+
+    # Check even unsampled drifts on device. A scalar maximum cannot tell
+    # which endpoints were rounded, especially on an unwrapped trajectory.
+    left = positions[..., pairs.pairs[:, 0], :]
+    right = positions[..., pairs.pairs[:, 1], :]
+    delta = left - right
+    image = delta if cell is None else cell.minimum_image(delta)
+    length = mx.sqrt(mx.sum(image * image, axis=-1))
+    residual = mx.abs(length - pairs.distances)
+    valid = residual <= tolerance
+    if positions.dtype == mx.float32:
+        # Each rounded endpoint contributes at most one unit roundoff
+        # times its coordinate magnitude. Include a periodic translation
+        # only on bonds that actually use an image. The triangle inequality
+        # bounds the resulting change in length by the norm of this vector.
+        magnitude = mx.abs(left) + mx.abs(right)
+        if cell is not None:
+            magnitude = magnitude + mx.abs(delta - image)
+        uncertainty = (2.0 ** -24) * mx.sqrt(mx.sum(magnitude * magnitude, axis=-1))
+        # Never excuse a large distortion just because coordinates have
+        # drifted far from the origin. Require 12 bits of bond resolution
+        # before allowing for storage rounding (half the FP32 significand).
+        resolved = uncertainty <= (2.0 ** -12) * pairs.distances
+        valid = valid | (resolved & (residual <= tolerance + uncertainty))
+    return mx.all(valid)
 
 
 def _require_valid_distances(
@@ -2216,6 +2227,16 @@ def _require_valid_distances(
     """Validate one synchronous boundary without reprojecting its coordinates."""
     if constraints is None or not constraints.pairs.shape[0]:
         return
+    if error is not None:
+        # Initialization and cell proposals already supply the maximum.
+        # Only resolve individual bonds when this scalar is inconclusive.
+        children = getattr(constraints, "constraints", (constraints,))
+        minimum = min(getattr(c, "tolerance", 0.0) for c in children)
+        measured = float(error)
+        if not np.isfinite(measured):
+            raise FloatingPointError(f"{label} has a nonfinite distance constraint error")
+        if measured <= minimum:
+            return
     if not bool(_distance_check(constraints, positions, cell, error)):
         if error is None:
             error = constraints.max_error(positions, cell)

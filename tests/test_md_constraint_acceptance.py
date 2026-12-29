@@ -240,3 +240,59 @@ def test_metal_sparse_projection_gate(monkeypatch):
             config=md.SimulationConfig(steps=3, diagnostic_interval=3, sample_interval=3),
         )
         np.testing.assert_array_equal(run.final_state.positions, _VALID)
+
+
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        [
+            [100.40512990572527, 100.0371817738686, 100.70544099367339],
+            [100.5638009377058, 100.71979937736445, 99.99209906233345],
+        ],
+        [
+            [175.39810944940976, 175.58877164325747, 175.8731769360711],
+            [174.59268880124853, 175.3671602018257, 175.3234625115359],
+        ],
+    ],
+)
+def test_unit_bond_fp32_rounding_is_local_to_that_pair(coordinates):
+    # These are unit vectors in FP64. Both endpoints round away from each other.
+    assert np.linalg.norm(np.diff(coordinates, axis=0)) == pytest.approx(1.0, abs=1e-12)
+    pair = DistanceConstraints([(0, 1)], [1.0])
+    x = mx.array(coordinates, dtype=mx.float32)
+    assert float(pair.max_error(x)) > pair.tolerance
+    _require_valid_distances(pair, x, None, label="rounded bond")
+    corrected, error = pair.apply_positions(x, mx.ones(2))
+    _require_valid_distances(pair, corrected, None, label="projected bond", error=error)
+    with pytest.raises(FloatingPointError, match="stretched bond"):
+        _require_valid_distances(pair, x.at[1, 2].add(0.003), None, label="stretched bond")
+
+    # Remote coordinates may not grant a local pair a larger tolerance.
+    both = DistanceConstraints([(0, 1), (2, 3)], [1.0, 1.0])
+    near = mx.array([[0.0, 0.0, 0.0], [1.00002, 0.0, 0.0]])
+    with pytest.raises(FloatingPointError):
+        _require_valid_distances(both, mx.concatenate([x, near]), None, label="local error")
+
+    options = dict(constraints=pair, force_terms=_TERM, molecule_ids=[0, 0])
+    sim = Simulation(
+        x,
+        mx.zeros_like(x),
+        dt=0.001,
+        cell=Cell.cubic(256.0),
+        thermostat=_BATH,
+        barostat=md.MonteCarloBarostat(
+            pressure=0.0, temperature=1.0, interval=1, seed=5, max_log_volume_scale=0.1
+        ),
+        **options,
+    )
+    sim.run(1)
+    checkpoint = sim.checkpoint()
+    restored = Simulation.from_checkpoint(checkpoint, **options)
+    np.testing.assert_array_equal(restored.state.positions, sim.state.positions)
+
+
+def test_roundoff_cannot_hide_a_broken_bond_at_a_huge_translation():
+    pair = DistanceConstraints([(0, 1)], [1.0])
+    x = mx.array([[1e8, 0.0, 0.0], [1e8, 0.0, 0.0]])
+    with pytest.raises(FloatingPointError):
+        _require_valid_distances(pair, x, None, label="unresolvable")

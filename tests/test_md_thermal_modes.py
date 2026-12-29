@@ -94,3 +94,33 @@ def test_singleton_and_mass_weighted_rescale():
         np.average(scaled, axis=0, weights=masses), [1.0, 1.0, 0.0], atol=2e-7
     )
     assert float(instantaneous_temperature(scaled, masses, remove_com=True)) == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("interval", [None, 2])
+def test_thermostat_modes_survive_an_off_cycle_checkpoint(interval):
+    from mlx_atomistic.lj import LennardJonesPotential
+    from mlx_atomistic.simulation import Simulation
+
+    x = np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0]], dtype=np.float32)
+    v = np.array([[1.0, 1.0, 0.0], [1.0, -1.0, 0.0]], dtype=np.float32)
+    term = LennardJonesPotential(epsilon=0.0, cutoff=None)
+
+    def start():
+        return Simulation(
+            x,
+            v,
+            force_terms=term,
+            dt=0.001,
+            center_of_mass_motion_interval=interval,
+            thermostat=NoseHooverThermostat(temperature=2.0, relaxation_time=0.2),
+        )
+
+    direct, partial = start(), start()
+    direct.run(4)
+    partial.run(1)
+    continued = Simulation.from_checkpoint(partial.checkpoint(), force_terms=term)
+    continued.run(3)
+    np.testing.assert_allclose(continued.state.velocities, direct.state.velocities, atol=2e-7)
+    np.testing.assert_allclose(continued.state.positions, direct.state.positions, atol=2e-7)
+    mean_v = np.mean(np.array(continued.state.velocities), axis=0)
+    assert abs(mean_v[0]) < 1e-6 if interval else mean_v[0] > 0.99
