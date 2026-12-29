@@ -1399,8 +1399,11 @@ def measure_chromophore_modes(
     std_bla = math.sqrt(max(0.0, var_bla))
 
     quadruplets = np.asarray(spec.torsion_quadruplets, dtype=np.int64).reshape(-1, 4)
-    torsions_deg = compute_dihedrals(pos_3d, quadruplets, degrees=True)
-    _require_torsions_resolved_in_fp32(pos_3d, quadruplets)
+    if quadruplets.size:
+        torsions_deg = compute_dihedrals(pos_3d, quadruplets, degrees=True)
+        _require_torsions_resolved_in_fp32(pos_3d, quadruplets)
+    else:
+        torsions_deg = np.empty((n_frames, 0), dtype=np.float64)
     n_torsions = int(torsions_deg.shape[1])
     circ_mean_deg = np.empty((n_torsions,), dtype=np.float64)
     circ_r = np.empty((n_torsions,), dtype=np.float64)
@@ -1548,7 +1551,9 @@ def _split_fp32(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Split float64 values into float32 parts whose sum keeps about 48 bits."""
 
     high = np.ascontiguousarray(values, dtype=np.float32)
-    return high, np.ascontiguousarray(values - high, dtype=np.float32)
+    low = np.empty_like(high)
+    np.subtract(values, high, out=low, dtype=np.float64)
+    return high, low
 
 
 def _require_resolved_fp32_width(e_max: float, fwhm_ev: float) -> None:
@@ -1583,25 +1588,32 @@ def _evaluate_spectrum_mlx_fp32(
     if not mx.metal.is_available():
         msg = "evaluate_batched_ensemble_spectrum backend='mlx_fp32' requires Apple Silicon Metal"
         raise RuntimeError(msg)
-    _require_resolved_fp32_width(max(float(np.max(e_grid)), float(np.max(e_sticks))), fwhm_ev)
-
     n_grid = int(e_grid.shape[0])
     n_sticks = int(e_sticks.shape[0])
     f_scale = float(np.max(f_sticks))
     if f_scale == 0.0:
         return np.zeros((n_grid,), dtype=np.float64), 1
-
-    f_scaled = np.ascontiguousarray(f_sticks / f_scale, dtype=np.float32).reshape(n_sticks, 1)
-    e_grid_hi, e_grid_lo = _split_fp32(e_grid)
-    e_sticks_hi, e_sticks_lo = _split_fp32(e_sticks)
+    _require_resolved_fp32_width(max(float(np.max(e_grid)), float(np.max(e_sticks))), fwhm_ev)
 
     bytes_per_col = max(1, 32 * n_grid)
     k_chunk = max(1, max_chunk_bytes // bytes_per_col)
     m_chunk = n_grid if 32 * n_grid <= max_chunk_bytes else max(1, max_chunk_bytes // 32)
 
+    # Split energies and scaled strengths reside on both host and device.
+    # Include the FP64 accumulator, result, tile, cache and ufunc buffers.
+    tile = 32 * m_chunk * min(k_chunk, n_sticks)
+    cache_cap = min(max_chunk_bytes, _SPECTRUM_METAL_CACHE_LIMIT_BYTES)
+    _admission.ensure_workspace(
+        32 * n_grid + 24 * n_sticks + tile + min(tile, cache_cap) + (256 << 10)
+    )
+    f_scaled = np.empty(n_sticks, dtype=np.float32)
+    np.divide(f_sticks, f_scale, out=f_scaled, dtype=np.float64)
+    f_scaled = f_scaled[:, None]
+    e_grid_hi, e_grid_lo = _split_fp32(e_grid)
+    e_sticks_hi, e_sticks_lo = _split_fp32(e_sticks)
+
     acc_f64 = np.zeros((n_grid,), dtype=np.float64)
     n_chunks = 0
-    cache_cap = min(max_chunk_bytes, _SPECTRUM_METAL_CACHE_LIMIT_BYTES)
 
     if lineshape == "gaussian":
         sigma_g = fwhm_ev / (2.0 * math.sqrt(2.0 * math.log(2.0)))

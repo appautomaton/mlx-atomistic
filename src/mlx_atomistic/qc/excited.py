@@ -3360,6 +3360,10 @@ def _require_unmasked_doubles(
         for channels in _doubles_near(ctx, omega, reach, occ, vir, batch):
             weights = _doubles_coupling_sq(ctx, amplitudes[root], channels, rows)
             total += float(np.sum(weights))
+            if not math.isfinite(total):
+                raise ValueError(
+                    f"RI-CIS(D) {ctx.spin_state} root {root + 1} has nonfinite doubles coupling"
+                )
             peak = int(np.argmax(weights))
             if weights[peak] > strongest:
                 strongest, top = float(weights[peak]), channels[:, peak].tolist()
@@ -3371,8 +3375,8 @@ def _require_unmasked_doubles(
         i1, j1 = sorted((i + ctx.n_frozen + 1, j + ctx.n_frozen + 1))
         a1, b1 = sorted(v + ctx.n_frozen + ctx.n_occ_act + 1 for v in (a, b))
         msg = (
-            f"RI-CIS(D) {ctx.spin_state} root {root + 1} at {omega:.6f} Ha lies on a doubles "
-            f"pole. Its correction skips doubles within {reach:.2e} Ha, and this root couples to "
+            f"RI-CIS(D) {ctx.spin_state} root {root + 1} at {omega:.6f} Ha is near a doubles "
+            f"pole. Channels within {reach:.2e} Ha may be masked, and this root couples to "
             f"them by {coupling:.2e} Ha, above the limit of {_POLE_SAFETY_GAP:.0e} Ha. The "
             f"strongest one excites orbitals ({i1}, {j1}) to ({a1}, {b1}), counted from one, "
             f"with denominator {denom:.2e} Ha. The CIS root itself stays valid."

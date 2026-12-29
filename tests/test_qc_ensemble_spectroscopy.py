@@ -1308,6 +1308,35 @@ def test_fp32_spectrum_resolves_lines_below_the_float32_spacing(monkeypatch, lin
         _check_line_accuracy(lineshape)
 
 
+def test_dark_lines_need_no_width_resolution_or_device_workspace(monkeypatch) -> None:
+    frame = EnsembleFrameExcitation("f", "r", np.array([8.0]), np.zeros(1))
+    with _fp32_route_on_cpu(monkeypatch):
+        monkeypatch.setattr(
+            ensemble_mod, "_split_fp32", lambda *args: pytest.fail("staged a dark spectrum")
+        )
+        result = evaluate_batched_ensemble_spectrum(
+            [frame], np.array([150.0, 151.0]), fwhm_ev=1e-12, backend="mlx_fp32"
+        )
+        np.testing.assert_array_equal(result.cross_section_cm2, np.zeros(2))
+
+
+def test_fp32_spectrum_admits_linear_storage_before_staging(monkeypatch) -> None:
+    requests = []
+
+    def refuse(size):
+        requests.append(size)
+        raise MemoryError("spectrum budget")
+
+    with _fp32_route_on_cpu(monkeypatch):
+        monkeypatch.setattr(ensemble_mod._admission, "ensure_workspace", refuse)
+        monkeypatch.setattr(
+            ensemble_mod, "_split_fp32", lambda *args: pytest.fail("staged before admission")
+        )
+        with pytest.raises(MemoryError, match="spectrum budget"):
+            _line_spectrum([8.0], [0.0, 1.0], 4e-7, "gaussian", "mlx_fp32")
+    assert len(requests) == 1 and requests[0] >= 2 * 32 + 24 + 64
+
+
 def test_fp32_spectrum_refuses_unresolvable_widths_without_switching(monkeypatch) -> None:
     narrowest = 1.43 * 2.0**-46 * 8.0 / 1e-5
     offsets = [-1.0, 0.0]

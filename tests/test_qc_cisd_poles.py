@@ -192,6 +192,14 @@ def test_coupling_limit_equals_the_mask_width() -> None:
             excited._require_unmasked_doubles(ctx, x[None], np.array([omega]))
 
 
+def test_nonfinite_coupling_cannot_pass_as_an_uncoupled_pole(monkeypatch) -> None:
+    ctx, x = _model()
+    omega = 2 * (ctx.eps_vir[0] - ctx.eps_act[-1])
+    monkeypatch.setattr(excited, "_doubles_coupling_sq", lambda *args: np.array([np.nan]))
+    with pytest.raises(ValueError, match="nonfinite doubles coupling"):
+        excited._require_unmasked_doubles(ctx, x[None], np.array([omega]))
+
+
 def test_opposite_energy_terms_do_not_hide_a_pole() -> None:
     """Two doubles 8e-6 Ha above and below the root cancel in energy, not in coupling."""
 
