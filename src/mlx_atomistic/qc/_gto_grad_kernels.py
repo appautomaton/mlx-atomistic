@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from typing import Literal
 
 import numpy as np
@@ -34,6 +35,8 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 _ERI3C_GRAD_SCRATCH_CAP_BYTES = 64 << 20
 _ERI2C_GRAD_SCRATCH_CAP_BYTES = 32 << 20
 _NUC_GRAD_SCRATCH_CAP_BYTES = 32 << 20
+# Each packed entry needs at most two FP64 values and one flat index at once.
+_GAMMA_GATHER_ENTRIES = 32_768
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,45 @@ class _GradSubShell:
     ao_start: int
     ao_stop: int
     spherical: bool
+
+
+class _ThreeCenterPairs:
+    """AO offsets and symmetry factors for one screened shell-pair chunk."""
+
+    def __init__(
+        self, subs: list[_GradSubShell], pairs: list[tuple[int, int]], n_ao: int
+    ) -> None:
+        # Every pair in a chunk has the same angular momenta and contraction widths.
+        first, second = (subs[i] for i in pairs[0])
+        a = np.array([subs[i].ao_start for i, _ in pairs], dtype=np.intp)
+        b = np.array([subs[j].ao_start for _, j in pairs], dtype=np.intp)
+        left = a[:, None, None] + np.arange(first.ao_stop - first.ao_start)[None, :, None]
+        right = b[:, None, None] + np.arange(second.ao_stop - second.ao_start)[None, None, :]
+        self.forward = (left * n_ao + right).ravel()
+        self.reverse = (right * n_ao + left).ravel()
+        self.weight = np.array([1.0 if i == j else 2.0 for i, j in pairs])
+
+    def gather(self, gamma: np.ndarray, auxiliary: np.ndarray, chunk_bytes: int) -> np.ndarray:
+        """Pack (shell pair, AO product, auxiliary) without copying full AO planes."""
+        # The public entry points already ensure a C-contiguous FP64 density.
+        flat = gamma.reshape(-1)
+        offsets = auxiliary * (gamma.shape[1] * gamma.shape[2])
+        width = self.forward.size
+        out = np.empty((width, auxiliary.size), dtype=np.float64)
+        limit = max(1, min(_GAMMA_GATHER_ENTRIES, chunk_bytes // 32))
+        step = max(1, limit // width)
+        for p in range(0, width, limit):
+            sl = slice(p, p + limit)
+            for q in range(0, offsets.size, step):
+                base = offsets[q : q + step, None]
+                values = flat[base + self.forward[sl]]
+                values += flat[base + self.reverse[sl]]
+                out[sl, q : q + step] = values.T
+                del values
+        packed = out.reshape(self.weight.size, -1, auxiliary.size)
+        packed *= 0.5
+        packed *= self.weight[:, None, None]
+        return packed
 
 
 @dataclass(frozen=True)
@@ -1361,6 +1403,21 @@ def contract_eri_2c_gradient(
     return grad
 
 
+def _sum_pair_primitives(values: np.ndarray, spans: list[tuple[int, int]]) -> np.ndarray:
+    """Sum a contiguous slab of primitive pairs for each contracted AO pair."""
+    if len(spans) == values.shape[0]:
+        return values
+    # Reduce across whole rows. A column-wise reduceat repeatedly traverses
+    # the long stride between primitives for every auxiliary component.
+    out = np.empty((len(spans), *values.shape[1:]), dtype=values.dtype)
+    for row, (start, stop) in enumerate(spans):
+        if stop == start + 1:
+            out[row] = values[start]
+        else:
+            np.add.reduce(values[start:stop], axis=0, out=out[row])
+    return out
+
+
 def contract_eri_3c_gradient(
     basis: BasisSet,
     aux_basis: BasisSet,
@@ -1463,7 +1520,6 @@ def contract_eri_3c_gradient(
 
     for (l_a, l_b), pairs in ao_buckets.items():
         l_ab = l_a + l_b
-        n_tuv_ab = _tuv_count(l_ab)
         n_tuv_ab1 = _tuv_count(l_ab + 1)
         n_fa = (2 * l_a + 1) if basis.spherical else n_cart(l_a)
         n_fb = (2 * l_b + 1) if basis.spherical else n_cart(l_b)
@@ -1499,11 +1555,16 @@ def contract_eri_3c_gradient(
             _ERI3C_GRAD_SCRATCH_CAP_BYTES // max(1, 48 * (n_ca * n_cb + n_ab) * n_tuv_ab1),
         )
         ao_chunks = _shell_slice_chunks(starts_all, n_pp_total, min(max_pp_e, 256))
+        shifted_bra = [
+            _tuv_add_table_shifted(l_ab, 0, axis, bra_exact_deg=False, ket_exact_deg=True)[:, 0]
+            for axis in range(3)
+        ]
 
         for sp0, sp1, pp0, pp1 in ao_chunks:
             n_pp = pp1 - pp0
             n_sp = sp1 - sp0
-            sp_starts = starts_all[sp0:sp1] - pp0
+            bounds = (starts_all[sp0:sp1] - pp0).tolist() + [n_pp]
+            spans = list(pairwise(bounds))
             chunk_kept = kept_all[sp0:sp1]
             alpha_c = alpha_all[pp0:pp1]
             beta_c = beta_all[pp0:pp1]
@@ -1528,6 +1589,7 @@ def contract_eri_3c_gradient(
             atoms_a = np.array([ao_subs[ia].atom_index for ia, _ in chunk_kept], dtype=np.intp)
             atoms_b = np.array([ao_subs[ib].atom_index for _, ib in chunk_kept], dtype=np.intp)
 
+            shell_pairs = _ThreeCenterPairs(ao_subs, chunk_kept, n_ao)
             for gq in aux_groups:
                 lq = gq.ang
                 n_fq = gq.n_func
@@ -1547,16 +1609,6 @@ def contract_eri_3c_gradient(
                 q_chunks = _shell_slice_chunks(gq.prim_starts, gq.exponents.size, max_q)
 
                 add_idx_bra = _tuv_add_table(l_ab + 1, lq, ket_exact_deg=aux_basis.spherical)
-                add_idx_aux = [
-                    _tuv_add_table_shifted(
-                        l_ab,
-                        lq,
-                        axis,
-                        bra_exact_deg=False,
-                        ket_exact_deg=aux_basis.spherical,
-                    )
-                    for axis in range(3)
-                ]
                 if aux_basis.spherical:
                     c_q = cart_to_sph_matrix(lq)
                     n_cq = c_q.shape[1]
@@ -1573,23 +1625,11 @@ def contract_eri_3c_gradient(
                     exp_q = gq.exponents[qp0:qp1]
                     cen_q = gq.centers[qp0:qp1]
 
-                    # Gather weighted symmetric gamma_3c chunk directly without full-AO copy.
-                    g_chunk = np.empty((n_sp, n_ab, n_fq, n_qsh), dtype=np.float64)
-                    for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
-                        sa = ao_subs[ia_sh]
-                        sb = ao_subs[ib_sh]
-                        blk_g = g3[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop]
-                        blk_g_sym = 0.5 * (
-                            blk_g
-                            + g3[
-                                q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop
-                            ].transpose(0, 2, 1)
-                        )
-                        weight = 1.0 if ia_sh == ib_sh else 2.0
-                        g_chunk[s_i] = (
-                            weight
-                            * blk_g_sym.reshape(n_qsh, n_fq, n_ab).transpose(2, 1, 0)
-                        )
+                    # The CPU reduction traverses shells inside each auxiliary component.
+                    q_columns = q_ao_idx.reshape(n_qsh, n_fq).T.ravel()
+                    g_chunk = shell_pairs.gather(
+                        g3, q_columns, _ERI3C_GRAD_SCRATCH_CAP_BYTES
+                    ).reshape(n_sp, n_ab, n_fq, n_qsh)
 
                     with np.errstate(**_IGNORE_FP):
                         pq_sum = p_c[:, None] + exp_q[None, :]
@@ -1610,6 +1650,7 @@ def contract_eri_3c_gradient(
                     r_tot = _coulomb_r_tensor(l_tot, rho.ravel(), disp).reshape(
                         n_tuv_tot, n_pp, n_qp
                     )
+                    del disp, rho, pq_sum
 
                     with np.errstate(**_IGNORE_FP):
                         if aux_basis.spherical:
@@ -1620,27 +1661,33 @@ def contract_eri_3c_gradient(
                             r_tot *= pref[None, :, :]
                             hq = gq.cart_h_ket[qp0:qp1]
 
-                        # 1. Build ket-contracted R for bra derivative (shared across 3 axes).
+                        # Keep just the projected rows through the three axis contractions.
+                        r_g_bra = r_tot[add_idx_bra]
+                        del r_tot, pref
                         if aux_basis.spherical:
-                            r_g_bra = r_tot[add_idx_bra]  # (n_tuv_ab1, n_cq, n_pp, n_qp)
                             if lq >= 2:
                                 r_g_2d = np.ascontiguousarray(
                                     r_g_bra.transpose(1, 0, 2, 3)
                                 ).reshape(n_cq, n_tuv_ab1 * n_pp * n_qp)
+                                del r_g_bra
                                 r_sph = (c_q @ r_g_2d).reshape(n_fq, n_tuv_ab1, n_pp, n_qp)
+                                del r_g_2d
                                 r_for_bra = np.ascontiguousarray(
                                     r_sph.transpose(2, 1, 0, 3)
                                 ).reshape(n_pp, n_tuv_ab1, n_fq * n_qp)
+                                del r_sph
                             else:
                                 r_for_bra = np.ascontiguousarray(
                                     r_g_bra.transpose(2, 0, 1, 3)
                                 ).reshape(n_pp, n_tuv_ab1, n_fq * n_qp)
+                                del r_g_bra
                         else:
-                            r_g_bra = r_tot[add_idx_bra]
                             r_sph = np.einsum("qmk,tkpq->ptmq", hq, r_g_bra)
+                            del r_g_bra
                             r_for_bra = np.ascontiguousarray(r_sph).reshape(
                                 n_pp, n_tuv_ab1, n_fq * n_qp
                             )
+                            del r_sph
 
                         for axis in range(3):
                             # Smaller-exponent AO center derivative (d/dA on mask_bra, d/dB else):
@@ -1648,50 +1695,39 @@ def contract_eri_3c_gradient(
                                 n_pp, n_ab, n_fq, n_qp
                             )
 
-                            # Aux center derivative d/dC_Q_axis = -R_{tuv + e_axis}:
-                            if aux_basis.spherical:
-                                r_g_aux = -r_tot[add_idx_aux[axis]]
-                                if lq >= 2:
-                                    r_g_2d = np.ascontiguousarray(
-                                        r_g_aux.transpose(1, 0, 2, 3)
-                                    ).reshape(n_cq, n_tuv_ab * n_pp * n_qp)
-                                    r_sph = (c_q @ r_g_2d).reshape(n_fq, n_tuv_ab, n_pp, n_qp)
-                                    r_for_aux = np.ascontiguousarray(
-                                        r_sph.transpose(2, 1, 0, 3)
-                                    ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
-                                else:
-                                    r_for_aux = np.ascontiguousarray(
-                                        r_g_aux.transpose(2, 0, 1, 3)
-                                    ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
-                            else:
-                                r_g_aux = -r_tot[add_idx_aux[axis]]
-                                r_sph = np.einsum("qmk,tkpq->ptmq", hq, r_g_aux)
-                                r_for_aux = np.ascontiguousarray(r_sph).reshape(
-                                    n_pp, n_tuv_ab, n_fq * n_qp
-                                )
+                            # The ket projection is independent of the bra index. Its
+                            # order l_ab + 1 already includes all three shifted rows
+                            # needed for d/dC_axis = -R[tuv + e_axis].
+                            r_for_aux = np.take(r_for_bra, shifted_bra[axis], axis=1)
+                            np.negative(r_for_aux, out=r_for_aux)
 
                             deri_aux_pp = np.matmul(e_3d, r_for_aux).reshape(
                                 n_pp, n_ab, n_fq, n_qp
                             )
+                            del r_for_aux
                             deri_bra_pp = np.where(
                                 mask_bra[:, None, None, None],
                                 deri_small_pp,
                                 -(deri_small_pp + deri_aux_pp),
                             )
+                            del deri_small_pp
 
-                            deri_bra_sp = np.add.reduceat(deri_bra_pp, sp_starts, axis=0)
-                            deri_aux_sp = np.add.reduceat(deri_aux_pp, sp_starts, axis=0)
+                            deri_bra_sp = _sum_pair_primitives(deri_bra_pp, spans)
+                            deri_aux_sp = _sum_pair_primitives(deri_aux_pp, spans)
+                            del deri_bra_pp, deri_aux_pp
                             if n_qsh < n_qp:
                                 deri_bra_sp = np.add.reduceat(deri_bra_sp, q_rel_starts, axis=3)
                                 deri_aux_sp = np.add.reduceat(deri_aux_sp, q_rel_starts, axis=3)
                             d_bra = np.einsum("smfq,smfq->sq", g_chunk, deri_bra_sp)
                             d_aux = np.einsum("smfq,smfq->sq", g_chunk, deri_aux_sp)
+                            del deri_bra_sp, deri_aux_sp
 
                             # Ket AO center derivative by exact translational invariance.
                             d_ket = -(d_bra + d_aux)
                             np.add.at(grad[:, axis], atoms_a, np.sum(d_bra, axis=1))
                             np.add.at(grad[:, axis], q_atoms, np.sum(d_aux, axis=0))
                             np.add.at(grad[:, axis], atoms_b, np.sum(d_ket, axis=1))
+                    del g_chunk, r_for_bra
 
     _check_finite_array(grad, "eri_3c_gradient")
     return grad

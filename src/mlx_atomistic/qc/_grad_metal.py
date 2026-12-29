@@ -37,6 +37,7 @@ from mlx_atomistic.qc._gto_grad_kernels import (
     _group_aux_by_l_grad,
     _group_shell_pairs_by_l_grad,
     _resolve_n_atoms,
+    _ThreeCenterPairs,
     _tuv_add_table_shifted,
 )
 from mlx_atomistic.qc._gto_kernels import (
@@ -1435,8 +1436,7 @@ def _eval_eri3c_grad_bucket_cpu_f64(
     *,
     grad: np.ndarray,
     g3: np.ndarray,
-    ao_subs: list,
-    chunk_kept: list[tuple[int, int]],
+    shell_pairs: _ThreeCenterPairs,
     atoms_a: np.ndarray,
     atoms_b: np.ndarray,
     sp_starts: np.ndarray,
@@ -1457,7 +1457,6 @@ def _eval_eri3c_grad_bucket_cpu_f64(
     """Evaluate one ``(ao_chunk, aux_group)`` 3c-ERI gradient bucket in scaled float64."""
 
     n_pp = p_c.shape[0]
-    n_sp = len(chunk_kept)
     n_ab = e_3d_eff.shape[1]
     n_tuv_ab = _tuv_count(l_ab)
     n_tuv_ab1 = _tuv_count(l_ab + 1)
@@ -1518,24 +1517,14 @@ def _eval_eri3c_grad_bucket_cpu_f64(
         exp_q = gq.exponents[qp0:qp1]
         cen_q = cen_shifted[qp0:qp1]
 
-        g_chunk = np.empty((n_sp, n_ab, n_qsh * n_fq), dtype=np.float64)
-        for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
-            sa = ao_subs[ia_sh]
-            sb = ao_subs[ib_sh]
-            blk_g = g3[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop]
-            blk_g_sym = 0.5 * (
-                blk_g
-                + g3[q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop].transpose(
-                    0, 2, 1
-                )
-            )
-            weight = 1.0 if ia_sh == ib_sh else 2.0
-            g_chunk[s_i] = weight * blk_g_sym.reshape(n_qsh * n_fq, n_ab).T
+        g_chunk = shell_pairs.gather(g3, q_ao_idx, chunk_bytes)
 
         if not np.any(g_chunk):
+            del g_chunk
             continue
 
         g_stack = np.matmul(e_stack, g_chunk[sp_of_pp]).reshape(n_pp, n_h_tot, n_qsh, n_fq)
+        del g_chunk
         g0_pp = g_stack[:, :n_tuv_ab, :, :]
         gds_pp = g_stack[:, n_tuv_ab:, :, :].reshape(n_pp, n_tuv_ab1, 3, n_qsh, n_fq)
 
@@ -1917,6 +1906,7 @@ def contract_eri_3c_gradient_metal(
                 e_stack_gpu: mx.array | None = None
                 sp_of_pp_gpu: mx.array | None = None
 
+                shell_pairs = _ThreeCenterPairs(ao_subs, chunk_kept, n_ao)
                 for gq_obj, cen_shifted, q_scale_full, cart_h_full in aux_prepared:
                     gq = gq_obj
                     lq = gq.ang
@@ -1939,8 +1929,7 @@ def contract_eri_3c_gradient_metal(
                         _eval_eri3c_grad_bucket_cpu_f64(
                             grad=grad,
                             g3=g3,
-                            ao_subs=ao_subs,
-                            chunk_kept=chunk_kept,
+                            shell_pairs=shell_pairs,
                             atoms_a=atoms_a,
                             atoms_b=atoms_b,
                             sp_starts=sp_starts,
@@ -2047,22 +2036,11 @@ def contract_eri_3c_gradient_metal(
                         q_ao_idx = _ao_indices_for_shell_chunk(gq.ao_starts[q_sh0:q_sh1], n_fq)
                         q_atoms = gq.atom_indices[q_sh0:q_sh1]
 
-                        g_chunk = np.empty((n_sp, n_ab, n_qsh_c * n_fq), dtype=np.float64)
-                        for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
-                            sa = ao_subs[ia_sh]
-                            sb = ao_subs[ib_sh]
-                            blk_g = g3[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop]
-                            blk_g_sym = 0.5 * (
-                                blk_g
-                                + g3[
-                                    q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop
-                                ].transpose(0, 2, 1)
-                            )
-                            weight = 1.0 if ia_sh == ib_sh else 2.0
-                            g_chunk[s_i] = weight * blk_g_sym.reshape(n_qsh_c * n_fq, n_ab).T
+                        g_chunk = shell_pairs.gather(g3, q_ao_idx, chunk_cap)
 
                         g_scale = float(np.max(np.abs(g_chunk)))
                         if g_scale == 0.0:
+                            del g_chunk
                             continue
 
                         if aux_basis.spherical:
@@ -2073,11 +2051,13 @@ def contract_eri_3c_gradient_metal(
                             q_slice = cart_h_full[qp0:qp1]
                         q_scale_norm = float(np.max(np.abs(q_slice)))
                         if q_scale_norm == 0.0:
+                            del g_chunk
                             continue
 
                         g_unit_gpu = mx.array(
                             (g_chunk / g_scale).astype(np.float32), dtype=mx.float32
                         )
+                        del g_chunk
                         gamma_pp_gpu = mx.take(g_unit_gpu, sp_of_pp_gpu, axis=0)
                         if n_ab == 1:
                             g_stack_gpu = mx.contiguous(e_stack_gpu * gamma_pp_gpu)
