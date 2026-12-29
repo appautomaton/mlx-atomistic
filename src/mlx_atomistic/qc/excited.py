@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -81,6 +81,7 @@ _HALF_TRANSFORM_CAP_BYTES = 64 << 20
 _DENSE_4INDEX_CAP_BYTES = 64 << 20
 _DIRECT_EIGH_MAX_DIM = 64
 _POLE_SAFETY_GAP = 1e-5
+_POLE_SCAN_BATCH = 1 << 16
 _GAP_TOL = 1e-12
 _ORTHO_TOL = 1e-7
 _MATCH_TOL = 1e-10
@@ -1303,7 +1304,8 @@ class CISDResult:
         oscillator_strengths: Oscillator strengths evaluated with CIS(D)
             excitation energies and CIS transition dipoles, or ``None``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
-        converged: Whether the underlying CIS solver converged.
+        converged: Whether the underlying CIS solver converged. It does not judge
+            the size of the doubles correction.
         iterations: Number of Davidson iterations used by CIS.
         rhf_energy: Ground-state RI-RHF energy in Hartree.
         mp2_correlation_energy: Ground-state RI-MP2 correlation energy in
@@ -3235,6 +3237,151 @@ class _ClosedShellADC2Context:
         return tdip
 
 
+def _pole_scan_plan(
+    ctx: _ClosedShellADC2Context, n_occ: int, n_vir: int
+) -> tuple[int, int, int]:
+    """Return doubles per batch, auxiliary rows per block and the peak scratch bytes.
+
+    The estimate covers the search over one occupied row, the indices and sums of one batch
+    and four auxiliary blocks. It does not depend on how many doubles share the pole.
+    """
+
+    batch = min(_POLE_SCAN_BATCH, (n_occ * n_vir) ** 2)
+    width = max(ctx.n_occ_act, ctx.n_virt)
+    per_aux = 8 * max(width * max(n_occ, n_vir), 4 * batch)
+    rows = min(ctx.n_aux, max(1, _HALF_TRANSFORM_CAP_BYTES // per_aux))
+    return batch, rows, 80 * n_occ * n_vir + 256 * batch + 4 * rows * per_aux
+
+
+def _doubles_near(
+    ctx: _ClosedShellADC2Context,
+    omega: float,
+    reach: float,
+    occ: np.ndarray,
+    vir: np.ndarray,
+    batch: int,
+) -> Iterator[np.ndarray]:
+    """Yield doubles within ``reach`` of ``omega``, at most ``batch`` columns ``(i, j, a, b)``.
+
+    Each pair of occupied and each pair of virtual orbitals appears once. For one occupied
+    pair and one virtual orbital, the partners that fit are a range of the sorted energies.
+    """
+
+    vir = vir[np.argsort(ctx.eps_vir[vir], kind="stable")]
+    ev = ctx.eps_vir[vir]
+    place = np.arange(vir.size)
+    for n, i in enumerate(occ.tolist()):
+        partners = occ[n:]
+        needed = omega + ctx.eps_act[i] + ctx.eps_act[partners, None] - ev
+        first = np.maximum(np.searchsorted(ev, needed - reach, side="left"), place)
+        count = np.searchsorted(ev, needed + reach, side="right") - first
+        first, count = first.ravel(), np.maximum(count, 0).ravel()
+        ends = np.cumsum(count)
+        for begin in range(0, int(ends[-1]), batch):
+            hit = np.arange(begin, min(begin + batch, int(ends[-1])))
+            cell = np.searchsorted(ends, hit, side="right")
+            j, a = np.divmod(cell, vir.size)
+            b = first[cell] + hit - ends[cell] + count[cell]
+            yield np.array([np.full(hit.size, i), partners[j], vir[a], vir[b]])
+
+
+def _doubles_coupling_sq(
+    ctx: _ClosedShellADC2Context, x_mat: np.ndarray, channels: np.ndarray, rows: int
+) -> np.ndarray:
+    """Return squared couplings of a CIS state to doubles ``(i, j, a, b)`` in float64.
+
+    Each unordered pair of occupied and of virtual orbitals stands for all its orders. Only
+    the orbitals in use leave the RI factors, for ``rows`` auxiliary functions at a time.
+    """
+
+    i, j, a, b = channels
+    occ, occ_at = np.unique(np.concatenate((i, j)), return_inverse=True)
+    vir, vir_at = np.unique(np.concatenate((a, b)), return_inverse=True)
+    (i_at, j_at), (a_at, b_at) = np.split(occ_at, 2), np.split(vir_at, 2)
+    w = np.zeros((4, i.size), dtype=np.float64)
+    for q in range(0, ctx.n_aux, rows):
+        block = slice(q, q + rows)
+        bare = ctx.b_ov[block][:, occ][:, :, vir].astype(np.float64)
+        dressed = x_mat[occ] @ ctx.b_vv[block][:, :, vir].astype(np.float64)
+        dressed -= ctx.b_oo[block][:, occ].astype(np.float64) @ x_mat[:, vir]
+        for n, (left, c, right, d) in enumerate(
+            (
+                (i_at, a_at, j_at, b_at),
+                (i_at, b_at, j_at, a_at),
+                (j_at, a_at, i_at, b_at),
+                (j_at, b_at, i_at, a_at),
+            )
+        ):
+            w[n] += np.einsum("qn,qn->n", dressed[:, left, c], bare[:, right, d])
+    same = w[0] - w[1] - w[2] + w[3]
+    direct = w[0] + ctx.spin_sign * w[3]
+    exchanged = w[1] + ctx.spin_sign * w[2]
+    orders = (1 + (i != j)) * (1 + (a != b))
+    return 0.25 * orders * (same**2 + direct**2 + exchanged**2)
+
+
+def _require_unmasked_doubles(
+    ctx: _ClosedShellADC2Context, amplitudes: np.ndarray, energies: np.ndarray
+) -> None:
+    """Refuse CIS(D) roots whose correction would leave out doubles they couple to.
+
+    The direct correction skips each double within ``_POLE_SAFETY_GAP`` of the root instead of
+    dividing by a denominator near zero. The policy here is to return a root only if the
+    skipped doubles hardly couple to it. The limit on their combined coupling is the same
+    ``_POLE_SAFETY_GAP`` in Hartree. That is a chosen tolerance and not an error bound. It
+    lets zeros by spin or symmetry and their rounding noise pass.
+
+    The check runs in float64 for every backend and only for roots that reach the lowest
+    coupled pole. The Metal mask uses float32 denominators, so the window also covers their
+    rounding and all backends make the same decision. Doubles are read in batches, because
+    degenerate orbitals can put very many of them on one pole.
+    """
+
+    eo, ev = ctx.eps_act, ctx.eps_vir
+
+    def window(omega: float, occ: np.ndarray, vir: np.ndarray) -> float:
+        # Five float32 conversions and four sums, each rounding at most these magnitudes.
+        size = omega + 2.0 * float(np.max(np.abs(occ))) + 2.0 * float(np.max(np.abs(vir)))
+        return _POLE_SAFETY_GAP + 3.0 * float(np.finfo(np.float32).eps) * size
+
+    for root, omega in enumerate(energies.tolist()):
+        reach = window(omega, eo, ev)
+        if omega + reach < ctx.d2_min:
+            continue
+        # Only orbitals that can take part in a double this low.
+        occ = np.flatnonzero(eo >= 2.0 * ev.min() - eo.max() - omega - reach)
+        vir = np.flatnonzero(ev <= omega + 2.0 * eo.max() - ev.min() + reach)
+        if occ.size == 0 or vir.size == 0:
+            continue
+        reach = window(omega, eo[occ], ev[vir])
+        batch, rows, scratch = _pole_scan_plan(ctx, occ.size, vir.size)
+        _admission.ensure_workspace(scratch)
+        total, strongest, top = 0.0, 0.0, None
+        for channels in _doubles_near(ctx, omega, reach, occ, vir, batch):
+            weights = _doubles_coupling_sq(ctx, amplitudes[root], channels, rows)
+            total += float(np.sum(weights))
+            peak = int(np.argmax(weights))
+            if weights[peak] > strongest:
+                strongest, top = float(weights[peak]), channels[:, peak].tolist()
+        coupling = math.sqrt(total)
+        if top is None or coupling <= _POLE_SAFETY_GAP:
+            continue
+        i, j, a, b = top
+        denom = float(ev[a] + ev[b] - eo[i] - eo[j] - omega)
+        i1, j1 = sorted((i + ctx.n_frozen + 1, j + ctx.n_frozen + 1))
+        a1, b1 = sorted(v + ctx.n_frozen + ctx.n_occ_act + 1 for v in (a, b))
+        msg = (
+            f"RI-CIS(D) {ctx.spin_state} root {root + 1} at {omega:.6f} Ha lies on a doubles "
+            f"pole. Its correction skips doubles within {reach:.2e} Ha, and this root couples to "
+            f"them by {coupling:.2e} Ha, above the limit of {_POLE_SAFETY_GAP:.0e} Ha. The "
+            f"strongest one excites orbitals ({i1}, {j1}) to ({a1}, {b1}), counted from one, "
+            f"with denominator {denom:.2e} Ha. The CIS root itself stays valid."
+        )
+        if root:
+            msg += f" Use n_roots={root} for the roots below it."
+        raise ValueError(msg)
+
+
 def run_ri_cis_d(
     rhf: RHFResult | MolecularSystem | None = None,
     integrals: RIIntegrals | str | BasisSet | None = None,
@@ -3321,7 +3468,12 @@ def run_ri_cis_d(
         ValueError: If inputs, ``schwarz_tol``, ``eri_precision``,
             ``eri_backend``, ``backend``, or precomputed ``cis_result`` are
             invalid or inconsistent, or if a CIS root is not above the RHF
-            reference by more than ``1e-6`` Hartree.
+            reference by more than ``1e-6`` Hartree. Also if a root couples by more
+            than ``1e-5`` Hartree to doubles within about ``1e-5`` Hartree of it,
+            because the correction skips those doubles. The message names the root,
+            the strongest double, its denominator and the coupling. Roots farther
+            from a pole are returned. A very large direct correction there is a
+            sign that the perturbative result is unreliable.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -3460,6 +3612,7 @@ def run_ri_cis_d(
         need_cis_op=False,
         precomputed_scf_blocks=precomputed_scf_blocks,
     ) as ctx:
+        _require_unmasked_doubles(ctx, amps, e_cis)
         for k in range(n_req):
             xk = amps[k]
             omega_k = float(e_cis[k])
