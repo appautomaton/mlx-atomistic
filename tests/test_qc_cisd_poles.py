@@ -1,6 +1,7 @@
 """CIS(D) roots that lie on a doubles pole."""
 
 import re
+import tracemalloc
 from types import SimpleNamespace
 
 import numpy as np
@@ -47,6 +48,22 @@ def _model(spin="singlet", seed=4):
     return ctx, x / np.linalg.norm(x)
 
 
+def _large_model(spin, n_occ=6, n_vir=16):
+    """Return random factors with all occupied and all virtual energies degenerate."""
+
+    rng = np.random.default_rng(9)
+    b_oo = rng.normal(scale=0.1, size=(5, n_occ, n_occ))
+    b_vv = rng.normal(scale=0.1, size=(5, n_vir, n_vir))
+    ctx = SimpleNamespace(
+        eps_act=np.full(n_occ, -0.5), eps_vir=np.full(n_vir, 0.1), spin_state=spin,
+        b_oo=b_oo + b_oo.transpose(0, 2, 1), b_vv=b_vv + b_vv.transpose(0, 2, 1),
+        b_ov=rng.normal(scale=0.1, size=(5, n_occ, n_vir)), n_occ_act=n_occ, n_virt=n_vir,
+        spin_sign=1.0 if spin == "singlet" else -1.0, n_aux=5, n_frozen=2, d2_min=0.0,
+    )  # fmt: skip
+    x = rng.normal(size=(n_occ, n_vir))
+    return ctx, x / np.linalg.norm(x)
+
+
 def _dense(ctx, x, omega):
     """Return all squared couplings and denominators from four-index arrays."""
 
@@ -79,12 +96,88 @@ def test_every_pole_matches_a_dense_reference(spin) -> None:
             text = str(error.value)
             assert f"{spin} root 1 at {omega:.6f} Ha" in text and "n_roots" not in text
             assert f"({i + 3}, {j + 3}) to ({a + 6}, {b + 6})" in text
-            reported = float(re.search(r"pole is (\S+) Ha", text)[1])
+            reported = float(re.search(r"them by (\S+) Ha", text)[1])
             assert reported == pytest.approx(coupling, rel=6e-3)
     assert zeros == (12 if spin == "triplet" else 0)
 
 
-def test_coupling_limit_and_opposite_denominators() -> None:
+@pytest.mark.parametrize("spin", ["singlet", "triplet"])
+def test_a_fully_degenerate_pole_is_scanned_in_bounded_batches(monkeypatch, spin) -> None:
+    """All doubles on one pole must not be listed at once."""
+
+    ctx, x = _large_model(spin)
+    omega = 2.0 * (ctx.eps_vir[0] - ctx.eps_act[0])
+    squares, denominators = _dense(ctx, x, omega)
+    assert np.all(np.abs(denominators) <= _GAP)
+    n_hits = (6 * 7 // 2) * (16 * 17 // 2)
+    messages = []
+    for batch, half in ((1 << 16, 64 << 20), (97, 1), (1, 64 << 20)):
+        with monkeypatch.context() as patch:
+            patch.setattr(excited, "_POLE_SCAN_BATCH", batch)
+            patch.setattr(excited, "_HALF_TRANSFORM_CAP_BYTES", half)
+            forecasts, sizes, seen = [], [], []
+            patch.setattr(excited._admission, "ensure_workspace", forecasts.append)
+            coupling_sq = excited._doubles_coupling_sq
+
+            def spy(
+                context, vector, channels, rows, inner=coupling_sq, sizes=sizes, seen=seen
+            ):
+                sizes.append((channels.shape[1], rows))
+                seen.append(channels.copy())
+                return inner(context, vector, channels, rows)
+
+            patch.setattr(excited, "_doubles_coupling_sq", spy)
+            with pytest.raises(ValueError, match="doubles pole") as error:
+                excited._require_unmasked_doubles(ctx, x[None], np.array([omega]))
+        messages.append(str(error.value))
+        assert len(forecasts) == 1 and sum(n for n, _ in sizes) == n_hits
+        assert max(n for n, _ in sizes) <= batch
+        if half == 1:
+            assert {rows for _, rows in sizes} == {1}
+        # Every unordered double appears exactly once.
+        i, j, a, b = np.concatenate(seen, axis=1)
+        assert np.all(i <= j)
+        keys = np.stack([i, j, np.minimum(a, b), np.maximum(a, b)])
+        assert np.unique(keys, axis=1).shape[1] == n_hits
+    assert messages[0] == messages[1] == messages[2]
+    reported = float(re.search(r"them by (\S+) Ha", messages[0])[1])
+    assert reported == pytest.approx(float(np.sqrt(np.sum(squares))), rel=6e-3)
+    # Group the ordered couplings into unordered doubles and find the strongest one.
+    grouped = squares + squares.transpose(1, 0, 2, 3)
+    grouped = grouped + grouped.transpose(0, 1, 3, 2)
+    grouped[np.arange(6), np.arange(6)] /= 2.0
+    grouped[:, :, np.arange(16), np.arange(16)] /= 2.0
+    i, j, a, b = np.unravel_index(int(np.argmax(np.round(grouped, 14))), grouped.shape)
+    (i, j), (a, b) = sorted((i, j)), sorted((a, b))
+    assert f"({i + 3}, {j + 3}) to ({a + 9}, {b + 9})" in messages[0]
+
+
+def test_scan_memory_stays_within_its_forecast(monkeypatch) -> None:
+    """Peak scratch follows the forecast and not the number of degenerate doubles."""
+
+    peaks, forecasts = {}, {}
+    for batch in (64, 1 << 16):
+        ctx, x = _large_model("singlet", n_occ=12, n_vir=40)
+        omega = 2.0 * (ctx.eps_vir[0] - ctx.eps_act[0])
+        monkeypatch.setattr(excited, "_POLE_SCAN_BATCH", batch)
+        monkeypatch.setattr(excited, "_HALF_TRANSFORM_CAP_BYTES", 1 << 16)
+        monkeypatch.setattr(
+            excited._admission, "ensure_workspace", lambda n, key=batch: forecasts.update({key: n})
+        )
+        tracemalloc.start()
+        try:
+            base = tracemalloc.get_traced_memory()[0]
+            with pytest.raises(ValueError, match="doubles pole"):
+                excited._require_unmasked_doubles(ctx, x[None], np.array([omega]))
+            peaks[batch] = tracemalloc.get_traced_memory()[1] - base
+        finally:
+            tracemalloc.stop()
+        assert peaks[batch] <= forecasts[batch] + (64 << 10)
+    # Listing all 63,960 doubles with four indices alone takes 2 MB.
+    assert peaks[64] < 32 * 63_960 / 4
+
+
+def test_coupling_limit_equals_the_mask_width() -> None:
     ctx, x = _model()
     omega = 2.0 * (ctx.eps_vir[0] - ctx.eps_act[2])
     squares, denominators = _dense(ctx, x, omega)
@@ -166,7 +259,7 @@ def test_roots_below_the_lowest_pole_need_no_extra_work(monkeypatch) -> None:
     rhf, ri, cis = _molecule(*_LIH)
     calls = []
     monkeypatch.setattr(excited, "_doubles_coupling_sq", lambda *args: calls.append(args))
-    monkeypatch.setattr(np, "triu_indices", lambda *args: calls.append(args))
+    monkeypatch.setattr(excited, "_doubles_near", lambda *args: calls.append(args))
     result = run_ri_cis_d(rhf, ri, n_roots=5, cis_result=cis, backend="cpu")
     assert result.converged and calls == []
 
