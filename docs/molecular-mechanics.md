@@ -142,6 +142,95 @@ deliberate restraint on a bonded or modified pair, use
 `HarmonicCVBiasPotential(DistanceCV((i, j)), center=3.0, spring_constant=83.68)`
 with `DistanceCV` from `mlx_atomistic.enhanced_sampling`.
 
+## Check that hidden states mixed under a bias
+
+A distance or torsion bias can sample its own coordinate well while a
+slower motion stays stuck. MBAR can then converge, neighboring windows can
+overlap and two starts can agree on a wrong profile. None of these tests
+looks at the slower motion.
+
+If you know that motion and the bias depends on one coordinate alone, there
+is a direct test. At a given value of the coordinate, every window and every
+start must show the same share of each hidden state.
+`diagnose_hidden_state_mixing` compares those shares, counts lasting
+passages in both directions and looks for drift.
+
+This example assumes that `records` holds one entry for each run. `distance`
+is the biased coordinate in Å and `torsion` is the hidden one in radians.
+
+```python
+import numpy as np
+
+from mlx_atomistic.enhanced_sampling import HiddenStateRun, diagnose_hidden_state_mixing
+
+
+def torsion_state(angle):
+    """Label the two cores 0 and 1, and everything between them -1."""
+    return np.where(np.abs(angle) < 0.7, 0, np.where(np.abs(angle) > 2.4, 1, -1))
+
+
+runs = [
+    HiddenStateRun(
+        start=record.start,
+        window=record.window,
+        coordinate=record.distance,
+        state=torsion_state(record.torsion),
+        sample_interval=0.5,
+    )
+    for record in records
+]
+result = diagnose_hidden_state_mixing(
+    runs,
+    coordinate_edges=np.arange(3.0, 6.01, 0.25),
+    population_tolerance=0.15,
+    min_effective_samples=100,
+    min_passages=12,
+    min_dwell_samples=4,
+)
+print(result.verdict)
+for reason in result.reasons:
+    print(reason)
+```
+
+- **`pass`**: at least two starts agree in every bin, the windows agree and
+  are linked by shared bins, the halves of the runs agree, and each start
+  crossed often enough in both directions.
+- **`conflict`**: parts of the data that agree in a mixed ensemble differ by
+  more than the tolerance and their own error bars. Longer runs help only if
+  the hidden state starts to cross. Otherwise bias the hidden motion as well.
+- **`insufficient`**: the data cannot decide. One start alone always gives
+  this result unless its windows already conflict.
+
+`result.comparisons` lists each difference with its confidence limits, and
+`result.runs` lists effective samples and passages for each run. With a
+`sample_interval` it also gives the time between independent observations.
+
+**Choose the criteria for your system before you look at the result.** The
+numbers above are placeholders, and the function has no defaults for them.
+
+- Cover only the range that you will report. Each bin needs two starts with
+  enough effective samples.
+- Two shares near one half typically need `4 / population_tolerance**2`
+  effective samples each to agree. That is about 180 here, and more when many
+  bins must agree.
+- With `n` passages in each direction, a two-state free-energy difference
+  has an error of about `kT * sqrt(2 / n)`. Twelve give 0.24 kcal/mol at
+  300 K. The error bars run narrow when a run holds only a few passages, so
+  do not set this number low.
+- The bias still varies inside a bin and shifts the shares slightly. Wide
+  bins can therefore show a conflict between windows that did mix.
+
+To compare the final result from each start as well, pass `start_estimates`
+as `{start: (value, standard_error)}` with an `estimate_tolerance`. Give
+every independent run its own start identifier. Parts of one trajectory are
+one run, and a copy with new velocities is independent only if it has
+lost the memory of its starting structure.
+
+For a periodic coordinate, set `coordinate_period`. The function reads recorded
+values only and writes nothing. It cannot find a slow motion that you did
+not record, so a pass covers the named hidden state and the chosen
+range of the coordinate.
+
 ## Force-Field Imports
 
 The native importers in `mlx_atomistic.prep` return a `PreparedSystem`. They
