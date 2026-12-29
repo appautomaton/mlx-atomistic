@@ -441,10 +441,16 @@ def run_staged_protocol(
             )
             min_pos = min_res.positions
             if bundle.constraints is not None:
-                min_pos, _ = bundle.constraints.apply_positions(
+                from mlx_atomistic.constraints import _require_valid_distances
+
+                min_pos, error = bundle.constraints.apply_positions(
                     min_pos,
                     bundle.system.masses,
                     bundle.system.cell,
+                )
+                _require_valid_distances(
+                    bundle.constraints, min_pos, bundle.system.cell,
+                    label="minimized prepared system", error=error,
                 )
             current_prepared = stage_state(
                 current_prepared,

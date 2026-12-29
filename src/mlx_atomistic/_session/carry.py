@@ -14,7 +14,7 @@ import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._session.model_contracts import model_inputs, require_verifiable_models
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _require_valid_distances
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.forcefields import NonbondedPotential
@@ -433,6 +433,10 @@ class NVTHotCarry:
             )
 
         state = checkpoint.state()
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
@@ -1676,6 +1680,10 @@ class NPTHotCarry:
             ),
             barostat_state_initialized=True,
         )
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
@@ -2383,6 +2391,10 @@ class SteeredHotCarry:
             protocol_time=protocol_time,
             last_diagnostic_step=int(checkpoint.diagnostic_cursor),
         )
+        if initialized:
+            _require_valid_distances(
+                constraints, state.positions, cell, label="initialized checkpoint"
+            )
         _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,

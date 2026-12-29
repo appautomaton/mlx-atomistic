@@ -50,7 +50,7 @@ from mlx_atomistic._session.sinks import (
     export_npz,
     export_summary_json,
 )
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _require_valid_distances
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm, _validate_neighbor_coverage
 from mlx_atomistic.io import SimulationCheckpoint, _require_finite_checkpoint
@@ -960,10 +960,14 @@ class Simulation:
             new_pos = start + self._carry.cell.minimum_image(new_pos - start)
         new_vel = self._carry.state.velocities
         if self._carry.constraints is not None:
-            new_pos, _ = self._carry.constraints.apply_positions(
+            new_pos, error = self._carry.constraints.apply_positions(
                 new_pos,
                 self._carry.state.masses,
                 self._carry.cell,
+            )
+            _require_valid_distances(
+                self._carry.constraints, new_pos, self._carry.cell,
+                label="minimized state", error=error,
             )
             new_vel = self._carry.constraints.apply_velocities(
                 new_pos,

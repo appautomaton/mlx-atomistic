@@ -9,7 +9,7 @@ from typing import Any
 import mlx.core as mx
 
 from mlx_atomistic._md_thermodynamics import _remove_center_of_mass_velocity, _thermal_dof
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _require_valid_distances
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.md import (
@@ -376,7 +376,10 @@ def run_minimize_then_nvt(
     start_positions = minimized.positions
     start_velocities = velocities
     if constraints is not None:
-        start_positions, _ = constraints.apply_positions(start_positions, masses, cell)
+        start_positions, error = constraints.apply_positions(start_positions, masses, cell)
+        _require_valid_distances(
+            constraints, start_positions, cell, label="minimized state", error=error
+        )
         start_velocities = constraints.apply_velocities(
             start_positions,
             start_velocities,

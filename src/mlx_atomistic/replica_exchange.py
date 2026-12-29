@@ -19,6 +19,7 @@ from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
     SettleWaterConstraints,
+    _require_valid_distances,
 )
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -843,6 +844,9 @@ def _evaluate_initial_states(
                 positions,
                 masses,
                 cell,
+            )
+            _require_valid_distances(
+                constraints, positions, cell, label="initial replica", error=constraint_error
             )
             velocities = constraints.apply_velocities(
                 positions,

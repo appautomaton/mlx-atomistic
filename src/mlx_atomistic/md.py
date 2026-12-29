@@ -62,6 +62,8 @@ from mlx_atomistic.constraints import (
     DistanceConstraints,
     SettleWaterConstraints,
     _constraint_step_displacement,
+    _ConstraintMonitor,
+    _require_valid_distances,
 )
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.force_evaluation import (
@@ -2988,14 +2990,18 @@ def _materialize_sampled_state(
     *,
     runtime_sync: _RuntimeSyncRecorder | None = None,
     reason: str = "explicit_user_output",
+    monitor: _ConstraintMonitor | None = None,
 ) -> None:
     # Sampled frames may be retained until trajectory serialization; force
     # evaluation so long sampled runs do not retain unevaluated step graphs.
+    extra = () if monitor is None else monitor.values()
     if runtime_sync is None:
-        mx.eval(state.positions, state.velocities)
-        return
-    runtime_sync.record_sync(reason, state.positions, state.velocities)
-    runtime_sync.record_materialization(reason)
+        mx.eval(state.positions, state.velocities, *extra)
+    else:
+        runtime_sync.record_sync(reason, state.positions, state.velocities, *extra)
+        runtime_sync.record_materialization(reason)
+    if monitor is not None:
+        monitor.check(state.step)
 
 
 def _local_prng_key(seed: int | None) -> mx.array:
@@ -3449,6 +3455,10 @@ def simulate_nve(
     if constraints is not None:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
+    monitor = _ConstraintMonitor(constraints, cell)
+    _require_valid_distances(
+        constraints, positions, cell, label="initial NVE state", error=constraint_error
+    )
     remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
     temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
@@ -3831,11 +3841,13 @@ def simulate_nve(
             time=current_time,
         )
 
+        monitor.observe(next_positions, constraint_error if diagnostic_step else None)
         sampled_state_evaluated = False
         if current_step % config.sample_interval == 0 or local_step == config.steps:
             if config.retain_sampled_frames or reporters_tuple or local_step == config.steps:
                 _materialize_sampled_state(
                     state,
+                    monitor=monitor,
                     runtime_sync=runtime_sync,
                     reason=(
                         "final_state" if local_step == config.steps else "explicit_user_output"
@@ -3958,7 +3970,7 @@ def simulate_nve(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
-            pending_extra = tuple(pending_diagnostic_eval)
+            pending_extra = (*pending_diagnostic_eval, *monitor.values())
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -3985,6 +3997,7 @@ def simulate_nve(
                     sync_reason="failure_check",
                     extra_values=pending_extra,
                 )
+            monitor.check(current_step)
             pending_diagnostic_eval.clear()
     _flush_reporters(reporters_tuple)
     virial_series, tensor_series, pressure_series = _stack_pressure_diagnostics(
@@ -4221,6 +4234,11 @@ def _simulate_nvt(
                 cell,
                 route_profiler,
             )
+    monitor = _ConstraintMonitor(constraints, cell)
+    if not reuse_boundary or resumed_boundary:
+        _require_valid_distances(
+            constraints, positions, cell, label="initial NVT state", error=constraint_error
+        )
     remove_com = config.center_of_mass_motion_interval is not None and positions.shape[0] > 1
     temperature_dof = _temperature_degrees_of_freedom(positions, constraints, remove_com=remove_com)
 
@@ -5479,11 +5497,13 @@ def _simulate_nvt(
                 nh_chain_velocity,
             )
 
+        monitor.observe(next_positions, constraint_error if validate_constraint_step else None)
         sampled_state_evaluated = False
         if sample_step:
             if config.retain_sampled_frames or reporters_tuple or is_final_local:
                 _materialize_sampled_state(
                     state,
+                    monitor=monitor,
                     runtime_sync=runtime_sync,
                     reason="final_state" if is_final_local else "explicit_user_output",
                 )
@@ -5635,7 +5655,9 @@ def _simulate_nvt(
                 thermostat_eval_values = (key,)
             else:
                 thermostat_eval_values = ()
-            extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
+            extra_eval_values = (
+                *thermostat_eval_values, *pending_diagnostic_eval, *monitor.values()
+            )
             if segment_carry is not None and local_step == config.steps:
                 chain = () if nh_chain_position is None else (nh_chain_position, nh_chain_velocity)
                 segment_carry.boundary_finite = _finite_boundary(state, *chain)
@@ -5666,6 +5688,7 @@ def _simulate_nvt(
                     sync_reason="failure_check",
                     extra_values=extra_eval_values,
                 )
+            monitor.check(current_step)
             pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
@@ -7400,9 +7423,12 @@ def _attempt_barostat_move(
     )
     if not accepted:
         return state, cell, current_force_terms, False, proposal
+    mx.eval(proposed_positions, proposed_velocities, new_forces, constraint_error)
+    _require_valid_distances(
+        constraints, proposed_positions, proposed_cell, label="MC proposal", error=constraint_error
+    )
     if neighbor_manager is not None and candidate_neighbor_manager is not None:
         neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
-    mx.eval(proposed_positions, proposed_velocities, new_forces, constraint_error)
     return (
         SimulationState(
             positions=proposed_positions,
@@ -7882,6 +7908,9 @@ def _apply_crescale_barostat_step(
     )
     assert new_forces is not None
     mx.eval(new_positions, new_velocities, new_forces, constraint_error)
+    _require_valid_distances(
+        constraints, new_positions, new_cell, label="C-rescale proposal", error=constraint_error
+    )
     if neighbor_manager is not None:
         neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
     proposal = BarostatProposal(

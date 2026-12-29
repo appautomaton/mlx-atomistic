@@ -19,7 +19,7 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic._session.retention import planned_sample_count
 from mlx_atomistic.compatibility import normalize_compatibility_report
-from mlx_atomistic.constraints import DistanceConstraints
+from mlx_atomistic.constraints import DistanceConstraints, _ConstraintMonitor
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.forcefields import _all_pairs_workspace_components, _listed_pair_workspace
 from mlx_atomistic.io import (
@@ -764,9 +764,12 @@ def _simulate_batched_nvt(
         cell=cell,
         replicas=replicas,
     )
+    monitor = _ConstraintMonitor(constraints, cell)
     constraint_error = _zero_constraint_error_batch(positions)
     if constraints is not None:
         positions, constraint_error = project_positions(positions)
+        monitor.observe(positions, constraint_error)
+        monitor.check(0)
         velocities = project_velocities(positions, velocities)
     potential_energy, forces = force_evaluator(positions)
 
@@ -926,6 +929,7 @@ def _simulate_batched_nvt(
                 else stepper(state.positions, state.velocities, state.forces, key)
             )
             first_step = None
+            monitor.observe(next_positions, constraint_error)
 
             state = SimulationState(
                 positions=next_positions,
@@ -983,7 +987,9 @@ def _simulate_batched_nvt(
                     running_max_constraint_error,
                     key,
                     *pending_eval,
+                    *monitor.values(),
                 )
+                monitor.check(step)
                 pending_eval.clear()
 
     if pending_eval:

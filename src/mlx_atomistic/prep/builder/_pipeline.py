@@ -271,10 +271,16 @@ def prepare_pdb(
         )
         final_pos = relaxed.positions
         if bundle.constraints is not None:
-            final_pos, _ = bundle.constraints.apply_positions(
+            from mlx_atomistic.constraints import _require_valid_distances
+
+            final_pos, error = bundle.constraints.apply_positions(
                 final_pos,
                 bundle.system.masses,
                 bundle.system.cell,
+            )
+            _require_valid_distances(
+                bundle.constraints, final_pos, bundle.system.cell,
+                label="minimized prepared system", error=error,
             )
         final_np = np.asarray(final_pos, dtype=np.float32)
         prepared = replace(

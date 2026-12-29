@@ -552,6 +552,20 @@ distance solver in a partitioned system cap the requested limit at eight.
 A standalone distance solver keeps the requested limit. These are
 configured limits. They do not measure iterations taken to converge.
 
+MD checks the final pair distances against each solver's absolute
+`tolerance` in coordinate units (Å for prepared systems). A failed
+projection raises `FloatingPointError`. An unsampled failure stays
+flagged until the next evaluation or sampled-state boundary even if a
+later step repairs the distance. Measurement uses the stored coordinates,
+so a requested tolerance below FP32 resolution can also fail. Inspect
+the geometry, time step and iteration budget before continuing.
+
+A fresh input can need an initial projection. Restoring an initialized
+checkpoint validates its distances without another projection. Failed
+advances cannot publish a new checkpoint. Volume moves check distances
+before committing a new neighbor list. The low-level projection routines
+still return their coordinates and residual for inspection.
+
 Project-defined NPT transfer runs use `run_mlx(..., protocol_overrides=...)`
 instead of rewriting prepared source metadata. Trajectories and checkpoints
 record the raw and resolved source protocol, the effective validation protocol,

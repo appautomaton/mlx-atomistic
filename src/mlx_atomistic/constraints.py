@@ -144,10 +144,10 @@ class DistanceConstraints:
         if distances.shape != (pairs.shape[0],):
             msg = "constraint distances must be scalar or have shape (n_constraints,)"
             raise ValueError(msg)
-        if np.any(distances <= 0.0):
+        if not np.isfinite(distances).all() or np.any(distances <= 0.0):
             msg = "constraint distances must be positive"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "constraint tolerance must be positive"
             raise ValueError(msg)
         if self.max_iterations <= 0:
@@ -656,10 +656,10 @@ class _ShakeClusterConstraints:
         if distances.shape != (cluster_atoms.shape[0],):
             msg = "SHAKE distances must be scalar or have shape (n_clusters,)"
             raise ValueError(msg)
-        if np.any(distances <= 0.0):
+        if not np.isfinite(distances).all() or np.any(distances <= 0.0):
             msg = "SHAKE distances must be positive"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "SHAKE tolerance must be positive"
             raise ValueError(msg)
         if self.max_iterations <= 0:
@@ -1273,7 +1273,7 @@ class SettleWaterConstraints:
         if self.hh_distance >= 2.0 * self.oh_distance:
             msg = "SETTLE H-H distance must be shorter than twice the O-H distance"
             raise ValueError(msg)
-        if self.tolerance <= 0.0:
+        if not np.isfinite(self.tolerance) or self.tolerance <= 0.0:
             msg = "SETTLE tolerance must be positive"
             raise ValueError(msg)
         if self.max_velocity_iterations <= 0:
@@ -2168,6 +2168,87 @@ class CompositeConstraints:
                 cell,
             )
         return constrained
+
+
+def _distance_check(
+    constraints: object,
+    positions: mx.array,
+    cell: Cell | None,
+    error: mx.array | None = None,
+) -> mx.array:
+    """Return a lazy flag for the stored geometry, including mixed tolerances."""
+    if isinstance(constraints, CompositeConstraints):
+        children = constraints.constraints
+        tolerances = {getattr(c, "tolerance", None) for c in children}
+        if error is None or len(tolerances) != 1 or None in tolerances:
+            if positions.ndim == 3:
+                return mx.all(mx.stack([
+                    _distance_check(constraints, frame, cell) for frame in positions
+                ]))
+            return mx.all(mx.stack([_distance_check(c, positions, cell) for c in children]))
+        tolerance = children[0].tolerance
+    else:
+        tolerance = getattr(constraints, "tolerance", 1e-5)
+    if error is not None:
+        valid = mx.isfinite(error) & (error <= tolerance)
+        return mx.all(valid) if valid.ndim else valid
+    # Unsampled drifts need only a Boolean. Avoid the diagnostic maximum
+    # and keep failures on device until the next evaluation boundary.
+    pairs = getattr(constraints, "_pair_constraints", constraints)
+    if isinstance(pairs, DistanceConstraints):
+        if not pairs.pairs.shape[0]:
+            return mx.array(True)
+        delta = pairs._displacements(positions, cell)
+        distance = mx.sqrt(mx.sum(delta * delta, axis=-1))
+        return mx.all(mx.abs(distance - pairs.distances) <= tolerance)
+    error = constraints.max_error(positions, cell)
+    return mx.isfinite(error) & (error <= tolerance)
+
+
+def _require_valid_distances(
+    constraints: object | None,
+    positions: mx.array,
+    cell: Cell | None,
+    *,
+    label: str,
+    error: mx.array | None = None,
+) -> None:
+    """Validate one synchronous boundary without reprojecting its coordinates."""
+    if constraints is None or not constraints.pairs.shape[0]:
+        return
+    if not bool(_distance_check(constraints, positions, cell, error)):
+        if error is None:
+            error = constraints.max_error(positions, cell)
+        raise FloatingPointError(
+            f"{label} failed the distance constraint tolerance "
+            f"(maximum absolute error {float(error):.8g})"
+        )
+
+
+class _ConstraintMonitor:
+    """Carry one failure flag across lazy steps, including unsampled drifts."""
+
+    def __init__(self, constraints: object | None, cell: Cell | None):
+        self.constraints = constraints
+        self.cell = cell
+        self.pending: mx.array | None = None
+
+    def observe(self, positions: mx.array, error: mx.array | None) -> None:
+        if self.constraints is None or not self.constraints.pairs.shape[0]:
+            return
+        ok = _distance_check(self.constraints, positions, self.cell, error)
+        self.pending = ok if self.pending is None else self.pending & ok
+
+    def values(self) -> tuple[mx.array, ...]:
+        return () if self.pending is None else (self.pending,)
+
+    def check(self, step: int) -> None:
+        if self.pending is not None and not bool(self.pending):
+            raise FloatingPointError(
+                f"distance constraint tolerance failed at or before step {step}. "
+                "Check coordinates and constraint iterations or reduce the time step"
+            )
+        self.pending = None
 
 
 def _constraint_step_displacement(
