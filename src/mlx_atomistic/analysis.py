@@ -1991,13 +1991,22 @@ def _eval_hbonds_fp64(
     """Test one block of triples using a single consistent periodic triangle."""
     origin = sub_trip[:, 0 if donor_mode else 1]
     b_raw_dist = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[origin]
-    b_raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
-    if mat_f64 is not None and inv_f64 is not None:
+    raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
+    raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
+    periodic = mat_f64 is not None and inv_f64 is not None
+    if periodic:
         b_raw_dist = _minimum_image_single(b_raw_dist, mat_f64, inv_f64, is_ortho)
-        b_raw_hd = _minimum_image_single(b_raw_hd, mat_f64, inv_f64, is_ortho)
+        b_raw_hd = _minimum_image_single(raw_hd, mat_f64, inv_f64, is_ortho)
         b_raw_ha = b_raw_hd + b_raw_dist if donor_mode else b_raw_dist
     else:
-        b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
+        b_raw_hd, b_raw_ha = raw_hd, raw_ha
+    # A zero-length leg can acquire a tiny residual after a lattice shift.
+    # Ignore undefined angles without imposing a physical lower distance.
+    collapsed = _collapsed_bond_mask(
+        raw_hd, b_raw_hd, np.linalg.norm(b_raw_hd, axis=-1), periodic=periodic
+    ) | _collapsed_bond_mask(
+        raw_ha, b_raw_ha, np.linalg.norm(b_raw_ha, axis=-1), periodic=periodic
+    )
     b_dist = np.linalg.norm(b_raw_dist, axis=-1)
     b_ang = np.degrees(
         np.arctan2(
@@ -2005,7 +2014,7 @@ def _eval_hbonds_fp64(
             np.sum(b_raw_hd * b_raw_ha, axis=-1),
         )
     )
-    return (b_dist <= dist_cut) & (b_ang >= ang_cut)
+    return ~collapsed & (b_dist <= dist_cut) & (b_ang >= ang_cut)
 
 
 def compute_hbonds(
@@ -2027,7 +2036,8 @@ def compute_hbonds(
 
     In a periodic cell, use the shortest D-H bond and the acceptor image
     closest to D in donor mode or H in hydrogen mode. Both the distance and
-    the angle use that same acceptor image.
+    the angle use that same acceptor image. A collapsed D-H or H-A leg
+    has no defined angle and cannot form a contact.
 
     Args:
         positions: Coordinates with shape ``(n_atoms, 3)`` or

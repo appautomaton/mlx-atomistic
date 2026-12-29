@@ -233,3 +233,25 @@ def test_one_frame_workspace_per_scope_independent_of_force_scratch(monkeypatch)
         assert len(calls) == 2 and calls[1] > calls[0]
     q.evaluate(_line(0, 1, 3, 4, 6))
     assert len(calls) == 3
+
+
+def test_limit_exception_round_trips_across_processes():
+    import pickle
+
+    with pytest.raises(HBondSearchLimitError) as err:
+        _query(max_candidates=1).evaluate(_line(0, 1, 3, 4, 6))
+    restored = pickle.loads(pickle.dumps(err.value))
+    assert (restored.name, restored.limit, restored.requested) == ("max_candidates", 1, 2)
+
+
+@pytest.mark.parametrize("mode", ["donor_acceptor", "hydrogen_acceptor"])
+def test_collapsed_angle_is_undefined_even_after_nonexact_lattice_translation(mode):
+    from mlx_atomistic import compute_hbonds
+
+    q = _query(donor_hydrogen_pairs=[[0, 1]], distance_mode=mode)
+    for a, expected in ((0.9, False), (8.9, False), (8.9000002, True)):
+        xyz = _line(0, 0.9, 4, 5, a)
+        result = q.evaluate(xyz, cell=[8] * 3)
+        assert (len(result.triplets) == 1) == expected
+        dense = compute_hbonds(xyz, [[0, 1]], [4], cell=[8] * 3, distance_mode=mode)
+        assert dense.contacts[0, 0] == expected

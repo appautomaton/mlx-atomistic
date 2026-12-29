@@ -47,6 +47,9 @@ class HBondSearchLimitError(RuntimeError):
         self.requested = requested
         super().__init__(f"{name}={limit} exceeded (requested {requested})")
 
+    def __reduce__(self):
+        return type(self), (self.name, self.limit, self.requested)
+
 
 @dataclass(frozen=True, slots=True, eq=False)
 class HBondPathFrameResult:
