@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -65,8 +65,6 @@ def _resolve_length_unit(units: Mapping[str, Any]) -> tuple[str, float]:
 
 
 def _override(values: Collection[int], symbols: Sequence[str], name: str) -> np.ndarray:
-    if isinstance(values, np.ndarray) and values.ndim != 1:
-        raise ValueError(f"{name} must be a one-dimensional collection")
     ids = set()
     for raw in values:
         atom = _require_nonbool_int(raw, label=name)
@@ -253,12 +251,29 @@ def hbond_selection_from_prepared(
             raise ValueError("memory_budget_bytes must be positive")
 
     for values in (donor_elements, extra_acceptors, excluded_acceptors):
-        if isinstance(values, (str, bytes)) or not isinstance(values, Collection):
-            raise ValueError("elements and overrides must be finite collections")
+        if (
+            isinstance(values, (str, bytes))
+            or not isinstance(values, Collection)
+            or isinstance(values, np.ndarray)
+            and values.ndim != 1
+        ):
+            raise ValueError("elements and overrides must be one-dimensional collections")
     # The shared graph uses Python tuples, sets of angle legs and a bond
     # dictionary. Include staging, string buffers, labels and override sorting.
-    n_atoms = prepared.atom_count
-    label_bytes = sum(a.nbytes for a in (prepared.chain_ids, prepared.atom_names, prepared.symbols))
+    labels = (prepared.chain_ids, prepared.atom_names, prepared.symbols)
+    tables = (prepared.positions, prepared.bonds, prepared.constraints, prepared.angles)
+    if any(
+        not isinstance(a, (np.ndarray, list, tuple)) or isinstance(a, np.ndarray) and a.ndim == 0
+        for a in (*labels, *tables)
+    ):
+        raise ValueError("prepared atom labels and topology tables must have a row dimension")
+    n_atoms = len(prepared.positions)
+    label_bytes = sum(
+        a.nbytes
+        if isinstance(a, np.ndarray) and a.dtype.kind == "U"
+        else 4 * len(a) * max((len(str(item)) for item in a), default=0)
+        for a in labels
+    )
     forecast = (
         (64 << 10)
         + 384 * n_atoms
@@ -273,8 +288,33 @@ def hbond_selection_from_prepared(
         )
     _admission.admit(additional_bytes=forecast)
     donor_elems = tuple(sorted({_symbol(raw, donor=True) for raw in donor_elements}))
+    # A hand-built PreparedSystem can hold lists. Normalize them only
+    # after preflight, without mutating or copying existing array inputs.
+    names = (
+        "positions",
+        "bonds",
+        "constraints",
+        "angles",
+        "chain_ids",
+        "atom_names",
+        "symbols",
+        "residue_ids",
+        "water_mask",
+        "ion_mask",
+    )
+    changes = {
+        name: np.asarray(getattr(prepared, name))
+        for name in names
+        if not isinstance(getattr(prepared, name), np.ndarray)
+    }
+    if changes:
+        prepared = replace(prepared, **changes)
     prepared.validate()
-    n_atoms = prepared.atom_count
+    for indices in (prepared.bonds, prepared.constraints, prepared.angles):
+        if indices.size and (
+            indices.dtype.kind not in "iu" or indices.max() >= n_atoms or indices.min() < 0
+        ):
+            raise ValueError("topology requires in-range integer atom indices")
 
     protocol_meta = prepared.metadata.protocol_metadata
     for strip_key in _STRIPPED_PROTOCOL_KEYS:

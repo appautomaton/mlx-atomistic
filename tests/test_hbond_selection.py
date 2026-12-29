@@ -765,3 +765,25 @@ def test_memory_preflight_and_query_forwarding(monkeypatch: pytest.MonkeyPatch) 
     for array in (sites.acceptors, sites.water_oxygens, sites.donor_hydrogen_pairs):
         with pytest.raises(ValueError):
             array.setflags(write=True)
+
+
+def test_preflight_shapes_and_list_backed_labels():
+    prepared = _peptide_water_fixture()
+    for key in ("donor_elements", "extra_acceptors", "excluded_acceptors"):
+        for values in (np.array(5), np.array([[5]])):
+            with pytest.raises(ValueError, match="one-dimensional"):
+                hbond_selection_from_prepared(prepared, **{key: values})
+    for key in ("positions", "chain_ids", "bonds", "constraints", "angles"):
+        with pytest.raises(ValueError, match="row dimension"):
+            hbond_selection_from_prepared(replace(prepared, **{key: np.array(3)}))
+    listed = replace(
+        prepared,
+        chain_ids=prepared.chain_ids.tolist(),
+        symbols=prepared.symbols.tolist(),
+        bonds=prepared.bonds.tolist(),
+        water_mask=prepared.water_mask.tolist(),
+    )
+    selection = hbond_selection_from_prepared(listed)
+    assert selection.atom(chain="A", residue_id=4, atom_name="OG") == 10
+    assert selection.water_oxygens.tolist() == [12]
+    assert isinstance(listed.bonds, list)
