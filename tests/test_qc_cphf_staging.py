@@ -1,4 +1,4 @@
-"""Host staging of streamed closed-shell CPHF factors on Metal."""
+"""Host staging of resident and streamed CPHF factors on Metal."""
 
 import weakref
 
@@ -122,3 +122,56 @@ def test_staging_never_aliases_the_caller(monkeypatch, layout) -> None:
         got, _ = _respond(monkeypatch, b, m, spoil=True)
     assert np.isnan(b).all()
     np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    ("open_shell", "resident"), [(False, True), (True, True), (True, False)],
+)
+@pytest.mark.parametrize("split_exchange", [False, True], ids=["whole", "sub-slabs"])
+def test_private_factor_lifetime_and_copy_fallback(
+    monkeypatch, open_shell, resident, split_exchange,
+):
+    b, m = _inputs()
+    if split_exchange:
+        monkeypatch.setattr(_grad_metal, "_CPHF_EXCH_SCRATCH_CAP_BYTES", 4 * 10 * _N_AO**2)
+    matrices = (m, -0.35 * m) if open_shell else (m,)
+    cls = (
+        _grad_metal.OpenShellCPHFMetalOperator
+        if open_shell
+        else _grad_metal.ClosedShellCPHFMetalOperator
+    )
+
+    def run(force_copy):
+        caller = b.copy()
+        with monkeypatch.context() as patch:
+            stages = _Stages(patch, caller, force_copy=force_copy, spoil=not force_copy)
+            with cls(
+                caller,
+                resident_cap_bytes=b.nbytes if resident else 1,
+                stream_slab_bytes=4 * _ROWS * _N_AO**2,
+            ) as op:
+                assert op.is_resident is resident
+                result = op.response(*matrices)
+                if resident:
+                    # A second call uses the same private factor even after caller mutation.
+                    repeated = op.response(*matrices)
+                    np.testing.assert_array_equal(result, repeated)
+                assert len(stages.refs) == (1 if resident else 3)
+                assert stages.rows == _N_AUX
+                if not force_copy:
+                    assert np.isnan(caller).all()
+                else:
+                    np.testing.assert_array_equal(caller, b)
+            mx.synchronize()
+            assert all(ref() is None for ref in stages.refs)
+        return result
+
+    with metal_device(monkeypatch):
+        copied = run(True)
+        observed = run(False)
+    np.testing.assert_array_equal(observed, copied)
+    if open_shell:
+        expected = grad._ri_uhf_jk_response(b, *matrices, backend="cpu")
+    else:
+        expected = grad._ri_jk_response(b, m, backend="cpu")
+    np.testing.assert_allclose(observed, expected, rtol=0, atol=2e-6 * np.max(np.abs(expected)))

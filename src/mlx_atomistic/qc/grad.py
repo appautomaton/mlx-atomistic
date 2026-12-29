@@ -1947,14 +1947,43 @@ def _semicanonicalize_block(
     )
 
 
+def _cphf_exchange_words(n_aux: int, n_ao: int) -> int:
+    """Return the number of FP64 values reserved for one whole-row density slab."""
+    rows = max(1, min(n_aux, _RHF_HOST_BUFFER_CAP_BYTES // (8 * n_ao**2)))
+    return rows * n_ao**2
+
+
+def _cphf_exchange_half(
+    b_tensor: np.ndarray, response: np.ndarray, occupied: np.ndarray
+) -> np.ndarray:
+    """Contract half the exchange of M = U Cᵀ + C Uᵀ for a search direction.
+
+    For each auxiliary row, Bᵀ M B = (Uᵀ B)ᵀ(Cᵀ B) plus its transpose.
+    Two occupied-by-AO panels together fit the dense exchange scratch limit.
+    """
+    n_aux, n_ao, _ = b_tensor.shape
+    # The forecast rounds down to *whole dense rows* before budgeting either
+    # contraction. Do not spend the unused fraction of the nominal cap.
+    width = _cphf_exchange_words(n_aux, n_ao) // (2 * n_ao * occupied.shape[1])
+    exchange = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for start in range(0, n_aux, width):
+        slab = b_tensor[start : start + width]
+        left = (response.T @ slab).reshape(-1, n_ao)
+        right = (occupied.T @ slab).reshape(-1, n_ao)
+        exchange += left.T @ right
+        del left, right
+    return 0.5 * exchange + 0.5 * exchange.T
+
+
 def _ri_jk_response(
     b_tensor: np.ndarray,
     matrix_ao: np.ndarray,
     *,
     backend: GradBackend = "cpu",
     metal_op: ClosedShellCPHFMetalOperator | None = None,
+    exchange_factors: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Compute ``G(M) = J(M) - K_half(M)`` in AO basis for any symmetric ``M``."""
+    """Compute G(M) in AO space, optionally using the known CPU search factors of M."""
 
     backend_req = validate_grad_backend(backend)
     if metal_op is not None:
@@ -1969,7 +1998,11 @@ def _ri_jk_response(
     v_aux = b_flat @ m_sym.ravel()
     j_ao = (v_aux @ b_flat).reshape(n_ao, n_ao)
     j_ao = 0.5 * j_ao + 0.5 * j_ao.T
-    k_half = _build_exchange_half_from_density(b_tensor, m_sym)
+    k_half = (
+        _build_exchange_half_from_density(b_tensor, m_sym)
+        if exchange_factors is None
+        else _cphf_exchange_half(b_tensor, *exchange_factors)
+    )
     g_ao = j_ao - k_half
     return 0.5 * g_ao + 0.5 * g_ao.T
 
@@ -2052,10 +2085,19 @@ def _solve_cphf_zvector(
 
     inv_diag = 1.0 / eps_diff
 
-    def matvec_cpu(z_mat: np.ndarray) -> np.ndarray:
-        half_m = c_vir @ z_mat @ c_occ.T
+    # Keep the full-density operator for every true residual, including
+    # certification of a Metal candidate. Only CG directions are factored.
+    use_factors = (
+        0 < 2 * c_occ.shape[1] <= c_occ.shape[0]
+        and b_scf.dtype == c_occ.dtype == c_vir.dtype == np.float64
+    )
+
+    def matvec_cpu(z_mat: np.ndarray, *, search: bool = False) -> np.ndarray:
+        response = c_vir @ z_mat
+        half_m = response @ c_occ.T
         m_ao = half_m + half_m.T
-        g_ao = _ri_jk_response(b_scf, m_ao, backend="cpu")
+        factors = (response, c_occ) if search and use_factors else None
+        g_ao = _ri_jk_response(b_scf, m_ao, backend="cpu", exchange_factors=factors)
         return eps_diff * z_mat + 2.0 * (c_vir.T @ g_ao @ c_occ)
 
     def _certify_metal_solution(
@@ -2174,8 +2216,12 @@ def _solve_cphf_zvector(
 
         for it in range(1, max_iter + 1):
             iters = it
-            ap = matvec(p)
+            ap = matvec_cpu(p, search=True) if active_op is None else matvec(p)
             p_ap = float(np.sum(p * ap))
+            if active_op is None and use_factors and (not np.isfinite(p_ap) or p_ap <= 0.0):
+                # Confirm a possible curvature failure with the residual operator.
+                ap = matvec_cpu(p)
+                p_ap = float(np.sum(p * ap))
             if not np.isfinite(p_ap) or p_ap <= 0.0:
                 if resolved == "metal" and np.isfinite(p_ap):
                     return _solve_gmres_fallback(x)
@@ -2611,7 +2657,7 @@ def _mp2_amplitude_bytes(
     # The Lagrangian and relaxation keep about sixteen dense matrices per spin.
     words += 16 * len(channels) * n_ao**2
     if len(channels) == 1:
-        words += n_ao**2 * max(1, min(n_aux_scf, _RHF_HOST_BUFFER_CAP_BYTES // (8 * n_ao**2)))
+        words += _cphf_exchange_words(n_aux_scf, n_ao)
     return int(8 * words)
 
 
