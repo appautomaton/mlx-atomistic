@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.benchmarks._host_provenance import collect_host_provenance
 from mlx_atomistic.benchmarks.charged_pme import runtime_payload
 from mlx_atomistic.benchmarks.schema import current_git_commit
 
@@ -28,6 +29,8 @@ DEFAULT_MEASURED_STEPS = 750
 DEFAULT_PROFILE_MEASURED_STEPS = 75
 DEFAULT_REHEARSAL_STEPS = 75
 DEFAULT_MAXIMUM_RELATIVE_SPREAD = 0.10
+_HOST_CONDITIONS = ("chip", "power_source", "power_mode", "thermal_pressure")
+_POWER_MODES = {0: "automatic", 1: "low_power", 2: "high_power"}
 
 
 @dataclass(frozen=True)
@@ -179,8 +182,15 @@ def run_suite(
     neighbor_backend: str | None = None,
     registry_path: str | Path = CASE_REGISTRY_PATH,
     runner: Callable[..., dict[str, Any]] = runtime_payload,
+    host_reader: Callable[[], Mapping[str, Any]] = collect_host_provenance,
 ) -> dict[str, Any]:
-    """Run selected prepared PME cases and persist a comparison-ready payload."""
+    """Run selected prepared PME cases and persist a comparison-ready payload.
+
+    ``host_reader`` runs before the first recorded repeat and after each one. It
+    never runs inside a repeat. A changed host condition blocks the case. A
+    condition that could not be read is stored as null, which leaves the run
+    usable but makes any comparison diagnostic only.
+    """
 
     if repeats <= 0 or warmup_steps <= 0 or measured_steps < 2 or rehearsal_steps < 2:
         raise ValueError(
@@ -218,6 +228,7 @@ def run_suite(
                 maximum_relative_spread=maximum_relative_spread,
                 neighbor_backend=neighbor_backend or case.neighbor_backend,
                 runner=runner,
+                host_reader=host_reader,
             )
         )
     passed = all(row["passed"] for row in rows)
@@ -547,7 +558,13 @@ def compare_suites(
     minimum_jac_speedup: float = 0.03,
     maximum_5dfr_regression: float = 0.03,
 ) -> dict[str, Any]:
-    """Compare matching suite payloads and apply the local two-case gate."""
+    """Compare matching suite payloads and apply the local two-case gate.
+
+    A row counts only when both runs recorded the same chip, power source, power
+    mode and, where macOS reports it, thermal pressure. Reports without those
+    records stay readable. Their status is ``diagnostic_only``, their ratio moves
+    to ``diagnostic_speedup_fraction``, and the gate does not pass.
+    """
 
     blockers: list[str] = []
     if baseline.get("schema") != SUITE_SCHEMA or candidate.get("schema") != SUITE_SCHEMA:
@@ -583,17 +600,17 @@ def compare_suites(
             row_blockers.append("runtime_mismatch")
         if not before.get("passed") or not after.get("passed"):
             row_blockers.append("case_not_passed")
+        host_conditions, host_blockers, host_gaps = _compare_hosts(
+            before, after, repeats=baseline.get("repeats")
+        )
+        row_blockers.extend(host_blockers)
         baseline_seconds = before.get("median_seconds_per_step")
         candidate_seconds = after.get("median_seconds_per_step")
-        speedup = None
-        if (
-            not row_blockers
-            and _positive_finite(baseline_seconds)
-            and _positive_finite(candidate_seconds)
-        ):
-            speedup = float(baseline_seconds) / float(candidate_seconds) - 1.0
-        else:
+        if not _positive_finite(baseline_seconds) or not _positive_finite(candidate_seconds):
             row_blockers.append("missing_finite_timing")
+        ratio = None if row_blockers else float(baseline_seconds) / float(candidate_seconds) - 1.0
+        status = "blocked" if row_blockers else "diagnostic_only" if host_gaps else "eligible"
+        speedup = ratio if status == "eligible" else None
         rows.append(
             {
                 "case_id": case_id,
@@ -601,8 +618,15 @@ def compare_suites(
                 "candidate_seconds_per_step": candidate_seconds,
                 "speedup_fraction": speedup,
                 "speedup_percent": None if speedup is None else speedup * 100.0,
-                "eligible": not row_blockers,
-                "blockers": sorted(set(row_blockers)),
+                "diagnostic_speedup_fraction": ratio if status == "diagnostic_only" else None,
+                "status": status,
+                "eligible": status == "eligible",
+                "blockers": sorted({*row_blockers, *host_gaps}),
+                "host_conditions": host_conditions,
+                "measured_rebuild_counts": {
+                    "baseline": before.get("measured_rebuild_count_samples"),
+                    "candidate": after.get("measured_rebuild_count_samples"),
+                },
             }
         )
     rows.sort(key=lambda row: row["case_id"])
@@ -614,16 +638,22 @@ def compare_suites(
         five = by_id["dhfr-5dfr-pme"]
         jac = by_id["jac-94k-pme"]
         if not five["eligible"]:
-            blockers.append("dhfr-5dfr-pme:ineligible")
+            blockers.append(_ineligible_blocker(five))
         elif five["speedup_fraction"] < -maximum_5dfr_regression:
             blockers.append("dhfr-5dfr-pme:regression")
         if not jac["eligible"]:
-            blockers.append("jac-94k-pme:ineligible")
+            blockers.append(_ineligible_blocker(jac))
         elif jac["speedup_fraction"] < minimum_jac_speedup:
             blockers.append("jac-94k-pme:minimum_speedup_not_met")
+    if not blockers:
+        status = "passed"
+    elif all(blocker.endswith(":diagnostic_only") for blocker in blockers):
+        status = "diagnostic_only"
+    else:
+        status = "failed"
     return {
         "schema": COMPARISON_SCHEMA,
-        "status": "passed" if not blockers else "failed",
+        "status": status,
         "passed": not blockers,
         "baseline_commit": baseline.get("commit"),
         "candidate_commit": candidate.get("commit"),
@@ -632,6 +662,74 @@ def compare_suites(
         "blockers": blockers,
         "cases": rows,
     }
+
+
+def _ineligible_blocker(row: Mapping[str, Any]) -> str:
+    reason = "diagnostic_only" if row["status"] == "diagnostic_only" else "ineligible"
+    return f"{row['case_id']}:{reason}"
+
+
+def _observe_host(reader: Callable[[], Mapping[str, Any]]) -> dict[str, str | None]:
+    """Keep only the host conditions that make two timings comparable."""
+
+    host = reader()
+    return {
+        "chip": host.get("chip") or None,
+        "power_source": host.get("power_source") or None,
+        # The shared reader keeps the raw pmset value, which can also be 0 or 2.
+        "power_mode": _POWER_MODES.get(host.get("low_power_mode")),
+        "thermal_pressure": host.get("thermal_pressure") or None,
+    }
+
+
+def _host_condition(observations: Sequence[Mapping[str, Any]], name: str) -> tuple[str, str | None]:
+    """Return one condition's state across a run and the only value seen, if any."""
+
+    values = [observation.get(name) or None for observation in observations]
+    known = {value for value in values if value is not None}
+    if len(known) > 1:
+        return "changed", None
+    if not known:
+        return "absent", None
+    return ("partial" if None in values else "held"), known.pop()
+
+
+def _compare_hosts(
+    before: Mapping[str, Any], after: Mapping[str, Any], *, repeats: int | None
+) -> tuple[dict[str, dict[str, str | None]], list[str], list[str]]:
+    """Return both hosts' conditions, known conflicts and missing evidence."""
+
+    arms = {
+        "baseline": before.get("host_observations") or (),
+        "candidate": after.get("host_observations") or (),
+    }
+    conditions: dict[str, dict[str, str | None]] = {arm: {} for arm in arms}
+    # A finished run has one reading before the first repeat and one after each.
+    conflicts = [
+        f"host_observations_incomplete:{arm}"
+        for arm, observations in arms.items()
+        if observations and len(observations) - 1 != repeats
+    ]
+    gaps = []
+    for name in _HOST_CONDITIONS:
+        states = {}
+        for arm, observations in arms.items():
+            states[arm], conditions[arm][name] = _host_condition(observations, name)
+        conflicts.extend(
+            f"{name}_changed_between_repeats:{arm}"
+            for arm, state in states.items()
+            if state == "changed"
+        )
+        if len({values[name] for values in conditions.values()} - {None}) > 1:
+            conflicts.append(f"{name}_mismatch")
+        # Some macOS versions have no thermal reading, so neither run can supply it.
+        if name != "thermal_pressure" or set(states.values()) != {"absent"}:
+            gaps.extend(
+                f"{name}_not_recorded:{arm}"
+                for arm, state in states.items()
+                if state in {"absent", "partial"}
+            )
+    return conditions, conflicts, gaps
 
 
 def _run_case(
@@ -646,9 +744,11 @@ def _run_case(
     maximum_relative_spread: float,
     neighbor_backend: str,
     runner: Callable[..., dict[str, Any]],
+    host_reader: Callable[[], Mapping[str, Any]],
 ) -> dict[str, Any]:
     prepared_fingerprint = _prepared_fingerprint(prepared)
     samples = []
+    host_observations: list[dict[str, str | None]] = []
     attempted_outputs: list[str] = []
     blockers = []
     rehearsal_output = out_dir / "rehearsal.json"
@@ -669,6 +769,7 @@ def _run_case(
             f"actual=[{int(rehearsal['atom_count'])}]"
         )
     if rehearsal_passed and not blockers:
+        host_observations.append(_observe_host(host_reader))
         for repeat in range(1, repeats + 1):
             repeat_output = out_dir / f"repeat-{repeat:02d}.json"
             sample = runner(
@@ -680,7 +781,14 @@ def _run_case(
             )
             samples.append(sample)
             attempted_outputs.append(str(repeat_output))
-            unrecoverable = False
+            host_observations.append(_observe_host(host_reader))
+            host_changes = [
+                f"{name}_changed_between_repeats"
+                for name in _HOST_CONDITIONS
+                if _host_condition(host_observations, name)[0] == "changed"
+            ]
+            blockers.extend(host_changes)
+            unrecoverable = bool(host_changes)
             if not sample.get("passed", False):
                 sample_blockers = [str(item) for item in sample.get("blockers", ())]
                 blockers.extend(sample_blockers or ["repeat_failed"])
@@ -710,12 +818,13 @@ def _run_case(
         blockers.append(
             f"atom_count_mismatch:expected={case.expected_atom_count}:actual={sorted(atom_counts)}"
         )
-    timings = [
-        float(sample["timings"]["seconds_per_measured_step"])
+    timed_samples = [
+        sample
         for sample in samples
         if sample.get("passed")
         and _positive_finite(sample.get("timings", {}).get("seconds_per_measured_step"))
     ]
+    timings = [float(sample["timings"]["seconds_per_measured_step"]) for sample in timed_samples]
     throughputs = [
         float(sample["throughput"]["ns_per_day"])
         for sample in samples
@@ -753,6 +862,7 @@ def _run_case(
         "prepared_fingerprint": prepared_fingerprint,
         "hardware": hardware_values[0] if hardware_values else rehearsal.get("hardware"),
         "runtime": runtime_values[0] if runtime_values else rehearsal.get("runtime"),
+        "host_observations": host_observations,
         "status": "ok" if passed else "blocked_or_failed",
         "passed": passed,
         "blockers": sorted(set(blockers)),
@@ -763,6 +873,9 @@ def _run_case(
         "median_ns_per_day": statistics.median(throughputs) if throughputs else None,
         "relative_timing_spread": relative_spread,
         "seconds_per_step_samples": timings,
+        "measured_rebuild_count_samples": [
+            sample.get("neighbor", {}).get("measured_rebuild_count") for sample in timed_samples
+        ],
         "ns_per_day_samples": throughputs,
         "raw_outputs": attempted_outputs,
     }

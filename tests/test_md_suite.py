@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+from mlx_atomistic.benchmarks._host_provenance import collect_host_provenance
 from mlx_atomistic.benchmarks._paths import REFERENCE_INPUTS_ROOT
 from mlx_atomistic.benchmarks._reference_inputs import default_reference_input_path
 from mlx_atomistic.benchmarks.md_suite import (
@@ -16,6 +18,7 @@ from mlx_atomistic.benchmarks.md_suite import (
     case_inventory,
     compare_suites,
     load_case_registry,
+    main,
     profile_suite,
     resolve_cases,
     run_suite,
@@ -82,9 +85,15 @@ def test_md_suite_inventory_reports_prepared_artifact_availability(tmp_path: Pat
 
 def test_md_suite_runner_persists_medians_and_contracts(tmp_path: Path):
     calls = []
+    events = []
+
+    def fake_host():
+        events.append("host")
+        return _host()
 
     def fake_runner(**kwargs):
         calls.append(kwargs)
+        events.append(kwargs["out"].stem)
         prepared = str(kwargs["prepared"])
         atom_count = 23558 if "dhfr-npt-closure" in prepared else 94232
         repeat = len(calls)
@@ -95,7 +104,10 @@ def test_md_suite_runner_persists_medians_and_contracts(tmp_path: Path):
             "atom_count": atom_count,
             "hardware": {"machine": "arm64"},
             "runtime": {"mlx_version": "test", "default_device": "gpu"},
-            "neighbor": {"measured_rebuild_wall_seconds": 0.01},
+            "neighbor": {
+                "measured_rebuild_wall_seconds": 0.01,
+                "measured_rebuild_count": 20 + repeat,
+            },
             "timings": {"seconds_per_measured_step": seconds_per_step},
             "throughput": {"ns_per_day": 100.0 / seconds_per_step},
         }
@@ -108,6 +120,7 @@ def test_md_suite_runner_persists_medians_and_contracts(tmp_path: Path):
         warmup_steps=2,
         measured_steps=4,
         runner=fake_runner,
+        host_reader=fake_host,
     )
 
     assert payload["schema"] == SUITE_SCHEMA
@@ -126,6 +139,19 @@ def test_md_suite_runner_persists_medians_and_contracts(tmp_path: Path):
         75,
     ]
     assert {call["neighbor_backend"] for call in calls} == {"mlx_interaction32"}
+    # Host reads sit between runner calls, so no timed interval contains one.
+    assert events == 2 * [
+        "rehearsal",
+        "host",
+        "repeat-01",
+        "host",
+        "repeat-02",
+        "host",
+        "repeat-03",
+        "host",
+    ]
+    assert payload["cases"][0]["measured_rebuild_count_samples"] == [22, 23, 24]
+    assert payload["cases"][0]["host_observations"] == 4 * [_observation()]
     assert json.loads(out.read_text())["passed"] is True
 
 
@@ -152,6 +178,7 @@ def test_md_suite_runner_blocks_unstable_timing_samples(tmp_path: Path):
         warmup_steps=2,
         measured_steps=4,
         runner=fake_runner,
+        host_reader=_host,
     )
 
     assert payload["passed"] is False
@@ -269,6 +296,228 @@ def test_md_suite_comparison_requires_5dfr_non_regression_and_jac_improvement():
     assert "dhfr-5dfr-pme:regression" in failed["blockers"]
 
 
+@pytest.mark.parametrize(
+    ("name", "changed"),
+    [
+        ("chip", "Apple M4 Max"),
+        ("power_source", "Battery Power"),
+        ("power_mode", "low_power"),
+        ("thermal_pressure", "1"),
+    ],
+)
+def test_md_suite_comparison_blocks_different_host_conditions(name, changed):
+    baseline = _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="baseline")
+    candidate = _suite_payload(
+        five_seconds=1.0, jac_seconds=1.0, commit="candidate", **{name: changed}
+    )
+
+    comparison = compare_suites(baseline, candidate)
+
+    assert comparison["status"] == "failed"
+    assert comparison["blockers"] == ["dhfr-5dfr-pme:ineligible", "jac-94k-pme:ineligible"]
+    for row in comparison["cases"]:
+        assert row["status"] == "blocked"
+        assert row["blockers"] == [f"{name}_mismatch"]
+        assert row["speedup_fraction"] is None
+        assert row["diagnostic_speedup_fraction"] is None
+        assert row["host_conditions"]["candidate"][name] == changed
+
+
+def test_md_suite_comparison_keeps_legacy_reports_as_diagnostics():
+    baseline = _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="baseline")
+    candidate = _suite_payload(five_seconds=1.0, jac_seconds=1.0, commit="candidate")
+    for row in baseline["cases"]:
+        del row["host_observations"], row["measured_rebuild_count_samples"]
+
+    comparison = compare_suites(baseline, candidate)
+
+    assert comparison["passed"] is False
+    assert comparison["status"] == "diagnostic_only"
+    assert comparison["blockers"] == [
+        "dhfr-5dfr-pme:diagnostic_only",
+        "jac-94k-pme:diagnostic_only",
+    ]
+    jac = comparison["cases"][1]
+    assert jac["eligible"] is False
+    assert jac["speedup_fraction"] is None
+    assert jac["diagnostic_speedup_fraction"] == pytest.approx(1.0)
+    assert jac["blockers"] == [
+        "chip_not_recorded:baseline",
+        "power_mode_not_recorded:baseline",
+        "power_source_not_recorded:baseline",
+        "thermal_pressure_not_recorded:baseline",
+    ]
+    assert jac["measured_rebuild_counts"] == {"baseline": None, "candidate": [20, 21, 22]}
+
+
+def test_md_suite_comparison_never_lets_a_gap_hide_a_failure():
+    baseline = _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="baseline")
+    candidate = _suite_payload(five_seconds=1.1, jac_seconds=1.0, commit="candidate")
+    five, jac = candidate["cases"]
+
+    # One unknown value leaves the evidence incomplete.
+    jac["host_observations"][1] = _observation(power_mode=None)
+    comparison = compare_suites(baseline, candidate)
+    assert comparison["status"] == "failed"
+    assert comparison["blockers"] == ["dhfr-5dfr-pme:regression", "jac-94k-pme:diagnostic_only"]
+    assert comparison["cases"][1]["blockers"] == ["power_mode_not_recorded:candidate"]
+
+    # The values that remain still disagree with the baseline.
+    low_power = _observation(power_mode="low_power")
+    jac["host_observations"] = [*3 * [low_power], _observation(power_mode="")]
+    row = compare_suites(baseline, candidate)["cases"][1]
+    assert row["status"] == "blocked"
+    assert "power_mode_mismatch" in row["blockers"]
+
+    # A changed condition blocks the row even in a report marked as passed.
+    jac["host_observations"] = [*3 * [_observation()], low_power]
+    row = compare_suites(baseline, candidate)["cases"][1]
+    assert row["status"] == "blocked"
+    assert row["blockers"] == ["power_mode_changed_between_repeats:candidate"]
+    assert five["passed"] is jac["passed"] is True
+
+
+@pytest.mark.parametrize("arm", ["baseline", "candidate"])
+@pytest.mark.parametrize("count", [1, 3, 5])
+def test_md_suite_comparison_blocks_an_incomplete_observation_series(arm, count):
+    pair = {
+        "baseline": _suite_payload(five_seconds=1.0, jac_seconds=2.0, commit="baseline"),
+        "candidate": _suite_payload(five_seconds=1.0, jac_seconds=1.0, commit="candidate"),
+    }
+    five, jac = pair[arm]["cases"]
+    # Every value that is left matches, so only the length shows the loss.
+    jac["host_observations"] = count * [_observation()]
+
+    comparison = compare_suites(**pair)
+
+    assert comparison["status"] == "failed"
+    assert comparison["blockers"] == ["jac-94k-pme:ineligible"]
+    row = comparison["cases"][1]
+    assert row["status"] == "blocked"
+    assert row["blockers"] == [f"host_observations_incomplete:{arm}"]
+    assert row["speedup_fraction"] is row["diagnostic_speedup_fraction"] is None
+
+    # An empty series is missing evidence, and a conflict still shows beside a short one.
+    jac["host_observations"] = []
+    assert compare_suites(**pair)["cases"][1]["status"] == "diagnostic_only"
+    jac["host_observations"] = [_observation(chip="Apple M4 Max", power_mode=None)]
+    assert compare_suites(**pair)["cases"][1]["blockers"] == [
+        "chip_mismatch",
+        f"host_observations_incomplete:{arm}",
+        f"power_mode_not_recorded:{arm}",
+    ]
+    assert five["host_observations"] == 4 * [_observation()]
+
+
+def test_md_suite_comparison_accepts_hosts_without_a_thermal_reading():
+    pair = [
+        _suite_payload(five_seconds=1.0, jac_seconds=seconds, commit=commit, thermal_pressure=None)
+        for seconds, commit in ((2.0, "baseline"), (1.8, "candidate"))
+    ]
+    pair[1]["cases"][1]["measured_rebuild_count_samples"] = [30, 31, 32]
+
+    comparison = compare_suites(*pair)
+
+    assert comparison["passed"] is True
+    jac = comparison["cases"][1]
+    assert jac["host_conditions"]["baseline"] == _observation(thermal_pressure=None)
+    # Different rebuild counts explain a timing. They do not block it.
+    assert jac["measured_rebuild_counts"] == {
+        "baseline": [20, 21, 22],
+        "candidate": [30, 31, 32],
+    }
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        ("powermode 0", "automatic"),
+        ("lowpowermode 1", "low_power"),
+        ("powermode 2", "high_power"),
+        ("powermode 7", None),
+        ("lowpowermode 0\n powermode 1", None),
+        ("sleep 1", None),
+    ],
+)
+def test_md_suite_records_the_active_power_profile(tmp_path: Path, setting, expected):
+    def commands(command):
+        outputs = {
+            ("system_profiler", "SPHardwareDataType"): (
+                "    Chip: Apple M5 Max\n    Serial Number (system): PRIVATE\n"
+            ),
+            ("pmset", "-g", "batt"): "Now drawing from 'Battery Power'\n",
+            ("pmset", "-g", "custom"): f"Battery Power:\n {setting}\nAC Power:\n powermode 0\n",
+        }
+        if command not in outputs:
+            return {"status": "blocked", "error": "unavailable"}
+        return {"status": "ok", "stdout": outputs[command]}
+
+    out = tmp_path / "battery.json"
+    payload = run_suite(
+        repo_root=Path.cwd(),
+        out=out,
+        case_ids=("dhfr-5dfr-pme",),
+        runner=_steady_runner,
+        host_reader=partial(collect_host_provenance, commands),
+    )
+
+    assert payload["passed"] is True
+    assert payload["cases"][0]["host_observations"] == 4 * [
+        _observation(power_source="Battery Power", power_mode=expected, thermal_pressure=None)
+    ]
+    assert "PRIVATE" not in out.read_text()
+
+
+def test_md_suite_run_stops_when_the_active_power_mode_changes(tmp_path: Path):
+    unplugged = _observation(power_source="Battery Power", power_mode="low_power")
+    readings = iter(
+        (_host(), _host(), {**_host(), "power_source": "Battery Power", "low_power_mode": 1})
+    )
+
+    payload = run_suite(
+        repo_root=Path.cwd(),
+        out=tmp_path / "unplugged.json",
+        case_ids=("dhfr-5dfr-pme",),
+        runner=_steady_runner,
+        host_reader=lambda: next(readings),
+    )
+
+    row = payload["cases"][0]
+    assert payload["passed"] is False
+    assert row["sample_count"] == 2
+    assert row["blockers"] == [
+        "power_mode_changed_between_repeats",
+        "power_source_changed_between_repeats",
+    ]
+    assert row["host_observations"] == [_observation(), _observation(), unplugged]
+
+
+@pytest.mark.parametrize(
+    ("host", "exit_code", "status"),
+    [("known", 0, "passed"), ("unknown", 2, "diagnostic_only")],
+)
+def test_md_suite_run_reports_feed_the_compare_command(
+    tmp_path: Path, capsys, host, exit_code, status
+):
+    paths = [tmp_path / "baseline.json", tmp_path / "candidate.json"]
+    for path, seconds in zip(paths, (0.2, 0.1), strict=True):
+        payload = run_suite(
+            repo_root=Path.cwd(),
+            out=path,
+            runner=partial(_steady_runner, seconds=seconds),
+            host_reader=_host if host == "known" else dict,
+        )
+        assert payload["passed"] is True
+
+    code = main(["compare", "--baseline", str(paths[0]), "--candidate", str(paths[1])])
+
+    comparison = json.loads(capsys.readouterr().out)
+    assert code == exit_code
+    assert comparison["status"] == status
+    field = "speedup_fraction" if host == "known" else "diagnostic_speedup_fraction"
+    assert [row[field] for row in comparison["cases"]] == pytest.approx([1.0, 1.0])
+
+
 def test_tip3p_water_builder_is_deterministic_neutral_and_production_admissible(
     tmp_path: Path,
 ):
@@ -308,7 +557,47 @@ def test_apoa1_preparation_contract_uses_official_openmm_fixture():
     assert "POP" in spec.lipid_residue_names
 
 
-def _suite_payload(*, five_seconds: float, jac_seconds: float, commit: str) -> dict:
+def _host() -> dict:
+    """Return shared reader output, including one field the suite must ignore."""
+
+    return {
+        "chip": "Apple M5 Max",
+        "power_source": "AC Power",
+        "low_power_mode": 0,
+        "thermal_pressure": "0",
+        "model_identifier": "ignored",
+    }
+
+
+def _observation(**changes: str | None) -> dict:
+    return {
+        "chip": "Apple M5 Max",
+        "power_source": "AC Power",
+        "power_mode": "automatic",
+        "thermal_pressure": "0",
+        **changes,
+    }
+
+
+def _steady_runner(*, seconds: float = 0.1, **kwargs) -> dict:
+    return {
+        "passed": True,
+        "blockers": [],
+        "atom_count": 23558 if "dhfr-npt-closure" in str(kwargs["prepared"]) else 94232,
+        "hardware": {"machine": "arm64"},
+        "runtime": {"mlx_version": "test", "default_device": "gpu"},
+        "timings": {"seconds_per_measured_step": seconds},
+        "throughput": {"ns_per_day": 1.0 / seconds},
+    }
+
+
+def _suite_payload(
+    *, five_seconds: float, jac_seconds: float, commit: str, **host_changes: str | None
+) -> dict:
+    observed = {
+        "host_observations": [_observation(**host_changes) for _ in range(4)],
+        "measured_rebuild_count_samples": [20, 21, 22],
+    }
     return {
         "schema": SUITE_SCHEMA,
         "commit": commit,
@@ -327,6 +616,7 @@ def _suite_payload(*, five_seconds: float, jac_seconds: float, commit: str) -> d
                 "hardware": {"machine": "arm64"},
                 "runtime": {"mlx_version": "test", "default_device": "gpu"},
                 "median_seconds_per_step": five_seconds,
+                **json.loads(json.dumps(observed)),
             },
             {
                 "case_id": "jac-94k-pme",
@@ -336,6 +626,7 @@ def _suite_payload(*, five_seconds: float, jac_seconds: float, commit: str) -> d
                 "hardware": {"machine": "arm64"},
                 "runtime": {"mlx_version": "test", "default_device": "gpu"},
                 "median_seconds_per_step": jac_seconds,
+                **json.loads(json.dumps(observed)),
             },
         ],
     }

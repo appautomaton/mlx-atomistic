@@ -40,6 +40,35 @@ fingerprints prepared artifact contents and requires matching hardware and MLX
 runtime metadata, so differently prepared systems cannot produce an eligible
 speedup ratio under the same case name.
 
+### Host conditions
+
+The suite reads the chip, power source, active power mode and thermal pressure
+before the first recorded repeat and after each one. The reads use read-only
+system commands and never run inside a repeat. If a condition changes between
+two reads, the case stops and fails. A change that reverses before the next read
+goes unseen.
+
+`compare` gives each case one of three statuses:
+
+| Status | Meaning | Ratio |
+| --- | --- | --- |
+| `eligible` | Both runs recorded the same conditions. The case counts toward the gate. | `speedup_fraction` |
+| `diagnostic_only` | A condition was not recorded in at least one run. The gate does not pass. | `diagnostic_speedup_fraction` |
+| `blocked` | The runs conflict, a run failed or its set of readings is incomplete. The blockers name the reason. | None |
+
+Reports written before the suite recorded host conditions stay readable as
+`diagnostic_only`. To get an eligible pair against an older commit, measure that
+commit again with the current suite code.
+
+Some macOS versions do not provide the thermal reading this suite uses. A pair
+can still be eligible when neither run has one. The value is then null under
+`host_conditions`. The timing spread limit still catches drift within a run, but
+nothing compares the thermal state between runs. The chip name does not separate
+GPU core counts within one chip family.
+
+`measured_rebuild_counts` lists the neighbor rebuilds in each recorded repeat.
+Use it to interpret a timing difference. Counts may differ between valid runs.
+
 ## Commands
 
 List registered cases and local artifact availability:
@@ -142,6 +171,8 @@ are host-activity upper bounds rather than additive stage timings or predicted
 C++ speedups.
 
 Keep power mode, thermal state, neighbor backend, and reporting cadence fixed.
+Connecting or removing the charger can change the active power mode, because
+macOS stores one setting for each power source.
 Low Power Mode is valid for a local relative comparison when it remains
 unchanged for both runs. Its absolute throughput must not be compared with a
 normal-power result.
