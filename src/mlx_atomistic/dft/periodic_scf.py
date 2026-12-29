@@ -183,6 +183,7 @@ def run_periodic_scf(
     pause = None
     captured = None
     fingerprint: str | None = None
+    identity_error = ""
 
     def calculation_fingerprint() -> str:
         from mlx_atomistic.dft._periodic_artifact_contracts import (
@@ -202,11 +203,13 @@ def run_periodic_scf(
         return _calculation_fingerprint(calculation)
 
     def handoff(state: _PeriodicSCFContinuationState) -> PeriodicSCFContinuation:
-        current = calculation_fingerprint()
-        if fingerprint is not None and current != fingerprint:
-            msg = "periodic SCF calculation identity changed before the pause boundary"
+        if fingerprint is None:
+            msg = f"periodic SCF calculation has no resumable identity ({identity_error})"
             raise ValueError(msg)
-        return PeriodicSCFContinuation._capture(state, current)
+        if calculation_fingerprint() != fingerprint:
+            msg = "periodic SCF calculation identity changed during the run"
+            raise ValueError(msg)
+        return PeriodicSCFContinuation._capture(state, fingerprint)
 
     if pause_after_iteration is not None or continue_from is not None:
         config = PeriodicSCFConfig() if config is None else config
@@ -248,6 +251,13 @@ def run_periodic_scf(
 
         if pause_after_iteration is not None:
             pause = _PeriodicSCFPause(pause_after_iteration, continuation_max_array_bytes, capture)
+    else:
+        # Bind the inputs before a callback can change them. The solver accepts
+        # some inputs that have no identity and reports its own errors.
+        try:
+            fingerprint = calculation_fingerprint()
+        except Exception as error:
+            identity_error = f"{type(error).__name__}: {error}"
 
     result = _run_periodic_scf_controlled(
         system,

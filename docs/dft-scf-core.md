@@ -100,7 +100,9 @@ Nothing is written to disk, and the state ends with the process.
 
 `continuation` is `None` for a custom functional, for the fixed plane-wave
 bases inside variable-cell work and for `run_periodic_scf_checkpointed(...)`.
-It is also `None` if the handle would exceed `continuation_max_array_bytes`.
+It is also `None` if the handle would exceed `continuation_max_array_bytes`, if
+an input changed during the run, or if an input has no stable identity, such as
+a NumPy scalar in a GTH parameter. The error message gives the reason.
 Relaxation, phonon and MD drivers pass the error on, and the last accepted
 step of a relaxation survives only in its own checkpoint. A check can happen
 only between complete SCF iterations over every k-point and spin channel, so

@@ -2463,17 +2463,9 @@ class _PeriodicSCFController:
                 continuation = self.handoff(
                     self._capture_boundary(iteration, max_array_bytes=limit, copy=False)
                 )
-            except (MemoryError, ValueError) as error:
+            except Exception as error:
+                # A state that cannot be saved must not hide the refusal.
                 message = f"{message} No continuation is available: {error}"
-        observer = self.setup.observer
-        if observer is not None:
-            observer.emit(
-                "failure",
-                stage="host_pressure",
-                scf_iteration=iteration,
-                failure_message=message,
-                resume_eligible=continuation is not None,
-            )
         failure = PeriodicSCFAdmissionError(message)
         failure.completed_iteration = iteration
         failure.continuation = continuation
@@ -2800,5 +2792,25 @@ def _run_periodic_scf_controlled(
                 handoff=handoff,
             )
     except PeriodicSCFAdmissionError as error:
-        # Drop the solver frames so that a saved error keeps only its handle.
+        # Drop the solver frames first. Then neither a saved error nor an
+        # observer that raises can keep the solver arrays alive.
+        error.__traceback__ = None
+        _report_pressure_stop(observer, error)
         raise error.with_traceback(None) from None
+
+
+def _report_pressure_stop(
+    observer: RuntimeObserver | None, failure: PeriodicSCFAdmissionError
+) -> None:
+    if observer is None:
+        return
+    try:
+        observer.emit(
+            "failure",
+            stage="host_pressure",
+            scf_iteration=failure.completed_iteration,
+            failure_message=str(failure),
+            resume_eligible=failure.continuation is not None,
+        )
+    except Exception as error:
+        failure.add_note(f"The runtime observer raised {type(error).__name__}: {error}")

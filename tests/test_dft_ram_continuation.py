@@ -4,6 +4,7 @@ import builtins
 import os
 import pickle
 import weakref
+from copy import deepcopy
 from dataclasses import replace
 from itertools import count
 from pathlib import Path
@@ -512,6 +513,91 @@ def test_pressure_refusal_reports_routes_that_cannot_continue(monkeypatch):
             **problem, checkpoint_iteration=3, checkpoint_callback=_unexpected
         )
     assert caught.value.continuation is None
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+@pytest.mark.parametrize("changed", [False, True])
+def test_pressure_handle_is_bound_to_the_inputs_at_entry(nlcc_ram_case, monkeypatch, changed):
+    source = nlcc_ram_case["mixed_sys"]
+    pseudos = deepcopy(source.pseudopotentials)
+    system = PeriodicDFTSystem(
+        source.grid.cell,
+        source.grid.shape,
+        source.positions,
+        electron_count=source.electron_count,
+        pseudopotentials=pseudos,
+    )
+    problem = nlcc_ram_case["call_kwargs"] | {"system": system}
+
+    def callback(event):
+        # The solver has built its potentials by now and would not notice.
+        if changed and event["event"] == "setup" and event["status"] == "completed":
+            pseudos[0].local_grid.values[...] *= 1.001
+
+    with monkeypatch.context() as patch:
+        _refuse_pressure(patch, after=1)
+        with pytest.raises(PeriodicSCFAdmissionError, match="elevated pressure") as caught:
+            run_periodic_scf(**problem, observer=RuntimeObserver(callback=callback))
+    if changed:
+        assert caught.value.continuation is None
+        assert "identity changed during the run" in str(caught.value)
+    else:
+        resumed = run_periodic_scf(**problem, continue_from=caught.value.continuation)
+        assert resumed.converged
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_inputs_without_an_identity_still_run_and_report_pressure(monkeypatch):
+    problem = _problem()
+    source = problem["system"]
+    pseudo = replace(source.pseudopotentials[0], gth_rloc=np.float32(0.25))
+    # JSON rejects the NumPy scalar. The solver treats it as the same number.
+    scalar = problem | {
+        "system": PeriodicDFTSystem(
+            source.grid.cell, source.grid.shape, source.positions, pseudo
+        )
+    }
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        artifact_contracts._calculation_fingerprint(periodic_scf_calculation_contract(**scalar))
+    expected = run_periodic_scf(**problem)
+    result = run_periodic_scf(**scalar)
+    assert result.total_energy == expected.total_energy
+    np.testing.assert_array_equal(result.density, expected.density)
+
+    _refuse_pressure(monkeypatch, after=1)
+    with pytest.raises(
+        PeriodicSCFAdmissionError, match="elevated pressure.*no resumable identity.*TypeError"
+    ) as caught:
+        run_periodic_scf(**scalar)
+    assert caught.value.completed_iteration == 1 and caught.value.continuation is None
+
+
+@pytest.mark.usefixtures("forbid_persistence")
+def test_failing_observer_cannot_hide_pressure_or_keep_the_solver(monkeypatch):
+    problem = _problem()
+    controllers, alive = [], []
+    broken = ValueError("display went away")
+    start = scf_engine._PeriodicSCFController.run
+
+    def run(controller):
+        controllers.append(weakref.ref(controller))
+        return start(controller)
+
+    def callback(event):
+        if event["event"] == "failure":
+            alive.extend(controller() for controller in controllers)
+            raise broken
+
+    _refuse_pressure(monkeypatch, after=1)
+    monkeypatch.setattr(scf_engine._PeriodicSCFController, "run", run)
+    with pytest.raises(PeriodicSCFAdmissionError, match="elevated pressure") as caught:
+        run_periodic_scf(**problem, observer=RuntimeObserver(callback=callback))
+    assert caught.value.continuation.completed_iteration == 1
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert caught.value.__notes__ == ["The runtime observer raised ValueError: display went away"]
+    # Both exceptions are still held here. Neither may reach the solver frames.
+    assert broken.__traceback__ is not None
+    assert len(controllers) == 1 and alive == [None] and controllers[0]() is None
 
 
 def _boundary_density(first: float, second: float) -> mx.array:

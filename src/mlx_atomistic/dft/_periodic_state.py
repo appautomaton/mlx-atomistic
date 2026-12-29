@@ -98,7 +98,8 @@ class PeriodicSCFAdmissionError(MemoryError):
         completed_iteration: Last accepted iteration. The next one never started.
         continuation: Handle for ``run_periodic_scf(continue_from=...)`` with
             the same inputs, or ``None`` if this calculation cannot resume in
-            memory. Custom functionals and transported plane-wave bases cannot.
+            memory. Custom functionals, transported plane-wave bases and
+            inputs that changed during the run cannot.
     """
 
     completed_iteration: int = 0
