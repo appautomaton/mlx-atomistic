@@ -695,7 +695,13 @@ def _require_unrepartitioned_active_masses(
         raise SoluteStripError("active region hydrogen masses were repartitioned")
 
 
-def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
+def _covalent_edges(
+    prepared: PreparedSystem,
+    *,
+    strict_xh: bool = False,
+    symbols: Sequence[str] | None = None,
+    to_angstrom: float | None = None,
+) -> np.ndarray:
     """Recover bond connectivity separately from the force and constraint rows.
 
     Some imports put Urey-Bradley springs in the bond force and store X-H
@@ -705,10 +711,12 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
     """
     from mlx_atomistic.prep.builder._chemistry import COVALENT_RADII
 
-    symbols = prepared.symbols.tolist()
-    units = prepared.metadata.units
-    length_unit = units.get("coordinates") or units.get("length") or "angstrom"
-    to_angstrom = 10.0 if length_unit in {"nanometer", "nm"} else 1.0
+    if symbols is None:
+        symbols = prepared.symbols.tolist()
+    if to_angstrom is None:
+        units = prepared.metadata.units
+        length_unit = units.get("coordinates") or units.get("length") or "angstrom"
+        to_angstrom = 10.0 if length_unit in {"nanometer", "nm"} else 1.0
 
     def pair(i: int, j: int) -> tuple[int, int]:
         return (i, j) if i < j else (j, i)
@@ -720,6 +728,22 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
             return None
         return r1 + r2 + 0.3
 
+    def valid_hydrogen_row(i: int, j: int, length: float) -> bool:
+        # Some importers store a 1-3 spring without its corresponding
+        # angle. For H-bond roles check every X-H equilibrium length.
+        if i == j:
+            raise ValueError("covalent rows cannot contain a self-edge")
+        if "H" not in (symbols[i], symbols[j]):
+            return True
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("hydrogen equilibrium lengths must be finite and positive")
+        if symbols[i] == symbols[j]:
+            return False
+        limit = bond_length_limit(i, j)
+        if limit is None:
+            raise ValueError(f"unknown element chemistry in X-H pair {(i, j)}")
+        return float(length) * to_angstrom <= limit
+
     legs = set()
     ends = set()
     for i, j, k in prepared.angles.tolist():
@@ -728,6 +752,8 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
     only_ends = ends - legs
     edges: dict[tuple[int, int], None] = {}
     for (i, j), length in zip(prepared.bonds.tolist(), prepared.bond_length, strict=True):
+        if strict_xh and not valid_hydrogen_row(i, j, length):
+            continue
         edge = pair(i, j)
         if edge in only_ends:
             limit = bond_length_limit(i, j)
@@ -738,6 +764,8 @@ def _covalent_edges(prepared: PreparedSystem) -> np.ndarray:
     for (i, j), length in zip(
         prepared.constraints.tolist(), prepared.constraint_distance, strict=True
     ):
+        if strict_xh and not valid_hydrogen_row(i, j, length):
+            continue
         edge = pair(i, j)
         if edge in edges or edge in only_ends:
             continue

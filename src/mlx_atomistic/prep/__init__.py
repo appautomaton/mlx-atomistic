@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         write_gpcrmd_targets,
     )
     from mlx_atomistic.prep.gromacs import import_gromacs_top_gro
+    from mlx_atomistic.prep.hbond_selection import HBondSelection, hbond_selection_from_prepared
     from mlx_atomistic.prep.hmr import (
         DEFAULT_HMR_TARGET_HYDROGEN_MASS,
         apply_hydrogen_mass_repartitioning,
@@ -200,6 +201,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "GPCRmdTarget": ("mlx_atomistic.prep.gpcrmd", "GPCRmdTarget"),
     "GPCRmdTargetError": ("mlx_atomistic.prep.gpcrmd", "GPCRmdTargetError"),
+    "HBondSelection": ("mlx_atomistic.prep.hbond_selection", "HBondSelection"),
     "LINK_HYDROGEN_BOND_LENGTHS_ANGSTROM": (
         "mlx_atomistic.prep.paired_variants",
         "LINK_HYDROGEN_BOND_LENGTHS_ANGSTROM",
@@ -322,6 +324,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "gpcrmd_mlx_compatibility_report",
     ),
     "gpcrmd_selection_reports": ("mlx_atomistic.prep.gpcrmd", "gpcrmd_selection_reports"),
+    "hbond_selection_from_prepared": (
+        "mlx_atomistic.prep.hbond_selection",
+        "hbond_selection_from_prepared",
+    ),
     "import_amber_prmtop": ("mlx_atomistic.prep.topology_import", "import_amber_prmtop"),
     "import_charmm_psf": ("mlx_atomistic.prep.topology_import", "import_charmm_psf"),
     "import_gromacs_top_gro": ("mlx_atomistic.prep.gromacs", "import_gromacs_top_gro"),
@@ -440,6 +446,7 @@ __all__ = [
     "GPCRmdPreparedImportAttempt",
     "GPCRmdTarget",
     "GPCRmdTargetError",
+    "HBondSelection",
     "LINK_HYDROGEN_BOND_LENGTHS_ANGSTROM",
     "MVENUS_7PNN_CHAIN_A_MAP",
     "MissingAtomsReport",
@@ -493,6 +500,7 @@ __all__ = [
     "extract_nested_qm_regions",
     "gpcrmd_mlx_compatibility_report",
     "gpcrmd_selection_reports",
+    "hbond_selection_from_prepared",
     "import_amber_prmtop",
     "import_charmm_psf",
     "import_gromacs_top_gro",

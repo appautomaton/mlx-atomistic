@@ -355,6 +355,79 @@ On `MemoryError`, inspect `sim.step` and `sim.memory_usage()` before continuing
 from the last committed step. The sampled peak excludes temporary allocations
 between checks, other host allocations and OS swap.
 
+### Follow hydrogen-bond paths without retaining frames
+
+Bind candidate sites once for an intact, fixed-topology `PreparedSystem`.
+Use the same atom order in the simulation. This example assumes the
+system contains the specified oxygen. Choose a label from your own input.
+
+```python
+from mlx_atomistic import OnlineHBondPaths
+from mlx_atomistic.prep import hbond_selection_from_prepared
+
+sites = hbond_selection_from_prepared(prepared)
+target = sites.atom(chain="A", residue_id=66, atom_name="OH")
+query = sites.query(target=target, max_edges=3, distance_cutoff=3.3, angle_cutoff_deg=150)
+snapshot = sim.inspect()
+paths = query.evaluate(snapshot.state.positions, cell=snapshot.cell)
+for start, end in zip(paths.offsets[:-1], paths.offsets[1:], strict=True):
+    print(paths.triplets[start:end])
+
+online = OnlineHBondPaths(query, stride_steps=100)
+sim.run(1000, sample_interval=100, reporters=[online])
+summary = online.summary()
+print(summary.resolved, summary.unresolved, summary.path.fraction, summary.path.bounds)
+```
+
+The prepared selector combines bonds and distance constraints. By default
+it selects N–H and O–H donors and oxygen acceptor candidates, excluding
+flagged ions. Supply `donor_elements=("O",)` for oxygen donors only.
+Review protonation and add or exclude acceptors explicitly with
+`extra_acceptors` and `excluded_acceptors`. Use `HBondPathQuery` with
+explicit index arrays for other role assignments. Rebind if the topology
+changes. Automatic selection requires explicit hydrogens and a supported
+real-atom layout.
+
+- **Direction.** A path joins the acceptor of one bond to the identical
+  donor atom on the next. Supply `sources=[start_atom]` to fix its start.
+  Set `min_edges=max_edges` for an exact length. Every bond must be present
+  in one frame. Different H atoms give separate paths. An internal water
+  flag can also mark paths through both water and protein atoms.
+- **Water bridges.** Set `kind="water_bridge"` and supply both endpoints.
+  Each internal atom must be a water oxygen. Either direction of a bond
+  is allowed, including one water accepting from two donors. Two donations
+  from the same water require distinct H atoms. A bridge of order two has
+  two waters and three edges. Rows always store donor, H, acceptor in
+  that order even on a reverse traversal.
+- **Geometry.** Defaults are D–A distance at most 3.5 Å and angle D–H–A
+  at least 120° at H. With `distance_mode="hydrogen_acceptor"`, specify
+  a suitable H–A cutoff. The angle uses the same periodic image as the
+  distance. A path can cross the box and reach another image of the same
+  molecule. Fixed-topology geometry alone cannot establish proton transfer.
+- **Cost.** Each sample is staged on the CPU once, including from Metal.
+  The search evaluates float64 distances in bounded blocks, starting at
+  the target. The default limits are 2 million candidates, 4,096 distinct
+  active edges, 100,000 traversal expansions, 256 paths and 64 MiB of
+  workspace. Check `candidate_count` and `edge_count` on a typical frame.
+  Shorter searches can reduce work substantially in bulk water.
+
+A single-frame search raises `HBondSearchLimitError` on a search cap.
+Online analysis records that sample as unresolved, reports the cap in
+`limit_counts` and ends the current run. Each resolved frame contributes
+at most one hit. Occupancy is hits divided by resolved frames. The bounds
+count every unresolved frame as a miss or a hit. A zero denominator gives
+`None`. Runs count consecutive samples. They break at gaps.
+
+For stored frames, call `online.observe_frame(positions, step=step, cell=cell)`
+in increasing step order on the same grid. For MD, pass the object directly,
+without a wrapper, so the runtime can check memory and stride before stepping.
+The adapter ignores off-grid final frames. Use `Simulation.run` for consecutive
+segments. Direct `simulate_nve`, `simulate_nvt` and `simulate_npt` each emit an
+initial sample. Use a fresh series for a new trajectory or call `clear()`
+after rewinding. The staged `run_mlx` and `run_minimize_then_nvt` runners
+cannot reserve this scratch and reject the reporter before starting.
+Use `simulation_from_prepared` for live analysis of a prepared system.
+
 ### View retained frames without a topology file
 
 With the optional `viz` libraries available, pass a `PreparedSystem` directly
