@@ -1177,6 +1177,105 @@ def test_mlx_fp32_dispatch_structure_chunking_and_cache_restoration_on_cpu(
     assert cache_history[-1] == 128 << 20
 
 
+@contextlib.contextmanager
+def _fp32_route_on_cpu(monkeypatch):
+    """Run the float32 route of the spectrum on the MLX CPU device."""
+
+    def gemm(lhs: mx.array, rhs: mx.array) -> mx.array:
+        assert lhs.dtype == mx.float32 and rhs.dtype == mx.float32
+        return mx.array(np.asarray(lhs) @ np.asarray(rhs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: True)
+        patch.setattr(mx, "stream", lambda target: contextlib.nullcontext())
+        patch.setattr(ensemble_mod, "bounded_qc_allocator", contextlib.nullcontext)
+        patch.setattr(ensemble_mod, "bounded_qc_cache", contextlib.nullcontext)
+        patch.setattr(ensemble_mod, "_gpu_gemm_fp32_nn", gemm)
+        yield
+
+
+def _line_spectrum(centers, offsets, fwhm, lineshape, backend, **options) -> np.ndarray:
+    """Evaluate lines at ``centers`` on grid points at ``offsets`` widths from each one."""
+
+    centers = np.asarray(centers, dtype=np.float64)
+    grid = (centers[:, None] + fwhm * np.asarray(offsets, dtype=np.float64)).ravel()
+    frame = EnsembleFrameExcitation("f", "r", centers, np.linspace(0.5, 1.0, centers.size))
+    result = evaluate_batched_ensemble_spectrum(
+        [frame], EV_NM_PRODUCT / grid, fwhm_ev=fwhm, lineshape=lineshape, backend=backend, **options
+    )
+    assert result.backend_used == backend
+    return result.cross_section_cm2
+
+
+def _check_line_accuracy(lineshape: str) -> None:
+    """Compare both routes for lines from far below the float32 spacing to broad ones."""
+
+    # At one width from the center a Gaussian falls to 1/16 and a Lorentzian to 1/5.
+    peak, side = _line_spectrum([8.0], [0.0, 1.0], 4e-7, lineshape, "mlx_fp32")
+    assert np.float32(8.0) == np.float32(8.0 + 4e-7)
+    assert side / peak == pytest.approx(0.0625 if lineshape == "gaussian" else 0.2, rel=1e-5)
+
+    offsets = np.linspace(-6.0, 6.0, 401)
+    for centers, fwhm in (
+        ([2.3456789012], 0.25),
+        ([2.3456789012], 1e-3),
+        ([2.3456789012], 4e-7),
+        ([2.3456789012], 5e-9),
+        # Lines closer than one float32 spacing, and lines that share no scale.
+        ([2.4, 2.4 + 1e-7, 2.4 + 3e-7], 1e-7),
+        ([0.0312345678, 2.3456789012, 8.0000004, 512.3456789012], 2e-6),
+        ([0.5123456789, 2.3456789012, 8.0000004, 512.3456789012], 0.05),
+    ):
+        cpu = _line_spectrum(centers, offsets, fwhm, lineshape, "cpu")
+        fp32 = _line_spectrum(centers, offsets, fwhm, lineshape, "mlx_fp32", max_chunk_bytes=65536)
+        peak = float(np.max(cpu))
+        limit = 1.43 * 2.0**-46 * max(centers) / fwhm + 5e-7
+        assert np.max(np.abs(fp32 - cpu)) <= limit * peak
+        assert limit <= 1.05e-5
+
+
+@pytest.mark.parametrize("lineshape", ["gaussian", "lorentzian"])
+def test_fp32_spectrum_resolves_lines_below_the_float32_spacing(monkeypatch, lineshape) -> None:
+    with _fp32_route_on_cpu(monkeypatch):
+        _check_line_accuracy(lineshape)
+
+
+def test_fp32_spectrum_refuses_unresolvable_widths_without_switching(monkeypatch) -> None:
+    narrowest = 1.43 * 2.0**-46 * 8.0 / 1e-5
+    offsets = [-1.0, 0.0]
+    with _fp32_route_on_cpu(monkeypatch):
+        _line_spectrum([8.0], offsets, 1.001 * narrowest, "gaussian", "mlx_fp32")
+        arrays = []
+        monkeypatch.setattr(mx, "array", lambda *args, **kwargs: arrays.append(args))
+        for lineshape in ("gaussian", "lorentzian"):
+            with pytest.raises(ValueError, match=r"cannot resolve fwhm_ev=.*backend='cpu'"):
+                _line_spectrum([8.0], offsets, 0.999 * narrowest, lineshape, "mlx_fp32")
+        # A distant line or grid point at high energy also counts.
+        with pytest.raises(ValueError, match="up to 800"):
+            _line_spectrum([8.0, 800.0], offsets, 10.0 * narrowest, "gaussian", "mlx_fp32")
+        assert arrays == []
+    side, peak = _line_spectrum([8.0], offsets, 0.999 * narrowest, "gaussian", "cpu")
+    assert side / peak == pytest.approx(0.0625, rel=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("lineshape", ["gaussian", "lorentzian"])
+def test_metal_spectrum_resolves_lines_below_the_float32_spacing(monkeypatch, lineshape) -> None:
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+    streams = []
+    stream = mx.stream
+    monkeypatch.setattr(mx, "stream", lambda target: streams.append(target) or stream(target))
+    limit = mx.set_cache_limit(64 << 20)
+    try:
+        _check_line_accuracy(lineshape)
+        assert streams and all(target == mx.gpu for target in streams)
+        assert mx.set_cache_limit(64 << 20) == 64 << 20
+    finally:
+        mx.clear_cache()
+        mx.set_cache_limit(limit)
+
+
 @pytest.mark.gpu
 def test_batched_ensemble_spectrum_mlx_fp32_route_parity_and_cache_restore(
     monkeypatch: pytest.MonkeyPatch,

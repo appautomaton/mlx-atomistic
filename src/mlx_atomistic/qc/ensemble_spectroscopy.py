@@ -52,6 +52,8 @@ __all__ = [
 _PAIRWISE_RMSD_SCRATCH_CAP_BYTES: int = 32 << 20
 _SPECTRUM_BATCH_CAP_BYTES: int = 64 << 20
 _SPECTRUM_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
+# Largest error of the float32 route from its energy differences, relative to a line's peak.
+_SPECTRUM_FP32_PEAK_ERROR: float = 1e-5
 _DEFAULT_WAVELENGTH_GRID_POINTS: int = 512
 _MEDOID_TIE_TOL: float = 1e-14
 _CIRCULAR_ZERO_RESULTANT_TOL: float = 1e-14
@@ -1498,6 +1500,30 @@ def _evaluate_spectrum_cpu(
     return np.ascontiguousarray((scale * gamma_over_pi) * acc, dtype=np.float64), n_chunks
 
 
+def _split_fp32(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split float64 values into float32 parts whose sum keeps about 48 bits."""
+
+    high = np.ascontiguousarray(values, dtype=np.float32)
+    return high, np.ascontiguousarray(values - high, dtype=np.float32)
+
+
+def _require_resolved_fp32_width(e_max: float, fwhm_ev: float) -> None:
+    """Refuse lines too narrow for energies held as two float32 parts.
+
+    Splitting two energies and subtracting their small parts leaves an error of at most
+    ``2**-46`` times the energy. The steepest slope of either line shape is below 1.43 peak
+    heights per width, which turns that error into a height.
+    """
+
+    narrowest = 1.43 * 2.0**-46 * e_max / _SPECTRUM_FP32_PEAK_ERROR
+    if fwhm_ev < narrowest:
+        msg = (
+            f"backend='mlx_fp32' cannot resolve fwhm_ev={fwhm_ev:.3g} at energies up to "
+            f"{e_max:.6g} eV. Use a width of at least {narrowest:.3g} eV, or backend='cpu'"
+        )
+        raise ValueError(msg)
+
+
 def _evaluate_spectrum_mlx_fp32(
     e_grid: np.ndarray,
     e_sticks: np.ndarray,
@@ -1513,6 +1539,7 @@ def _evaluate_spectrum_mlx_fp32(
     if not mx.metal.is_available():
         msg = "evaluate_batched_ensemble_spectrum backend='mlx_fp32' requires Apple Silicon Metal"
         raise RuntimeError(msg)
+    _require_resolved_fp32_width(max(float(np.max(e_grid)), float(np.max(e_sticks))), fwhm_ev)
 
     n_grid = int(e_grid.shape[0])
     n_sticks = int(e_sticks.shape[0])
@@ -1521,8 +1548,8 @@ def _evaluate_spectrum_mlx_fp32(
         return np.zeros((n_grid,), dtype=np.float64), 1
 
     f_scaled = np.ascontiguousarray(f_sticks / f_scale, dtype=np.float32).reshape(n_sticks, 1)
-    e_grid_f32 = np.ascontiguousarray(e_grid, dtype=np.float32)
-    e_sticks_f32 = np.ascontiguousarray(e_sticks, dtype=np.float32)
+    e_grid_hi, e_grid_lo = _split_fp32(e_grid)
+    e_sticks_hi, e_sticks_lo = _split_fp32(e_sticks)
 
     bytes_per_col = max(1, 32 * n_grid)
     k_chunk = max(1, max_chunk_bytes // bytes_per_col)
@@ -1542,8 +1569,8 @@ def _evaluate_spectrum_mlx_fp32(
         host_prefactor = scale * f_scale / (math.pi * gamma)
 
     with bounded_qc_allocator(), bounded_qc_cache(cache_cap), mx.stream(mx.gpu):
-        e_grid_gpu = mx.array(e_grid_f32, dtype=mx.float32)
-        e_sticks_gpu = mx.array(e_sticks_f32, dtype=mx.float32)
+        grid_hi_gpu, grid_lo_gpu = mx.array(e_grid_hi), mx.array(e_grid_lo)
+        sticks_hi_gpu, sticks_lo_gpu = mx.array(e_sticks_hi), mx.array(e_sticks_lo)
         f_sticks_gpu = mx.array(f_scaled, dtype=mx.float32)
         inv_w_gpu = mx.array(inv_width, dtype=mx.float32)
         neg_half_gpu = mx.array(-0.5, dtype=mx.float32)
@@ -1553,10 +1580,12 @@ def _evaluate_spectrum_mlx_fp32(
 
         for m0 in range(0, n_grid, m_chunk):
             m1 = min(n_grid, m0 + m_chunk)
-            e_m_gpu = e_grid_gpu[m0:m1]
             for s0 in range(0, n_sticks, k_chunk):
                 s1 = min(n_sticks, s0 + k_chunk)
-                delta = e_m_gpu[:, None] - e_sticks_gpu[None, s0:s1]
+                # Subtract the leading parts first. Near a line this step is exact, and the
+                # small parts then restore what float32 energies cannot represent.
+                delta = grid_hi_gpu[m0:m1, None] - sticks_hi_gpu[None, s0:s1]
+                delta = delta + (grid_lo_gpu[m0:m1, None] - sticks_lo_gpu[None, s0:s1])
                 scaled = delta * inv_w_gpu
                 if lineshape == "gaussian":
                     scaled = mx.minimum(
@@ -1610,7 +1639,8 @@ def evaluate_batched_ensemble_spectrum(
             ``"strickler_berg"``, ``"none"``, or ``"lorentz"``. Defaults to
             ``"strickler_berg"``.
         backend: Execution backend, ``"cpu"`` or ``"mlx_fp32"``. Defaults to
-            ``"cpu"``.
+            ``"cpu"``. The float32 route keeps each energy in two parts, so it
+            also resolves lines narrower than the float32 spacing.
         max_chunk_bytes: Tile scratch cap in bytes (strictly positive).
             Defaults to 64 MiB.
 
@@ -1620,7 +1650,10 @@ def evaluate_batched_ensemble_spectrum(
 
     Raises:
         ValueError: If any input array, parameter, ``lineshape``,
-            ``local_field``, or ``backend`` is invalid.
+            ``local_field``, or ``backend`` is invalid. Also if ``backend`` is
+            ``"mlx_fp32"`` and ``fwhm_ev`` is below about ``2e-9`` times the
+            largest energy, where the line height could be wrong by more than
+            ``1e-5`` of its peak. The backend is never changed silently.
         RuntimeError: If ``backend="mlx_fp32"`` is requested when Metal GPU is
             unavailable.
     """
