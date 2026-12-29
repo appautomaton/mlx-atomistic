@@ -53,13 +53,17 @@ goes unseen.
 | Status | Meaning | Ratio |
 | --- | --- | --- |
 | `eligible` | Both runs recorded the same conditions. The case counts toward the gate. | `speedup_fraction` |
-| `diagnostic_only` | A condition was not recorded in at least one run. The gate does not pass. | `diagnostic_speedup_fraction` |
+| `diagnostic_only` | Missing host evidence or a single repeat prevents a performance verdict. | `diagnostic_speedup_fraction` |
 | `blocked` | The runs conflict, a run failed or its set of readings is incomplete. The blockers name the reason. | None |
 
 Each case ID must be unique within a run. Repeating an ID would overwrite
-the first case's raw results. Duplicate IDs, missing input fingerprints,
-missing hardware or runtime records and incompatible measurement settings
-block the affected comparisons, including their per-case speedup ratios.
+the first case's raw results. Duplicate IDs, different case sets or
+incompatible suite settings suppress all per-case ratios. Missing input
+fingerprints, hardware or runtime records block the affected case.
+
+A single recorded repeat has no measured spread. The suite records it as
+null and keeps the timing for diagnostics. Use the default three repeats
+of 750 measured steps to assess sustained throughput.
 
 Reports written before the suite recorded host conditions stay readable as
 `diagnostic_only`. To get an eligible pair against an older commit, measure that

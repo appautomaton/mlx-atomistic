@@ -554,11 +554,15 @@ def test_md_suite_run_stops_when_the_active_power_mode_changes(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("host", "exit_code", "status"),
-    [("known", 0, "passed"), ("unknown", 2, "diagnostic_only")],
+    ("host", "repeats", "exit_code", "status"),
+    [
+        ("known", 3, 0, "passed"),
+        ("unknown", 3, 2, "diagnostic_only"),
+        ("known", 1, 2, "diagnostic_only"),
+    ],
 )
 def test_md_suite_run_reports_feed_the_compare_command(
-    tmp_path: Path, capsys, host, exit_code, status
+    tmp_path: Path, capsys, host, repeats, exit_code, status
 ):
     for case in resolve_cases(registry=load_case_registry(), suite="local"):
         prepared = tmp_path / case.prepared_path
@@ -570,17 +574,24 @@ def test_md_suite_run_reports_feed_the_compare_command(
         payload = run_suite(
             repo_root=tmp_path,
             out=path,
+            repeats=repeats,
             runner=partial(_steady_runner, seconds=seconds),
             host_reader=_host if host == "known" else dict,
         )
         assert payload["passed"] is True
+        if repeats == 1:
+            assert all(row["relative_timing_spread"] is None for row in payload["cases"])
 
     code = main(["compare", "--baseline", str(paths[0]), "--candidate", str(paths[1])])
 
     comparison = json.loads(capsys.readouterr().out)
     assert code == exit_code
     assert comparison["status"] == status
-    field = "speedup_fraction" if host == "known" else "diagnostic_speedup_fraction"
+    if repeats == 1:
+        for row in comparison["cases"]:
+            assert row["blockers"] == ["single_repeat_no_spread"]
+            assert row["speedup_fraction"] is None
+    field = "speedup_fraction" if status == "passed" else "diagnostic_speedup_fraction"
     assert [row[field] for row in comparison["cases"]] == pytest.approx([1.0, 1.0])
 
 

@@ -564,8 +564,9 @@ def compare_suites(
 
     A row counts only when both runs recorded the same chip, power source, power
     mode and, where macOS reports it, thermal pressure. Reports without those
-    records stay readable. Their status is ``diagnostic_only``, their ratio moves
-    to ``diagnostic_speedup_fraction``, and the gate does not pass.
+    records stay readable. A single repeat also lacks a spread measurement.
+    In either case the status is ``diagnostic_only``, the ratio moves to
+    ``diagnostic_speedup_fraction``, and the gate does not pass.
     """
 
     blockers: list[str] = []
@@ -617,16 +618,18 @@ def compare_suites(
                 row_blockers.append(f"{name}_missing")
         if not before.get("passed") or not after.get("passed"):
             row_blockers.append("case_not_passed")
-        host_conditions, host_blockers, host_gaps = _compare_hosts(
+        host_conditions, host_blockers, evidence_gaps = _compare_hosts(
             before, after, repeats=baseline.get("repeats")
         )
         row_blockers.extend(host_blockers)
+        if baseline.get("repeats") == candidate.get("repeats") == 1:
+            evidence_gaps.append("single_repeat_no_spread")
         baseline_seconds = before.get("median_seconds_per_step")
         candidate_seconds = after.get("median_seconds_per_step")
         if not _positive_finite(baseline_seconds) or not _positive_finite(candidate_seconds):
             row_blockers.append("missing_finite_timing")
         ratio = None if row_blockers else float(baseline_seconds) / float(candidate_seconds) - 1.0
-        status = "blocked" if row_blockers else "diagnostic_only" if host_gaps else "eligible"
+        status = "blocked" if row_blockers else "diagnostic_only" if evidence_gaps else "eligible"
         speedup = ratio if status == "eligible" else None
         rows.append(
             {
@@ -638,7 +641,7 @@ def compare_suites(
                 "diagnostic_speedup_fraction": ratio if status == "diagnostic_only" else None,
                 "status": status,
                 "eligible": status == "eligible",
-                "blockers": sorted({*row_blockers, *host_gaps}),
+                "blockers": sorted({*row_blockers, *evidence_gaps}),
                 "host_conditions": host_conditions,
                 "measured_rebuild_counts": {
                     "baseline": before.get("measured_rebuild_count_samples"),
@@ -865,8 +868,6 @@ def _run_case(
     relative_spread = (
         (max(timings) - min(timings)) / median_seconds
         if median_seconds is not None and len(timings) > 1
-        else 0.0
-        if median_seconds is not None
         else None
     )
     if relative_spread is not None and relative_spread > maximum_relative_spread:
