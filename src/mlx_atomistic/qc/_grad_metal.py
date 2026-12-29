@@ -680,6 +680,12 @@ def _validate_ao_matrix_for_cphf(matrix_ao: np.ndarray, n_ao: int, name: str) ->
     return np.ascontiguousarray(0.5 * arr + 0.5 * arr.T, dtype=np.float64)
 
 
+def _stage_cphf_factor(factor: np.ndarray) -> mx.array:
+    """Let MLX own or borrow a private FP32 conversion, never the caller's array."""
+    stage = np.array(factor, dtype=np.float32, order="C", copy=True)
+    return mx.asarray(stage, dtype=mx.float32)
+
+
 class _BaseCPHFMetalOperator:
     """Shared lifecycle and resident/streaming buffer management for Metal CPHF."""
 
@@ -741,8 +747,7 @@ class _BaseCPHFMetalOperator:
         try:
             if self._resident and self._n_aux > 0:
                 with mx.stream(mx.gpu):
-                    b_f32 = np.ascontiguousarray(b_arr, dtype=np.float32)
-                    self._b_gpu = mx.array(b_f32, dtype=mx.float32)
+                    self._b_gpu = _stage_cphf_factor(b_arr)
                     mx.eval(self._b_gpu)
                 self._b_host = None
         except Exception:
@@ -834,12 +839,7 @@ class ClosedShellCPHFMetalOperator(_BaseCPHFMetalOperator):
                 k_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
                 for p0 in range(0, self._n_aux, self._slab_size):
                     p1 = min(self._n_aux, p0 + self._slab_size)
-                    # The factor is float64, so this cast always owns new memory. MLX borrows
-                    # it for the life of the slab, or copies it if Metal cannot wrap it.
-                    b_slab = mx.asarray(
-                        np.ascontiguousarray(self._b_host[p0:p1], dtype=np.float32),
-                        dtype=mx.float32,
-                    )
+                    b_slab = _stage_cphf_factor(self._b_host[p0:p1])
                     j_df = _coulomb_slab_df_gpu(b_slab, m_unit.ravel())
                     k_out = _exchange_slab_k_gpu(b_slab, m_unit_gpu)
                     if isinstance(k_out, mx.array):
@@ -974,10 +974,7 @@ class OpenShellCPHFMetalOperator(_BaseCPHFMetalOperator):
                 assert self._b_host is not None
                 for p0 in range(0, self._n_aux, self._slab_size):
                     p1 = min(self._n_aux, p0 + self._slab_size)
-                    b_slab = mx.array(
-                        np.ascontiguousarray(self._b_host[p0:p1], dtype=np.float32),
-                        dtype=mx.float32,
-                    )
+                    b_slab = _stage_cphf_factor(self._b_host[p0:p1])
                     _eval_slab(b_slab, ma_gpu, mb_gpu)
                     del b_slab
 
