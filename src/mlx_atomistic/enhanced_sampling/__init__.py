@@ -58,6 +58,13 @@ if TYPE_CHECKING:
         WellTemperedMetadynamicsBias,
         simulate_metadynamics_nvt,
     )
+    from mlx_atomistic.enhanced_sampling.mixing import (
+        HiddenStateComparison,
+        HiddenStateMixingResult,
+        HiddenStateRun,
+        HiddenStateRunSummary,
+        diagnose_hidden_state_mixing,
+    )
     from mlx_atomistic.enhanced_sampling.restraints import (
         BoreschRestraintPotential,
         COMRestraintPotential,
@@ -116,6 +123,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.umbrella",
         "HarmonicCVBiasPotential",
     ),
+    "HiddenStateComparison": ("mlx_atomistic.enhanced_sampling.mixing", "HiddenStateComparison"),
+    "HiddenStateMixingResult": (
+        "mlx_atomistic.enhanced_sampling.mixing",
+        "HiddenStateMixingResult",
+    ),
+    "HiddenStateRun": ("mlx_atomistic.enhanced_sampling.mixing", "HiddenStateRun"),
+    "HiddenStateRunSummary": ("mlx_atomistic.enhanced_sampling.mixing", "HiddenStateRunSummary"),
     "MBARResult": ("mlx_atomistic.enhanced_sampling.mbar", "MBARResult"),
     "MetadynamicsResult": (
         "mlx_atomistic.enhanced_sampling.metadynamics",
@@ -180,6 +194,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "count_basin_transitions": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "count_basin_transitions",
+    ),
+    "diagnose_hidden_state_mixing": (
+        "mlx_atomistic.enhanced_sampling.mixing",
+        "diagnose_hidden_state_mixing",
     ),
     "evaluate_alchemical_derivatives": (
         "mlx_atomistic.enhanced_sampling.alchemical",
@@ -260,6 +278,10 @@ __all__ = [
     "DistanceCombinationCV",
     "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
     "HarmonicCVBiasPotential",
+    "HiddenStateComparison",
+    "HiddenStateMixingResult",
+    "HiddenStateRun",
+    "HiddenStateRunSummary",
     "MBARResult",
     "MetadynamicsResult",
     "MicrostateSampleResult",
@@ -280,6 +302,7 @@ __all__ = [
     "build_alchemical_force_terms",
     "circular_statistical_inefficiency",
     "count_basin_transitions",
+    "diagnose_hidden_state_mixing",
     "evaluate_alchemical_derivatives",
     "evaluate_alchemical_u_kn",
     "evaluate_umbrella_bias_matrix",
