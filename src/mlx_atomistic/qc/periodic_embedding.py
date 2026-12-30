@@ -599,6 +599,26 @@ def _ewald_recip_cpu(
     return phi, e_field
 
 
+def _metal_image_distance_bounds(
+    shift_extents: np.ndarray, base_disp: np.ndarray
+) -> np.ndarray:
+    """Bound each shifted tile's squared distances from below in FP32.
+
+    On the axis where the shift is largest, no displacement can cancel
+    more than the largest absolute component in this tile. Rounding the
+    extrema, difference and square as on the device keeps the bound
+    conservative even at the cutoff. This also holds for skew cells.
+    """
+
+    extent = np.float32(max(-base_disp.min(), base_disp.max()))
+    lower = shift_extents - extent
+    np.maximum(lower, 0, out=lower)
+    with np.errstate(over="ignore"):
+        np.square(lower, out=lower)
+    lower[~np.isfinite(lower)] = 0
+    return lower
+
+
 def _ewald_real_mlx_fp32(
     cell: np.ndarray,
     inv_cell: np.ndarray,
@@ -629,6 +649,9 @@ def _ewald_real_mlx_fp32(
     alpha_f32 = float(alpha)
     alpha_sq_f32 = float(alpha * alpha)
     two_alpha_over_sqrt_pi_f32 = float(2.0 * alpha / math.sqrt(math.pi))
+    shift_extents = np.abs(shifts, dtype=np.float32).max(axis=1)
+    # A close pair can require the FP64 self correction even for a smaller cutoff.
+    check_radius_sq = max(float(np.float32(cutoff_sq)), _METAL_CLOSE_PAIR_SQ)
     shifts_gpu = mx.array(np.ascontiguousarray(shifts, dtype=np.float32), dtype=mx.float32)
     mx.eval(shifts_gpu)
 
@@ -655,12 +678,13 @@ def _ewald_real_mlx_fp32(
             phi_acc = mx.zeros((bp,), dtype=mx.float32)
             e_acc = mx.zeros((bp, 3), dtype=mx.float32)
 
-            for s_idx in range(shifts.shape[0]):
+            bounds = _metal_image_distance_bounds(shift_extents, base_disp_f64)
+            for s_idx, lower in enumerate(bounds):
+                if lower > check_radius_sq:
+                    continue
                 disp = base_disp_gpu + shifts_gpu[s_idx][None, None, :]
                 r2 = mx.sum(disp * disp, axis=2)
-                has_close = mx.any(r2 < _METAL_CLOSE_PAIR_SQ)
-                mx.eval(has_close)
-                if bool(has_close.item()):
+                if lower <= _METAL_CLOSE_PAIR_SQ and mx.any(r2 < _METAL_CLOSE_PAIR_SQ).item():
                     phi_c, e_c = _ewald_real_tile_cpu(
                         base_disp_f64,
                         q_sub_f64,
@@ -817,6 +841,8 @@ def _ewald_bytes(
     if backend == "mlx_fp32":
         # Single precision copies of the inputs and lists, and the idle buffers that MLX keeps.
         metal = 32 * (n_mm + n_probes) + kept + _EWALD_METAL_CACHE_LIMIT_BYTES
+        # The three absolute shift components and their maximum also cover the tile bounds.
+        metal += 16 * n_shifts
     return max(listing, kept + max(real, recip)) + metal + result
 
 
