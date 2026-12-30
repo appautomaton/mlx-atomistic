@@ -157,8 +157,9 @@ class RadialAtomResult:
             Hartree.
         radial_wavefunctions: Immutable mapping from ``(n, l)`` to normalized
             ``u_nl(r) = r * R_nl(r)`` arrays (read-only float64).
-        effective_potential: Converged local effective potential ``V_eff(r)``
-            in Hartree on ``r_grid`` (read-only float64).
+        effective_potential: Local effective potential ``V_eff(r)`` in Hartree
+            on ``r_grid`` (read-only float64). If the iteration limit was
+            reached without convergence, this is the next mixed guess.
         total_energy: Total atomic Kohn-Sham energy in Hartree.
         converged: Whether the SCF potential residual met the target tolerance.
         iterations: Number of SCF iterations performed.
@@ -260,6 +261,8 @@ def _run_radial_scf(
                 u_map[(n_q, l_q)] = u_state
                 if occ > 0.0:
                     q_rad += occ * (u_state * u_state)
+            # Sparse shell requests need intermediate states only during this solve.
+            del wavefunctions
 
         has_density = bool(np.any(q_rad > 0.0))
         if include_hartree and has_density:
@@ -325,6 +328,9 @@ def solve_all_electron_atom(
     float64, cubic-spline radial Poisson quadrature, and Anderson DIIS mixing.
     The default ``xc="lda"`` uses Dirac exchange plus Vosko-Wilk-Nusair (VWN)
     correlation, matching NIST SRD 141 spherical LDA tables.
+    Check ``converged`` before using the solution. The SCF tolerance controls
+    the potential residual on the chosen grid. Increase ``n_grid`` separately
+    to check the total energy, especially for tightly bound core states.
 
     Args:
         atomic_number: Nuclear charge ``Z >= 1``.
@@ -335,6 +341,9 @@ def solve_all_electron_atom(
             Defaults to ``"lda"``.
         r_max: Outer radial boundary in bohr. Defaults to ``40.0``.
         n_grid: Number of interior radial grid points. Defaults to ``3000``.
+            The second-order discretization gives a silicon LDA total
+            energy error of about 2.2e-4 Hartree at this resolution and
+            5.4e-5 Hartree at 6000 points against NIST SRD 141.
         grid_scale: Shifted-log scale parameter ``a`` in bohr. Defaults to
             ``0.01 / atomic_number``.
         max_iterations: Maximum SCF iterations. Defaults to ``120``.
@@ -347,7 +356,7 @@ def solve_all_electron_atom(
             Defaults to ``True``.
 
     Returns:
-        Converged `RadialAtomResult` in atomic units (bohr and Hartree).
+        A `RadialAtomResult` in atomic units (bohr and Hartree).
 
     Raises:
         ValueError: If atomic number, occupations, grid controls, or xc name
@@ -379,8 +388,8 @@ def solve_all_electron_atom(
         raise ValueError(msg)
 
     resolved_xc = normalize_xc_name(xc)
-    # Tridiagonal work, orbital copies and the retained radial state.
-    _admission.admit(additional_bytes=8 * count * (32 + 2 * max_required + len(parsed_occ)))
+    # Include both rows of the shifted tridiagonal solve and possible work copies.
+    _admission.admit(additional_bytes=8 * count * (36 + 2 * max_required + len(parsed_occ)))
     r, rp, step = make_shifted_log_grid(grid_scale=scale, r_max=rmax, n_grid=count)
     v_ext = -float(z_val) / r
     return _run_radial_scf(
@@ -438,8 +447,8 @@ def solve_pseudopotential_atom(
             Defaults to ``0.3``.
 
     Returns:
-        Converged `RadialAtomResult` with ``pseudo`` attached for nonlocal
-        logarithmic-derivative analysis.
+        A `RadialAtomResult` with ``pseudo`` attached. Check ``converged``
+        before using the state for nonlocal logarithmic-derivative analysis.
 
     Raises:
         TypeError: If ``pseudo`` is not a `PseudopotentialData`.
@@ -480,7 +489,7 @@ def solve_pseudopotential_atom(
     )
     nonlocal_channels = {channel.angular_momentum for channel in pseudo.gth_channels}
     nonlocal_channels.update(projector.angular_momentum for projector in pseudo.nonlocal_projectors)
-    workspace_bytes = 8 * count * (32 + 2 * max_required + len(parsed_occ) + projector_count)
+    workspace_bytes = 8 * count * (36 + 2 * max_required + len(parsed_occ) + projector_count)
     if nonlocal_channels.intersection(counts_by_l):
         # A nonlocal channel uses a dense float64 Hamiltonian and LAPACK work.
         workspace_bytes += 4 * 8 * count**2
