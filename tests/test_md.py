@@ -621,6 +621,45 @@ def test_streaming_dcd_reporter_and_retain_sampled_frames_false(tmp_path):
     np.testing.assert_allclose(tri_dcd.unit_cell_angles[0], expected_angles, atol=1.0e-5)
 
 
+def test_speculative_nve_discards_stale_force_when_pair_enters_on_first_step(monkeypatch):
+    import mlx_atomistic.md as md
+    from mlx_atomistic.neighbors import NeighborListManager
+
+    cell = Cell.cubic(6.0)
+    potential = LennardJonesPotential(cutoff=1.5)
+    manager = NeighborListManager(
+        cell, cutoff=1.5, skin=0.4, check_interval=2,
+        backend="periodic_cell_list", displacement_check_backend="mlx_scalar",
+    )
+    monkeypatch.setattr(md, "_nve_async_force_submission_enabled", lambda *a, **kw: True)
+    misses = []
+    resolve = md._resolve_speculative_step_components
+
+    def observe(submission, binding, *args):
+        if submission is not None:
+            misses.append(binding is not submission.binding)
+        return resolve(submission, binding, *args)
+
+    monkeypatch.setattr(md, "_resolve_speculative_step_components", observe)
+    samples = []
+    md.simulate_nve(
+        [[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [-7.0, 0.0, 0.0]],
+        cell=cell,
+        force_terms=potential,
+        neighbor_manager=manager,
+        config=md.SimulationConfig(
+            dt=0.1, steps=2, sample_interval=1, diagnostic_interval=2, pressure_diagnostics=False,
+        ),
+        reporters=lambda event: samples.append(event.state) if event.step == 1 else None,
+    )
+    assert misses == [True]
+    (first,) = samples
+    _, expected = potential.energy_forces(first.positions, cell)
+    assert expected[0, 0].item() > 0
+    np.testing.assert_allclose(first.forces, expected, rtol=1e-6, atol=1e-6)
+
+
 def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monkeypatch):
     import mlx.core as mx
 
@@ -666,18 +705,14 @@ def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monk
             check_interval=3,
             displacement_check_backend="mlx_scalar",
         )
-        skipped_probes = 0
         checked_probes = 0
         orig_begin = manager._begin_speculative_update
 
         def spy_begin(pos):
-            nonlocal skipped_probes, checked_probes
+            nonlocal checked_probes
             probe = orig_begin(pos)
             if probe is not None:
-                if probe.check_required:
-                    checked_probes += 1
-                else:
-                    skipped_probes += 1
+                checked_probes += 1
             return probe
 
         monkeypatch.setattr(manager, "_begin_speculative_update", spy_begin)
@@ -698,12 +733,12 @@ def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monk
             thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=5),
         )
         mx.eval(res.final_state.positions, res.final_state.velocities, res.final_state.forces)
-        return res, skipped_probes, checked_probes
+        return res, checked_probes
 
-    spec_nvt, skipped_nvt, checked_nvt = run_nvt(True)
-    sync_nvt, _, _ = run_nvt(False)
-    assert skipped_nvt > 0
-    assert checked_nvt > 0
+    spec_nvt, checked_nvt = run_nvt(True)
+    sync_nvt, sync_probes = run_nvt(False)
+    assert checked_nvt == config.steps - 1
+    assert sync_probes == 0
     np.testing.assert_allclose(
         np.asarray(spec_nvt.final_state.positions),
         np.asarray(sync_nvt.final_state.positions),
@@ -725,14 +760,14 @@ def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monk
             check_interval=3,
             displacement_check_backend="mlx_scalar",
         )
-        skipped_probes = 0
+        checked_probes = 0
         orig_begin = manager._begin_speculative_update
 
         def spy_begin(pos):
-            nonlocal skipped_probes
+            nonlocal checked_probes
             probe = orig_begin(pos)
-            if probe is not None and not probe.check_required:
-                skipped_probes += 1
+            if probe is not None:
+                checked_probes += 1
             return probe
 
         monkeypatch.setattr(manager, "_begin_speculative_update", spy_begin)
@@ -752,11 +787,12 @@ def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monk
             config=config,
         )
         mx.eval(res.final_state.positions, res.final_state.velocities, res.final_state.forces)
-        return res, skipped_probes
+        return res, checked_probes
 
-    spec_nve, skipped_nve = run_nve(True)
-    sync_nve, _ = run_nve(False)
-    assert skipped_nve > 0
+    spec_nve, checked_nve = run_nve(True)
+    sync_nve, sync_probes = run_nve(False)
+    assert checked_nve == config.steps - 1
+    assert sync_probes == 0
     np.testing.assert_allclose(
         np.asarray(spec_nve.final_state.positions),
         np.asarray(sync_nve.final_state.positions),
