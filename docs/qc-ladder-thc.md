@@ -5,10 +5,12 @@ molecules on the CPU. It solves the same equations to the same residual
 tolerance and replaces most evaluations of the slowest contraction with a
 low-rank approximation. `run_riccsd` stays the default and does not use it.
 
-**Use it for larger basis sets near equilibrium geometries.** In the
-measurements below it was about 1.3 times faster for methanol and ethanol with
-`def2-tzvp`, no faster for water, and slower for ethanol with `def2-svp`. Prefer
-`run_riccsd` for stretched bonds and minimal basis sets.
+**There is no general speed recommendation yet.** Four small cases were timed
+in one development session. Two ran faster, one took the same time and one ran slower. They
+do not show where the approximation starts to pay, and they do not describe
+other molecules or whole basis families. Start with `run_riccsd`, and time both on
+your own system before choosing this route. Stretched N₂ often
+abandoned the approximation and repeated the work with `run_riccsd`.
 
 ## Example
 
@@ -72,15 +74,21 @@ approximate ones. It measures that difference again:
 A converged result always has a residual measured with the exact ladder. The
 attempt is discarded if the first error exceeds `max_relative_defect`, if a check
 finds that the residual has not halved since the previous one, or if the
-iterations run out. The function then returns the result of `run_riccsd`.
+iterations run out. The function then returns the result of `run_riccsd` and
+names the reason in `result.ladder.fallback`. That second calculation can also end
+without converging, so check `result.ccsd.converged`.
+
+Nothing else starts a fallback. Invalid inputs, non-finite values and refused
+memory raise an error.
 
 ## Evidence
 
-`current-verified`, `dev-qualitative`, `calibration_eligible=false`. Float64 on
+Timings are `dev-qualitative` with `calibration_eligible=false`. Float64 on
 the CPU of one Apple M5 Max, 30 December 2026, frozen core, default settings and
 the matching `-ri` auxiliary basis. Times are medians of two to five runs in
 seconds and include the grid and the fit. Other work was not excluded from the
-machine. This is a small check, not a benchmark.
+machine. They were taken on the working tree before the first commit, and no
+receipt file was kept. Do not derive a threshold from them.
 
 | Molecule and basis | Occupied, virtual | Rank | `run_riccsd` | `run_riccsd_thc` | Iterations | Exact ladders |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -91,7 +99,7 @@ machine. This is a small check, not a benchmark.
 
 Pairs give `run_riccsd` first. Correlation energies agreed within 3e-10 Hartree.
 
-- **The contraction itself gains more than the calculation.** One approximate
+- **In these runs the contraction gained more than the calculation.** One approximate
   ladder took about 12 ms instead of 64 ms for methanol and 87 ms instead of
   411 ms for ethanol with `def2-tzvp`. The ladder was about 80% of `run_riccsd`
   there. Extra iterations, the fit and the exact checks use up much of the gain.
@@ -108,7 +116,8 @@ Pairs give `run_riccsd` first. Correlation energies agreed within 3e-10 Hartree.
 The [tests](../tests/test_qc_ladder_thc.py) compare the contraction with explicit
 four-index integrals, using nonsymmetric dressed factors. They also check the
 fit against an independent least-squares solution, every correction against
-the full residual, all three fallbacks and the memory forecasts.
+the full residual, all three fallbacks and the memory forecasts. Non-finite values
+placed in any ladder or residual of a water calculation raise an error.
 
 ## The contraction alone
 

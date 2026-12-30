@@ -1,6 +1,7 @@
 """Hypercontracted RI-CCSD ladder checked against explicit and exact contractions."""
 
 import tracemalloc
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -231,6 +232,8 @@ def test_failed_attempt_returns_the_default_result(water, fallback, thc, config)
     result = run_riccsd_thc(rhf, integrals, system=system, basis=basis, config=config, thc=thc)
     assert result.ladder.fallback == fallback
     assert result.ccsd == run_riccsd(rhf, integrals, config=config)
+    # A restart that fails as well is reported as unconverged.
+    assert result.ccsd.converged is (fallback == "rejected")
 
 
 def test_stretched_bond_stalls_and_returns_the_default_result(stretched_nitrogen):
@@ -240,6 +243,65 @@ def test_stretched_bond_stalls_and_returns_the_default_result(stretched_nitrogen
     assert result.ladder.fallback == "stalled"
     assert result.ladder.approximate_ladders < config.max_iterations
     assert result.ccsd == run_riccsd(rhf, integrals, config=config)
+
+
+@pytest.mark.parametrize(
+    ("module", "source"),
+    [
+        (ladder_thc, "_apply_ladder"),
+        (ladder_thc, "_contract_vvvv_ladder"),
+        (ccsd, "_compute_t1_dressed_residuals"),
+    ],
+)
+def test_nonfinite_values_raise_instead_of_falling_back(water, monkeypatch, module, source):
+    system, basis, integrals, rhf = water
+    report = run_riccsd_thc(rhf, integrals, system=system, basis=basis).ladder
+    original = getattr(module, source)
+    exact = source == "_contract_vvvv_ladder"
+    calls = report.exact_ladders if exact else report.approximate_ladders
+    monkeypatch.setattr(ladder_thc, "run_riccsd", lambda *a, **k: pytest.fail("fell back"))
+    for value in (np.nan, np.inf):
+        for target in range(calls):
+            seen = []
+
+            def spoil(*args, target=target, value=value, seen=seen, **kwargs):
+                out = original(*args, **kwargs)
+                seen.append(None)
+                if len(seen) == target + 1:
+                    # The residual function returns singles first.
+                    (out[0] if isinstance(out, tuple) else out).flat[0] = value
+                return out
+
+            monkeypatch.setattr(module, source, spoil)
+            with pytest.raises(ValueError, match="non-finite"):
+                run_riccsd_thc(rhf, integrals, system=system, basis=basis)
+            assert len(seen) == target + 1
+
+
+def test_invalid_references_and_refused_memory_raise_instead_of_falling_back(water, monkeypatch):
+    system, basis, integrals, rhf = water
+    monkeypatch.setattr(ladder_thc, "run_riccsd", lambda *a, **k: pytest.fail("fell back"))
+    orbitals = rhf.mo_coefficients.copy()
+    orbitals[0, 0] = np.nan
+    for changes, config, message in (
+        ({"converged": False}, None, "requires a converged"),
+        ({"mo_coefficients": orbitals}, None, "finite"),
+        ({"mo_coefficients": 1.1 * rhf.mo_coefficients}, None, "orthonormal"),
+        ({}, "tight", "RICCSDConfig"),
+        ({}, RICCSDConfig(n_frozen=rhf.n_occ + 1), "n_frozen"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            run_riccsd_thc(
+                replace(rhf, **changes), integrals, system=system, basis=basis, config=config
+            )
+    monkeypatch.setattr(ladder_thc, "_fit_factors", lambda *a: pytest.fail("fit ran"))
+
+    def deny(*args, **kwargs):
+        raise MemoryError("solver denied")
+
+    monkeypatch.setattr(ccsd._memory, "admit_mo_blocks", deny)
+    with pytest.raises(MemoryError, match="solver denied"):
+        run_riccsd_thc(rhf, integrals, system=system, basis=basis)
 
 
 def test_no_correlated_pairs_need_no_ladder(water):

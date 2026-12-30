@@ -553,8 +553,11 @@ class _CorrectedLadder:
         change = _contract_vvvv_ladder(b_vv - np.matmul(t1.T, b_ov), t2)
         scale = _largest(change)
         change -= approximate
+        jump = _largest(change)
+        _require_finite(scale, jump)
         r2 += change
-        jump, size = _largest(change), _largest(r1, r2)
+        size = _largest(r1, r2)
+        _require_finite(size)
         if first:
             ratio = self.relative_defect = jump / scale if scale > 0.0 else 0.0
             if not ratio <= self.config.max_relative_defect:
@@ -577,8 +580,16 @@ class _CorrectedLadder:
         self._arrays.clear()
 
 
+def _require_finite(*values: float) -> None:
+    """Raise on NaN, which a later comparison would mistake for a poor fit."""
+    if not np.all(np.isfinite(values)):
+        msg = "RI-CCSD ladder check found non-finite values"
+        raise ValueError(msg)
+
+
 def _largest(*arrays: np.ndarray) -> float:
-    return max(float(np.max(np.abs(array))) for array in arrays)
+    """Return the largest magnitude, or NaN if any array contains one."""
+    return float(np.max([np.max(np.abs(array)) for array in arrays]))
 
 
 def run_riccsd_thc(
@@ -598,6 +609,8 @@ def run_riccsd_thc(
     convergence is declared. If this attempt is rejected, stalls or runs out of
     iterations, the function discards it and returns the result of `run_riccsd`.
     It can therefore take longer than `run_riccsd`, most likely for stretched bonds.
+    Invalid inputs, non-finite values and refused memory raise an error instead.
+    As with `run_riccsd`, check ``converged`` on the returned result.
 
     This route is experimental. It needs the orbital basis to place the fit
     points, uses float64 on the CPU, and holds more memory than `run_riccsd`.
@@ -616,8 +629,9 @@ def run_riccsd_thc(
     Raises:
         RICCSDTriplesAdmissionError: If triples stop after CCSD converged.
         MemoryError: If the forecast exceeds the shared memory budget.
-        ValueError: If the inputs do not describe one molecule and basis, or any
-            condition of `run_riccsd` fails.
+        ValueError: If the inputs do not describe one molecule and basis, a
+            calculation produces non-finite values, or any other condition of
+            `run_riccsd` fails.
     """
     settings = THCLadderConfig() if thc is None else thc
     if not isinstance(settings, THCLadderConfig):
