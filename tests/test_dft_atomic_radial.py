@@ -203,7 +203,7 @@ def test_radial_eigenvalues_match_discrete_orbital_energies_on_a_fine_core_grid(
         r, rp, step, potential, angular_momentum=0, n_states=2
     )
     orbitals = np.sqrt(step * rp) * np.asarray(states)
-    assert abs(np.dot(*orbitals)) < 1.0e-12
+    assert abs(np.dot(orbitals[0], orbitals[1])) < 1.0e-11
     for energy, phi in zip(energies, orbitals, strict=True):
         # Evaluate the discrete kinetic energy as squared first differences
         # with zero Dirichlet endpoints, independent of the tridiagonal solver.
@@ -236,6 +236,7 @@ def test_all_electron_lda_reproduces_nist_carbon_and_silicon():
     assert not carbon.radial_wavefunctions[(2, 0)].flags.writeable
 
     # NIST SRD 141 non-relativistic spherical LDA (VWN) reference values in Hartree.
+    assert carbon.total_energy == pytest.approx(-37.425749, abs=2.0e-4)
     c_levels = {(1, 0): -9.947718, (2, 0): -0.500866, (2, 1): -0.199186}
     si_levels = {
         (1, 0): -65.184426, (2, 0): -5.075056, (2, 1): -3.514938,

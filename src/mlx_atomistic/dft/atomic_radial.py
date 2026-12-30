@@ -261,6 +261,8 @@ def _run_radial_scf(
                 u_map[(n_q, l_q)] = u_state
                 if occ > 0.0:
                     q_rad += occ * (u_state * u_state)
+            # Sparse shell requests need intermediate states only during this solve.
+            del wavefunctions
 
         has_density = bool(np.any(q_rad > 0.0))
         if include_hartree and has_density:

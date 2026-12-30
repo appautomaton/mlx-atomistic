@@ -491,7 +491,9 @@ def solve_radial_channel(
         # otherwise accurate eigenvector can dominate the SCF residual.
         # One inverse step below the spectrum uses a positive definite
         # tridiagonal factorization without pivoting for all states.
-        shift = evals[0] - max(abs(evals[0]), 1.0)
+        # Cover the requested spectral span so the step scales any two
+        # selected modes by factors whose ratio is at most two.
+        shift = evals[0] - max(abs(evals[0]), evals[-1] - evals[0], 1.0)
         band = np.zeros((2, n_grid))
         np.subtract(diag, shift, out=band[0])
         band[1, :-1] = off
