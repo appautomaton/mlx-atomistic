@@ -393,6 +393,7 @@ if TYPE_CHECKING:
         TransitionCharacter,
         measure_transition_character,
     )
+    from mlx_atomistic.qc.transition_matching import LocalTDAMatch, match_local_tda_state
     from mlx_atomistic.qc.uhf import UHFBackend, UHFConfig, UHFResult, run_ri_uhf, run_uhf
     from mlx_atomistic.qc.ump2 import (
         RIUMP2Backend,
@@ -511,6 +512,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "KSForceTerm": ("mlx_atomistic.qc.mol_ks_grad", "KSForceTerm"),
     "KSResolvedBackend": ("mlx_atomistic.qc.mol_ks", "KSResolvedBackend"),
     "KineticsResult": ("mlx_atomistic.qc.photophysics", "KineticsResult"),
+    "LocalTDAMatch": ("mlx_atomistic.qc.transition_matching", "LocalTDAMatch"),
     "MechanismComparisonResult": (
         "mlx_atomistic.qc.prediction_protocol",
         "MechanismComparisonResult",
@@ -888,6 +890,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "load_basis": ("mlx_atomistic.qc.basis", "load_basis"),
     "marcus_jortner_isc_rate": ("mlx_atomistic.qc.photophysics", "marcus_jortner_isc_rate"),
     "match_excited_states": ("mlx_atomistic.qc.state_tracking", "match_excited_states"),
+    "match_local_tda_state": ("mlx_atomistic.qc.transition_matching", "match_local_tda_state"),
     "measure_chromophore_modes": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
         "measure_chromophore_modes",
@@ -1075,6 +1078,7 @@ __all__ = [
     "KSForceTerm",
     "KSResolvedBackend",
     "KineticsResult",
+    "LocalTDAMatch",
     "MechanismComparisonResult",
     "MechanismHypothesis",
     "MechanismScore",
@@ -1287,6 +1291,7 @@ __all__ = [
     "load_basis",
     "marcus_jortner_isc_rate",
     "match_excited_states",
+    "match_local_tda_state",
     "measure_chromophore_modes",
     "measure_transition_character",
     "nuclear_mm_repulsion_energy",

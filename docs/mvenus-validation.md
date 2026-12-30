@@ -320,6 +320,50 @@ Very small charges still count. A redistribution that almost cancels can
 leave a residue near rounding error, so read the charge together with the
 distance. The query changes no charge and applies no limit of its own.
 
+### Follow one state when the quantum region grows
+
+Increasing the QM region can introduce new low-lying states. The second
+root of the smaller region might be the fourth root of the larger one.
+Choose the transition on the first region and follow its character.
+Compare excitation energies in eV. Ground-state totals for different
+atom counts have different reference energies.
+
+Use the same aligned frame, verify the real atom indices are strictly
+nested and check both boundaries as above. For each region, obtain
+the orbital basis, the restricted Kohn–Sham result and its paired
+`run_ri_tda` result. Keep these three objects together. Release the
+integral factors once their last calculation finishes. The following
+analysis uses the solved states and builds at most one cross-basis
+overlap matrix.
+
+```python
+from mlx_atomistic import qc
+
+smaller = (basis0, rks0, tda0)
+larger = (basis1, rks1, tda1)
+match = qc.match_local_tda_state(smaller, larger, state_index=2)
+print(match.target_state_index, 1000 * match.excitation_energy_shift_ev)  # meV
+print(match.physical_overlap, match.forward_retention, match.reverse_retention)
+```
+
+Both state indices start at one. The shift is larger minus smaller in
+this example. For another expansion, use the matched index as the next
+reference. Check the first and last regions directly as well if a
+cumulative change matters.
+
+The match requires a unique best partner in **both** directions. A
+nearly lost projection can look perfect after normalization. Inspect
+the raw overlap, squared retentions and the margin over both solved
+and possible omitted states. A `StateTrackingError` withholds the shift.
+If the selected root is at the top of a truncated window, solve for
+an upper neighbor before retrying. Do not substitute a different root.
+
+Each TDA result needs its original orbitals. Older results without a
+reference fingerprint cannot be checked by this helper. A match alone
+does not verify frame alignment, SCF stability, the chemical partition
+or numerical convergence. Check those separately. Choose a tolerance
+for the observable before comparing successive changes.
+
 ## 4. Select the ensemble solver before a blind test
 
 Compare a range-separated hybrid (`CAM-B3LYP`) and a global hybrid

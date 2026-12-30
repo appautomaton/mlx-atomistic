@@ -19,6 +19,28 @@ _GRID_DOMAIN = b"mlx_atomistic.qc.molecular_grid.v1\0"
 _GRID_OWNER_DOMAIN = b"mlx_atomistic.qc.molecular_grid_owners.v1\0"
 
 
+def tda_reference_fingerprint(result: RKSResult, n_frozen: int) -> str:
+    """Bind a TDA amplitude basis to its reference, including orbital order and signs."""
+    digest = hashlib.sha256(b"mlx_atomistic.qc.tda_reference.v1\0")
+    for value in (
+        result.geometry_fingerprint,
+        result.basis_fingerprint,
+        result.aux_basis_fingerprint,
+        result.electronic_embedding_fingerprint,
+        result.core_hamiltonian_fingerprint,
+    ):
+        raw = (value or "").encode()
+        _update_int(digest, len(raw))
+        digest.update(raw)
+    for count in (*result.mo_coefficients.shape, result.n_occ, n_frozen):
+        _update_int(digest, count)
+    # RKSResult owns contiguous float64 arrays. Hash their buffers without
+    # copying a coefficient matrix or retaining the SCF result.
+    digest.update(result.orbital_energies)
+    digest.update(result.mo_coefficients)
+    return digest.hexdigest()
+
+
 def compute_grid_fingerprint(grid: MolecularGrid) -> str:
     """Return a SHA-256 digest of the points, weights and owning atoms of ``grid``.
 

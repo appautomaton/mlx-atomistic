@@ -16,7 +16,7 @@ import scipy.linalg
 from mlx_atomistic import _admission
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import bounded_qc_cache
-from mlx_atomistic.qc._ks_identity import KSModel
+from mlx_atomistic.qc._ks_identity import KSModel, tda_reference_fingerprint
 from mlx_atomistic.qc._reference_stability import (
     is_reference_stable,
     require_stable_reference,
@@ -293,6 +293,8 @@ class TDDFTResult:
         response_model: The same for the response kernel. After an override it can
             describe another method. ``response_model.differences_from(scf_model)``
             lists the differences.
+        reference_fingerprint: Identity of the orbitals and molecular inputs used by
+            `run_ri_tda`. Absent for full TDDFT and older results.
     """
 
     excitation_energies: np.ndarray
@@ -317,6 +319,7 @@ class TDDFTResult:
     grid_backend_used: GridBackend
     scf_model: KSModel | None = None
     response_model: KSModel | None = None
+    reference_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         e_ha = _freeze_array(self.excitation_energies, "excitation_energies")
@@ -402,6 +405,7 @@ class TDDFTResult:
             and self.grid_backend_used == other.grid_backend_used
             and self.scf_model == other.scf_model
             and self.response_model == other.response_model
+            and self.reference_fingerprint == other.reference_fingerprint
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -3759,6 +3763,7 @@ def run_ri_tda(
     is_singlet = spin_norm == "singlet"
     n_occ = int(rks_result.n_occ)
     n_mo = int(rks_result.n_mo)
+    reference_fingerprint = tda_reference_fingerprint(rks_result, n_frz)
     c_act = np.ascontiguousarray(rks_result.mo_coefficients[:, n_frz:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rks_result.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
     eps_act = np.ascontiguousarray(rks_result.orbital_energies[n_frz:n_occ], dtype=np.float64)
@@ -3901,6 +3906,7 @@ def run_ri_tda(
         grid_backend_used=resolved_grid_backend,
         scf_model=scf_model,
         response_model=response_model,
+        reference_fingerprint=reference_fingerprint,
     )
 
 
