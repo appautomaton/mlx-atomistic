@@ -202,49 +202,60 @@ def test_radial_eigenvalues_match_discrete_orbital_energies_on_a_fine_core_grid(
     energies, states = solve_radial_channel(
         r, rp, step, potential, angular_momentum=0, n_states=2
     )
-    for energy, state in zip(energies, states, strict=True):
+    orbitals = np.sqrt(step * rp) * np.asarray(states)
+    assert abs(np.dot(*orbitals)) < 1.0e-12
+    for energy, phi in zip(energies, orbitals, strict=True):
         # Evaluate the discrete kinetic energy as squared first differences
         # with zero Dirichlet endpoints, independent of the tridiagonal solver.
-        phi = np.sqrt(step * rp) * state
         differences = np.diff(np.pad(phi / rp, 1))
         kinetic = 0.5 * np.dot(differences, differences) / step**2
         local = np.dot(phi**2, potential + 0.125 / rp**2)
         assert energy == pytest.approx((kinetic + local) / np.dot(phi, phi), abs=1.0e-8)
 
+        # A small global error can hide a kink near the nucleus. Check the
+        # equation row by row where the second derivative is most sensitive.
+        diagonal = (step**-2 + 0.125) / rp**2 + potential
+        off = -0.5 / (step**2 * rp[:-1] * rp[1:])
+        residual = (diagonal - energy) * phi
+        residual[:-1] += off * phi[1:]
+        residual[1:] += off * phi[:-1]
+        core = r < 0.1
+        assert np.max(np.abs(residual[core] / (diagonal[core] * phi[core]))) < 2.0e-15
+
 
 def test_all_electron_lda_reproduces_nist_carbon_and_silicon():
-    carbon = solve_all_electron_atom(
-        6,
-        {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 2.0},
-        xc="lda",
-    )
+    c_occ = {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 2.0}
     si_occ = {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 6.0, (3, 0): 2.0, (3, 1): 2.0}
+    carbon = solve_all_electron_atom(6, c_occ, xc="lda")
     silicon = solve_all_electron_atom(14, si_occ, xc="lda")
-    fine = solve_all_electron_atom(14, si_occ, xc="lda", n_grid=6000)
 
     assert isinstance(carbon, RadialAtomResult)
-    assert carbon.converged and silicon.converged and fine.converged
+    assert carbon.converged and silicon.converged
     assert carbon.r_grid.dtype == np.float64 and not carbon.r_grid.flags.writeable
     assert not carbon.effective_potential.flags.writeable
     assert not carbon.radial_wavefunctions[(2, 0)].flags.writeable
 
     # NIST SRD 141 non-relativistic spherical LDA (VWN) reference values in Hartree.
-    assert carbon.total_energy == pytest.approx(-37.425749, abs=2.0e-4)
-    assert carbon.eigenvalues[(1, 0)] == pytest.approx(-9.947718, abs=2.0e-4)
-    assert carbon.eigenvalues[(2, 0)] == pytest.approx(-0.500866, abs=2.0e-4)
-    assert carbon.eigenvalues[(2, 1)] == pytest.approx(-0.199186, abs=2.0e-4)
-
-    # The total energy accumulates core discretization error. Verify that
-    # doubling the default grid reduces it at the expected second-order rate.
-    reference = -288.198397
-    assert abs(fine.total_energy - reference) < 0.3 * abs(silicon.total_energy - reference)
-    assert fine.total_energy == pytest.approx(silicon.total_energy, abs=2.0e-4)
-    assert fine.total_energy == pytest.approx(reference, abs=2.0e-4)
-    assert silicon.eigenvalues[(1, 0)] == pytest.approx(-65.184426, abs=2.0e-4)
-    assert silicon.eigenvalues[(2, 0)] == pytest.approx(-5.075056, abs=2.0e-4)
-    assert silicon.eigenvalues[(2, 1)] == pytest.approx(-3.514938, abs=2.0e-4)
-    assert silicon.eigenvalues[(3, 0)] == pytest.approx(-0.398139, abs=2.0e-4)
-    assert silicon.eigenvalues[(3, 1)] == pytest.approx(-0.153293, abs=2.0e-4)
+    c_levels = {(1, 0): -9.947718, (2, 0): -0.500866, (2, 1): -0.199186}
+    si_levels = {
+        (1, 0): -65.184426, (2, 0): -5.075056, (2, 1): -3.514938,
+        (3, 0): -0.398139, (3, 1): -0.153293,
+    }
+    for z, state, occ, reference, levels in (
+        (6, carbon, c_occ, -37.425749, c_levels),
+        (14, silicon, si_occ, -288.198397, si_levels),
+    ):
+        fine = solve_all_electron_atom(z, occ, xc="lda", n_grid=6000)
+        assert fine.converged
+        for orbital, expected in levels.items():
+            assert state.eigenvalues[orbital] == pytest.approx(expected, abs=2.0e-4)
+            assert fine.eigenvalues[orbital] == pytest.approx(expected, abs=2.0e-4)
+        # The total energy accumulates second-order core discretization error.
+        # Doubling the resolution should remove three quarters of that error.
+        change = fine.total_energy - state.total_energy
+        assert abs(change) < 2.0e-4
+        assert fine.total_energy == pytest.approx(reference, abs=2.0e-4)
+        assert fine.total_energy + change / 3 == pytest.approx(reference, abs=1.0e-5)
 
 
 @pytest.mark.parametrize(

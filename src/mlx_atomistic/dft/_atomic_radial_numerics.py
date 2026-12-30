@@ -7,7 +7,7 @@ from typing import Literal
 
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.linalg import eigh, eigh_tridiagonal
+from scipy.linalg import eigh, eigh_tridiagonal, solveh_banded
 from scipy.special import gamma as sp_gamma
 
 from mlx_atomistic.dft.pseudopotentials import (
@@ -477,9 +477,8 @@ def solve_radial_channel(
     off = -0.5 * inv_h2 / (rp[:-1] * rp[1:])
 
     if nonlocal_channel is None:
-        # The shortest radial spacing dominates the matrix norm. Its default
-        # absolute tolerance can lose several digits in low orbital energies.
-        # Use LAPACK DSTEBZ's recommended twice-safe-minimum tolerance.
+        # The shortest radial spacing dominates the matrix norm. Use the
+        # absolute tolerance recommended by LAPACK DSTEBZ for low levels.
         evals, evecs = eigh_tridiagonal(
             diag,
             off,
@@ -488,6 +487,16 @@ def solve_radial_channel(
             lapack_driver="stebz",
             tol=2.0 * np.finfo(np.float64).tiny,
         )
+        # PBE differentiates the density twice. A tiny local error in an
+        # otherwise accurate eigenvector can dominate the SCF residual.
+        # One inverse step below the spectrum uses a positive definite
+        # tridiagonal factorization without pivoting for all states.
+        shift = evals[0] - max(abs(evals[0]), 1.0)
+        band = np.zeros((2, n_grid))
+        np.subtract(diag, shift, out=band[0])
+        band[1, :-1] = off
+        evecs = solveh_banded(band, evecs, lower=True, overwrite_ab=True, overwrite_b=True)
+        del band
     else:
         betas, coupling = nonlocal_channel
         proj = betas * np.sqrt(step * rp)[None, :]
