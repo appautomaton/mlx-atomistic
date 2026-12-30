@@ -42,6 +42,55 @@ def test_macos_admits_normal_pressure_replays(monkeypatch, free, observed, outst
     assert receipt["growth_bytes"] == free - free // 4 - outstanding
 
 
+@pytest.mark.parametrize("gib", [8, 16, 32, 64, 128, 256])
+def test_macos_capacity_replay_uses_free_pages_and_outstanding_once(monkeypatch, gib):
+    total = gib * GIB
+    peer = os.getpid() + 1
+    monkeypatch.setattr(gate, "recent_swapout", lambda *a, **kw: False)
+    monkeypatch.setattr(gate, "process_usage", lambda pid: (42, GIB // 4))
+    for hint in (0, total // 3):
+        # Cold files and dirty or actively read files are indistinguishable.
+        host = HostMemory(total, total // 2, False, 0, hint)
+        monkeypatch.setattr(gate, "host_memory", lambda host=host: host)
+        empty = gate._decide({}, None, 0)
+        assert empty["project_limit_bytes"] == total * 65 // 100
+        assert empty["growth_bytes"] == 3 * total // 8
+        report = gate._decide({peer: (42, GIB)}, None, 0)
+        assert report["growth_bytes"] == empty["growth_bytes"] - (768 << 20)
+        assert report["outstanding_bytes"] == 768 << 20
+
+
+def test_status_separates_ledger_and_overlapping_local_storage(monkeypatch):
+    pid = os.getpid()
+    rows = {pid: (17, 6 * GIB)}
+    monkeypatch.setattr(gate, "recent_swapout", lambda *a, **kw: False)
+    monkeypatch.setattr(gate, "process_usage", lambda p: (17, 4 * GIB))
+    monkeypatch.setattr(gate, "transact", lambda name, decide: decide(rows.copy()))
+    monkeypatch.setattr(gate, "_deferred", (pid, 17, GIB))
+    host = HostMemory(16 * GIB, 8 * GIB, False, 1, page_size=4096)
+    monkeypatch.setattr(gate, "host_memory", lambda: host)
+    modules = {}
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(modules=modules))
+    launcher = gate.status()
+    assert launcher["page_size_bytes"] == 4096
+    assert launcher["mlx_active_bytes"] is launcher["mlx_cache_bytes"] is None
+    assert launcher["process_known_bytes"] == 4 * GIB
+    assert launcher["deferred_bytes"] == GIB and launcher["grant_bytes"] == 6 * GIB
+    for active, expected in ((GIB, 4 * GIB), (4 * GIB, 5 * GIB)):
+        modules["mlx.core"] = SimpleNamespace(
+            get_active_memory=lambda active=active: active, get_cache_memory=lambda: GIB
+        )
+        report = gate.status()
+        assert report["mlx_active_bytes"] == active and report["mlx_cache_bytes"] == GIB
+        assert report["process_footprint_bytes"] == 4 * GIB
+        assert report["process_known_bytes"] == expected
+        assert report["outstanding_bytes"] == 2 * GIB
+        assert report["growth_bytes"] == launcher["growth_bytes"]
+    rows.clear()
+    assert gate.status()["deferred_bytes"] == 0
+    assert gate.status()["process_count"] == 0 and not rows
+
+
 def test_macos_headroom_is_shared_and_pressure_wins(monkeypatch):
     monkeypatch.setattr(gate, "recent_swapout", lambda name, pages, live: False)
     available = [12 * GIB]

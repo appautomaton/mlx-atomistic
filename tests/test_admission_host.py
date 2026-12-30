@@ -28,10 +28,13 @@ def test_native_host_snapshot() -> None:
     assert isinstance(sample.pressure, bool)
     if sys.platform == "darwin":
         assert isinstance(sample.swapouts, int) and sample.swapouts >= 0
+        assert sample.page_size == os.sysconf("SC_PAGE_SIZE")
         assert sum(sample.breakdown().values()) == sample.total
+        assert "purgeable" in sample.overlapping()
     else:
         assert sample.swapouts is None
         assert sample.breakdown() == {}
+        assert sample.overlapping() == {}
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="native telemetry only")
@@ -108,6 +111,44 @@ def test_darwin_vm_statistics_rev1_layout():
     # The Mach interface uses a count of 32-bit integers, including the 64-bit fields.
     assert ctypes.sizeof(host._VMStatistics64Rev1) == 38 * 4
     assert host._VMStatistics64Rev1.swapouts.offset == 120
+
+
+@pytest.mark.parametrize("page", [4096, 16384])
+def test_darwin_cache_views_keep_the_sampled_page_size_and_never_sum(monkeypatch, page):
+    stats = host._VMStatistics64Rev1(
+        free_count=100, speculative_count=10, external_page_count=110,
+        inactive_count=80, purgeable_count=70, internal_page_count=90,
+    )
+    counters = {
+        b"hw.memsize": 8 << 30,
+        b"kern.memorystatus_vm_pressure_level": 1,
+        b"vm.page_free_count": 60,
+        b"vm.page_speculative_count": 10,
+    }
+
+    def read(name, value):
+        if name not in counters:
+            raise OSError("optional counter unavailable")
+        return counters[name]
+
+    monkeypatch.setattr(host, "sys", type("System", (), {"platform": "darwin"}))
+    monkeypatch.setattr(host, "_sysctl_int", read)
+    monkeypatch.setattr(host, "_darwin_vm_stats", lambda: stats)
+    with monkeypatch.context() as patch:
+        patch.setattr(host.os, "sysconf", lambda key: page)
+        sample = host._darwin_host_memory()
+    assert sample.page_size == page
+    assert sample.total == 8 << 30 and sample.available == 70 * page
+    assert sample.breakdown()["file_backed_excluding_speculative"] == 100 * page
+    assert sample.cache_hint == 100 * page
+    views = {"speculative": 10 * page, "purgeable": 70 * page, "inactive": 80 * page}
+    assert sample.overlapping() == views
+    counters.update({b"vm.page_reusable_count": 55, b"vm.page_cleaned_count": 2})
+    assert sample.overlapping() == {**views, "reusable": 55 * page, "cleaned": 2 * page}
+    assert sum(sample.breakdown().values()) == sample.total
+    monkeypatch.setattr(host.os, "sysconf", lambda key: 0)
+    with pytest.raises(OSError, match="invalid macOS"):
+        host._darwin_host_memory()
 
 
 @pytest.mark.parametrize(("direct", "expected"), [(3, 5), (12, 8), (None, 8)])

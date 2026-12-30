@@ -26,13 +26,14 @@ class HostMemory(NamedTuple):
     swapouts: int | None = None
     cache_hint: int = 0
     vm: _VMStatistics64Rev1 | None = None
+    page_size: int | None = None
 
     def breakdown(self) -> dict[str, int]:
         """Partition one Mach snapshot without adding overlapping process counters."""
         if self.vm is None:
             return {}
         stats = self.vm
-        page_size = os.sysconf("SC_PAGE_SIZE")
+        page_size = self.page_size or os.sysconf("SC_PAGE_SIZE")
         # Speculative file pages are already in free_count. Internal pages
         # include reusable allocations. Neither category should be added twice.
         parts = {
@@ -53,6 +54,27 @@ class HostMemory(NamedTuple):
         # Leave any discrepancy visible. Never use it to increase a grant.
         parts["unclassified"] = self.total - sum(parts.values())
         return parts
+
+    def overlapping(self) -> dict[str, int]:
+        """Show additional views of the same pages, outside the physical breakdown."""
+        if self.vm is None:
+            return {}
+        page = self.page_size or os.sysconf("SC_PAGE_SIZE")
+        views = {
+            "speculative": self.vm.speculative_count * page,
+            "purgeable": self.vm.purgeable_count * page,
+            "inactive": self.vm.inactive_count * page,
+        }
+        # These optional queues are sampled only for inspection. They need
+        # not be synchronized with the Mach snapshot and confer no credit.
+        if sys.platform == "darwin":
+            for name in ("reusable", "cleaned"):
+                try:
+                    count = _sysctl_int(f"vm.page_{name}_count".encode(), ctypes.c_uint32())
+                except OSError:
+                    continue
+                views[name] = count * page
+        return views
 
 
 class _VMStatistics64Rev1(ctypes.Structure):
@@ -182,14 +204,14 @@ def _darwin_host_memory() -> HostMemory:
         free_pages = min(free_pages, direct_free + speculative)
     available = free_pages * page_size
     pressure = _sysctl_int(b"kern.memorystatus_vm_pressure_level", ctypes.c_uint32())
-    if total <= 0 or available < 0:
+    if total <= 0 or page_size <= 0 or available < 0:
         raise OSError("invalid macOS memory counters")
     # External pages can be dirty. Use the larger signal only to scale a
     # small-job buffer, never as extra bytes that a caller can allocate.
     cache_pages = max(stats.purgeable_count, stats.non_speculative_files)
     return HostMemory(
         total, min(total, available), pressure != _DISPATCH_MEMORYPRESSURE_NORMAL,
-        stats.swapouts, min(total, cache_pages * page_size), stats,
+        stats.swapouts, min(total, cache_pages * page_size), stats, page_size,
     )
 
 
