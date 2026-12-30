@@ -528,6 +528,36 @@ def test_mlx_cell_blocks_cover_periodic_cell_list_pairs_without_compaction():
     assert candidate.fallback_reason is None
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("skew", [False, True])
+def test_periodic_candidates_counted_in_one_bin_pass(monkeypatch, workers, skew):
+    from mlx_atomistic import neighbors as neighbors_module
+
+    # Two occupied bins, with aliased periodic offsets. The first has 3
+    # atoms, the second 2, so the three visits emit 3, 6 and 1 candidates.
+    cell = Cell.triclinic([[4, 0, 0], [0.5, 4, 0], [0, 0, 4]]) if skew else Cell.cubic(4)
+    positions = np.array([[x, 0.1, 0.1] for x in (0.2, 0.5, 1.1, 2.4, 3.3)], dtype=np.float32)
+    calls = 0
+
+    def counted_build(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return build_periodic_cell_list(*args, **kwargs)
+
+    monkeypatch.setattr(cell_list_module, "build_periodic_cell_list", counted_build)
+    monkeypatch.setattr(neighbors_module, "build_periodic_cell_list", counted_build)
+    neighbors = build_neighbor_list(
+        positions, cell, cutoff=1.75, skin=0.0, backend="periodic_cell_list", max_workers=workers,
+    )
+    assert calls == 1
+    assert neighbors.candidate_count == 10
+    assert neighbors.estimated_candidate_bytes == 6 * (3 * 4 + 1)
+    assert neighbors.compaction_backend == "cpu_distance_filter"
+    np.testing.assert_array_equal(
+        neighbors.pairs, [[0, 1], [0, 2], [0, 4], [1, 2], [1, 4], [2, 3], [3, 4]],
+    )
+
+
 def test_staged_neighbor_metadata_reports_candidate_waste_for_all_cell_backends():
     positions = np.array(
         [
