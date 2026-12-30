@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import scipy.linalg
@@ -23,6 +24,9 @@ from mlx_atomistic.qc.integrals import (
 )
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.ladder_thc import _CorrectedLadder
 
 __all__ = [
     "RICCSDConfig",
@@ -857,12 +861,15 @@ def _compute_t1_dressed_residuals(
     f_vv: np.ndarray,
     f_ov: np.ndarray,
     ovov: np.ndarray,
+    *,
+    ladder: _CorrectedLadder | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate exact closed-shell T1-dressed RI-CCSD residuals ``(R1, R2)``.
 
     Uses similarity-transformed three-center RI tensors ``Bb = e^{-T1} B e^{T1}``
     and Fock blocks ``fb`` so all linear through quartic ``T1`` couplings and
     non-canonical Fock terms are included exactly without allocating ``(v,v,v,v)``.
+    A supplied ``ladder`` replaces only the four-virtual contraction.
     """
 
     n_aux, n_o, n_v = b_ov.shape
@@ -996,7 +1003,7 @@ def _compute_t1_dressed_residuals(
     del w_oooo
     r2 += (w_ij_kl @ t2_ij_cd).reshape(n_o, n_o, n_v, n_v)
     del w_ij_kl, t2_ij_cd
-    r2 += _contract_vvvv_ladder(bb_vv, t2)
+    r2 += _contract_vvvv_ladder(bb_vv, t2) if ladder is None else ladder(t1, t2)
     r2 += r2_pair
     r2 += r2_pair.transpose(1, 0, 3, 2)
     del bb_vv, r2_pair
@@ -1051,6 +1058,23 @@ def run_riccsd(
             ``system``, orbital counts or matrices are invalid, frozen-core settings
             are inconsistent, HOMO-LUMO gaps are non-positive, or amplitudes diverge
             to non-finite values.
+    """
+
+    return _solve_riccsd(rhf, integrals, b_tensor=b_tensor, system=system, config=config)
+
+
+def _solve_riccsd(
+    rhf: RHFResult,
+    integrals: RIIntegrals | None = None,
+    *,
+    b_tensor: np.ndarray | None = None,
+    system: MolecularSystem | None = None,
+    config: RICCSDConfig | None = None,
+    ladder: _CorrectedLadder | None = None,
+) -> RICCSDResult:
+    """Solve for `run_riccsd`, optionally with an approximate ladder that corrects itself.
+
+    Convergence always requires a residual with the exact ladder.
     """
 
     cfg = RICCSDConfig() if config is None else config
@@ -1135,6 +1159,11 @@ def run_riccsd(
     work_bytes = _ccsd_workspace_bytes(
         n_aux, n_ao, n_occ_active, n_virt, history, symmetrize=symmetrize_chunks
     )
+    if ladder is not None:
+        # The fit runs before any amplitude exists, beside the two denominators.
+        fit, held = ladder.workspace_bytes(n_aux, n_occ_active, n_virt)
+        singles = n_occ_active * n_virt
+        work_bytes = max(work_bytes + held, 8 * (singles + singles**2) + fit)
     if cfg.include_triples and n_occ_active > 1 and n_virt > 1:
         # At the handoff only t1, t2 and ovov survive above the existing
         # Fock blocks and the MO factors charged below. The two stages run
@@ -1165,6 +1194,8 @@ def run_riccsd(
         c_vir,
         symmetrize_chunks=symmetrize_chunks,
     )
+    if ladder is not None:
+        ladder.prepare(c_occ, c_vir, b_ov, b_vv)
     del resolved_b, c_occ, c_vir
     b_ov_2d = np.ascontiguousarray(b_ov.reshape(n_aux, n_occ_active * n_virt))
     ovov = (b_ov_2d.T @ b_ov_2d).reshape(n_occ_active, n_virt, n_occ_active, n_virt)
@@ -1191,7 +1222,10 @@ def run_riccsd(
         f_vv,
         f_ov,
         ovov,
+        ladder=ladder,
     )
+    if ladder is not None:
+        ladder.settle(r1, r2, t1, t2, b_ov, b_vv, tolerance=cfg.amplitude_tol)
     if not (np.all(np.isfinite(r1)) and np.all(np.isfinite(r2))):
         msg = "RI-CCSD initial residuals contain non-finite values"
         raise ValueError(msg)
@@ -1250,6 +1284,18 @@ def run_riccsd(
             f_vv,
             f_ov,
             ovov,
+            ladder=ladder,
+        )
+        exact = ladder is None or ladder.settle(
+            r1_next,
+            r2_next,
+            t1_next,
+            t2_next,
+            b_ov,
+            b_vv,
+            tolerance=cfg.amplitude_tol,
+            energy_settled=abs(e_next - e_curr) <= cfg.energy_tol,
+            final=it == cfg.max_iterations,
         )
         if not (np.all(np.isfinite(r1_next)) and np.all(np.isfinite(r2_next))):
             msg = f"RI-CCSD residuals diverged to non-finite values at iteration {it}"
@@ -1265,10 +1311,12 @@ def run_riccsd(
         del t1_next, t2_next, r1_next, r2_next
         max_residual = res_next
 
-        if de <= cfg.energy_tol and max_residual <= cfg.amplitude_tol:
+        if exact and de <= cfg.energy_tol and max_residual <= cfg.amplitude_tol:
             converged = True
             break
 
+    if ladder is not None:
+        ladder.release()
     e_corr = e_curr
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
