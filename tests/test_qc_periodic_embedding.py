@@ -959,12 +959,19 @@ def test_metal_ewald_skips_empty_images_and_preserves_cutoff_and_self(monkeypatc
         assert counts["product"] == 3 < len(shifts)
         np.testing.assert_allclose(phi, [2 * math.erfc(1.0) / 5], atol=1e-7, rtol=0)
         np.testing.assert_allclose(field, 0.0, atol=1e-7, rtol=0)
-        phi, field = module._ewald_real_mlx_fp32(
-            *args[:4], np.zeros((1, 3)), shifts, alpha=0.2, r_cut=1e-7
-        )
-        assert counts["fallback"] == 1
-        np.testing.assert_allclose(phi, [-0.4 / math.sqrt(math.pi)], atol=1e-14, rtol=0)
-        np.testing.assert_array_equal(field, np.zeros((1, 3)))
+        # The second shift lies outside the cutoff but inside the self tolerance.
+        # Pruning by the real cutoff alone would drop its FP64 correction.
+        for index, offset in enumerate((0.0, 5e-13), start=1):
+            phi, field = module._ewald_real_mlx_fp32(
+                *args[:4],
+                np.zeros((1, 3)),
+                np.array([[offset, 0.0, 0.0]]),
+                alpha=0.2,
+                r_cut=1e-14,
+            )
+            assert counts["fallback"] == index
+            np.testing.assert_allclose(phi, [-0.4 / math.sqrt(math.pi)], atol=1e-14, rtol=0)
+            np.testing.assert_array_equal(field, np.zeros((1, 3)))
 
 
 @pytest.mark.gpu
