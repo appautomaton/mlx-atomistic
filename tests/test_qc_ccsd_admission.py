@@ -1,5 +1,6 @@
 """Test CCSD and perturbative triples admission with small CPU arrays."""
 
+import weakref
 from dataclasses import replace
 
 import numpy as np
@@ -36,6 +37,41 @@ def reference():
 
 def _unexpected(*args, **kwargs):
     pytest.fail("allocation ran before admission")
+
+
+def test_ccsd_reuses_the_occupied_dressing_and_releases_it_before_the_ladder(
+    reference, monkeypatch
+):
+    rhf, shape = reference
+    factors = np.random.default_rng(7).normal(scale=0.08, size=shape.shape)
+    factors = (factors + factors.transpose(0, 2, 1)) * 0.5
+    transform = ccsd._transform_b_to_mo_blocks
+    ladder = ccsd._contract_vvvv_ladder
+    products = []
+    counts = []
+
+    class TrackedOV(np.ndarray):
+        def __matmul__(self, rhs):
+            result = np.asarray(self) @ rhs
+            if self.shape == (4 * 2, 3) and rhs.shape == (3, 2):
+                products.append(weakref.ref(result))
+            return result
+
+    def track_factors(*args, **kwargs):
+        oo, ov, vv = transform(*args, **kwargs)
+        return oo, ov.view(TrackedOV), vv
+
+    def check_lifetime(*args):
+        counts.append(len(products))
+        assert all(product() is None for product in products)
+        products.clear()
+        return ladder(*args)
+
+    monkeypatch.setattr(ccsd, "_transform_b_to_mo_blocks", track_factors)
+    monkeypatch.setattr(ccsd, "_contract_vvvv_ladder", check_lifetime)
+    result = ccsd.run_riccsd(rhf, b_tensor=factors)
+    assert result.converged
+    assert counts == [1] * (1 + result.iterations)
 
 
 def test_correlation_factor_checks_shape_and_budget_before_staging(reference, monkeypatch):

@@ -123,17 +123,76 @@ def test_returned_residuals_are_direct_even_when_iteration_limit_is_reached():
         observer=observer,
     )
 
+    work = observer.snapshot()["work_counters"]
+    # Two projected 2 x 2 solves, then the compact X and H(X) stacks.
+    bands = result.eigenvalues.size
+    assert work["cpu_bridge_calls"] == 4
+    assert work["cpu_bridge_elements"] == 2 * bands**2 + 2 * bands * basis.active_count
     np.testing.assert_allclose(
         np.asarray(result.residuals),
         _direct_result_residuals(operator, result),
         atol=2e-7,
     )
     assert not result.converged
-    work = observer.snapshot()["work_counters"]
     assert work["davidson_hv_new_vectors"] == 2
     final_event = observer.snapshot()["events"][-1]
     assert final_event["event"] == "davidson_iteration"
     assert final_event["residual_source"] == "direct_operator"
+
+
+@pytest.mark.parametrize("detail_events", [None, False, True])
+def test_terminal_band_scan_requires_a_detailed_event(monkeypatch, detail_events):
+    _, operator = _problem()
+    observer = None if detail_events is None else RuntimeObserver(detail_events=detail_events)
+    scan = _DavidsonEngine._unconverged_indices
+    counts = []
+
+    def record_scan(ritz_pair, tolerance):
+        indices = scan(ritz_pair, tolerance)
+        counts.append(indices.size)
+        return indices
+
+    monkeypatch.setattr(_DavidsonEngine, "_unconverged_indices", staticmethod(record_scan))
+    # Stop before any correction step needs its own band indices.
+    result = solve_periodic_eigenproblem(
+        operator,
+        n_bands=2,
+        config=PeriodicDavidsonConfig(max_iterations=1, tolerance=1e-12, max_subspace_size=6),
+        observer=observer,
+    )
+    assert not result.converged
+    assert counts == ([2] if detail_events else [])
+    if observer is not None:
+        events = observer.snapshot()["events"]
+        assert [
+            event["unconverged_band_count"]
+            for event in events
+            if event["event"] == "davidson_iteration"
+        ] == counts
+
+
+def test_observed_rayleigh_sum_keeps_float64_precision_without_another_eval(monkeypatch):
+    basis, _ = _problem()
+    raw = np.zeros((1, basis.active_count), dtype=np.complex64)
+    raw[0, :3] = (1, 1j, 1)
+    vectors = basis._state_from_compact(mx.array(raw))
+    # A float32 sum loses the middle contribution before cancellation.
+    action = np.zeros_like(raw)
+    action[0, :3] = (2**24, 1j, -(2**24))
+    applied = basis._state_from_compact(mx.array(action), kind="hamiltonian_action")
+    mx.eval(vectors.values, applied.values)
+    observer = RuntimeObserver()
+
+    def unexpected_eval(*args):
+        pytest.fail("Davidson already evaluated both stacks across lanes")
+
+    monkeypatch.setattr(mx, "eval", unexpected_eval)
+    quotients = periodic_davidson_subspace._rayleigh_quotients_float64(
+        vectors, applied, observer=observer
+    )
+    assert quotients.dtype == np.float64
+    np.testing.assert_array_equal(quotients, [1 / 3])
+    assert observer.snapshot()["work_counters"]["device_materializations"] == 0
 
 
 def test_direct_validation_refines_the_rayleigh_quotient_without_another_hpsi():
