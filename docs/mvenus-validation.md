@@ -329,7 +329,12 @@ Compare excitation energies in eV. Ground-state totals for different
 atom counts have different reference energies.
 
 Use the same aligned frame, verify the real atom indices are strictly
-nested and check both boundaries as above. For each region, obtain
+nested and check both boundaries as above. To isolate a region change,
+keep orbital and fitting basis families and grid settings fixed. The
+matcher does not enforce those choices across regions. A change in
+basis alone can shift the energy of a well-matched state.
+
+For each region, obtain
 the orbital basis, the restricted Kohn–Sham result and its paired
 `run_ri_tda` result. Keep these three objects together. Release the
 integral factors once their last calculation finishes. The following
@@ -359,7 +364,10 @@ If the selected root is at the top of a truncated window, solve for
 an upper neighbor before retrying. Do not substitute a different root.
 
 Each TDA result needs its original orbitals. Older results without a
-reference fingerprint cannot be checked by this helper. A match alone
+reference fingerprint cannot be checked by this helper. The default
+1 meV neighbor screen is smaller than the roughly 2.7 meV iterative
+search tolerance on the FP32 route. Refine close cases in FP64 before
+interpreting small differences. A match alone
 does not verify frame alignment, SCF stability, the chemical partition
 or numerical convergence. Check those separately. Choose a tolerance
 for the observable before comparing successive changes.

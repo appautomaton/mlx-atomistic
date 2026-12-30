@@ -132,14 +132,17 @@ def _workspace(frame: _Frame, other: _Frame) -> int:
     na, nb = basis.n_ao, target.n_ao
     roots = len(x.excitation_energies)
     # Root Gram matrix, unit conversion, X equality and AO metric checks.
-    checks = max(roots**2, 16 * roots, x.amplitudes.size, (na + a.n_mo) * a.n_mo)
+    # Comparing X to the reported amplitudes needs one boolean per element.
+    checks = max(roots**2, 16 * roots, (x.amplitudes.size + 7) // 8, (na + a.n_mo) * a.n_mo)
     # Contiguous orbital slices and possibly S.T, occupied and virtual maps,
     # one half-transformed product and one projection or residual at a time.
     copies = na * a.n_mo + nb * b.n_mo + na * nb
     maps = x.n_occ_active * y.n_occ_active + x.n_virt * y.n_virt
     products = max(na * b.n_mo, y.n_occ_active * x.n_virt)
     scoring = 3 * y.n_occ_active * y.n_virt + 3 * len(y.excitation_energies)
-    return 8 * max(checks, copies + maps + products + scoring) + 65536
+    # A contiguous copy of the transposed overlap needs its own finite check.
+    project = copies + max((na * nb + 7) // 8, maps + products + scoring)
+    return 8 * max(checks, project) + 65536
 
 
 def _project(
@@ -198,8 +201,9 @@ def match_local_tda_state(
 
     The caller supplies aligned geometries and checks nesting, charge
     conventions, SCF stability and numerical convergence for the intended
-    observable. This comparison tests transition character. It cannot
-    establish that a quantum region is large enough.
+    observable. To isolate a region change, keep orbital and fitting basis
+    families and grid settings fixed. These choices are not checked across
+    regions. A match alone cannot establish that a region is large enough.
 
     Args:
         reference: Original basis and the paired results from run_rks and run_ri_tda.
@@ -249,6 +253,12 @@ def match_local_tda_state(
     _check_metric(target, "target")
     cross = a.overlap_matrix if same_basis else compute_cross_ao_overlap(ba, bb)
     j, signed, forward, rival_y, outside_y = _project(reference, target, i, cross)
+    if abs(signed) < overlap and outside_y >= overlap:
+        raise StateTrackingError(
+            f"Best target overlap {abs(signed):g} is below {overlap:g}. "
+            f"An omitted root could have overlap up to {outside_y:g}. "
+            "Solve for more target roots before comparing"
+        )
     _check_isolation(y, j, gap, "target")
     k, reverse_signed, reverse, rival_x, outside_x = _project(target, reference, j, cross.T)
     if k != i:

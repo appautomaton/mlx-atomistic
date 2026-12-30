@@ -134,13 +134,16 @@ def test_sign_and_same_basis_reuse(frames, monkeypatch):
     assert qc.match_local_tda_state(left, left, state_index=1).excitation_energy_shift_ev == 0
 
 
-def test_reject_window_edge_even_when_match_is_good(frames):
+@pytest.mark.parametrize(
+    ("n", "reason"), [(3, "omitted root.*more target roots"), (4, "truncated")]
+)
+def test_reject_missing_or_unsupported_match(frames, n, reason):
     left, (basis, ground, roots) = frames
-    # Keep exactly the first four roots. S4 now has no upper neighbor.
+    # The local state is either missing or at the edge with no upper neighbor.
     short = replace(
-        roots, **{k: v[:4] for k, v in vars(roots).items() if isinstance(v, np.ndarray)}
+        roots, **{k: v[:n] for k, v in vars(roots).items() if isinstance(v, np.ndarray)}
     )
-    with pytest.raises(qc.StateTrackingError, match="truncated"):
+    with pytest.raises(qc.StateTrackingError, match=reason):
         qc.match_local_tda_state(left, (basis, ground, short), state_index=2)
 
 
