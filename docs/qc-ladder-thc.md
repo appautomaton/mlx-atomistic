@@ -2,22 +2,22 @@
 
 `run_riccsd_thc` is an experimental alternative to `run_riccsd` for closed-shell
 molecules on the CPU. It solves the same equations to the same residual
-tolerance and replaces most evaluations of the slowest contraction with a
+tolerance and can replace repeated four-virtual contractions with a
 low-rank approximation. `run_riccsd` stays the default and does not use it.
 
-**There is no general speed recommendation yet.** Four small cases were timed
-in one development session. Two ran faster, one took the same time and one ran slower. They
-do not show where the approximation starts to pay, and they do not describe
-other molecules or whole basis families. Start with `run_riccsd`, and time both on
-your own system before choosing this route. Stretched N₂ often
-abandoned the approximation and repeated the work with `run_riccsd`.
+**Compare complete solves.** Fitting, correction steps and extra iterations
+can outweigh the reduction in exact contractions. The fit also needs
+memory for additional factors. In a stretched N₂ regression the approximation
+stalls and the solver restarts on the original path. There is no automatic
+size threshold.
 
 ## Example
 
 ```python
-from mlx_atomistic.qc import MolecularSystem, build_ri_integrals, load_basis, run_rhf
-from mlx_atomistic.qc.ccsd import RICCSDConfig
-from mlx_atomistic.qc.ladder_thc import run_riccsd_thc
+from mlx_atomistic.qc import (
+    MolecularSystem, RHFConfig, RICCSDConfig, build_ri_integrals, load_basis,
+    run_rhf, run_riccsd_thc,
+)
 
 system = MolecularSystem.from_positions(
     ["O", "H", "H"],
@@ -25,8 +25,10 @@ system = MolecularSystem.from_positions(
     unit="bohr",
 )
 basis = load_basis(system, "def2-tzvp")
-integrals = build_ri_integrals(system, basis, aux_basis_mp2="def2-tzvp-ri")
-rhf = run_rhf(integrals)
+integrals = build_ri_integrals(
+    system, basis, aux_basis_mp2="def2-tzvp-ri", eri_backend="cpu", eri_precision="fp64",
+)
+rhf = run_rhf(integrals, config=RHFConfig(backend="cpu"))
 
 result = run_riccsd_thc(
     rhf, integrals, system=system, basis=basis, config=RICCSDConfig(frozen_core=True)
@@ -81,37 +83,13 @@ without converging, so check `result.ccsd.converged`.
 Nothing else starts a fallback. Invalid inputs, non-finite values and refused
 memory raise an error.
 
-## Evidence
+## Verification
 
-Timings are `dev-qualitative` with `calibration_eligible=false`. Float64 on
-the CPU of one Apple M5 Max, 30 December 2026, frozen core, default settings and
-the matching `-ri` auxiliary basis. Times are medians of two to five runs in
-seconds and include the grid and the fit. Other work was not excluded from the
-machine. They were taken on the working tree before the first commit, and no
-receipt file was kept. Do not derive a threshold from them.
-
-| Molecule and basis | Occupied, virtual | Rank | `run_riccsd` | `run_riccsd_thc` | Iterations | Exact ladders |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Water, `def2-tzvp` | 4, 38 | 317 | 0.082 | 0.080 | 13, 20 | 14, 5 |
-| Methanol, `def2-tzvp` | 7, 77 | 673 | 1.28 | 0.97 | 15, 18 | 16, 5 |
-| Ethanol, `def2-svp` | 10, 59 | 573 | **0.72** | 0.88 | 16, 18 | 17, 6 |
-| Ethanol, `def2-tzvp` | 10, 116 | 1,072 | 7.8 | 6.0 | 15, 22 | 16, 4 |
-
-Pairs give `run_riccsd` first. Correlation energies agreed within 3e-10 Hartree.
-
-- **In these runs the contraction gained more than the calculation.** One approximate
-  ladder took about 12 ms instead of 64 ms for methanol and 87 ms instead of
-  411 ms for ethanol with `def2-tzvp`. The ladder was about 80% of `run_riccsd`
-  there. Extra iterations, the fit and the exact checks use up much of the gain.
-- **Peak memory was higher.** It rose from 93 to 99 MiB for methanol with
-  `def2-tzvp`, counting NumPy allocations.
-- **N₂ often falls back.** With `sto-3g` the attempt stalled at bond lengths of 2.1,
-  2.6, 3.0 and 3.7 Bohr. With `def2-svp` it converged at 2.1 and 2.6 Bohr and
-  stalled at 3.0 and 3.7 Bohr. It stopped after 41 to 61 approximate ladders, and the
-  function returned exactly the `run_riccsd` result.
-- **Other inputs were tried once each.** Water with diffuse functions, H₂S, water
-  with two embedded point charges, and water in the Cartesian `6-31g*` basis all
-  converged with five exact ladders. Energies agreed within 1e-10 Hartree.
+Compare a small calculation with `run_riccsd` using identical orbital and
+auxiliary bases, frozen cores, convergence settings and integrals. Require
+both results to converge. Compare the correlation energy and the maximum
+residual, then count the exact ladder contractions. Include any restart and
+grid setup when assessing the cost of a complete solve.
 
 The [tests](../tests/test_qc_ladder_thc.py) compare the contraction with explicit
 four-index integrals, using nonsymmetric dressed factors. They also check the
@@ -128,7 +106,7 @@ and orbital values at candidate points.
 - Read `factors.fit_error` first. The fit can stop at
   `max_points_per_orbital` before it reaches the tolerance.
 - `factors.ladder_error_bound(t1, t2)` is an upper bound on the error of the result.
-  It was about 100 to 200 times the actual error for water with `def2-tzvp`.
+  It can be conservative and cannot certify a converged CCSD state.
 - Compare with an exact contraction before using the result for an energy.
 
 ## Limits
@@ -137,7 +115,7 @@ and orbital values at candidate points.
 - The cost of the other CCSD terms is unchanged. Only the ladder uses the low-rank
   form, so the method does not have the lower overall scaling of
   [rank-reduced coupled cluster](https://doi.org/10.1063/5.0077770).
-- No molecule larger than ethanol and no element heavier than sulfur was tested.
+- The small regression systems give no performance guarantee for larger molecules.
 - `max_iterations` applies to the attempt and again to the restart. A failed
   attempt costs more than calling `run_riccsd` directly.
 - `include_triples=True` works as in `run_riccsd`. The triples themselves are unchanged.

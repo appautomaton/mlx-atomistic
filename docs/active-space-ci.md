@@ -14,11 +14,9 @@ with `MLX_ATOMISTIC_DEVICE=cpu`.
 ```python
 import numpy as np
 
-from mlx_atomistic.qc import MolecularSystem, RHFConfig, build_ri_integrals, run_rhf
-from mlx_atomistic.qc.active_space import (
-    build_ri_active_space,
-    run_active_space_ci,
-    run_selected_ci,
+from mlx_atomistic.qc import (
+    MolecularSystem, RHFConfig, build_ri_active_space, build_ri_integrals,
+    run_active_space_ci, run_rhf, run_selected_ci,
 )
 
 for distance in (1.4, 3.7, 6.0):
@@ -65,7 +63,7 @@ auxiliary blocks without a four-index AO tensor.
 To supply an independent Hamiltonian, use real NumPy arrays in Hartree.
 
 ```python
-from mlx_atomistic.qc.active_space import ActiveSpaceHamiltonian
+from mlx_atomistic.qc import ActiveSpaceHamiltonian
 
 model = ActiveSpaceHamiltonian(
     one_body=np.array([[0.0, 0.2], [0.2, 1.0]]),

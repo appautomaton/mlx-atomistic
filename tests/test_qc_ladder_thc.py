@@ -29,6 +29,13 @@ def _reference(symbols, positions, basis_name, aux=None):
     return system, basis, integrals, run_rhf(integrals)
 
 
+def test_ladder_exports():
+    from mlx_atomistic import qc
+
+    for name in ladder_thc.__all__:
+        assert name in qc.__all__ and getattr(qc, name) is getattr(ladder_thc, name)
+
+
 @pytest.fixture(scope="module")
 def water():
     return _reference(*WATER, "def2-svp")

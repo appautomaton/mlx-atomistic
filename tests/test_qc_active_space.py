@@ -17,6 +17,13 @@ from mlx_atomistic.qc import (
 from mlx_atomistic.qc import active_space as ci
 
 
+def test_active_space_exports():
+    from mlx_atomistic import qc
+
+    for name in ci.__all__:
+        assert name in qc.__all__ and getattr(qc, name) is getattr(ci, name)
+
+
 def _model(n=3, na=2, nb=1):
     rng = np.random.default_rng(113)
     h = rng.normal(size=(n, n))
