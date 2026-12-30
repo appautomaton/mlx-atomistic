@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -629,14 +630,62 @@ def test_mlip_ensemble_large_baseline_precision_pairs_and_batched():
     np.testing.assert_allclose(p_pairs.force_mean, p_pbc.force_mean, atol=1e-5)
     np.testing.assert_allclose(p_pairs.atom_force_spread, p_pbc.atom_force_spread, atol=1e-5)
 
-    ef_e, ef_f = ens_d.energy_forces(pos)
-    np.testing.assert_allclose(ef_e, float(p_single.energy_mean), rtol=1e-6)
-    np.testing.assert_allclose(ef_f, p_single.force_mean, atol=1e-6)
+    for coords, kwargs, prediction in (
+        (pos, {}, p_single),
+        (np.stack([pos, pos2]), {}, p_batch),
+        (pos, {"cell": cell, "pairs": pairs}, p_pairs),
+    ):
+        ef_e, ef_f = ens_d.energy_forces(coords, **kwargs)
+        assert ef_e.dtype == ef_f.dtype == mx.float32
+        np.testing.assert_array_equal(ef_e, prediction.energy_mean.astype(np.float32))
+        np.testing.assert_array_equal(ef_f, prediction.force_mean)
+        forces_only = ens_d._runtime_forces(coords, **kwargs)
+        np.testing.assert_array_equal(forces_only, prediction.force_mean)
 
     singleton = MLIPEnsemble([diverse[0]], cutoff=6.0, atomic_numbers=z)
     sp = singleton.predict(pos)
     assert float(sp.energy_std.item()) == 0.0
     np.testing.assert_array_equal(np.asarray(sp.atom_force_spread), np.zeros((7,)))
+
+
+def test_mlip_ensemble_nve_declines_compilation_and_skips_uncertainty():
+    z, pos = _zundel_geometry()
+    # Opposing references lose the interaction signal if combined in float32.
+    models = [
+        BehlerParrinelloMLP(
+            BehlerParrinelloConfig(
+                (1, 8), 6.0, hidden_dims=(8,), atomic_reference_energies={8: reference}
+            ),
+            seed=seed,
+        )
+        for seed, reference in ((31, 1e8), (32, -1e8))
+    ]
+    ens = MLIPEnsemble(models, cutoff=6.0, atomic_numbers=z)
+    expected = ens.predict(pos)
+    velocities = mx.zeros_like(mx.array(pos))
+    eager = simulate_nve(
+        pos, velocities, force_terms=ens, config=SimulationConfig(dt=0.002, steps=2)
+    )
+    with (
+        patch.object(np, "std", side_effect=AssertionError("MD requested uncertainty")),
+        patch.object(ens, "_energy_components", wraps=ens._energy_components) as read_energies,
+    ):
+        result = simulate_nve(
+            pos,
+            velocities,
+            force_terms=ens,
+            config=SimulationConfig(
+                dt=0.002, steps=2, diagnostic_interval=2, compile_force_evaluator=True
+            ),
+        )
+    assert ens.supports_compile is False
+    assert read_energies.call_count == 2  # Only the initial and final diagnostics.
+    expected_energy = expected.energy_mean.astype(np.float32)
+    np.testing.assert_array_equal(result.potential_energy[0], expected_energy)
+    np.testing.assert_array_equal(result.potential_energy, eager.potential_energy[::2])
+    np.testing.assert_array_equal(result.sampled_positions, eager.sampled_positions)
+    np.testing.assert_array_equal(result.sampled_velocities, eager.sampled_velocities)
+    np.testing.assert_array_equal(result.final_state.forces, eager.final_state.forces)
 
 
 def test_pbc_triclinic_antisymmetry_chunked_angular_chan_variance_and_cache_restore(monkeypatch):
