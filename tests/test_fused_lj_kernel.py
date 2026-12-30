@@ -1740,15 +1740,21 @@ def test_md_cache_scope_bounds_allocator_without_clearing_each_rebuild(monkeypat
 
     monkeypatch.setattr(mx, "clear_cache", counted_clear_cache)
     monkeypatch.setattr(mx, "set_cache_limit", recorded_cache_limit)
+    requested = _effective_metal_md_cache_limit_bytes()
+    assert requested <= _MLX_MD_CACHE_LIMIT_BYTES
     with _bounded_metal_md_cache():
+        # MLX reports the enclosing limit only when the first setter returns.
+        # A tighter caller limit must be back in force before any rebuild.
+        previous = cache_transitions[0][1]
+        expected = [(requested, previous)]
+        if previous < requested:
+            expected.append((previous, requested))
+        assert cache_transitions == expected
         manager.update(positions)
         manager.update(positions)
 
     assert clear_calls == 0
-    assert cache_transitions[0][0] == _effective_metal_md_cache_limit_bytes()
-    assert cache_transitions[0][0] <= _MLX_MD_CACHE_LIMIT_BYTES
-    assert cache_transitions[1][0] == cache_transitions[0][1]
-    assert len(cache_transitions) == 2
+    assert cache_transitions == [*expected, (previous, min(previous, requested))]
 
 
 @pytest.mark.gpu
