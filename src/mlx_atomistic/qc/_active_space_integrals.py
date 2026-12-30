@@ -10,9 +10,9 @@ import numpy as np
 
 from mlx_atomistic import _admission
 
+from ._active_space_operators import _check_size, _DeterminantSpace, _readonly
 from ._dispatch import resident_factor_bytes
 from ._validation import validate_scf_integrals_pair
-from .active_space_operators import _check_size, _DeterminantSpace, _readonly
 from .excited import _require_nonneg_int
 from .integrals import RIIntegrals, _as_real_f64_contiguous, _scf_eri_precision
 from .rhf import RHFResult

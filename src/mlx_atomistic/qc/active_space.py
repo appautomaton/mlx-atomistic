@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .active_space_integrals import ActiveSpaceHamiltonian, _scalar, build_ri_active_space
-from .active_space_operators import _readonly
+from ._active_space_integrals import ActiveSpaceHamiltonian, _scalar, build_ri_active_space
+from ._active_space_operators import _readonly
 from .excited import _require_pos_int, davidson_eigensolver
 
 __all__ = [
