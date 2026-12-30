@@ -180,6 +180,10 @@ if TYPE_CHECKING:
         periodic_phonon_displaced_system,
         plan_periodic_phonon_displacements,
     )
+    from mlx_atomistic.dft.periodic_response import (
+        PeriodicLinearResponse,
+        periodic_linear_response,
+    )
     from mlx_atomistic.dft.periodic_scf import (
         PeriodicBandPointResult,
         PeriodicBandStructureResult,
@@ -435,6 +439,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "PeriodicKPointResult": ("mlx_atomistic.dft.periodic_scf", "PeriodicKPointResult"),
     "PeriodicKohnShamOperator": ("mlx_atomistic.dft.periodic_scf", "PeriodicKohnShamOperator"),
+    "PeriodicLinearResponse": ("mlx_atomistic.dft.periodic_response", "PeriodicLinearResponse"),
     "PeriodicNLCCXCResult": ("mlx_atomistic.dft.periodic_upf", "PeriodicNLCCXCResult"),
     "PeriodicPhononConfig": ("mlx_atomistic.dft.periodic_phonons", "PeriodicPhononConfig"),
     "PeriodicPhononConvergenceResult": (
@@ -610,6 +615,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "periodic_finite_difference_stress",
     ),
     "periodic_gth_local_forces": ("mlx_atomistic.dft.periodic_gth", "periodic_gth_local_forces"),
+    "periodic_linear_response": ("mlx_atomistic.dft.periodic_response", "periodic_linear_response"),
     "periodic_phonon_displaced_system": (
         "mlx_atomistic.dft.periodic_phonons",
         "periodic_phonon_displaced_system",
@@ -793,6 +799,7 @@ __all__ = [
     "PeriodicGeometryOptimizationStep",
     "PeriodicKPointResult",
     "PeriodicKohnShamOperator",
+    "PeriodicLinearResponse",
     "PeriodicNLCCXCResult",
     "PeriodicPhononConfig",
     "PeriodicPhononConvergenceResult",
@@ -890,6 +897,7 @@ __all__ = [
     "periodic_ewald_stress",
     "periodic_finite_difference_stress",
     "periodic_gth_local_forces",
+    "periodic_linear_response",
     "periodic_phonon_displaced_system",
     "periodic_scf_calculation_contract",
     "periodic_scf_execution_settings",

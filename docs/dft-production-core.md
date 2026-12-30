@@ -12,6 +12,10 @@ forces across ordinary fixed full-rank cells. Analytic periodic stress and a
 restartable variable-cell surface are verified for one bounded 2H-Silicon
 workflow.
 
+For a spin-paired GTH/PBE insulator, [static linear response](dft-periodic-response.md)
+computes the first-order density and forces for a cell-periodic perturbation
+on the CPU. It uses a converged fixed-occupation result.
+
 The periodic implementation has verified results for specific workloads, but
 is not broadly chemically certified. Capability claims are tied to the
 [material-validation summary](./benchmarks/dft-material-validation.md).

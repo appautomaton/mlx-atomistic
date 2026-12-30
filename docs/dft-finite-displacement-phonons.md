@@ -5,6 +5,10 @@ in a periodic cell or supercell. The calculation excludes general q-point
 interpolation, non-analytic LO-TO splitting, Raman and infrared intensities,
 and electron-phonon coupling.
 
+For a single force-constant column on a supported GTH/PBE insulator,
+[static linear response](dft-periodic-response.md) provides a separate
+CPU check using the original crystal and its occupied orbitals.
+
 ## Force-Constant Convention
 
 For displaced degree of freedom `i alpha` and response force `j beta`, the
