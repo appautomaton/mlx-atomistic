@@ -231,6 +231,52 @@ integrals after moving any QM atom, changing the quantum region or changing
 either basis. The historical ADC(2) values above require a separate
 comparison with that method.
 
+### Check the charge before and after shell selection
+
+Use `prep.extract_nested_qm_regions` to inspect each partition before
+solving it. The example uses a tolerance of 10⁻⁶ elementary charges (e).
+Choose a limit appropriate to the precision of the supplied charges.
+
+```python
+from mlx_atomistic import prep
+
+regions = prep.extract_nested_qm_regions(
+    positions_angstrom, elements, atom_names, residue_keys, residue_names,
+    mm_charges, bonds, region_specs,
+    cutoff_angstrom=16.0,
+    max_full_model_charge_delta=1e-6,
+)
+for region in regions:
+    print(region.name, region.full_model_charge, region.selected_model_charge)
+```
+
+`total_frame_charge` sums the supplied MM charges. Extraction has no
+record of earlier edits. The classical `charge_conservation_residual`
+adds removed partial charges and discarded host charges back to the
+remaining MM pool before comparing it with that input sum. It can be
+zero even when the model charge changes.
+
+| Quantity in e | Meaning |
+| --- | --- |
+| `qm_charge_delta` | Integer QM charge minus the partial charges removed from the QM atoms. |
+| `full_model_charge` | QM charge plus the entire MM pool after boundary treatment, before cutoff. |
+| `full_model_charge_delta` | Full model charge minus the supplied frame charge. |
+| `selected_model_charge` | QM charge plus the MM groups retained for the finite calculation. |
+| `selection_charge_delta` | Selected shell charge minus the full MM pool charge. |
+
+For example, replacing +0.0282 e of partial charges with a neutral QM
+fragment changes the full charge by −0.0282 e under `shift`. With
+`zero_host`, subtract the discarded host charges as well. The two
+changes can cancel. If your model calls for a charge transfer, move
+the same amount from the active atoms to retained atoms before
+extraction to preserve the supplied frame sum. The extractor never
+balances a QM replacement automatically.
+
+The limit is off by default. When supplied, it bounds the absolute
+`full_model_charge_delta` of every region. Equality passes, including
+at zero. Omitting a charged group can still change the selected total.
+`charge_tolerance` applies only when inferring an omitted QM charge.
+
 ## 4. Select the ensemble solver before a blind test
 
 Compare a range-separated hybrid (`CAM-B3LYP`) and a global hybrid

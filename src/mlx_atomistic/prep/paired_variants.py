@@ -6,7 +6,7 @@ import copy
 import itertools
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from operator import index
@@ -259,10 +259,15 @@ def _require_int(value: object, name: str) -> int:
 def _require_finite_float(value: object, name: str) -> float:
     """Validate that a value is a finite real scalar and return float."""
 
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+    if isinstance(value, (bool, np.bool_, np.timedelta64)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
         msg = f"{name} must be a finite real number, got {value!r}"
         raise ValueError(msg)
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite") from exc
     if not math.isfinite(out):
         msg = f"{name} must be finite, got {value!r}"
         raise ValueError(msg)
@@ -1770,6 +1775,22 @@ class CovalentCutBond:
         object.__setattr__(self, "link_position_angstrom", pos)
 
 
+def _charge_sum(values: Iterable[float]) -> float:
+    """Sum charges in float64 and reject overflow even for finite inputs."""
+    try:
+        total = math.fsum(values)
+    except OverflowError as exc:
+        raise ValueError("charge sum must be finite") from exc
+    if not math.isfinite(total):
+        raise ValueError("charge sum must be finite")
+    return total
+
+
+def _full_model_charge_delta(qm_charge: int, mm_pool: float, frame: float) -> float:
+    """Preserve a small change when rounding QM plus MM first would erase it."""
+    return _charge_sum((qm_charge, mm_pool, -frame))
+
+
 @dataclass(frozen=True)
 class ExtractedQMRegion:
     """Ready-to-run QM/MM partition and finite embedding shell on a single frame.
@@ -1796,16 +1817,19 @@ class ExtractedQMRegion:
             each row selected into ``embedding_shell``.
         charge_scheme: Boundary MM host charge treatment (``"shift"`` or
             ``"zero_host"``).
-        excluded_qm_charge_sum: Exact float64 sum of original MM charges on
+        excluded_qm_charge_sum: Float64 sum of supplied MM charges on
             excluded QM atoms.
-        zeroed_host_charge_sum: Exact float64 sum of MM host charges dropped
+        zeroed_host_charge_sum: Float64 sum of unique MM host charges dropped
             without redistribution (``0.0`` under ``"shift"``).
-        total_mm_pool_charge: Exact float64 sum of all post-treatment MM pool
+        total_mm_pool_charge: Float64 sum of all post-treatment MM pool
             charges prior to cutoff selection.
-        total_frame_charge: Exact float64 sum of all input frame MM charges.
-        mm_shell_net_charge: Exact float64 net charge of ``embedding_shell``.
-        charge_conservation_residual: Exact charge accounting residual in
-            elementary charge units (guaranteed ``<= 1e-12`` e).
+        total_frame_charge: Float64 sum of the MM charges supplied by the caller,
+            including any edits made before extraction.
+        mm_shell_net_charge: Float64 net charge of ``embedding_shell``.
+        charge_conservation_residual: Classical MM accounting residual in e.
+            Add the excluded and discarded charges back to the MM pool and
+            subtract the input frame charge. Its magnitude is at most 1e-12 e
+            on extraction. This check is independent of the QM charge.
         cutoff_bohr: Inclusive whole-group selection cutoff in Bohr.
         imaging_convention: Provenance tag naming the frame imaging convention.
     """
@@ -1848,6 +1872,47 @@ class ExtractedQMRegion:
             raise ValueError(msg)
         links.setflags(write=False)
         object.__setattr__(self, "link_atom_positions_angstrom", links)
+        if not all(
+            math.isfinite(value)
+            for value in (
+                self.full_model_charge_delta,
+                self.qm_charge_delta,
+                self.full_model_charge,
+                self.selected_model_charge,
+                self.selection_charge_delta,
+            )
+        ):
+            raise ValueError(f"model charges for region {self.name!r} must be finite")
+
+    @property
+    def qm_charge_delta(self) -> float:
+        """Return the integer QM charge minus the removed MM partial charges, in e."""
+        return self.qm_system.charge - self.excluded_qm_charge_sum
+
+    @property
+    def full_model_charge(self) -> float:
+        """Return the QM charge plus the entire treated MM pool before cutoff, in e."""
+        return self.qm_system.charge + self.total_mm_pool_charge
+
+    @property
+    def full_model_charge_delta(self) -> float:
+        """Return the pre-cutoff model charge minus the supplied frame charge, in e.
+
+        Discarding host charges under ``zero_host`` can offset the QM replacement.
+        """
+        return _full_model_charge_delta(
+            self.qm_system.charge, self.total_mm_pool_charge, self.total_frame_charge
+        )
+
+    @property
+    def selected_model_charge(self) -> float:
+        """Return the QM charge plus the selected finite MM shell charge, in e."""
+        return self.qm_system.charge + self.mm_shell_net_charge
+
+    @property
+    def selection_charge_delta(self) -> float:
+        """Return the selected MM charge minus the entire treated MM pool charge, in e."""
+        return self.mm_shell_net_charge - self.total_mm_pool_charge
 
     def as_qc_inputs(self) -> tuple[MolecularSystem, PointChargeField, EmbeddingShell]:
         """Return the ready-to-run ``(MolecularSystem, PointChargeField, EmbeddingShell)`` tuple."""
@@ -1897,6 +1962,7 @@ def extract_nested_qm_regions(
     required_groups: Sequence[int] | np.ndarray = (),
     charge_scheme: Literal["shift", "zero_host"] = "shift",
     charge_tolerance: float = 1.0e-3,
+    max_full_model_charge_delta: float | None = None,
     anchor_mode: Literal["qm_region", "core"] = "qm_region",
     include_nuc_mm: bool = True,
     imaging_convention: str = "unwrapped_same_frame",
@@ -1941,6 +2007,11 @@ def extract_nested_qm_regions(
             redistribution).
         charge_tolerance: Maximum deviation allowed when inferring integer QM
             charge from excluded MM charges if ``spec.charge`` is ``None``.
+        max_full_model_charge_delta: Optional finite, nonnegative bound in e
+            on the absolute change from the supplied frame charge to the QM
+            charge plus the entire treated MM pool. Includes discarded host
+            charges and excludes cutoff effects. Equality passes. By default
+            no bound is applied. The check never adjusts charges.
         anchor_mode: Anchor coordinates passed to `select_embedding_shell`,
             either ``"qm_region"`` (each region's QM plus link positions) or
             ``"core"`` (first nested region's QM positions).
@@ -2022,6 +2093,12 @@ def extract_nested_qm_regions(
     if tol < 0.0:
         msg = f"charge_tolerance must be nonnegative, got {tol}"
         raise ValueError(msg)
+    if max_full_model_charge_delta is not None:
+        max_full_model_charge_delta = _require_finite_float(
+            max_full_model_charge_delta, "max_full_model_charge_delta"
+        )
+        if max_full_model_charge_delta < 0:
+            raise ValueError("max_full_model_charge_delta must be nonnegative")
 
     if cutoff_bohr is not None and cutoff_angstrom is not None:
         msg = "specify at most one of cutoff_bohr and cutoff_angstrom"
@@ -2121,7 +2198,7 @@ def extract_nested_qm_regions(
         prev_name = spec.name
         prev_set = curr_set
 
-    total_frame_charge = math.fsum(charges.tolist())
+    total_frame_charge = _charge_sum(charges)
     group_to_frame_atoms: dict[int, list[int]] = {}
     for atom_idx, g_id in enumerate(frame_group_ids):
         group_to_frame_atoms.setdefault(g_id, []).append(atom_idx)
@@ -2178,11 +2255,14 @@ def extract_nested_qm_regions(
         redistributed_by_host: dict[int, tuple[int, ...]] = {}
         zeroed_host_charge = 0.0
 
-        # Apply boundary charge treatment once per unique cut MM host atom.
-        for mm_host_idx in sorted(mm_host_set):
-            orig_host_q = float(charges[mm_host_idx])
-            mm_charges_work[mm_host_idx] = 0.0
-            if charge_scheme == "shift":
+        # A shared host can appear in several cut bonds. Treat its charge once.
+        hosts = sorted(mm_host_set)
+        mm_charges_work[hosts] = 0.0
+        if charge_scheme == "zero_host":
+            zeroed_host_charge = _charge_sum(charges[i] for i in hosts)
+        else:
+            for mm_host_idx in hosts:
+                orig_host_q = float(charges[mm_host_idx])
                 host_group = frame_group_ids[mm_host_idx]
                 receivers = tuple(
                     idx
@@ -2200,9 +2280,6 @@ def extract_nested_qm_regions(
                 for recv_idx in receivers:
                     mm_charges_work[recv_idx] += share
                 redistributed_by_host[mm_host_idx] = receivers
-            else:
-                zeroed_host_charge += orig_host_q
-                redistributed_by_host[mm_host_idx] = ()
 
         cut_details: list[CovalentCutBond] = []
         link_positions_list: list[np.ndarray] = []
@@ -2218,7 +2295,7 @@ def extract_nested_qm_regions(
                     link_distance_angstrom=link_dist,
                     link_position_angstrom=link_pos,
                     original_mm_host_charge=float(charges[mm_idx]),
-                    redistributed_mm_indices=redistributed_by_host[mm_idx],
+                    redistributed_mm_indices=redistributed_by_host.get(mm_idx, ()),
                 )
             )
 
@@ -2235,7 +2312,7 @@ def extract_nested_qm_regions(
             if cut_pairs
             else coords_a[list(qm_indices)]
         )
-        excluded_qm_charge = math.fsum(float(charges[i]) for i in qm_indices)
+        excluded_qm_charge = _charge_sum(charges[i] for i in qm_indices)
         if spec.charge is not None:
             qm_int_charge = spec.charge
         else:
@@ -2272,16 +2349,30 @@ def extract_nested_qm_regions(
         mm_pool_groups = tuple(frame_group_ids[i] for i in mm_pool_frame_indices)
         mm_pool_group_set = set(mm_pool_groups)
 
-        total_mm_pool_charge = math.fsum(mm_pool_charges.tolist())
-        conservation_residual = (
-            total_mm_pool_charge + excluded_qm_charge + zeroed_host_charge
-        ) - total_frame_charge
+        total_mm_pool_charge = _charge_sum(mm_pool_charges)
+        conservation_residual = _charge_sum(
+            (total_mm_pool_charge, excluded_qm_charge, zeroed_host_charge, -total_frame_charge)
+        )
         if abs(conservation_residual) > _CHARGE_CONSERVATION_TOL:
             msg = (
                 f"charge conservation violation in region {spec.name!r}: "
                 f"residual {conservation_residual:.3e} e exceeds {_CHARGE_CONSERVATION_TOL:.1e} e"
             )
             raise ValueError(msg)
+
+        if max_full_model_charge_delta is not None:
+            delta = _full_model_charge_delta(
+                qm_system.charge, total_mm_pool_charge, total_frame_charge
+            )
+            if abs(delta) > max_full_model_charge_delta:
+                msg = (
+                    f"region {spec.name!r} pre-cutoff charge change {delta:+} e exceeds "
+                    f"max_full_model_charge_delta={max_full_model_charge_delta} e in magnitude "
+                    f"(QM={qm_system.charge:+d}, removed MM={excluded_qm_charge:+}, "
+                    f"discarded hosts={zeroed_host_charge:+}, MM pool={total_mm_pool_charge:+}, "
+                    f"frame={total_frame_charge:+} e)"
+                )
+                raise ValueError(msg)
 
         # Validate per-region required groups and filter global groups promoted to QM.
         missing_spec_req = sorted(set(spec.required_groups) - mm_pool_group_set)
