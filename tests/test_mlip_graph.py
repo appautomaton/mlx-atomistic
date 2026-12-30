@@ -572,6 +572,33 @@ def test_capacity_uses_fixed_widths_and_names_the_atom_above_the_limit():
         edge_capacity(np.array([3, 257]), limit=256, atom_indices=np.array([4, 9]))
 
 
+def test_device_miss_checks_old_graph_once_before_rebuilding(monkeypatch):
+    cell = np.eye(3) * 8.0
+    manager = CandidateGraphManager(2.0, skin=0.5)
+    positions = mx.array([[0.0, 0, 0], [2.625, 0, 0], [7.0, 0, 0]], dtype=mx.float32)
+    old, _ = manager.update_and_edge_vectors(positions, cell)
+    followed = []
+    follow = type(old)._follow_mx
+
+    def record(graph, x, h):
+        followed.append(graph)
+        return follow(graph, x, h)
+
+    monkeypatch.setattr(type(old), "_follow_mx", record)
+    delta = mx.array([[0.25, 0, 0], [0, 0, 0], [0, 0, 0]], dtype=mx.float32)
+    hit, _ = manager.update_and_edge_vectors(positions + delta, cell)
+    assert hit is old and followed == [old]
+    followed.clear()
+
+    # The first and second atoms were outside the skin and are now within the cutoff.
+    moved = positions + 3 * delta
+    new, vectors = manager.update_and_edge_vectors(moved, cell)
+    assert new is not old and manager.rebuild_count == 2
+    assert sum(graph is old for graph in followed) == 1
+    edge = np.asarray(new.mask[0]) & (np.asarray(new.neighbors[0]) == 1)
+    np.testing.assert_array_equal(np.asarray(vectors[0])[edge], [[1.875, 0, 0]])
+
+
 def test_rebuilds_never_shrink_the_array_width():
     atom = np.zeros((1, 3))
     manager = CandidateGraphManager(6.0)
