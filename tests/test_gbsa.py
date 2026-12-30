@@ -2,10 +2,12 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 import pytest
 from scipy.integrate import quad
 
+from mlx_atomistic import _admission, md
 from mlx_atomistic.artifacts import (
     PREPARED_JSON_NAME,
     PREPARED_NPZ_NAME,
@@ -290,6 +292,37 @@ def test_gbsa_prepared_system_save_load_round_trips_parameters(tmp_path: Path):
 
     np.testing.assert_allclose(reloaded.gbsa_radius, gbsa_radius)
     np.testing.assert_allclose(reloaded.gbsa_scale, gbsa_scale)
+
+
+def test_gbsa_rejects_pair_inventory_before_allocation(monkeypatch):
+    n = 100_000
+    charges = np.zeros(n, dtype=np.float32)
+    radii = np.ones_like(charges)
+    requests = []
+
+    def deny(*, additional_bytes):
+        requests.append(additional_bytes)
+        raise MemoryError("pair budget")
+
+    def forbid(*args, **kwargs):
+        pytest.fail("pair indices were allocated before admission")
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "triu_indices", forbid)
+    with pytest.raises(MemoryError, match="pair budget"):
+        GBSAForcePotential(charges, radii, radii)
+    # At the stack, both intp arrays and their int32 casts are still live.
+    assert len(requests) == 1
+    assert requests[0] >= (n * (n - 1) // 2) * (2 * np.dtype(np.intp).itemsize + 16)
+
+
+def test_gbsa_compile_request_keeps_eager_validation():
+    term = GBSAForcePotential([0.25, -0.25], [1.3, 1.2], [0.8, 0.8])
+    x = mx.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=mx.float32)
+    force = md._make_forces_evaluator((term,), cell=None, pairs=None, compile_evaluator=True)
+    np.testing.assert_array_equal(np.asarray(force(x)), np.asarray(term.energy_forces(x)[1]))
+    with pytest.raises(ValueError, match="finite"):
+        force(x * float("nan"))
 
 
 def test_gbsa_caches_all_pairs_and_uses_single_value_and_grad_pass():

@@ -1010,6 +1010,16 @@ def _run_prepared_openmm_mlx_parity(
     pme_config: PMEParityConfig | None,
     openmm_evaluator: Any,
 ) -> OpenMMMLXParityReport:
+    if openmm_nonbonded_method == "NoCutoff":
+        # OpenMM ignores the coordinate file's box for NoCutoff. Match that
+        # boundary before saving, validating and evaluating the comparison.
+        compatibility = dict(prepared.metadata.compatibility_report, periodic_box_present=False)
+        prepared = replace(
+            prepared,
+            metadata=replace(prepared.metadata, compatibility_report=compatibility),
+            cell_lengths=np.empty(0, dtype=np.float32),
+            cell_matrix=np.empty(0, dtype=np.float32),
+        )
     save_prepared_system(prepared, prepared_dir)
     artifact = load_prepared_mlx_artifact(prepared_dir, require_production=True)
     artifact.metadata["nonbonded_cutoff"] = effective_cutoff

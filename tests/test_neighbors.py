@@ -528,6 +528,36 @@ def test_mlx_cell_blocks_cover_periodic_cell_list_pairs_without_compaction():
     assert candidate.fallback_reason is None
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("skew", [False, True])
+def test_periodic_candidates_counted_in_one_bin_pass(monkeypatch, workers, skew):
+    from mlx_atomistic import neighbors as neighbors_module
+
+    # Two occupied bins, with aliased periodic offsets. The first has 3
+    # atoms, the second 2, so the three visits emit 3, 6 and 1 candidates.
+    cell = Cell.triclinic([[4, 0, 0], [0.5, 4, 0], [0, 0, 4]]) if skew else Cell.cubic(4)
+    positions = np.array([[x, 0.1, 0.1] for x in (0.2, 0.5, 1.1, 2.4, 3.3)], dtype=np.float32)
+    calls = 0
+
+    def counted_build(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return build_periodic_cell_list(*args, **kwargs)
+
+    monkeypatch.setattr(cell_list_module, "build_periodic_cell_list", counted_build)
+    monkeypatch.setattr(neighbors_module, "build_periodic_cell_list", counted_build)
+    neighbors = build_neighbor_list(
+        positions, cell, cutoff=1.75, skin=0.0, backend="periodic_cell_list", max_workers=workers,
+    )
+    assert calls == 1
+    assert neighbors.candidate_count == 10
+    assert neighbors.estimated_candidate_bytes == 6 * (3 * 4 + 1)
+    assert neighbors.compaction_backend == "cpu_distance_filter"
+    np.testing.assert_array_equal(
+        neighbors.pairs, [[0, 1], [0, 2], [0, 4], [1, 2], [1, 4], [2, 3], [3, 4]],
+    )
+
+
 def test_staged_neighbor_metadata_reports_candidate_waste_for_all_cell_backends():
     positions = np.array(
         [
@@ -1164,6 +1194,51 @@ def test_neighbor_list_large_periodic_fixture_uses_compact_pair_storage():
     )
 
 
+@pytest.mark.parametrize("path", ["numpy", "mlx_scalar", "speculative"])
+def test_first_update_admits_an_entering_pair_and_its_force(path):
+    cell = Cell.cubic(6.0)
+    initial = np.array([[0, 0, 0], [2.1, 0, 0]], dtype=np.float32)
+    moved = np.array([[0, 0, 0], [1.4, 0, 0]], dtype=np.float32)
+    if path != "numpy":
+        initial, moved = as_mx_array(initial), as_mx_array(moved)
+
+    potential = LennardJonesPotential(cutoff=1.5)
+    expected_energy, expected_forces = potential.energy_forces(moved, cell)
+    assert expected_forces[0, 0].item() > 0
+    for interval in (1, 2):
+        manager = NeighborListManager(
+            cell,
+            cutoff=1.5,
+            skin=0.4,
+            check_interval=interval,
+            backend="periodic_cell_list",
+            displacement_check_backend="numpy" if path == "numpy" else "mlx_scalar",
+        )
+        assert manager.update(initial).pair_count == 0
+        if path == "speculative":
+            probe = manager._begin_speculative_update(moved)
+            assert probe is not None
+            neighbors = manager._finish_speculative_update(probe)
+        else:
+            neighbors = manager.update(moved)
+        assert _neighbor_pair_set(neighbors) == {(0, 1)}
+        assert manager.rebuild_count == 2
+        energy, forces = potential.energy_forces(moved, cell, pairs=neighbors.pairs)
+        np.testing.assert_allclose(energy, expected_energy, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(forces, expected_forces, rtol=1e-6, atol=1e-6)
+
+
+def test_rebuild_keeps_reference_when_caller_edits_mlx_positions_in_place():
+    positions = mx.array([[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]])
+    manager = NeighborListManager(
+        Cell.cubic(6.0), cutoff=1.5, skin=0.4, displacement_check_backend="mlx_scalar"
+    )
+    assert manager.update(positions).pair_count == 0
+    positions[1, 0] = 1.4
+    assert manager.reference_positions[1, 0].item() == pytest.approx(2.1)
+    assert _neighbor_pair_set(manager.update(positions)) == {(0, 1)}
+
+
 def test_neighbor_list_manager_rebuild_policy_is_deterministic():
     positions = np.array(
         [
@@ -1180,13 +1255,13 @@ def test_neighbor_list_manager_rebuild_policy_is_deterministic():
     still_current = manager.update(small_move)
     checked_current = manager.update(small_move)
     large_move = positions + np.array([[0.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
-    skipped_check = manager.update(large_move)
     rebuilt = manager.update(large_move)
+    reused = manager.update(large_move)
 
     assert initial is still_current
     assert initial is checked_current
-    assert initial is skipped_check
     assert rebuilt is not initial
+    assert reused is rebuilt
     assert manager.rebuild_count == 2
     assert manager.last_max_displacement == 0.0
     np.testing.assert_allclose(np.asarray(manager.reference_positions), large_move)
@@ -1225,13 +1300,13 @@ def test_neighbor_list_manager_mlx_scalar_rebuild_policy_matches_numpy():
             [[0.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
             dtype=np.float32,
         )
-        skipped_check = manager.update(payload(large_move))
         rebuilt = manager.update(payload(large_move))
+        reused = manager.update(payload(large_move))
 
         assert initial is still_current
         assert initial is checked_current
-        assert initial is skipped_check
         assert rebuilt is not initial
+        assert reused is rebuilt
         return manager.rebuild_count, rebuilt.pair_count, manager.last_max_displacement
 
     assert exercise("mlx_scalar") == exercise("numpy")
@@ -1290,6 +1365,7 @@ def test_neighbor_list_manager_speculative_probe_rejects_non_finite_positions():
         Cell.cubic(6.0),
         cutoff=1.5,
         skin=0.4,
+        check_interval=3,
         displacement_check_backend="mlx_scalar",
     )
     initial = manager.update(positions)
@@ -1324,7 +1400,7 @@ def test_neighbor_list_manager_rejects_non_finite_positions_after_valid_build():
     assert manager.rebuild_count == 1
 
 
-def test_neighbor_list_manager_mlx_scalar_rejects_non_finite_positions_when_checked():
+def test_neighbor_list_manager_mlx_scalar_rejects_non_finite_positions_on_first_update():
     positions = np.array(
         [
             [1.0, 1.0, 1.0],
@@ -1337,6 +1413,7 @@ def test_neighbor_list_manager_mlx_scalar_rejects_non_finite_positions_when_chec
         Cell.cubic(6.0),
         cutoff=1.5,
         skin=0.4,
+        check_interval=3,
         displacement_check_backend="mlx_scalar",
     )
     initial = manager.update(as_mx_array(positions))
@@ -1589,9 +1666,7 @@ def test_interaction32_inner_skin_enabled_for_check_interval_gt_one():
     assert large_default._interaction32_inner_skin(85_000) == pytest.approx(3.0)
 
 
-def test_speculative_update_check_interval_gt_one_skips_sync_and_tightens_near_skin(
-    monkeypatch,
-):
+def test_speculative_update_checks_every_proposal_and_waits_only_on_finish(monkeypatch):
     positions = as_mx_array(
         [
             [1.0, 1.0, 1.0],
@@ -1599,7 +1674,6 @@ def test_speculative_update_check_interval_gt_one_skips_sync_and_tightens_near_s
             [1.0, 2.2, 1.0],
         ]
     )
-    # skin=0.8 -> rebuild_threshold=0.4, tighten threshold=0.2.
     manager = NeighborListManager(
         Cell.cubic(6.0),
         cutoff=1.5,
@@ -1608,8 +1682,9 @@ def test_speculative_update_check_interval_gt_one_skips_sync_and_tightens_near_s
         displacement_check_backend="mlx_scalar",
     )
     initial = manager.update(positions)
-    assert manager.effective_check_interval == 3
-    assert manager.can_reuse_current_neighbors() is True
+    assert manager.check_interval == 3
+    assert manager.effective_check_interval == 1
+    assert not manager.can_reuse_current_neighbors()
 
     eval_calls = 0
     async_eval_calls = 0
@@ -1629,44 +1704,32 @@ def test_speculative_update_check_interval_gt_one_skips_sync_and_tightens_near_s
     monkeypatch.setattr(mx, "eval", spy_eval)
     monkeypatch.setattr(mx, "async_eval", spy_async_eval)
 
-    # Steps 1 and 2 skip both mx.async_eval and mx.eval completely.
-    small = positions + mx.array([[0.05, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
-    for expected_updates in (1, 2):
-        probe = manager._begin_speculative_update(small)
+    for step, dx in enumerate((0.05, 0.10, 0.25), start=1):
+        moved = positions.at[0, 0].add(dx)
+        probe = manager._begin_speculative_update(moved)
         assert probe is not None
-        assert probe.check_required is False
+        assert async_eval_calls == step
+        assert eval_calls == step - 1
         assert manager._finish_speculative_update(probe) is initial
-        assert manager.updates_since_check == expected_updates
-    assert eval_calls == 0
-    assert async_eval_calls == 0
+        assert eval_calls == step
+        assert manager.last_max_displacement == pytest.approx(dx)
+        assert manager.updates_since_check == 0
 
-    # Step 3 runs a displacement check. Move past 0.5 * rebuild_threshold (0.2)
-    # but below rebuild_threshold (0.4), triggering margin-adaptive tightening.
-    approaching = positions + mx.array([[0.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
-    probe3 = manager._begin_speculative_update(approaching)
-    assert probe3 is not None
-    assert probe3.check_required is True
-    assert async_eval_calls == 1
-    assert manager._finish_speculative_update(probe3) is initial
-    assert eval_calls == 1
-    assert manager.effective_check_interval == 1
-    assert manager.can_reuse_current_neighbors() is False
-
-    # Step 4 immediately checks again because effective_check_interval tightened to 1.
+    # The first step after a whole requested interval still checks the skin.
     beyond = positions + mx.array([[0.45, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
     probe4 = manager._begin_speculative_update(beyond)
     assert probe4 is not None
-    assert probe4.check_required is True
+    assert async_eval_calls == 4
+    assert eval_calls == 3
     rebuilt = manager._finish_speculative_update(probe4)
     assert rebuilt is not initial
     assert manager.rebuild_count == 2
     assert manager.last_max_displacement == 0.0
-    # After rebuild, cadence relaxes back to configured check_interval.
-    assert manager.effective_check_interval == 3
-    assert manager.can_reuse_current_neighbors() is True
+    assert manager.effective_check_interval == 1
+    assert not manager.can_reuse_current_neighbors()
 
 
-def test_margin_adaptive_cadence_tightens_against_inner_threshold_and_relaxes_on_promotion():
+def test_first_update_can_promote_to_outer_schedule_without_rebuilding():
     cell = Cell.cubic(10.0)
     positions = as_mx_array([[1.0, 1.0, 1.0], [2.2, 1.0, 1.0], [1.0, 2.2, 1.0]])
     manager = NeighborListManager(
@@ -1685,19 +1748,14 @@ def test_margin_adaptive_cadence_tightens_against_inner_threshold_and_relaxes_on
     manager.neighbor_list = inner
 
     assert manager.active_rebuild_threshold == pytest.approx(0.3)
-    assert manager.effective_check_interval == 4
-
-    # Move past 0.5 * inner_threshold (0.15) -> tightens to 1.
-    manager.last_max_displacement = 0.2
     assert manager.effective_check_interval == 1
 
-    # Promote to outer schedule at displacement 0.32 (< 0.5 * outer rebuild_threshold 0.4)
-    # -> cadence relaxes back to check_interval=4 until displacement > 0.4.
+    # The first move can cross the inner threshold while staying inside the outer skin.
     promoted_pos = positions + mx.array([[0.32, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
     probe = manager._begin_speculative_update(promoted_pos)
     assert probe is not None
-    assert probe.check_required is True
     selected = manager._finish_speculative_update(probe)
     assert selected is outer
+    assert manager.rebuild_count == 1
     assert manager.active_rebuild_threshold == pytest.approx(0.8)
-    assert manager.effective_check_interval == 4
+    assert manager.effective_check_interval == 1

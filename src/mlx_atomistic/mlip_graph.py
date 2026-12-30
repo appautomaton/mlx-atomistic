@@ -194,6 +194,22 @@ class CandidateGraph:
             return mat_mx, local - offset, motion - offset, shrink
         return mat_mx, local, motion, shrink
 
+    def _covered_geometry_mx(
+        self, positions: mx.array, cell: Cell | np.ndarray | None
+    ) -> tuple[mx.array, mx.array] | None:
+        """Return the cell and unwrapped positions if the current graph covers them."""
+
+        matrix, unwrapped, motion, shrink = self._follow_mx(positions, cell)
+        finite = mx.all(mx.isfinite(positions))
+        max_sq = mx.max(mx.sum(motion * motion, axis=-1))
+        mx.eval(finite, max_sq)
+        if not bool(finite.item()):
+            raise ValueError("positions must be finite")
+        farthest = math.sqrt(float(max_sq.item()))
+        if shrink * (self.cutoff + self.skin) - 2.0 * farthest >= self.cutoff:
+            return matrix, unwrapped
+        return None
+
     def _vectors_from_local(
         self, unwrapped: mx.array, mat_mx: mx.array, dtype: mx.Dtype
     ) -> mx.array:
@@ -228,14 +244,7 @@ class CandidateGraph:
 
         if self._can_follow_on_device(positions, mx.float32):
             assert isinstance(positions, mx.array)
-            _, _, motion, shrink = self._follow_mx(positions, cell)
-            all_finite_mx = mx.all(mx.isfinite(positions))
-            max_sq_mx = mx.max(mx.sum(motion * motion, axis=-1))
-            mx.eval(all_finite_mx, max_sq_mx)
-            if not bool(all_finite_mx.item()):
-                raise ValueError("positions must be finite")
-            max_sq = float(max_sq_mx.item())
-            return bool(shrink * (self.cutoff + self.skin) - 2.0 * math.sqrt(max_sq) >= self.cutoff)
+            return self._covered_geometry_mx(positions, cell) is not None
         _, _, motion, deformation = self._follow(positions, cell)
         shrink = np.linalg.svd(deformation, compute_uv=False)[-1]
         farthest = np.sqrt(np.max(_squared_length(motion)))
@@ -417,6 +426,16 @@ class CandidateGraphManager:
             "active_indices": None if active_indices is None else np.array(active_indices),
         }
 
+    def _rebuild(
+        self,
+        positions: np.ndarray | mx.array,
+        cell: Cell | np.ndarray | None,
+    ) -> CandidateGraph:
+        width = 0 if self.graph is None else self.graph.neighbors.shape[1]
+        self.graph = build_candidate_graph(positions, cell, minimum_capacity=width, **self._options)
+        self.rebuild_count += 1
+        return self.graph
+
     def update(
         self,
         positions: np.ndarray | mx.array,
@@ -442,11 +461,7 @@ class CandidateGraphManager:
             or self.graph.periodic != periodic
             or not self.graph.covers(positions, cell)
         ):
-            width = 0 if self.graph is None else self.graph.neighbors.shape[1]
-            self.graph = build_candidate_graph(
-                positions, cell, minimum_capacity=width, **self._options
-            )
-            self.rebuild_count += 1
+            return self._rebuild(positions, cell)
         return self.graph
 
     def update_and_edge_vectors(
@@ -477,19 +492,14 @@ class CandidateGraphManager:
             and self.graph._can_follow_on_device(positions, dtype)
         ):
             assert isinstance(positions, mx.array)
-            mat_mx, unwrapped, motion, shrink = self.graph._follow_mx(positions, cell)
-            all_finite_mx = mx.all(mx.isfinite(positions))
-            max_sq_mx = mx.max(mx.sum(motion * motion, axis=-1))
-            mx.eval(all_finite_mx, max_sq_mx)
-            if not bool(all_finite_mx.item()):
-                raise ValueError("positions must be finite")
-            max_sq = float(max_sq_mx.item())
-            if (
-                shrink * (self.graph.cutoff + self.graph.skin) - 2.0 * math.sqrt(max_sq)
-                >= self.graph.cutoff
-            ):
+            covered = self.graph._covered_geometry_mx(positions, cell)
+            if covered is not None:
+                mat_mx, unwrapped = covered
                 return self.graph, self.graph._vectors_from_local(unwrapped, mat_mx, dtype)
-        graph = self.update(positions, cell)
+            # The failed device check already decided that this list must be rebuilt.
+            graph = self._rebuild(positions, cell)
+        else:
+            graph = self.update(positions, cell)
         return graph, graph.edge_vectors(positions, cell, dtype=dtype)
 
 

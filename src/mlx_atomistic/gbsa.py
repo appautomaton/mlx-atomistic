@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 
 DEFAULT_SOLVENT_DIELECTRIC = 78.5
@@ -24,6 +25,12 @@ def _zero_energy(positions: mx.array) -> mx.array:
 def _build_all_pairs(count: int) -> mx.array:
     if count < 2:
         return mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+    # Reserve each term's retained table before NumPy builds the triangle.
+    # Two intp vectors, two int32 casts, the stacked table and its MLX copy
+    # also cover the temporary triangular mask used to enumerate the indices.
+    pair_count = count * (count - 1) // 2
+    bytes_per_pair = 2 * np.dtype(np.intp).itemsize + 6 * np.dtype(np.int32).itemsize
+    _admission.admit(additional_bytes=pair_count * bytes_per_pair)
     left, right = np.triu_indices(count, k=1)
     pairs = np.stack(
         (left.astype(np.int32, copy=False), right.astype(np.int32, copy=False)),
@@ -53,6 +60,9 @@ class GBSAForcePotential:
     The implementation follows the OpenMM CustomGBForce OBC example, with
     pairwise Born integral accumulation and the ACE surface-area term.
     """
+
+    # Position validation reads a scalar before the differentiated energy.
+    supports_compile = False
 
     charges: object
     radius: object

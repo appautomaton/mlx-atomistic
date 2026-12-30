@@ -2655,15 +2655,7 @@ def _submit_speculative_step(
     if probe is None:
         return None, 0.0
     started = perf_counter()
-    check_required = bool(getattr(probe, "check_required", True))
-    use_split = force_binding.has_split_forces and (
-        check_required
-        or (
-            force_binding.virtual_sites is None
-            and callable(getattr(_metal_kernels, "metal_add_forces_and_velocity_kick", None))
-        )
-    )
-    if use_split:
+    if force_binding.has_split_forces:
         independent_forces, dependent_forces = force_binding.split_forces(
             next_positions,
             evaluation_positions=eval_positions,

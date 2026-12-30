@@ -335,6 +335,61 @@ def test_xc_streaming_cache_parity_and_boundary_safety(
         assert resolve_grid_backend("mlx_fp32") == "mlx_fp32"
 
 
+@pytest.mark.parametrize("functional", ("pbe", "lda", "hf"))
+@pytest.mark.parametrize("unrestricted", (False, True), ids=("rks", "uks"))
+def test_xc_releases_streamed_ao_before_evaluating_next_batch(
+    monkeypatch: pytest.MonkeyPatch, functional: str, unrestricted: bool
+) -> None:
+    """Only one streamed AO batch is budgeted, including when LDA uses a GGA cache."""
+
+    mol = _h2_molecule()
+    basis = load_basis(mol, "sto-3g")
+    grid = build_molecular_grid(mol, n_radial=6, angular_degree=7)
+    density = np.eye(basis.n_ao)
+    chunk = 41
+    size = 4 * grid.n_grid * basis.n_ao * 8
+    cached = prepare_grid_ao_cache(basis, grid, chunk_size=chunk, cache_budget_bytes=size)
+    streamed = prepare_grid_ao_cache(basis, grid, chunk_size=chunk, cache_budget_bytes=size - 1)
+    assert cached.is_cached and not streamed.is_cached
+
+    def build(cache: GridAOCache) -> tuple:
+        if unrestricted:
+            return build_vxc_matrix_uks(
+                basis, grid, density / 2, density / 2, functional, ao_cache=cache
+            )
+        return build_vxc_matrix(basis, grid, density, functional, ao_cache=cache)
+
+    batches: list[weakref.ReferenceType[np.ndarray]] = []
+
+    def track(*args, **kwargs) -> np.ndarray:
+        assert not batches or batches[-1]() is None
+        block = eval_ao_on_grid(*args, **kwargs)
+        batches.append(weakref.ref(block))
+        return block
+
+    monkeypatch.setattr(mol_grids, "eval_ao_on_grid", track)
+    expected = build(cached)
+    assert not batches
+    for repeat in (1, 2):
+        actual = build(streamed)
+        assert len(batches) == repeat * math.ceil(grid.n_grid / chunk)
+        for observed, reference in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(observed, reference)
+
+
+def test_xc_rejects_invalid_ao_cache_type() -> None:
+    mol = _h2_molecule()
+    basis = load_basis(mol, "sto-3g")
+    grid = build_molecular_grid(mol, n_radial=6, angular_degree=7)
+    density = np.eye(basis.n_ao)
+    with pytest.raises(ValueError, match="ao_cache must be a GridAOCache or None"):
+        build_vxc_matrix(basis, grid, density, "pbe", ao_cache="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ao_cache must be a GridAOCache or None"):
+        build_vxc_matrix_uks(
+            basis, grid, density, density, "pbe", ao_cache="invalid"  # type: ignore[arg-type]
+        )
+
+
 def test_pbe_correlation_potential_is_bounded_at_vanishing_spin_density() -> None:
     """Match libxc as one spin density vanishes and stay consistent with the energy."""
 

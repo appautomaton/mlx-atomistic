@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from math import floor, isqrt, pi, sqrt
+from math import ceil, floor, isqrt, pi, prod, sqrt
 
 import numpy as np
 from scipy.special import erfc
@@ -460,6 +460,7 @@ def _ewald_real_pairs(
     *,
     forces: np.ndarray | None = None,
     stress: np.ndarray | None = None,
+    force_direction: np.ndarray | None = None,
 ) -> float:
     """Sum distinct-pair energy or add the requested derivatives to their outputs."""
 
@@ -494,6 +495,14 @@ def _ewald_real_pairs(
                     + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
                 )
                 pair_forces = coeff[:, None] * displacement
+                if force_direction is not None:
+                    # Differentiate f(r) r along the relative ionic displacement.
+                    du = force_direction[left[pair]] - force_direction[right[pair]]
+                    radial = np.sum(du * displacement, axis=1) * inv_d2
+                    gaussian = products[pair] * eta_coeff * np.exp(-(eta_d * eta_d))
+                    change = -(3 * coeff + 2 * eta**2 * gaussian) * radial
+                    pair_forces = coeff[:, None] * du + change[:, None] * displacement
+                    del du, radial, gaussian, change
                 if forces is not None:
                     # Scatter repeated ions without a full-length bincount for each tile.
                     np.add.at(forces, left[pair], pair_forces)
@@ -550,6 +559,8 @@ def _ewald_real_forces(parameters: _EwaldParameters) -> np.ndarray:
 def _add_ewald_reciprocal_forces(
     parameters: _EwaldParameters,
     forces: np.ndarray,
+    *,
+    force_direction: np.ndarray | None = None,
 ) -> np.ndarray:
     g_vectors = parameters.lattice.g_vectors
     g_damping = parameters.lattice.g_damping
@@ -571,7 +582,17 @@ def _add_ewald_reciprocal_forces(
         s_imag = -(charge @ sin_p)
         w_imag = gd * s_imag
         w_real = gd * s_real
-        accum += cos_p @ (w_imag[:, None] * gv) + sin_p @ (w_real[:, None] * gv)
+        if force_direction is None:
+            accum += cos_p @ (w_imag[:, None] * gv) + sin_p @ (w_real[:, None] * gv)
+        else:
+            # Both the observation point and the source structure factor move.
+            dphase = force_direction @ gv.T
+            dcos = -sin_p * dphase
+            dsin = cos_p * dphase
+            accum += dcos @ (w_imag[:, None] * gv) + dsin @ (w_real[:, None] * gv)
+            accum += sin_p @ ((gd * (charge @ dcos))[:, None] * gv)
+            accum -= cos_p @ ((gd * (charge @ dsin))[:, None] * gv)
+            del dphase, dcos, dsin
     forces += (8.0 * pi / parameters.volume) * charge[:, None] * accum
     return forces
 
@@ -579,6 +600,33 @@ def _add_ewald_reciprocal_forces(
 def _ewald_analytic_forces(parameters: _EwaldParameters) -> np.ndarray:
     forces = _ewald_real_forces(parameters)
     return _add_ewald_reciprocal_forces(parameters, forces)
+
+
+def _ewald_response_bytes(cell: Cell, count: int) -> int:
+    """Bound the lattice and directional tiles for the default Ewald split."""
+    direct = np.asarray(cell.matrix, dtype=np.float64)
+    lengths = np.linalg.norm(direct, axis=1)
+    inverse_height = max(np.linalg.norm(np.linalg.inv(direct), axis=0))
+    g_bound = 10 * inverse_height * sqrt(-np.log(1e-10)) / (2 * pi)
+    mesh = prod(2 * ceil(g_bound * side) + 1 for side in lengths)
+    # The real cutoff is smaller than the minimum height. Each distinct
+    # pair can therefore enter at most 27 translations. Only half of the
+    # reciprocal mesh survives inversion, even before the spherical cut.
+    real = min(_REAL_PAIR_CHUNK_BUDGET, 27 * count * (count - 1) // 2)
+    reciprocal = min(_RECIPROCAL_PHASE_CHUNK_BUDGET, count * (mesh // 2))
+    return 192 * mesh + max(256 * real, 80 * reciprocal) + 512 * count
+
+
+def _ewald_force_response(
+    charges: Sequence[float], positions: np.ndarray, cell: Cell, direction: np.ndarray
+) -> np.ndarray:
+    """Differentiate fixed-cell Ewald forces, keeping the same image convention."""
+    parameters = _validated_ewald_parameters(
+        np.asarray(charges, dtype=np.float64), positions, cell, eta=None, tolerance=1e-10
+    )
+    response = np.zeros_like(parameters.centers)
+    _ewald_real_pairs(parameters, forces=response, force_direction=direction)
+    return _add_ewald_reciprocal_forces(parameters, response, force_direction=direction)
 
 
 def _ewald_analytic_stress(parameters: _EwaldParameters) -> np.ndarray:

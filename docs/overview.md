@@ -40,6 +40,14 @@ MLX runtime path.
   `PeriodicDFTForceTerm` (`mlx_atomistic.bomd`), and streaming `.dcd` output
   alongside native `.npz` trajectories.
 
+## Electronic structure on the CPU
+
+| Question | Method | What to check |
+| --- | --- | --- |
+| How does a periodic perturbation change a crystal's density and forces? | [Static linear response](dft-periodic-response.md) | A resolved gap and a small projected residual on the full k mesh |
+| Which electronic configurations contribute as a bond stretches? | [Full and selected active-space CI](active-space-ci.md) | The chosen orbitals, spin, full-space residual and reduced density matrices |
+| Can an approximate contraction reduce the cost of a closed-shell solve? | [Hypercontracted RI-CCSD ladder](qc-ladder-thc.md) | The exact final residual, any fallback and the total cost including setup |
+
 ## Benchmarks on Apple M5 Max
 
 - [Molecular dynamics](./benchmarks/md-performance-decisions-m5max.md#fixed-cell-nvt-on-2026-08-24) covers fixed-cell throughput on two solvated protein systems and a membrane system. The OpenMM comparison uses the 94,232-atom JAC system.

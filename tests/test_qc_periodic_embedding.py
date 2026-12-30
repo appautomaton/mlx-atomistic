@@ -908,6 +908,72 @@ def test_charged_qm_ion_energy_offset_parity_with_ri_rhf() -> None:
     assert abs(rhf_con.total_energy - rhf_uncon.total_energy) > 1e-4
 
 
+def test_metal_ewald_image_bounds_use_rounded_cartesian_displacements() -> None:
+    rng = np.random.default_rng(741)
+    cell = np.array([[6.0, 0.0, 0.0], [4.1, 5.2, 0.0], [1.0, -3.1, 4.8]])
+    inv = np.linalg.inv(cell)
+    shifts = module._enumerate_real_shifts(cell, inv, 4.0).astype(np.float32)
+    base = module._minimum_image_base_disp(
+        rng.normal(size=(7, 3)) @ cell, rng.normal(size=(11, 3)) @ cell, cell, inv
+    )
+    bounds = module._metal_image_distance_bounds(np.abs(shifts).max(axis=1), base)
+    actual = shifts[:, None, None, :] + base.astype(np.float32)
+    assert np.all(bounds <= np.sum(actual * actual, axis=-1).min(axis=(1, 2)))
+    assert np.any(bounds > 4.0**2)
+    # A separation above the host fallback threshold rounds to zero on the device.
+    edge = np.array([[[500.0 - 1e-5, 0.0, 0.0]]])
+    near = np.array([500.0 + 1e-5, 505.0, 510.0], dtype=np.float32)
+    np.testing.assert_array_equal(module._metal_image_distance_bounds(near, edge), [0, 25, 100])
+
+
+@pytest.mark.gpu
+def test_metal_ewald_skips_empty_images_and_preserves_cutoff_and_self(monkeypatch) -> None:
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    # The short axis has two images on the cutoff. Shifts along the longer
+    # axes are strictly outside the bounding cube of the displacement tile.
+    cell = np.diag([10.0, 20.0, 20.0])
+    inv = np.linalg.inv(cell)
+    shifts = module._enumerate_real_shifts(cell, inv, 5.0)
+    args = (cell, inv, np.zeros((1, 3)), np.ones(1), np.array([[5.0, 0.0, 0.0]]), shifts)
+    counts = {"close": 0, "product": 0, "fallback": 0}
+
+    def count(f, key):
+        def wrapped(*a, **kw):
+            counts[key] += 1
+            return f(*a, **kw)
+
+        return wrapped
+
+    monkeypatch.setattr(mx, "any", count(mx.any, "close"))
+    monkeypatch.setattr(module, "_gpu_gemm_fp32_nn", count(module._gpu_gemm_fp32_nn, "product"))
+    monkeypatch.setattr(
+        module, "_ewald_real_tile_cpu", count(module._ewald_real_tile_cpu, "fallback")
+    )
+    with mx.stream(mx.gpu), module.bounded_qc_cache(64 << 20):
+        phi, field = module._ewald_real_mlx_fp32(*args, alpha=0.2, r_cut=5.0)
+        # Only the zero shift needs a close-pair readback. Both images exactly
+        # at the cutoff must contribute, and their electric fields cancel.
+        assert counts["close"] == 1 and counts["fallback"] == 0
+        assert counts["product"] == 3 < len(shifts)
+        np.testing.assert_allclose(phi, [2 * math.erfc(1.0) / 5], atol=1e-7, rtol=0)
+        np.testing.assert_allclose(field, 0.0, atol=1e-7, rtol=0)
+        # The second shift lies outside the cutoff but inside the self tolerance.
+        # Pruning by the real cutoff alone would drop its FP64 correction.
+        for index, offset in enumerate((0.0, 5e-13), start=1):
+            phi, field = module._ewald_real_mlx_fp32(
+                *args[:4],
+                np.zeros((1, 3)),
+                np.array([[offset, 0.0, 0.0]]),
+                alpha=0.2,
+                r_cut=1e-14,
+            )
+            assert counts["fallback"] == index
+            np.testing.assert_allclose(phi, [-0.4 / math.sqrt(math.pi)], atol=1e-14, rtol=0)
+            np.testing.assert_array_equal(field, np.zeros((1, 3)))
+
+
 @pytest.mark.gpu
 def test_periodic_ewald_mlx_fp32_parity_and_cache_limit_restoration() -> None:
     if not mx.metal.is_available():

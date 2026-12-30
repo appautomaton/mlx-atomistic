@@ -13,6 +13,13 @@ if TYPE_CHECKING:
         compute_schwarz_shell_pair_bounds,
     )
     from mlx_atomistic.qc._reference_stability import UnstableReferenceError
+    from mlx_atomistic.qc.active_space import (
+        ActiveSpaceHamiltonian,
+        ActiveSpaceResult,
+        build_ri_active_space,
+        run_active_space_ci,
+        run_selected_ci,
+    )
     from mlx_atomistic.qc.adc2_validation import ADC2Residual, evaluate_adc2_residuals
     from mlx_atomistic.qc.basis import (
         BasisSet,
@@ -147,6 +154,15 @@ if TYPE_CHECKING:
         analyze_rks_stability,
         analyze_uks_stability,
         rotate_ks_density,
+    )
+    from mlx_atomistic.qc.ladder_thc import (
+        THCLadderConfig,
+        THCLadderFactors,
+        THCLadderReport,
+        THCRICCSDResult,
+        build_thc_ladder_factors,
+        contract_thc_ladder,
+        run_riccsd_thc,
     )
     from mlx_atomistic.qc.model_eval import (
         CANONICAL_CANDIDATE_SPECS,
@@ -415,6 +431,8 @@ if TYPE_CHECKING:
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ADC2Residual": ("mlx_atomistic.qc.adc2_validation", "ADC2Residual"),
     "ADC2Result": ("mlx_atomistic.qc.excited", "ADC2Result"),
+    "ActiveSpaceHamiltonian": ("mlx_atomistic.qc.active_space", "ActiveSpaceHamiltonian"),
+    "ActiveSpaceResult": ("mlx_atomistic.qc.active_space", "ActiveSpaceResult"),
     "ApplicabilityReport": ("mlx_atomistic.qc.model_eval", "ApplicabilityReport"),
     "BasisSet": ("mlx_atomistic.qc.basis", "BasisSet"),
     "BasisShell": ("mlx_atomistic.qc.basis", "BasisShell"),
@@ -623,6 +641,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TDAGridBackend": ("mlx_atomistic.qc.mol_tda_grad", "TDAGridBackend"),
     "TDDFTBackend": ("mlx_atomistic.qc.mol_tddft", "TDDFTBackend"),
     "TDDFTResult": ("mlx_atomistic.qc.mol_tddft", "TDDFTResult"),
+    "THCLadderConfig": ("mlx_atomistic.qc.ladder_thc", "THCLadderConfig"),
+    "THCLadderFactors": ("mlx_atomistic.qc.ladder_thc", "THCLadderFactors"),
+    "THCLadderReport": ("mlx_atomistic.qc.ladder_thc", "THCLadderReport"),
+    "THCRICCSDResult": ("mlx_atomistic.qc.ladder_thc", "THCRICCSDResult"),
     "TransitionCharacter": ("mlx_atomistic.qc.transition_character", "TransitionCharacter"),
     "TripletNIRDiagnostic": ("mlx_atomistic.qc.rohf_excited", "TripletNIRDiagnostic"),
     "TripletReferenceComparison": (
@@ -676,9 +698,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "build_rate_matrix": ("mlx_atomistic.qc.photophysics", "build_rate_matrix"),
     "build_rhf_stability_hvp": ("mlx_atomistic.qc.stability", "build_rhf_stability_hvp"),
+    "build_ri_active_space": ("mlx_atomistic.qc.active_space", "build_ri_active_space"),
     "build_ri_b_lr_tensor": ("mlx_atomistic.qc.mol_ks", "build_ri_b_lr_tensor"),
     "build_ri_b_tensor": ("mlx_atomistic.qc.integrals", "build_ri_b_tensor"),
     "build_ri_integrals": ("mlx_atomistic.qc.integrals", "build_ri_integrals"),
+    "build_thc_ladder_factors": ("mlx_atomistic.qc.ladder_thc", "build_thc_ladder_factors"),
     "build_uhf_stability_hvp": ("mlx_atomistic.qc.stability", "build_uhf_stability_hvp"),
     "build_vxc_matrix": ("mlx_atomistic.qc.mol_xc", "build_vxc_matrix"),
     "build_vxc_matrix_uks": ("mlx_atomistic.qc.mol_xc", "build_vxc_matrix_uks"),
@@ -831,6 +855,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.mol_tda_grad",
         "contract_tda_xc_gradient_rks",
     ),
+    "contract_thc_ladder": ("mlx_atomistic.qc.ladder_thc", "contract_thc_ladder"),
     "contract_xc_gradient_rks": (
         "mlx_atomistic.qc.mol_ks_grad",
         "contract_xc_gradient_rks",
@@ -941,6 +966,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "rotate_rohf_orbitals": ("mlx_atomistic.qc.stability", "rotate_rohf_orbitals"),
     "rotate_to_dihedral": ("mlx_atomistic.qc.torsion", "rotate_to_dihedral"),
     "rotate_uhf_orbitals": ("mlx_atomistic.qc.stability", "rotate_uhf_orbitals"),
+    "run_active_space_ci": ("mlx_atomistic.qc.active_space", "run_active_space_ci"),
     "run_polarizable_ri_rhf": (
         "mlx_atomistic.qc.polarizable_embedding",
         "run_polarizable_ri_rhf",
@@ -967,6 +993,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "run_ri_ump2": ("mlx_atomistic.qc.ump2", "run_ri_ump2"),
     "run_ri_utda": ("mlx_atomistic.qc.mol_tddft", "run_ri_utda"),
     "run_riccsd": ("mlx_atomistic.qc.ccsd", "run_riccsd"),
+    "run_riccsd_thc": ("mlx_atomistic.qc.ladder_thc", "run_riccsd_thc"),
     "run_rimp2": ("mlx_atomistic.qc.mp2", "run_rimp2"),
     "run_rimp2_gradient": ("mlx_atomistic.qc.grad", "run_rimp2_gradient"),
     "run_riump2": ("mlx_atomistic.qc.ump2", "run_riump2"),
@@ -974,6 +1001,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "run_rks": ("mlx_atomistic.qc.mol_ks", "run_rks"),
     "run_rks_gradient": ("mlx_atomistic.qc.mol_ks_grad", "run_rks_gradient"),
     "run_rohf": ("mlx_atomistic.qc.rohf", "run_rohf"),
+    "run_selected_ci": ("mlx_atomistic.qc.active_space", "run_selected_ci"),
     "run_uhf": ("mlx_atomistic.qc.uhf", "run_uhf"),
     "run_uhf_gradient": ("mlx_atomistic.qc.grad", "run_uhf_gradient"),
     "run_uks": ("mlx_atomistic.qc.mol_ks", "run_uks"),
@@ -1023,6 +1051,8 @@ _SUBMODULES: frozenset[str] = frozenset(
 __all__ = [
     "ADC2Residual",
     "ADC2Result",
+    "ActiveSpaceHamiltonian",
+    "ActiveSpaceResult",
     "ApplicabilityReport",
     "BasisSet",
     "BasisShell",
@@ -1168,6 +1198,10 @@ __all__ = [
     "TDAGridBackend",
     "TDDFTBackend",
     "TDDFTResult",
+    "THCLadderConfig",
+    "THCLadderFactors",
+    "THCLadderReport",
+    "THCRICCSDResult",
     "TransitionCharacter",
     "TripletNIRDiagnostic",
     "TripletReferenceComparison",
@@ -1206,9 +1240,11 @@ __all__ = [
     "build_periodic_compensated_embedding",
     "build_rate_matrix",
     "build_rhf_stability_hvp",
+    "build_ri_active_space",
     "build_ri_b_lr_tensor",
     "build_ri_b_tensor",
     "build_ri_integrals",
+    "build_thc_ladder_factors",
     "build_uhf_stability_hvp",
     "build_vxc_matrix",
     "build_vxc_matrix_uks",
@@ -1265,6 +1301,7 @@ __all__ = [
     "contract_eri_3c_lr_gradient",
     "contract_point_charge_gradients",
     "contract_tda_xc_gradient_rks",
+    "contract_thc_ladder",
     "contract_xc_gradient_rks",
     "contract_xc_gradient_uks",
     "davidson_eigensolver",
@@ -1321,6 +1358,7 @@ __all__ = [
     "rotate_rohf_orbitals",
     "rotate_to_dihedral",
     "rotate_uhf_orbitals",
+    "run_active_space_ci",
     "run_polarizable_ri_rhf",
     "run_rhf",
     "run_rhf_gradient",
@@ -1344,6 +1382,7 @@ __all__ = [
     "run_ri_ump2",
     "run_ri_utda",
     "run_riccsd",
+    "run_riccsd_thc",
     "run_rimp2",
     "run_rimp2_gradient",
     "run_riump2",
@@ -1351,6 +1390,7 @@ __all__ = [
     "run_rks",
     "run_rks_gradient",
     "run_rohf",
+    "run_selected_ci",
     "run_uhf",
     "run_uhf_gradient",
     "run_uks",

@@ -1601,9 +1601,14 @@ class EnsemblePrediction:
 
 
 class MLIPEnsemble:
-    """Committee of ``BehlerParrinelloMLP`` models for uncertainty estimation."""
+    """Committee of ``BehlerParrinelloMLP`` models for uncertainty estimation.
+
+    MD uses eager evaluation because the energy mean combines member interactions
+    and reference energies on the host in float64. Only ``predict`` computes spreads.
+    """
 
     uses_neighbor_list = False
+    supports_compile = False
     supports_virial = False
     supports_npt = False
 
@@ -1648,14 +1653,15 @@ class MLIPEnsemble:
         """Tuple of ensemble member models."""
         return self._models
 
-    def predict(
+    def _member_outputs(
         self,
         positions: mx.array | np.ndarray,
         *,
         cell: Cell | None = None,
         pairs: object | None = None,
-    ) -> EnsemblePrediction:
-        """Evaluate every member on one geometry ``(N, 3)`` or batch ``(B, N, 3)``."""
+        include_atomic_energies: bool = False,
+    ) -> tuple[mx.array, mx.array, mx.array | None]:
+        """Return interaction energies, forces and optional atomic totals on MLX."""
         pos = as_mx_array(positions)
         n_atoms = self._atomic_numbers_np.size
         if pos.ndim == 2:
@@ -1696,7 +1702,7 @@ class MLIPEnsemble:
         for member in self._models:
             def _eval_member(
                 p: mx.array, net: BehlerParrinelloMLP = member
-            ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
+            ) -> tuple[mx.array, tuple[mx.array, mx.array | None]]:
                 if graph_term is not None:
                     vec, adj, z_in = _graph_to_batch_geometry(
                         graph_term.graph(p[0], cell=cell, pairs=pairs)
@@ -1706,22 +1712,39 @@ class MLIPEnsemble:
                     z_in = z_batch
                 atomic_int, atomic_ref, _, _ = net._forward_batch(vec, adj, z_in)
                 frame_e_int = mx.sum(atomic_int, axis=1)
-                return mx.sum(frame_e_int), (frame_e_int, atomic_int + atomic_ref)
+                totals = atomic_int + atomic_ref if include_atomic_energies else None
+                return mx.sum(frame_e_int), (frame_e_int, totals)
 
             (_, (frame_e_int, atomic_tot)), grad_p = mx.value_and_grad(_eval_member)(pos_batch)
             forces_b = -grad_p
             member_e_int.append(frame_e_int[0] if single else frame_e_int)
             member_f.append(forces_b[0] if single else forces_b)
-            member_ae.append(atomic_tot[0] if single else atomic_tot)
+            if atomic_tot is not None:
+                member_ae.append(atomic_tot[0] if single else atomic_tot)
 
-        e_int_stack = mx.stack(member_e_int, axis=0)
-        f_stack = mx.stack(member_f, axis=0)
-        ae_stack = mx.stack(member_ae, axis=0)
+        ae_stack = mx.stack(member_ae, axis=0) if member_ae else None
+        return mx.stack(member_e_int, axis=0), mx.stack(member_f, axis=0), ae_stack
+
+    def _energy_components(self, e_int_stack: mx.array) -> tuple[np.ndarray, np.ndarray]:
+        """Keep interactions and references separate until both are in float64."""
         mx.eval(e_int_stack)
+        refs = self._member_ref_f64 if e_int_stack.ndim == 1 else self._member_ref_f64[:, None]
+        return np.asarray(e_int_stack, dtype=np.float64), refs
 
-        ref_f64 = self._member_ref_f64 if single else self._member_ref_f64[:, None]
+    def predict(
+        self,
+        positions: mx.array | np.ndarray,
+        *,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> EnsemblePrediction:
+        """Evaluate every member on one geometry ``(N, 3)`` or batch ``(B, N, 3)``."""
+        e_int_stack, f_stack, ae_stack = self._member_outputs(
+            positions, cell=cell, pairs=pairs, include_atomic_energies=True
+        )
+        assert ae_stack is not None
+        e_int_f64, ref_f64 = self._energy_components(e_int_stack)
         ref_delta_f64 = ref_f64 - np.mean(ref_f64, axis=0, keepdims=True)
-        e_int_f64 = np.asarray(e_int_stack, dtype=np.float64)
         member_energies_f64 = e_int_f64 + ref_f64
         energy_mean_f64 = np.asarray(np.mean(member_energies_f64, axis=0), dtype=np.float64)
         e_std_f64 = np.std(e_int_f64 + ref_delta_f64, axis=0, ddof=0)
@@ -1747,8 +1770,17 @@ class MLIPEnsemble:
         self, positions: mx.array, cell: Cell | None = None, pairs: object | None = None
     ) -> tuple[mx.array, mx.array]:
         """Return ensemble mean energy and forces for ``ForceTerm`` compatibility."""
-        pred = self.predict(positions, cell=cell, pairs=pairs)
-        return as_mx_array(pred.energy_mean, dtype=mx.float32), pred.force_mean
+        e_int_stack, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
+        e_int_f64, ref_f64 = self._energy_components(e_int_stack)
+        mean_energy = np.mean(e_int_f64 + ref_f64, axis=0)
+        return as_mx_array(mean_energy, dtype=mx.float32), mx.mean(f_stack, axis=0)
+
+    def _runtime_forces(
+        self, positions: mx.array, *, cell: Cell | None = None, pairs: object | None = None
+    ) -> mx.array:
+        """Return mean forces without reading member energies back to the host."""
+        _, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
+        return mx.mean(f_stack, axis=0)
 
 
 __all__ = [

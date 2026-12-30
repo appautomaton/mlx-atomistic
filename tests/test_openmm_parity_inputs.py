@@ -169,6 +169,34 @@ def test_openmm_component_mapping_covers_charmm_and_gromacs_force_classes():
     )
 
 
+@pytest.mark.parametrize("source", ["charmm", "gromacs"])
+def test_no_cutoff_parity_ignores_the_coordinate_file_box(source, monkeypatch, tmp_path):
+    from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+
+    def stop_before_reference(**kwargs):
+        raise RuntimeError("stop before the external evaluation")
+
+    monkeypatch.setattr(_HELPER, f"_evaluate_openmm_{source}", stop_before_reference)
+    if source == "charmm":
+        psf, prm, _, coords = _HELPER.default_charmm_fixture_paths()
+        report = _HELPER.run_charmm_openmm_mlx_parity(
+            psf_path=psf, params=[prm], coords_path=coords, out_dir=tmp_path
+        )
+    else:
+        top, gro = _HELPER.default_gromacs_fixture_paths()
+        report = _HELPER.run_gromacs_openmm_mlx_parity(
+            top_path=top, gro_path=gro, out_dir=tmp_path
+        )
+
+    assert report.openmm_nonbonded_method == "NoCutoff"
+    assert report.status == "blocked"
+    assert "stop before the external evaluation" in report.blockers[0]
+    assert report.artifact_readiness["status"] == "ready"
+    artifact = load_prepared_mlx_artifact(tmp_path / "prepared", require_production=True)
+    assert artifact.cell is None
+    assert artifact.metadata["compatibility_report"]["periodic_box_present"] is False
+
+
 @pytest.mark.parametrize("assignment_order", [4, 5])
 def test_pme_parity_helpers_preserve_assignment_order(tmp_path: Path, assignment_order: int):
     from mlx_atomistic.artifacts import load_prepared_mlx_artifact
