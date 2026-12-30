@@ -2,11 +2,13 @@
 
 import asyncio
 import contextvars
+import functools
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from mlx_atomistic import _admission as gate
@@ -156,6 +158,197 @@ def test_foreign_async_task_with_copied_context_is_refused(table):
             assert gate.admit(GIB) == 12 * GIB
 
     asyncio.run(owner())
+    assert gate.status()["grant_bytes"] == 4 * GIB
+
+
+@pytest.fixture
+def trim(table, monkeypatch):
+    """Model a delayed 32 MiB release with 16 MiB missing. Allocate no large buffers."""
+    table.active = 4 << 20
+    table.cache = pool = 32 << 20
+    table.usage = 4 * GIB + pool
+    table.available = 4 * GIB
+    table.request = 2 * GIB + pool // 2
+    table.clears = table.transactions = table.elapsed = 0
+    table.locked = False
+    table.delay = 0.3
+    table.on_release = lambda: None
+    transact = gate.transact
+
+    def transaction(name, action):
+        assert not table.locked
+        table.locked = True
+        table.transactions += 1
+        try:
+            return transact(name, action)
+        finally:
+            table.locked = False
+
+    def advance(seconds):
+        assert not table.locked
+        table.elapsed += seconds
+        if table.elapsed >= table.delay:
+            table.delay = float("inf")
+            table.available += pool
+            table.usage -= pool
+            table.on_release()
+
+    def clear():
+        assert not table.locked
+        table.clears += 1
+        table.cache = 0
+        advance(0)
+
+    monkeypatch.setattr(gate, "transact", transaction)
+    clock = SimpleNamespace(monotonic=lambda: table.elapsed, sleep=advance)
+    monkeypatch.setattr(gate, "time", clock)
+    monkeypatch.setattr(sys.modules["mlx.core"], "clear_cache", clear)
+    return table
+
+
+@pytest.mark.parametrize("delay", [0, 0.3])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_trim_waits_only_for_observed_release_then_decides_once(trim, delay, explicit):
+    trim.delay = delay
+    expected = 4 * GIB + trim.request
+    plan = expected + trim.cache if explicit else 0
+    sample = (trim.active, trim.cache) if explicit else None
+    assert gate.admit(plan, additional_bytes=trim.request, mlx_sample=sample) == expected
+    assert trim.rows == {trim.pid: (100, expected)}
+    assert trim.clears == 1 and trim.transactions == 2 and not trim.sync
+    assert (trim.elapsed == 0) == (delay == 0)
+    assert delay <= trim.elapsed <= 1
+    assert gate.status()["growth_bytes"] == 16 << 20
+
+
+def test_no_release_never_funds_a_grant_or_spins(trim):
+    trim.delay = float("inf")
+    with pytest.raises(MemoryError):
+        gate.admit(additional_bytes=trim.request)
+    assert 0 < trim.elapsed <= 1 and trim.transactions == 2 and trim.clears == 1
+    assert trim.rows == {trim.pid: (100, 4 * GIB)} and gate._local == (0, 0)
+
+
+def test_trim_skips_impossible_reserve_and_does_not_wait_for_unchanged_pool(trim, monkeypatch):
+    # A 32 MiB release would raise the quarter-free reserve by 8 MiB.
+    trim.available = 12 * GIB
+    with pytest.raises(MemoryError):
+        gate.admit(additional_bytes=9 * GIB + trim.cache)
+    assert trim.clears == trim.elapsed == 0
+    monkeypatch.setattr(sys.modules["mlx.core"], "clear_cache", lambda: None)
+    with pytest.raises(MemoryError):
+        gate.admit(additional_bytes=9 * GIB + (16 << 20))
+    assert trim.elapsed == 0 and trim.transactions == 3
+
+
+def test_competing_client_can_take_the_released_pages_first(trim, monkeypatch):
+    other = trim.pid + 1
+    monkeypatch.setattr(
+        gate, "process_usage", lambda p: (100, trim.usage) if p == trim.pid else (200, GIB)
+    )
+
+    def reserve_elsewhere():
+        with monkeypatch.context() as patch:
+            patch.setattr(gate, "os", SimpleNamespace(getpid=lambda: other))
+            gate.transact(gate._NAME, lambda rows: gate._decide(rows, 0, 32 << 20))
+
+    trim.on_release = reserve_elsewhere
+    with pytest.raises(MemoryError, match="admission denied"):
+        gate.admit(additional_bytes=trim.request)
+    assert trim.rows == {trim.pid: (100, 4 * GIB), other: (200, GIB + (32 << 20))}
+    assert trim.transactions == 3 and trim.clears == 1
+    assert gate._local == (0, 0)
+
+
+@pytest.mark.parametrize("reason", ["pressure", "swap"])
+@pytest.mark.parametrize("short", [False, True])
+def test_pressure_or_swap_never_triggers_a_trim(trim, reason, short):
+    setattr(trim, reason, True)
+    with pytest.raises(MemoryError):
+        gate.admit(additional_bytes=trim.request if short else GIB)
+    assert trim.clears == trim.elapsed == 0 and trim.transactions == 1
+
+
+@pytest.mark.parametrize("pool", [32 << 20, 280 << 20])
+def test_unchanged_grant_cannot_benefit_from_a_trim(trim, pool):
+    # Fixed 2 GiB forecast. Even a pool larger than the deficit cannot help.
+    trim.rows[trim.pid] = (100, 2 * GIB)
+    trim.usage, trim.available, trim.cache = 316_031_912, 3_715_973_120, pool
+    for amount in (7655, 32):
+        with pytest.raises(gate._Denied) as exc:
+            gate.admit(additional_bytes=amount)
+        assert exc.value.shortfall == 262_962_264 and exc.value.reclaimable == 0
+    assert gate.admit(refresh=True) == 2 * GIB
+    assert trim.clears == trim.elapsed == 0
+
+
+def test_retained_floor_blocks_trim_even_when_pool_exceeds_deficit(trim):
+    # With a prior untouched output the entire growth must fit above the old grant.
+    gate._deferred = (trim.pid, trim.birth, 8 << 20)
+    trim.usage = 4 * GIB - (8 << 20)
+    with (
+        pytest.raises(MemoryError),
+        temporary_compute_stage(
+            additional_bytes=trim.request, retained_bytes=0, materialized_bytes=8 << 20
+        ),
+    ):
+        pytest.fail("spent prior capacity")
+    assert gate._deferred == (trim.pid, trim.birth, 8 << 20)
+    assert trim.clears == trim.elapsed == 0
+
+
+@pytest.mark.parametrize("failure", ["pressure", "swap", "counters", "clear"])
+def test_interrupted_trim_preserves_output_and_ownership(trim, monkeypatch, failure):
+    gate._deferred = (trim.pid, trim.birth, 8 << 20)
+
+    def fail():
+        raise RuntimeError("allocator unavailable")
+
+    def interrupt():
+        if failure == "pressure":
+            trim.pressure = True
+        elif failure == "swap":
+            trim.swap = True
+        elif failure == "counters":
+            monkeypatch.setattr(sys.modules["mlx.core"], "get_cache_memory", fail)
+
+    if failure == "clear":
+        monkeypatch.setattr(sys.modules["mlx.core"], "clear_cache", fail)
+    trim.on_release = interrupt
+    with (
+        pytest.raises(RuntimeError if failure == "clear" else MemoryError),
+        temporary_compute_stage(
+            additional_bytes=trim.request, retained_bytes=0, materialized_bytes=8 << 20
+        ),
+    ):
+        pytest.fail("interrupted retry admitted")
+    assert gate._deferred == (trim.pid, trim.birth, 8 << 20)
+    assert trim.rows == {trim.pid: (100, 4 * GIB)} and gate._local == (0, 0)
+    assert trim.clears <= 1 and trim.elapsed < 1 and not trim.sync
+
+
+def test_live_result_and_paid_scratch_survive_pressure_and_trim(trim):
+    @functools.cache
+    def factors():
+        result = np.array([[1.0, 2.0], [3.0, -1.0]])
+        result.flags.writeable = False
+        return result
+
+    kept = factors()
+    with gate.workspace_scope():
+        gate.cover_workspace(4096)
+        trim.pressure = True
+        with pytest.raises(MemoryError):
+            gate.admit(refresh=True)
+        gate.ensure_workspace(4096)
+        assert trim.transactions == 1 and not trim.clears
+        trim.pressure = False
+        with temporary_compute_stage(additional_bytes=trim.request):
+            gate.ensure_workspace(4096)
+            assert trim.transactions == 3 and trim.clears == 1
+            assert factors() is kept
+            np.testing.assert_array_equal(factors() @ [2, 3], [8, 3])
+    assert factors.cache_info().misses == 1
     assert gate.status()["grant_bytes"] == 4 * GIB
 
 

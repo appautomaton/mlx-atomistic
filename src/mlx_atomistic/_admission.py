@@ -10,18 +10,20 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
+from typing import NamedTuple
 from weakref import WeakKeyDictionary
 
 if __package__:
-    from ._admission_host import host_memory, process_usage
+    from ._admission_host import HostMemory, host_memory, process_usage
     from ._admission_store import recent_swapout, transact
 else:
     # The primary worktree launcher runs this file with the package directory
     # on sys.path. Its interpreter may have no MLX or project installation.
-    from _admission_host import host_memory, process_usage
+    from _admission_host import HostMemory, host_memory, process_usage
     from _admission_store import recent_swapout, transact
 
 _NAME = f"/mxa_admit_{os.geteuid()}"
@@ -196,8 +198,67 @@ def ensure_workspace(workspace_bytes: int) -> None:
         scope.default.check(workspace_bytes)
 
 
+def _limits(host: HostMemory) -> tuple[int, int]:
+    """Return the project cap and the safety reserve within available memory."""
+    total, available = host.total, host.available
+    if not 0 <= available <= total or total <= 0:
+        raise RuntimeError("invalid host memory counters")
+    cap = total * 65 // 100
+    if host.swapouts is None:
+        # Linux MemAvailable already includes reclaimable storage.
+        return cap, min(40 * _GIB, total * 5 // 16)
+    # Darwin reports free pages only. A large cache may reduce the small-job
+    # buffer within those pages. It never adds to the free count.
+    reserve = max(available // 4, min(2 * _GIB, total // 16))
+    small = min(available // 2, 2 * _SMALL_JOB, host.cache_hint // 16)
+    minimum = min(512 << 20, total // 16)
+    return cap, max(minimum, min(reserve, available - small))
+
+
+class _TrimProbe(NamedTuple):
+    """Frozen peer totals can end a wait early. Only a transaction can grant space."""
+
+    birth: int
+    host: HostMemory
+    resident: int
+    floor: int
+    growth: int
+    peer_committed: int
+    peer_pending: int
+
+    def _fits(self, host: HostMemory, resident: int, grant: int) -> bool:
+        cap, reserve = _limits(host)
+        return (
+            self.peer_committed + grant <= cap
+            and self.peer_pending + grant - resident <= host.available - reserve
+        )
+
+    def useful(self, active: int, idle: int) -> bool:
+        """Veto even a full clear if the growing free-page reserve would swallow it."""
+        # Best case is the first point where the grant reaches its floor.
+        # Any further RSS drop turns into an equal outstanding promise.
+        best = max(self.floor, max(self.resident - idle, active) + self.growth)
+        drop = max(0, self.resident + self.growth - best)
+        upper = self.host._replace(available=min(self.host.total, self.host.available + drop))
+        return self._fits(upper, self.resident - drop, best)
+
+    def ready(self, allocator: int, planned: int) -> bool:
+        """Check for visible relief without touching the ledger or swap history."""
+        usage = process_usage(os.getpid())
+        if usage is None or usage[0] != self.birth:
+            raise RuntimeError("cannot verify process identity after cache trim")
+        host = host_memory()
+        if host.pressure or host.swapouts != self.host.swapouts:
+            raise MemoryError("compute admission denied: pressure or swap changed on cache trim")
+        resident = usage[1]
+        grant = max(self.floor, planned, max(resident, allocator) + self.growth)
+        return self._fits(host, resident, grant)
+
+
 class _Denied(MemoryError):
     """A policy refusal, distinct from a failed allocation or a full ledger."""
+
+    probe: _TrimProbe | None = None
 
     def __init__(self, message: str, *, shortfall: int, reclaimable: int) -> None:
         super().__init__(message)
@@ -213,6 +274,7 @@ def _decide(
     included_cache: int = 0,
     *,
     entry: _Stage | None = None,
+    after_trim: bool = False,
 ) -> dict:
     pid = os.getpid()
     sizes = {}
@@ -227,25 +289,8 @@ def _decide(
 
     host = host_memory()
     total, available, pressure = host.total, host.available, host.pressure
-    if not 0 <= available <= total or total <= 0:
-        raise RuntimeError("invalid host memory counters")
-    cap = total * 65 // 100
-    if host.swapouts is None:
-        # Linux MemAvailable already includes reclaimable storage.
-        reserve = min(40 * _GIB, total * 5 // 16)
-        swapping = False
-    else:
-        # Darwin reports free pages only. Keep a quarter of those pages for
-        # concurrent growth, with a small floor against repeated admissions.
-        reserve = max(available // 4, min(2 * _GIB, total // 16))
-        # With a large file cache, allow a small job from actual free pages.
-        # Leave at least half of those pages untouched when using this allowance.
-        small = min(available // 2, 2 * _SMALL_JOB, host.cache_hint // 16)
-        # Later jobs see progressively fewer free pages as earlier grants
-        # materialize. Never let repeated exceptions consume the last buffer.
-        minimum = min(512 << 20, total // 16)
-        reserve = max(minimum, min(reserve, available - small))
-        swapping = recent_swapout(_NAME, host.swapouts, live=bool(rows))
+    cap, reserve = _limits(host)
+    swapping = host.swapouts is not None and recent_swapout(_NAME, host.swapouts, live=bool(rows))
     steady = False
     if planned is not None:
         if pid not in rows:
@@ -272,7 +317,7 @@ def _decide(
         # The OS and MLX observe overlapping pages. Treat the allocator as
         # another lower bound, never as an independent pool of physical RAM.
         grant = max(floor, planned, observed + prior + additional)
-        steady = host.swapouts is not None and grant == held and additional == 0
+        steady = not after_trim and host.swapouts is not None and grant == held and additional == 0
         rows[pid] = (birth, grant)
 
     # Physical usage is already reflected in the host's available bytes.
@@ -285,15 +330,21 @@ def _decide(
     # enforcing pressure and the aggregate cap even for that check.
     blocked = pressure or committed > cap or (not steady and (swapping or shortfall))
     if planned is not None and blocked:
-        raise _Denied(
+        refusal = _Denied(
             f"compute admission denied: project {committed:,}/{cap:,} bytes, "
             f"unallocated reservations {pending:,}, host available {available:,}, "
             f"reserve {reserve:,}, elevated pressure {pressure}, recent swap-out {swapping}. "
             f"Grant in bytes (previous {held:,}, requested {grant:,}, increase {grant - held:,}). "
             "Reduce the workload or wait for memory to become available.",
             shortfall=shortfall,
-            reclaimable=grant - floor,
+            reclaimable=0 if pressure or swapping else grant - floor,
         )
+        if host.swapouts is not None and not after_trim:
+            refusal.probe = _TrimProbe(
+                birth, host, sizes[pid], floor, prior + additional,
+                committed - grant, pending - (grant - sizes[pid]),
+            )
+        raise refusal
     receipt = {
         "physical_bytes": total,
         "available_bytes": available,
@@ -310,27 +361,48 @@ def _decide(
         "process_count": len(rows),
         "grant_bytes": rows[pid][1] if pid in rows else 0,
     }
-    if planned is None and host.vm is not None:
-        receipt["host_breakdown_bytes"] = host.breakdown()
+    if planned is None and host.swapouts is not None:
+        receipt["page_size_bytes"] = host.page_size
         receipt["swapout_pages"] = host.swapouts
+        receipt["process_footprint_bytes"] = sizes.get(pid)
+        receipt["deferred_bytes"] = (
+            _deferred[2] if pid in rows and _deferred[:2] == (pid, rows[pid][0]) else 0
+        )
+        if host.vm is not None:
+            receipt["_snapshot"] = host
     return receipt
 
 
 def status() -> dict:
     """Inspect the shared budget and reclaim only confirmed dead reservations."""
-    return transact(_NAME, lambda rows: _decide(rows, None, 0))
+    receipt = transact(_NAME, lambda rows: _decide(rows, None, 0))
+    # The optional diagnostic sysctls and MLX reads must not stall other owners.
+    host = receipt.pop("_snapshot", None)
+    if host is not None:
+        receipt["host_breakdown_bytes"] = host.breakdown()
+        receipt["host_overlapping_bytes"] = host.overlapping()
+    if "process_footprint_bytes" in receipt:
+        # A launcher cannot measure the MLX buffers of a different process.
+        sample = _allocator_bytes()
+        receipt["mlx_active_bytes"], receipt["mlx_cache_bytes"] = sample or (None, None)
+        footprint = receipt["process_footprint_bytes"]
+        receipt["process_known_bytes"] = max(footprint or 0, sum(sample)) if sample else footprint
+    return receipt
 
 
-def _allocator_bytes() -> tuple[int, int]:
+def _allocator_bytes() -> tuple[int, int] | None:
     """Read the loaded allocator without loading MLX or selecting a device."""
     mx = sys.modules.get("mlx.core")
     if mx is None:
-        return 0, 0
+        return None
     try:
-        return int(mx.get_active_memory()), int(mx.get_cache_memory())
-    except RuntimeError:
+        sample = int(mx.get_active_memory()), int(mx.get_cache_memory())
+    except (AttributeError, RuntimeError):
         # Some CPU builds have no allocator counters. OS telemetry still applies.
-        return 0, 0
+        return None
+    if min(sample) < 0:
+        raise RuntimeError("invalid allocator memory counters")
+    return sample
 
 
 def admit(
@@ -380,22 +452,29 @@ def _admit(
     if not refresh and not additional_bytes and _local[0] == pid and planned_bytes <= _local[1]:
         return _local[1]
 
-    active, cache = _allocator_bytes() if mlx_sample is None else mlx_sample
-    if mlx_sample is not None and not 0 <= cache <= planned_bytes:
+    active, cache = (_allocator_bytes() or (0, 0)) if mlx_sample is None else mlx_sample
+    if mlx_sample is not None and (active < 0 or not 0 <= cache <= planned_bytes):
         raise ValueError("the forecast must include the sampled cache")
-    fixed = planned_bytes if mlx_sample is None else planned_bytes - cache
 
-    def reserve(active_bytes: int, idle_bytes: int) -> int:
+    def forecast(active_bytes: int, idle_bytes: int) -> int:
+        if mlx_sample is None:
+            return planned_bytes
+        # Only the included idle pool can shrink. Keep other known costs
+        # and account for any new active buffers since the caller's sample.
+        return planned_bytes - cache + idle_bytes + max(0, active_bytes - active)
+
+    def reserve(active_bytes: int, idle_bytes: int, *, after_trim: bool = False) -> int:
         included = 0 if mlx_sample is None else idle_bytes
         return transact(
             _NAME,
             lambda rows: _decide(
                 rows,
-                fixed + included,
+                forecast(active_bytes, idle_bytes),
                 additional_bytes,
                 active_bytes + idle_bytes,
                 included,
                 entry=entry,
+                after_trim=after_trim,
             ),
         )["grant_bytes"]
 
@@ -404,12 +483,40 @@ def _admit(
     except _Denied as exc:
         # Dropping idle cache can only help the part of the request driven by
         # measured use. An already promised byte would just become outstanding.
-        if exc.shortfall > exc.reclaimable:
+        if not 0 < exc.shortfall <= min(cache, exc.reclaimable):
             raise
-        if cache < max(1, exc.shortfall):
+        if exc.probe is not None and not exc.probe.useful(active, cache):
             raise
-        sys.modules["mlx.core"].clear_cache()
-        grant = reserve(*_allocator_bytes())
+        mx = sys.modules.get("mlx.core")
+        if mx is None:
+            raise
+        if mlx_sample is not None:
+            current = _allocator_bytes()
+            if current is None or current[1] < exc.shortfall:
+                raise
+        mx.clear_cache()
+        # MLX may have already emptied its pool while Mach still reports
+        # the old footprint or free count. Bound the wait, outside transact.
+        # No released byte is added to either host or process telemetry.
+        if exc.probe is not None:
+            deadline = time.monotonic() + 1.0
+            for attempt in range(10):
+                sample = _allocator_bytes()
+                if sample is None:
+                    raise
+                live, idle = sample
+                if cache - idle < exc.shortfall or exc.probe.ready(
+                    max(active, live) + idle, forecast(live, idle)
+                ):
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(0.01 * 2**attempt, 0.125, left))
+        latest = _allocator_bytes()
+        if latest is None:
+            raise
+        grant = reserve(max(active, latest[0]), latest[1], after_trim=True)
     _local = pid, grant
     return grant
 

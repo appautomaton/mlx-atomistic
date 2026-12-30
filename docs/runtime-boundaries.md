@@ -376,6 +376,8 @@ From a checkout with the current launcher, inspect the budget with
 
 | Field | Meaning |
 | --- | --- |
+| `physical_bytes` | Detected RAM on macOS or effective capacity on Linux. |
+| `page_size_bytes` | Host page size used for macOS page counts. |
 | `project_limit_bytes` | 65% of physical memory, subject to visible Linux cgroup limits. |
 | `available_bytes` | The conservative free-page reading on macOS, or effective `MemAvailable` on Linux. |
 | `reserve_bytes` | Safety margin within the current estimate of available memory. |
@@ -387,6 +389,17 @@ From a checkout with the current launcher, inspect the budget with
 | `recent_swapout` | Whether the controller recently observed macOS writing pages to swap. |
 | `swapout_pages` | Cumulative macOS swap-out page count since boot. |
 | `host_breakdown_bytes` | macOS physical page categories and the signed remainder outside those categories. |
+| `host_overlapping_bytes` | macOS speculative, purgeable and inactive pages, plus reusable and cleaned queues where available. These overlap the breakdown. |
+| `grant_bytes` | Reservation for the inspecting process, zero if unregistered. |
+| `process_footprint_bytes` | Physical footprint of this registered macOS process. |
+| `mlx_active_bytes`, `mlx_cache_bytes` | Live buffers and idle allocator storage visible to this process on macOS. |
+| `process_known_bytes` | Larger of the available local footprint and MLX active plus cache readings. |
+| `deferred_bytes` | Output capacity this macOS interpreter still protects for later use. |
+
+The launcher reads physical capacity from `hw.memsize` on macOS. It does
+not load MLX or inspect another process's allocator. Unavailable process
+or MLX readings are `null`. Local diagnostics supplement the ledger.
+Do not add them to `committed_bytes` or subtract them from `growth_bytes`.
 
 On a 128 GiB Mac the project can commit at most 83.2 GiB. Other applications
 can use the remaining 35% of RAM. The controller also checks how much new
@@ -401,6 +414,8 @@ is the smallest of 256 MiB, half the free pages and 1/16 of the larger of
 purgeable and non-speculative file-backed memory. It is shared across jobs
 and subject to the same project cap and pressure checks. Even then, the
 buffer cannot fall below the smaller of 512 MiB and 1/16 of physical RAM.
+This rule adjusts the reserve within measured free pages. It gives no
+spending credit for file contents, which may be busy or dirty.
 
 Read `host_breakdown_bytes` separately from process footprints. The Mach
 snapshot counts speculative pages with free pages and excludes them from
@@ -567,9 +582,24 @@ within the same active scope, process, thread, task and generation.
 Requests are serialized before the covered allocations. The controller
 compares the process footprint with MLX active plus cached memory when
 available, taking the larger value to avoid counting the same pages twice.
-On refusal it can clear idle MLX buffers in the requesting process once
-and recheck if that could satisfy the request. A refusal never causes
-an automatic spill to a file.
+Keep a live owner for state, requested results and expensive inputs that
+the next stage will reuse. Reuse covered sequential scratch within its
+scope. The controller never evicts solver data, changes a cache limit
+or spills results to a file.
+
+On macOS a refused request can trigger one clear of the requesting
+process's idle MLX pool. There must be a byte deficit the pool could
+cover after allowing for the existing grant, deferred outputs and the
+reserve. With a fixed grant, releasing resident pages simply increases
+the outstanding promise by the same amount. Pressure and recent swap-out
+block the trim.
+
+If the pool shrinks before the operating system reflects the release,
+the caller can wait up to one second for fresh measurements outside the
+shared lock. There is no delay on an ordinary admission or immediate
+recovery. The controller never adds the cleared size to free memory.
+One fresh transaction checks all current owners before granting space.
+Another job may have used that space in the meantime.
 
 Without a neighbor list or explicit pairs, `NonbondedPotential` can list
 every atom pair. This happens with PME or Ewald electrostatics, switching,
