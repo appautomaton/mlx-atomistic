@@ -37,7 +37,7 @@ from mlx_atomistic.qc.ccsd import (
     _solve_riccsd,
     run_riccsd,
 )
-from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_f64_contiguous
+from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_array, _as_real_f64_contiguous
 from mlx_atomistic.qc.mol_grids import build_molecular_grid, eval_ao_on_grid
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
@@ -122,11 +122,13 @@ class THCLadderFactors:
     def __post_init__(self) -> None:
         for name in ("x_occ", "x_vir", "core", "block_norms", "error_norms"):
             array = _as_real_f64_contiguous(getattr(self, name), name)
-            if array.ndim != 2 or not np.all(np.isfinite(array)):
+            if array.ndim != 2 or min(array.shape) < 1 or not np.all(np.isfinite(array)):
                 msg = f"{name} must be a finite two-dimensional array, got shape {array.shape}"
                 raise ValueError(msg)
-            array = array.view()
-            array.setflags(write=False)
+            if name in ("block_norms", "error_norms") and np.any(array < 0):
+                raise ValueError(f"{name} must contain nonnegative norms")
+            # A writable alias would invalidate the fit error and its bound.
+            array = np.frombuffer(array.tobytes(), dtype=np.float64).reshape(array.shape)
             object.__setattr__(self, name, array)
         rank = self.core.shape[0]
         n_aux = self.block_norms.shape[1]
@@ -223,12 +225,17 @@ class THCRICCSDResult:
     ladder: THCLadderReport | None
 
 
+def _conversion_bytes(*arrays: np.ndarray) -> int:
+    """Reserve storage before copying strided or lower-precision input arrays."""
+    return sum(8 * a.size for a in arrays if a.dtype != np.float64 or not a.flags.c_contiguous)
+
+
 def _checked_amplitudes(
     factors: THCLadderFactors, t1: np.ndarray, t2: np.ndarray, *, workspace: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
     n_o, n_v = factors.x_occ.shape[0], factors.x_vir.shape[0]
-    t1 = _as_real_f64_contiguous(t1, "t1")
-    t2 = _as_real_f64_contiguous(t2, "t2")
+    t1 = _as_real_array(t1, "t1")
+    t2 = _as_real_array(t2, "t2")
     if t1.shape != (n_o, n_v) or t2.shape != (n_o, n_o, n_v, n_v):
         msg = (
             f"t1 and t2 must have shapes {(n_o, n_v)} and {(n_o, n_o, n_v, n_v)}, "
@@ -236,7 +243,9 @@ def _checked_amplitudes(
         )
         raise ValueError(msg)
     # The pair symmetry test below holds a difference and its absolute value.
-    _admission.admit(additional_bytes=max(workspace, 2 * t2.nbytes))
+    _admission.admit(additional_bytes=_conversion_bytes(t1, t2) + max(workspace, 16 * t2.size))
+    t1 = np.ascontiguousarray(t1, dtype=np.float64)
+    t2 = np.ascontiguousarray(t2, dtype=np.float64)
     if not (np.all(np.isfinite(t1)) and np.all(np.isfinite(t2))):
         msg = "t1 and t2 must contain only finite values"
         raise ValueError(msg)
@@ -251,6 +260,8 @@ def _checked_amplitudes(
 
 
 def _max_rank(config: THCLadderConfig, n_act: int, n_points: int) -> int:
+    if config.max_points_per_orbital >= n_points / n_act:
+        return n_points
     return max(1, min(n_points, int(np.ceil(config.max_points_per_orbital * n_act))))
 
 
@@ -260,7 +271,7 @@ def _fit_bytes(n_aux: int, n_o: int, n_v: int, n_points: int, rank: int) -> int:
     width = min(_FIT_BLOCK, rank)
     # Pivoted Cholesky rows of every candidate, the projected factors with their
     # triangular solution, the chosen collocation columns and the core.
-    held = n_points * (rank + 3) + rank * (3 * rank + 3 * n_aux + 2 * n_act)
+    held = n_points * (rank + 3) + rank * (5 * rank + 3 * n_aux + 2 * n_act)
     block = 2 * n_aux * n_act * width + 2 * width * n_points
     return 8 * (held + max(block, n_act * (rank + 3 * n_v)) + 4 * n_aux)
 
@@ -392,7 +403,7 @@ def build_thc_ladder_factors(
         msg = f"config must be a THCLadderConfig, got {type(cfg).__name__}"
         raise ValueError(msg)
     arrays = [
-        _as_real_f64_contiguous(value, name)
+        _as_real_array(value, name)
         for value, name in ((b_ov, "b_ov"), (b_vv, "b_vv"), (x_occ, "x_occ"), (x_vir, "x_vir"))
     ]
     b_ov, b_vv, x_occ, x_vir = arrays
@@ -405,15 +416,19 @@ def build_thc_ladder_factors(
     if tuple(a.shape for a in arrays) != expected:
         msg = f"factor and collocation shapes must be {expected}, got {[a.shape for a in arrays]}"
         raise ValueError(msg)
-    if not all(np.all(np.isfinite(a)) for a in arrays):
+    rank = _max_rank(cfg, n_o + n_v, n_points)
+    fit = _fit_bytes(n_aux, n_o, n_v, n_points, rank)
+    _admission.admit(
+        additional_bytes=_conversion_bytes(*arrays) + max(fit, 8 * b_vv.size, 16 * n_v**2)
+    )
+    b_ov, b_vv, x_occ, x_vir = (np.ascontiguousarray(a, dtype=np.float64) for a in arrays)
+    if not all(np.all(np.isfinite(a)) for a in (b_ov, b_vv, x_occ, x_vir)):
         msg = "factor and collocation arrays must contain only finite values"
         raise ValueError(msg)
     scale = float(np.max(np.abs(b_vv)))
     if max(float(np.max(np.abs(b - b.T))) for b in b_vv) > 1e-10 * scale:
         msg = "b_vv must be the undressed factor, symmetric in its virtual pair"
         raise ValueError(msg)
-    rank = _max_rank(cfg, n_o + n_v, n_points)
-    _admission.admit(additional_bytes=_fit_bytes(n_aux, n_o, n_v, n_points, rank))
     return _fit_factors(b_ov, b_vv, x_occ, x_vir, cfg)
 
 
@@ -460,7 +475,10 @@ def contract_thc_ladder(
         raise ValueError(msg)
     workspace = _apply_bytes(factors.x_occ.shape[0], factors.x_vir.shape[0], factors.rank)
     t1, t2 = _checked_amplitudes(factors, t1, t2, workspace=workspace)
-    return _apply_ladder(factors, t1, t2)
+    result = _apply_ladder(factors, t1, t2)
+    if not np.isfinite(result).all():
+        raise ValueError("THC ladder contraction produced non-finite values")
+    return result
 
 
 class _LadderAbandoned(Exception):
@@ -650,6 +668,13 @@ def run_riccsd_thc(
         raise ValueError(msg)
     validate_integrals_identity(integrals, system=system, basis=basis, check_embedding=False)
 
+    # Bound the unpruned angular product, radial shell arrays, Becke scratch
+    # and pair distances before the first quadrature point is built.
+    atoms = system.n_atoms
+    points = 2 * (settings.angular_degree // 2 + 1) ** 2 * settings.n_radial
+    grid_bytes = 256 * atoms * points + 96 * atoms**2 + 512 * settings.n_radial
+    becke = 8 * points * (4 * atoms + 3)
+    _admission.admit(additional_bytes=grid_bytes + becke)
     grid = build_molecular_grid(
         system, n_radial=settings.n_radial, angular_degree=settings.angular_degree
     )

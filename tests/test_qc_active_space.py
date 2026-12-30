@@ -115,7 +115,7 @@ def test_matrix_actions_signs_density_and_spin(na, nb):
 def test_same_integral_pyscf_full_ci(element, bond):
     """Independent spin-string FCI at fixed geometry and identical fitted integrals."""
     pyscf = pytest.importorskip("pyscf")
-    from pyscf.fci import direct_spin1
+    direct_spin1 = pytest.importorskip("pyscf.fci.direct_spin1")
 
     rhf, ri = _molecule(element, bond)
     model = ci.build_ri_active_space(rhf, ri)

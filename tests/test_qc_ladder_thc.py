@@ -357,6 +357,9 @@ def test_refused_memory_stops_before_any_fit(water, water_blocks, monkeypatch):
         raise MemoryError("denied")
 
     monkeypatch.setattr(ladder_thc, "_fit_factors", lambda *a: pytest.fail("fit ran"))
+    monkeypatch.setattr(
+        ladder_thc, "build_molecular_grid", lambda *a, **k: pytest.fail("grid allocated")
+    )
     monkeypatch.setattr(ladder_thc, "eval_ao_on_grid", lambda *a, **k: pytest.fail("grid ran"))
     monkeypatch.setattr(_admission, "admit", deny)
     system, basis, integrals, rhf = water
@@ -364,6 +367,29 @@ def test_refused_memory_stops_before_any_fit(water, water_blocks, monkeypatch):
         build_thc_ladder_factors(*water_blocks)
     with pytest.raises(MemoryError, match="denied"):
         run_riccsd_thc(rhf, integrals, system=system, basis=basis)
+
+
+def test_thc_storage_is_reserved_before_conversions_and_has_no_writable_alias(monkeypatch):
+    blocks = _synthetic()
+    factors = build_thc_ladder_factors(*blocks)
+    raw = factors.core.copy()
+    snapshot = replace(factors, core=raw)
+    raw.fill(0.0)
+    np.testing.assert_array_equal(snapshot.core, factors.core)
+    with pytest.raises(ValueError, match="nonnegative"):
+        replace(factors, block_norms=-factors.block_norms)
+    a, b = _amplitudes(3, 5)
+
+    def deny(*, additional_bytes):
+        assert additional_bytes >= 8 * b.size
+        raise MemoryError("refused before copying")
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(np, "ascontiguousarray", lambda *a, **k: pytest.fail("copied before grant"))
+    with pytest.raises(MemoryError, match="before copying"):
+        build_thc_ladder_factors(*(block.astype(np.float32) for block in blocks))
+    with pytest.raises(MemoryError, match="before copying"):
+        contract_thc_ladder(factors, a, b.astype(np.float32))
 
 
 @pytest.mark.parametrize(
