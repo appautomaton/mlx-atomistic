@@ -2125,8 +2125,11 @@ def test_restart_requires_the_same_neighbor_policy_before_touching_the_manager(e
     else:
         session = Simulation(coords, velocities, **kwargs)
     session.run(2)
+    assert session.checkpoint().neighbor_state["updates_since_check"] == 0
+    # Retain coverage of a nonzero cursor from a checkpoint made by an older manager.
+    kwargs["neighbor_manager"].updates_since_check = 2
     saved = session.checkpoint()
-    assert saved.neighbor_state["updates_since_check"] > 0
+    assert saved.neighbor_state["updates_since_check"] == 2
     with pytest.raises(ValueError, match="neighbor"):
         Simulation.from_checkpoint(saved, force_terms=term)
     for change in (
