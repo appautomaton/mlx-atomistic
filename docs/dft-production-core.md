@@ -101,9 +101,30 @@ eigensolves always retain direct validation.
 
 ## Spin, Occupations, k-Points, And Bands
 
-Time-reversal k-point ownership is SCF-safe because paired states contribute
-the same real-space density. General point-group reduction retains every full-
-mesh member, original weight, and reciprocal operation. Periodic SCF applies
+Periodic SCF requires reduced coordinates. For a single Γ point, use
+`GammaCenteredGrid((1, 1, 1))`. Both `KPoint.gamma()` and
+`KPointMesh.gamma()` use Cartesian coordinates, even though the vector is
+zero in either convention.
+
+`MonkhorstPackGrid` includes zero on each axis with an odd count and shifts
+each even axis by half a grid spacing. It includes Γ only if all three
+counts are odd. `GammaCenteredGrid` includes Γ for any size.
+
+Time-reversal partners can share a solution because they contribute the
+same real-space density. For a scalar invariant under time reversal, the
+following sums agree on a mesh without point-group reduction.
+
+- Sum `kp.weight * value(kp)` over `scf.kpoints` for all explicit points.
+- Sum `kp.integration_weight * value(kp)` over `scf.owned_kpoints` once per owner.
+
+For example, each point of `MonkhorstPackGrid((4, 4, 4))` has weight 1/64.
+When all 32 pairs share solutions, both members of each pair report
+`integration_weight` of 2/64. Summing that field over all 64 entries
+counts each pair twice. Quantities that change under reversal require the
+partner's transformed contribution.
+
+General point-group reduction retains every full-mesh member, original
+weight, and reciprocal operation. Periodic SCF applies
 exact device-resident FFT-grid permutations to reconstruct scalar and collinear-
 spin densities before mixing. The caller must still establish that the supplied
 operations are symmetries of the cell, ions, and Hamiltonian. Incompatible grid
@@ -135,7 +156,7 @@ the same occupations after resume. Periodic nonlocal forces also consume those
 occupations, so a converged smeared result yields the stationary free-energy
 force.
 
-Both paths use reduced-coordinate Monkhorst-Pack meshes and `0.5|G + k|²`,
+Both occupation paths use reduced-coordinate k-points and `0.5|G + k|²`,
 including Bloch-phase local and nonlocal pseudopotential evaluation.
 `run_periodic_band_structure` reuses a converged unpolarized SCF or portable
 frozen density and solves non-self-consistently along a high-symmetry path.

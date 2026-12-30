@@ -28,6 +28,27 @@ def test_gamma_centered_grid_is_distinct_from_even_half_shifted_mesh():
     assert {point.vector[0] for point in gamma.points} == {0.0, 0.25, 0.5, -0.25}
 
 
+def test_monkhorst_pack_shifts_only_even_axes():
+    mixed = MonkhorstPackGrid((3, 4, 1))
+    assert {point.vector[0] for point in mixed.points} == {-1 / 3, 0.0, 1 / 3}
+    assert {point.vector[1] for point in mixed.points} == {-3 / 8, -1 / 8, 1 / 8, 3 / 8}
+    assert {point.vector[2] for point in mixed.points} == {0.0}
+    gamma = (0.0, 0.0, 0.0)
+    assert gamma not in {point.vector for point in mixed.points}
+    assert gamma in {point.vector for point in MonkhorstPackGrid((3, 3, 1)).points}
+    assert gamma in {point.vector for point in GammaCenteredGrid((3, 4, 1)).points}
+
+
+def test_single_gamma_coordinate_conventions():
+    (cartesian,) = KPointMesh.gamma().points
+    (reduced,) = GammaCenteredGrid((1, 1, 1)).points
+    assert cartesian == KPoint.gamma()
+    assert cartesian.vector == reduced.vector == (0.0, 0.0, 0.0)
+    assert cartesian.weight == reduced.weight == 1.0
+    assert cartesian.coordinate_system == "cartesian"
+    assert reduced.coordinate_system == "reduced"
+
+
 def test_cubic_reduction_preserves_invariant_quadrature_and_time_reversal():
     full = GammaCenteredGrid((4, 4, 4))
     operations = cubic_reciprocal_symmetry_operations()

@@ -756,7 +756,11 @@ class KPoint:
 
     @classmethod
     def gamma(cls) -> KPoint:
-        """Return the Γ point."""
+        """Return Γ in Cartesian coordinates with unit weight.
+
+        For periodic SCF, use ``GammaCenteredGrid((1, 1, 1))`` to supply
+        Γ in reduced coordinates.
+        """
 
         return cls((0.0, 0.0, 0.0), label="Γ")
 
@@ -977,7 +981,11 @@ class KPointMesh:
 
     @classmethod
     def gamma(cls) -> KPointMesh:
-        """Return a one-point Γ mesh."""
+        """Return a one-point Γ mesh in Cartesian coordinates.
+
+        Periodic SCF requires reduced coordinates. For a single Γ point,
+        use ``GammaCenteredGrid((1, 1, 1))``.
+        """
 
         return cls([KPoint.gamma()])
 
@@ -1035,7 +1043,15 @@ class KPointMesh:
 
 @dataclass(frozen=True)
 class MonkhorstPackGrid(KPointMesh):
-    """Simple Γ-centered Monkhorst-Pack-style mesh."""
+    """Uniform Monkhorst-Pack mesh in reduced coordinates.
+
+    Each axis with an odd count includes zero. An even count shifts that
+    axis by half a grid spacing, so the mesh contains Γ only when all three
+    counts are odd. Use ``GammaCenteredGrid`` to include Γ for any size.
+
+    Args:
+        size: Number of points along each reciprocal lattice vector.
+    """
 
     size: tuple[int, int, int] = (1, 1, 1)
 
