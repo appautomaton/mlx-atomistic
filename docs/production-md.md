@@ -348,6 +348,48 @@ counts, exact DCD bytes, and estimated NPZ bytes before compression for the
 requested formats. Standard output remains valid JSON with `--json`. Use
 `--max-trajectory-bytes` to reject an oversized plan before the run.
 
+### Measure torsions after a fixed protocol phase
+
+If the angles do not control the next step, run the phase in one call.
+Use the sampling interval to set the observation times. Each new `run`
+checks memory before advancing, and a long call still checks memory at
+committed boundaries. A geometry calculation inside a reporter can fail
+during an advance. Running it afterwards keeps a completed simulation
+and its retained frames available if analysis needs more memory.
+
+For a periodic prepared system, choose `frame_budget` for all samples,
+including step zero on a new session. Supply zero-based atom quadruplets
+from that system. This example keeps one block of angles at a time.
+
+```python
+from mlx_atomistic import RetentionPolicy, compute_dihedrals
+from mlx_atomistic.prep import simulation_from_prepared
+
+sim = simulation_from_prepared(
+    prepared,
+    ensemble="nvt",
+    sample_interval=100,
+    retention=RetentionPolicy.strict(max_bytes=frame_budget),
+)
+sim.run(40_000)  # 401 samples, including step zero
+
+def measure_phase(frames, quadruplets, consume):
+    for xyz, _, cells, steps, _ in frames.iter_chunk_views():
+        consume(steps, compute_dihedrals(xyz, quadruplets, cell=cells))
+
+measure_phase(sim.frames, quadruplets, consume)
+sim.frames.clear()
+```
+
+The views share storage with the session. Finish using each block in
+`consume` and budget separately for any results you keep. Clear the frames
+only after all consumers succeed. If analysis runs out of memory partway
+through, keep the completed frames. When memory is available, restart
+the analysis with an empty accumulator to avoid counting blocks twice.
+
+End a phase when a decision or a restraint change requires a pause.
+Use a bounded reporter for analysis that must immediately affect the run.
+
 ### Review a long run without retaining its trajectory
 
 The scalar summary uses online means and sample variances across all observed
