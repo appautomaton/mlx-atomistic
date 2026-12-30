@@ -272,10 +272,53 @@ the same amount from the active atoms to retained atoms before
 extraction to preserve the supplied frame sum. The extractor never
 balances a QM replacement automatically.
 
+One `mm_charges` array serves every region in a call. If two regions need
+different transfers, extract each one separately from its own balanced copy
+of the original charges and keep the frame sum unchanged in both. Separate
+calls do not compare regions, so verify that the QM atoms are nested and the
+positions are identical. MM atoms common to both regions can then carry
+different charges, and any comparison includes that change.
+
 The limit is off by default. When supplied, it bounds the absolute
 `full_model_charge_delta` of every region. Equality passes, including
 at zero. Omitting a charged group can still change the selected total.
 `charge_tolerance` applies only when inferring an omitted QM charge.
+
+### Check the closest charge to the boundary
+
+A point charge very close to a QM atom or link hydrogen can distort the
+electron density. Ask the extracted region for its closest approaches
+before starting an electronic solve. The distance limit below is an
+example. Choose one that you have tested for your basis and boundary.
+
+```python
+limit_angstrom = 1.2
+for region in regions:
+    nearest = region.nearest_active_charges()
+    link = nearest.link_atom
+    if link is not None and link.distance_angstrom < limit_angstrom:
+        raise ValueError(
+            f"{region.name}: the link for bond {link.cut_bond} is "
+            f"{link.distance_angstrom:.3f} Å from MM atom {link.mm_frame_index} "
+            f"with charge {link.charge:+.4f} e"
+        )
+```
+
+`nearest.qm_atom` gives the same report for the real QM atoms and names the
+atom in `qm_atom_index`. A category is `None` when it has no eligible
+pair, for example when the region cuts no bond. All indices refer to the
+original frame.
+
+The search covers the charges that the finite calculation will use, after
+host treatment and group selection. It skips zeroed hosts and other exact
+zeros. A group dropped by the cutoff is not reported, even if it lies closer
+to a link or to a larger QM region than the selected groups. That can
+happen with `anchor_mode="core"`, where the cutoff is measured from the
+first region. Periodic images are not generated.
+
+Very small charges still count. A redistribution that almost cancels can
+leave a residue near rounding error, so read the charge together with the
+distance. The query changes no charge and applies no limit of its own.
 
 ## 4. Select the ensemble solver before a blind test
 
