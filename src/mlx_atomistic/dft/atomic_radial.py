@@ -157,8 +157,9 @@ class RadialAtomResult:
             Hartree.
         radial_wavefunctions: Immutable mapping from ``(n, l)`` to normalized
             ``u_nl(r) = r * R_nl(r)`` arrays (read-only float64).
-        effective_potential: Converged local effective potential ``V_eff(r)``
-            in Hartree on ``r_grid`` (read-only float64).
+        effective_potential: Local effective potential ``V_eff(r)`` in Hartree
+            on ``r_grid`` (read-only float64). If the iteration limit was
+            reached without convergence, this is the next mixed guess.
         total_energy: Total atomic Kohn-Sham energy in Hartree.
         converged: Whether the SCF potential residual met the target tolerance.
         iterations: Number of SCF iterations performed.
@@ -325,6 +326,9 @@ def solve_all_electron_atom(
     float64, cubic-spline radial Poisson quadrature, and Anderson DIIS mixing.
     The default ``xc="lda"`` uses Dirac exchange plus Vosko-Wilk-Nusair (VWN)
     correlation, matching NIST SRD 141 spherical LDA tables.
+    Check ``converged`` before using the solution. The SCF tolerance controls
+    the potential residual on the chosen grid. Increase ``n_grid`` separately
+    to check the total energy, especially for tightly bound core states.
 
     Args:
         atomic_number: Nuclear charge ``Z >= 1``.
@@ -347,7 +351,7 @@ def solve_all_electron_atom(
             Defaults to ``True``.
 
     Returns:
-        Converged `RadialAtomResult` in atomic units (bohr and Hartree).
+        A `RadialAtomResult` in atomic units (bohr and Hartree).
 
     Raises:
         ValueError: If atomic number, occupations, grid controls, or xc name
@@ -438,8 +442,8 @@ def solve_pseudopotential_atom(
             Defaults to ``0.3``.
 
     Returns:
-        Converged `RadialAtomResult` with ``pseudo`` attached for nonlocal
-        logarithmic-derivative analysis.
+        A `RadialAtomResult` with ``pseudo`` attached. Check ``converged``
+        before using the state for nonlocal logarithmic-derivative analysis.
 
     Raises:
         TypeError: If ``pseudo`` is not a `PseudopotentialData`.

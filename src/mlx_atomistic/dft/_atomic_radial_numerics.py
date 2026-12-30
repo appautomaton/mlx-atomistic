@@ -477,11 +477,16 @@ def solve_radial_channel(
     off = -0.5 * inv_h2 / (rp[:-1] * rp[1:])
 
     if nonlocal_channel is None:
+        # The shortest radial spacing dominates the matrix norm. Its default
+        # absolute tolerance can lose several digits in low orbital energies.
+        # Use LAPACK DSTEBZ's recommended twice-safe-minimum tolerance.
         evals, evecs = eigh_tridiagonal(
             diag,
             off,
             select="i",
             select_range=(0, requested_states - 1),
+            lapack_driver="stebz",
+            tol=2.0 * np.finfo(np.float64).tiny,
         )
     else:
         betas, coupling = nonlocal_channel

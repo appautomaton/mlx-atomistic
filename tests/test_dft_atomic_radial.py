@@ -194,20 +194,36 @@ def test_hydrogenic_bare_coulomb_and_analytic_hartree_energy():
     assert e_h == pytest.approx(1.25, abs=1.0e-7)
 
 
+def test_radial_eigenvalues_match_discrete_orbital_energies_on_a_fine_core_grid():
+    """Near-nuclear grid spacing must not set the accuracy of the low eigenvalues."""
+
+    r, rp, step = make_shifted_log_grid(grid_scale=0.001, r_max=40.0, n_grid=3000)
+    potential = -10.0 / r
+    energies, states = solve_radial_channel(
+        r, rp, step, potential, angular_momentum=0, n_states=2
+    )
+    for energy, state in zip(energies, states, strict=True):
+        # Evaluate the discrete kinetic energy as squared first differences
+        # with zero Dirichlet endpoints, independent of the tridiagonal solver.
+        phi = np.sqrt(step * rp) * state
+        differences = np.diff(np.pad(phi / rp, 1))
+        kinetic = 0.5 * np.dot(differences, differences) / step**2
+        local = np.dot(phi**2, potential + 0.125 / rp**2)
+        assert energy == pytest.approx((kinetic + local) / np.dot(phi, phi), abs=1.0e-8)
+
+
 def test_all_electron_lda_reproduces_nist_carbon_and_silicon():
     carbon = solve_all_electron_atom(
         6,
         {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 2.0},
         xc="lda",
     )
-    silicon = solve_all_electron_atom(
-        14,
-        {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 6.0, (3, 0): 2.0, (3, 1): 2.0},
-        xc="lda",
-    )
+    si_occ = {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 6.0, (3, 0): 2.0, (3, 1): 2.0}
+    silicon = solve_all_electron_atom(14, si_occ, xc="lda")
+    fine = solve_all_electron_atom(14, si_occ, xc="lda", n_grid=6000)
 
     assert isinstance(carbon, RadialAtomResult)
-    assert carbon.converged and silicon.converged
+    assert carbon.converged and silicon.converged and fine.converged
     assert carbon.r_grid.dtype == np.float64 and not carbon.r_grid.flags.writeable
     assert not carbon.effective_potential.flags.writeable
     assert not carbon.radial_wavefunctions[(2, 0)].flags.writeable
@@ -218,7 +234,12 @@ def test_all_electron_lda_reproduces_nist_carbon_and_silicon():
     assert carbon.eigenvalues[(2, 0)] == pytest.approx(-0.500866, abs=2.0e-4)
     assert carbon.eigenvalues[(2, 1)] == pytest.approx(-0.199186, abs=2.0e-4)
 
-    assert silicon.total_energy == pytest.approx(-288.198397, abs=2.0e-4)
+    # The total energy accumulates core discretization error. Verify that
+    # doubling the default grid reduces it at the expected second-order rate.
+    reference = -288.198397
+    assert abs(fine.total_energy - reference) < 0.3 * abs(silicon.total_energy - reference)
+    assert fine.total_energy == pytest.approx(silicon.total_energy, abs=2.0e-4)
+    assert fine.total_energy == pytest.approx(reference, abs=2.0e-4)
     assert silicon.eigenvalues[(1, 0)] == pytest.approx(-65.184426, abs=2.0e-4)
     assert silicon.eigenvalues[(2, 0)] == pytest.approx(-5.075056, abs=2.0e-4)
     assert silicon.eigenvalues[(2, 1)] == pytest.approx(-3.514938, abs=2.0e-4)
