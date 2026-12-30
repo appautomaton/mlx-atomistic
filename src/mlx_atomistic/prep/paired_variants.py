@@ -41,9 +41,11 @@ from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 __all__ = [
     "LINK_HYDROGEN_BOND_LENGTHS_ANGSTROM",
     "MVENUS_7PNN_CHAIN_A_MAP",
+    "ActiveChargeContact",
     "ChromophoreLinkageReport",
     "CovalentCutBond",
     "ExtractedQMRegion",
+    "NearestActiveCharges",
     "NestedQMRegionSpec",
     "PairedVariantBundle",
     "PocketProtonationCandidate",
@@ -116,6 +118,8 @@ _COVALENT_CLASH_SCALE: float = 1.95
 _MIN_PEPTIDE_BOND_ANGSTROM: float = 0.8
 _CHARGE_CONSERVATION_TOL: float = 1.0e-12
 _DEFAULT_CUTOFF_BOHR: float = 16.0 / BOHR_TO_ANGSTROM
+# MM rows per distance block. Scratch stays below 0.5 MB at any field or region size.
+_CONTACT_BLOCK_ROWS: int = 4096
 
 
 @dataclass(frozen=True)
@@ -1792,6 +1796,45 @@ def _full_model_charge_delta(qm_charge: int, mm_pool: float, frame: float) -> fl
 
 
 @dataclass(frozen=True)
+class ActiveChargeContact:
+    """The closest nonzero MM charge to one kind of QM site.
+
+    Exactly one of ``qm_atom_index`` and ``cut_bond`` is set.
+
+    Attributes:
+        distance_angstrom: Distance in Angstrom. Zero means coincident sites.
+        charge: Signed MM charge in e after boundary treatment.
+        mm_frame_index: Zero-based frame index of the MM atom.
+        qm_atom_index: Zero-based frame index of a real QM atom, or ``None`` for
+            a link hydrogen.
+        cut_bond: ``(qm_atom_index, mm_host_index)`` pair capped by a link
+            hydrogen, or ``None`` for a real QM atom.
+    """
+
+    distance_angstrom: float
+    charge: float
+    mm_frame_index: int
+    qm_atom_index: int | None
+    cut_bond: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class NearestActiveCharges:
+    """Closest nonzero MM charges to the real and link atoms of a QM region.
+
+    Attributes:
+        qm_atom: Closest contact of any real QM atom, or ``None`` when the
+            selected field has no nonzero charge.
+        link_atom: Closest contact of any link hydrogen, or ``None`` when the
+            region has no cut bond or the selected field has no nonzero
+            charge.
+    """
+
+    qm_atom: ActiveChargeContact | None
+    link_atom: ActiveChargeContact | None
+
+
+@dataclass(frozen=True)
 class ExtractedQMRegion:
     """Ready-to-run QM/MM partition and finite embedding shell on a single frame.
 
@@ -1918,6 +1961,78 @@ class ExtractedQMRegion:
         """Return the ready-to-run ``(MolecularSystem, PointChargeField, EmbeddingShell)`` tuple."""
 
         return (self.qm_system, self.point_charge_field, self.embedding_shell)
+
+    def nearest_active_charges(self) -> NearestActiveCharges:
+        """Find the closest nonzero selected MM charge to the real and link atoms.
+
+        Searches ``point_charge_field`` as it stands, after boundary treatment
+        and group selection. Zeroed hosts and other exact zeros are skipped.
+        Every other charge counts, however small, so inspect ``charge`` when a
+        redistribution nearly cancels. Omitted groups and periodic images are
+        not searched. The result is a distance report and sets no safety limit.
+
+        Distances are CPU float64 from the stored Bohr coordinates. Exactly
+        equal values choose the smaller MM frame index, then the earlier QM atom
+        or cut bond. Unit conversion can round two equal Angstrom distances
+        apart, which leaves the smaller stored value first.
+
+        Returns:
+            Separate contacts for real QM atoms and link hydrogens.
+
+        Raises:
+            ValueError: If the field or molecule no longer matches the recorded
+                atom indices, or if every distance in a category overflows float64.
+        """
+
+        field = self.point_charge_field
+        sites = self.qm_system.positions_bohr
+        n_real = len(self.qm_atom_indices)
+        n_sites = n_real + len(self.cut_bonds)
+        if field.n_charges != len(self.selected_mm_frame_indices) or len(sites) != n_sites:
+            msg = f"region {self.name!r} field or molecule does not match its atom indices"
+            raise ValueError(msg)
+
+        # Each entry is (distance in Bohr, field row, QM site). Selected rows follow
+        # frame order, so comparing tuples also settles ties.
+        best: list[tuple[float, int, int] | None] = [None, None]
+        with np.errstate(over="ignore"):
+            for start in range(0, field.n_charges, _CONTACT_BLOCK_ROWS):
+                block = slice(start, start + _CONTACT_BLOCK_ROWS)
+                active = np.flatnonzero(field.charges[block])
+                if not active.size:
+                    continue
+                coords = field.coords_bohr[block][active]
+                for site, position in enumerate(sites):
+                    # Squaring could turn a tiny separation into zero. Scaled norms do not.
+                    distances = np.hypot.reduce(coords - position, axis=1)
+                    row = int(np.argmin(distances))
+                    found = (float(distances[row]), start + int(active[row]), site)
+                    kind = int(site >= n_real)
+                    previous = best[kind]
+                    if previous is None or found < previous:
+                        best[kind] = found
+
+        contacts: list[ActiveChargeContact | None] = []
+        for found in best:
+            if found is None:
+                contacts.append(None)
+                continue
+            distance, row, site = found
+            if not math.isfinite(distance):
+                msg = f"region {self.name!r} QM to MM distances overflow float64"
+                raise ValueError(msg)
+            is_link = site >= n_real
+            contacts.append(
+                ActiveChargeContact(
+                    distance_angstrom=distance * BOHR_TO_ANGSTROM,
+                    charge=float(field.charges[row]),
+                    mm_frame_index=self.selected_mm_frame_indices[row],
+                    qm_atom_index=None if is_link else self.qm_atom_indices[site],
+                    cut_bond=self.cut_bonds[site - n_real] if is_link else None,
+                )
+            )
+        qm_atom, link_atom = contacts
+        return NearestActiveCharges(qm_atom=qm_atom, link_atom=link_atom)
 
 
 def _contiguous_residue_group_ids(

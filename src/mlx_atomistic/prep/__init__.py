@@ -98,9 +98,11 @@ if TYPE_CHECKING:
     from mlx_atomistic.prep.paired_variants import (
         LINK_HYDROGEN_BOND_LENGTHS_ANGSTROM,
         MVENUS_7PNN_CHAIN_A_MAP,
+        ActiveChargeContact,
         ChromophoreLinkageReport,
         CovalentCutBond,
         ExtractedQMRegion,
+        NearestActiveCharges,
         NestedQMRegionSpec,
         PairedVariantBundle,
         PocketProtonationCandidate,
@@ -155,6 +157,7 @@ if TYPE_CHECKING:
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ARTIFACT_VERSION": ("mlx_atomistic.prep.schema", "ARTIFACT_VERSION"),
+    "ActiveChargeContact": ("mlx_atomistic.prep.paired_variants", "ActiveChargeContact"),
     "AssemblyAtom": ("mlx_atomistic.prep.assembly", "AssemblyAtom"),
     "AssemblyResidueKey": ("mlx_atomistic.prep.assembly", "AssemblyResidueKey"),
     "AtomRecord": ("mlx_atomistic.prep.builder", "AtomRecord"),
@@ -219,6 +222,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "MoleculeInput": ("mlx_atomistic.prep.builder", "MoleculeInput"),
     "MolfileBond": ("mlx_atomistic.prep.builder", "MolfileBond"),
     "MolfileRecord": ("mlx_atomistic.prep.builder", "MolfileRecord"),
+    "NearestActiveCharges": ("mlx_atomistic.prep.paired_variants", "NearestActiveCharges"),
     "NestedQMRegionSpec": ("mlx_atomistic.prep.paired_variants", "NestedQMRegionSpec"),
     "PET_ELEMENT_SYMBOLS": ("mlx_atomistic.prep.mlmm", "PET_ELEMENT_SYMBOLS"),
     "PairedVariantBundle": ("mlx_atomistic.prep.paired_variants", "PairedVariantBundle"),
@@ -418,6 +422,7 @@ _SUBMODULES: frozenset[str] = (
 
 __all__ = [
     "ARTIFACT_VERSION",
+    "ActiveChargeContact",
     "AssemblyAtom",
     "AssemblyResidueKey",
     "AtomRecord",
@@ -455,6 +460,7 @@ __all__ = [
     "MoleculeInput",
     "MolfileBond",
     "MolfileRecord",
+    "NearestActiveCharges",
     "NestedQMRegionSpec",
     "PET_ELEMENT_SYMBOLS",
     "PairedVariantBundle",

@@ -272,10 +272,105 @@ the same amount from the active atoms to retained atoms before
 extraction to preserve the supplied frame sum. The extractor never
 balances a QM replacement automatically.
 
+One `mm_charges` array serves every region in a call. If two regions need
+different transfers, extract each one separately from its own balanced copy
+of the original charges and keep the frame sum unchanged in both. Separate
+calls do not compare regions, so verify that the QM atoms are nested and the
+positions are identical. MM atoms common to both regions can then carry
+different charges, and any comparison includes that change.
+
 The limit is off by default. When supplied, it bounds the absolute
 `full_model_charge_delta` of every region. Equality passes, including
 at zero. Omitting a charged group can still change the selected total.
 `charge_tolerance` applies only when inferring an omitted QM charge.
+
+### Check the closest charge to the boundary
+
+A point charge very close to a QM atom or link hydrogen can distort the
+electron density. Ask the extracted region for its closest approaches
+before starting an electronic solve. The distance limit below is an
+example. Choose one that you have tested for your basis and boundary.
+
+```python
+limit_angstrom = 1.2
+for region in regions:
+    nearest = region.nearest_active_charges()
+    link = nearest.link_atom
+    if link is not None and link.distance_angstrom < limit_angstrom:
+        raise ValueError(
+            f"{region.name}: the link for bond {link.cut_bond} is "
+            f"{link.distance_angstrom:.3f} Å from MM atom {link.mm_frame_index} "
+            f"with charge {link.charge:+.4f} e"
+        )
+```
+
+`nearest.qm_atom` gives the same report for the real QM atoms and names the
+atom in `qm_atom_index`. A category is `None` when it has no eligible
+pair, for example when the region cuts no bond. All indices refer to the
+original frame.
+
+The search covers the charges that the finite calculation will use, after
+host treatment and group selection. It skips zeroed hosts and other exact
+zeros. A group dropped by the cutoff is not reported, even if it lies closer
+to a link or to a larger QM region than the selected groups. That can
+happen with `anchor_mode="core"`, where the cutoff is measured from the
+first region. Periodic images are not generated.
+
+Very small charges still count. A redistribution that almost cancels can
+leave a residue near rounding error, so read the charge together with the
+distance. The query changes no charge and applies no limit of its own.
+
+### Follow one state when the quantum region grows
+
+Increasing the QM region can introduce new low-lying states. The second
+root of the smaller region might be the fourth root of the larger one.
+Choose the transition on the first region and follow its character.
+Compare excitation energies in eV. Ground-state totals for different
+atom counts have different reference energies.
+
+Use the same aligned frame, verify the real atom indices are strictly
+nested and check both boundaries as above. To isolate a region change,
+keep orbital and fitting basis families and grid settings fixed. The
+matcher does not enforce those choices across regions. A change in
+basis alone can shift the energy of a well-matched state.
+
+For each region, obtain
+the orbital basis, the restricted Kohn–Sham result and its paired
+`run_ri_tda` result. Keep these three objects together. Release the
+integral factors once their last calculation finishes. The following
+analysis uses the solved states and builds at most one cross-basis
+overlap matrix.
+
+```python
+from mlx_atomistic import qc
+
+smaller = (basis0, rks0, tda0)
+larger = (basis1, rks1, tda1)
+match = qc.match_local_tda_state(smaller, larger, state_index=2)
+print(match.target_state_index, 1000 * match.excitation_energy_shift_ev)  # meV
+print(match.physical_overlap, match.forward_retention, match.reverse_retention)
+```
+
+Both state indices start at one. The shift is larger minus smaller in
+this example. For another expansion, use the matched index as the next
+reference. Check the first and last regions directly as well if a
+cumulative change matters.
+
+The match requires a unique best partner in **both** directions. A
+nearly lost projection can look perfect after normalization. Inspect
+the raw overlap, squared retentions and the margin over both solved
+and possible omitted states. A `StateTrackingError` withholds the shift.
+If the selected root is at the top of a truncated window, solve for
+an upper neighbor before retrying. Do not substitute a different root.
+
+Each TDA result needs its original orbitals. Older results without a
+reference fingerprint cannot be checked by this helper. The default
+1 meV neighbor screen is smaller than the roughly 2.7 meV iterative
+search tolerance on the FP32 route. Refine close cases in FP64 before
+interpreting small differences. A match alone
+does not verify frame alignment, SCF stability, the chemical partition
+or numerical convergence. Check those separately. Choose a tolerance
+for the observable before comparing successive changes.
 
 ## 4. Select the ensemble solver before a blind test
 
