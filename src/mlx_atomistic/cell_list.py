@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import product
 from math import isfinite
@@ -191,6 +192,22 @@ def build_periodic_pair_list(
         `PairListStats`.
     """
 
+    pairs, stats, _, _ = _build_periodic_pair_list_with_counts(
+        positions, cell, search_radius=search_radius, sort_pairs=sort_pairs, max_workers=max_workers
+    )
+    return pairs, stats
+
+
+def _build_periodic_pair_list_with_counts(
+    positions,
+    cell: Cell,
+    *,
+    search_radius: float,
+    sort_pairs: bool,
+    max_workers: int | None,
+) -> tuple[np.ndarray, PairListStats, int, int]:
+    """Return the usual pair list plus total and largest cell-pair candidate counts."""
+
     cell_list = build_periodic_cell_list(positions, cell, search_radius=search_radius)
     triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None
     if cell.is_orthorhombic:
@@ -207,38 +224,28 @@ def build_periodic_pair_list(
     pair_chunks: list[np.ndarray] = []
     cell_items = tuple(cell_list.bins.items())
 
-    if max_workers is not None and max_workers > 1 and len(cell_items) > 1:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for chunks in executor.map(
-                lambda item: _pair_chunks_for_cell(
-                    item[0],
-                    item[1],
-                    cell_list.bins,
-                    cell_list.n_cells,
-                    positions_np,
-                    cell_list.cell_lengths,
-                    search_radius2,
-                    offsets,
-                    triclinic_geometry=triclinic_geometry,
-                ),
-                cell_items,
-            ):
-                pair_chunks.extend(chunks)
-    else:
-        for cell_index, members in cell_items:
-            pair_chunks.extend(
-                _pair_chunks_for_cell(
-                    cell_index,
-                    members,
-                    cell_list.bins,
-                    cell_list.n_cells,
-                    positions_np,
-                    cell_list.cell_lengths,
-                    search_radius2,
-                    offsets,
-                    triclinic_geometry=triclinic_geometry,
-                )
-            )
+    def emit(item):
+        return _pair_chunks_for_cell(
+            item[0],
+            item[1],
+            cell_list.bins,
+            cell_list.n_cells,
+            positions_np,
+            cell_list.cell_lengths,
+            search_radius2,
+            offsets,
+            triclinic_geometry=triclinic_geometry,
+        )
+
+    # Reduce worker-local counts in bin order alongside the existing pair chunks.
+    candidate_count = peak_count = 0
+    threaded = max_workers is not None and max_workers > 1 and len(cell_items) > 1
+    with ThreadPoolExecutor(max_workers=max_workers) if threaded else nullcontext() as pool:
+        results = pool.map(emit, cell_items) if pool is not None else map(emit, cell_items)
+        for chunks, count, peak in results:
+            pair_chunks.extend(chunks)
+            candidate_count += count
+            peak_count = max(peak_count, peak)
 
     if pair_chunks:
         pair_array = np.concatenate(pair_chunks, axis=0).astype(np.int32, copy=False)
@@ -256,7 +263,7 @@ def build_periodic_pair_list(
         estimated_pair_bytes=estimate_pair_list_bytes(int(pair_array.shape[0])),
         estimated_cell_list_bytes=cell_list.estimated_bytes,
     )
-    return pair_array, stats
+    return pair_array, stats, candidate_count, peak_count
 
 
 def _pair_chunks_for_cell(
@@ -270,8 +277,9 @@ def _pair_chunks_for_cell(
     offsets: tuple[tuple[int, int, int], ...],
     *,
     triclinic_geometry: tuple[np.ndarray, np.ndarray] | None = None,
-) -> list[np.ndarray]:
+) -> tuple[list[np.ndarray], int, int]:
     pair_chunks: list[np.ndarray] = []
+    candidate_count = peak_count = 0
     neighbor_indices = sorted(
         {
             tuple(
@@ -288,6 +296,7 @@ def _pair_chunks_for_cell(
         if neighbors is None:
             continue
         if neighbor_index == cell_index:
+            count = members.size * (members.size - 1) // 2
             _append_same_cell_pairs(
                 pair_chunks,
                 positions,
@@ -297,6 +306,7 @@ def _pair_chunks_for_cell(
                 triclinic_geometry=triclinic_geometry,
             )
         else:
+            count = members.size * neighbors.size
             _append_cross_cell_pairs(
                 pair_chunks,
                 positions,
@@ -306,7 +316,9 @@ def _pair_chunks_for_cell(
                 search_radius2,
                 triclinic_geometry=triclinic_geometry,
             )
-    return pair_chunks
+        candidate_count += count
+        peak_count = max(peak_count, count)
+    return pair_chunks, candidate_count, peak_count
 
 
 def _append_same_cell_pairs(

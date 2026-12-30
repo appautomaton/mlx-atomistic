@@ -21,9 +21,12 @@ from mlx_atomistic._neighbor_interaction32 import (
 )
 from mlx_atomistic.cell_list import (
     PairListStats,
+    _build_periodic_pair_list_with_counts,
     build_periodic_cell_list,
-    build_periodic_pair_list,
     estimate_pair_list_bytes,
+)
+from mlx_atomistic.cell_list import (
+    build_periodic_pair_list as build_periodic_pair_list,
 )
 from mlx_atomistic.core import Atoms, Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.interaction_engine import (
@@ -274,16 +277,6 @@ def _bounded_metal_md_cache(*, max_cache_bytes: int | None = None) -> Iterator[N
             yield
         finally:
             _MLX_MD_CACHE_POLICY_ACTIVE.reset(token)
-
-
-@dataclass(frozen=True)
-class _CandidateEmissionStats:
-    candidate_count: int
-    peak_candidate_count: int
-
-    @property
-    def estimated_candidate_bytes(self) -> int:
-        return self.peak_candidate_count * (3 * _FLOAT_BYTES + _BOOL_BYTES)
 
 
 def validate_neighbor_backend(backend: str) -> NeighborBackend:
@@ -1691,7 +1684,6 @@ def build_neighbor_list(
         msg = "positions must have shape (n_particles, 3)"
         raise ValueError(msg)
     search_radius = cutoff + skin
-    fallback_reason = None
     if backend == "auto":
         if positions_mx.shape[0] <= max_mlx_dense_atoms:
             backend = "mlx_dense_pairs"
@@ -1767,26 +1759,19 @@ def build_neighbor_list(
             sort_pairs=sort_pairs,
             generation=generation,
         )
-    pair_array, stats = build_periodic_pair_list(
+    pair_array, stats, count, peak = _build_periodic_pair_list_with_counts(
         positions_np,
         cell,
         search_radius=search_radius,
         sort_pairs=sort_pairs,
         max_workers=max_workers,
     )
-    candidate_stats = _periodic_candidate_emission_stats(
-        positions_np,
-        cell,
-        search_radius=search_radius,
-    )
     stats = replace(
         stats,
-        candidate_count=candidate_stats.candidate_count,
-        estimated_candidate_bytes=candidate_stats.estimated_candidate_bytes,
+        candidate_count=count,
+        estimated_candidate_bytes=peak * (3 * _FLOAT_BYTES + _BOOL_BYTES),
         compaction_backend="cpu_distance_filter",
     )
-    if fallback_reason is not None:
-        stats = replace(stats, fallback_reason=fallback_reason)
     return NeighborList(
         mx.array(pair_array, dtype=mx.int32),
         cutoff=cutoff,
@@ -1810,50 +1795,6 @@ def _require_orthorhombic_cell_for_compact_neighbor_backend(
         "triclinic cell matrices require periodic_cell_list or mlx_dense_pairs"
     )
     raise ValueError(msg)
-
-
-def _periodic_candidate_emission_stats(
-    positions_np: np.ndarray,
-    cell: Cell,
-    *,
-    search_radius: float,
-) -> _CandidateEmissionStats:
-    cell_list = build_periodic_cell_list(positions_np, cell, search_radius=search_radius)
-    return _cell_list_candidate_emission_stats(cell_list.bins, cell_list.n_cells)
-
-
-def _cell_list_candidate_emission_stats(
-    bins: dict[tuple[int, int, int], np.ndarray],
-    n_cells: tuple[int, int, int],
-) -> _CandidateEmissionStats:
-    offsets = tuple(product((-1, 0, 1), repeat=3))
-    candidate_count = 0
-    peak_candidate_count = 0
-
-    for cell_index, members in tuple(bins.items()):
-        neighbor_indices = sorted(
-            {
-                tuple((cell_index[axis] + offset[axis]) % n_cells[axis] for axis in range(3))
-                for offset in offsets
-            }
-        )
-        for neighbor_index in neighbor_indices:
-            if neighbor_index < cell_index:
-                continue
-            neighbors = bins.get(neighbor_index)
-            if neighbors is None:
-                continue
-            if neighbor_index == cell_index:
-                emitted_count = members.shape[0] * max(members.shape[0] - 1, 0) // 2
-            else:
-                emitted_count = members.shape[0] * neighbors.shape[0]
-            candidate_count += int(emitted_count)
-            peak_candidate_count = max(peak_candidate_count, int(emitted_count))
-
-    return _CandidateEmissionStats(
-        candidate_count=candidate_count,
-        peak_candidate_count=peak_candidate_count,
-    )
 
 
 def _build_mlx_dense_pair_list(
