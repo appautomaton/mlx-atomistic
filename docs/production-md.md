@@ -133,6 +133,19 @@ Resume a prepared or staged checkpoint with `run_mlx(resume_checkpoint=...)`.
 These two entry points verify different restart records. A session or prepared
 NVT checkpoint without its boundary checksum requires a fresh start.
 
+Each ordinary neighbor update checks the displacement from the build positions
+before reusing a Verlet list. A single move can exceed half the skin even
+after a series of small moves. The configured `check_interval` remains part
+of the restart policy, but a value above one never skips this check. A
+compiled Langevin block checks every proposed step on device. If any step
+exceeds the active list's margin, the integrator replays the block from its
+starting state with per-step checks.
+
+Earlier versions could skip an interaction when `check_interval` exceeded
+one and a pair entered the cutoff between checks. Resuming preserves the
+saved forces. If an earlier run may have missed a pair, restart from a
+known valid state.
+
 A session checkpoint identifies the complete model of these built-in terms.
 
 | Term | Inputs that must match |

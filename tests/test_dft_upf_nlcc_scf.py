@@ -663,6 +663,7 @@ def test_nlcc_core_reuse_no_per_iteration_transforms_and_identity_binding(
     assert events.count("admit") <= 1
 
     events.clear()
+    frozen_observer = RuntimeObserver(detail_events=False)
     frozen = _evaluate_periodic_frozen_energy(
         system,
         res,
@@ -670,8 +671,11 @@ def test_nlcc_core_reuse_no_per_iteration_transforms_and_identity_binding(
         kpoint_mesh=mesh,
         config=cfg,
         xc_functional=ProductionPBEExchangeCorrelation(),
-        observer=None,
+        observer=frozen_observer,
     )
+    work = frozen_observer.snapshot()["work_counters"]
+    assert work["cpu_bridge_calls"] == 2
+    assert work["cpu_bridge_elements"] == 2 * res.kpoints[0].eigen._compact_coefficients.values.size
     assert abs(frozen.total_energy - res.total_energy) < _BASE_ENERGY_RECONCILIATION_TOL_HA
     assert "core_density_build" not in events
 

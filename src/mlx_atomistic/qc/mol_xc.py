@@ -1409,6 +1409,20 @@ def _chunk_contract_ao_metal_fp32(
     return np.asarray(m_gpu, dtype=np.float64)
 
 
+def _resolve_ao_cache(
+    basis: BasisSet, grid: MolecularGrid, ao_cache: GridAOCache | None, *, deriv: int
+) -> GridAOCache:
+    """Reuse a cache only for the same grid and basis with sufficient derivatives."""
+
+    if ao_cache is not None:
+        if not isinstance(ao_cache, GridAOCache):
+            msg = f"ao_cache must be a GridAOCache or None, got {type(ao_cache).__name__}"
+            raise ValueError(msg)
+        if ao_cache.basis is basis and ao_cache.grid is grid and ao_cache.deriv >= deriv:
+            return ao_cache
+    return prepare_grid_ao_cache(basis, grid, deriv=deriv)
+
+
 def build_vxc_matrix(
     basis: BasisSet,
     grid: MolecularGrid,
@@ -1461,18 +1475,8 @@ def build_vxc_matrix(
     n_ao = basis.n_ao
     d_sym = _validate_density_matrix(density, n_ao, "density")
 
-    deriv = 1 if spec.is_gga else 0
-    if (
-        ao_cache is not None
-        and ao_cache.deriv >= deriv
-        and ao_cache.grid is grid
-        and ao_cache.basis is basis
-    ):
-        cache = ao_cache
-        use_ao_deriv = cache.deriv
-    else:
-        cache = prepare_grid_ao_cache(basis, grid, deriv=deriv)
-        use_ao_deriv = deriv
+    cache = _resolve_ao_cache(basis, grid, ao_cache, deriv=1 if spec.is_gga else 0)
+    values_only = not spec.is_gga and cache.deriv == 1
 
     e_xc = 0.0
     n_elec = 0.0
@@ -1482,12 +1486,14 @@ def build_vxc_matrix(
         with bounded_qc_cache(_GRID_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
             d_gpu = mx.array(np.ascontiguousarray(d_sym, dtype=np.float32), dtype=mx.float32)
             for w_blk, ao_raw in cache.iter_batches():
-                ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+                ao_blk = ao_raw[0] if values_only else ao_raw
                 rho, grad, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
                     ao_blk,
                     d_gpu,
                     is_gga=spec.is_gga,
                 )
+                # Streaming budgets one host AO batch. Drop both references before advancing.
+                del ao_blk, ao_raw
                 n_elec += float(np.dot(w_blk, rho))
                 if not has_xc:
                     continue
@@ -1510,10 +1516,11 @@ def build_vxc_matrix(
             del d_gpu
     else:
         for w_blk, ao_raw in cache.iter_batches():
-            ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+            ao_blk = ao_raw[0] if values_only else ao_raw
             rho, grad = _chunk_density_and_grad_cpu(ao_blk, d_sym, is_gga=spec.is_gga)
             n_elec += float(np.dot(w_blk, rho))
             if not has_xc:
+                del ao_blk, ao_raw
                 continue
             sigma = np.sum(grad * grad, axis=1) if (spec.is_gga and grad is not None) else None
             xc = eval_xc_rks(spec, rho, sigma=sigma, density_floor=density_floor)
@@ -1530,6 +1537,7 @@ def build_vxc_matrix(
                 grad_coeff,
                 is_gga=spec.is_gga,
             )
+            del ao_blk, ao_raw
 
     v_xc = np.ascontiguousarray(v_acc + v_acc.T, dtype=np.float64)
     return e_xc, v_xc, n_elec
@@ -1588,18 +1596,8 @@ def build_vxc_matrix_uks(
     pa_sym = _validate_density_matrix(density_alpha, n_ao, "density_alpha")
     pb_sym = _validate_density_matrix(density_beta, n_ao, "density_beta")
 
-    deriv = 1 if spec.is_gga else 0
-    if (
-        ao_cache is not None
-        and ao_cache.deriv >= deriv
-        and ao_cache.grid is grid
-        and ao_cache.basis is basis
-    ):
-        cache = ao_cache
-        use_ao_deriv = cache.deriv
-    else:
-        cache = prepare_grid_ao_cache(basis, grid, deriv=deriv)
-        use_ao_deriv = deriv
+    cache = _resolve_ao_cache(basis, grid, ao_cache, deriv=1 if spec.is_gga else 0)
+    values_only = not spec.is_gga and cache.deriv == 1
 
     e_xc = 0.0
     n_elec = 0.0
@@ -1611,12 +1609,13 @@ def build_vxc_matrix_uks(
             pa_gpu = mx.array(np.ascontiguousarray(pa_sym, dtype=np.float32), dtype=mx.float32)
             pb_gpu = mx.array(np.ascontiguousarray(pb_sym, dtype=np.float32), dtype=mx.float32)
             for w_blk, ao_raw in cache.iter_batches():
-                ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+                ao_blk = ao_raw[0] if values_only else ao_raw
                 rho_a, grad_a, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
                     ao_blk,
                     pa_gpu,
                     is_gga=spec.is_gga,
                 )
+                del ao_blk, ao_raw
                 fb_gpu = _gpu_gemm_fp32_nn(chi_gpu, pb_gpu)
                 rho_b_gpu = mx.sum(fb_gpu * chi_gpu, axis=1)
                 if spec.is_gga:
@@ -1693,11 +1692,12 @@ def build_vxc_matrix_uks(
             del pa_gpu, pb_gpu
     else:
         for w_blk, ao_raw in cache.iter_batches():
-            ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+            ao_blk = ao_raw[0] if values_only else ao_raw
             rho_a, grad_a = _chunk_density_and_grad_cpu(ao_blk, pa_sym, is_gga=spec.is_gga)
             rho_b, grad_b = _chunk_density_and_grad_cpu(ao_blk, pb_sym, is_gga=spec.is_gga)
             n_elec += float(np.dot(w_blk, rho_a + rho_b))
             if not has_xc:
+                del ao_blk, ao_raw
                 continue
             if spec.is_gga:
                 assert grad_a is not None and grad_b is not None
@@ -1743,6 +1743,7 @@ def build_vxc_matrix_uks(
                 coeff_b,
                 is_gga=spec.is_gga,
             )
+            del ao_blk, ao_raw
 
     v_xc_a = np.ascontiguousarray(va_acc + va_acc.T, dtype=np.float64)
     v_xc_b = np.ascontiguousarray(vb_acc + vb_acc.T, dtype=np.float64)

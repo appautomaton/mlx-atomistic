@@ -371,11 +371,11 @@ class _DavidsonEngine:
         residual_source: str,
     ) -> None:
         request = progress.request
-        unconverged = _DavidsonEngine._unconverged_indices(
-            ritz_pair,
-            request.config.tolerance,
-        )
         if request.observer is not None and request.observer.detail_events:
+            unconverged = _DavidsonEngine._unconverged_indices(
+                ritz_pair,
+                request.config.tolerance,
+            )
             request.observer.emit(
                 "davidson_iteration",
                 lane_id=request.lane_id,
@@ -1378,6 +1378,7 @@ class _DavidsonEngine:
         eigenvalues_float64 = _rayleigh_quotients_float64(
             ritz_pair.vectors,
             ritz_pair.applied,
+            observer=request.observer,
         )
         return PeriodicEigenResult._from_compact(
             eigenvalues=ritz_pair.eigenvalues,

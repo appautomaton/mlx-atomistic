@@ -75,6 +75,7 @@ from mlx_atomistic.md import (
     _simulate_npt,
     _simulate_nvt,
     _stored_restraint_force_is_unverifiable,
+    _terms_support_compile,
     missing_analytic_virial_support,
 )
 from mlx_atomistic.mm import MMSystem
@@ -1311,7 +1312,7 @@ def _validate_resume_checkpoint(
 
 
 def _compile_force_evaluator_safe(force_terms) -> bool:
-    return not any(
+    return _terms_support_compile(force_terms) and not any(
         getattr(term, "electrostatics", None) == "pme"
         or getattr(term, "pme_config", None) is not None
         for term in force_terms

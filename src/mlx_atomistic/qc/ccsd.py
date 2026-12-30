@@ -875,29 +875,12 @@ def _compute_t1_dressed_residuals(
     n_aux, n_o, n_v = b_ov.shape
     u2 = 2.0 * t2 - t2.transpose(0, 1, 3, 2)
 
-    # 1. T1-dressed three-center RI tensors.
-    # Bb_oo[P, i, j] = B_oo[P, i, j] + sum_c B_ov[P, i, c] t1[j, c]
-    bb_oo = b_oo + (b_ov.reshape(n_aux * n_o, n_v) @ t1.T).reshape(n_aux, n_o, n_o)
-    # Bb_vv[P, a, b] = B_vv[P, a, b] - sum_k t1[k, a] B_ov[P, k, b]
-    bb_vv = b_vv - np.matmul(t1.T, b_ov)
-    # Bb_vo[P, a, i] = B_ov[P, i, a] + sum_b B_vv[P, a, b] t1[i, b] - sum_j t1[j, a] Bb_oo[P, j, i]
-    bb_vo = (
-        b_ov.transpose(0, 2, 1)
-        + (b_vv.reshape(n_aux * n_v, n_v) @ t1.T).reshape(n_aux, n_v, n_o)
-        - np.matmul(t1.T, bb_oo)
-    )
-
-    # 2. T1-dressed MO Fock blocks.
-    f_oo_0 = f_oo + f_ov @ t1.T
-    f_vv_0 = f_vv - t1.T @ f_ov
-    f_vo_0 = f_ov.T + f_vv @ t1.T - t1.T @ f_oo_0
-
-    x_p = np.tensordot(b_ov, t1, axes=([1, 2], [0, 1]))
-    # Shared intermediate M_ov_t[P, i, k] = sum_c B_ov[P, i, c] t1[k, c]
+    # 1. Reuse M[P, i, k] = sum_c B_ov[P, i, c] t1[k, c] for Bb_oo and both Fock blocks.
     m_oik = (b_ov.reshape(n_aux * n_o, n_v) @ t1.T).reshape(n_aux, n_o, n_o)
-    # Shared intermediate M_vv_t[P, a, k] = sum_c Bb_vv[P, a, c] t1[k, c]
-    m_vak = (bb_vv.reshape(n_aux * n_v, n_v) @ t1.T).reshape(n_aux, n_v, n_o)
+    bb_oo = b_oo + m_oik
 
+    f_oo_0 = f_oo + f_ov @ t1.T
+    x_p = np.tensordot(b_ov, t1, axes=([1, 2], [0, 1]))
     fb_oo = (
         f_oo_0
         + 2.0 * np.tensordot(x_p, bb_oo, axes=([0], [0]))
@@ -908,6 +891,21 @@ def _compute_t1_dressed_residuals(
         + 2.0 * np.tensordot(x_p, b_ov, axes=([0], [0]))
         - np.einsum("pik,pka->ia", m_oik, b_ov, optimize=True)
     )
+    del m_oik
+
+    # 2. Dress the virtual blocks after releasing the occupied contraction.
+    # Bb_vv[P, a, b] = B_vv[P, a, b] - sum_k t1[k, a] B_ov[P, k, b]
+    bb_vv = b_vv - np.matmul(t1.T, b_ov)
+    # Bb_vo[P, a, i] = B_ov[P, i, a] + sum_b B_vv[P, a, b] t1[i, b] - sum_j t1[j, a] Bb_oo[P, j, i]
+    bb_vo = (
+        b_ov.transpose(0, 2, 1)
+        + (b_vv.reshape(n_aux * n_v, n_v) @ t1.T).reshape(n_aux, n_v, n_o)
+        - np.matmul(t1.T, bb_oo)
+    )
+    f_vv_0 = f_vv - t1.T @ f_ov
+    f_vo_0 = f_ov.T + f_vv @ t1.T - t1.T @ f_oo_0
+    # Shared intermediate M_vv_t[P, a, k] = sum_c Bb_vv[P, a, c] t1[k, c]
+    m_vak = (bb_vv.reshape(n_aux * n_v, n_v) @ t1.T).reshape(n_aux, n_v, n_o)
     fb_vv = (
         f_vv_0
         + 2.0 * np.tensordot(x_p, bb_vv, axes=([0], [0]))
@@ -918,7 +916,7 @@ def _compute_t1_dressed_residuals(
         + 2.0 * np.tensordot(x_p, bb_vo, axes=([0], [0]))
         - np.einsum("pak,pki->ai", m_vak, bb_oo, optimize=True)
     )
-    del x_p, m_oik, m_vak, f_oo_0, f_vv_0, f_vo_0
+    del x_p, m_vak, f_oo_0, f_vv_0, f_vo_0
 
     # 3. Shared three-index contraction Y[P, i, c] = sum_{k,d} B_ov[P, k, d] u2[i, k, c, d].
     b_ov_2d = np.ascontiguousarray(b_ov.reshape(n_aux, n_o * n_v))
