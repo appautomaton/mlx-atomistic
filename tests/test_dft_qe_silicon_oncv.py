@@ -1362,12 +1362,12 @@ def test_displaced_silicon_qe_relax_steps_match_forces_and_shear_stress():
         )
 
         # Verify weighted plane-wave basis counts match the expanded 2^3 QE mesh.
-        total_weight = sum(kp.integration_weight for kp in scf.kpoints)
+        total_weight = sum(kp.weight for kp in scf.kpoints)
         assert total_weight == pytest.approx(1.0, abs=1.0e-12)
         weighted_npw: list[int] = []
         for kp in scf.kpoints:
-            multiplicity = round(kp.integration_weight * 8.0)
-            assert abs(kp.integration_weight * 8.0 - multiplicity) <= 1.0e-12
+            multiplicity = round(kp.weight * 8.0)
+            assert abs(kp.weight * 8.0 - multiplicity) <= 1.0e-12
             assert multiplicity >= 1
             weighted_npw.extend([kp.basis.active_count] * multiplicity)
         assert tuple(sorted(weighted_npw)) == _DISPLACED_SILICON_WEIGHTED_NPW

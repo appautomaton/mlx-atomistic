@@ -854,7 +854,13 @@ class PeriodicKPointResult:
 
     @property
     def integration_weight(self) -> float:
-        """Return the owner-aggregated or original integration weight."""
+        """Return the combined weight of a time-reversal pair or the point's own weight.
+
+        Both members of a shared pair report the combined weight. For a
+        scalar invariant under time reversal on an unreduced mesh, use
+        ``integration_weight`` once per entry in ``scf.owned_kpoints`` or
+        ``weight`` once per entry in ``scf.kpoints``.
+        """
 
         return self.weight if self.aggregated_weight is None else self.aggregated_weight
 

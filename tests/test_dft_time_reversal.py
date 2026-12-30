@@ -543,6 +543,13 @@ def test_owner_only_scf_lazy_public_views_and_persistence(monkeypatch, tmp_path)
         (0.25, 0.0, 0.0),
     ]
     assert [item.weight for item in result.kpoints] == [0.5, 0.5]
+    assert sum(kp.weight for kp in result.kpoints) == 1.0
+    assert sum(kp.integration_weight for kp in result.owned_kpoints) == 1.0
+    # Both entries carry the pair weight. Using it on the full mesh counts the pair twice.
+    assert sum(kp.integration_weight for kp in result.kpoints) == 2.0
+    explicit = sum(kp.weight * kp.basis.active_count for kp in result.kpoints)
+    owned = sum(kp.integration_weight * kp.basis.active_count for kp in result.owned_kpoints)
+    assert explicit == owned == owner.basis.active_count
     np.testing.assert_array_equal(owner.eigen.eigenvalues, partner.eigen.eigenvalues)
 
     before_snapshot = observer.snapshot()
