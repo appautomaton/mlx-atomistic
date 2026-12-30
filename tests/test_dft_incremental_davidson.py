@@ -136,6 +136,37 @@ def test_returned_residuals_are_direct_even_when_iteration_limit_is_reached():
     assert final_event["residual_source"] == "direct_operator"
 
 
+@pytest.mark.parametrize("detail_events", [None, False, True])
+def test_terminal_band_scan_requires_a_detailed_event(monkeypatch, detail_events):
+    _, operator = _problem()
+    observer = None if detail_events is None else RuntimeObserver(detail_events=detail_events)
+    scan = _DavidsonEngine._unconverged_indices
+    counts = []
+
+    def record_scan(ritz_pair, tolerance):
+        indices = scan(ritz_pair, tolerance)
+        counts.append(indices.size)
+        return indices
+
+    monkeypatch.setattr(_DavidsonEngine, "_unconverged_indices", staticmethod(record_scan))
+    # Stop before any correction step needs its own band indices.
+    result = solve_periodic_eigenproblem(
+        operator,
+        n_bands=2,
+        config=PeriodicDavidsonConfig(max_iterations=1, tolerance=1e-12, max_subspace_size=6),
+        observer=observer,
+    )
+    assert not result.converged
+    assert counts == ([2] if detail_events else [])
+    if observer is not None:
+        events = observer.snapshot()["events"]
+        assert [
+            event["unconverged_band_count"]
+            for event in events
+            if event["event"] == "davidson_iteration"
+        ] == counts
+
+
 def test_direct_validation_refines_the_rayleigh_quotient_without_another_hpsi():
     basis, _operator = _problem(lane_label="direct-residual:rayleigh-refinement")
     vector_values = np.zeros((1, basis.active_count), dtype=np.complex64)
