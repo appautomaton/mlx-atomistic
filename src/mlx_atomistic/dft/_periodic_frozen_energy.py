@@ -256,7 +256,7 @@ def _frozen_band_energy(
                     point = results[index]
                     state = states[index]
                     action = outcome.action_for(offset)
-                    rayleigh = _rayleigh_quotients_float64(state, action)
+                    rayleigh = _rayleigh_quotients_float64(state, action, observer=observer)
                     occupations = point.occupations
                     if occupations is None:
                         occupation_values = np.full(rayleigh.shape, 2.0, dtype=np.float64)

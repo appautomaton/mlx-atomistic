@@ -1378,6 +1378,7 @@ class _DavidsonEngine:
         eigenvalues_float64 = _rayleigh_quotients_float64(
             ritz_pair.vectors,
             ritz_pair.applied,
+            observer=request.observer,
         )
         return PeriodicEigenResult._from_compact(
             eigenvalues=ritz_pair.eigenvalues,

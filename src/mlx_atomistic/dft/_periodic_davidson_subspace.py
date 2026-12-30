@@ -94,11 +94,18 @@ def _subspace_matrix_optional_nax(
 def _rayleigh_quotients_float64(
     vectors: _CompactLaneState,
     applied: _CompactLaneState,
+    *,
+    observer: RuntimeObserver | None = None,
 ) -> np.ndarray:
-    """Return float64 Rayleigh quotients from compact orbitals and H(X)."""
+    """Compute float64 Rayleigh quotients on the CPU from compact X and H(X)."""
 
     vec = np.asarray(vectors.values, dtype=np.complex128)
     act = np.asarray(applied.values, dtype=np.complex128)
+    # Davidson evaluates both stacks collectively across lanes. Count the
+    # NumPy conversions without introducing per-array mx.eval calls.
+    if observer is not None:
+        observer.add_work("cpu_bridge_calls", 2)
+        observer.add_work("cpu_bridge_elements", vec.size + act.size)
     numerators = np.sum(
         vec.real * act.real + vec.imag * act.imag,
         axis=1,
@@ -526,9 +533,8 @@ def _projected_eigh(
     *,
     observer: RuntimeObserver | None = None,
 ) -> tuple[mx.array, mx.array]:
-    # Only the small projected Rayleigh-Ritz matrix crosses to the CPU. LAPACK's
-    # complex128 solve avoids the complex64 convergence floor while every
-    # full-grid operator, residual, and FFT remains on the default MLX device.
+    # LAPACK needs only the small projected matrix for this solve. Its
+    # complex128 arithmetic avoids the complex64 convergence floor.
     projected = _to_numpy(matrix, dtype=np.complex128, observer=observer)
     if projected.ndim != 2 or projected.shape[0] == 0 or projected.shape[0] != projected.shape[1]:
         msg = "projected Rayleigh-Ritz matrix must be non-empty and square"
