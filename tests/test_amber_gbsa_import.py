@@ -22,6 +22,7 @@ from mlx_atomistic.enhanced_sampling import (
 from mlx_atomistic.gbsa import GBSAForcePotential
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig
 from mlx_atomistic.prep.io import save_prepared_system
+from mlx_atomistic.prep.runner import simulation_from_prepared
 from mlx_atomistic.prep.topology_import import import_amber_prmtop
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL
 
@@ -62,6 +63,15 @@ def test_import_amber_prmtop_obc2_builds_runnable_gbsa_system(tmp_path):
         total_f += np.asarray(f, dtype=np.float64)
     assert np.isfinite(total_e)
     assert np.all(np.isfinite(total_f))
+
+
+def test_amber_gbsa_prepared_session_advances_without_tracing_host_checks():
+    prepared = import_amber_prmtop(
+        prmtop_path=PRMTOP, coords_path=INPCRD, implicit_solvent="obc2"
+    )
+    session = simulation_from_prepared(prepared, dt=0.0001, sample_interval=1)
+    session.run(1)
+    assert session.step == 1
 
 
 def test_import_amber_prmtop_default_stays_vacuum_and_rejects_invalid_model(tmp_path):
