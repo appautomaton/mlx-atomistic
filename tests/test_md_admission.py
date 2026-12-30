@@ -1,6 +1,7 @@
 """Admission at MD input and segment boundaries, without a live scheduler or files."""
 
 import json
+import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,10 +17,12 @@ from mlx_atomistic import (
     Simulation,
     _admission,
     artifacts,
+    compute_dihedrals,
     forcefields,
     md,
     simulation,
 )
+from mlx_atomistic._admission_host import HostMemory
 from mlx_atomistic.core import Cell
 from mlx_atomistic.nonbonded import estimate_dense_nonbonded_bytes
 from mlx_atomistic.prep import _worker, _worker_input, synthetic_prepared_system
@@ -70,6 +73,103 @@ def test_one_process_request_per_segment_includes_other_live_frames(grants):
         (190 + 2 * projected + _LJ_BYTES, projected + _LJ_BYTES, True),
         (190 + 2 * projected + _LJ_BYTES, _LJ_BYTES, True),
     ]
+
+
+@pytest.mark.parametrize(
+    ("swapouts", "pressure", "split", "must_stop"),
+    [
+        (0, False, False, False),
+        (0, False, True, True),
+        (0, True, False, True),
+        (None, False, False, True),
+    ],
+    ids=["macos-phase", "macos-new-entry", "macos-pressure", "linux-phase"],
+)
+def test_phase_admission_after_host_headroom_falls(
+    monkeypatch, grants, swapouts, pressure, split, must_stop
+):
+    reference = _session()
+    reference.run(6)
+    sim = _session()
+    # Replay the available memory and unused part of an existing 2 GiB
+    # reservation. No pages are allocated to manufacture host pressure.
+    held = 2 << 30
+    calls = []
+
+    def reserve(planned, *, additional_bytes, refresh, mlx_sample):
+        calls.append((sim.step, additional_bytes))
+        host = HostMemory(
+            128 << 30,
+            3_715_973_120 if sim.step else 64 << 30,
+            pressure and sim.step > 0,
+            swapouts,
+        )
+        with monkeypatch.context() as mock:
+            mock.setattr(_admission, "host_memory", lambda: host)
+            mock.setattr(_admission, "process_usage", lambda pid: (42, 316_031_912))
+            mock.setattr(_admission, "recent_swapout", lambda *a, **kw: False)
+            result = _admission._decide(
+                {os.getpid(): (42, held)}, planned, additional_bytes, sum(mlx_sample), mlx_sample[1]
+            )
+        return result["grant_bytes"]
+
+    with monkeypatch.context() as phase:
+        phase.setattr(simulation, "monotonic", lambda: float(sim.step))
+        phase.setattr(simulation, "admit", reserve)
+        if split:
+            sim.run(2)
+        if must_stop:
+            with pytest.raises(MemoryError, match="compute admission denied"):
+                sim.run(6 - sim.step)
+            assert sim.step == 2 and not sim.advance_incomplete
+        else:
+            sim.run(6)
+            assert sim.step == 6
+    assert calls[0][0] == 0 and calls[0][1] > 0
+    assert calls[1][0] == 2 and (calls[1][1] > 0) == split
+    if must_stop:
+        sim.run(6 - sim.step)
+    else:
+        assert all(extra == 0 for _, extra in calls[1:])
+    actual, expected = sim.checkpoint(), reference.checkpoint()
+    for name in ("positions", "velocities", "forces", "prng_key"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+
+
+def test_post_phase_dihedrals_match_periodic_samples(monkeypatch):
+    xyz = np.array([[9.4, 1, 1], [0.6, 1, 1], [0.6, 2.2, 1], [0.6, 2.2, 2.2]], np.float32)
+    quads = [[0, 1, 2, 3]]
+    samples = []
+
+    def observe(event):
+        if event.event_type == "sample":
+            angles = compute_dihedrals(event.state.positions, quads, cell=event.cell)
+            samples.append((event.step, angles))
+
+    sim = Simulation(
+        xyz,
+        np.zeros_like(xyz),
+        cell=Cell.cubic(10),
+        sample_interval=2,
+        retention=RetentionPolicy.strict(max_bytes=4096),
+        sinks=(observe,),
+    )
+    sim.run(8)
+    assert [step for step, _ in samples] == [0, 2, 4, 6, 8]
+    assert not np.allclose(samples[0][1], compute_dihedrals(xyz, quads))
+    ((positions, _, cells, steps, _),) = sim.frames.iter_chunk_views()
+    np.testing.assert_array_equal(steps, [step for step, _ in samples])
+    requests = []
+    admit = _admission.admit
+
+    def record(**kwargs):
+        requests.append(kwargs["additional_bytes"])
+        return admit(**kwargs)
+
+    monkeypatch.setattr(_admission, "admit", record)
+    angles = compute_dihedrals(positions, quads, cell=cells)
+    assert len(requests) == 1 and requests[0] >= angles.nbytes
+    np.testing.assert_allclose(angles, [a for _, a in samples], atol=1e-12, rtol=0)
 
 
 def test_pressure_recheck_stops_before_next_block_and_preserves_state(monkeypatch, grants):
