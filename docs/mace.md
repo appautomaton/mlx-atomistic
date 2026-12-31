@@ -5,8 +5,8 @@ surface or a crystal from its atoms and positions. Forces and the virial are exa
 of that energy. This implementation runs in MLX, with its own Metal kernels.
 
 You train a model on your own energies and forces, stop and continue the training when you like,
-and run the result in molecular dynamics (MD). The messages between atoms are scalar (`L = 0`).
-Published MACE weights cannot be loaded yet.
+and run the result in molecular dynamics (MD). The messages between atoms can be scalars, vectors
+and tensors of degree 2. Published MACE weights cannot be loaded yet.
 
 ## Train a model
 
@@ -197,6 +197,25 @@ would cost FP32 precision.
 | `reference_energies` | zeros | Energy of an isolated atom of each element in eV |
 | `first_residual` | `True` | Residual connection in the first layer |
 | `agnesi_radii` | none | Covalent radii that turn on the Agnesi transform of the distance |
+| `message_degree` | 0 | Largest degree `L` of the messages between atoms, 0 to 2 and at most `l_max` |
+
+Two settings are degrees, and they do different things:
+
+- **`l_max` is the angular detail that an atom sees around itself.** It is the largest degree of
+  the harmonics of the neighbor directions.
+- **`message_degree` is what atoms tell each other.** With `L = 0`, an atom passes on numbers
+  that do not depend on orientation. With `L = 1` it also passes on vectors, and with `L = 2`
+  tensors of degree 2.
+
+This matters for structures that only differ in an angle between distant bonds. A chain of four
+atoms, where only bonded atoms are within the cutoff, has the same energy for every torsion angle
+if the messages are scalar, no matter how many layers the model has. With `message_degree=1` the
+energy depends on it. The model still sees the same structure in every orientation, because
+vectors turn with the atoms. The features of the last layer are scalars, so the setting has no
+effect with `layers=1`.
+
+Start with `L = 0`, which is the fastest. Compare it with `L = 1` on your validation frames when
+angles matter. The section on [speed](#speed-and-memory) lists the cost.
 
 `frame_statistics` measures the elements, the normalization and the reference energies on the
 training frames. Without `reference_energies`, it fits them to the composition. A fit describes
@@ -212,10 +231,15 @@ energies if atoms leave or join a structure.
 both. No file holds executable code. `load` checks everything and raises an error for a damaged
 model. `MACEModel(config, parameters=arrays)` builds the same model from arrays in memory.
 
-Each model names the convention `mlx-atomistic.mace.v1`. It fixes the radial basis, the order
-and sign of the harmonics and products, the edge direction, all divisors, and the scale of the
-energy. `load` refuses any other version, because the same numbers could then mean another
-energy.
+Each model names a convention. It fixes the radial basis, the order and sign of the harmonics,
+couplings and products, the edge direction, all divisors, and the scale of the energy.
+
+- `mlx-atomistic.mace.v1` is a model with scalar messages. The files are the same as before
+  messages of higher degree existed, so older versions of this package can read new models, and
+  old models keep their energies.
+- `mlx-atomistic.mace.v2` is a model with `message_degree` 1 or 2.
+
+`load` refuses any other version, because the same numbers could then mean another energy.
 
 ## Settings of the training
 
@@ -250,50 +274,66 @@ a generated Metal kernel. Both are linear in every input, so each derivative is 
 same family with a permuted table. Forces and training use no other code for these steps.
 
 - Each pair of atoms is evaluated once, because the radial functions depend on the distance only.
-- The products use one symmetric function for each independent invariant, 13 in total for the
-  defaults. The published form has 28 ordered products that span the same functions.
+- The products use one symmetric function for each independent product. With `l_max=3` and three
+  densities these are 13 scalars, 16 vectors and 20 tensors of degree 2. The published form has
+  28, 58 and 73 ordered products that span the same functions.
+- Messages of higher degree use the same kernels with larger tables. The table of the sum over
+  neighbors has 16 entries for scalars, 86 with vectors and 215 with tensors of degree 2.
 - The kernels need FP32 on Metal. The CPU and FP64 use plain MLX operations with equal results.
 - The kernels add in a fixed order. Two evaluations of the same input give the same bits.
 
 ## Results
 
 All limits were frozen before the first run. `current-verified` with MLX 0.33.0 on an Apple M5
-Max. The models of these gates have random weights.
+Max. The models of these gates have random weights. The errors are the largest ones over models
+with `L` = 0, 1 and 2.
 
 | Gate | Check | Largest error | Limit |
 | --- | --- | ---: | ---: |
-| 1 | Rotation, inversion, translation, permutation, relative, FP64 | 8.4e-15 | 1e-10 |
-| 1 | Forces against energy differences, FP64 | 2.6e-12 eV/Å | 1e-7 |
-| 1 | Jump of energy, force and force slope at the cutoff ± 1e-6 Å, FP64 | 1.9e-13 | 1e-10 |
+| 1 | Rotation, reflection, translation and permutation of energy, forces and virial, relative, FP64 | 1.3e-14 | 1e-10 |
+| 1 | The same for the hidden features of each degree, relative, FP64 | 3.2e-15 | 1e-10 |
+| 1 | Forces against energy differences, FP64 | 3.7e-10 eV/Å | 1e-7 |
+| 1 | Virial against strain differences, relative, FP64 | 2.8e-10 | 1e-7 |
+| 1 | Jump of energy, force and force slope at the cutoff ± 1e-6 Å, FP64 | 1.7e-11 | 1e-10 |
 | 1 | Supercells and distant molecules, FP64 | 4.4e-16 eV/atom | 1e-10 |
+| 1 | Number of independent products for each degree against characters of the rotation group | Equal | Equal |
 | 2 | Every operator against a separate NumPy version, relative, FP64 | 1.4e-14 | 1e-12 |
-| 4 | Energy in FP32 on Metal against FP64 | 5.6e-6 eV/atom | 1e-5 |
+| 2 | Ordered products of the published form as combinations of ours, relative, FP64 | 2.7e-15 | 1e-12 |
+| 4 | Energy in FP32 on Metal against FP64 | 6.6e-6 eV/atom | 1e-5 |
 | 4 | Forces in FP32 on Metal against FP64 | 1.4e-5 eV/Å | 5e-5 |
-| | Published form with random weights, converted, energies and forces, relative | 1.0e-14 | 1e-10 |
+| | Published form with `L = 0` and random weights, converted, energies and forces, relative | 1.0e-14 | 1e-10 |
 
 With `agnesi_radii`, the force slope misses the limit of gate 1. It is 1e-7 eV/Å² at 1e-6 Å
 from the cutoff. The slope is still continuous and goes to zero in proportion to the gap.
 
 | Gate | Check of the training | Result | Limit |
 | --- | --- | ---: | ---: |
-| 3 | Second derivatives against differences, relative, FP64 | 8.2e-10 | 1e-6 |
-| 4 | Gradient of the loss in FP32 on Metal, relative, each parameter | 2.2e-6 | 1e-3 |
+| 3 | Second derivatives against differences, relative, FP64 | 6.3e-9 | 1e-6 |
+| 3 | Gradient of an energy and force loss against differences, each parameter, relative, FP64 | 6.9e-10 | 1e-6 |
+| 4 | Gradient of the loss in FP32 on Metal, relative, each parameter | 3.1e-6 | 1e-3 |
 | 5a | Linear readouts against the exact least-squares minimum | 3e-12 above | 1 % |
 | 5b | Loss after a perturbation of 1 % and new training | 15,000 times lower | 1,000 times |
 | 5c | Force error for a Lennard-Jones solid, new trajectory | 2.6 % | 5 % |
 | 5c | Force error for a three-body potential, new trajectory | 6.6 % | 10 % |
 | 5d | 200 steps against 100 steps, a restart, and 100 steps, CPU | Same bits | Same bits |
+| | Force error for a torsion potential, new angles, `L = 1` | 3.6 % | 10 % |
 | 6 | Energy drift of 108 atoms in 8 ps at 2 and 4 fs, for each atom | 4.3e-6 kJ/mol/ps | 0.005 |
 
+Gates 5a to 5c and 6 use scalar messages. Gate 5d also ran with `L = 1` over 32 steps.
+
 A model with one density per product cannot see angles. Its error in the three-body test of gate
-5c is 45 %, so the test does measure what it should.
+5c is 45 %, so the test does measure what it should. A model with scalar messages cannot see the
+torsion. Its error in that test is 97 %.
 
 What these gates do not show:
 
 - No gate measures the accuracy of MACE for a real material or molecule.
 - Gate 6 covers one solid for 8 ps. Long runs and liquids are open.
 - Values from the upstream program were not available. The published form was rebuilt from its
-  source text, so an error in reading the source would not show.
+  source text, so an error in reading the source would not show. For `L` of 1 and 2 only the
+  product basis was compared with it.
+- `L = 1` learned a torsion that `L = 0` cannot learn. That does not mean that it is more accurate
+  on your data.
 
 ## Speed and memory
 
@@ -306,6 +346,18 @@ FP32 on an Apple M5 Max with other programs open. Times varied by up to 30 % bet
 | 1,000 | Energy and forces | 8.3 ms | 34 ms | 0.96 GB | 2.2 GB |
 | 64 | Training step | 3.0 ms | 5.2 ms | 136 MB | 417 MB |
 | 1,000 | Training step | 24 ms | 73 ms | 1.9 GB | 3.4 GB |
+
+The same model with messages of higher degree, measured in another run:
+
+| Atoms | Task | `L = 0` | `L = 1` | `L = 2` | Peak memory for `L` = 0, 1, 2 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | Energy and forces | 1.5 ms | 4.2 ms | 5.4 ms | 64, 111, 160 MB |
+| 1,000 | Energy and forces | 6.8 ms | 12 ms | 38 ms | 0.95, 1.3, 1.9 GB |
+| 64 | Training step | 3.0 ms | 5.5 ms | 10 ms | 145, 238, 394 MB |
+| 1,000 | Training step | 24 ms | 41 ms | 112 ms | 1.9, 2.7, 3.5 GB |
+
+On the CPU and in FP64, the plain operations form each combination of a radial function and a
+feature component. There, `L = 2` needs several times the memory of `L = 0`.
 
 - **The first call compiles.** It takes 0.4 s if macOS has not seen the kernels before, and
   about 40 to 110 ms afterwards. Plain MLX needs about 20 ms for 64 atoms, so the kernels are
@@ -322,8 +374,9 @@ FP32 on an Apple M5 Max with other programs open. Times varied by up to 30 % bet
   not.
 - MLX cannot differentiate through `MACEForceTerm`. Use `energy_forces_virial`, or call
   `MACEModel.atomic_energies` directly.
-- Vector messages, heads for several data sets, short-range repulsion and density normalization
-  are missing. Published models that use them cannot be expressed yet.
+- Heads for several data sets, short-range repulsion and density normalization are missing.
+  Published models that use them cannot be expressed yet. The same holds for features of
+  unnatural parity, such as axial vectors.
 - Training uses energies and forces. Stress labels are ignored.
 - Pairs closer than 0.2 Å in the training data raise an error, because they come from wrong
   units or broken frames.
@@ -333,7 +386,8 @@ FP32 on an Apple M5 Max with other programs open. Times varied by up to 30 % bet
 ```bash
 # CPU
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s \
-  tests/test_mace.py tests/test_mace_derivatives.py tests/test_mlip_graph_train.py
+  tests/test_mace.py tests/test_mace_messages.py tests/test_mace_derivatives.py \
+  tests/test_mlip_graph_train.py
 
 # Metal
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s --run-gpu \
@@ -342,4 +396,5 @@ uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
 # Speed and memory, one at a time
 uv run --no-project scripts/worktree.py run python scripts/benchmark_mace.py
 uv run --no-project scripts/worktree.py run python scripts/benchmark_mace_training.py
+uv run --no-project scripts/worktree.py run python scripts/benchmark_mace.py --message-degree 1
 ```
