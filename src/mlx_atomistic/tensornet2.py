@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from typing import Literal
 
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
 from mlx_atomistic._metal_precision import linear_fp32
+from mlx_atomistic._tensornet_edges import LocalEdges, compact_edges
 from mlx_atomistic.core import as_mx_array
 
 EV_TO_KJ_MOL_CODATA = 96.48533212331002
@@ -21,6 +24,7 @@ _COULOMB_HALF_HARTREE_BOHR_EV_A = 0.5 * 27.211386024367243 * 0.5291772105638411
 _INV_E = 0.36787944117144233
 _UNSET = object()
 _TENSORNET_ADMISSION = _admission.Workspace()
+_NeuralPairs = Literal["dense", "local"]
 
 # ZBL constants of the released RESP code. See _zbl_per_atom for the units.
 _ANGSTROM_TO_BOHR = 1.8897261258369282
@@ -173,8 +177,18 @@ class TensorNet2Config:
         if self.activation not in _ACTIVATIONS:
             expected = sorted(_ACTIVATIONS)
             raise ValueError(f"Unsupported activation {self.activation!r}; expected {expected}")
-        if self.cutoff_upper <= self.cutoff_lower or self.cutoff_lower < 0.0:
-            raise ValueError("cutoffs must satisfy 0 <= cutoff_lower < cutoff_upper")
+        lower, upper = self.cutoff_lower, self.cutoff_upper
+        max_fp32 = float(np.finfo(np.float32).max)
+        if (
+            not 0.0 <= lower < upper <= max_fp32
+            or (lower > 0 and np.float32(lower) == 0)
+            or np.float32(lower) >= np.float32(upper)
+            or upper - lower < 5.0 / max_fp32
+        ):
+            raise ValueError(
+                "cutoffs must satisfy 0 <= cutoff_lower < cutoff_upper and "
+                "remain distinct with a finite radial scale in FP32"
+            )
         if self.max_z <= 1:
             raise ValueError("max_z must be greater than 1")
         if self.equivariance_invariance_group not in ("O(3)", "SO(3)"):
@@ -1086,6 +1100,22 @@ def _pairwise_geometry(
     return edge_weight, inv_dist, edge_vec_norm, edge_mask, positive_mask
 
 
+def _endpoints(features: mx.array, edges: LocalEdges | None) -> tuple[mx.array, mx.array]:
+    """Return receiver and sender channels in the same order as the radial features."""
+    if edges is not None:
+        return edges.gather(features, receiver=True), edges.gather(features)
+    batch, atoms, width = features.shape
+    shape = (batch, atoms, atoms, width)
+    return (
+        mx.broadcast_to(features[:, :, None, :], shape),
+        mx.broadcast_to(features[:, None, :, :], shape),
+    )
+
+
+def _receiver_sum(values: mx.array, edges: LocalEdges | None) -> mx.array:
+    return mx.sum(values, axis=2) if edges is None else edges.reduce(values)
+
+
 def _tensor_embedding(
     weights: TensorNet2Weights,
     config: TensorNet2Config,
@@ -1095,6 +1125,7 @@ def _tensor_embedding(
     edge_vec_norm: mx.array,
     edge_attr: mx.array,
     edge_mask: mx.array,
+    edges: LocalEdges | None = None,
 ) -> mx.array:
     emb_w = weights.embedding
     act = _ACTIVATIONS[config.activation]
@@ -1104,8 +1135,7 @@ def _tensor_embedding(
 
     z_safe = mx.where(atom_mask, atomic_numbers, 0)
     emb_z = emb_w.emb[z_safe]
-    emb_src = mx.broadcast_to(emb_z[:, :, None, :], (batch_size, n_atoms, n_atoms, hidden))
-    emb_dst = mx.broadcast_to(emb_z[:, None, :, :], (batch_size, n_atoms, n_atoms, hidden))
+    emb_src, emb_dst = _endpoints(emb_z, edges)
     zij = _linear(mx.concatenate((emb_src, emb_dst), axis=-1), emb_w.emb2.weight, emb_w.emb2.bias)
 
     dp1 = _linear(edge_attr, emb_w.distance_proj1.weight, emb_w.distance_proj1.bias)
@@ -1122,9 +1152,9 @@ def _tensor_embedding(
     outer = edge_vec_norm[..., :, None] * edge_vec_norm[..., None, :]
     s_ij = edge_processed[..., 2, None, None, :] * outer[..., None]
 
-    iso = mx.sum(i_ij, axis=2)
-    a_vec = mx.sum(a_ij, axis=2)
-    s_raw = mx.sum(s_ij, axis=2)
+    iso = _receiver_sum(i_ij, edges)
+    a_vec = _receiver_sum(a_ij, edges)
+    s_raw = _receiver_sum(s_ij, edges)
     skew = vector_to_skewtensor(a_vec)
     sym = outer_to_symtensor(s_raw)
 
@@ -1178,25 +1208,23 @@ def _interaction_layer(
     edge_attr: mx.array,
     edge_mask: mx.array,
     atom_mask: mx.array,
+    edges: LocalEdges | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Return the updated features and the charge head input for the next charges."""
 
     act = _ACTIVATIONS[config.activation]
     dtype = x.dtype
-    batch_size, n_atoms = x.shape[:2]
     width = layer_w.linears_tensor[0].weight.shape[0]
-    q_dim = config.q_dim
 
     c_env = cosine_cutoff(edge_weight, config.cutoff_lower, config.cutoff_upper)
     c_env = c_env * edge_mask.astype(dtype)
 
-    q_src = mx.broadcast_to(charges[:, :, None, :], (batch_size, n_atoms, n_atoms, q_dim))
-    q_dst = mx.broadcast_to(charges[:, None, :, :], (batch_size, n_atoms, n_atoms, q_dim))
+    q_src, q_dst = _endpoints(charges, edges)
     x_edge = mx.concatenate((edge_attr, q_src, q_dst), axis=-1)
     # Upstream Interaction applies activation after every linear, including the final one.
     for lin in layer_w.linears_scalar:
         x_edge = act(_linear(x_edge, lin.weight, lin.bias))
-    x_edge = mx.reshape(x_edge * c_env[..., None], (batch_size, n_atoms, n_atoms, 3, width))
+    x_edge = mx.reshape(x_edge * c_env[..., None], (*edge_weight.shape, 3, width))
 
     x_norm = x / (tensor_norm(x) + 1.0)[..., None, None, :]
     iso, skew, sym = decompose_tensor(x_norm)
@@ -1209,9 +1237,14 @@ def _interaction_layer(
     f0 = x_edge[..., 0, :]
     f1 = x_edge[..., 1, None, :]
     f2 = x_edge[..., 2, None, None, :]
-    i_m = mx.sum(f0 * iso[:, None, :, :], axis=2)
-    a_vec_m = mx.sum(f1 * a_vec[:, None, :, :, :], axis=2)
-    s_m = mx.sum(f2 * sym[:, None, :, :, :, :], axis=2)
+
+    def message(factor: mx.array, features: mx.array) -> mx.array:
+        source = features[:, None] if edges is None else edges.gather(features)
+        return _receiver_sum(factor * source, edges)
+
+    i_m = message(f0, iso)
+    a_vec_m = message(f1, a_vec)
+    s_m = message(f2, sym)
     a_m = vector_to_skewtensor(a_vec_m)
     msg = compose_tensor(i_m, a_m, s_m)
 
@@ -1307,14 +1340,31 @@ def _forward_interaction_and_charges(
     atom_mask: mx.array,
     coulomb_cutoff: float | None,
     energy_scale: float,
+    *,
+    local: bool = False,
+    forces: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Run the batched MLX graph without host syncs after the first Metal precision probe."""
+    """Keep physical pairs complete and optionally pack the learned interactions."""
 
     edge_weight, inv_dist, edge_vec_norm, edge_mask, positive_mask = _pairwise_geometry(
         positions, atom_mask, config.cutoff_lower, config.cutoff_upper
     )
+    edges = None
+    neural_distances = edge_weight
+    if local:
+        edges = compact_edges(edge_mask)
+        count = edge_mask.size if edges is None else edges.pairs.size
+        _admit_inference(config, positions.shape, forces=forces, local_count=count)
+        if edges is not None:
+            if count == 0:
+                # Every real atom has a self loop, so every site is padding.
+                channels = config.q_dim * (config.num_layers + 1)
+                return mx.zeros(positions.shape[:1]), mx.zeros((*positions.shape[:2], channels))
+            neural_distances = edges.select(edge_weight)
+            edge_vec_norm = edges.select(edge_vec_norm)
+            edge_mask = edges.select(edge_mask)
     edge_attr = exp_normal_smearing(
-        edge_weight,
+        neural_distances,
         weights.rbf_means,
         weights.rbf_betas,
         cutoff_lower=config.cutoff_lower,
@@ -1323,7 +1373,8 @@ def _forward_interaction_and_charges(
     edge_attr = edge_attr * edge_mask[..., None].astype(edge_attr.dtype)
 
     x = _tensor_embedding(
-        weights, config, atomic_numbers, atom_mask, edge_weight, edge_vec_norm, edge_attr, edge_mask
+        weights, config, atomic_numbers, atom_mask, neural_distances, edge_vec_norm,
+        edge_attr, edge_mask, edges,
     )
 
     charges_0 = _charge_predict(weights.charge_predict_0, config, x, total_charge, atom_mask)
@@ -1332,7 +1383,8 @@ def _forward_interaction_and_charges(
 
     for layer_w, cp_w in zip(weights.layers, weights.charge_predicts, strict=True):
         x, charge_input = _interaction_layer(
-            layer_w, config, x, old_charges, edge_weight, edge_attr, edge_mask, atom_mask
+            layer_w, config, x, old_charges, neural_distances, edge_attr,
+            edge_mask, atom_mask, edges,
         )
         new_charges = _charge_predict(
             cp_w,
@@ -1513,13 +1565,13 @@ def _prepare_inputs(
     if not batched:
         if z_np.shape != (n_atoms,):
             raise ValueError(f"atomic_numbers must have shape ({n_atoms},), got {z_np.shape}")
-        z_np_b = z_np[None, :].astype(np.int32)
+        z_np_b = z_np[None, :]
     else:
         if z_np.shape != (batch_size, n_atoms):
             raise ValueError(
                 f"atomic_numbers must have shape ({batch_size}, {n_atoms}), got {z_np.shape}"
             )
-        z_np_b = z_np.astype(np.int32)
+        z_np_b = z_np
 
     if atom_mask is None:
         mask_np_b = np.ones((batch_size, n_atoms), dtype=bool)
@@ -1534,7 +1586,10 @@ def _prepare_inputs(
                 f"atom_mask must have shape ({batch_size}, {n_atoms}), got {mask_np_b.shape}"
             )
 
+    # Validate active values at their original width. An invalid 64-bit
+    # atomic number must not wrap to a supported species on the device.
     _validate_elements(config, z_np_b, mask_np_b)
+    z_np_b = np.where(mask_np_b, z_np_b, 0).astype(np.int32, copy=False)
 
     if total_charge is None:
         q_np_b = np.zeros((batch_size,), dtype=np.float32)
@@ -1554,23 +1609,79 @@ def _prepare_inputs(
     return z_mx, pos_b, q_mx, mask_mx, z_np_b, mask_np_b, batched
 
 
+# In units of FP32 values per padded directed pair. Count pair vectors,
+# distances, masks and their safe intermediates, then prefix, permutation,
+# batch offsets and both endpoint indices for eager compaction.
+_PAIR_GEOMETRY = 24
+_PAIR_COMPACTION = 16
+
+
 def _admit_inference(
-    config: TensorNet2Config, shape: tuple[int, ...], *, forces: bool = False
+    config: TensorNet2Config,
+    shape: tuple[int, ...],
+    *,
+    forces: bool = False,
+    local_count: int | None = None,
 ) -> None:
-    """Estimate dense FP32 pair geometry and embedding and message workspaces."""
+    """Reserve dense physics, per-atom tensors and the actual neural pair workspace."""
     batch, atoms = shape[:2]
+    pairs = batch * atoms * atoms
+    edges = pairs if local_count is None else local_count
     hidden = config.embedding_dimension
-    width = max(config.mp_dim, default=hidden)
-    edges = batch * atoms * atoms
-    # Symmetric tensor products carry nine components per channel. In a force
-    # evaluation, saved activations and their adjoints can span all layers.
-    geometry = 16 + config.num_rbf + 2 * config.q_dim
-    embedding = 24 * hidden
-    message = 18 * width
-    live_features = (
-        2 * (embedding + config.num_layers * message) if forces else max(embedding, message)
+    steps = config.num_layers + 1
+    charges = config.q_dim * steps
+    # Compaction never shrinks physical arrays. Include damping, reaction
+    # field, ZBL and three pair products over the complete charge history.
+    setup = _PAIR_GEOMETRY + (_PAIR_COMPACTION if local_count is not None else 0)
+    physical = pairs * (setup + 16 + (24 if config.is_resp else 0) + 3 * charges)
+
+    # Allow concurrently queued layers, even for inference without a tape.
+    # The RESP message widths can differ, including from the atom width.
+    widths = sum(config.mp_dim) if config.is_resp else hidden * config.num_layers
+    atom_work = batch * atoms * (
+        9 * (16 * hidden * steps + 12 * widths)  # Cartesian tensors and contractions
+        + 8 * charges + hidden * (config.output_mlp_num_layers + 2)
     )
-    _TENSORNET_ADMISSION.check(4 * edges * (geometry + live_features))
+    # Embedding: endpoint concatenation and projection, three radial
+    # projections with bias, envelope, stacked and scaled features, vector
+    # and outer product. Local gathers materialize two additional endpoints.
+    packed = edges < pairs
+    embedding = (2 + 2 + 6 + 1 + 3 + 3 + 3 + 9 + (2 if packed else 0)) * hidden
+    # Each message MLP has widths w, 2w, 3w. Include matmul, bias, and up
+    # to three activation arrays (Mish), then the gated features and the
+    # 1 + 3 + 9 products. Packed senders also need gathered copies.
+    components = 1 + 3 + 9
+    messages = (5 * (1 + 2 + 3) + 3 + components * (2 if packed else 1)) * widths
+    radial = 8 * config.num_rbf + config.num_layers * (config.num_rbf + 4 * config.q_dim)
+    total = physical + atom_work + edges * (radial + embedding + messages)
+    if forces:
+        # Adjoint arrays can overlap their primals. Both operands of each
+        # Cartesian product receive a gradient before the reduced scatter.
+        total = 2 * total + edges * components * (hidden + widths)
+    _TENSORNET_ADMISSION.check(4 * total)
+
+
+def _validate_neural_pairs(neural_pairs: _NeuralPairs) -> None:
+    if not isinstance(neural_pairs, str) or neural_pairs not in ("dense", "local"):
+        raise ValueError("neural_pairs must be 'dense' or 'local'")
+
+
+def _prepare_forward(
+    config: TensorNet2Config, shape: tuple[int, ...], neural_pairs: _NeuralPairs, *, forces: bool
+) -> Callable[..., tuple[mx.array, mx.array]]:
+    """Preflight before any pair allocation, including the local count probe."""
+    _validate_neural_pairs(neural_pairs)
+    if neural_pairs == "dense":
+        _admit_inference(config, shape, forces=forces)
+        return _forward_interaction_and_charges
+    batch, atoms = shape[:2]
+    pairs = batch * atoms * atoms
+    if pairs > np.iinfo(np.int32).max:
+        raise ValueError("local TensorNet2 pair indices exceed int32 capacity")
+    # The scan runs before we know the active count. Its geometry, predicates
+    # and index scratch are also covered by the joint check in the forward pass.
+    _TENSORNET_ADMISSION.check(4 * (_PAIR_GEOMETRY + _PAIR_COMPACTION) * pairs)
+    return partial(_forward_interaction_and_charges, local=True, forces=forces)
 
 
 def tensornet2_energy(
@@ -1585,6 +1696,7 @@ def tensornet2_energy(
     remove_ref_energy: bool | object = _UNSET,
     energy_scale: float = 1.0,
     cell: object | None = None,
+    neural_pairs: _NeuralPairs = "dense",
 ) -> TensorNet2Output:
     """Evaluate TensorNet2 energy and equilibrated partial charges.
 
@@ -1602,6 +1714,9 @@ def tensornet2_energy(
             omitted from ``energy_ref_f64``. Defaults to ``config.remove_ref_energy``.
         energy_scale: Positive multiplicative unit scale. Defaults to ``1.0`` (eV).
         cell: Periodic cell placeholder. Nonperiodic evaluation rejects non-``None``.
+        neural_pairs: Use ``"local"`` to project only active directed edges in eager
+            evaluation. This reads one count per call. The default ``"dense"``
+            keeps fixed shapes. Both use the same physical pair interactions.
 
     Returns:
         ``TensorNet2Output`` containing FP32 interaction energy, FP64 reference
@@ -1616,8 +1731,8 @@ def tensornet2_energy(
     z_mx, pos_b, q_mx, mask_mx, z_np_b, mask_np_b, batched = _prepare_inputs(
         config, atomic_numbers, positions, total_charge, atom_mask
     )
-    _admit_inference(config, pos_b.shape)
-    e_int_b, charges_b = _forward_interaction_and_charges(
+    forward = _prepare_forward(config, pos_b.shape, neural_pairs, forces=False)
+    e_int_b, charges_b = forward(
         weights, config, z_mx, pos_b, q_mx, mask_mx, eff_cutoff, eff_scale
     )
     e_ref_f64 = _compute_energy_ref_f64(
@@ -1657,6 +1772,7 @@ def tensornet2_energy_forces(
     energy_scale: float = 1.0,
     cell: object | None = None,
     charge_cotangent: mx.array | np.ndarray | None = None,
+    neural_pairs: _NeuralPairs = "dense",
 ) -> tuple[TensorNet2Output, mx.array]:
     """Evaluate TensorNet2 energy, charges, and conservative forces.
 
@@ -1686,6 +1802,9 @@ def tensornet2_energy_forces(
             after ``energy_scale`` and is held constant. The forces then include
             ``-(dq/dR)^T phi``, while the returned energy does not include the external
             energy. This needs a model with one charge channel.
+        neural_pairs: Use ``"local"`` to project only active directed edges in eager
+            evaluation. This reads one count per call. The default ``"dense"``
+            keeps fixed shapes. Both differentiate the complete charge response.
 
     Returns:
         Tuple ``(output, forces)`` where ``forces`` matches ``positions.shape``.
@@ -1711,10 +1830,10 @@ def tensornet2_energy_forces(
             )
         phi = mx.stop_gradient(mx.where(mask_mx, phi if batched else phi[None], 0.0))
 
-    _admit_inference(config, pos_b.shape, forces=True)
+    forward = _prepare_forward(config, pos_b.shape, neural_pairs, forces=True)
 
     def _energy_sum_and_aux(pos: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array]]:
-        e_mol, charges = _forward_interaction_and_charges(
+        e_mol, charges = forward(
             weights, config, z_mx, pos, q_mx, mask_mx, eff_cutoff, eff_scale
         )
         total = mx.sum(e_mol)
@@ -1774,6 +1893,7 @@ class AceFFForceTerm:
         remove_ref_energy: bool | object = _UNSET,
         energy_scale: float = 1.0,
         name: str = "aceff",
+        neural_pairs: _NeuralPairs = "dense",
     ) -> None:
         """Bind a TensorNet2 model to a fixed nonperiodic molecular composition.
 
@@ -1788,8 +1908,12 @@ class AceFFForceTerm:
                 ``total_energy_f64``. Defaults to ``config.remove_ref_energy``.
             energy_scale: Positive multiplicative unit scale. Defaults to ``1.0`` (eV).
             name: Component label for diagnostics. Defaults to ``"aceff"``.
+            neural_pairs: The default ``"dense"`` supports compilation. The eager
+                ``"local"`` route rebuilds directed neural edges for each geometry
+                and reads one count. Long-range Coulomb is unchanged.
         """
 
+        _validate_neural_pairs(neural_pairs)
         z_np = np.asarray(atomic_numbers)
         if z_np.ndim != 1 or z_np.size == 0 or not np.issubdtype(z_np.dtype, np.integer):
             raise ValueError("atomic_numbers must be a nonempty 1D integer sequence")
@@ -1800,9 +1924,10 @@ class AceFFForceTerm:
         eff_remove_ref = _resolve_remove_ref_energy(config, remove_ref_energy)
         eff_scale = _validate_energy_scale(energy_scale)
 
-        z_np_b = z_np[None, :].astype(np.int32)
+        z_np_b = z_np[None, :]
         mask_np_b = np.ones((1, z_np.size), dtype=bool)
         _validate_elements(config, z_np_b, mask_np_b)
+        z_np_b = z_np_b.astype(np.int32)
 
         q_np_b = np.asarray([float(total_charge)], dtype=np.float32)
         _validate_total_charges(config, q_np_b)
@@ -1810,6 +1935,7 @@ class AceFFForceTerm:
         self.weights = weights
         self.config = config
         self.name = name
+        self._neural_pairs = neural_pairs
         self.total_charge = float(total_charge)
         self.coulomb_cutoff = eff_cutoff
         self.remove_ref_energy = eff_remove_ref
@@ -1827,6 +1953,11 @@ class AceFFForceTerm:
             energy_scale=eff_scale,
             batched=False,
         )
+
+    @property
+    def supports_compile(self) -> bool:
+        """Return whether the selected neural pairs have a fixed shape."""
+        return self._neural_pairs == "dense"
 
     def _validate_positions(
         self, positions: mx.array | np.ndarray, cell: object | None
@@ -1859,10 +1990,10 @@ class AceFFForceTerm:
         _ = pairs
         pos = self._validate_positions(positions, cell)
 
-        _admit_inference(self.config, (1, self._n_atoms), forces=True)
+        forward = _prepare_forward(self.config, (1, self._n_atoms), self._neural_pairs, forces=True)
 
         def _energy_scalar(coords: mx.array) -> mx.array:
-            e_mol, _ = _forward_interaction_and_charges(
+            e_mol, _ = forward(
                 self.weights,
                 self.config,
                 self._z_mx,
@@ -1893,8 +2024,10 @@ class AceFFForceTerm:
         """
 
         pos = self._validate_positions(positions, cell)
-        _admit_inference(self.config, (1, self._n_atoms))
-        e_mol, _ = _forward_interaction_and_charges(
+        forward = _prepare_forward(
+            self.config, (1, self._n_atoms), self._neural_pairs, forces=False
+        )
+        e_mol, _ = forward(
             self.weights,
             self.config,
             self._z_mx,
@@ -1922,8 +2055,10 @@ class AceFFForceTerm:
         """
 
         pos = self._validate_positions(positions, cell)
-        _admit_inference(self.config, (1, self._n_atoms))
-        _, charges = _forward_interaction_and_charges(
+        forward = _prepare_forward(
+            self.config, (1, self._n_atoms), self._neural_pairs, forces=False
+        )
+        _, charges = forward(
             self.weights,
             self.config,
             self._z_mx,
