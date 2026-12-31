@@ -624,6 +624,13 @@ the forecast is refused before the first step, the session remains usable.
 The batched replica runner counts shared pair data once and reserves the
 position-dependent workspace for every replica.
 
+For Metal `mlx_dense_pairs`, the working set includes a bounded panel of
+periodic images, the full boolean mask, row counts and the worst-case
+accepted pairs. A running manager can overlap two lists during replacement.
+Only that manager can reuse its reservation during the run. Separate
+`build_neighbor_list` calls reserve their own outputs, even inside a
+reporter or pressure diagnostic.
+
 For `mlx_interaction32`, `Simulation.run`, the direct NVE, NVT and NPT
 functions and `prep.run_mlx` estimate packed neighbor schedules before
 advancing. A cell proposal or neighbor rebuild can hold two generations

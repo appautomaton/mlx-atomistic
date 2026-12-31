@@ -3011,6 +3011,8 @@ def _admit_direct_md(
         )
     _admission.admit(additional_bytes=total)
     _admission.cover_workspace(force_bytes)
+    if neighbor_manager is not None:
+        neighbor_manager._cover_dense_pairs(effective_atoms, advancing=config.steps > 0)
     for workspace, size in workspaces.items():
         workspace.cover(size)
 

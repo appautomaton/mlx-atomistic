@@ -52,11 +52,25 @@ tests passed. Raw evidence is under
 | `mlx_cell_tiles` | explicit/checkpoint-compatible Metal fallback | exact masked 4-by-4 force tiles |
 | `mlx_interaction32` | default for eligible prepared Metal PME runs | retained device-built 32-atom schedule |
 
-The general `auto` policy selects dense pairs below its atom limit and cell
-pairs above it. The prepared production selector chooses `mlx_interaction32`
-under the
+The general `auto` policy selects dense pairs up to its atom limit (4,096
+by default). Above that limit it selects cell pairs for orthorhombic boxes
+and the CPU periodic cell list for triclinic boxes. The prepared production
+selector chooses `mlx_interaction32` under the
 [conditions in the engine guide](./metal-interaction-engine.md#when-a-run-uses-this-engine),
 which also lists the fallback for every other PME run.
+
+On Metal, `mlx_dense_pairs` keeps coordinates and the cutoff mask on device.
+The builder uses the same minimum image as the force calculation and accepts
+`i < j` only at distances strictly below the cutoff plus skin. It scans one
+count per row and writes the accepted indices in row order for either sort
+setting. The host reads cell lengths, a finite-position flag and the output
+count. CPU builds still compact the mask with NumPy.
+
+The dense mask and worst-case pair output still grow quadratically. The
+Metal builder reserves space before constructing the mask and limits how
+many rows of periodic images are live together. A skew cell can need 27
+images per displacement. The reported candidate bytes estimate peak scratch
+separately from the accepted pair storage.
 
 The tile builder now has four distinct granularities:
 

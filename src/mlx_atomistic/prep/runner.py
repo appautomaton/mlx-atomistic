@@ -1628,6 +1628,7 @@ def _save_trajectory(
     )
 
 
+@_admission.workspace_scope()
 def run_mlx(
     prepared: str | Path | PreparedSystem,
     *,
@@ -2030,11 +2031,13 @@ def run_mlx(
     if neighbor_manager is not None:
         # The prepared path uses private integrators. Check before rebuilding
         # a checkpoint generation or opening any output streams.
+        advancing = steps + equilibration_steps + minimize_steps > 0
         schedule_bytes = neighbor_manager._schedule_growth_bytes(
-            artifact.atom_count, advancing=steps + equilibration_steps + minimize_steps > 0,
+            artifact.atom_count, advancing=advancing,
         )
         if schedule_bytes:
             _admission.admit(additional_bytes=schedule_bytes)
+            neighbor_manager._cover_dense_pairs(artifact.atom_count, advancing=advancing)
     if checkpoint is not None:
         _restore_checkpoint_neighbor_state(
             checkpoint,
