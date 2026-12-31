@@ -131,6 +131,10 @@ files cover:
   and `MLX_ENABLE_TF32=0`) and `scripts/demo_bioemu2_chignolin.py`
   (single-sample `GYDPETGTWG` PDB generation and `--smoke-only`). Upstream
   notices live in `src/mlx_atomistic/BIOEMU2_NOTICES.txt`.
+  Repeat BioEmu-2 results from version 0.1.0 if they were computed on Metal
+  without `MLX_ENABLE_TF32=0`. One pair update was then wrong. The demo script
+  sets the variable to 0 only if it is unset, so a run with another value is
+  affected too.
 - **Explicit-water ML/MM (`AceFFSoluteForceTerm`):** `tests/test_mlmm_strip.py`,
   `tests/test_mlmm_adapter.py` and `tests/test_mlmm_gate8_nve.py` run on CPU
   without weights. `tests/test_mlmm_openmm_reference.py` and

@@ -5,10 +5,35 @@ from functools import cache
 import mlx.core as mx
 
 
+@mx.custom_function
+def _contiguous(x: mx.array) -> mx.array:
+    return mx.contiguous(x)
+
+
+@_contiguous.vjp
+def _contiguous_vjp(primal: mx.array, cotangent: mx.array, _: mx.array) -> mx.array:
+    # The gradient of `mx.contiguous` itself passes a strided cotangent on unchanged.
+    del primal
+    return _contiguous(cotangent)
+
+
+@_contiguous.jvp
+def _contiguous_jvp(primal: mx.array, tangent: mx.array) -> mx.array:
+    del primal
+    return _contiguous(tangent)
+
+
 def _block_matmul(a: mx.array, b: mx.array) -> mx.array:
     # MLX 0.31 uses the FP32 Metal kernel for masked blocks. A broadcast
     # all-true mask preserves every product, including in the backward pass.
-    return mx.block_masked_mm(a, b, block_size=32, mask_out=mx.ones((1, 1), mx.bool_))
+    mask = mx.ones((1, 1), mx.bool_)
+    if max(a.ndim, b.ndim) == 2:
+        return mx.block_masked_mm(a, b, block_size=32, mask_out=mask)
+    # For batches, MLX 0.33 copies an operand whose last two axes are both strided, and then
+    # steps through the copy with the strides of the original. The result is silently wrong.
+    # Contiguous operands avoid the copy. The outer call does the same for the cotangent.
+    a, b = _contiguous(a), _contiguous(b)
+    return _contiguous(mx.block_masked_mm(a, b, block_size=32, mask_out=mask))
 
 
 @cache
