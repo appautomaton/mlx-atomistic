@@ -6,7 +6,9 @@ of that energy. This implementation runs in MLX, with its own Metal kernels.
 
 You train a model on your own energies and forces, stop and continue the training when you like,
 and run the result in molecular dynamics (MD). The messages between atoms can be scalars, vectors
-and tensors of degree 2. Published MACE weights cannot be loaded yet.
+and tensors of degree 2. `MACEModel.load` also reads the original files of the MACE authors, for
+the networks that it supports. No published file has been tested so far. See
+[Original MACE files](#original-mace-files).
 
 ## Train a model
 
@@ -241,6 +243,39 @@ couplings and products, the edge direction, all divisors, and the scale of the e
 
 `load` refuses any other version, because the same numbers could then mean another energy.
 
+## Original MACE files
+
+The MACE authors publish models as files with the suffix `.model`. Pass such a file to `load`.
+There is no conversion step, and nothing is written.
+
+```python
+from mlx_atomistic.mace import MACEForceTerm, MACEModel
+
+model = MACEModel.load("network.model", head="omat_pbe")
+term = MACEForceTerm(model, atomic_numbers)
+```
+
+- **Status.** Files in the original layout with random weights give the energies, forces and
+  virial of an independent evaluation. That proves the equations and the path. **No published file
+  has been read yet**, so expect that the first one can still be refused.
+- **Safety.** Such a file is a Python pickle, which can run code in other programs. This reader
+  decodes it as data. It imports and calls nothing that the file names, and it refuses every part
+  that it does not know. PyTorch is not needed.
+- **Known files.** A file with the name of a published model, such as `mace-mh-1.model`, must have
+  the size and SHA-256 of that release. A damaged download is therefore refused.
+- **Heads.** A file can hold several heads, for example one for each reference method. The model
+  has one of them. Name it with `head`. Without a name, the error lists the heads of the file.
+- **Identity.** `model.source` holds the digest of the file, the head and the conventions. `save`
+  keeps it. A training run or an MD state continues only with the same file and head.
+- **Training.** The model is an ordinary `MACEModel`. Continue with your own frames as in
+  [Train a model](#train-a-model). Several heads cannot be trained at the same time.
+
+Supported are `MACE` and `ScaleShiftMACE` with the blocks `RealAgnosticInteractionBlock` and
+`RealAgnosticResidualInteractionBlock`, features `0e`, `0e+1o` or `0e+1o+2e`, and one hidden layer
+in the last readout. Other networks are refused with the name of the part that is missing. These
+include MACE-MH-1, which has nonlinear blocks and a short-range repulsion. The licenses of the
+published files differ, and some exclude commercial use.
+
 ## Settings of the training
 
 The loss is `energy_weight` times the mean squared energy error per atom plus `force_weight`
@@ -301,7 +336,8 @@ with `L` = 0, 1 and 2.
 | 2 | Ordered products of the published form as combinations of ours, relative, FP64 | 2.7e-15 | 1e-12 |
 | 4 | Energy in FP32 on Metal against FP64 | 6.6e-6 eV/atom | 1e-5 |
 | 4 | Forces in FP32 on Metal against FP64 | 1.4e-5 eV/Å | 5e-5 |
-| | Published form with `L = 0` and random weights, converted, energies and forces, relative | 1.0e-14 | 1e-10 |
+| | Original form with `L` of 0, 1 and 2 and random weights, energies, relative | 3.2e-13 | 1e-11 |
+| | The same, forces and virial, relative | 4.2e-15 | 1e-10 |
 
 With `agnesi_radii`, the force slope misses the limit of gate 1. It is 1e-7 eV/Å² at 1e-6 Å
 from the cutoff. The slope is still continuous and goes to zero in proportion to the gap.
@@ -329,9 +365,9 @@ What these gates do not show:
 
 - No gate measures the accuracy of MACE for a real material or molecule.
 - Gate 6 covers one solid for 8 ps. Long runs and liquids are open.
-- Values from the upstream program were not available. The published form was rebuilt from its
-  source text, so an error in reading the source would not show. For `L` of 1 and 2 only the
-  product basis was compared with it.
+- No published model was evaluated. The original form was rebuilt from its source text. That
+  version reproduces the energies, forces and stress that the MACE authors recorded for two small
+  networks with random weights.
 - `L = 1` learned a torsion that `L = 0` cannot learn. That does not mean that it is more accurate
   on your data.
 
@@ -374,9 +410,9 @@ feature component. There, `L = 2` needs several times the memory of `L = 0`.
   not.
 - MLX cannot differentiate through `MACEForceTerm`. Use `energy_forces_virial`, or call
   `MACEModel.atomic_energies` directly.
-- Heads for several data sets, short-range repulsion and density normalization are missing.
-  Published models that use them cannot be expressed yet. The same holds for features of
-  unnatural parity, such as axial vectors.
+- Nonlinear interaction blocks, short-range repulsion and density normalization are missing.
+  Published models that use them are refused. The same holds for features of unnatural parity,
+  such as axial vectors.
 - Training uses energies and forces. Stress labels are ignored.
 - Pairs closer than 0.2 Å in the training data raise an error, because they come from wrong
   units or broken frames.
@@ -387,11 +423,13 @@ feature component. There, `L = 2` needs several times the memory of `L = 0`.
 # CPU
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s \
   tests/test_mace.py tests/test_mace_messages.py tests/test_mace_derivatives.py \
-  tests/test_mlip_graph_train.py
+  tests/test_mace_source_form.py tests/test_mace_source.py tests/test_mace_original_file.py \
+  tests/test_module_archive.py tests/test_mlip_graph_train.py
 
 # Metal
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s --run-gpu \
-  tests/test_mace_metal.py tests/test_mace_derivatives.py tests/test_mlip_graph_train_metal.py
+  tests/test_mace_metal.py tests/test_mace_derivatives.py tests/test_mace_original_file.py \
+  tests/test_mlip_graph_train_metal.py
 
 # Speed and memory, one at a time
 uv run --no-project scripts/worktree.py run python scripts/benchmark_mace.py
