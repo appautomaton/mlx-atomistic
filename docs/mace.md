@@ -366,8 +366,8 @@ What these gates do not show:
 - No gate measures the accuracy of MACE for a real material or molecule.
 - Gate 6 covers one solid for 8 ps. Long runs and liquids are open.
 - No published model was evaluated. The original form was rebuilt from its source text. That
-  version reproduces the energies, forces and stress that the MACE authors recorded for two small
-  networks with random weights.
+  version reproduces the energies, forces and stress that the MACE authors recorded for a small
+  network with random weights and three structures.
 - `L = 1` learned a torsion that `L = 0` cannot learn. That does not mean that it is more accurate
   on your data.
 
