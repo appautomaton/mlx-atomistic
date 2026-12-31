@@ -163,8 +163,12 @@ A diagonal gap `H[a,a] - E` at or below 1e−10 Ha takes priority in selection.
 Any such denominator withholds the entire Epstein–Nesbet estimate, even
 if signed contributions cancel. Otherwise the solver ranks by
 `abs(r[a])**2 / (H[a,a] - E)`. Ties use the diagonal then the determinant
-index. The correction is minus the sum of these terms, or zero for an empty
-set. This gives no bound on the energy error and no test for disconnected
+index. Near ties can change the selected list with small differences in
+orbitals or floating-point ordering. To compare solvers at a fixed truncation,
+reuse the same mask list.
+
+The correction is minus the sum of these terms, or zero for an empty set.
+This gives no bound on the energy error and no test for disconnected
 intruders. Selection fixes spin projection but can mix total spins.
 
 ## A sector too large for full CI
@@ -198,7 +202,7 @@ gave the following results. The 0.1.0 list was held fixed for the second row.
 | --- | ---: | ---: | ---: | ---: |
 | Full CI, 14,400 determinants | −107.459344 | −107.459344 | 0.00000 | <1e−9 |
 | Previous 128 masks, solved again | −107.456570 | −107.457946 | 0.24337 | 0.05223 |
-| 128 from the first occupied columns | −107.457713 | −107.458958 | 0.00923 | 0.05099 |
+| 128 from the first occupied columns | −107.457843 | −107.458939 | 0.01174 | 0.04920 |
 
 The fixed-list energy agreed with the original projected solve within
 1e−10 Ha. Both truncated states met the projected residual tolerance of
