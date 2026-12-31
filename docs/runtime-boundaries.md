@@ -252,8 +252,11 @@ ones from a generalized Wolfsberg-Helmholz matrix. These remain the defaults.
 - **Ions.** The guess holds the electrons of the neutral atoms. The first
   diagonalization sets the electron count of the molecule.
 - **Another state.** A different start can converge to a different
-  stationary state, which may be lower or higher. This happened for stretched
-  N2 and for TiO and FeO. Check stability before you compare energies.
+  stationary state, which may be lower or higher. For small main-group
+  radicals the default start of `run_uhf` can stop at a saddle point that
+  this guess avoids. SH in def2-SVP is 0.157 Ha too high from the default
+  start. Stretched N2, TiO and FeO also changed, and FeO once ended higher.
+  Check stability before you compare energies.
 - **Cost.** The first exchange build uses the few atomic functions instead of
   the whole density matrix. Building the guess can still take longer than the
   iterations it saves in Hartree-Fock on molecules of up to about ten atoms.

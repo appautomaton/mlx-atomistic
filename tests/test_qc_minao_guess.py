@@ -29,6 +29,7 @@ _MOLECULES = {
     "hydroxide": (["O", "H"], [[0, 0, 0], [0.3, 0.2, 1.8]], -1, 0),
     "methyl": (["C", "H", "H", "H"], [[0, 0, 0], [2, 0, 0], [-1, 1.8, 0], [-1, -1.8, 0]], 0, 1),
     "water cation": (["O", "H", "H"], [[0, 0, 0.2], [0, 1.5, -0.9], [0, -1.5, -0.9]], 1, 1),
+    "mercapto radical": (["S", "H"], [[0, 0, 0], [0, 0, 2.55]], 0, 1),
     "oxygen": (["O", "O"], [[0, 0, 0], [0, 0, 2.28]], 0, 2),
     "stretched fluorine": (["F", "F"], [[0, 0, 0], [0, 0, 3.78]], 0, 0),
     "iron oxide": (["Fe", "O"], [[0.1, 0.2, 0.0], [0.3, 0.9, 3.0]], 0, 4),
@@ -328,6 +329,16 @@ def test_converged_state_matches_the_default_start(name, kinds):
         assert ours.total_energy == pytest.approx(default.total_energy, rel=0, abs=1e-8)
         if kind[0] == "u":
             assert ours.s_squared == pytest.approx(default.s_squared, abs=1e-5)
+
+
+def test_radical_avoids_the_saddle_point_of_the_default_start():
+    """The default start of SH converges far above the state that the atoms lead to."""
+    case = _Case(_molecule("mercapto radical"), "def2-svp")
+    ours, default = case.solve("uhf", initial_guess=case.guess), case.solve("uhf")
+    assert ours.converged and default.converged
+    assert ours.total_energy < default.total_energy - 0.1
+    assert qc.analyze_uhf_stability(ours, case.integrals).is_stable is True
+    assert qc.analyze_uhf_stability(default, case.integrals).is_stable is False
 
 
 def test_atoms_that_look_stationary_are_no_chosen_state():
