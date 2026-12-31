@@ -264,6 +264,7 @@ if TYPE_CHECKING:
         write_xyz,
     )
     from mlx_atomistic.lj import LennardJonesPotential
+    from mlx_atomistic.mace import MACEConfig, MACEForceTerm, MACEModel
     from mlx_atomistic.md import (
         CRescaleBarostat,
         LangevinThermostat,
@@ -501,6 +502,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "LocalCoordinates": ("mlx_atomistic.virtual_sites", "LocalCoordinates"),
     "LocalGaussianPseudopotential": ("mlx_atomistic.dft", "LocalGaussianPseudopotential"),
     "LocalPseudopotentialField": ("mlx_atomistic.dft", "LocalPseudopotentialField"),
+    "MACEConfig": ("mlx_atomistic.mace", "MACEConfig"),
+    "MACEForceTerm": ("mlx_atomistic.mace", "MACEForceTerm"),
+    "MACEModel": ("mlx_atomistic.mace", "MACEModel"),
     "MBARResult": ("mlx_atomistic.enhanced_sampling", "MBARResult"),
     "MetadynamicsResult": ("mlx_atomistic.enhanced_sampling", "MetadynamicsResult"),
     "MDUnitSystem": ("mlx_atomistic.units", "MDUnitSystem"),
@@ -950,6 +954,9 @@ __all__ = [
     "LocalCoordinates",
     "LocalGaussianPseudopotential",
     "LocalPseudopotentialField",
+    "MACEConfig",
+    "MACEForceTerm",
+    "MACEModel",
     "MBARResult",
     "MetadynamicsResult",
     "MDUnitSystem",

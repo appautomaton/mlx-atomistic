@@ -112,6 +112,11 @@ _INPUTS: dict[str, _Reader] = {
         "energy_scale": model._energy_scale,
         "parameters": model._arrays,
     },
+    "mlx_atomistic.mace.MACEForceTerm": lambda term: {
+        "periodic_axes": term._graphs._options["pbc"],
+    },
+    # The settings and parameters are public fields.
+    "mlx_atomistic.mace.MACEModel": _public_fields,
     "mlx_atomistic.tensornet2.AceFFForceTerm": lambda term: {"atomic_numbers": term._z_mx},
     "mlx_atomistic.mlip.MLIPForceTerm": lambda term: {
         "atom_count": term._n_atoms,
@@ -234,6 +239,7 @@ def _aceff_units(term: Any) -> tuple[str, str]:
 # The units of the positions a term reads and of the energies it returns.
 _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
     "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
+    "mlx_atomistic.mace.MACEForceTerm": lambda term: ("angstrom", "kJ/mol"),
     "mlx_atomistic.tensornet2.AceFFForceTerm": _aceff_units,
     "mlx_atomistic.bomd.PeriodicDFTForceTerm": _periodic_dft_units,
     "mlx_atomistic.qc.grad.QCForceTerm": _own_units,
