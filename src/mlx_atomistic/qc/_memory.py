@@ -60,13 +60,15 @@ def admit_scf(
     exchange_columns: int,
     lr_bytes: int = 0,
     response_bytes: int = 0,
+    fock_bytes: int = 0,
     grid_plan: _GridAOPlan | None = None,
     grid_fp32: bool = False,
 ) -> None:
     """Count shared inputs once and forecast dense orbital and DIIS storage.
 
     ``response_bytes`` is what an environment that relaxes with the density
-    holds in addition. A molecular grid adds retained and streamed AO arrays
+    holds in addition. ``fock_bytes`` covers the joint Metal workspace of
+    full- and long-range factors. A molecular grid adds retained and streamed AO arrays
     as well as the workspace used to form the XC potentials.
     """
     # Three shared matrices plus density, Fock, coefficients, error and a
@@ -78,7 +80,7 @@ def admit_scf(
     row = 8 * n * exchange_columns
     n_aux = max(integrals.n_aux, lr_bytes // (8 * n**2))
     scratch += 2 * min(n_aux * row, max(row, _EXCHANGE_PANEL_BYTES))
-    scratch += response_bytes
+    scratch += response_bytes + fock_bytes
     if grid_plan is not None:
         scratch += grid_plan.peak_bytes + grid_plan.device_bytes + _xc_workspace_bytes(
             n, min(grid_plan.chunk_size, grid_plan.grid.n_grid),
@@ -88,10 +90,10 @@ def admit_scf(
     _admission.admit(int(resident) + scratch, additional_bytes=scratch)
 
 
-def admit_fp32_fock(
+def _fp32_fock_storage(
     n_aux: int, n_ao: int, *, slab_cap: int, resident_cap: int
-) -> tuple[int, bool]:
-    """Use the same slab width and residency decision for the forecast and the builder."""
+) -> tuple[int, int, int]:
+    """Return the slab width, retained bytes and peak bytes for one factor."""
     row = 4 * n_ao**2
     width = max(1, min(n_aux, slab_cap // (5 * row)))
     resident = n_aux * row <= resident_cap
@@ -108,8 +110,34 @@ def admit_fp32_fock(
         if n_ao >= 64 else width * row
     )
     work = staging + 6 * padded + 8 * width + 64 * n_ao**2
-    _admission.admit(additional_bytes=int(held + max(held, work)))
-    return width, resident
+    return width, held if resident else 0, int(held + max(held, work))
+
+
+def admit_fp32_fock(
+    n_aux: int, n_ao: int, *, slab_cap: int, resident_cap: int
+) -> tuple[int, bool]:
+    """Use the same slab width and residency decision for the forecast and the builder."""
+    width, retained, peak = _fp32_fock_storage(
+        n_aux, n_ao, slab_cap=slab_cap, resident_cap=resident_cap
+    )
+    _admission.admit(additional_bytes=peak)
+    return width, bool(retained)
+
+
+def plan_fp32_ks_fock(
+    n_aux: int, n_lr: int, n_ao: int, *, slab_cap: int, resident_cap: int
+) -> tuple[int, tuple[int, bool], tuple[int, bool]]:
+    """Share one resident cap across full and long-range factors used in sequence."""
+    width, full, full_peak = _fp32_fock_storage(
+        n_aux, n_ao, slab_cap=slab_cap, resident_cap=resident_cap
+    )
+    lr_width, lr, lr_peak = _fp32_fock_storage(
+        n_lr, n_ao, slab_cap=slab_cap, resident_cap=resident_cap - full
+    )
+    # Both retained copies survive every iteration. Only one factor needs
+    # staging, exchange panels and GEMM work at a time.
+    peak = max(full_peak + lr, lr_peak + full)
+    return peak, (width, bool(full)), (lr_width, bool(lr))
 
 
 def admit_mo_blocks(

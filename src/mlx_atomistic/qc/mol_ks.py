@@ -20,9 +20,9 @@ from mlx_atomistic import _admission
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc import _memory
-from mlx_atomistic.qc._backend import bounded_qc_allocator, ensure_metal_fp32_available
+from mlx_atomistic.qc._backend import bounded_qc_allocator
 from mlx_atomistic.qc._diis import PulayDIIS
-from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._dispatch import plan_exchange, resident_factor_bytes
 from mlx_atomistic.qc._gto_kernels import (
     _ERI2C_SCRATCH_CAP_BYTES,
     _ERI3C_SCRATCH_CAP_BYTES,
@@ -63,6 +63,7 @@ from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_array,
     _as_real_f64_contiguous,
+    _check_chunked_finite_and_symmetric,
     _contiguous_ri_factor,
     _scf_eri_precision,
     _validate_basis_matches_system,
@@ -705,17 +706,82 @@ def _build_lr_exchange_from_mo(b_tensor_lr: np.ndarray, c_occ: np.ndarray) -> np
     return np.ascontiguousarray(0.5 * (k_mat + k_mat.T), dtype=np.float64)
 
 
+def _plan_ks_exchange(
+    config: RHFConfig | UHFConfig,
+    integrals: RIIntegrals,
+    b_lr: np.ndarray | None,
+    occupied: tuple[int, ...],
+    *,
+    need_full_k: bool,
+    has_initial_density: bool,
+) -> tuple[KSResolvedBackend, tuple[int, ...], tuple[int, ...]]:
+    """Plan each exchange rank against all live factors before rounding any inputs."""
+    n_lr = 0 if b_lr is None else b_lr.shape[0]
+    if not need_full_k and not n_lr and config.backend == "auto":
+        return "cpu", (), ()
+    resident = resident_factor_bytes(integrals, integrals.b_tensor if b_lr is None else b_lr)
+
+    def plan(rank: int):
+        return plan_exchange(
+            config, integrals.n_ao, rank, occupied, resident_bytes=resident,
+            has_initial_density=has_initial_density,
+        )
+
+    backend, blocks = plan(integrals.n_aux if need_full_k or not n_lr else n_lr)
+    if backend == "ozaki" and need_full_k and n_lr:
+        # Automatic dispatch requires both exchange plans to fit. The LR
+        # metric can have a different numerical rank from the Coulomb metric.
+        lr_backend, lr_blocks = plan(n_lr)
+        if lr_backend == "cpu":
+            _, blocks = plan_exchange(
+                replace(config, backend="cpu"), integrals.n_ao, integrals.n_aux, occupied
+            )
+            return "cpu", blocks, ()
+        return backend, blocks, lr_blocks
+    return backend, blocks, blocks
+
+
+def _plan_fp32_pair(
+    backend: KSBackend, integrals: RIIntegrals, b_lr: np.ndarray | None,
+) -> tuple[int, tuple[int, bool] | None, tuple[int, bool] | None]:
+    """Charge both Metal factors with the SCF workspace before the first upload."""
+    if backend != "mlx_fp32" or b_lr is None or not b_lr.shape[0]:
+        return 0, None, None
+    return _memory.plan_fp32_ks_fock(
+        integrals.n_aux, b_lr.shape[0], integrals.n_ao,
+        slab_cap=_KS_GPU_FP32_SLAB_CAP_BYTES, resident_cap=_KS_GPU_FP32_RESIDENT_CAP_BYTES,
+    )
+
+
+def _ozaki_spin_exchange(
+    factor: np.ndarray, density: np.ndarray, occupied: np.ndarray | None,
+    width: int, config: UHFConfig,
+) -> tuple[np.ndarray, list[GemmInfo]]:
+    if occupied is None:
+        return _build_spin_exchange_from_density_ozaki(factor, density, config=config)
+    return _build_spin_exchange_from_mo_ozaki(factor, occupied, p_blk=width, config=config)
+
+
+def _lr_routes(infos: list[GemmInfo], *, from_density: bool) -> Iterator[GemmInfo]:
+    """Identify long-range contractions while preserving their actual execution routes."""
+    source = "density" if from_density else "occupied"
+    for info in infos:
+        yield replace(info, reason=f"long-range {source} exchange ({info.reason})")
+
+
 class _MetalFP32KSJKBuilder:
     """Chunked Metal FP32 Coulomb and optional exact exchange builder with host FP64 reduction."""
 
-    def __init__(self, b_tensor: np.ndarray) -> None:
+    def __init__(self, b_tensor: np.ndarray, *, plan: tuple[int, bool] | None = None) -> None:
         self._b_tensor = b_tensor
         self._n_aux, self._n_ao, _ = b_tensor.shape
-        self._p_blk, resident = _memory.admit_fp32_fock(
-            self._n_aux, self._n_ao,
-            slab_cap=_KS_GPU_FP32_SLAB_CAP_BYTES,
-            resident_cap=_KS_GPU_FP32_RESIDENT_CAP_BYTES,
-        )
+        if plan is None:
+            plan = _memory.admit_fp32_fock(
+                self._n_aux, self._n_ao,
+                slab_cap=_KS_GPU_FP32_SLAB_CAP_BYTES,
+                resident_cap=_KS_GPU_FP32_RESIDENT_CAP_BYTES,
+            )
+        self._p_blk, resident = plan
         self._b_gpu_full: mx.array | None = None
         self._b_full_bytes = 0
         self._b_full_reported = False
@@ -781,14 +847,15 @@ class _MetalFP32KSJKBuilder:
         c_occ: np.ndarray | None,
         *,
         need_k: bool,
-    ) -> tuple[np.ndarray, np.ndarray, list[GemmInfo]]:
+        need_j: bool = True,
+    ) -> tuple[np.ndarray | None, np.ndarray, list[GemmInfo]]:
         n_ao = self._n_ao
-        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64) if need_j else None
         k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
         infos: list[GemmInfo] = []
 
         with mx.stream(mx.gpu):
-            d_df, copy_in = self._upload_df(density)
+            d_df, copy_in = self._upload_df(density) if need_j else (None, 0)
             c_gpu: mx.array | None = None
             d_gpu: mx.array | None = None
             n_occ = 0 if c_occ is None else int(c_occ.shape[1])
@@ -800,15 +867,20 @@ class _MetalFP32KSJKBuilder:
                     d_gpu, d_bytes = self._upload_f32(density)
                     copy_in += d_bytes
 
+            if not need_j and c_gpu is None and d_gpu is None:
+                return None, k_half, infos
             first_slab = True
             for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
-                b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
-                j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
-                coulomb += j_blk
-                slab_peak = j_peak
-                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+                slab_peak = 0
+                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0)
                 first_slab = False
-                del b_flat_gpu
+                if coulomb is not None:
+                    assert d_df is not None
+                    b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+                    j_blk, slab_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
+                    coulomb += j_blk
+                    slab_copy += j_out
+                    del b_flat_gpu, j_blk
 
                 if need_k:
                     b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
@@ -857,7 +929,9 @@ class _MetalFP32KSJKBuilder:
                 )
 
             del d_df, c_gpu, d_gpu
-        return 0.5 * (coulomb + coulomb.T), 0.5 * (k_half + k_half.T), infos
+        if coulomb is not None:
+            coulomb = 0.5 * (coulomb + coulomb.T)
+        return coulomb, 0.5 * (k_half + k_half.T), infos
 
     def build_uks_jk(
         self,
@@ -868,15 +942,16 @@ class _MetalFP32KSJKBuilder:
         c_occ_b: np.ndarray | None,
         *,
         need_k: bool,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[GemmInfo]]:
+        need_j: bool = True,
+    ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, list[GemmInfo]]:
         n_ao = self._n_ao
-        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64) if need_j else None
         k_a = np.zeros((n_ao, n_ao), dtype=np.float64)
         k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
         infos: list[GemmInfo] = []
 
         with mx.stream(mx.gpu):
-            p_tot_df, copy_in = self._upload_df(p_tot)
+            p_tot_df, copy_in = self._upload_df(p_tot) if need_j else (None, 0)
             ca_gpu: mx.array | None = None
             cb_gpu: mx.array | None = None
             pa_gpu: mx.array | None = None
@@ -897,15 +972,20 @@ class _MetalFP32KSJKBuilder:
                     pb_gpu, b2 = self._upload_f32(p_b)
                     copy_in += b2
 
+            if not need_j and all(v is None for v in (ca_gpu, cb_gpu, pa_gpu, pb_gpu)):
+                return None, k_a, k_b, infos
             first_slab = True
             for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
-                b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
-                j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
-                coulomb += j_blk
-                slab_peak = j_peak
-                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+                slab_peak = 0
+                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0)
                 first_slab = False
-                del b_flat_gpu
+                if coulomb is not None:
+                    assert p_tot_df is not None
+                    b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+                    j_blk, slab_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
+                    coulomb += j_blk
+                    slab_copy += j_out
+                    del b_flat_gpu, j_blk
 
                 if need_k:
                     b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
@@ -990,7 +1070,9 @@ class _MetalFP32KSJKBuilder:
                 )
 
             del p_tot_df, ca_gpu, cb_gpu, pa_gpu, pb_gpu
-        return 0.5 * (coulomb + coulomb.T), 0.5 * (k_a + k_a.T), 0.5 * (k_b + k_b.T), infos
+        if coulomb is not None:
+            coulomb = 0.5 * (coulomb + coulomb.T)
+        return coulomb, 0.5 * (k_a + k_a.T), 0.5 * (k_b + k_b.T), infos
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1096,7 @@ class RKSConfig:
         damping: Linear Fock damping factor in ``[0.0, 1.0)``.
         lindep_ao: Overlap eigenvalue cutoff for canonical orthogonalization.
         density_floor: Density threshold masking tiny quadrature tail points.
-        backend: RI Coulomb and full-range exchange backend (``"auto"``,
+        backend: Backend for RI Coulomb and both exchange terms (``"auto"``,
             ``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``). Defaults to ``"auto"``.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
@@ -1147,7 +1229,7 @@ class UKSConfig:
             repeated SCF that `run_uks` applies to PBE correlation.
         mix_homo_lumo: Whether to break alpha/beta spin symmetry on the default
             initial guess by mixing HOMO and LUMO orbitals.
-        backend: RI Coulomb and full-range exchange backend (``"auto"``,
+        backend: Backend for RI Coulomb and both exchange terms (``"auto"``,
             ``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``). Defaults to ``"auto"``.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
@@ -1299,8 +1381,9 @@ class RKSResult:
             functional has no exact exchange for it to accelerate.
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
-        gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
-            builds.
+        gemm_info: Recorded GEMM routes for RI exchange and Fock builds.
+            Long-range Ozaki and Metal FP32 entries identify density or
+            occupied-orbital exchange in the reason for the route.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
         geometry_fingerprint: Optional SHA-256 fingerprint of molecular
             geometry.
@@ -1489,8 +1572,9 @@ class UKSResult:
             functional has no exact exchange for it to accelerate.
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
-        gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
-            builds.
+        gemm_info: Recorded GEMM routes for RI exchange and Fock builds.
+            Long-range Ozaki and Metal FP32 entries identify density or
+            occupied-orbital exchange in the reason for the route.
         max_diis_error: Maximum absolute orthonormal commutator entry.
         geometry_fingerprint: Optional SHA-256 fingerprint of molecular
             geometry.
@@ -1658,7 +1742,9 @@ def _validate_b_tensor_lr(
         msg = f"b_tensor_lr must have shape (n_aux_lr, {n_ao}, {n_ao}), got {arr.shape}"
         raise ValueError(msg)
     arr = _contiguous_ri_factor(arr)
-    _check_finite_array(arr, "b_tensor_lr")
+    # Density and occupied-orbital contractions rely on the same symmetric AO pairs.
+    chunk = max(1, min(64, (8 << 20) // (16 * n_ao**2)))
+    _check_chunked_finite_and_symmetric(arr, "b_tensor_lr", chunk=chunk)
     return arr
 
 
@@ -1941,6 +2027,7 @@ def run_rks(
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+    fock_bytes, full_plan, lr_plan = _plan_fp32_pair(cfg.backend, integrals, b_lr)
     exchange_cols = n_occ if initial_density is None else n_ao
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     ao_plan = _scf_grid_plan(
@@ -1957,6 +2044,7 @@ def run_rks(
         history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
         lr_bytes=0 if b_lr is None else b_lr.nbytes,
+        fock_bytes=fock_bytes,
     )
 
     overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
@@ -1995,22 +2083,10 @@ def run_rks(
         ozaki_min_dim=cfg.ozaki_min_dim,
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
-    if not need_full_k and cfg.backend == "auto":
-        resolved_backend: KSResolvedBackend = "cpu"
-        p_blk = n_aux
-    elif not need_full_k and cfg.backend == "mlx_fp32":
-        ensure_metal_fp32_available()
-        resolved_backend = "mlx_fp32"
-        p_blk = n_aux
-    else:
-        resolved_backend, (p_blk,) = plan_exchange(
-            rhf_plan_cfg,
-            n_ao,
-            n_aux,
-            (n_occ,),
-            extra_factors=integrals.b_tensor_mp2,
-            has_initial_density=initial_density is not None,
-        )
+    resolved_backend, blocks, lr_blocks = _plan_ks_exchange(
+        rhf_plan_cfg, integrals, b_lr, (n_occ,), need_full_k=need_full_k,
+        has_initial_density=initial_density is not None,
+    )
     rhf_exec_cfg = replace(rhf_plan_cfg, backend=resolved_backend)
 
     ortho = np.ascontiguousarray(
@@ -2072,8 +2148,13 @@ def run_rks(
     allocator_ctx = bounded_qc_allocator() if resolved_backend != "cpu" else nullcontext()
     stream_ctx = mx.stream(mx.gpu) if resolved_backend == "mlx_fp32" else nullcontext()
     with allocator_ctx, stream_ctx:
-        fp32_jk = _MetalFP32KSJKBuilder(b_tensor) if resolved_backend == "mlx_fp32" else None
+        fp32_jk = fp32_lr = None
         try:
+            if resolved_backend == "mlx_fp32":
+                fp32_jk = _MetalFP32KSJKBuilder(b_tensor, plan=full_plan)
+                if lr_plan is not None:
+                    assert b_lr is not None
+                    fp32_lr = _MetalFP32KSJKBuilder(b_lr, plan=lr_plan)
             for it in range(1, cfg.max_iterations + 1):
                 iterations = it
                 if resolved_backend == "mlx_fp32":
@@ -2083,6 +2164,7 @@ def run_rks(
                         c_occ,
                         need_k=need_full_k,
                     )
+                    assert coulomb is not None
                     gemm_infos.extend(step_infos)
                 else:
                     v_aux = b_flat @ density.ravel()
@@ -2093,7 +2175,7 @@ def run_rks(
                             k_half, step_infos = _build_exchange_half(
                                 b_tensor,
                                 c_occ,
-                                p_blk=p_blk,
+                                p_blk=blocks[0],
                                 config=rhf_exec_cfg,
                             )
                             gemm_infos.extend(step_infos)
@@ -2111,7 +2193,23 @@ def run_rks(
 
                 if need_lr_k:
                     assert b_lr is not None
-                    if c_occ is not None:
+                    if resolved_backend == "mlx_fp32":
+                        assert fp32_lr is not None
+                        _, k_lr_half, infos = fp32_lr.build_rks_jk(
+                            density, c_occ, need_k=True, need_j=False,
+                        )
+                        gemm_infos.extend(_lr_routes(infos, from_density=c_occ is None))
+                    elif resolved_backend == "ozaki":
+                        if c_occ is None:
+                            k_lr_half, infos = _build_exchange_half_from_density_ozaki(
+                                b_lr, density, config=rhf_exec_cfg,
+                            )
+                        else:
+                            k_lr_half, infos = _build_exchange_half(
+                                b_lr, c_occ, p_blk=lr_blocks[0], config=rhf_exec_cfg,
+                            )
+                        gemm_infos.extend(_lr_routes(infos, from_density=c_occ is None))
+                    elif c_occ is not None:
                         k_lr_half = _build_lr_exchange_from_mo(b_lr, c_occ)
                     else:
                         k_lr_half = 0.5 * build_lr_exchange_matrix(b_lr, density)
@@ -2217,6 +2315,8 @@ def run_rks(
                 c_occ = c_occ_next
                 p_orth = p_orth_next
         finally:
+            if fp32_lr is not None:
+                fp32_lr.close()
             if fp32_jk is not None:
                 fp32_jk.close()
 
@@ -2623,6 +2723,7 @@ def _run_uks_scf(
 
     spec = resolve_functional(cfg.functional if functional is None else functional)
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+    fock_bytes, full_plan, lr_plan = _plan_fp32_pair(cfg.backend, integrals, b_lr)
     exchange_cols = n_alpha if initial_density is None else n_ao
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     ao_plan = _scf_grid_plan(
@@ -2639,6 +2740,7 @@ def _run_uks_scf(
         history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
         lr_bytes=0 if b_lr is None else b_lr.nbytes,
+        fock_bytes=fock_bytes,
     )
 
     overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
@@ -2680,22 +2782,10 @@ def _run_uks_scf(
         ozaki_min_dim=cfg.ozaki_min_dim,
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
-    if not need_full_k and cfg.backend == "auto":
-        resolved_backend: KSResolvedBackend = "cpu"
-        p_blk_a, p_blk_b = n_aux, n_aux
-    elif not need_full_k and cfg.backend == "mlx_fp32":
-        ensure_metal_fp32_available()
-        resolved_backend = "mlx_fp32"
-        p_blk_a, p_blk_b = n_aux, n_aux
-    else:
-        resolved_backend, (p_blk_a, p_blk_b) = plan_exchange(
-            uhf_plan_cfg,
-            n_ao,
-            n_aux,
-            (n_alpha, n_beta),
-            extra_factors=integrals.b_tensor_mp2,
-            has_initial_density=initial_density is not None,
-        )
+    resolved_backend, blocks, lr_blocks = _plan_ks_exchange(
+        uhf_plan_cfg, integrals, b_lr, (n_alpha, n_beta), need_full_k=need_full_k,
+        has_initial_density=initial_density is not None,
+    )
     uhf_exec_cfg = replace(uhf_plan_cfg, backend=resolved_backend)
 
     ortho = np.ascontiguousarray(
@@ -2818,8 +2908,13 @@ def _run_uks_scf(
     allocator_ctx = bounded_qc_allocator() if resolved_backend != "cpu" else nullcontext()
     stream_ctx = mx.stream(mx.gpu) if resolved_backend == "mlx_fp32" else nullcontext()
     with allocator_ctx, stream_ctx:
-        fp32_jk = _MetalFP32KSJKBuilder(b_tensor) if resolved_backend == "mlx_fp32" else None
+        fp32_jk = fp32_lr = None
         try:
+            if resolved_backend == "mlx_fp32":
+                fp32_jk = _MetalFP32KSJKBuilder(b_tensor, plan=full_plan)
+                if lr_plan is not None:
+                    assert b_lr is not None
+                    fp32_lr = _MetalFP32KSJKBuilder(b_lr, plan=lr_plan)
             for it in range(1, cfg.max_iterations + 1):
                 iterations = it
                 p_tot = p_a + p_b
@@ -2833,6 +2928,7 @@ def _run_uks_scf(
                         c_occ_b,
                         need_k=need_full_k,
                     )
+                    assert coulomb is not None
                     gemm_infos.extend(step_infos)
                 else:
                     v_aux = b_flat @ p_tot.ravel()
@@ -2840,33 +2936,13 @@ def _run_uks_scf(
                     coulomb = 0.5 * (coulomb + coulomb.T)
                     if need_full_k:
                         if resolved_backend == "ozaki":
-                            if c_occ_a is not None:
-                                k_a, infos_a = _build_spin_exchange_from_mo_ozaki(
-                                    b_tensor,
-                                    c_occ_a,
-                                    p_blk=p_blk_a,
-                                    config=uhf_exec_cfg,
-                                )
-                            else:
-                                k_a, infos_a = _build_spin_exchange_from_density_ozaki(
-                                    b_tensor,
-                                    p_a,
-                                    config=uhf_exec_cfg,
-                                )
+                            k_a, infos_a = _ozaki_spin_exchange(
+                                b_tensor, p_a, c_occ_a, blocks[0], uhf_exec_cfg,
+                            )
                             gemm_infos.extend(infos_a)
-                            if c_occ_b is not None:
-                                k_b, infos_b = _build_spin_exchange_from_mo_ozaki(
-                                    b_tensor,
-                                    c_occ_b,
-                                    p_blk=p_blk_b,
-                                    config=uhf_exec_cfg,
-                                )
-                            else:
-                                k_b, infos_b = _build_spin_exchange_from_density_ozaki(
-                                    b_tensor,
-                                    p_b,
-                                    config=uhf_exec_cfg,
-                                )
+                            k_b, infos_b = _ozaki_spin_exchange(
+                                b_tensor, p_b, c_occ_b, blocks[1], uhf_exec_cfg,
+                            )
                             gemm_infos.extend(infos_b)
                         else:
                             k_a = (
@@ -2883,7 +2959,23 @@ def _run_uks_scf(
                         k_a = np.zeros((n_ao, n_ao), dtype=np.float64)
                         k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
 
-                if need_lr_k:
+                if need_lr_k and resolved_backend == "mlx_fp32":
+                    assert fp32_lr is not None
+                    _, k_lr_a, k_lr_b, infos = fp32_lr.build_uks_jk(
+                        p_tot, p_a, p_b, c_occ_a, c_occ_b, need_k=True, need_j=False,
+                    )
+                    gemm_infos.extend(_lr_routes(infos, from_density=c_occ_a is None))
+                elif need_lr_k and resolved_backend == "ozaki":
+                    assert b_lr is not None
+                    k_lr_a, infos_a = _ozaki_spin_exchange(
+                        b_lr, p_a, c_occ_a, lr_blocks[0], uhf_exec_cfg,
+                    )
+                    k_lr_b, infos_b = _ozaki_spin_exchange(
+                        b_lr, p_b, c_occ_b, lr_blocks[1], uhf_exec_cfg,
+                    )
+                    gemm_infos.extend(_lr_routes(infos_a, from_density=c_occ_a is None))
+                    gemm_infos.extend(_lr_routes(infos_b, from_density=c_occ_b is None))
+                elif need_lr_k:
                     assert b_lr is not None
                     k_lr_a = (
                         _build_lr_exchange_from_mo(b_lr, c_occ_a)
@@ -3112,6 +3204,8 @@ def _run_uks_scf(
                 p_orth_a = p_orth_a_next
                 p_orth_b = p_orth_b_next
         finally:
+            if fp32_lr is not None:
+                fp32_lr.close()
             if fp32_jk is not None:
                 fp32_jk.close()
 
