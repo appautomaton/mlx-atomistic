@@ -19,7 +19,6 @@ close numbers.
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import math
 from dataclasses import dataclass
@@ -27,7 +26,8 @@ from functools import cache
 
 import numpy as np
 
-from mlx_atomistic._module_record import ModuleRecord, Named, Skipped
+from mlx_atomistic._module_record import ModuleRecord, Named
+from tests.helpers.module_archive_writer import GRAPH_MODULE, skipped
 
 STEP = 1e-30
 SILU = Named("torch.nn.functional.silu")
@@ -327,6 +327,8 @@ class Settings:
     references: tuple | None = None
     scale: tuple | None = None
     shift: tuple | None = None
+    # The layout of mace-torch 0.3.14 instead of 0.3.18. The equations are the same, apart from the
+    # readout with a bias for several heads.
     old_gate: bool = False
 
 
@@ -346,8 +348,13 @@ def _list(records, kind="ModuleList"):
 
 
 def _compiled(*names):
-    digest = hashlib.sha256(b"compiled").hexdigest()
-    return {"__codegen__": {name: Skipped("TorchScript", 8, digest) for name in names}}
+    return {"__codegen__": {name: skipped("TorchScript", 40) for name in names}}
+
+
+def _graphs(count):
+    """Return a list of traced contractions. They repeat the settings and are not evaluated."""
+    graphs = {str(index): skipped(GRAPH_MODULE, 90) for index in range(count)}
+    return ModuleRecord("torch.nn.modules.container.ModuleList", graphs, {}, {})
 
 
 def _mask(terms, used):
@@ -378,6 +385,7 @@ def _linear(before, after, numbers, biases=False):
             "instructions": tuple(instructions),
             "weight_numel": count,
             "bias_numel": bias.size,
+            "_optimize_einsums": True,
             **_compiled("_compiled_main"),
         },
         {
@@ -414,6 +422,8 @@ def _tensor_product(kind, first, second, after, instructions, weight):
             "internal_weights": weight.size > 0,
             "shared_weights": weight.size > 0,
             "weight_numel": sum(math.prod(entry[-1]) for entry in instructions),
+            "_specialized_code": True,
+            "_optimize_einsums": True,
             "_profiling_str": kind.rpartition(".")[2],
             **_compiled("_compiled_main_left_right", "_compiled_main_right"),
         },
@@ -471,6 +481,7 @@ def _plain_network(widths, numbers):
     for index, (before, after) in enumerate(itertools.pairwise(widths)):
         last = index == len(widths) - 2
         attributes = {"h_in": before, "h_out": after, "var_in": 1, "var_out": 1}
+        attributes["_profiling_str"] = f"Layer({before}->{after})"
         layers[f"layer{index}"] = _module(
             "e3nn.nn._fc._Layer",
             {**attributes, "act": None} if last else attributes,
@@ -522,10 +533,27 @@ def _gate(after, old):
         "_irreps_out": render(first + gated),
     }
     if old:
+        groups = [simplify(terms) for terms in (first, gates, gated)]
+        outs = tuple(render(terms) for terms in groups)
+        stops = np.cumsum([len(terms) for terms in groups]).tolist()
+        cut = _module(
+            "e3nn.nn._extract.Extract",
+            {
+                "irreps_in": "+".join(outs),
+                "irreps_outs": outs,
+                "instructions": tuple(
+                    tuple(range(stop - len(terms), stop))
+                    for stop, terms in zip(stops, groups, strict=True)
+                ),
+                **_compiled("_compiled_forward"),
+            },
+        )
         return before, _module(
             "e3nn.nn._gate.Gate",
-            {**attributes, "irreps_gates": render(simplify(gates))},
-            sc=_module("e3nn.nn._gate._Sortcut", {"irreps_in": before}),
+            {**attributes, "irreps_gates": outs[1]},
+            sc=_module(
+                "e3nn.nn._gate._Sortcut", {"irreps_outs": outs, "irreps_in": before}, cut=cut
+            ),
             act_scalars=_activation(first, SILU),
             act_gates=_activation(gates, SIGMOID),
             mul=_tensor_product(
@@ -540,15 +568,28 @@ def _gate(after, old):
                 _array([]),
             ),
         )
+    count, opening = scalars(first), scalars(gates)
+    slices, start, offset = [], count + opening, 0
+    for copies, degree, _ in gated:
+        length = copies * (2 * degree + 1)
+        slices.append((start, length, 2 * degree + 1, copies, offset))
+        start, offset = start + length, offset + copies
     return before, _module(
         "mace.modules.gate.GatedEquivariantBlock",
         {
-            **attributes,
             "_layout_is_ir_mul": False,
+            **attributes,
+            "_s_start": 0,
+            "_s_len": count,
+            "_g_start": count,
+            "_g_len": opening,
+            "_gated_info": tuple(slices),
             "_act_scalar": SILU,
             "_scalar_cst": sampled_scale(SILU.name),
             "_act_gate": SIGMOID,
             "_gate_cst": sampled_scale(SIGMOID.name),
+            "_has_act_scalar": True,
+            "_has_act_gate": True,
         },
     )
 
@@ -585,7 +626,11 @@ def _interaction(settings, name, before, hidden, edge, numbers):
     network = _normalized_network if nonlinear else _plain_network
     children["conv_tp_weights"] = network(widths, numbers)
     tensors = {"avg_num_neighbors": _array(settings.neighbors)}
-    extra = {}
+    extra = {"transpose_mul_ir": None, "transpose_ir_mul": None} if nonlinear else {}
+    if settings.old_gate:
+        extra["avg_num_neighbors"] = float(tensors.pop("avg_num_neighbors"))
+    else:
+        extra = {}
     if nonlinear:
         children["skip_tp"] = _linear(before, hidden, numbers)
         children["reshape"] = _reshape(target)
@@ -653,6 +698,7 @@ def _contraction(settings, degree, elements, numbers):
             "num_features": channels,
             "coupling_irreps": render(harmonic_terms(settings.l_max)),
             "correlation": settings.correlation,
+            "graph_opt_main": skipped(GRAPH_MODULE, 90),
         },
         {
             **{f"U_matrix_{order}": _array(table) for order, table in tables.items()},
@@ -660,11 +706,11 @@ def _contraction(settings, degree, elements, numbers):
             **flags,
             "weights_max_zeroed": _array(False, bool),
         },
-        contractions_weighting=_list([]),
-        contractions_features=_list([]),
+        contractions_weighting=_graphs(len(weights)),
+        contractions_features=_graphs(len(weights)),
         weights=ModuleRecord(
             "torch.nn.modules.container.ParameterList",
-            {},
+            {"_size": len(weights)},
             {str(index): _array(weight) for index, weight in enumerate(weights)},
             {},
         ),
@@ -785,9 +831,12 @@ def random_record(settings, numbers=None):
         "use_agnostic_product": settings.one_product,
         "use_so3": False,
         "use_last_readout_only": False,
-        "use_edge_irreps_first": settings.edge_first,
-        "keep_last_layer_irreps": False,
     }
+    if not settings.old_gate:
+        attributes |= {
+            "use_edge_irreps_first": settings.edge_first,
+            "keep_last_layer_irreps": False,
+        }
     children = {
         "node_embedding": _module(
             "mace.modules.blocks.LinearNodeEmbeddingBlock",
@@ -808,6 +857,7 @@ def random_record(settings, numbers=None):
             "_ls_list": tuple(range(settings.l_max + 1)),
             "_lmax": settings.l_max,
             "_is_range_lmax": True,
+            "_prof_str": f"spherical_harmonics({list(range(settings.l_max + 1))})",
         },
     )
     references = settings.references
