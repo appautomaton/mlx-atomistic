@@ -13,11 +13,13 @@ import pytest
 from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic._sparse_contraction import ChannelProduct, PairContraction, contraction_route
 from mlx_atomistic.core import _stricter_limit
-from mlx_atomistic.mace import MACEModel
+from mlx_atomistic.mace import MACEModel, _neighbor_sum
 from mlx_atomistic.mlip_graph import build_candidate_graph, pair_table, stack_pairs
 from tests.helpers import mace_training_gate_limits as limits
 from tests.helpers.mace_cases import (
     PUBLISHED_VARIANT,
+    TENSORS,
+    VECTORS,
     count_kernels,
     crystal,
     exact_and_single,
@@ -78,6 +80,8 @@ def planned_operations(dtype):
     contraction = PairContraction(
         [(0, 0, 0, 0, 1.0), (1, 0, 1, 1, 0.7), (1, 0, 2, 1, -0.4)], (2, 1, 3, 2), (0, 1, 1)
     )
+    # Two paths for each degree of the density couple scalars and vectors with harmonics.
+    coupled = _neighbor_sum(1, 1)
     points = np.array([[0.0, 0, 0], [1.0, 0, 0], [0, 1.1, 0], [0.9, 1.0, 0]])
     table = pair_table(build_candidate_graph(points, cutoff=1.6, skin=0.0))
     pairs = stack_pairs([table], atoms=4, pairs=6, width=3, dtype=dtype)
@@ -109,6 +113,14 @@ def planned_operations(dtype):
                 mx.stack([p * x, x + p], axis=1), (p * x)[:4, None], mx.sin(x * p)[:, :3], pairs
             )
         ),
+        "pair contraction with vectors": lambda p, x: total(
+            coupled(
+                mx.stack([p * x, x + p, p, mx.sin(x)], axis=1),
+                mx.stack([p * x, x, p - x, x * x], axis=1)[:4],
+                mx.sin(x * p),
+                pairs,
+            )
+        ),
     }
 
 
@@ -122,7 +134,11 @@ def test_stage_0_second_derivative_of_each_operation(name):
     check(name, error, limits.G3_SECOND_DERIVATIVE_RELATIVE)
 
 
-@pytest.mark.parametrize("changes", [{}, PUBLISHED_VARIANT], ids=["defaults", "published variant"])
+@pytest.mark.parametrize(
+    "changes",
+    [{}, PUBLISHED_VARIANT, {**VECTORS, "layers": 3}, TENSORS],
+    ids=["defaults", "published variant", "vectors", "tensors"],
+)
 def test_gate_3_second_derivatives_of_the_model(changes):
     model = MACEModel(small_config(**changes), seed=5, dtype=mx.float64)
     species, pairs, vectors = pair_inputs(model, *crystal())
@@ -213,13 +229,14 @@ def test_gate_4_parameter_gradients(metal, name, case, route):
 
 
 @pytest.mark.gpu
-def test_gate_4_route_of_the_gradient(metal, monkeypatch):
+@pytest.mark.parametrize("changes", [{}, VECTORS, TENSORS], ids=["scalars", "vectors", "tensors"])
+def test_gate_4_route_of_the_gradient(metal, monkeypatch, changes):
     """The gradient of a loss on forces uses only the kernels and repeats to the last bit."""
     calls = count_kernels(monkeypatch)
     structure = supercell()
 
     def run():
-        return loss_gradient(MACEModel(small_config(), seed=1), structure)
+        return loss_gradient(MACEModel(small_config(**changes), seed=1), structure)
 
     with contraction_route("plain"):
         plain = run()

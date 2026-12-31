@@ -23,6 +23,14 @@ G4_FORCE = 5e-5  # eV/Angstrom, any component
 # A published standard MACE and its conversion to our parameters, energies and forces in FP64.
 CONVERSION_RELATIVE = 1e-10
 
+# Messages of higher degree, set before the first run of their tests.
+# Root mean square of a message for one output degree at the start, against the published recipe,
+# as a factor in both directions.
+START_SIZE_FACTOR = 2.0
+# Relative change of the energy of a chain of four atoms with its torsion angle. Scalar messages
+# cannot see that angle, so their value is the limit of gate 1. Others must see it.
+TORSION_SEEN_RELATIVE = 1e-4
+
 
 def check(label, value, limit):
     """Print a measured value, which ``pytest -s`` shows, and compare it with its limit."""

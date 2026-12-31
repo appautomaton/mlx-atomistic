@@ -138,6 +138,10 @@ def metal_configs():
         "full": small_config(**full),
         "full, published variant": small_config(**full, **PUBLISHED_VARIANT),
         "one layer, odd width": small_config(layers=1, correlation=2, l_max=2, channels=7),
+        "vectors": small_config(**VECTORS, layers=3),
+        "tensors, odd width": small_config(**TENSORS, channels=5),
+        "full, vectors": small_config(**full, message_degree=1),
+        "full, tensors": small_config(**full, message_degree=2),
     }
 
 

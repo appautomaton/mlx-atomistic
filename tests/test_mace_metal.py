@@ -17,6 +17,8 @@ from mlx_atomistic.core import _stricter_limit
 from mlx_atomistic.mace import MACEModel
 from tests.helpers import mace_gate_limits as limits
 from tests.helpers.mace_cases import (
+    TENSORS,
+    VECTORS,
     count_kernels,
     crystal,
     evaluate,
@@ -56,14 +58,15 @@ def test_gate_4_energy_and_forces(name, case, route):
     limits.check(f"{route}, force", np.abs(turned - forces).max(), limits.G4_FORCE)
 
 
-def test_gate_4_executed_route(monkeypatch):
+@pytest.mark.parametrize("changes", [{}, VECTORS, TENSORS], ids=["scalars", "vectors", "tensors"])
+def test_gate_4_executed_route(monkeypatch, changes):
     """Count the kernels that MLX receives, and compare two runs of the kernel route."""
     calls = count_kernels(monkeypatch)
     structure = supercell()
 
     def run():
         # A new model builds new kernels, which the count needs.
-        return evaluate(MACEModel(small_config(), seed=1), *structure)
+        return evaluate(MACEModel(small_config(**changes), seed=1), *structure)
 
     with contraction_route("plain"):
         plain = run()
