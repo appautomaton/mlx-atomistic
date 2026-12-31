@@ -85,6 +85,20 @@ def _densities(result: UHFResult) -> dict:
     return {"initial_density": (result.density_matrix_alpha, result.density_matrix_beta)}
 
 
+def _slightly_rotated_saddle() -> tuple[UHFResult, tuple[np.ndarray, np.ndarray]]:
+    """Return the nitrogen saddle point and its occupied orbitals after a tiny rotation.
+
+    The gradient stays below 1e-8, but the density moves by more than 1e-12. Rounding, which
+    differs between machines, therefore does not decide how many iterations confirm the state.
+    """
+
+    saddle = _solve("nitrogen", "sto-3g", "off", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-9)
+    alpha = saddle.mo_coefficients_alpha[:, : saddle.n_alpha].copy()
+    beta = saddle.mo_coefficients_beta[:, : saddle.n_beta].copy()
+    beta[:, -1] += 1e-10 * saddle.mo_coefficients_beta[:, saddle.n_beta]
+    return saddle, (alpha, beta)
+
+
 def _energy(ri: RIIntegrals, coefficients: tuple, n_occ: tuple[int, int]) -> float:
     """Return the UHF energy of occupied orbitals with plain contractions."""
 
@@ -291,8 +305,10 @@ def test_stationary_density_from_the_caller_is_checked_and_kept() -> None:
     assert kept.total_energy == pytest.approx(saddle.total_energy, abs=1e-11)
 
     # Tighter limits need more iterations to confirm the same state.
+    _, occupied = _slightly_rotated_saddle()
+    start = {"initial_density": tuple(c @ c.T for c in occupied)}
     with pytest.warns(RuntimeWarning, match="saddle point") as record:
-        kept = _solve("nitrogen", "sto-3g", "follow", _densities(saddle), density_tol=1e-12)
+        kept = _solve("nitrogen", "sto-3g", "follow", start, density_tol=1e-12)
     assert len(record) == 1
     assert kept.iterations > 1 and (kept.stability, kept.stability_moves) == ("unstable", 0)
     assert kept.total_energy == pytest.approx(saddle.total_energy, abs=1e-11)
@@ -302,7 +318,7 @@ def test_stationary_density_from_the_caller_is_checked_and_kept() -> None:
 def test_stationary_guess_is_left(density_tol: float) -> None:
     """Verify that a guess is no choice of a state, even if it is stationary at once."""
 
-    saddle = _solve("nitrogen", "sto-3g", "off", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-9)
+    saddle, occupied = _slightly_rotated_saddle()
     system, ri = _molecule("nitrogen"), _integrals("nitrogen", "sto-3g")
     basis = load_basis(system, "sto-3g")
     guess = project_scf_guess(
@@ -313,6 +329,7 @@ def test_stationary_guess_is_left(density_tol: float) -> None:
         target_basis=basis,
         target_integrals=ri,
     )
+    guess = replace(guess, occupied_coefficients=occupied)
     start, limits = {"initial_guess": guess}, {"density_tol": density_tol}
     first = _solve("nitrogen", "sto-3g", "off", start, **limits)
     assert (first.iterations == 1) == (density_tol == 1e-8)
