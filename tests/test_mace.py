@@ -590,10 +590,15 @@ def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
 
 @pytest.mark.parametrize(
     ("changes", "expected"),
-    [({}, -0.8599378717516348), (PUBLISHED_VARIANT, -1.201485224113718)],
-    ids=["defaults", "published variant"],
+    [
+        ({}, -0.8599378717516348),
+        (PUBLISHED_VARIANT, -1.201485224113718),
+        ({**VECTORS, "layers": 3}, -1.1436838754937824),
+        ({**TENSORS, "layers": 3}, -0.7372009377769251),
+    ],
+    ids=["defaults", "published variant", "vectors", "tensors"],
 )
-def test_convention_v1_is_frozen(changes, expected):
+def test_conventions_are_frozen(changes, expected):
     """A saved model must keep its energy. If this fails, raise the convention version."""
     config = small_config(**changes)
     shapes = mace.parameter_shapes(config)
@@ -616,9 +621,10 @@ print(json.dumps([energy.item(), forces.tolist(), sorted(sys.modules)]))
 """
 
 
-def test_inference_loads_no_training_code(tmp_path):
+@pytest.mark.parametrize("changes", [{}, VECTORS], ids=["scalars", "vectors"])
+def test_inference_loads_no_training_code(tmp_path, changes):
     """A new process loads and evaluates a saved model without the trainer and the frames."""
-    model = MACEModel(small_config(), seed=2)
+    model = MACEModel(small_config(**changes), seed=2)
     model.save(tmp_path / "model")
     numbers, positions, cell = crystal()
     structure = {"numbers": numbers, "positions": positions, "cell": cell}
@@ -706,9 +712,10 @@ def test_ase_calculator(model):
     np.testing.assert_allclose(atoms.get_stress(), expected, atol=1e-10)
 
 
-def test_molecular_dynamics_runs_at_constant_energy():
+@pytest.mark.parametrize("changes", [{}, VECTORS, TENSORS], ids=["scalars", "vectors", "tensors"])
+def test_molecular_dynamics_runs_at_constant_energy(changes):
     numbers, positions, cell = crystal()
-    term = MACEForceTerm(MACEModel(small_config(), seed=3), numbers)
+    term = MACEForceTerm(MACEModel(small_config(**changes), seed=3), numbers)
     result = simulate_nve(
         mx.array(positions, dtype=mx.float32),
         mx.zeros((4, 3)),
