@@ -150,7 +150,7 @@ A session checkpoint identifies the complete model of these built-in terms.
 
 | Term | Inputs that must match |
 | --- | --- |
-| PET, AceFF, `MLIPForceTerm` with `BehlerParrinelloMLP`, and the ML/MM terms | Parameters, elements, active atoms, periodic axes and model settings |
+| PET, MACE, AceFF, `MLIPForceTerm` with `BehlerParrinelloMLP`, and the ML/MM terms | Parameters, elements, active atoms, periodic axes and model settings |
 | `PeriodicDFTForceTerm` | Pseudopotential content, symbols, grid, cutoff, k-points, functional, SCF settings, default cell and length unit |
 
 Session checkpoints of these terms from earlier versions stop at resume. They

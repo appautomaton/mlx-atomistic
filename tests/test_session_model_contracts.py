@@ -29,6 +29,7 @@ from mlx_atomistic.dft.pseudopotentials import NonlocalProjectorData, RadialGrid
 from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 from mlx_atomistic.dft.xc import LDACorrelationPZ81, LDAExchangeCorrelation
 from mlx_atomistic.forcefields import HarmonicBondPotential
+from mlx_atomistic.mace import MACEConfig, MACEForceTerm, MACEModel
 from mlx_atomistic.mlip import MLIPForceTerm
 from mlx_atomistic.mlip_train import BehlerParrinelloConfig, BehlerParrinelloMLP
 from mlx_atomistic.mlmm import (
@@ -71,6 +72,11 @@ def pet(numbers=WATER, *, seed=0, energy_scale=1.7, **options):
     config = replace(weights.config, neighbor_range=(8, 12))
     weights = replace(weights, config=config, energy_scale=energy_scale)
     return PETForceTerm(weights, numbers, **options)
+
+
+def mace(numbers=WATER, *, seed=0, scale=1.0, dtype=mx.float32, **options):
+    config = MACEConfig((1, 8), 3.0, channels=4, layers=1, radial_widths=(4,), scale=scale)
+    return MACEForceTerm(MACEModel(config, seed=seed, dtype=dtype), numbers, **options)
 
 
 def aceff(numbers=WATER, *, seed=13, fixture=make_synthetic_tensornet2_fixture, **options):
@@ -190,6 +196,10 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
     "solute bonds": (solute, lambda: solute(bonds=((3, 0), (0, 1)))),
     "RESP solute charges": (resp_solute, lambda: resp_solute((0.5, 0.3, 0.5, -0.8, -0.5))),
     "RESP environment": (resp_solute, lambda: resp_solute((0.4, 0.4, 0.6, -0.8, -0.6))),
+    "MACE parameters": (mace, lambda: mace(seed=1)),
+    "MACE settings": (mace, lambda: mace(scale=1.1)),
+    "MACE precision": (mace, lambda: mace(dtype=mx.float64)),
+    "MACE boundary": (mace, lambda: mace(pbc=(True, True, False))),
     "capped PET solver": (
         lambda: capped(pet(CLUSTER)),
         lambda: capped(pet(CLUSTER, solver="upstream")),
@@ -396,6 +406,7 @@ def test_identities_of_other_terms_are_unchanged(monkeypatch):
 
 MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
     "PET in nm": (pet, NANOMETER, "positions in angstrom"),
+    "MACE in nm": (mace, NANOMETER, "positions in angstrom"),
     "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
     "AceFF in kcal/mol": (
         lambda: aceff(energy_scale=23.06055),

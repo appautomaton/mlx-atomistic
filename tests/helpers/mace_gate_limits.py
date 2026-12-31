@@ -1,0 +1,30 @@
+"""Frozen limits of the MACE verification gates.
+
+These values were set before the first run of any MACE code. Do not change one after its gate has
+run. A missed limit is reported as a miss.
+"""
+
+# Gate 1, FP64 on the CPU. Changes of the description must not change the result.
+G1_SYMMETRY_RELATIVE = 1e-10  # rotation, inversion, translation, permutation
+G1_FORCE_DIFFERENCE = 1e-7  # eV/Angstrom, against central differences
+G1_CUTOFF_OFFSET = 1e-6  # Angstrom on both sides of the cutoff
+G1_CUTOFF_JUMP = 1e-10  # energy in eV, force in eV/Angstrom, force slope in eV/Angstrom^2
+G1_ADDITIVITY_PER_ATOM = 1e-10  # eV/atom, supercells and distant molecules
+# Independent invariant products of one to three densities up to degree 3, from characters.
+G1_PRODUCT_COUNTS = {1: 1, 2: 4, 3: 8}
+
+# Gate 2, every operator in FP64 against a separate NumPy version with plain loops.
+G2_OPERATOR_RELATIVE = 1e-12
+
+# Gate 4, FP32 on Metal against FP64 on the CPU, and the kernel route against the plain route.
+G4_ENERGY_PER_ATOM = 1e-5  # eV/atom
+G4_FORCE = 5e-5  # eV/Angstrom, any component
+
+# A published standard MACE and its conversion to our parameters, energies and forces in FP64.
+CONVERSION_RELATIVE = 1e-10
+
+
+def check(label, value, limit):
+    """Print a measured value, which ``pytest -s`` shows, and compare it with its limit."""
+    print(f"\n  {label}: {float(value):.1e} (limit {limit:.0e})", end="")
+    assert value <= limit, label
