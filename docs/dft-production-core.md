@@ -103,6 +103,25 @@ direct-operator residual validation at the final tolerance, and SCF convergence
 requires that directly validated result. Fixed-tolerance and standalone
 eigensolves always retain direct validation.
 
+### Final band energies on Metal
+
+Davidson and frozen-orbital energies use the real part of
+⟨ψ|Hψ⟩ divided by ⟨ψ|ψ⟩ for each band. On Metal, a compensated reduction
+keeps both complex64 arrays on the device. It returns eight float32 values
+per band, including the low words of the two sums and four accuracy checks.
+The host combines the words and divides in float64. Davidson evaluates the
+summaries for all ready k-points together. The small projected eigensolve
+still uses CPU complex128.
+
+If cancellation, discarded terms or the floating-point range make a band
+unsafe, the solver reads that band's coefficients and Hamiltonian action
+and recomputes the quotient in complex128. This is also the CPU path.
+With detailed events enabled, a `RuntimeObserver` reports the number of
+bands and `cpu_fallback_bands` in each `rayleigh_reduction` event on Metal.
+`cpu_bridge_elements` includes the summaries and any rows read for fallback.
+It counts converted array elements. Physical memory traffic depends on the
+device and allocation layout.
+
 ## Spin, Occupations, k-Points, And Bands
 
 Periodic SCF requires reduced coordinates. For a single Γ point, use

@@ -19,13 +19,16 @@ from mlx_atomistic.dft import (
     PseudopotentialData,
     PseudopotentialFormat,
     RealSpaceGrid,
+    RuntimeObserver,
     periodic_scf_forces,
     run_periodic_scf,
 )
 from mlx_atomistic.dft._compact import _CompactBatch
 from mlx_atomistic.dft._periodic_davidson import _initial_trial
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
+from mlx_atomistic.dft._periodic_frozen_energy import _evaluate_periodic_frozen_energy
 from mlx_atomistic.dft._periodic_occupations import _resolve_periodic_occupations
+from tests.helpers.metal import metal_device
 
 
 def _hydrogen_gth() -> PseudopotentialData:
@@ -134,7 +137,7 @@ def test_band_resolved_density_uses_each_resolved_occupation():
     assert float(mx.sum(observed) * grid.dv) == pytest.approx(1.0, abs=2e-6)
 
 
-def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
+def _smeared_hydrogen():
     system = PeriodicDFTSystem(
         (6.0, 6.0, 6.0),
         (6, 6, 6),
@@ -160,6 +163,11 @@ def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
             max_subspace_size=12,
         ),
     )
+    return system, mesh, config
+
+
+def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
+    system, mesh, config = _smeared_hydrogen()
     result = run_periodic_scf(
         system,
         cutoff_hartree=2.5,
@@ -188,6 +196,38 @@ def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
     assert 0.0 < occupations[1] < occupations[0] < 2.0
     force = periodic_scf_forces(system, result)
     assert np.all(np.isfinite(np.asarray(force.forces)))
+
+
+@pytest.mark.gpu
+def test_smeared_rayleigh_scf_and_frozen_energy_match_cpu(monkeypatch):
+    def solve():
+        system, mesh, config = _smeared_hydrogen()
+        settings = dict(cutoff_hartree=2.5, kpoint_mesh=mesh, config=config)
+        observer = RuntimeObserver()
+        result = run_periodic_scf(system, n_bands=2, observer=observer, **settings)
+        assert result.converged
+        frozen_observer = RuntimeObserver()
+        frozen = _evaluate_periodic_frozen_energy(
+            system, result, xc_functional=None, observer=frozen_observer, **settings,
+        )
+        values = (
+            result.total_energy, result.internal_energy, result.chemical_potential,
+            result.electronic_entropy, *result.kpoints[0].occupations, frozen.total_energy,
+        )
+        return result, values, observer.snapshot(), frozen_observer.snapshot()
+
+    reference, expected, _, cpu_frozen = solve()
+    assert cpu_frozen["work_counters"]["cpu_bridge_calls"] == 2
+    with metal_device(monkeypatch):
+        result, actual, scf, frozen = solve()
+        assert result.iterations == reference.iterations
+        assert sum(result.kpoints[0].occupations) == pytest.approx(1, abs=1e-10)
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=0)
+        for snapshot in (scf, frozen):
+            reductions = [e for e in snapshot["events"] if e["event"] == "rayleigh_reduction"]
+            assert reductions and all(e["cpu_fallback_bands"] == 0 for e in reductions)
+        assert frozen["work_counters"]["cpu_bridge_calls"] == 1
+        assert frozen["work_counters"]["cpu_bridge_elements"] == 16
 
 
 def test_fcc_aluminum_smoke_exercises_weighted_metallic_occupations():
