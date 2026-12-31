@@ -345,11 +345,14 @@ def test_atoms_that_look_stationary_are_no_chosen_state():
     """With one function per atom the density of equal atoms commutes with its Fock matrix."""
     case = _Case(_molecule("hydrogen ring"), "sto-3g")
     for kind in _SOLVERS:
+        # UHF reaches the closed-shell state of the ring, which is a saddle point from any start.
+        config = {"stability": "off"} if kind == "uhf" else None
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            ours = case.solve(kind, initial_guess=case.guess)
+            ours = case.solve(kind, config=config, initial_guess=case.guess)
+            default = case.solve(kind, config=config)
         assert ours.converged
-        assert ours.total_energy == pytest.approx(case.solve(kind).total_energy, abs=1e-10)
+        assert ours.total_energy == pytest.approx(default.total_energy, abs=1e-10)
     # The same density as an explicit start is a state that the caller asked to keep.
     with pytest.warns(RuntimeWarning, match="did not keep the stationary state"):
         case.solve("rks", initial_density=_dense_start(case, "rks"))

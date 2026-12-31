@@ -96,7 +96,7 @@ def test_scf_and_response_pay_once_per_solve(h2, requests):
     result = run_rhf(ri, config=RHFConfig(backend="cpu", diis_space=3))
     assert result.converged
     panels = 2 * 8 * ri.n_aux * ri.n_ao * result.n_occ
-    scratch = 8 * 2**2 * (3 + 4 + 2 * 3) + panels
+    scratch = 8 * 2**2 * (6 + 11 + 2 * 3) + panels
     assert requests == [(ri.b_tensor.nbytes + scratch, scratch)]
     requests.clear()
     with RICPUResponseExecutor(ri.b_tensor) as op:
