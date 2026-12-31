@@ -52,6 +52,32 @@ model's current prepared generation use the dense calculation. For fixed
 candidate compilation, build the graph once before tracing and compile again
 when the candidate array changes.
 
+## Ensemble energy and forces
+
+`source` Use `MLIPEnsemble.energy_forces` for the float32 mean energy and
+forces. MD steps that request only forces skip the energy reduction. Use
+`predict` to inspect individual members, the NumPy float64 energy mean and
+uncertainty estimates. Preparing new candidate indices still reads integer
+topology on the host. Subsequent steps reuse the table.
+
+`source` Read `ensemble.energy_mean_route` on the current MLX device to see
+how MD reduces member energies.
+
+| Route | When it runs | Reduction |
+| --- | --- | --- |
+| `cpu_fp64` | CPU | MLX adds each reference in float64, averages and returns float32. Dense MD can compile. |
+| `metal_compensated` | Metal, up to 4,096 members with identical reference totals of magnitude at most 2²⁴ in the model's energy units | MLX averages the interactions with compensated FP32 addition and adds the shared offset in two parts. |
+| `cpu_fp64_fallback` | Other Metal cases | The MLX CPU stream reduces the small energy array in float64. Model evaluation and forces stay on Metal. |
+
+`source` Both Metal routes use eager execution. Neither requests the member
+energy array in Python. The CPU fallback introduces a stream dependency.
+Reduction order and model compilation can change rounding, especially near
+cancellation. The compensated sum can retain a small contribution lost by
+an ordered float64 sum. It does not guarantee exact summation across arbitrary
+exponent ranges. Metal can flush subnormal FP32 values to zero.
+See the [ensemble checks](../tests/test_bp_ensemble.py) for cancellation,
+overflow and nonfinite inputs.
+
 ## Training and inspection
 
 `source` For angular models with more than 64 atoms, descriptor fitting,

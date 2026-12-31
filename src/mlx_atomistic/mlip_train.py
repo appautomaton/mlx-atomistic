@@ -23,7 +23,7 @@ import mlx.optimizers as optim
 import mlx.utils as mutils
 import numpy as np
 
-from mlx_atomistic import _admission, _bp_local
+from mlx_atomistic import _admission, _bp_ensemble, _bp_local
 from mlx_atomistic._metal_precision import linear_fp32
 from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm, MLIPGraph
@@ -783,13 +783,13 @@ def _graph_to_batch_geometry(graph: MLIPGraph) -> tuple[mx.array, mx.array, mx.a
 
 
 def _positions_to_batch_geometry(
-    positions: mx.array, cutoff: float, cells: mx.array | None = None
+    positions: mx.array, cutoff: float, cells: mx.array | Cell | None = None
 ) -> tuple[mx.array, mx.array]:
     batch_size, n_atoms, _ = positions.shape
     if cells is None:
         vec = positions[:, None, :, :] - positions[:, :, None, :]
     else:
-        if cells.ndim != 3 or cells.shape != (batch_size, 3, 3):
+        if not isinstance(cells, Cell) and cells.shape != (batch_size, 3, 3):
             raise ValueError(f"cells must have shape ({batch_size}, 3, 3), got {cells.shape}")
         if n_atoms <= 1:
             vec = mx.zeros((batch_size, n_atoms, n_atoms, 3), dtype=positions.dtype)
@@ -800,7 +800,8 @@ def _positions_to_batch_geometry(
             dst = as_mx_array(dst_np.astype(np.int32), dtype=mx.int32)
             frames: list[mx.array] = []
             for idx in range(batch_size):
-                wrapped = Cell(cells[idx]).minimum_image(positions[idx, dst] - positions[idx, src])
+                cell = cells if isinstance(cells, Cell) else Cell(cells[idx])
+                wrapped = cell.minimum_image(positions[idx, dst] - positions[idx, src])
                 mat = mx.zeros((n_atoms, n_atoms, 3), dtype=positions.dtype)
                 frames.append(mat.at[src, dst].add(wrapped).at[dst, src].add(-wrapped))
             vec = mx.stack(frames, axis=0)
@@ -1111,7 +1112,7 @@ class BehlerParrinelloMLP(nn.Module):
         self,
         positions: mx.array,
         atomic_numbers: mx.array,
-        cells: mx.array | None,
+        cells: mx.array | Cell | None,
         rows: _BatchRows | None,
         *,
         cutoff: float | None = None,
@@ -1763,13 +1764,12 @@ class EnsemblePrediction:
 class MLIPEnsemble:
     """Committee of ``BehlerParrinelloMLP`` models for uncertainty estimation.
 
-    MD uses eager evaluation because the energy mean combines member interactions
-    and reference energies on the host in float64. Only ``predict`` computes spreads.
+    MD reduces interaction energies in MLX. Only ``predict`` materializes the
+    member energies on the host and computes spreads.
     """
 
     # Dense evaluation is allowed. Supplied candidates must be current and complete.
     uses_neighbor_list: bool | None = None
-    supports_compile = False
     supports_virial = False
     supports_npt = False
 
@@ -1804,6 +1804,10 @@ class MLIPEnsemble:
             [float(np.sum(m._ref_table_f64[z_np], dtype=np.float64)) for m in members],
             dtype=np.float64,
         )
+        with mx.stream(mx.cpu):
+            self._cpu_references = mx.array(self._member_ref_f64, dtype=mx.float64)
+        self._shared_reference = _bp_ensemble.SharedReference.prepare(self._member_ref_f64)
+        self._graph_term: MLIPForceTerm | None = None
 
     def __len__(self) -> int:
         """Return ensemble member count."""
@@ -1813,6 +1817,18 @@ class MLIPEnsemble:
     def required_neighbor_cutoff(self) -> float:
         """Return the physical radius any supplied MD neighbor list must cover."""
         return self.cutoff
+
+    @property
+    def energy_mean_route(self) -> Literal["cpu_fp64", "metal_compensated", "cpu_fp64_fallback"]:
+        """Return the MD energy reduction selected for the current MLX device."""
+        if mx.default_device() == mx.cpu:
+            return "cpu_fp64"
+        return "metal_compensated" if self._shared_reference is not None else "cpu_fp64_fallback"
+
+    @property
+    def supports_compile(self) -> bool:
+        """Allow CPU tracing and keep Metal compensation or cross-stream fallback eager."""
+        return self.energy_mean_route == "cpu_fp64"
 
     @property
     def models(self) -> tuple[BehlerParrinelloMLP, ...]:
@@ -1826,7 +1842,8 @@ class MLIPEnsemble:
         cell: Cell | None = None,
         pairs: object | None = None,
         include_atomic_energies: bool = False,
-    ) -> tuple[mx.array, mx.array, mx.array | None]:
+        forces_only: bool = False,
+    ) -> tuple[mx.array | None, mx.array, mx.array | None]:
         """Return interaction energies, forces and optional atomic totals on MLX."""
         pos = as_mx_array(positions)
         n_atoms = self._atomic_numbers_np.size
@@ -1844,28 +1861,19 @@ class MLIPEnsemble:
             raise ValueError(f"positions must have 2 or 3 dimensions, got {pos.shape}")
 
         batch_size = pos_batch.shape[0]
-        use_pairs = single and pairs is not None
-        graph_term = (
-            MLIPForceTerm(
-                self._models[0],
-                self._atomic_numbers_np,
-                cutoff=self.cutoff,
-                periodic=(cell is not None),
-            )
-            if use_pairs
-            else None
-        )
+        graph_term = None
         layout = None
-        if graph_term is not None:
+        if pairs is not None:
+            periodic = cell is not None
+            if self._graph_term is None or self._graph_term.periodic != periodic:
+                self._graph_term = MLIPForceTerm(
+                    self._models[0], self._atomic_numbers_np, cutoff=self.cutoff, periodic=periodic
+                )
+            graph_term = self._graph_term
             graph_term._prepared_edge_index(pairs)
             prepared = self._models[0]._prepared_edges
             assert prepared is not None
             layout = prepared[2]
-        cells_mx = (
-            None
-            if cell is None or use_pairs
-            else mx.broadcast_to(cell.matrix[None, :, :], (batch_size, 3, 3))
-        )
         z_batch = mx.broadcast_to(self._atomic_numbers[None, :], (batch_size, n_atoms))
 
         member_e_int: list[mx.array] = []
@@ -1880,7 +1888,7 @@ class MLIPEnsemble:
                     atomic_int, atomic_ref, _, _ = net._forward_graph_with_rows(graph, layout)
                 else:
                     atomic_int, atomic_ref, _, _ = net._forward_batch(
-                        p, z_batch, cells_mx, None, cutoff=self.cutoff
+                        p, z_batch, cell, None, cutoff=self.cutoff
                     )
                 frame_e_int = mx.sum(atomic_int, axis=1)
                 totals = atomic_int + atomic_ref if include_atomic_energies else None
@@ -1888,13 +1896,15 @@ class MLIPEnsemble:
 
             (_, (frame_e_int, atomic_tot)), grad_p = mx.value_and_grad(_eval_member)(pos_batch)
             forces_b = -grad_p
-            member_e_int.append(frame_e_int[0] if single else frame_e_int)
+            if not forces_only:
+                member_e_int.append(frame_e_int[0] if single else frame_e_int)
             member_f.append(forces_b[0] if single else forces_b)
             if atomic_tot is not None:
                 member_ae.append(atomic_tot[0] if single else atomic_tot)
 
         ae_stack = mx.stack(member_ae, axis=0) if member_ae else None
-        return mx.stack(member_e_int, axis=0), mx.stack(member_f, axis=0), ae_stack
+        e_stack = mx.stack(member_e_int, axis=0) if member_e_int else None
+        return e_stack, mx.stack(member_f, axis=0), ae_stack
 
     def _energy_components(self, e_int_stack: mx.array) -> tuple[np.ndarray, np.ndarray]:
         """Keep interactions and references separate until both are in float64."""
@@ -1913,7 +1923,7 @@ class MLIPEnsemble:
         e_int_stack, f_stack, ae_stack = self._member_outputs(
             positions, cell=cell, pairs=pairs, include_atomic_energies=True
         )
-        assert ae_stack is not None
+        assert e_int_stack is not None and ae_stack is not None
         e_int_f64, ref_f64 = self._energy_components(e_int_stack)
         ref_delta_f64 = ref_f64 - np.mean(ref_f64, axis=0, keepdims=True)
         member_energies_f64 = e_int_f64 + ref_f64
@@ -1942,15 +1952,19 @@ class MLIPEnsemble:
     ) -> tuple[mx.array, mx.array]:
         """Return ensemble mean energy and forces for ``ForceTerm`` compatibility."""
         e_int_stack, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
-        e_int_f64, ref_f64 = self._energy_components(e_int_stack)
-        mean_energy = np.mean(e_int_f64 + ref_f64, axis=0)
-        return as_mx_array(mean_energy, dtype=mx.float32), mx.mean(f_stack, axis=0)
+        assert e_int_stack is not None
+        if self.energy_mean_route == "metal_compensated":
+            assert self._shared_reference is not None
+            mean_energy = self._shared_reference.mean(e_int_stack)
+        else:
+            mean_energy = _bp_ensemble.cpu_mean(e_int_stack, self._cpu_references)
+        return mean_energy, mx.mean(f_stack, axis=0)
 
     def _runtime_forces(
         self, positions: mx.array, *, cell: Cell | None = None, pairs: object | None = None
     ) -> mx.array:
         """Return mean forces without reading member energies back to the host."""
-        _, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
+        _, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs, forces_only=True)
         return mx.mean(f_stack, axis=0)
 
 

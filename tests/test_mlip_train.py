@@ -648,7 +648,7 @@ def test_mlip_ensemble_large_baseline_precision_pairs_and_batched():
     np.testing.assert_array_equal(np.asarray(sp.atom_force_spread), np.zeros((7,)))
 
 
-def test_mlip_ensemble_nve_declines_compilation_and_skips_uncertainty():
+def test_mlip_ensemble_nve_compiles_on_cpu_and_skips_host_reporting():
     z, pos = _zundel_geometry()
     # Opposing references lose the interaction signal if combined in float32.
     models = [
@@ -678,14 +678,15 @@ def test_mlip_ensemble_nve_declines_compilation_and_skips_uncertainty():
                 dt=0.002, steps=2, diagnostic_interval=2, compile_force_evaluator=True
             ),
         )
-    assert ens.supports_compile is False
-    assert read_energies.call_count == 2  # Only the initial and final diagnostics.
+    assert ens.supports_compile and ens.energy_mean_route == "cpu_fp64"
+    assert read_energies.call_count == 0
     expected_energy = expected.energy_mean.astype(np.float32)
-    np.testing.assert_array_equal(result.potential_energy[0], expected_energy)
-    np.testing.assert_array_equal(result.potential_energy, eager.potential_energy[::2])
-    np.testing.assert_array_equal(result.sampled_positions, eager.sampled_positions)
-    np.testing.assert_array_equal(result.sampled_velocities, eager.sampled_velocities)
-    np.testing.assert_array_equal(result.final_state.forces, eager.final_state.forces)
+    np.testing.assert_array_equal(eager.potential_energy[0], expected_energy)
+    # Fused FP32 model operations can differ by a few rounding units.
+    np.testing.assert_allclose(result.potential_energy, eager.potential_energy[::2], atol=1e-6)
+    np.testing.assert_allclose(result.sampled_positions, eager.sampled_positions, atol=1e-6)
+    np.testing.assert_allclose(result.sampled_velocities, eager.sampled_velocities, atol=1e-8)
+    np.testing.assert_allclose(result.final_state.forces, eager.final_state.forces, atol=1e-6)
 
 
 def test_pbc_triclinic_antisymmetry_chunked_angular_chan_variance_and_cache_restore(monkeypatch):
