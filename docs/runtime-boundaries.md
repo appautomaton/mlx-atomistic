@@ -732,6 +732,9 @@ suite.
   checkpoints of [PET-MAD XS, S and M](./pet-mad.md). It shares the ZIP and pickle
   checks with the AceFF converter. Each checkpoint has one registry entry, and no option
   skips a check. The upstream PyTorch code is never imported or run, also not in tests.
+- `mlx_atomistic.dpa4_weights` uses the same reader for the pinned
+  [DPA-4.5-Plus](./dpa45.md) checkpoint. Its weights are licensed under CC BY-NC 4.0. The official
+  code runs only in a separate reference environment, to make the frozen test values.
 - `mlx_atomistic._bioemu2_weights` reads pinned `microsoft/bioemu2`
   `config.yaml` and `checkpoint.ckpt` archives directly into MLX arrays using
   the same Torch-free, restricted-unpickling model and writes no converted
