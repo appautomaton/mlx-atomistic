@@ -13,6 +13,7 @@ from mlx_atomistic.qc import (
     RKSConfig,
     UKSConfig,
     _dispatch,
+    _grid_metal,
     _memory,
     build_ri_integrals,
     load_basis,
@@ -234,3 +235,72 @@ def test_cam_ozaki_routes_and_small_blas_fallback(case, ozaki_gpu):
     lr = [item for item in small.gemm_info if item.reason.startswith("long-range density")]
     assert small.converged and lr
     assert all(item.route == "blas" and "below ozaki crossover" in item.reason for item in lr)
+
+
+@pytest.mark.parametrize("functional", ["pbe", "cam-b3lyp"])
+def test_fock_and_panel_storage_share_one_preflight(case, functional, monkeypatch):
+    """A later admission for one allocation cannot cover another planned allocation."""
+    n = case.basis.n_ao
+    panel = 4 * 4 * n * case.grid.n_grid
+    n_lr = len(case.lr) if functional == "cam-b3lyp" else 0
+    peak, _, _ = _memory.plan_fp32_ks_fock(
+        case.ri.n_aux, n_lr, n, slab_cap=mol_ks._KS_GPU_FP32_SLAB_CAP_BYTES,
+        resident_cap=mol_ks._KS_GPU_FP32_RESIDENT_CAP_BYTES,
+    )
+    requests = []
+
+    def deny(planned_bytes, *, additional_bytes):
+        requests.append((planned_bytes, additional_bytes))
+        raise MemoryError("joint preflight")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected allocation before joint preflight")
+
+    monkeypatch.setattr(mol_ks, "resolve_grid_backend", lambda name: name)
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(_grid_metal, "_upload_ao_panel", forbidden)
+    monkeypatch.setattr(mol_ks, "_MetalFP32KSJKBuilder", forbidden)
+    for backend in ("cpu", "mlx_fp32"):
+        for budget in (0, panel):
+            config = replace(
+                case.config, functional=functional, backend=backend, grid_backend="mlx_fp32",
+                ao_cache_budget_bytes=0, ao_device_cache_budget_bytes=budget,
+            )
+            with pytest.raises(MemoryError, match="joint preflight"):
+                case.solve(config)
+    assert len(requests) == 4
+    for row, offset in zip(requests, (0, panel, peak, peak + panel), strict=True):
+        assert row == tuple(value + offset for value in requests[0])
+
+
+@pytest.mark.gpu
+def test_cam_retained_grid_and_long_range_gemm_together(case, monkeypatch):
+    cfg = replace(
+        case.config, backend="mlx_fp32", grid_backend="mlx_fp32", ao_cache_budget_bytes=0,
+        energy_tol=1e-6, density_tol=1e-5, grad_tol=1e-5,
+    )
+    uploaded = []
+    upload = _grid_metal._upload_ao_panel
+
+    def measure(ao, *, is_gga):
+        assert is_gga and mx.default_device() == mx.gpu
+        uploaded.append(ao.nbytes // 2)
+        return upload(ao, is_gga=is_gga)
+
+    monkeypatch.setattr(_grid_metal, "_upload_ao_panel", measure)
+    with metal_device(monkeypatch):
+        baseline = case.solve(cfg)
+        assert baseline.converged and len(uploaded) > 1
+        budget = uploaded[0]
+        uploaded.clear()
+        actual = case.solve(replace(cfg, ao_device_cache_budget_bytes=budget))
+        assert actual.converged and uploaded == [budget]
+        assert actual.grid_backend_used == actual.backend_used == "mlx_fp32"
+        assert any(
+            info.route == "gpu_fp32" and info.reason.startswith("long-range")
+            for info in actual.gemm_info
+        )
+        assert actual.iterations == baseline.iterations
+        assert actual.total_energy == baseline.total_energy
+        assert actual.total_energy == pytest.approx(case.cpu.total_energy, abs=5e-5, rel=0)
+        _check_exchange(case, actual, 5e-5)

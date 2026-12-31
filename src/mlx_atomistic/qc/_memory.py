@@ -126,11 +126,13 @@ def admit_fp32_fock(
 
 def plan_fp32_ks_fock(
     n_aux: int, n_lr: int, n_ao: int, *, slab_cap: int, resident_cap: int
-) -> tuple[int, tuple[int, bool], tuple[int, bool]]:
+) -> tuple[int, tuple[int, bool], tuple[int, bool] | None]:
     """Share one resident cap across full and long-range factors used in sequence."""
     width, full, full_peak = _fp32_fock_storage(
         n_aux, n_ao, slab_cap=slab_cap, resident_cap=resident_cap
     )
+    if not n_lr:
+        return full_peak, (width, bool(full)), None
     lr_width, lr, lr_peak = _fp32_fock_storage(
         n_lr, n_ao, slab_cap=slab_cap, resident_cap=resident_cap - full
     )

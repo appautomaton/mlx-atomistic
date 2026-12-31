@@ -744,11 +744,11 @@ def _plan_ks_exchange(
 def _plan_fp32_pair(
     backend: KSBackend, integrals: RIIntegrals, b_lr: np.ndarray | None,
 ) -> tuple[int, tuple[int, bool] | None, tuple[int, bool] | None]:
-    """Charge both Metal factors with the SCF workspace before the first upload."""
-    if backend != "mlx_fp32" or b_lr is None or not b_lr.shape[0]:
+    """Charge the full and any long-range factor before the grid or Fock upload."""
+    if backend != "mlx_fp32":
         return 0, None, None
     return _memory.plan_fp32_ks_fock(
-        integrals.n_aux, b_lr.shape[0], integrals.n_ao,
+        integrals.n_aux, 0 if b_lr is None else b_lr.shape[0], integrals.n_ao,
         slab_cap=_KS_GPU_FP32_SLAB_CAP_BYTES, resident_cap=_KS_GPU_FP32_RESIDENT_CAP_BYTES,
     )
 
