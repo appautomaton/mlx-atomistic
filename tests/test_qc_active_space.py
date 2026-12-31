@@ -626,6 +626,16 @@ def test_projected_action_validates_inputs_and_handles_empty_spin_sectors():
         np.testing.assert_allclose(projected, model.apply(np.array([-0.7])), atol=1e-12)
 
 
+def test_selected_refusal_names_the_full_solve_only_when_it_fits():
+    # 7 alpha and 7 beta electrons in 10 orbitals: 14,400 determinants, 609 links each.
+    h = _model(10, 7, 7)
+    with pytest.raises(ValueError, match="run_active_space_ci"):
+        ci.run_selected_ci(h, max_determinants=3285)
+    with pytest.raises(ValueError, match="links") as refusal:
+        ci.run_selected_ci(_model(16, 8, 8), max_determinants=346)
+    assert "run_active_space_ci" not in str(refusal.value)
+
+
 def test_selected_budget_refuses_before_link_construction(monkeypatch):
     h = _model(16, 8, 8)
     forecasts = []

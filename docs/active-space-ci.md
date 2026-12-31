@@ -223,6 +223,8 @@ depend on the calculation.
   and the product of their single counts for opposite-spin doubles.
   The requested cap times this sum must be at most 2,000,000 links. At
   half filling with 16 orbitals the limit is 345 retained determinants.
+  A smaller sector can exceed this cap and still fit full CI. The error
+  then names `run_active_space_ci`, which solves that sector exactly.
   The same check applies to the list supplied to `apply_selected`.
 - The shared launcher can refuse a smaller calculation. The estimate
   includes link assembly, unique external targets, selection, eigensolver

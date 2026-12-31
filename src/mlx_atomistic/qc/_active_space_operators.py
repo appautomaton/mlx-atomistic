@@ -24,10 +24,14 @@ def _sector_size(n: int, n_alpha: int, n_beta: int) -> int:
     return comb(n, n_alpha) * comb(n, n_beta)
 
 
+def _fits_full(n: int, size: int) -> bool:
+    return size <= _MAX_DETERMINANTS and n * n * size <= _MAX_EXCITATION_VALUES
+
+
 def _check_size(n: int, n_alpha: int, n_beta: int) -> int:
     """Enforce limits specific to full-sector storage before enumeration."""
     size = _sector_size(n, n_alpha, n_beta)
-    if size > _MAX_DETERMINANTS or n * n * size > _MAX_EXCITATION_VALUES:
+    if not _fits_full(n, size):
         raise ValueError(
             f"active space exceeds the small CI limit ({size} determinants, "
             f"{n * n * size} excitation values). Use run_selected_ci with a smaller cap."

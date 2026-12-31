@@ -11,7 +11,7 @@ from scipy.sparse import csr_matrix
 
 from mlx_atomistic import _admission
 
-from ._active_space_operators import _davidson_values
+from ._active_space_operators import _davidson_values, _fits_full
 from .excited import _require_nonneg_int
 
 if TYPE_CHECKING:
@@ -35,9 +35,14 @@ def _admit_selected(h: ActiveSpaceHamiltonian, limit: int) -> None:
     n, electrons = len(h.one_body), h.n_alpha + h.n_beta
     links = limit * _degree(h)
     if links > _MAX_LINKS:
+        # A mid-sized sector can exceed the link cap and still allow the exact solve.
+        advice = (
+            "Reduce max_determinants, or solve the complete sector with run_active_space_ci."
+            if _fits_full(n, h.dimension)
+            else "Reduce max_determinants or the active space."
+        )
         raise ValueError(
-            f"selected CI requires up to {links} links, above {_MAX_LINKS}. "
-            "Reduce max_determinants or the active space."
+            f"selected CI requires up to {links} links, above {_MAX_LINKS}. {advice}"
         )
     # Allow coexisting targets/values/sources, sparse assembly, sort/inverse
     # permutations, direct-neighbor diagonals, ranking and residual work.
