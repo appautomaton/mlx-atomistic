@@ -195,6 +195,47 @@ def test_local_packing_and_descriptor_allocation_require_admission(monkeypatch):
         model(graph)
 
 
+def test_dense_angular_forecast_covers_every_center_without_allocating_the_frame():
+    config = _model().config
+    atoms = 1024
+    dense = bp._descriptor_workspace_values(config, atoms)
+    assert dense == bp._descriptor_workspace_values(config, atoms, width=atoms)
+    assert dense > bp._descriptor_workspace_values(config, atoms, width=atoms - 2)
+    assert dense >= atoms**3
+
+
+def test_one_full_degree_center_requires_dense_admission_before_angles(monkeypatch):
+    atoms = 65
+    # The center sees both groups. Each other atom sees only its own group and the center.
+    positions = np.zeros((1, atoms, 3))
+    positions[0, 1:, 0] = np.tile([-1.5, 1.5], 32)
+    positions[0, :, 1] = np.linspace(0.0, 0.5, atoms)
+    z = np.ones(atoms, dtype=np.int32)
+    data = bp.MLIPDataset(z, positions, np.zeros(1), np.zeros_like(positions), np.array(["a"]))
+    model = _model()
+    term = MLIPForceTerm(model, z, 2.0, periodic=False)
+    floor = 4 * bp._descriptor_workspace_values(model.config, atoms, width=atoms - 2)
+
+    def limited_grant(*, additional_bytes):
+        if additional_bytes >= floor:
+            raise MemoryError("dense angular workspace")
+        return additional_bytes
+
+    def unexpected_descriptors(*args, **kwargs):
+        pytest.fail("dense descriptors ran without an all-center grant")
+
+    monkeypatch.setattr(_admission, "admit", limited_grant)
+    monkeypatch.setattr(bp, "_compute_descriptors_batch", unexpected_descriptors)
+    with pytest.raises(MemoryError, match="dense angular workspace"):
+        model.fit_descriptor_standardization(data)
+    with pytest.raises(MemoryError, match="dense angular workspace"):
+        bp.evaluate_mlip(model, data)
+    with pytest.raises(MemoryError, match="dense angular workspace"):
+        bp.train_mlip(model, data, epochs=1, standardize_descriptors=False)
+    with pytest.raises(MemoryError, match="dense angular workspace"):
+        term.energy_forces(positions[0])
+
+
 def test_independent_models_admit_retained_rows_and_keep_weights_unchanged(monkeypatch):
     p, z, cell, active, pairs = _seam()
     models = [_model(), _model()]
