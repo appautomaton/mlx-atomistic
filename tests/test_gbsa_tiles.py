@@ -182,6 +182,25 @@ def test_fixed_tile_peak_does_not_retain_the_global_autodiff_tape(method):
     assert 0 < large < 2 * small
 
 
+def test_derivatives_when_mlx_cannot_share_cpu_buffers(monkeypatch):
+    """A CPU-only MLX build refuses copy=False imports and must still give forces."""
+    term, pos = _example()
+    cell = _skew()
+    _, expected = mx.value_and_grad(lambda x: _dense(term, x, cell))(pos)
+    copies = []
+
+    def copying(array, *, copy=None):
+        if copy is False:
+            raise ValueError("Cannot import a CPU array without a copy.")
+        copies.append(array.shape)
+        return mx.array(np.array(array))
+
+    monkeypatch.setattr(mx, "from_dlpack", copying)
+    _, grad = mx.value_and_grad(lambda x: term.potential_energy(x, cell))(pos)
+    assert copies
+    np.testing.assert_allclose(grad, expected, atol=1e-4, rtol=3e-5)
+
+
 @pytest.mark.gpu
 def test_metal_tiled_gbsa_matches_dense_cpu(monkeypatch):
     term, pos = _example()

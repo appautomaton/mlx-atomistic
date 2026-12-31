@@ -75,6 +75,15 @@ def _no_second_tangents(primals, tangents):
     raise NotImplementedError("Tiled GBSA supports first derivatives only")
 
 
+def _leaf(value: mx.array) -> mx.array:
+    """Return the evaluated array without its derivative graph.
+
+    DLPack shares the buffer where MLX supports it. A CPU-only build cannot
+    alias a CPU array, so leave copy unset and let MLX copy there.
+    """
+    return mx.from_dlpack(value)
+
+
 class _TileGradient:
     """Accumulate both endpoints of one displacement derivative before releasing it."""
 
@@ -97,9 +106,9 @@ class _TileGradient:
             return values
         # Under an outer mx.grad, eval alone keeps the nested derivative graph.
         # Borrow each evaluated result as a fresh MLX leaf *before* accumulating
-        # it. DLPack keeps the buffer alive and copy=False forbids staging.
+        # it.
         mx.eval(*values)
-        return tuple(mx.from_dlpack(value, copy=False) for value in values)
+        return tuple(_leaf(value) for value in values)
 
     def add(
         self, i: int, j: int, left: slice, right: slice, derivative: mx.array, *outputs: mx.array
@@ -450,8 +459,8 @@ class GBSAForcePotential:
         matrix = mx.zeros((3, 3), dtype=x.dtype) if cell is None else cell.matrix
         with _cache_guard():
             # Start a separate graph, then restore the chain rule below.
-            pos = mx.from_dlpack(x, copy=False)
-            box = None if cell is None else Cell(mx.from_dlpack(matrix, copy=False))
+            pos = _leaf(x)
+            box = None if cell is None else Cell(_leaf(matrix))
             integral = self._integrals(pos, box)
             gradient = _TileGradient(pos, self.tile_size, cell_gradient=box, separate_tapes=True)
             energy = self._energy_from_integrals(
