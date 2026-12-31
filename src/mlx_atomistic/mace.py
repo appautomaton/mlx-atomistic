@@ -6,19 +6,21 @@ Products of up to three densities describe two-, three- and four-body terms, so 
 enough. The energy of an atom is a sum of readouts of its features.
 
 `MACEConfig` holds all settings, `MACEModel` the network with its parameters, and
-`MACEForceTerm` connects a model to the MD code. Messages between atoms are scalar (``L = 0``) in
-this version.
+`MACEForceTerm` connects a model to the MD code. The features that atoms pass on between layers
+have degrees up to ``L``: scalars for ``L = 0``, also vectors for ``L = 1``, and also tensors of
+degree 2 for ``L = 2``. ``L`` is separate from ``l_max``, the largest degree of the harmonics.
 
 Two choices make the evaluation cheaper without changing the function that the network
 represents. The radial functions depend on the distance alone, so each pair of atoms is evaluated
-once. The products of densities use one symmetric basis function for each invariant.
+once. The products of densities use one symmetric basis function for each independent product.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
+from itertools import combinations_with_replacement
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,13 @@ import numpy as np
 from mlx_atomistic import _admission
 from mlx_atomistic._artifact_identity import AtomicGeneration
 from mlx_atomistic._edge_force_term import EdgeForceTerm
-from mlx_atomistic._harmonics import coupling, degree_slice, harmonic_tables
+from mlx_atomistic._harmonics import (
+    couples,
+    coupling,
+    degree_slice,
+    harmonic_tables,
+    projection,
+)
 from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic._sparse_contraction import (
     ChannelProduct,
@@ -54,6 +62,9 @@ from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 # Names the equations that give saved settings and parameters their meaning. `MACEModel` lists what
 # it fixes. A change that gives the same file another energy needs a new version.
 MACE_CONVENTION = "mlx-atomistic.mace.v1"
+# The same equations with messages of higher degree. A model with scalar messages keeps the first
+# version, so older versions of this package can read it.
+MACE_MESSAGE_CONVENTION = "mlx-atomistic.mace.v2"
 
 # Scales SiLU so that its mean square is one for a standard normal input.
 _SILU_SCALE = 1.6765324703310907
@@ -96,6 +107,10 @@ class MACEConfig:
         agnesi_radii: Covalent radius of each element, in the order of ``elements``. With them,
             the Bessel functions take the Agnesi transform of the distance. An empty tuple keeps
             the plain distance.
+        message_degree: Largest degree ``L`` of the features that atoms pass on between layers,
+            from 0 to 2 and at most ``l_max``. 0 passes scalars, 1 adds vectors, and 2 adds
+            tensors of degree 2. Features of the last layer are scalars, so a model with one
+            layer does not depend on it.
     """
 
     elements: tuple[int, ...]
@@ -114,6 +129,7 @@ class MACEConfig:
     shift: float = 0.0
     first_residual: bool = True
     agnesi_radii: tuple[float, ...] = ()
+    message_degree: int = 0
 
     def __post_init__(self) -> None:
         """Check all settings and fill in zero reference energies."""
@@ -136,11 +152,14 @@ class MACEConfig:
             # Forces need a continuous slope at zero distance only for powers above one.
             ("cutoff_power", 2, None),
             ("readout_width", 1, None),
+            ("message_degree", 0, 2),
         ):
             value = getattr(self, name)
             if type(value) is not int or value < low or (high is not None and value > high):
                 limit = f"from {low} to {high}" if high else f"of at least {low}"
                 raise ValueError(f"{name} must be an integer {limit}, got {value!r}")
+        if self.message_degree > self.l_max:
+            raise ValueError("message_degree must not exceed l_max")
         widths = tuple(self.radial_widths)
         if not widths or any(type(width) is not int or width < 1 for width in widths):
             raise ValueError("radial_widths must hold at least one positive integer")
@@ -170,9 +189,15 @@ class MACEConfig:
             object.__setattr__(self, name, value)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the settings as JSON-compatible values."""
+        """Return the settings as JSON-compatible values.
+
+        A model with scalar messages has no entry ``message_degree``. Its settings are then the
+        same as in versions of this package without that setting, which can read them.
+        """
 
         values = asdict(self)
+        if not self.message_degree:
+            del values["message_degree"]
         return {key: list(v) if isinstance(v, tuple) else v for key, v in values.items()}
 
     @classmethod
@@ -180,7 +205,7 @@ class MACEConfig:
         """Rebuild settings from `to_dict`.
 
         Args:
-            values: Mapping with exactly the names of the attributes.
+            values: Mapping with exactly the names that `to_dict` gives for these settings.
 
         Returns:
             The checked settings.
@@ -190,106 +215,284 @@ class MACEConfig:
         """
 
         names = {field.name for field in fields(cls)}
+        if isinstance(values, Mapping) and not values.get("message_degree"):
+            names.remove("message_degree")
         if not isinstance(values, Mapping) or set(values) != names:
             raise ValueError(f"settings must have exactly the names {sorted(names)}")
         return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
 
 
-class _InvariantProducts:
-    """Independent invariant products of one to three densities.
+# Products of three densities for the output degrees 1 and 2, as the degrees
+# ``(first, second, partial, third)``. The first two densities couple to a partial result, and that
+# couples with the third density. The published form also passes through partial degrees above 2 and
+# through partial results of the other parity. Its products are linear combinations of the ones
+# here, which `tests/test_mace.py` proves. Low partial degrees are cheap, and most of them are
+# products of two densities that a layer needs anyway.
+_TRIPLES = {
+    1: (
+        (0, 1, 1, 0),
+        (1, 2, 1, 0),
+        (2, 3, 1, 0),
+        (1, 1, 0, 1),
+        (1, 1, 2, 3),
+        (2, 2, 0, 1),
+        (2, 2, 2, 1),
+        (3, 3, 0, 1),
+        (3, 3, 2, 1),
+        (2, 3, 1, 2),
+        (2, 2, 2, 3),
+        (3, 3, 2, 3),
+    ),
+    2: (
+        (0, 2, 2, 0),
+        (1, 1, 2, 0),
+        (1, 3, 2, 0),
+        (2, 2, 2, 0),
+        (3, 3, 2, 0),
+        (1, 1, 0, 2),
+        (1, 1, 2, 2),
+        (2, 3, 1, 1),
+        (1, 2, 1, 3),
+        (1, 3, 2, 2),
+        (2, 2, 0, 2),
+        (3, 3, 0, 2),
+        (2, 3, 1, 3),
+        (3, 3, 2, 2),
+    ),
+}
 
-    The order is the density of degree 0, then one square norm for each degree, then one triple
-    for each set of degrees with an even sum that satisfies the triangle rule. Each coupling
-    tensor has unit Frobenius norm.
+
+def _triples(l_max: int, output: int) -> list[tuple[int, int, int, int]]:
+    """List the products of three densities for one output degree, as in ``_TRIPLES``."""
+
+    if output:
+        return [path for path in _TRIPLES[output] if max(path) <= l_max]
+    # An invariant couples the two higher degrees to the lowest one, because that needs the
+    # fewest partial results.
+    return [
+        (second, third, first, first)
+        for first, second, third in combinations_with_replacement(range(l_max + 1), 3)
+        if couples(first, second, third)
+    ]
+
+
+class _Products:
+    """Independent products of one to three densities for each output degree.
+
+    The order is by output degree, then by the number of densities, then as in `_triples`. The
+    products of two densities are in lexicographic order of their degrees.
     """
 
-    def __init__(self, l_max: int, correlation: int) -> None:
+    def __init__(self, l_max: int, correlation: int, degree: int = 0) -> None:
+        """Prepare the tables.
+
+        Args:
+            l_max: Largest degree of the densities.
+            correlation: Largest number of densities in one product.
+            degree: Largest output degree.
+        """
+
+        outputs, size = range(degree + 1), (l_max + 1) ** 2
+        pairs = [
+            (first, second, output)
+            for output in outputs
+            for first, second in combinations_with_replacement(range(l_max + 1), 2)
+            if correlation > 1 and couples(output, first, second)
+        ]
+        triples = [
+            (output, *path)
+            for output in outputs
+            for path in _triples(l_max, output)
+            if correlation > 2
+        ]
+        # The products of two densities come first and double as partial results.
+        partials = dict.fromkeys([*pairs, *(path[1:4] for path in triples)], 0)
+        # Layers with scalar output keep the numbers of the first convention to the last bit.
+        # Their partial results have a tensor of unit norm, and not each component of them.
+        couple = projection if degree else coupling
+        table, row = [], 0
+        for first, second, partial in partials:
+            partials[first, second, partial] = row
+            tensor = couple(partial, first, second)
+            for m, i, j in np.argwhere(tensor).tolist():
+                table.append((first**2 + i, second**2 + j, row + m, tensor[m, i, j]))
+            row += 2 * partial + 1
+        self._second = ChannelProduct(table, (size, size, row))
+        closing, row = [], 0
+        for output, first, second, partial, third in triples:
+            if output:
+                tensor = projection(output, third, partial)
+            else:
+                norm = math.sqrt(2 * partial + 1) if degree else 1.0
+                tensor = np.eye(2 * partial + 1)[None] / norm
+            low = partials[first, second, partial]
+            for m, i, j in np.argwhere(tensor).tolist():
+                closing.append((third**2 + i, low + j, row + m, tensor[m, i, j]))
+            row += 2 * output + 1
+        self._third = ChannelProduct(closing, (size, self._second.sizes[2], row))
+
         self.correlation = correlation
-        squares: list[tuple[int, int, int, float]] = []
-        for degree in range(l_max + 1):
-            block = degree_slice(degree)
-            weight = 1.0 / math.sqrt(2 * degree + 1)
-            squares += [(m, m, degree, weight) for m in range(block.start, block.stop)]
-        self.square_count = l_max + 1
-        self.triples = [
-            (first, second, third)
-            for first in range(l_max + 1)
-            for second in range(first, l_max + 1)
-            for third in range(second, l_max + 1)
-            if (first + second + third) % 2 == 0 and third <= first + second
-        ]
-        # A triple couples the two higher degrees to the lowest one, because that needs the
-        # fewest intermediate values. With degree 0 they are the squares from above.
-        partial = self.square_count
-        closing: list[tuple[int, int, int, float]] = []
-        if correlation == 3:
-            for output, (first, second, third) in enumerate(self.triples):
-                if first == 0:
-                    closing.append((0, second, output, 1.0))
-                    continue
-                tensor = coupling(first, second, third)
-                lows = [degree_slice(degree).start for degree in (first, second, third)]
-                for m1, m2, m3 in np.argwhere(tensor):
-                    squares.append((lows[1] + m2, lows[2] + m3, partial + m1, tensor[m1, m2, m3]))
-                size = 2 * first + 1
-                closing += [(lows[0] + m, partial + m, output, 1.0) for m in range(size)]
-                partial += size
-        size = (l_max + 1) ** 2
-        self._second = ChannelProduct(squares, (size, size, partial))
-        self._third = ChannelProduct(closing, (size, partial, len(self.triples)))
-        self.count = 1 + (correlation > 1) * self.square_count
-        self.count += (correlation > 2) * len(self.triples)
-        self.orders = np.array([1] + [2] * self.square_count + [3] * len(self.triples))[
-            : self.count
-        ]
+        # Output degree and number of densities of each product, in order.
+        kinds = []
+        # Rows of each output degree among the products of two and of three densities.
+        self._rows: list[tuple[slice, slice]] = []
+        pair_row = triple_row = 0
+        for output in outputs:
+            pair_count = sum(pair[2] == output for pair in pairs)
+            triple_count = sum(path[0] == output for path in triples)
+            kinds += [(output, 1), *[(output, 2)] * pair_count, *[(output, 3)] * triple_count]
+            pair_end = pair_row + (2 * output + 1) * pair_count
+            triple_end = triple_row + (2 * output + 1) * triple_count
+            self._rows.append((slice(pair_row, pair_end), slice(triple_row, triple_end)))
+            pair_row, triple_row = pair_end, triple_end
+        self.degrees, self.orders = np.array(kinds).T
+        self.count = len(kinds)
 
     def __call__(self, density: mx.array) -> mx.array:
-        parts = [density[:, :1]]
+        """Evaluate all products.
+
+        Args:
+            density: Densities, shape ``(A, (l_max + 1)^2, C)``.
+
+        Returns:
+            Array of shape ``(A, R, C)``. A product with output degree ``l`` takes ``2 l + 1``
+            rows, one for each order.
+        """
+
+        parts = []
         if self.correlation > 1:
             second = self._second(density, density)
-            parts.append(second[:, : self.square_count])
+        if self.correlation > 2:
+            third = self._third(density, second)
+        for output, (pairs, triples) in enumerate(self._rows):
+            parts.append(density[:, degree_slice(output)])
+            if self.correlation > 1:
+                parts.append(second[:, pairs])
             if self.correlation > 2:
-                parts.append(self._third(density, second))
+                parts.append(third[:, triples])
         return mx.concatenate(parts, axis=1)
+
+    def messages(self, density: mx.array, weights: mx.array) -> list[mx.array]:
+        """Sum the products of each output degree with weights.
+
+        Args:
+            density: Densities, shape ``(A, (l_max + 1)^2, C)``.
+            weights: Weight of each product for each atom, shape ``(A, K, C)``.
+
+        Returns:
+            One array of shape ``(A, 2 l + 1, C)`` for each output degree ``l``.
+        """
+
+        values = self(density)
+        atoms, _, channels = values.shape
+        result, row, first = [], 0, 0
+        for output in range(len(self._rows)):
+            orders, count = 2 * output + 1, int(np.sum(self.degrees == output))
+            block = values[:, row : row + count * orders]
+            block = block.reshape(atoms, count, orders, channels)
+            chosen = weights[:, first : first + count, None]
+            result.append(mx.sum(block * chosen, axis=1))
+            row, first = row + count * orders, first + count
+        return result
+
+
+def _density_paths(l_max: int, degree: int) -> list[tuple[int, int, int]]:
+    """List the couplings of features with harmonics.
+
+    Args:
+        l_max: Largest degree of the harmonics and the densities.
+        degree: Largest degree of the features.
+
+    Returns:
+        Degrees of the density, the feature and the harmonic for each coupling, in lexicographic
+        order. Their sum is even, because inversion must not change a density in another way
+        than a harmonic of the same degree.
+    """
+
+    return [
+        (output, feature, harmonic)
+        for output in range(l_max + 1)
+        for feature in range(degree + 1)
+        for harmonic in range(l_max + 1)
+        if couples(output, feature, harmonic)
+    ]
+
+
+def _neighbor_sum(l_max: int, degree: int) -> PairContraction:
+    """Build the projection of neighbor features on harmonics.
+
+    The rows of the result are sorted by the degree of the density, then by its order, then by the
+    path. All inputs of one matrix of the channel mixing are then side by side.
+    """
+
+    paths = _density_paths(l_max, degree)
+    table, row = [], 0
+    for output in range(l_max + 1):
+        own = [index for index, path in enumerate(paths) if path[0] == output]
+        for position, index in enumerate(own):
+            _, feature, harmonic = paths[index]
+            tensor = projection(output, feature, harmonic)
+            for m, i, y in np.argwhere(tensor).tolist():
+                target = row + m * len(own) + position
+                table.append((index, feature**2 + i, harmonic**2 + y, target, tensor[m, i, y]))
+        row += (2 * output + 1) * len(own)
+    sizes = (len(paths), (degree + 1) ** 2, (l_max + 1) ** 2, row)
+    odd = [harmonic % 2 == 1 for harmonic in range(l_max + 1) for _ in range(2 * harmonic + 1)]
+    return PairContraction(table, sizes, odd)
 
 
 class MACEModel:
     """A MACE network with its parameters.
 
     The parameters are a flat mapping from names to arrays, all in the layout output by input.
-    ``Z`` is the number of elements, ``C`` the number of channels, ``D = l_max + 1``, ``B`` the
-    number of Bessel functions and ``K`` the number of invariant products. ``t`` counts layers
-    from 0.
+    ``Z`` is the number of elements, ``C`` the number of channels, ``B`` the number of Bessel
+    functions and ``L`` the message degree. ``t`` counts layers from 0. A layer takes features up
+    to the degree ``I`` and gives features up to the degree ``O``. ``I`` is 0 in the first layer and
+    ``L`` afterwards, and ``O`` is 0 in the last layer and ``L`` before.
 
     | Name | Shape | Use |
     | --- | --- | --- |
     | ``embedding.weight`` | ``(Z, C)`` | Initial features of each element |
-    | ``layers.t.skip.weight`` | ``(Z, C, C)`` | Residual of the old features for each element |
-    | ``layers.t.up.weight`` | ``(C, C)`` | Features that go to the neighbors |
-    | ``layers.t.radial.i.weight`` | hidden widths | Radial network, the last has ``D C`` outputs |
-    | ``layers.t.mix.weight`` | ``(D, C, C)`` | Channel mixing of the density of each degree |
+    | ``layers.t.skip.weight`` | ``(Z, min(I, O) + 1, C, C)`` | Residual of the old features |
+    | ``layers.t.up.weight`` | ``(I + 1, C, C)`` | Features that go to the neighbors |
+    | ``layers.t.radial.i.weight`` | hidden widths | Radial network, the last has ``P C`` outputs |
+    | ``layers.t.mix.weight`` | ``(P, C, C)`` | Channel mixing of the density of each path |
     | ``layers.t.product.weight`` | ``(Z, K, C)`` | Weight of each product for each element |
-    | ``layers.t.out.weight`` | ``(C, C)`` | Channel mixing of the message |
+    | ``layers.t.out.weight`` | ``(O + 1, C, C)`` | Channel mixing of the message |
     | ``readouts.t.0.weight`` | ``(1, C)`` | Linear readout, in all layers but the last |
     | ``readouts.t.0.weight``, ``readouts.t.1.weight`` | ``(W, C)``, ``(1, W)`` | Last readout |
 
-    Without ``first_residual``, the first layer has no ``skip``, and its ``mix`` has the shape
-    ``(Z, D, C, C)``. Features of higher degree would add paths to ``mix`` and one matrix for
-    each degree to ``skip`` and ``out``.
+    ``skip``, ``up`` and ``out`` hold one matrix for each degree. The axis of the degrees is absent
+    if there is only degree 0. Without ``first_residual``, the first layer has no ``skip``, and its
+    ``mix`` has the shape ``(Z, P, C, C)``.
+
+    ``P`` counts the paths of the density, which are triples of the degrees of the density, the
+    feature and the harmonic. Their sum is even and they satisfy the triangle rule. ``K`` counts
+    the independent products for all output degrees up to ``O``. For ``l_max = 3``, ``P`` is 4, 10
+    or 17 for ``I`` from 0 to 2, and ``K`` is 13, 29 or 49 for ``O`` from 0 to 2.
 
     Weights start as standard normal numbers, as in the published MACE recipes, so their learning
-    rates apply. The convention version of a saved model fixes these choices:
+    rates apply. Weights of products are divided by the number of products with the same output
+    degree and the same number of densities. The convention version of a saved model fixes these
+    choices:
 
     - Radial basis: ``sqrt(2 / cutoff) sin(n pi d / cutoff) / d`` times the polynomial cutoff of
       the distance, where ``d`` is the distance or its Agnesi transform.
     - Harmonics: orders from ``-l`` to ``l``, degree 1 is ``sqrt(3) (y, z, -x)``, and the squares
       of a degree sum to ``2 l + 1``. The direction points from the atom to its neighbor.
-    - Products: the density of degree 0, the square norm of each degree, then the triples of
-      degrees in lexicographic order. Each coupling tensor has unit Frobenius norm. That of a
-      triple is the positive multiple of the integral of the three harmonics.
+    - Features: packed by degree and in the basis of the harmonics. All have natural parity, so
+      inversion changes the sign of degree 1.
+    - Couplings: two degrees couple to a third with a positive multiple of the integral of the
+      three harmonics. The tensor of each output component has unit norm. A factor of degree 0
+      changes nothing.
+    - Paths: sorted by the degree of the density, then of the feature, then of the harmonic.
+    - Products: sorted by output degree, then by the number of densities. Those of two densities
+      follow in lexicographic order of their degrees. Those of three densities follow in the
+      lexicographic order of their sorted degrees, and ``_TRIPLES`` lists the partial results.
     - Divisors: the root of the number of inputs of each matrix, the root of ``Z`` for
       ``embedding``, the root of ``Z C`` for matrices that depend on the element, and
-      ``mean_neighbors`` for the densities.
+      ``mean_neighbors`` for the densities. The inputs of ``mix`` are the channels of all paths
+      that end in the same degree.
     - Activation: SiLU, scaled to a mean square of one for standard normal input.
     - Energy: ``scale`` times the sum of all readouts, plus ``shift``, plus the reference energy.
 
@@ -339,13 +542,12 @@ class MACEModel:
         self._exponents = exponents
         # Squares of one degree sum to 2l + 1 on the unit sphere.
         self._harmonics = (harmonics * np.sqrt(2.0 * degree + 1.0)).T
-        size = len(degree)
-        self._neighbors = PairContraction(
-            [(p, 0, m, m, 1.0) for m, p in enumerate(degree.tolist())],
-            (config.l_max + 1, 1, size, size),
-            degree % 2 == 1,
-        )
-        self._products = _InvariantProducts(config.l_max, config.correlation)
+        used = {0, config.message_degree}
+        # By the largest degree of the features that enter a layer, and of those that leave it.
+        self._neighbors = {given: _neighbor_sum(config.l_max, given) for given in used}
+        self._products = {
+            given: _Products(config.l_max, config.correlation, given) for given in used
+        }
         self._bessel = np.arange(1, config.bessel_functions + 1) * math.pi / config.cutoff
 
     # A trainer needs only the members below, `parameters` and `dtype`.
@@ -373,7 +575,7 @@ class MACEModel:
 
         return {
             "model": "mace",
-            "convention": MACE_CONVENTION,
+            "convention": _convention(self.config),
             "settings": self.config.to_dict(),
         }
 
@@ -395,7 +597,7 @@ class MACEModel:
         for_pair = radial + 2 * degrees * config.channels
         # A matrix for each element is applied to all atoms before the selection.
         elements = 2 * len(config.elements)
-        for_atom = config.channels * (6 * size + 4 * self._products.count + 8 + elements)
+        for_atom = config.channels * (6 * size + 4 * self._products[0].count + 8 + elements)
         numbers = config.layers * (atoms * for_atom + pairs * for_pair)
         if not config.first_residual:
             numbers += atoms * config.channels * elements * size
@@ -425,24 +627,11 @@ class MACEModel:
         """
 
         config = self.config
-        basis, harmonics = self._edge_basis(species, pairs, vectors)
-        kinds = (species[:, None] == mx.arange(len(config.elements))).astype(vectors.dtype)
-        # A product with the one-hot matrix looks up a table. Unlike a gather, its gradient sums
-        # over the atoms in a fixed order.
-        features = matmul_fp32(kinds, parameters["embedding.weight"])
-        features = features / math.sqrt(len(config.elements))
         total = 0.0
-        for layer in range(config.layers):
-            weights = _Layer(parameters, f"layers.{layer}.")
-            density = self._density(weights, features, kinds, basis, harmonics, pairs)
-            products = self._products(density / config.mean_neighbors)
-            table = weights["product"]
-            chosen = matmul_fp32(kinds, table.reshape(table.shape[0], -1)).reshape(products.shape)
-            message = _mix(mx.sum(products * chosen, axis=1), weights["out"])
-            if layer > 0 or config.first_residual:
-                message = message + _mix_by_element(features, weights["skip"], kinds)
-            features = message
-            total = total + self._readout(parameters, layer, features)
+        layers = self._layers(parameters, species, pairs, vectors)
+        for layer, features in enumerate(layers):
+            # The energy is a scalar, so features of higher degree reach it through later layers.
+            total = total + self._readout(parameters, layer, features[0][:, 0])
         return config.scale * total + config.shift
 
     def save(self, destination: str | Path) -> dict[str, Any]:
@@ -497,15 +686,50 @@ class MACEModel:
         if stored.config.get("model") != "mace":
             raise ValueError(f"{path} does not hold a MACE model")
         convention = stored.config.get("convention")
-        if convention != MACE_CONVENTION:
+        if convention not in (MACE_CONVENTION, MACE_MESSAGE_CONVENTION):
             raise ValueError(
                 f"{path} uses the MACE convention {convention!r}, but this version of "
-                f"mlx-atomistic reads only {MACE_CONVENTION!r}"
+                f"mlx-atomistic reads only {MACE_CONVENTION!r} and {MACE_MESSAGE_CONVENTION!r}"
             )
         if set(stored.config) != {"model", "convention", "settings"}:
             raise ValueError(f"{path} has unknown or missing entries in its description")
         config = MACEConfig.from_dict(stored.config["settings"])
+        if convention != _convention(config):
+            raise ValueError(f"{path} has settings that do not belong to {convention!r}")
         return cls(config, parameters=stored.weights, dtype=dtype)
+
+    def _layers(
+        self,
+        parameters: Mapping[str, mx.array],
+        species: mx.array,
+        pairs: PairList,
+        vectors: mx.array,
+    ) -> Iterator[list[mx.array]]:
+        """Yield the features that leave each layer, ``(A, 2 l + 1, C)`` for each degree ``l``."""
+
+        config = self.config
+        basis, harmonics = self._edge_basis(species, pairs, vectors)
+        kinds = (species[:, None] == mx.arange(len(config.elements))).astype(vectors.dtype)
+        # A product with the one-hot matrix looks up a table. Unlike a gather, its gradient sums
+        # over the atoms in a fixed order.
+        embedding = matmul_fp32(kinds, parameters["embedding.weight"])
+        features = [(embedding / math.sqrt(len(config.elements)))[:, None]]
+        for layer in range(config.layers):
+            weights = _Layer(parameters, f"layers.{layer}.")
+            products = self._products[_layer_degrees(config, layer)[1]]
+            density = self._density(weights, features, kinds, basis, harmonics, pairs)
+            table = weights["product"]
+            chosen = matmul_fp32(kinds, table.reshape(table.shape[0], -1))
+            chosen = chosen.reshape(len(species), *table.shape[1:])
+            messages = products.messages(density / config.mean_neighbors, chosen)
+            messages = [_mix(m, _of_degree(weights["out"], d)) for d, m in enumerate(messages)]
+            if layer > 0 or config.first_residual:
+                # Degrees that the old features do not have get no residual.
+                for d in range(min(len(features), len(messages))):
+                    skip = _of_degree(weights["skip"], d, axis=1)
+                    messages[d] = messages[d] + _mix_by_element(features[d], skip, kinds)
+            features = messages
+            yield features
 
     def _edge_basis(
         self, species: mx.array, pairs: PairList, vectors: mx.array
@@ -546,7 +770,7 @@ class MACEModel:
     def _density(
         self,
         weights: _Layer,
-        features: mx.array,
+        features: Sequence[mx.array],
         kinds: mx.array,
         basis: mx.array,
         harmonics: mx.array,
@@ -560,15 +784,25 @@ class MACEModel:
         for index in range(len(config.radial_widths)):
             radial = _activate(_mix(radial, weights[f"radial.{index}"]))
         radial = _mix(radial, weights[f"radial.{len(config.radial_widths)}"])
-        radial = radial.reshape(-1, config.l_max + 1, config.channels)
-        sent = _mix(features, weights["up"])[:, None]
-        density = self._neighbors(radial, sent, harmonics, pairs)
-        mix = weights["mix"]
-        blocks = [density[:, degree_slice(degree)] for degree in range(config.l_max + 1)]
-        if mix.ndim == 4:
-            mixed = [_mix_by_element(b, mix[:, d], kinds) for d, b in enumerate(blocks)]
-        else:
-            mixed = [_mix(block, mix[d]) for d, block in enumerate(blocks)]
+        degree = len(features) - 1
+        paths = [path[0] for path in _density_paths(config.l_max, degree)]
+        radial = radial.reshape(-1, len(paths), config.channels)
+        up = weights["up"]
+        sent = [_mix(block, _of_degree(up, d)) for d, block in enumerate(features)]
+        joined = mx.concatenate(sent, axis=1) if degree else sent[0]
+        density = self._neighbors[degree](radial, joined, harmonics, pairs)
+        mix, mixed, row, path = weights["mix"], [], 0, 0
+        for d in range(config.l_max + 1):
+            orders, count = 2 * d + 1, paths.count(d)
+            block = density[:, row : row + orders * count]
+            if mix.ndim == 4:
+                mixed.append(_mix_by_element(block, mix[:, path], kinds))
+            else:
+                # One matrix takes the channels of all paths that end in this degree.
+                block = block.reshape(-1, orders, count * config.channels)
+                matrix = mix[path : path + count].swapaxes(0, 1).reshape(config.channels, -1)
+                mixed.append(_mix(block, matrix))
+            row, path = row + orders * count, path + count
         return mx.concatenate(mixed, axis=1)
 
     def _readout(
@@ -580,6 +814,10 @@ class MACEModel:
         return output[:, 0]
 
 
+def _convention(config: MACEConfig) -> str:
+    return MACE_MESSAGE_CONVENTION if config.message_degree else MACE_CONVENTION
+
+
 class _Layer:
     """Parameters of one layer by their short names."""
 
@@ -588,6 +826,21 @@ class _Layer:
 
     def __getitem__(self, name: str) -> mx.array:
         return self._parameters[f"{self._prefix}{name}.weight"]
+
+
+def _layer_degrees(config: MACEConfig, layer: int) -> tuple[int, int]:
+    """Return the largest degree of the features that enter a layer, and of those that leave it."""
+
+    degree = config.message_degree
+    return degree if layer > 0 else 0, degree if layer < config.layers - 1 else 0
+
+
+def _of_degree(weight: mx.array, degree: int, axis: int = 0) -> mx.array:
+    """Select the matrix of one degree. Weights of scalars alone have no axis for the degree."""
+
+    if weight.ndim == axis + 2:
+        return weight
+    return weight[:, degree] if axis else weight[degree]
 
 
 def _mix(x: mx.array, weight: mx.array) -> mx.array:
@@ -630,23 +883,32 @@ def parameter_shapes(config: MACEConfig) -> dict[str, tuple[int, ...]]:
         Mapping from names to shapes in a fixed order.
     """
 
-    elements, channels, degrees = len(config.elements), config.channels, config.l_max + 1
-    products = _InvariantProducts(config.l_max, config.correlation).count
+    elements, channels = len(config.elements), config.channels
+    square = (channels, channels)
+
+    def for_degrees(count: int) -> tuple[int, ...]:
+        """Return one matrix for each degree, without an axis for a single degree."""
+
+        return square if count == 1 else (count, *square)
+
     shapes: dict[str, tuple[int, ...]] = {"embedding.weight": (elements, channels)}
     for layer in range(config.layers):
         name = f"layers.{layer}."
-        mix = (degrees, channels, channels)
+        given, wanted = _layer_degrees(config, layer)
+        paths = len(_density_paths(config.l_max, given))
+        products = _Products(config.l_max, config.correlation, wanted).count
+        mix = (paths, *square)
         if layer > 0 or config.first_residual:
-            shapes[name + "skip.weight"] = (elements, channels, channels)
+            shapes[name + "skip.weight"] = (elements, *for_degrees(min(given, wanted) + 1))
         else:
             mix = (elements, *mix)
-        shapes[name + "up.weight"] = (channels, channels)
-        widths = (config.bessel_functions, *config.radial_widths, degrees * channels)
+        shapes[name + "up.weight"] = for_degrees(given + 1)
+        widths = (config.bessel_functions, *config.radial_widths, paths * channels)
         for index, (inputs, outputs) in enumerate(zip(widths, widths[1:], strict=False)):
             shapes[f"{name}radial.{index}.weight"] = (outputs, inputs)
         shapes[name + "mix.weight"] = mix
         shapes[name + "product.weight"] = (elements, products, channels)
-        shapes[name + "out.weight"] = (channels, channels)
+        shapes[name + "out.weight"] = for_degrees(wanted + 1)
         if layer < config.layers - 1:
             shapes[f"readouts.{layer}.0.weight"] = (1, channels)
         else:
@@ -660,10 +922,12 @@ def _random_parameters(
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     parameters = {name: rng.standard_normal(shape) for name, shape in shapes.items()}
-    # Products of one order share a unit of variance.
-    orders = _InvariantProducts(config.l_max, config.correlation).orders
-    counts = np.array([np.sum(orders == order) for order in orders])
     for layer in range(config.layers):
+        wanted = _layer_degrees(config, layer)[1]
+        products = _Products(config.l_max, config.correlation, wanted)
+        # Products of one order and one output degree share a unit of variance.
+        kinds = list(zip(products.degrees, products.orders, strict=True))
+        counts = np.array([kinds.count(kind) for kind in kinds])
         parameters[f"layers.{layer}.product.weight"] /= counts[:, None]
     return parameters
 
@@ -805,4 +1069,11 @@ class MACEForceTerm(EdgeForceTerm):
         return energies, pairs.forces(gradient), strain
 
 
-__all__ = ["MACE_CONVENTION", "MACEConfig", "MACEForceTerm", "MACEModel", "parameter_shapes"]
+__all__ = [
+    "MACE_CONVENTION",
+    "MACE_MESSAGE_CONVENTION",
+    "MACEConfig",
+    "MACEForceTerm",
+    "MACEModel",
+    "parameter_shapes",
+]

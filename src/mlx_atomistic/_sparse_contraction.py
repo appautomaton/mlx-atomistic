@@ -226,9 +226,8 @@ class PairContraction:
     features[m, i_t, c] harmonics[e, y_t]``. A pair ``e`` of atoms is stored once. Seen from its
     second atom, harmonics of odd degree change their sign.
 
-    Features of degree 0 need one entry for each harmonic. Features of higher degree need the
-    coupling coefficients as weights and one radial function for each path, so only the table
-    changes.
+    Features of degree 0 need one entry for each harmonic. Features of higher degree have the
+    coupling coefficients as weights and one radial function for each path.
     """
 
     def __init__(

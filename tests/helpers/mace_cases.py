@@ -13,6 +13,10 @@ from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 
 # Settings that exist to represent published models, which the defaults do not use.
 PUBLISHED_VARIANT = {"first_residual": False, "agnesi_radii": (0.31, 0.66, 1.11)}
+# Messages of higher degree. The divisor of the densities is small, so features of higher degree
+# reach a tenth of the scalar ones and an error in them shows in the energy.
+VECTORS = {"message_degree": 1, "mean_neighbors": 1.0}
+TENSORS = {"message_degree": 2, "mean_neighbors": 1.0}
 TRICLINIC = np.array([[4.6, 0.0, 0.0], [1.1, 4.3, 0.0], [-0.7, 0.8, 5.1]])
 
 
