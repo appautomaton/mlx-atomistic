@@ -1,0 +1,1298 @@
+"""MACE in the form in which its authors store it: random models and their evaluation in NumPy.
+
+`random_record` builds the tree of modules that the upstream classes would have for some settings.
+`evaluate` computes energies, forces and the virial from such a tree alone. Both follow the source
+text of upstream and of e3nn 0.4.4. No upstream code or weights are used, and nothing here comes
+from `mlx_atomistic.mace`, so an error in the reading of one side cannot pass on both.
+
+Features are flat vectors in the layout of e3nn: all copies of the first representation, then of the
+next, and the components of one copy are neighbors. Conventions that decide a number:
+
+- Edge vectors point from the sender to the receiver (``mace/modules/utils.py:467``).
+- Harmonics have the polar axis y and the order ``x, y, z`` for degree 1.
+- A coupling symbol has unit norm, and its middle element or else its first element is positive.
+- Weights are stored input by output, and each map divides by the root of its number of inputs.
+
+Positions can be complex. A step along the imaginary axis gives derivatives without a difference of
+close numbers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import math
+from dataclasses import dataclass
+from functools import cache
+
+import numpy as np
+
+from mlx_atomistic._module_record import ModuleRecord, Named, Skipped
+
+STEP = 1e-30
+SILU = Named("torch.nn.functional.silu")
+SIGMOID = Named("torch.nn.functional.sigmoid")
+# Covalent radii in Angstrom of the elements in the tests. Upstream stores a table for all elements.
+RADII = {1: 0.31, 6: 0.76, 7: 0.71, 8: 0.66, 14: 1.11}
+
+
+# Representations
+
+
+def parse(irreps):
+    """Return ``(copies, degree, parity)`` for each term of a string such as ``"4x0e+4x1o"``."""
+    terms = []
+    for term in irreps.replace(" ", "").split("+"):
+        copies, _, name = term.rpartition("x")
+        terms.append((int(copies or 1), int(name[:-1]), {"e": 1, "o": -1}[name[-1]]))
+    return terms
+
+
+def render(terms):
+    return "+".join(f"{copies}x{degree}{'e' if p == 1 else 'o'}" for copies, degree, p in terms)
+
+
+def simplify(terms):
+    """Join neighbors of the same kind."""
+    joined = []
+    for copies, *kind in terms:
+        if joined and joined[-1][1:] == (*kind,):
+            joined[-1] = (joined[-1][0] + copies, *kind)
+        else:
+            joined.append((copies, *kind))
+    return joined
+
+
+def size(terms):
+    return sum(copies * (2 * degree + 1) for copies, degree, _ in terms)
+
+
+def scalars(terms):
+    return sum(copies for copies, degree, parity in terms if (degree, parity) == (0, 1))
+
+
+def split(values, terms):
+    """Cut flat features into one array ``(..., copies, components)`` for each term."""
+    parts, start = [], 0
+    for copies, degree, _ in terms:
+        stop = start + copies * (2 * degree + 1)
+        parts.append(values[..., start:stop].reshape(*values.shape[:-1], copies, 2 * degree + 1))
+        start = stop
+    assert start == values.shape[-1], (values.shape, terms)
+    return parts
+
+
+def join(parts):
+    return np.concatenate([part.reshape(*part.shape[:-2], -1) for part in parts], axis=-1)
+
+
+def harmonics(vectors, degree):
+    """Return the real harmonics of unit vectors with the sum of squares ``2 degree + 1``.
+
+    The polar axis is y and the azimuth goes from z to x. Orders run from ``-degree`` to ``degree``
+    and all signs are positive. Recursions keep the function analytic for complex vectors.
+    """
+    x, y, z = np.moveaxis(vectors, -1, 0)
+    values = [None] * (2 * degree + 1)
+    cosine, sine, start = np.ones_like(x), np.zeros_like(x), 1.0
+    for order in range(degree + 1):
+        previous, current = np.zeros_like(x), start * np.ones_like(x)
+        for step in range(order + 1, degree + 1):
+            higher = ((2 * step - 1) * y * current - (step + order - 1) * previous) / (step - order)
+            previous, current = current, higher
+        factor = (2 * degree + 1) * (2 if order else 1)
+        factor *= math.factorial(degree - order) / math.factorial(degree + order)
+        values[degree + order] = math.sqrt(factor) * current * cosine
+        if order:
+            values[degree - order] = math.sqrt(factor) * current * sine
+        cosine, sine = z * cosine - x * sine, z * sine + x * cosine
+        start *= 2 * order + 1
+    return np.stack(values, axis=-1)
+
+
+def random_turns(count, seed):
+    """Return random proper rotations."""
+    turns = [np.linalg.qr(m)[0] for m in np.random.default_rng(seed).normal(size=(count, 3, 3))]
+    return [turn * np.sign(np.linalg.det(turn)) for turn in turns]
+
+
+def turn_harmonics(turn, degree):
+    """Return the matrix that acts on harmonics when the vectors are turned."""
+    points = np.random.default_rng(0).normal(size=(12 * degree + 12, 3))
+    points /= np.linalg.norm(points, axis=1, keepdims=True)
+    before, after = harmonics(points, degree), harmonics(points @ turn.T, degree)
+    return np.linalg.lstsq(before, after)[0].T
+
+
+@cache
+def _turned(degree):
+    return [turn_harmonics(turn, degree) for turn in random_turns(5, 1)]
+
+
+@cache
+def _sorted_symbol(first, second, third):
+    count = (2 * first + 1) * (2 * second + 1) * (2 * third + 1)
+    total = np.zeros((count, count))
+    for matrices in zip(_turned(first), _turned(second), _turned(third), strict=True):
+        change = np.kron(np.kron(matrices[0], matrices[1]), matrices[2]) - np.eye(count)
+        total += change.T @ change
+    values, vectors = np.linalg.eigh(total)
+    assert values[0] < 1e-10 and (count == 1 or values[1] > 1e-3)
+    symbol = vectors[:, 0]
+    if (first + second + third) % 2 == 0:
+        pivot = symbol.reshape(2 * first + 1, 2 * second + 1, -1)[first, second, third]
+    else:
+        pivot = symbol[np.argmax(np.abs(symbol) > 1e-8)]
+    return (symbol * np.sign(pivot)).reshape(2 * first + 1, 2 * second + 1, 2 * third + 1)
+
+
+@cache
+def wigner_3j(first, second, third):
+    """Return the invariant tensor of three degrees with unit norm and the sign of e3nn.
+
+    Only sorted degrees are stored upstream. Other orders are transposed, and an exchange of two
+    degrees brings the sign ``(-1)^(sum of the degrees)``.
+    """
+    degrees = (first, second, third)
+    order = sorted(range(3), key=lambda axis: degrees[axis])
+    symbol = _sorted_symbol(*(degrees[axis] for axis in order)).transpose(np.argsort(order))
+    exchanges = sum(a > b for a, b in itertools.combinations(order, 2))
+    return symbol * (-1) ** (exchanges * sum(degrees))
+
+
+# Coupling tables
+
+
+def _shaped(paths, degree):
+    table = np.stack(paths, axis=-1)
+    return table[0] if degree == 0 else table
+
+
+@cache
+def ordered_table(l_max, degree, order):
+    """Couple densities from left to right through all intermediate degrees.
+
+    Returns:
+        ``([2 degree + 1,] components, ..., components, paths)``. The first axis is absent for
+        degree 0.
+    """
+    width = (l_max + 1) ** 2
+    paths = [(d, (-1) ** d, np.eye(width)[d**2 : (d + 1) ** 2]) for d in range(l_max + 1)]
+    for step in range(1, order):
+        longer = []
+        for (left, parity, tensor), right in itertools.product(paths, range(l_max + 1)):
+            for to in range(abs(left - right), left + right + 1):
+                kind = (to, parity * (-1) ** right)
+                if step == order - 1 and kind != (degree, (-1) ** degree):
+                    continue
+                joined = np.zeros((2 * to + 1, *tensor.shape[1:], width))
+                joined[..., right**2 : (right + 1) ** 2] = math.sqrt(2 * to + 1) * np.einsum(
+                    "ijl,j...->i...l", wigner_3j(to, left, right), tensor
+                )
+                longer.append((*kind, joined))
+        paths = sorted(longer, key=lambda path: path[:2])
+    chosen = [tensor for *kind, tensor in paths if kind == [degree, (-1) ** degree]]
+    return _shaped(chosen or [np.zeros((2 * degree + 1, *[width] * order))], degree)
+
+
+@cache
+def reduced_table(l_max, degree, order):
+    """Return independent symmetric products with unit norm in a random mixture.
+
+    Upstream takes these tables from another library. Only their span is known here, which is enough
+    because a model carries its table as data.
+    """
+    table = ordered_table(l_max, degree, order)
+    table = table if degree else table[None]
+    axes = itertools.permutations(range(1, order + 1))
+    symmetric = sum(table.transpose(0, *axis, order + 1) for axis in axes)
+    left, values, _ = np.linalg.svd(symmetric.reshape(-1, table.shape[-1]), full_matrices=False)
+    basis = left[:, values > 1e-10 * values[0]]
+    count = basis.shape[1]
+    mixture, _ = np.linalg.qr(np.random.default_rng(order).normal(size=(count, count)))
+    paths = (basis @ mixture).T.reshape(count, *table.shape[:-1])
+    return _shaped(list(paths), degree)
+
+
+# Random numbers
+
+
+class RandomNumbers:
+    """Independent weights of order one."""
+
+    def __init__(self, seed):
+        self._generator = np.random.default_rng(seed)
+
+    def normal(self, *shape):
+        return self._generator.normal(size=shape)
+
+    def skip(self, *shape):
+        """Do nothing, because these numbers do not depend on the order of the calls."""
+
+
+class SeededNumbers:
+    """The normal numbers that upstream draws in double precision after it sets a seed.
+
+    A Mersenne twister gives 53 bits from two words, high word first. Sixteen or more numbers come
+    in blocks of eight pairs. Fewer numbers come in single pairs, and the second one of a pair
+    waits for the next call. With this order a model that upstream builds from a seed and never
+    trains can be built again, and the energies that upstream records for it are a check of all
+    conventions at once.
+    """
+
+    def __init__(self, seed):
+        key = [seed & 0xFFFFFFFF]
+        for index in range(1, 624):
+            key.append((1812433253 * (key[-1] ^ (key[-1] >> 30)) + index) & 0xFFFFFFFF)
+        self._bits = np.random.MT19937()
+        state = {"key": np.array(key, dtype=np.uint32), "pos": 624}
+        self._bits.state = {"bit_generator": "MT19937", "state": state}
+        self._waiting = None
+
+    def _uniform(self, count):
+        high, low = self._bits.random_raw(2 * count).reshape(count, 2).T
+        return (((high << np.uint64(32)) | low) & np.uint64(2**53 - 1)) * 2.0**-53
+
+    def _single(self):
+        if self._waiting is not None:
+            value, self._waiting = self._waiting, None
+            return value
+        angle, radius = self._uniform(2)
+        radius, angle = math.sqrt(-2 * math.log1p(-radius)), 2 * math.pi * angle
+        self._waiting = radius * math.sin(angle)
+        return radius * math.cos(angle)
+
+    @staticmethod
+    def _pairs(uniform):
+        radius, angle = np.sqrt(-2 * np.log(1 - uniform[:, :8])), 2 * np.pi * uniform[:, 8:]
+        return np.concatenate([radius * np.cos(angle), radius * np.sin(angle)], axis=1)
+
+    def normal(self, *shape):
+        count = math.prod(shape)
+        if count < 16:
+            return np.array([self._single() for _ in range(count)]).reshape(shape)
+        values = self._uniform(count)
+        whole = count - count % 16
+        values[:whole] = self._pairs(values[:whole].reshape(-1, 16)).ravel()
+        if count % 16:
+            values[-16:] = self._pairs(self._uniform(16).reshape(1, 16)).ravel()
+        return values.reshape(shape)
+
+    def skip(self, *shape):
+        """Draw numbers that upstream uses for the planning of a contraction only."""
+        self.normal(*shape)
+
+
+@cache
+def sampled_scale(name):
+    """Return the factor that gives an activation a second moment of one in a million samples."""
+    samples = SeededNumbers(0).normal(1_000_000)
+    return float(np.mean(FUNCTIONS[name](samples) ** 2) ** -0.5)
+
+
+# Construction
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Arguments of the upstream constructor under similar names, with small defaults."""
+
+    kind: str = "ScaleShiftMACE"
+    atomic_numbers: tuple = (1, 6, 8)
+    hidden: str = "4x0e+4x1o"
+    edge: str | None = None
+    edge_first: bool = False
+    l_max: int = 2
+    correlation: int = 2
+    layers: int = 2
+    first: str = "RealAgnosticInteractionBlock"
+    later: str = "RealAgnosticResidualInteractionBlock"
+    radial: tuple = (8, 8)
+    bessel: int = 5
+    cutoff: float = 3.5
+    cutoff_power: int = 5
+    apply_cutoff: bool | None = None
+    agnesi: bool = False
+    repulsion: bool = False
+    reduced: bool = False
+    one_product: bool = False
+    heads: tuple = ("Default",)
+    readout: str = "NonLinearReadoutBlock"
+    readout_width: int = 6
+    neighbors: float = 7.5
+    references: tuple | None = None
+    scale: tuple | None = None
+    shift: tuple | None = None
+    old_gate: bool = False
+
+
+def _array(value, dtype=np.float64):
+    array = np.array(value, dtype=dtype)
+    array.setflags(write=False)
+    return array
+
+
+def _module(kind, attributes=None, tensors=None, **children):
+    return ModuleRecord(kind, attributes or {}, tensors or {}, children)
+
+
+def _list(records, kind="ModuleList"):
+    children = {str(index): record for index, record in enumerate(records)}
+    return ModuleRecord(f"torch.nn.modules.container.{kind}", {}, {}, children)
+
+
+def _compiled(*names):
+    digest = hashlib.sha256(b"compiled").hexdigest()
+    return {"__codegen__": {name: Skipped("TorchScript", 8, digest) for name in names}}
+
+
+def _mask(terms, used):
+    parts = [np.full(size([term]), float(used(term))) for term in terms]
+    return _array(np.concatenate(parts))
+
+
+def _linear(before, after, numbers, biases=False):
+    before, after = parse(before), parse(after)
+    pairs = [(i, o) for i, o in itertools.product(range(len(before)), range(len(after)))]
+    pairs = [(i, o) for i, o in pairs if before[i][1:] == after[o][1:]]
+    inputs = {o: sum(before[i][0] for i, to in pairs if to == o) for _, o in pairs}
+    instructions = [(i, o, (before[i][0], after[o][0]), inputs[o] ** -0.5) for i, o in pairs]
+    count = sum(math.prod(shape) for _, _, shape, _ in instructions)
+    bias = _array([])
+    if biases:
+        terms = [(o, copies) for o, (copies, *kind) in enumerate(after) if kind == [0, 1]]
+        instructions += [(-1, o, (copies,), 1.0) for o, copies in terms]
+        bias = _array(numbers.normal(sum(copies for _, copies in terms)))
+    kinds = {term[1:] for term in before}
+    return _module(
+        "e3nn.o3._linear.Linear",
+        {
+            "internal_weights": True,
+            "shared_weights": True,
+            "irreps_in": render(before),
+            "irreps_out": render(after),
+            "instructions": tuple(instructions),
+            "weight_numel": count,
+            "bias_numel": bias.size,
+            **_compiled("_compiled_main"),
+        },
+        {
+            "weight": _array(numbers.normal(count)),
+            "bias": bias,
+            "output_mask": _mask(after, lambda term: biases or term[1:] in kinds),
+        },
+    )
+
+
+def convolution_paths(features, attributes, target):
+    """Return the products of features and harmonics that reach the target, sorted by result."""
+    found = []
+    kinds = {term[1:] for term in target}
+    for (i, (copies, l1, p1)), (j, (_, l2, p2)) in itertools.product(
+        enumerate(features), enumerate(attributes)
+    ):
+        for degree in range(abs(l1 - l2), l1 + l2 + 1):
+            if (degree, p1 * p2) in kinds:
+                found.append((i, j, (copies, degree, p1 * p2)))
+    return sorted(found, key=lambda path: path[2][1:])
+
+
+def _tensor_product(kind, first, second, after, instructions, weight):
+    return _module(
+        f"e3nn.o3._tensor_product.{kind}",
+        {
+            "irreps_in1": render(first),
+            "irreps_in2": render(second),
+            "irreps_out": render(after),
+            "instructions": tuple(instructions),
+            "_in1_dim": size(first),
+            "_in2_dim": size(second),
+            "internal_weights": weight.size > 0,
+            "shared_weights": weight.size > 0,
+            "weight_numel": sum(math.prod(entry[-1]) for entry in instructions),
+            "_profiling_str": kind.rpartition(".")[2],
+            **_compiled("_compiled_main_left_right", "_compiled_main_right"),
+        },
+        {
+            "weight": weight,
+            "output_mask": _mask(
+                after, lambda term: any(after[entry[2]][1:] == term[1:] for entry in instructions)
+            ),
+        },
+    )
+
+
+def _convolution(features, attributes, target):
+    found = convolution_paths(features, attributes, target)
+    middle = [term for _, _, term in found]
+    instructions = [
+        (i, j, k, "uvu", True, math.sqrt(2 * term[1] + 1), (term[0], attributes[j][0]))
+        for k, (i, j, term) in enumerate(found)
+    ]
+    name = "_tensor_product.TensorProduct"
+    return _tensor_product(name, features, attributes, middle, instructions, _array([])), middle
+
+
+def _element_product(before, elements, after, numbers):
+    before, after = parse(before), parse(after)
+    instructions = []
+    for (i, (copies, *kind)), (o, (width, *to)) in itertools.product(
+        enumerate(before), enumerate(after)
+    ):
+        if kind == to:
+            weight = math.sqrt((2 * kind[0] + 1) / (copies * elements))
+            instructions.append((i, 0, o, "uvw", True, weight, (copies, elements, width)))
+    weight = _array(numbers.normal(sum(math.prod(entry[-1]) for entry in instructions)))
+    name = "_sub.FullyConnectedTensorProduct"
+    return _tensor_product(name, before, [(elements, 0, 1)], after, instructions, weight)
+
+
+def _normalized(function):
+    return _module(
+        "e3nn.math._normalize_activation.normalize2mom",
+        {"f": function, "cst": sampled_scale(function.name), "_is_id": False},
+    )
+
+
+def _activation(terms, function):
+    return _module(
+        "e3nn.nn._activation.Activation",
+        {"irreps_in": render(terms), "irreps_out": render(terms)},
+        acts=_list([_normalized(function) for _ in terms]),
+    )
+
+
+def _plain_network(widths, numbers):
+    layers = {}
+    for index, (before, after) in enumerate(itertools.pairwise(widths)):
+        last = index == len(widths) - 2
+        attributes = {"h_in": before, "h_out": after, "var_in": 1, "var_out": 1}
+        layers[f"layer{index}"] = _module(
+            "e3nn.nn._fc._Layer",
+            {**attributes, "act": None} if last else attributes,
+            {"weight": _array(numbers.normal(before, after))},
+            **({} if last else {"act": _normalized(SILU)}),
+        )
+    return _module("e3nn.nn._fc.FullyConnectedNet", {"hs": tuple(widths)}, **layers)
+
+
+def _normalized_network(widths, numbers):
+    layers = []
+    for index, (before, after) in enumerate(itertools.pairwise(widths)):
+        weight, bias = numbers.normal(after, before) / math.sqrt(before), numbers.normal(after)
+        layers.append(
+            _module(
+                "torch.nn.modules.linear.Linear",
+                {"in_features": before, "out_features": after},
+                {"weight": _array(weight), "bias": _array(bias)},
+            )
+        )
+        if index < len(widths) - 2:
+            layers.append(
+                _module(
+                    "torch.nn.modules.normalization.LayerNorm",
+                    {"normalized_shape": (after,), "eps": 1e-5, "elementwise_affine": True},
+                    {
+                        "weight": _array(1 + 0.3 * numbers.normal(after)),
+                        "bias": _array(0.3 * numbers.normal(after)),
+                    },
+                )
+            )
+            layers.append(_module("torch.nn.modules.activation.SiLU", {"inplace": False}))
+    return _module(
+        "mace.modules.radial.RadialMLP", {"hs": tuple(widths)}, net=_list(layers, "Sequential")
+    )
+
+
+def _gate(after, old):
+    after = parse(after)
+    first = [term for term in after if term[1] == 0]
+    gated = [term for term in after if term[1] > 0]
+    gates = [(copies, 0, 1) for copies, _, _ in gated]
+    before = render(simplify(sorted(first + gates + gated, key=lambda term: term[1:])))
+    attributes = {
+        "irreps_scalars": render(first),
+        "irreps_gates": render(gates),
+        "irreps_gated": render(gated),
+        "_irreps_in": before,
+        "_irreps_out": render(first + gated),
+    }
+    if old:
+        return before, _module(
+            "e3nn.nn._gate.Gate",
+            {**attributes, "irreps_gates": render(simplify(gates))},
+            sc=_module("e3nn.nn._gate._Sortcut", {"irreps_in": before}),
+            act_scalars=_activation(first, SILU),
+            act_gates=_activation(gates, SIGMOID),
+            mul=_tensor_product(
+                "_sub.ElementwiseTensorProduct",
+                gated,
+                gates,
+                gated,
+                [
+                    (i, i, i, "uuu", False, math.sqrt(2 * degree + 1), (copies,))
+                    for i, (copies, degree, _) in enumerate(gated)
+                ],
+                _array([]),
+            ),
+        )
+    return before, _module(
+        "mace.modules.gate.GatedEquivariantBlock",
+        {
+            **attributes,
+            "_layout_is_ir_mul": False,
+            "_act_scalar": SILU,
+            "_scalar_cst": sampled_scale(SILU.name),
+            "_act_gate": SIGMOID,
+            "_gate_cst": sampled_scale(SIGMOID.name),
+        },
+    )
+
+
+def _reshape(terms):
+    return _module(
+        "mace.modules.irreps_tools.reshape_irreps",
+        {
+            "irreps": render(terms),
+            "cueq_config": None,
+            "dims": tuple(2 * degree + 1 for _, degree, _ in terms),
+            "muls": tuple(copies for copies, _, _ in terms),
+        },
+    )
+
+
+def _interaction(settings, name, before, hidden, edge, numbers):
+    """Follow ``_setup`` of the three interaction blocks, also in the order of the weights."""
+    elements, attributes = len(settings.atomic_numbers), harmonic_terms(settings.l_max)
+    edge = edge or before
+    target = [(scalars(parse(settings.hidden)), degree, p) for _, degree, p in attributes]
+    target_name, nodes = render(target), f"{elements}x0e"
+    children = {}
+    nonlinear = name == "RealAgnosticResidualNonLinearInteractionBlock"
+    inputs = settings.bessel
+    if nonlinear:
+        embedded = f"{scalars(parse(before))}x0e"
+        children["source_embedding"] = _linear(nodes, embedded, numbers)
+        children["target_embedding"] = _linear(nodes, embedded, numbers)
+        inputs += 2 * scalars(parse(before))
+    children["linear_up"] = _linear(before, edge, numbers)
+    children["conv_tp"], middle = _convolution(parse(edge), attributes, target)
+    widths = [inputs, *settings.radial, sum(copies for copies, _, _ in middle)]
+    network = _normalized_network if nonlinear else _plain_network
+    children["conv_tp_weights"] = network(widths, numbers)
+    tensors = {"avg_num_neighbors": _array(settings.neighbors)}
+    extra = {}
+    if nonlinear:
+        children["skip_tp"] = _linear(before, hidden, numbers)
+        children["reshape"] = _reshape(target)
+        gate_input, gate = _gate(target_name, settings.old_gate)
+        children["equivariant_nonlin"] = gate
+        children["linear_res"] = _linear(edge, gate_input, numbers)
+        children["linear_1"] = _linear(render(middle), gate_input, numbers)
+        children["linear_2"] = _linear(target_name, target_name, numbers)
+        children["density_fn"] = _normalized_network([inputs, 64, 1], numbers)
+        # Upstream starts from 20 and 0. Other values let both terms of the divisor matter.
+        tensors |= {"alpha": _array(3.7), "beta": _array(0.9)}
+        extra["irreps_nonlin"] = gate_input
+    else:
+        children["linear"] = _linear(render(middle), target_name, numbers)
+        residual = name == "RealAgnosticResidualInteractionBlock"
+        ends = (before, hidden) if residual else (target_name, target_name)
+        children["skip_tp"] = _element_product(ends[0], elements, ends[1], numbers)
+        children["reshape"] = _reshape(target)
+    return _module(
+        f"mace.modules.blocks.{name}",
+        {
+            "node_attrs_irreps": nodes,
+            "node_feats_irreps": before,
+            "edge_attrs_irreps": render(attributes),
+            "edge_feats_irreps": f"{settings.bessel}x0e",
+            "target_irreps": target_name,
+            "hidden_irreps": hidden,
+            "radial_MLP": settings.radial,
+            "edge_irreps": edge,
+            "cueq_config": None,
+            "oeq_config": None,
+            "irreps_out": target_name,
+            **extra,
+        },
+        tensors,
+        **children,
+    )
+
+
+def _contraction(settings, degree, elements, numbers):
+    channels, components = scalars(parse(settings.hidden)), (settings.l_max + 1) ** 2
+    make = reduced_table if settings.reduced else ordered_table
+    orders = range(1, settings.correlation + 1)
+    tables = {order: make(settings.l_max, degree, order) for order in orders}
+    weights, highest = [], None
+    leading = [2 * degree + 1] if degree else []
+    for order in reversed(orders):
+        paths = tables[order].shape[-1]
+        shape = (elements, paths, channels)
+        numbers.skip(*leading, *[components] * order, paths)
+        numbers.skip(*shape)
+        if order == settings.correlation:
+            numbers.skip(10, channels, components)
+            numbers.skip(10, elements)
+            highest = numbers.normal(*shape) / paths
+        else:
+            numbers.skip(10, elements)
+            numbers.skip(10, channels, *leading, *[components] * order)
+            numbers.skip(10, channels, components)
+            weights.append(numbers.normal(*shape) / paths)
+    flags = {f"weights_{index}_zeroed": _array(False, bool) for index in range(len(weights))}
+    return _module(
+        "mace.modules.symmetric_contraction.Contraction",
+        {
+            "num_features": channels,
+            "coupling_irreps": render(harmonic_terms(settings.l_max)),
+            "correlation": settings.correlation,
+        },
+        {
+            **{f"U_matrix_{order}": _array(table) for order, table in tables.items()},
+            "weights_max": _array(highest),
+            **flags,
+            "weights_max_zeroed": _array(False, bool),
+        },
+        contractions_weighting=_list([]),
+        contractions_features=_list([]),
+        weights=ModuleRecord(
+            "torch.nn.modules.container.ParameterList",
+            {},
+            {str(index): _array(weight) for index, weight in enumerate(weights)},
+            {},
+        ),
+    )
+
+
+def _product(settings, hidden, residual, numbers):
+    elements = 1 if settings.one_product else len(settings.atomic_numbers)
+    terms, channels = parse(hidden), scalars(parse(settings.hidden))
+    inside = render([(channels, degree, p) for _, degree, p in harmonic_terms(settings.l_max)])
+    contractions = [_contraction(settings, degree, elements, numbers) for _, degree, _ in terms]
+    return _module(
+        "mace.modules.blocks.EquivariantProductBasisBlock",
+        {
+            "use_sc": residual,
+            "use_agnostic_product": settings.one_product,
+            "cueq_config": None,
+        },
+        symmetric_contractions=_module(
+            "mace.modules.symmetric_contraction.SymmetricContraction",
+            {
+                "irreps_in": inside,
+                "irreps_out": hidden,
+                "internal_weights": True,
+                "shared_weights": None,
+            },
+            contractions=_list(contractions),
+        ),
+        linear=_linear(hidden, hidden, numbers),
+    )
+
+
+def _readout(settings, before, last, numbers):
+    heads = len(settings.heads)
+    if not last:
+        block = _linear(before, f"{heads}x0e", numbers)
+        return _module("mace.modules.blocks.LinearReadoutBlock", linear=block)
+    inside = f"{heads * settings.readout_width}x0e"
+    children = {
+        "linear_1": _linear(before, inside, numbers),
+        "non_linearity": _activation(parse(inside), SILU),
+    }
+    biases = settings.readout == "NonLinearBiasReadoutBlock"
+    if biases:
+        children["linear_mid"] = _linear(inside, inside, numbers, biases=True)
+    children["linear_2"] = _linear(inside, f"{heads}x0e", numbers, biases=biases)
+    attributes = {"hidden_irreps": inside, "num_heads": heads}
+    return _module(f"mace.modules.blocks.{settings.readout}", attributes, **children)
+
+
+def harmonic_terms(l_max):
+    return [(1, degree, (-1) ** degree) for degree in range(l_max + 1)]
+
+
+def _radial_embedding(settings, late_cutoff):
+    cutoff, table = settings.cutoff, np.full(119, 0.2)
+    table[list(RADII)] = list(RADII.values())
+    count = np.arange(1, settings.bessel + 1)
+    children = {
+        "bessel_fn": _module(
+            "mace.modules.radial.BesselBasis",
+            tensors={
+                "bessel_weights": _array(np.pi / cutoff * count),
+                "r_max": _array(cutoff),
+                "prefactor": _array(math.sqrt(2 / cutoff)),
+            },
+        )
+    }
+    if settings.agnesi:
+        children["distance_transform"] = _module(
+            "mace.modules.radial.AgnesiTransform",
+            tensors={
+                "q": _array(0.9183),
+                "p": _array(4.5791),
+                "a": _array(1.0805),
+                "covalent_radii": _array(table),
+            },
+        )
+    children["cutoff_fn"] = _module(
+        "mace.modules.radial.PolynomialCutoff",
+        tensors={"p": _array(settings.cutoff_power, np.int32), "r_max": _array(cutoff)},
+    )
+    repulsion = _module(
+        "mace.modules.radial.ZBLBasis",
+        tensors={
+            "c": _array([0.1818, 0.5099, 0.2802, 0.02817]),
+            "p": _array(settings.cutoff_power, np.int32),
+            "covalent_radii": _array(table),
+            "a_exp": _array(0.300),
+            "a_prefactor": _array(0.4543),
+        },
+    )
+    attributes = {"out_dim": settings.bessel, "apply_cutoff": not late_cutoff}
+    block = _module("mace.modules.blocks.RadialEmbeddingBlock", attributes, **children)
+    return block, repulsion
+
+
+def random_record(settings, numbers=None):
+    """Return the module tree of an upstream model with random weights.
+
+    Args:
+        settings: Settings of the model.
+        numbers: Source of the weights. The calls have the order of the upstream constructor.
+    """
+    numbers = numbers or RandomNumbers(0)
+    heads, elements = len(settings.heads), len(settings.atomic_numbers)
+    hidden = render(parse(settings.hidden))
+    first_features = f"{scalars(parse(hidden))}x0e"
+    names = [settings.first] + [settings.later] * (settings.layers - 1)
+    late = "RealAgnosticResidualNonLinearInteractionBlock" in names
+    late = late if settings.apply_cutoff is None else not settings.apply_cutoff
+    attributes = {
+        "heads": settings.heads,
+        "lammps_mliap": False,
+        "apply_cutoff": not late,
+        "edge_irreps": settings.edge,
+        "use_reduced_cg": settings.reduced,
+        "use_agnostic_product": settings.one_product,
+        "use_so3": False,
+        "use_last_readout_only": False,
+        "use_edge_irreps_first": settings.edge_first,
+        "keep_last_layer_irreps": False,
+    }
+    children = {
+        "node_embedding": _module(
+            "mace.modules.blocks.LinearNodeEmbeddingBlock",
+            linear=_linear(f"{elements}x0e", first_features, numbers),
+        )
+    }
+    children["radial_embedding"], repulsion = _radial_embedding(settings, late)
+    if settings.repulsion:
+        attributes["pair_repulsion"] = True
+        children["pair_repulsion_fn"] = repulsion
+    children["spherical_harmonics"] = _module(
+        "e3nn.o3._spherical_harmonics.SphericalHarmonics",
+        {
+            "normalize": True,
+            "normalization": "component",
+            "irreps_in": "1x1o",
+            "irreps_out": render(harmonic_terms(settings.l_max)),
+            "_ls_list": tuple(range(settings.l_max + 1)),
+            "_lmax": settings.l_max,
+            "_is_range_lmax": True,
+        },
+    )
+    references = settings.references
+    if references is None:
+        references = -1.5 * np.arange(1, heads * elements + 1).reshape(heads, elements)
+    children["atomic_energies_fn"] = _module(
+        "mace.modules.blocks.AtomicEnergiesBlock",
+        tensors={"atomic_energies": _array(references)},
+    )
+    interactions, products, readouts = [], [], []
+    for index, name in enumerate(names):
+        last = index == settings.layers - 1
+        before = hidden if index else first_features
+        after = first_features if last else hidden
+        edge = render(parse(settings.edge)) if settings.edge else None
+        if index == 0 and edge:
+            edge = f"{scalars(parse(edge))}x0e" if settings.edge_first else None
+        interactions.append(_interaction(settings, name, before, after, edge, numbers))
+        residual = index > 0 or "Residual" in name
+        products.append(_product(settings, after, residual, numbers))
+        # With a single layer upstream uses the linear readout.
+        readouts.append(_readout(settings, after, last and index > 0, numbers))
+    children["interactions"] = _list(interactions)
+    children["products"] = _list(products)
+    children["readouts"] = _list(readouts)
+    if settings.kind == "ScaleShiftMACE":
+        scale = settings.scale or tuple(0.7 + 0.4 * index for index in range(heads))
+        shift = settings.shift or tuple(0.2 - 0.3 * index for index in range(heads))
+        children["scale_shift"] = _module(
+            "mace.modules.blocks.ScaleShiftBlock",
+            tensors={"scale": _array(scale), "shift": _array(shift)},
+        )
+    tensors = {
+        "atomic_numbers": _array(settings.atomic_numbers, np.int64),
+        "r_max": _array(settings.cutoff),
+        "num_interactions": _array(settings.layers, np.int64),
+    }
+    return ModuleRecord(f"mace.modules.models.{settings.kind}", attributes, tensors, children)
+
+
+def find(record, path):
+    """Return the module at a path with dots."""
+    for name in path.split(".") if path else ():
+        record = record.children[name]
+    return record
+
+
+def with_type(record, dtype):
+    """Return the tree with all real tensors in another type."""
+    return ModuleRecord(
+        record.kind,
+        dict(record.attributes),
+        {
+            name: _array(array, dtype if array.dtype.kind == "f" else array.dtype)
+            for name, array in record.tensors.items()
+        },
+        {name: with_type(child, dtype) for name, child in record.children.items()},
+    )
+
+
+# Parameters of the network, which excludes buffers
+
+
+def parameter_count(record):
+    """Count the weights that upstream trains."""
+    total = 0
+    for _, module in record.walk():
+        kind = module.kind.rpartition(".")[2]
+        if kind in ("Linear", "FullyConnectedTensorProduct", "_Layer", "LayerNorm"):
+            total += sum(module.tensors[name].size for name in ("weight", "bias") if name in module.tensors)
+        elif kind == "Contraction":
+            total += module.tensors["weights_max"].size
+        elif kind == "ParameterList":
+            total += sum(array.size for array in module.tensors.values())
+        else:
+            total += sum(module.tensors[name].size for name in ("alpha", "beta") if name in module.tensors)
+    return total
+
+
+# Evaluation
+
+
+def _sigmoid(x):
+    """Return the logistic function without an overflow, also for complex numbers."""
+    positive = x.real >= 0
+    small = np.exp(np.where(positive, -x, x))
+    return np.where(positive, 1, small) / (1 + small)
+
+
+FUNCTIONS = {SILU.name: lambda x: x * _sigmoid(x), SIGMOID.name: _sigmoid, "torch.tanh": np.tanh}
+
+
+def _kind(record):
+    return record.kind.rpartition(".")[2]
+
+
+def _tensor(record, name):
+    array = record.tensors[name]
+    return array.astype(np.float64) if array.dtype.kind == "f" else array
+
+
+def _apply_linear(record, values):
+    before, after = parse(record.attributes["irreps_in"]), parse(record.attributes["irreps_out"])
+    parts, weights, start = split(values, before), _tensor(record, "weight"), 0
+    results = [np.zeros((len(values), width, 2 * l + 1), values.dtype) for width, l, _ in after]
+    inputs = [sum(copies for copies, *kind in before if kind == list(term[1:])) for term in after]
+    for (part, (copies, *kind)), (o, (width, *to)) in itertools.product(
+        zip(parts, before, strict=True), enumerate(after)
+    ):
+        if kind == to:
+            weight = weights[start : start + copies * width].reshape(copies, width)
+            start += copies * width
+            results[o] += np.einsum("uw,zui->zwi", weight, part) / math.sqrt(inputs[o])
+    assert start == weights.size
+    bias, start = _tensor(record, "bias"), 0
+    for result, (width, *to) in zip(results, after, strict=True):
+        if bias.size and to == [0, 1]:
+            result += bias[start : start + width, None]
+            start += width
+    assert start == bias.size
+    return join(results)
+
+
+def _apply_convolution(record, features, attributes, weights):
+    first, second = parse(record.attributes["irreps_in1"]), parse(record.attributes["irreps_in2"])
+    found = convolution_paths(first, second, parse(record.attributes["irreps_out"]))
+    features, attributes = split(features, first), split(attributes, second)
+    results, start = [], 0
+    for i, j, (copies, degree, _) in found:
+        symbol = math.sqrt(2 * degree + 1) * wigner_3j(first[i][1], second[j][1], degree)
+        weight = weights[:, start : start + copies]
+        start += copies
+        results.append(
+            np.einsum("zu,ijk,zui,zj->zuk", weight, symbol, features[i], attributes[j][:, 0])
+        )
+    assert start == weights.shape[1]
+    return join(results)
+
+
+def _apply_element_product(record, features, attributes):
+    before, after = parse(record.attributes["irreps_in1"]), parse(record.attributes["irreps_out"])
+    elements, weights, start = attributes.shape[1], _tensor(record, "weight"), 0
+    results = [np.zeros((len(features), width, 2 * l + 1), features.dtype) for width, l, _ in after]
+    for (part, (copies, *kind)), (o, (width, *to)) in itertools.product(
+        zip(split(features, before), before, strict=True), enumerate(after)
+    ):
+        if kind == to:
+            count = copies * elements * width
+            weight = weights[start : start + count].reshape(copies, elements, width)
+            start += count
+            value = np.einsum("uvw,zui,zv->zwi", weight, part, attributes)
+            results[o] += value / math.sqrt(copies * elements)
+    assert start == weights.size
+    return join(results)
+
+
+def _apply_normalized(record, values):
+    values = FUNCTIONS[record.attributes["f"].name](values)
+    return values if record.attributes["_is_id"] else values * record.attributes["cst"]
+
+
+def _apply_activation(record, values):
+    acts = record.children["acts"].children.values()
+    parts, start = [], 0
+    for (copies, *_), act in zip(parse(record.attributes["irreps_in"]), acts, strict=True):
+        parts.append(_apply_normalized(act, values[:, start : start + copies]))
+        start += copies
+    return np.concatenate(parts, axis=1)
+
+
+def _apply_network(record, values):
+    if _kind(record) == "FullyConnectedNet":
+        for layer in record.children.values():
+            inputs, before, after = (layer.attributes[n] for n in ("h_in", "var_in", "var_out"))
+            weight = _tensor(layer, "weight")
+            if "act" in layer.children:
+                values = values @ (weight / math.sqrt(inputs * before))
+                values = _apply_normalized(layer.children["act"], values) * math.sqrt(after)
+            else:
+                values = values @ (weight / math.sqrt(inputs * before / after))
+        return values
+    for layer in record.children["net"].children.values():
+        kind = _kind(layer)
+        if kind == "Linear":
+            values = values @ _tensor(layer, "weight").T + _tensor(layer, "bias")
+        elif kind == "LayerNorm":
+            shifted = values - np.mean(values, axis=-1, keepdims=True)
+            variance = np.mean(shifted**2, axis=-1, keepdims=True)
+            values = shifted / np.sqrt(variance + layer.attributes["eps"])
+            values = values * _tensor(layer, "weight") + _tensor(layer, "bias")
+        else:
+            assert kind == "SiLU"
+            values = FUNCTIONS[SILU.name](values)
+    return values
+
+
+def _apply_gate(record, values):
+    names = ("irreps_scalars", "irreps_gates", "irreps_gated")
+    first, gates, gated = (parse(record.attributes[name]) for name in names)
+    count, opening = scalars(first), scalars(gates)
+    direct, gate = values[:, :count], values[:, count : count + opening]
+    if _kind(record) == "Gate":
+        direct = _apply_activation(record.children["act_scalars"], direct)
+        gate = _apply_activation(record.children["act_gates"], gate)
+    else:
+        a = record.attributes
+        direct = FUNCTIONS[a["_act_scalar"].name](direct) * a["_scalar_cst"]
+        gate = FUNCTIONS[a["_act_gate"].name](gate) * a["_gate_cst"]
+    results, start = [direct[..., None]], 0
+    for part, (copies, *_) in zip(split(values[:, count + opening :], gated), gated, strict=True):
+        results.append(part * gate[:, start : start + copies, None])
+        start += copies
+    return join(results)
+
+
+def _envelope(distance, cutoff, p):
+    x = distance / cutoff
+    value = (
+        1
+        - (p + 1) * (p + 2) / 2 * x**p
+        + p * (p + 2) * x ** (p + 1)
+        - p * (p + 1) / 2 * x ** (p + 2)
+    )
+    return value * (distance.real < cutoff)
+
+
+def _radial_features(record, distance, first, second):
+    """Return the basis and the cutoff that still has to be applied, or None."""
+    parts = record.children
+    p = int(parts["cutoff_fn"].tensors["p"])
+    cutoff = _envelope(distance, _tensor(parts["cutoff_fn"], "r_max"), p)
+    if "distance_transform" in parts:
+        transform = parts["distance_transform"]
+        assert _kind(transform) == "AgnesiTransform"
+        radii = _tensor(transform, "covalent_radii")
+        a, p, q = (_tensor(transform, name) for name in "apq")
+        ratio = distance / (0.5 * (radii[first] + radii[second]))
+        distance = 1 / (1 + a * ratio**q / (1 + ratio ** (q - p)))
+    basis = parts["bessel_fn"]
+    assert _kind(basis) == "BesselBasis"
+    waves = np.sin(_tensor(basis, "bessel_weights") * distance[:, None])
+    values = _tensor(basis, "prefactor") * waves / distance[:, None]
+    if not record.attributes.get("apply_cutoff", True):
+        return values, cutoff
+    return values * cutoff[:, None], None
+
+
+def _repulsion(record, distance, first, second):
+    """Return half of the repulsion of each edge."""
+    radii, power = _tensor(record, "covalent_radii"), _tensor(record, "a_exp")
+    length = _tensor(record, "a_prefactor") * 0.529 / (first**power + second**power)
+    x = distance / length
+    c = _tensor(record, "c")
+    screen = sum(k * np.exp(-s * x) for k, s in zip(c, (3.2, 0.9423, 0.4028, 0.2016), strict=True))
+    value = 14.3996 * first * second / distance * screen
+    p = int(record.tensors["p"])
+    return 0.5 * value * _envelope(distance, radii[first] + radii[second], p)
+
+
+def _sum_edges(values, receiver, count):
+    total = np.zeros((count, *values.shape[1:]), values.dtype)
+    np.add.at(total, receiver, values)
+    return total
+
+
+def _interact(block, attributes, features, angular, radial, cutoff, sender, receiver):
+    """Return the density of each atom and the residual that skips the products."""
+    kind, part = _kind(block), block.children
+    count, residual = len(features), None
+    given = features
+    features = _apply_linear(part["linear_up"], features)
+    nonlinear = kind == "RealAgnosticResidualNonLinearInteractionBlock"
+    if nonlinear:
+        source = _apply_linear(part["source_embedding"], attributes)[sender]
+        target = _apply_linear(part["target_embedding"], attributes)[receiver]
+        radial = np.concatenate([radial, source, target], axis=1)
+    weights = _apply_network(part["conv_tp_weights"], radial)
+    if cutoff is not None:
+        weights = weights * cutoff[:, None]
+    message = _apply_convolution(part["conv_tp"], features[sender], angular, weights)
+    message = _sum_edges(message, receiver, count)
+    if nonlinear:
+        density = np.tanh(_apply_network(part["density_fn"], radial) ** 2)
+        if cutoff is not None:
+            density = density * cutoff[:, None]
+        density = _sum_edges(density, receiver, count)
+        divisor = density * _tensor(block, "beta") + _tensor(block, "alpha")
+        message = _apply_linear(part["linear_1"], message) / divisor
+        message = _apply_gate(
+            part["equivariant_nonlin"], message + _apply_linear(part["linear_res"], features)
+        )
+        message = _apply_linear(part["linear_2"], message)
+        residual = _apply_linear(part["skip_tp"], given)
+    else:
+        message = _apply_linear(part["linear"], message) / _tensor(block, "avg_num_neighbors")
+        if kind == "RealAgnosticResidualInteractionBlock":
+            residual = _apply_element_product(part["skip_tp"], given, attributes)
+        else:
+            assert kind == "RealAgnosticInteractionBlock"
+            message = _apply_element_product(part["skip_tp"], message, attributes)
+    pieces = split(message, parse(part["reshape"].attributes["irreps"]))
+    return np.concatenate(pieces, axis=-1), residual
+
+
+def _contract(record, density, attributes):
+    """Apply all products of one output degree, highest order first as in a Horner scheme."""
+    order = record.attributes["correlation"]
+    later = record.children["weights"].tensors
+    weights = [_tensor(record, "weights_max")]
+    weights += [later[str(index)].astype(np.float64) for index in range(order - 1)]
+    results = []
+    for values, selector in zip(density, attributes, strict=True):
+        total = 0
+        for step, weight in enumerate(weights):
+            table = _tensor(record, f"U_matrix_{order - step}")
+            mixed = np.tensordot(table, np.einsum("e,ekc->kc", selector, weight), axes=1)
+            total = np.einsum("...ic,ci->...c", mixed + total, values)
+        # The channel comes before the component of the result.
+        results.append(np.moveaxis(total, -1, 0).ravel())
+    return np.array(results)
+
+
+def _multiply(block, density, residual, attributes):
+    if block.attributes.get("use_agnostic_product", False):
+        attributes = np.ones((len(density), 1))
+    parts = block.children["symmetric_contractions"].children["contractions"].children.values()
+    values = np.concatenate([_contract(part, density, attributes) for part in parts], axis=1)
+    values = _apply_linear(block.children["linear"], values)
+    return values + residual if block.attributes["use_sc"] and residual is not None else values
+
+
+def head_mask(count, width, heads, head):
+    """Keep the block of neighboring channels that belongs to one head."""
+    mask = np.zeros((count, width // heads, heads))
+    mask[:, :, head] = 1
+    return mask.transpose(0, 2, 1).reshape(count, width)
+
+
+def _read(block, values, head):
+    kind, part = _kind(block), block.children
+    if kind == "LinearReadoutBlock":
+        return _apply_linear(part["linear"], values)[:, head]
+    assert kind in ("NonLinearReadoutBlock", "NonLinearBiasReadoutBlock")
+    heads = block.attributes.get("num_heads", 1)
+    for name in ("linear_1", "linear_mid") if "linear_mid" in part else ("linear_1",):
+        values = _apply_activation(part["non_linearity"], _apply_linear(part[name], values))
+        if heads > 1:
+            values = values * head_mask(*values.shape, heads, head)
+    return _apply_linear(part["linear_2"], values)[:, head]
+
+
+def edge_vectors(positions, cell, sender, receiver, shifts):
+    """Return the vectors from the sender to the image of the receiver."""
+    return positions[receiver] - positions[sender] + shifts @ cell
+
+
+def _edges(positions, cell, cutoff):
+    """List all ordered pairs and images within the cutoff."""
+    count, reach = len(positions), (0, 0, 0)
+    if np.any(cell):
+        heights = 1 / np.linalg.norm(np.linalg.inv(cell), axis=0)
+        spread = np.ptp(positions @ np.linalg.inv(cell), axis=0)
+        reach = np.ceil(cutoff / heights + spread).astype(int)
+    images = np.array(list(itertools.product(*(range(-n, n + 1) for n in reach))))
+    sender, receiver, image = (
+        grid.ravel() for grid in np.indices((count, count, len(images)))
+    )
+    shifts = images[image].astype(float)
+    vectors = edge_vectors(positions, cell, sender, receiver, shifts)
+    distance = np.linalg.norm(vectors, axis=1)
+    keep = (distance < cutoff) & ((sender != receiver) | np.any(shifts != 0, axis=1))
+    return sender[keep], receiver[keep], shifts[keep]
+
+
+def head_index(record, head):
+    """Return the position of a head and refuse a choice that is missing or unknown."""
+    names = tuple(record.attributes.get("heads", ("Default",)))
+    if head is None and len(names) == 1:
+        return 0
+    if head not in names:
+        raise ValueError(f"Choose one of the heads {', '.join(names)}, not {head}")
+    return names.index(head)
+
+
+def _atom_energies(record, numbers, positions, cell, edges, head):
+    """Return the parts of the energy of each atom."""
+    part = record.children
+    species = [record.tensors["atomic_numbers"].tolist().index(number) for number in numbers]
+    attributes = np.eye(len(record.tensors["atomic_numbers"]))[species]
+    sender, receiver, shifts = edges
+    vectors = edge_vectors(positions, cell, sender, receiver, shifts)
+    distance = np.sqrt(np.sum(vectors * vectors, axis=1))
+    lmax = part["spherical_harmonics"].attributes["_lmax"]
+    units = vectors / distance[:, None]
+    angular = np.concatenate([harmonics(units, degree) for degree in range(lmax + 1)], axis=1)
+    ends = numbers[sender], numbers[receiver]
+    radial, cutoff = _radial_features(part["radial_embedding"], distance, *ends)
+    references = np.atleast_2d(_tensor(part["atomic_energies_fn"], "atomic_energies"))
+    result = {"reference": attributes @ references[head]}
+    result["repulsion"] = np.zeros(len(numbers), complex)
+    if "pair_repulsion_fn" in part:
+        values = _repulsion(part["pair_repulsion_fn"], distance, *ends)
+        result["repulsion"] = _sum_edges(values, receiver, len(numbers))
+    features = _apply_linear(part["node_embedding"].children["linear"], attributes + 0j)
+    kept = []
+    layers = (part[name].children.values() for name in ("interactions", "products"))
+    for interaction, product in zip(*layers, strict=True):
+        density, residual = _interact(
+            interaction, attributes, features, angular, radial, cutoff, sender, receiver
+        )
+        features = _multiply(product, density, residual, attributes)
+        kept.append(features)
+    readouts = list(part["readouts"].children.values())
+    if len(readouts) == 1:
+        kept = kept[-1:]
+    result["network"] = sum(
+        _read(block, values, head) for block, values in zip(readouts, kept, strict=True)
+    )
+    inside = result["network"] + result["repulsion"]
+    if _kind(record) == "ScaleShiftMACE":
+        block = part["scale_shift"]
+        scale, shift = (np.atleast_1d(_tensor(block, name))[head] for name in ("scale", "shift"))
+        inside = scale * inside + shift
+    else:
+        assert _kind(record) == "MACE"
+    result["total"] = result["reference"] + inside
+    return result
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """Results in eV and Angstrom.
+
+    Attributes:
+        atoms: Complete energy of each atom with reference energy, repulsion, scale and shift.
+        parts: Reference energy, repulsion and network output of each atom before the scale.
+        forces: Negative derivatives by the positions.
+        virial: Negative derivative by a symmetric strain, the sign of upstream.
+    """
+
+    atoms: np.ndarray
+    parts: dict
+    forces: np.ndarray
+    virial: np.ndarray
+
+    @property
+    def energy(self):
+        return float(np.sum(self.atoms))
+
+
+def energies(record, numbers, positions, cell=None, head=None):
+    """Return the complete energy of each atom without derivatives."""
+    numbers, positions = np.asarray(numbers), np.asarray(positions, dtype=float)
+    cell = np.zeros((3, 3)) if cell is None else np.asarray(cell, dtype=float)
+    edges = _edges(positions, cell, float(record.tensors["r_max"]))
+    index = head_index(record, head)
+    return _atom_energies(record, numbers, positions + 0j, cell, edges, index)["total"].real
+
+
+def evaluate(record, numbers, positions, cell=None, head=None):
+    """Evaluate a stored model for one structure.
+
+    Args:
+        record: Module tree of a ``MACE`` or ``ScaleShiftMACE``.
+        numbers: Atomic numbers.
+        positions: Positions in Angstrom.
+        cell: Lattice vectors in rows, or None for a molecule.
+        head: Name of the head. A model with one head needs no name.
+    """
+    numbers, positions = np.asarray(numbers), np.asarray(positions, dtype=float)
+    cell = np.zeros((3, 3)) if cell is None else np.asarray(cell, dtype=float)
+    edges = _edges(positions, cell, float(record.tensors["r_max"]))
+    index = head_index(record, head)
+
+    def total(moved, strain):
+        moved, strained = moved + moved @ strain, cell + cell @ strain
+        return _atom_energies(record, numbers, moved, strained, edges, index)
+
+    still = np.zeros((3, 3))
+    parts = {name: value.real for name, value in total(positions + 0j, still).items()}
+    forces = np.zeros_like(positions)
+    for place in np.ndindex(positions.shape):
+        moved = positions + 0j
+        moved[place] += 1j * STEP
+        forces[place] = -np.sum(total(moved, still)["total"]).imag / STEP
+    virial = np.zeros((3, 3))
+    for a, b in itertools.combinations_with_replacement(range(3), 2):
+        strain = np.zeros((3, 3), complex)
+        strain[a, b] += 0.5j * STEP
+        strain[b, a] += 0.5j * STEP
+        virial[a, b] = virial[b, a] = -np.sum(total(positions + 0j, strain)["total"]).imag / STEP
+    return Evaluation(parts.pop("total"), parts, forces, virial)
