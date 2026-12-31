@@ -69,10 +69,12 @@ from mlx_atomistic.qc.integrals import (
     build_ri_integrals,
 )
 from mlx_atomistic.qc.mol_grids import (
+    _AO_CACHE_BUDGET_BYTES,
     GridLevel,
     MolecularGrid,
+    _GridAOPlan,
+    _plan_grid_ao_cache,
     build_molecular_grid,
-    prepare_grid_ao_cache,
 )
 from mlx_atomistic.qc.mol_xc import (
     FunctionalSpec,
@@ -1018,6 +1020,10 @@ class RKSConfig:
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
         ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
+        ao_cache_budget_bytes: Maximum bytes of host AO values and gradients
+            retained between XC passes. ``None`` keeps the 64 MiB all-or-stream
+            default. A nonnegative integer retains as many complete leading
+            batches as fit. Zero streams every batch.
     """
 
     functional: str | FunctionalSpec = "pbe"
@@ -1037,9 +1043,13 @@ class RKSConfig:
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
     ozaki_min_ops: int = 2**31
+    ao_cache_budget_bytes: int | None = None
 
     def __post_init__(self) -> None:
         resolve_functional(self.functional)
+        if self.ao_cache_budget_bytes is not None:
+            budget = _require_nonneg_int(self.ao_cache_budget_bytes, "ao_cache_budget_bytes")
+            object.__setattr__(self, "ao_cache_budget_bytes", budget)
         if not isinstance(self.grid_level, str) or self.grid_level not in (
             "coarse",
             "medium",
@@ -1134,6 +1144,10 @@ class UKSConfig:
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
         ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
+        ao_cache_budget_bytes: Maximum bytes of host AO values and gradients
+            retained between XC passes of each SCF stage. ``None`` keeps the
+            64 MiB all-or-stream default. A nonnegative integer retains as
+            many complete leading batches as fit. Zero streams every batch.
     """
 
     functional: str | FunctionalSpec = "pbe"
@@ -1155,9 +1169,13 @@ class UKSConfig:
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
     ozaki_min_ops: int = 2**31
+    ao_cache_budget_bytes: int | None = None
 
     def __post_init__(self) -> None:
         resolve_functional(self.functional)
+        if self.ao_cache_budget_bytes is not None:
+            budget = _require_nonneg_int(self.ao_cache_budget_bytes, "ao_cache_budget_bytes")
+            object.__setattr__(self, "ao_cache_budget_bytes", budget)
         if not isinstance(self.grid_level, str) or self.grid_level not in (
             "coarse",
             "medium",
@@ -1815,6 +1833,18 @@ def _warn_about_left_state(
     warnings.warn(msg, RuntimeWarning, stacklevel=stacklevel + 1)
 
 
+def _scf_grid_plan(
+    basis: BasisSet, grid: MolecularGrid, spec: FunctionalSpec, budget: int | None
+) -> _GridAOPlan:
+    """Only SCF builders that release each streamed batch opt into a partial cache."""
+
+    return _plan_grid_ao_cache(
+        basis, grid, deriv=1 if spec.is_gga else 0,
+        cache_budget_bytes=_AO_CACHE_BUDGET_BYTES if budget is None else budget,
+        allow_partial=budget is not None,
+    )
+
+
 def run_rks(
     integrals: RIIntegrals,
     basis: BasisSet,
@@ -1891,9 +1921,13 @@ def run_rks(
     n_aux = integrals.n_aux
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     exchange_cols = n_occ if initial_density is None else n_ao
+    ao_plan = _scf_grid_plan(basis, grid, spec, cfg.ao_cache_budget_bytes)
+    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     _memory.admit_scf(
         integrals,
         channels=1,
+        grid_plan=ao_plan,
+        grid_fp32=resolved_grid_backend == "mlx_fp32",
         history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
         lr_bytes=0 if b_lr is None else b_lr.nbytes,
@@ -1950,7 +1984,6 @@ def run_rks(
             has_initial_density=initial_density is not None,
         )
     rhf_exec_cfg = replace(rhf_plan_cfg, backend=resolved_backend)
-    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
 
     ortho = np.ascontiguousarray(
         s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
@@ -1962,7 +1995,7 @@ def run_rks(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
-    ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
+    ao_cache = ao_plan.materialize()
 
     c_occ: np.ndarray | None
     if initial_guess is not None:
@@ -2562,9 +2595,13 @@ def _run_uks_scf(
     spec = resolve_functional(cfg.functional if functional is None else functional)
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     exchange_cols = n_alpha if initial_density is None else n_ao
+    ao_plan = _scf_grid_plan(basis, grid, spec, cfg.ao_cache_budget_bytes)
+    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     _memory.admit_scf(
         integrals,
         channels=2,
+        grid_plan=ao_plan,
+        grid_fp32=resolved_grid_backend == "mlx_fp32",
         history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=exchange_cols if spec.hf_exchange_alpha or b_lr is not None else 0,
         lr_bytes=0 if b_lr is None else b_lr.nbytes,
@@ -2624,7 +2661,6 @@ def _run_uks_scf(
             has_initial_density=initial_density is not None,
         )
     uhf_exec_cfg = replace(uhf_plan_cfg, backend=resolved_backend)
-    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
 
     ortho = np.ascontiguousarray(
         s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
@@ -2646,7 +2682,7 @@ def _run_uks_scf(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
-    ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
+    ao_cache = ao_plan.materialize()
 
     def build_vxc(
         p_alpha: np.ndarray, p_beta: np.ndarray, floor: float

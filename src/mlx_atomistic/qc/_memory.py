@@ -10,6 +10,7 @@ from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent
 
 if TYPE_CHECKING:
     from mlx_atomistic.qc.integrals import RIIntegrals
+    from mlx_atomistic.qc.mol_grids import _GridAOPlan
 
 
 def ri_build_bytes(n_ao: int, n_aux: int) -> int:
@@ -26,6 +27,31 @@ def admit_integrals(n_ao: int, scf_aux: int, mp2_aux: int = 0) -> None:
     _admission.cover_workspace(peak)
 
 
+def _xc_workspace_bytes(
+    n: int, points: int, *, channels: int, gga: bool, metal: bool
+) -> int:
+    """Estimate a live XC batch separately from the cache's FP64 AO payload."""
+
+    # Symmetric densities, accumulators, results and a matrix product. The
+    # two spins use the same panel workspace in sequence. In a GGA, weighted
+    # AO values and one gradient product coexist in _chunk_vxc_cpu.
+    matrices = (3 * channels + 1) * n**2
+    panels = points * n * (2 if gga else 1)
+    # Allow 64 vectors for both spins' densities, weights and XC outputs
+    # across a batch boundary, plus masked functional work (LYP/PBE or LDA).
+    pointwise = points * (64 + (96 if gga else 32))
+    host = 8 * (matrices + panels + pointwise)
+    if not metal or not points:
+        return host
+
+    # Previous, staged and current FP32 AO panels, transpose and GEMM work,
+    # density uploads and padded results. Pointwise XC still runs on the host.
+    pn = _fp32_padded_extent(n) if n >= 64 else n
+    pg = _fp32_padded_extent(points) if min(n, points) >= 64 else points
+    components = 4 if gga else 1
+    return host + 4 * ((2 * channels + 3) * pn**2 + (3 * components + 6) * pn * pg + 24 * pg)
+
+
 def admit_scf(
     integrals: RIIntegrals,
     *,
@@ -34,11 +60,14 @@ def admit_scf(
     exchange_columns: int,
     lr_bytes: int = 0,
     response_bytes: int = 0,
+    grid_plan: _GridAOPlan | None = None,
+    grid_fp32: bool = False,
 ) -> None:
     """Count shared inputs once and forecast dense orbital and DIIS storage.
 
     ``response_bytes`` is what an environment that relaxes with the density
-    holds in addition. It is still to be allocated, like the SCF arrays.
+    holds in addition. A molecular grid adds retained and streamed AO arrays
+    as well as the workspace used to form the XC potentials.
     """
     # Three shared matrices plus density, Fock, coefficients, error and a
     # Fock/error pair per DIIS record in each spin channel.
@@ -50,6 +79,11 @@ def admit_scf(
     n_aux = max(integrals.n_aux, lr_bytes // (8 * n**2))
     scratch += 2 * min(n_aux * row, max(row, _EXCHANGE_PANEL_BYTES))
     scratch += response_bytes
+    if grid_plan is not None:
+        scratch += grid_plan.peak_bytes + _xc_workspace_bytes(
+            n, min(grid_plan.chunk_size, grid_plan.grid.n_grid),
+            channels=channels, gga=grid_plan.deriv == 1, metal=grid_fp32,
+        )
     resident = resident_factor_bytes(integrals, integrals.b_tensor) + lr_bytes
     _admission.admit(int(resident) + scratch, additional_bytes=scratch)
 
