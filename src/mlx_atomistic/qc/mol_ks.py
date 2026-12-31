@@ -51,6 +51,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
     _validate_scf_guess,
@@ -1984,8 +1985,8 @@ def run_rks(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
         config: Optional `RKSConfig`. Uses defaults when omitted.
-        initial_guess: Orbitals from `project_scf_guess` for these integrals.
-            Mutually exclusive with `initial_density`.
+        initial_guess: Guess from `project_scf_guess` or `minao_scf_guess` for
+            these integrals. Mutually exclusive with `initial_density`.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix. Uses the core Hamiltonian guess when omitted. A ``RuntimeWarning``
             is raised if the SCF leaves a stationary state reached from it.
@@ -2028,7 +2029,8 @@ def run_rks(
     n_aux = integrals.n_aux
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     fock_bytes, full_plan, lr_plan = _plan_fp32_pair(cfg.backend, integrals, b_lr)
-    exchange_cols = n_occ if initial_density is None else n_ao
+    atomic_cols = _atomic_columns(initial_guess)
+    exchange_cols = max((n_occ, *atomic_cols)) if initial_density is None else n_ao
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     ao_plan = _scf_grid_plan(
         basis, grid, spec, cfg.ao_cache_budget_bytes,
@@ -2084,7 +2086,7 @@ def run_rks(
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
     resolved_backend, blocks, lr_blocks = _plan_ks_exchange(
-        rhf_plan_cfg, integrals, b_lr, (n_occ,), need_full_k=need_full_k,
+        rhf_plan_cfg, integrals, b_lr, (n_occ, *atomic_cols), need_full_k=need_full_k,
         has_initial_density=initial_density is not None,
     )
     rhf_exec_cfg = replace(rhf_plan_cfg, backend=resolved_backend)
@@ -2108,17 +2110,18 @@ def run_rks(
             initial_guess, integrals, spin=0, lindep_ao=cfg.lindep_ao,
             channels=1, other_start=initial_density,
         )
-        initial_density = initial_guess._densities()[0]
-    if initial_density is None:
+        (density,), (c_occ,) = initial_guess._start(1)
+        if not atomic_cols:
+            initial_density = density
+        # A sum of atomic densities is no state that the caller chose, so it
+        # follows the rules of the default start below.
+    elif initial_density is None:
         _, _, c_occ, p_spin, p_orth, _ = _diagonalize_spin_fock(h_core, ortho, n_occ)
         density = 2.0 * p_spin
     else:
-        if initial_guess is None:
-            density = _validate_initial_density(initial_density, n_ao)
-            c_occ = None
-        else:
-            density = initial_density
-            c_occ = initial_guess.occupied_coefficients[0]
+        density = _validate_initial_density(initial_density, n_ao)
+        c_occ = None
+    if initial_guess is not None or initial_density is not None:
         s_x = overlap @ ortho
         p_orth = 0.5 * (s_x.T @ density @ s_x)
 
@@ -2157,6 +2160,8 @@ def run_rks(
                     fp32_lr = _MetalFP32KSJKBuilder(b_lr, plan=lr_plan)
             for it in range(1, cfg.max_iterations + 1):
                 iterations = it
+                # The factor of an atomic start has its own width.
+                width = -1 if it == 1 else 0
                 if resolved_backend == "mlx_fp32":
                     assert fp32_jk is not None
                     coulomb, k_half, step_infos = fp32_jk.build_rks_jk(
@@ -2175,7 +2180,7 @@ def run_rks(
                             k_half, step_infos = _build_exchange_half(
                                 b_tensor,
                                 c_occ,
-                                p_blk=blocks[0],
+                                p_blk=blocks[width],
                                 config=rhf_exec_cfg,
                             )
                             gemm_infos.extend(step_infos)
@@ -2206,7 +2211,7 @@ def run_rks(
                             )
                         else:
                             k_lr_half, infos = _build_exchange_half(
-                                b_lr, c_occ, p_blk=lr_blocks[0], config=rhf_exec_cfg,
+                                b_lr, c_occ, p_blk=lr_blocks[width], config=rhf_exec_cfg,
                             )
                         gemm_infos.extend(_lr_routes(infos, from_density=c_occ is None))
                     elif c_occ is not None:
@@ -2555,8 +2560,8 @@ def run_uks(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
         config: Optional `UKSConfig`. Uses defaults when omitted.
-        initial_guess: Orbitals from `project_scf_guess` for these integrals.
-            Mutually exclusive with `initial_density`. A projected guess
+        initial_guess: Guess from `project_scf_guess` or `minao_scf_guess` for
+            these integrals. Mutually exclusive with `initial_density`. This guess
             keeps automatic charge-transfer recovery enabled.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
@@ -2724,7 +2729,8 @@ def _run_uks_scf(
     spec = resolve_functional(cfg.functional if functional is None else functional)
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     fock_bytes, full_plan, lr_plan = _plan_fp32_pair(cfg.backend, integrals, b_lr)
-    exchange_cols = n_alpha if initial_density is None else n_ao
+    atomic_cols = _atomic_columns(initial_guess)
+    exchange_cols = max((n_alpha, *atomic_cols)) if initial_density is None else n_ao
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
     ao_plan = _scf_grid_plan(
         basis, grid, spec, cfg.ao_cache_budget_bytes,
@@ -2783,7 +2789,7 @@ def _run_uks_scf(
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
     resolved_backend, blocks, lr_blocks = _plan_ks_exchange(
-        uhf_plan_cfg, integrals, b_lr, (n_alpha, n_beta), need_full_k=need_full_k,
+        uhf_plan_cfg, integrals, b_lr, (n_alpha, n_beta, *atomic_cols), need_full_k=need_full_k,
         has_initial_density=initial_density is not None,
     )
     uhf_exec_cfg = replace(uhf_plan_cfg, backend=resolved_backend)
@@ -2855,8 +2861,10 @@ def _run_uks_scf(
             initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
             channels=2, other_start=initial_density,
         )
-        initial_density = initial_guess._densities()
-    if initial_density is None:
+        (p_a, p_b), (c_occ_a, c_occ_b) = initial_guess._start(2)
+        if not atomic_cols:
+            initial_density = (p_a, p_b)
+    elif initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
             overlap,
@@ -2866,12 +2874,9 @@ def _run_uks_scf(
             mix_homo_lumo=cfg.mix_homo_lumo,
         )
     else:
-        if initial_guess is None:
-            p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
-            c_occ_a = c_occ_b = None
-        else:
-            p_a, p_b = initial_density
-            c_occ_a, c_occ_b = initial_guess.occupied_coefficients
+        p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        c_occ_a = c_occ_b = None
+    if initial_guess is not None or initial_density is not None:
         s_x = overlap @ ortho
         p_orth_a = s_x.T @ p_a @ s_x
         p_orth_a = 0.5 * (p_orth_a + p_orth_a.T)
@@ -2917,6 +2922,8 @@ def _run_uks_scf(
                     fp32_lr = _MetalFP32KSJKBuilder(b_lr, plan=lr_plan)
             for it in range(1, cfg.max_iterations + 1):
                 iterations = it
+                # The factor of an atomic start has its own width in both spins.
+                w_a, w_b = (-1, -1) if it == 1 and atomic_cols else (0, 1)
                 p_tot = p_a + p_b
                 if resolved_backend == "mlx_fp32":
                     assert fp32_jk is not None
@@ -2937,11 +2944,11 @@ def _run_uks_scf(
                     if need_full_k:
                         if resolved_backend == "ozaki":
                             k_a, infos_a = _ozaki_spin_exchange(
-                                b_tensor, p_a, c_occ_a, blocks[0], uhf_exec_cfg,
+                                b_tensor, p_a, c_occ_a, blocks[w_a], uhf_exec_cfg,
                             )
                             gemm_infos.extend(infos_a)
                             k_b, infos_b = _ozaki_spin_exchange(
-                                b_tensor, p_b, c_occ_b, blocks[1], uhf_exec_cfg,
+                                b_tensor, p_b, c_occ_b, blocks[w_b], uhf_exec_cfg,
                             )
                             gemm_infos.extend(infos_b)
                         else:
@@ -2968,10 +2975,10 @@ def _run_uks_scf(
                 elif need_lr_k and resolved_backend == "ozaki":
                     assert b_lr is not None
                     k_lr_a, infos_a = _ozaki_spin_exchange(
-                        b_lr, p_a, c_occ_a, lr_blocks[0], uhf_exec_cfg,
+                        b_lr, p_a, c_occ_a, lr_blocks[w_a], uhf_exec_cfg,
                     )
                     k_lr_b, infos_b = _ozaki_spin_exchange(
-                        b_lr, p_b, c_occ_b, lr_blocks[1], uhf_exec_cfg,
+                        b_lr, p_b, c_occ_b, lr_blocks[w_b], uhf_exec_cfg,
                     )
                     gemm_infos.extend(_lr_routes(infos_a, from_density=c_occ_a is None))
                     gemm_infos.extend(_lr_routes(infos_b, from_density=c_occ_b is None))

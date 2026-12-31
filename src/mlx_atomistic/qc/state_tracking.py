@@ -202,7 +202,7 @@ def _cross_overlap_bytes(basis_ref: BasisSet, basis_target: BasisSet) -> int:
         # Flattening one shell pair takes up to 7 values per primitive pair, but it
         # ends before the slices and tables, which need at least 9.
         tables = prims * (powers * (l_a + l_b + 1) + 5)
-        blocks = 1 + basis_ref.spherical * ((l_a >= 2) + (l_b >= 2))
+        blocks = 1 + basis_ref.spherical * (l_a >= 2) + basis_target.spherical * (l_b >= 2)
         products = prims * (cart + 4) + shells * cart * blocks
         largest = max(largest, shells + prims * (8 + 3 * powers) + max(tables, products))
     return 8 * (basis_ref.n_ao * basis_target.n_ao + largest)
@@ -324,6 +324,11 @@ def compute_cross_ao_overlap(
             f"got {basis_ref.spherical} vs {basis_target.spherical}"
         )
         raise ValueError(msg)
+    return _cross_ao_overlap(basis_ref, basis_target)
+
+
+def _cross_ao_overlap(basis_ref: BasisSet, basis_target: BasisSet) -> np.ndarray:
+    """Compute the overlap of any two basis sets, each in its own angular convention."""
 
     _admission.admit(additional_bytes=_cross_overlap_bytes(basis_ref, basis_target))
     sides: list[dict[int, list[_ContractedSubShell]]] = [{}, {}]

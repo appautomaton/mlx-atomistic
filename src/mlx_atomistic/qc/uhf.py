@@ -35,6 +35,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
     _validate_optional_fingerprint,
@@ -1687,8 +1688,8 @@ def run_uhf(
             directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
             unavailable.
         config: Optional `UHFConfig`. Uses defaults when omitted.
-        initial_guess: Orbitals from `project_scf_guess` for these integrals.
-            Mutually exclusive with `initial_density`.
+        initial_guess: Guess from `project_scf_guess` or `minao_scf_guess` for
+            these integrals. Mutually exclusive with `initial_density`.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
             The run does not keep a stationary state with an occupied orbital
@@ -1787,9 +1788,10 @@ def run_uhf(
     n_beta = (n_elec - resolved_spin) // 2
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    atomic_cols = _atomic_columns(initial_guess)
     _memory.admit_scf(
         integrals, channels=2, history=min(cfg.diis_space, cfg.max_iterations),
-        exchange_columns=n_alpha if initial_density is None else n_ao,
+        exchange_columns=max((n_alpha, *atomic_cols)) if initial_density is None else n_ao,
     )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
@@ -1809,11 +1811,11 @@ def run_uhf(
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
         raise ValueError(msg)
-    backend, (p_blk_a, p_blk_b) = plan_exchange(
+    backend, (p_blk_a, p_blk_b, *atomic_blks) = plan_exchange(
         cfg,
         n_ao,
         n_aux,
-        (n_alpha, n_beta),
+        (n_alpha, n_beta, *atomic_cols),
         extra_factors=integrals.b_tensor_mp2,
         has_initial_density=initial_density is not None,
     )
@@ -1839,8 +1841,12 @@ def run_uhf(
             initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
             channels=2, other_start=initial_density,
         )
-        initial_density = initial_guess._densities()
-    if initial_density is None:
+        (p_a, p_b), (c_occ_a, c_occ_b) = initial_guess._start(2)
+        if not atomic_cols:
+            initial_density = init_pair = (p_a, p_b)
+        # A sum of atomic densities is no state that the caller chose, so it
+        # follows the rules of the default start below.
+    elif initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
             overlap,
@@ -1850,13 +1856,9 @@ def run_uhf(
             mix_homo_lumo=cfg.mix_homo_lumo,
         )
     else:
-        if initial_guess is None:
-            p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
-            c_occ_a = c_occ_b = None
-        else:
-            p_a, p_b = initial_density
-            c_occ_a, c_occ_b = initial_guess.occupied_coefficients
-        init_pair = (p_a, p_b)
+        init_pair = p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        c_occ_a = c_occ_b = None
+    if initial_guess is not None or initial_density is not None:
         s_x = overlap @ ortho
         p_orth_a = s_x.T @ p_a @ s_x
         p_orth_a = 0.5 * p_orth_a + 0.5 * p_orth_a.T
@@ -1918,8 +1920,9 @@ def run_uhf(
                         c_occ_a,
                         c_occ_b,
                         e_nuc,
-                        p_blk_a=p_blk_a,
-                        p_blk_b=p_blk_b,
+                        # The factor of an atomic start has its own width.
+                        p_blk_a=atomic_blks[0] if it == 1 and atomic_blks else p_blk_a,
+                        p_blk_b=atomic_blks[0] if it == 1 and atomic_blks else p_blk_b,
                         config=cfg,
                     )
                     gemm_infos.extend(step_infos)
