@@ -1258,6 +1258,26 @@ def energies(record, numbers, positions, cell=None, head=None):
     return _atom_energies(record, numbers, positions + 0j, cell, edges, index)["total"].real
 
 
+def derivatives(function, positions, cell):
+    """Return forces and virial of a sum of energies from steps along the imaginary axis."""
+
+    def slope(moved, strain):
+        energies = function(moved + moved @ strain, cell + cell @ strain)
+        return np.sum(energies).imag / STEP
+
+    forces, virial = np.zeros_like(positions), np.zeros((3, 3))
+    for place in np.ndindex(positions.shape):
+        moved = positions + 0j
+        moved[place] += 1j * STEP
+        forces[place] = -slope(moved, np.zeros((3, 3)))
+    for a, b in itertools.combinations_with_replacement(range(3), 2):
+        strain = np.zeros((3, 3), complex)
+        strain[a, b] += 0.5j * STEP
+        strain[b, a] += 0.5j * STEP
+        virial[a, b] = virial[b, a] = -slope(positions + 0j, strain)
+    return forces, virial
+
+
 def evaluate(record, numbers, positions, cell=None, head=None):
     """Evaluate a stored model for one structure.
 
@@ -1273,21 +1293,9 @@ def evaluate(record, numbers, positions, cell=None, head=None):
     edges = _edges(positions, cell, float(record.tensors["r_max"]))
     index = head_index(record, head)
 
-    def total(moved, strain):
-        moved, strained = moved + moved @ strain, cell + cell @ strain
+    def parts(moved, strained):
         return _atom_energies(record, numbers, moved, strained, edges, index)
 
-    still = np.zeros((3, 3))
-    parts = {name: value.real for name, value in total(positions + 0j, still).items()}
-    forces = np.zeros_like(positions)
-    for place in np.ndindex(positions.shape):
-        moved = positions + 0j
-        moved[place] += 1j * STEP
-        forces[place] = -np.sum(total(moved, still)["total"]).imag / STEP
-    virial = np.zeros((3, 3))
-    for a, b in itertools.combinations_with_replacement(range(3), 2):
-        strain = np.zeros((3, 3), complex)
-        strain[a, b] += 0.5j * STEP
-        strain[b, a] += 0.5j * STEP
-        virial[a, b] = virial[b, a] = -np.sum(total(positions + 0j, strain)["total"]).imag / STEP
-    return Evaluation(parts.pop("total"), parts, forces, virial)
+    still = {name: value.real for name, value in parts(positions + 0j, cell).items()}
+    forces, virial = derivatives(lambda *moved: parts(*moved)["total"], positions, cell)
+    return Evaluation(still.pop("total"), still, forces, virial)
