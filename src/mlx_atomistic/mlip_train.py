@@ -937,12 +937,10 @@ def _descriptor_workspace_values(
         len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
     )
     if angular_terms and neighbors > 1:
-        if width is None:
-            centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
-            pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
-        else:
-            # Local force gradients can keep intermediates from every group live.
-            pair_values += atoms * width**2 * (32 + 10 * angular_terms + len(config.species_pairs))
+        # Concatenation and force derivatives can keep every lazy chunk live.
+        # Budget all centers, including when a full-degree row selects dense geometry.
+        per_angle = 32 + 10 * angular_terms + len(config.species_pairs)
+        pair_values += atoms * neighbors**2 * per_angle
     return pair_values + 4 * atoms * config.descriptor_dim
 
 
@@ -1769,7 +1767,8 @@ class MLIPEnsemble:
     and reference energies on the host in float64. Only ``predict`` computes spreads.
     """
 
-    uses_neighbor_list = False
+    # Dense evaluation is allowed. Supplied candidates must be current and complete.
+    uses_neighbor_list: bool | None = None
     supports_compile = False
     supports_virial = False
     supports_npt = False
@@ -1809,6 +1808,11 @@ class MLIPEnsemble:
     def __len__(self) -> int:
         """Return ensemble member count."""
         return len(self._models)
+
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the physical radius any supplied MD neighbor list must cover."""
+        return self.cutoff
 
     @property
     def models(self) -> tuple[BehlerParrinelloMLP, ...]:
