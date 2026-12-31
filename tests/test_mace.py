@@ -313,7 +313,8 @@ def test_gate_2_edge_basis(each_model):
     species, first, second = rng.integers(0, 3, 9), *rng.integers(0, 9, (2, 30))
     pairs = PairList(mx.array(first), mx.array(second), *[None] * 4)
     given = mx.array(vectors, dtype=mx.float64)
-    basis, angular = model._edge_basis(mx.array(species), pairs, given)
+    kinds = mx.array(np.eye(3)[species], dtype=mx.float64)
+    basis, _, angular, _ = model._edges(mx.array(species), kinds, pairs, given)
     config = model.config
     reference = ReferenceMACE(config, model.parameters)
     expected = [
@@ -340,8 +341,8 @@ def test_gate_2_layers(each_model, case):
         for i, j, sign in ((a, b, 1), (b, a, -1))
         if a >= 0
     ]
-    basis, angular = model._edge_basis(species, pairs, vectors)
     one_hot = mx.array(np.eye(3)[kinds], dtype=mx.float64)
+    shared = model._edges(species, one_hot, pairs, vectors)
     limit = limits.G2_OPERATOR_RELATIVE
 
     rng = np.random.default_rng(8)
@@ -351,8 +352,9 @@ def test_gate_2_layers(each_model, case):
     for layer, degrees in ((0, 1), (1, highest + 1)):
         weights = mace._Layer(model.parameters, f"layers.{layer}.")
         arrays = [mx.array(block, dtype=mx.float64) for block in blocks[:degrees]]
-        density = model._density(weights, arrays, one_hot, basis, angular, pairs)
+        density = model._density(weights, arrays, one_hot, shared)
         expected = reference.density(layer, kinds, blocks[:degrees], edges)
+        expected = [block / model.config.mean_neighbors for block in expected]
         limits.check("density", relative(density, np.concatenate(expected, axis=1)), limit)
 
     chosen = rng.normal(size=(len(kinds), model._products[highest].count, 4))
@@ -574,7 +576,7 @@ def test_damaged_and_existing_packages_are_refused(tmp_path):
         MACEModel.load(tmp_path / "model")
 
 
-@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v3", None])
+@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v4", None])
 def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
     """The checksums of these packages are valid, so only the version can stop them."""
     description = MACEModel(small_config()).describe()

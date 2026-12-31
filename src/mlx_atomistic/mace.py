@@ -22,7 +22,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from itertools import combinations_with_replacement
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -65,11 +65,23 @@ MACE_CONVENTION = "mlx-atomistic.mace.v1"
 # The same equations with messages of higher degree. A model with scalar messages keeps the first
 # version, so older versions of this package can read it.
 MACE_MESSAGE_CONVENTION = "mlx-atomistic.mace.v2"
+# The same equations with the settings in ``_GENERAL_SETTINGS``.
+MACE_GENERAL_CONVENTION = "mlx-atomistic.mace.v3"
 
 # Scales SiLU so that its mean square is one for a standard normal input.
 _SILU_SCALE = 1.6765324703310907
+# The same for the sigmoid that gates features of higher degree in nonlinear interactions.
+_GATE_SCALE = 1.8462285453386054
+# Hidden width of the network for the density of neighbors, and the constant that keeps the layer
+# norm finite. Published nonlinear models have these values.
+_NEIGHBOR_DENSITY_WIDTH, _NORM_EPSILON = 64, 1e-5
 # Constants of the Agnesi transform in the published MACE models, https://doi.org/10.1063/5.0158783
 _AGNESI_A, _AGNESI_P, _AGNESI_Q = 1.0805, 4.5791, 0.9183
+# Ziegler-Biersack-Littmark repulsion in eV and Angstrom, with the rounded constants of published
+# MACE models: exponent of the atomic number, screening length, Coulomb constant, and the
+# coefficients and rates of the screening function.
+_ZBL_POWER, _ZBL_LENGTH, _ZBL_COULOMB = 0.3, 0.4543 * 0.529, 14.3996
+_ZBL_SCREENING = ((0.1818, 3.2), (0.5099, 0.9423), (0.2802, 0.4028), (0.02817, 0.2016))
 # Number of times that the arrays of one forward pass are alive at the peak, without and with the
 # gradient of a loss on forces. These bounds cover measured peaks for 64 to 1000 atoms, 16 to 256
 # channels, up to 40 elements and every message degree. The plain route also copies the radial
@@ -113,6 +125,21 @@ class MACEConfig:
             from 0 to 2 and at most ``l_max``. 0 passes scalars, 1 adds vectors, and 2 adds
             tensors of degree 2. Features of the last layer are scalars, so a model with one
             layer does not depend on it.
+        nonlinear: Use nonlinear interactions in all layers. Small networks then see the
+            elements of both atoms of a pair, the densities pass through a gate, and a trained
+            number replaces ``mean_neighbors``, which only sets its first value.
+        edge_channels: Number of channels of the features that travel to the neighbors, one value
+            for each layer. Fewer channels than ``channels`` save time and memory, because this
+            work is done for every pair. An empty tuple keeps all channels.
+        shared_product: Use one weight of each product of densities for all elements.
+        readout: Network that turns the features of the last layer into energies. ``"mlp"`` has
+            one hidden layer, ``"deep"`` has two hidden layers and biases, and ``"linear"`` has
+            none.
+        repulsion_radii: Covalent radius of each element, in the order of ``elements``. With
+            them, the energy has the Ziegler-Biersack-Littmark repulsion of two nuclei, which
+            ends at the sum of their radii. That sum should not exceed ``cutoff``. An empty tuple
+            leaves the repulsion out.
+        repulsion_scale: Factor of the repulsion. ``scale`` does not apply to it.
     """
 
     elements: tuple[int, ...]
@@ -132,6 +159,12 @@ class MACEConfig:
     first_residual: bool = True
     agnesi_radii: tuple[float, ...] = ()
     message_degree: int = 0
+    nonlinear: bool = False
+    edge_channels: tuple[int, ...] = ()
+    shared_product: bool = False
+    readout: str = "mlp"
+    repulsion_radii: tuple[float, ...] = ()
+    repulsion_scale: float = 1.0
 
     def __post_init__(self) -> None:
         """Check all settings and fill in zero reference energies."""
@@ -168,37 +201,55 @@ class MACEConfig:
         energies = tuple(float(e) for e in self.reference_energies) or (0.0,) * len(elements)
         if len(energies) != len(elements):
             raise ValueError("reference_energies must have one value for each element")
-        if type(self.first_residual) is not bool:
-            raise ValueError("first_residual must be True or False")
-        radii = tuple(float(radius) for radius in self.agnesi_radii)
-        if radii and (len(radii) != len(elements) or not all(0 < r < math.inf for r in radii)):
-            raise ValueError("agnesi_radii must have one positive value for each element")
+        for name in ("first_residual", "nonlinear", "shared_product"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be True or False")
+        if self.nonlinear and not self.first_residual:
+            raise ValueError("nonlinear interactions must have first_residual")
+        edges = tuple(self.edge_channels)
+        if edges and (
+            len(edges) != self.layers or any(type(count) is not int or count < 1 for count in edges)
+        ):
+            raise ValueError("edge_channels must have one positive integer for each layer")
+        if self.readout not in ("mlp", "deep", "linear"):
+            raise ValueError("readout must be 'mlp', 'deep' or 'linear'")
+        radii = {}
+        for name in ("agnesi_radii", "repulsion_radii"):
+            given = radii[name] = tuple(float(radius) for radius in getattr(self, name))
+            if given and (len(given) != len(elements) or not all(0 < r < math.inf for r in given)):
+                raise ValueError(f"{name} must have one positive value for each element")
         numbers = {
             name: float(getattr(self, name))
-            for name in ("cutoff", "mean_neighbors", "scale", "shift")
+            for name in ("cutoff", "mean_neighbors", "scale", "shift", "repulsion_scale")
         }
         if not all(map(math.isfinite, (*numbers.values(), *energies))):
-            raise ValueError("cutoff, mean_neighbors, scale, shift and energies must be finite")
-        if min(numbers["cutoff"], numbers["mean_neighbors"], numbers["scale"]) <= 0:
-            raise ValueError("cutoff, mean_neighbors and scale must be positive")
+            raise ValueError(f"{', '.join(numbers)} and energies must be finite")
+        for name in ("cutoff", "mean_neighbors", "scale", "repulsion_scale"):
+            if numbers[name] <= 0:
+                raise ValueError(f"{name} must be positive")
         for name, value in {
             **numbers,
             "elements": elements,
             "radial_widths": widths,
             "reference_energies": energies,
-            "agnesi_radii": radii,
+            "edge_channels": edges,
+            **radii,
         }.items():
             object.__setattr__(self, name, value)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the settings as JSON-compatible values.
 
-        A model with scalar messages has no entry ``message_degree``. Its settings are then the
-        same as in versions of this package without that setting, which can read them.
+        Settings that are newer than the convention of the model are left out. Older versions of
+        this package can therefore read each model whose convention they know.
         """
 
         values = asdict(self)
-        if not self.message_degree:
+        convention = _convention(self)
+        if convention != MACE_GENERAL_CONVENTION:
+            for name in _GENERAL_SETTINGS:
+                del values[name]
+        if convention == MACE_CONVENTION:
             del values["message_degree"]
         return {key: list(v) if isinstance(v, tuple) else v for key, v in values.items()}
 
@@ -217,11 +268,33 @@ class MACEConfig:
         """
 
         names = {field.name for field in fields(cls)}
-        if isinstance(values, Mapping) and not values.get("message_degree"):
-            names.remove("message_degree")
-        if not isinstance(values, Mapping) or set(values) != names:
-            raise ValueError(f"settings must have exactly the names {sorted(names)}")
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
+        optional = {"message_degree", *_GENERAL_SETTINGS}
+        if isinstance(values, Mapping) and names - optional <= set(values) <= names:
+            result = cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
+            names = set(result.to_dict())
+            if set(values) == names:
+                return result
+        raise ValueError(f"settings must have exactly the names {sorted(names)}")
+
+
+# Settings that need the third convention unless all of them have their default values.
+_GENERAL_SETTINGS = (
+    "nonlinear",
+    "edge_channels",
+    "shared_product",
+    "readout",
+    "repulsion_radii",
+    "repulsion_scale",
+)
+
+
+def _convention(config: MACEConfig) -> str:
+    """Return the version of the equations that these settings need."""
+
+    defaults = {field.name: field.default for field in fields(config)}
+    if any(getattr(config, name) != defaults[name] for name in _GENERAL_SETTINGS):
+        return MACE_GENERAL_CONVENTION
+    return MACE_MESSAGE_CONVENTION if config.message_degree else MACE_CONVENTION
 
 
 # Products of three densities for the output degrees 1 and 2, as the degrees
@@ -421,7 +494,7 @@ def _density_paths(l_max: int, degree: int) -> list[tuple[int, int, int]]:
     ]
 
 
-def _neighbor_sum(l_max: int, degree: int) -> PairContraction:
+def _neighbor_sum(l_max: int, degree: int, *, directed: bool = False) -> PairContraction:
     """Build the projection of neighbor features on harmonics.
 
     The rows of the result are sorted by the degree of the density, then by its order, then by the
@@ -441,7 +514,7 @@ def _neighbor_sum(l_max: int, degree: int) -> PairContraction:
         row += (2 * output + 1) * len(own)
     sizes = (len(paths), (degree + 1) ** 2, (l_max + 1) ** 2, row)
     odd = [harmonic % 2 == 1 for harmonic in range(l_max + 1) for _ in range(2 * harmonic + 1)]
-    return PairContraction(table, sizes, odd)
+    return PairContraction(table, sizes, odd, directed=directed)
 
 
 class MACEModel:
@@ -558,7 +631,9 @@ class MACEModel:
         self._harmonics = (harmonics * np.sqrt(2.0 * degree + 1.0)).T
         used = {0, config.message_degree}
         # By the largest degree of the features that enter a layer, and of those that leave it.
-        self._neighbors = {given: _neighbor_sum(config.l_max, given) for given in used}
+        self._neighbors = {
+            given: _neighbor_sum(config.l_max, given, directed=config.nonlinear) for given in used
+        }
         self._products = {
             given: _Products(config.l_max, config.correlation, given) for given in used
         }
@@ -662,7 +737,10 @@ class MACEModel:
         for layer, features in enumerate(layers):
             # The energy is a scalar, so features of higher degree reach it through later layers.
             total = total + self._readout(parameters, layer, features[0][:, 0])
-        return config.scale * total + config.shift
+        energies = config.scale * total + config.shift
+        if config.repulsion_radii:
+            energies = energies + config.repulsion_scale * self._repulsion(species, pairs, vectors)
+        return energies
 
     def save(self, destination: str | Path) -> dict[str, Any]:
         """Publish the model as a directory with checksums.
@@ -727,10 +805,11 @@ class MACEModel:
         if stored.config.get("model") != "mace":
             raise ValueError(f"{path} does not hold a MACE model")
         convention = stored.config.get("convention")
-        if convention not in (MACE_CONVENTION, MACE_MESSAGE_CONVENTION):
+        known = (MACE_CONVENTION, MACE_MESSAGE_CONVENTION, MACE_GENERAL_CONVENTION)
+        if convention not in known:
             raise ValueError(
                 f"{path} uses the MACE convention {convention!r}, but this version of "
-                f"mlx-atomistic reads only {MACE_CONVENTION!r} and {MACE_MESSAGE_CONVENTION!r}"
+                f"mlx-atomistic reads only {', '.join(map(repr, known))}"
             )
         if set(stored.config) - {"source"} != {"model", "convention", "settings"}:
             raise ValueError(f"{path} has unknown or missing entries in its description")
@@ -752,8 +831,8 @@ class MACEModel:
         """Yield the features that leave each layer, ``(A, 2 l + 1, C)`` for each degree ``l``."""
 
         config = self.config
-        basis, harmonics = self._edge_basis(species, pairs, vectors)
         kinds = (species[:, None] == mx.arange(len(config.elements))).astype(vectors.dtype)
+        edges = self._edges(species, kinds, pairs, vectors)
         # A product with the one-hot matrix looks up a table. Unlike a gather, its gradient sums
         # over the atoms in a fixed order.
         embedding = matmul_fp32(kinds, parameters["embedding.weight"])
@@ -761,100 +840,186 @@ class MACEModel:
         for layer in range(config.layers):
             weights = _Layer(parameters, f"layers.{layer}.")
             products = self._products[_layer_degrees(config, layer)[1]]
-            density = self._density(weights, features, kinds, basis, harmonics, pairs)
-            table = weights["product"]
-            chosen = matmul_fp32(kinds, table.reshape(table.shape[0], -1))
-            chosen = chosen.reshape(len(species), *table.shape[1:])
-            messages = products.messages(density / config.mean_neighbors, chosen)
+            density = self._density(weights, features, kinds, edges)
+            # One row holds the weights for each element, or a single row those for all of them.
+            chosen = weights["product"]
+            if not config.shared_product:
+                table = chosen
+                chosen = matmul_fp32(kinds, table.reshape(table.shape[0], -1))
+                chosen = chosen.reshape(len(species), *table.shape[1:])
+            messages = products.messages(density, chosen)
             messages = [_mix(m, _of_degree(weights["out"], d)) for d, m in enumerate(messages)]
             if layer > 0 or config.first_residual:
                 # Degrees that the old features do not have get no residual.
                 for d in range(min(len(features), len(messages))):
-                    skip = _of_degree(weights["skip"], d, axis=1)
-                    messages[d] = messages[d] + _mix_by_element(features[d], skip, kinds)
+                    if config.nonlinear:
+                        old = _mix(features[d], _of_degree(weights["skip"], d))
+                    else:
+                        skip = _of_degree(weights["skip"], d, axis=1)
+                        old = _mix_by_element(features[d], skip, kinds)
+                    messages[d] = messages[d] + old
             features = messages
             yield features
 
-    def _edge_basis(
-        self, species: mx.array, pairs: PairList, vectors: mx.array
-    ) -> tuple[mx.array, mx.array]:
-        """Return the Bessel functions with cutoff, ``(P, B)``, and the harmonics, ``(P, D^2)``."""
+    def _edges(
+        self, species: mx.array, kinds: mx.array, pairs: PairList, vectors: mx.array
+    ) -> _Edges:
+        """Evaluate everything on the pairs that does not depend on the layer."""
 
-        config, dtype = self.config, vectors.dtype
         length = mx.sqrt(mx.sum(vectors * vectors, axis=-1, keepdims=True))
-        x = length / config.cutoff
-        # The factored form of the polynomial has no cancellation near the cutoff.
-        series = 0.0
-        for k in reversed(range(config.cutoff_power)):
-            series = series * x + (k + 1) * (k + 2) / 2
-        gap = 1.0 - x
-        envelope = mx.where(x < 1.0, gap * gap * gap * series, 0.0)
+        envelope = _envelope(length / self.config.cutoff, self.config.cutoff_power)
+        bessel = self._bessel_basis(species, pairs, length)
+        harmonics = self._angular_basis(vectors / length)
+        if not self.config.nonlinear:
+            # The radial network has no bias, so its output vanishes at the cutoff with its input.
+            return _Edges(bessel * envelope, None, harmonics, pairs)
+        # The columns are the Bessel functions, the element of the neighbor that sends its
+        # features, and the element of the atom that receives them. The second half of the rows has
+        # the two atoms of each pair in the other order.
+        first, second = (kinds[mx.maximum(ends, 0)] for ends in (pairs.first, pairs.second))
+        rows = [mx.concatenate(parts, axis=1) for parts in ((second, first), (first, second))]
+        bessel = mx.concatenate([bessel, bessel], axis=0)
+        inputs = mx.concatenate([bessel, mx.concatenate(rows, axis=0)], axis=1)
+        return _Edges(inputs, mx.concatenate([envelope, envelope], axis=0), harmonics, pairs)
+
+    def _bessel_basis(self, species: mx.array, pairs: PairList, length: mx.array) -> mx.array:
+        """Return the Bessel functions without the cutoff, ``(P, B)``."""
+
+        config, dtype = self.config, length.dtype
         distance = length
         if config.agnesi_radii:
-            radii = mx.array(config.agnesi_radii, dtype=dtype)[species]
-            sums = radii[mx.maximum(pairs.first, 0)] + radii[mx.maximum(pairs.second, 0)]
-            ratio = length / (0.5 * sums[:, None])
+            ratio = length / (0.5 * _pair_sum(config.agnesi_radii, species, pairs, dtype))
             # Positive exponents only, so that short distances do not overflow.
             rise = _AGNESI_A * ratio**_AGNESI_P / (1.0 + ratio ** (_AGNESI_P - _AGNESI_Q))
             distance = 1.0 / (1.0 + rise)
         frequencies = mx.array(self._bessel, dtype=dtype)
-        bessel = math.sqrt(2.0 / config.cutoff) * mx.sin(frequencies * distance) / distance
+        return math.sqrt(2.0 / config.cutoff) * mx.sin(frequencies * distance) / distance
 
-        unit = vectors / length
-        columns = [[mx.ones_like(length)], [mx.ones_like(length)], [mx.ones_like(length)]]
+    def _angular_basis(self, unit: mx.array) -> mx.array:
+        """Return the harmonics of unit vectors, ``(P, D^2)``."""
+
+        ones = mx.ones_like(unit[:, :1])
+        columns = [[ones], [ones], [ones]]
         for axis in range(3):
-            for _ in range(config.l_max):
+            for _ in range(self.config.l_max):
                 columns[axis].append(columns[axis][-1] * unit[:, axis : axis + 1])
         monomials = mx.concatenate(
             [columns[0][a] * columns[1][b] * columns[2][c] for a, b, c in self._exponents.tolist()],
             axis=1,
         )
-        return bessel * envelope, linear_fp32(monomials, mx.array(self._harmonics, dtype=dtype))
+        return linear_fp32(monomials, mx.array(self._harmonics, dtype=unit.dtype))
 
     def _density(
-        self,
-        weights: _Layer,
-        features: Sequence[mx.array],
-        kinds: mx.array,
-        basis: mx.array,
-        harmonics: mx.array,
-        pairs: PairList,
+        self, weights: _Layer, features: Sequence[mx.array], kinds: mx.array, edges: _Edges
     ) -> mx.array:
         """Project the neighbors on harmonics and mix the channels, ``(A, D^2, C)``."""
 
         config = self.config
-        # The radial network has no bias, so its output vanishes at the cutoff with ``basis``.
-        radial = basis
-        for index in range(len(config.radial_widths)):
-            radial = _activate(_mix(radial, weights[f"radial.{index}"]))
-        radial = _mix(radial, weights[f"radial.{len(config.radial_widths)}"])
         degree = len(features) - 1
-        paths = [path[0] for path in _density_paths(config.l_max, degree)]
-        radial = radial.reshape(-1, len(paths), config.channels)
         up = weights["up"]
         sent = [_mix(block, _of_degree(up, d)) for d, block in enumerate(features)]
         joined = mx.concatenate(sent, axis=1) if degree else sent[0]
-        density = self._neighbors[degree](radial, joined, harmonics, pairs)
-        mix, mixed, row, path = weights["mix"], [], 0, 0
-        for d in range(config.l_max + 1):
-            orders, count = 2 * d + 1, paths.count(d)
-            block = density[:, row : row + orders * count]
+        counts = [path[0] for path in _density_paths(config.l_max, degree)]
+        counts = [counts.count(d) for d in range(config.l_max + 1)]
+        radial = self._radial_functions(weights, edges)
+        radial = radial.reshape(-1, sum(counts), joined.shape[-1])
+        density = self._neighbors[degree](radial, joined, edges.harmonics, edges.pairs)
+        # The channels of all paths that end in one degree are side by side.
+        blocks, row = [], 0
+        for d, count in enumerate(counts):
+            rows = (2 * d + 1) * count
+            blocks.append(density[:, row : row + rows].reshape(len(density), 2 * d + 1, -1))
+            row += rows
+        if config.nonlinear:
+            return self._gated_density(weights, sent, blocks, edges)
+        mix, mixed, path = weights["mix"], [], 0
+        for d, (block, count) in enumerate(zip(blocks, counts, strict=True)):
             if mix.ndim == 4:
-                mixed.append(_mix_by_element(block, mix[:, path], kinds))
+                mixed.append(_mix_by_element(block, mix[:, d], kinds))
             else:
-                # One matrix takes the channels of all paths that end in this degree.
-                block = block.reshape(-1, orders, count * config.channels)
-                matrix = mix[path : path + count].swapaxes(0, 1).reshape(config.channels, -1)
-                mixed.append(_mix(block, matrix))
-            row, path = row + orders * count, path + count
+                mixed.append(_mix(block, _joined_paths(mix[path : path + count])))
+            path += count
+        return mx.concatenate(mixed, axis=1) / config.mean_neighbors
+
+    def _radial_functions(self, weights: _Layer, edges: _Edges) -> mx.array:
+        """Return all radial functions side by side, with one row for each pair or direction."""
+
+        depth = len(self.config.radial_widths)
+        if self.config.nonlinear:
+            # The biases keep the network from vanishing at the cutoff, so the cutoff comes last.
+            return _normalized_network(weights, "radial", depth, edges.inputs) * edges.envelope
+        radial = edges.inputs
+        for index in range(depth):
+            radial = _activate(_mix(radial, weights[f"radial.{index}"]))
+        return _mix(radial, weights[f"radial.{depth}"])
+
+    def _gated_density(
+        self,
+        weights: _Layer,
+        sent: Sequence[mx.array],
+        blocks: Sequence[mx.array],
+        edges: _Edges,
+    ) -> mx.array:
+        """Mix the raw densities with the own features and pass them through a gate."""
+
+        config, pairs = self.config, edges.pairs
+        weight = _normalized_network(weights, "density", 1, edges.inputs)
+        weight = mx.tanh(weight * weight) * edges.envelope
+        near = weight[pairs.directed_slots()] * mx.abs(pairs.signs)[..., None]
+        divisor = weights["divisor"]
+        divisor = divisor[0] + divisor[1] * mx.sum(near, axis=1, keepdims=True)
+        mixed, path = [], 0
+        for d, block in enumerate(blocks):
+            count = block.shape[-1] // sent[0].shape[-1]
+            matrix = _joined_paths(weights["mix"][path : path + count])
+            own = _of_degree(weights["own"], d) if d < len(sent) else None
+            if d == 0:
+                # The scalars also give one gate for each channel of each higher degree.
+                gates = [_joined_paths(gate) for gate in weights["gate"]]
+                matrix = mx.concatenate([matrix, *gates], axis=0)
+                own = mx.concatenate([own, *weights["own_gate"]], axis=0)
+            value = _mix(block, matrix) / divisor
+            if own is not None:
+                value = value + _mix(sent[d], own)
+            if d == 0:
+                gates = _GATE_SCALE * mx.sigmoid(value[..., config.channels :])
+                gates = mx.split(gates, config.l_max, axis=-1)
+                value = _activate(value[..., : config.channels])
+            else:
+                value = value * gates[d - 1]
+            mixed.append(_mix(value, weights["remix"][d]))
+            path += count
         return mx.concatenate(mixed, axis=1)
+
+    def _repulsion(self, species: mx.array, pairs: PairList, vectors: mx.array) -> mx.array:
+        """Return half of the repulsion of each atom from its neighbors in eV, ``(A,)``."""
+
+        config, dtype = self.config, vectors.dtype
+        length = mx.sqrt(mx.sum(vectors * vectors, axis=-1, keepdims=True))
+        charges = np.array(config.elements, dtype=float)
+        rate = _pair_sum(charges**_ZBL_POWER, species, pairs, dtype) / _ZBL_LENGTH
+        screening = sum(c * mx.exp(-e * rate * length) for c, e in _ZBL_SCREENING)
+        number = mx.array(charges, dtype=dtype)[species]
+        product = number[mx.maximum(pairs.first, 0)] * number[mx.maximum(pairs.second, 0)]
+        energy = _ZBL_COULOMB * product[:, None] * screening / length
+        reach = _pair_sum(config.repulsion_radii, species, pairs, dtype)
+        energy = energy * _envelope(length / reach, config.cutoff_power)
+        # Pairs beyond the cutoff are in the list by chance, so they must not count.
+        energy = mx.where(length < config.cutoff, energy, 0.0)
+        near = energy[pairs.slots] * mx.abs(pairs.signs)[..., None]
+        return 0.5 * mx.sum(near, axis=1)[:, 0]
 
     def _readout(
         self, parameters: Mapping[str, mx.array], layer: int, features: mx.array
     ) -> mx.array:
-        output = _mix(features, parameters[f"readouts.{layer}.0.weight"])
+        weights = _Layer(parameters, f"readouts.{layer}.")
+        output = _mix(features, weights["0"])
         if layer == self.config.layers - 1:
-            output = _mix(_activate(output), parameters[f"readouts.{layer}.1.weight"])
+            if self.config.readout == "mlp":
+                output = _mix(_activate(output), weights["1"])
+            elif self.config.readout == "deep":
+                for index in ("1", "2"):
+                    output = _mix(_activate(output), weights[index]) + weights.bias(index)
         return output[:, 0]
 
 
@@ -874,8 +1039,18 @@ def _load_original(path: Path, head: str | None, dtype: mx.Dtype) -> MACEModel:
     return MACEModel(result.config, parameters=result.parameters, dtype=dtype, source=source)
 
 
-def _convention(config: MACEConfig) -> str:
-    return MACE_MESSAGE_CONVENTION if config.message_degree else MACE_CONVENTION
+class _Edges(NamedTuple):
+    """Values on the pairs that all layers use.
+
+    ``inputs`` enters the radial networks, and ``envelope`` multiplies their output if it is not
+    ``None``. Both have one row for each pair, or for each direction of a pair in the order of
+    `PairContraction`.
+    """
+
+    inputs: mx.array
+    envelope: mx.array | None
+    harmonics: mx.array
+    pairs: PairList
 
 
 class _Layer:
@@ -887,12 +1062,59 @@ class _Layer:
     def __getitem__(self, name: str) -> mx.array:
         return self._parameters[f"{self._prefix}{name}.weight"]
 
+    def bias(self, name: str) -> mx.array:
+        return self._parameters[f"{self._prefix}{name}.bias"]
+
+
+def _envelope(x: mx.array, power: int) -> mx.array:
+    """Return the polynomial cutoff of a distance ``x`` in units of its range."""
+
+    # The factored form of the polynomial has no cancellation near the cutoff.
+    series = 0.0
+    for k in reversed(range(power)):
+        series = series * x + (k + 1) * (k + 2) / 2
+    gap = 1.0 - x
+    return mx.where(x < 1.0, gap * gap * gap * series, 0.0)
+
+
+def _pair_sum(
+    values: Sequence[float] | np.ndarray, species: mx.array, pairs: PairList, dtype: mx.Dtype
+) -> mx.array:
+    """Add a constant of the elements of both atoms of each pair, ``(P, 1)``."""
+
+    own = mx.array(values, dtype=dtype)[species]
+    return (own[mx.maximum(pairs.first, 0)] + own[mx.maximum(pairs.second, 0)])[:, None]
+
+
+def _joined_paths(weight: mx.array) -> mx.array:
+    """Join the matrices of several paths to one that takes the channels of all of them."""
+
+    return weight.swapaxes(0, 1).reshape(weight.shape[1], -1)
+
+
+def _normalized_network(weights: _Layer, name: str, depth: int, x: mx.array) -> mx.array:
+    """Apply a network with biases and with a layer norm and SiLU after each hidden matrix."""
+
+    for index in range(depth + 1):
+        x = linear_fp32(x, weights[f"{name}.{index}"]) + weights.bias(f"{name}.{index}")
+        if index < depth:
+            x = x - mx.mean(x, axis=-1, keepdims=True)
+            x = x / mx.sqrt(mx.mean(x * x, axis=-1, keepdims=True) + _NORM_EPSILON)
+            norm = f"{name}.{index}.norm"
+            x = x * weights[norm] + weights.bias(norm)
+            x = x * mx.sigmoid(x)
+    return x
+
 
 def _layer_degrees(config: MACEConfig, layer: int) -> tuple[int, int]:
     """Return the largest degree of the features that enter a layer, and of those that leave it."""
 
     degree = config.message_degree
     return degree if layer > 0 else 0, degree if layer < config.layers - 1 else 0
+
+
+def _edge_channels(config: MACEConfig, layer: int) -> int:
+    return config.edge_channels[layer] if config.edge_channels else config.channels
 
 
 def _of_degree(weight: mx.array, degree: int, axis: int = 0) -> mx.array:
@@ -946,34 +1168,67 @@ def parameter_shapes(config: MACEConfig) -> dict[str, tuple[int, ...]]:
     elements, channels = len(config.elements), config.channels
     square = (channels, channels)
 
-    def for_degrees(count: int) -> tuple[int, ...]:
+    def for_degrees(count: int, *matrix: int) -> tuple[int, ...]:
         """Return one matrix for each degree, without an axis for a single degree."""
 
-        return square if count == 1 else (count, *square)
+        return matrix if count == 1 else (count, *matrix)
 
     shapes: dict[str, tuple[int, ...]] = {"embedding.weight": (elements, channels)}
+
+    def add_network(name: str, widths: Sequence[int]) -> None:
+        """Add a network from inputs to outputs with the parts of its kind."""
+
+        for index, (inputs, outputs) in enumerate(zip(widths, widths[1:], strict=False)):
+            shapes[f"{name}.{index}.weight"] = (outputs, inputs)
+            if config.nonlinear:
+                shapes[f"{name}.{index}.bias"] = (outputs,)
+                if index < len(widths) - 2:
+                    shapes[f"{name}.{index}.norm.weight"] = (outputs,)
+                    shapes[f"{name}.{index}.norm.bias"] = (outputs,)
+
     for layer in range(config.layers):
         name = f"layers.{layer}."
         given, wanted = _layer_degrees(config, layer)
+        edge = _edge_channels(config, layer)
         paths = len(_density_paths(config.l_max, given))
         products = _Products(config.l_max, config.correlation, wanted).count
-        mix = (paths, *square)
-        if layer > 0 or config.first_residual:
-            shapes[name + "skip.weight"] = (elements, *for_degrees(min(given, wanted) + 1))
+        mix = (paths, channels, edge)
+        skip = for_degrees(min(given, wanted) + 1, *square)
+        inputs = config.bessel_functions
+        if config.nonlinear:
+            shapes[name + "skip.weight"] = skip
+            inputs += 2 * elements
+        elif layer > 0 or config.first_residual:
+            shapes[name + "skip.weight"] = (elements, *skip)
         else:
             mix = (elements, *mix)
-        shapes[name + "up.weight"] = for_degrees(given + 1)
-        widths = (config.bessel_functions, *config.radial_widths, paths * channels)
-        for index, (inputs, outputs) in enumerate(zip(widths, widths[1:], strict=False)):
-            shapes[f"{name}radial.{index}.weight"] = (outputs, inputs)
+        shapes[name + "up.weight"] = for_degrees(given + 1, edge, channels)
+        add_network(name + "radial", (inputs, *config.radial_widths, paths * edge))
+        if config.nonlinear:
+            add_network(name + "density", (inputs, _NEIGHBOR_DENSITY_WIDTH, 1))
+            shapes[name + "divisor.weight"] = (2,)
         shapes[name + "mix.weight"] = mix
-        shapes[name + "product.weight"] = (elements, products, channels)
-        shapes[name + "out.weight"] = for_degrees(wanted + 1)
-        if layer < config.layers - 1:
-            shapes[f"readouts.{layer}.0.weight"] = (1, channels)
+        if config.nonlinear:
+            # Every degree of the features has one path that ends in a scalar.
+            shapes[name + "gate.weight"] = (config.l_max, given + 1, channels, edge)
+            shapes[name + "own.weight"] = for_degrees(given + 1, channels, edge)
+            shapes[name + "own_gate.weight"] = (config.l_max, channels, edge)
+            shapes[name + "remix.weight"] = (config.l_max + 1, *square)
+        rows = 1 if config.shared_product else elements
+        shapes[name + "product.weight"] = (rows, products, channels)
+        shapes[name + "out.weight"] = for_degrees(wanted + 1, *square)
+        name, width = f"readouts.{layer}.", config.readout_width
+        if layer < config.layers - 1 or config.readout == "linear":
+            shapes[name + "0.weight"] = (1, channels)
+            continue
+        shapes[name + "0.weight"] = (width, channels)
+        if config.readout == "deep":
+            shapes[name + "1.weight"] = (width, width)
+            shapes[name + "1.bias"] = (width,)
+            shapes[name + "2.weight"] = (1, width)
+            shapes[name + "2.bias"] = (1,)
         else:
-            shapes[f"readouts.{layer}.0.weight"] = (config.readout_width, channels)
-            shapes[f"readouts.{layer}.1.weight"] = (1, config.readout_width)
+            shapes[name + "1.weight"] = (1, width)
     return shapes
 
 
@@ -983,12 +1238,34 @@ def _random_parameters(
     rng = np.random.default_rng(seed)
     parameters = {name: rng.standard_normal(shape) for name, shape in shapes.items()}
     for layer in range(config.layers):
+        name = f"layers.{layer}."
         wanted = _layer_degrees(config, layer)[1]
         products = _Products(config.l_max, config.correlation, wanted)
         # Products of one order and one output degree share a unit of variance.
         kinds = list(zip(products.degrees, products.orders, strict=True))
         counts = np.array([kinds.count(kind) for kind in kinds])
-        parameters[f"layers.{layer}.product.weight"] /= counts[:, None]
+        parameters[name + "product.weight"] /= counts[:, None]
+        if not config.nonlinear:
+            continue
+        # These networks have no divisors, so their weights start small, as in published models.
+        for network, depth in (("radial", len(config.radial_widths)), ("density", 1)):
+            for index in range(depth + 1):
+                part = f"{name}{network}.{index}."
+                weight = np.zeros(shapes[part + "weight"])
+                # The columns of the elements start at zero, where published models start with
+                # numbers below 0.001. The network then treats all elements alike at first.
+                inputs = weight.shape[1] if index else config.bessel_functions
+                size = inputs**-0.5
+                weight[:, :inputs] = rng.uniform(-size, size, (len(weight), inputs))
+                parameters[part + "weight"] = weight
+                parameters[part + "bias"] = rng.uniform(-size, size, len(weight))
+                if index < depth:
+                    parameters[part + "norm.weight"] = np.ones(len(weight))
+                    parameters[part + "norm.bias"] = np.zeros(len(weight))
+        parameters[name + "divisor.weight"] = np.array([config.mean_neighbors, 0.0])
+    for name in parameters:
+        if name.startswith("readouts.") and name.endswith(".bias"):
+            parameters[name] = np.zeros(shapes[name])
     return parameters
 
 
@@ -1131,6 +1408,7 @@ class MACEForceTerm(EdgeForceTerm):
 
 __all__ = [
     "MACE_CONVENTION",
+    "MACE_GENERAL_CONVENTION",
     "MACE_MESSAGE_CONVENTION",
     "MACEConfig",
     "MACEForceTerm",
