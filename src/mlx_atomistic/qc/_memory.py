@@ -80,7 +80,7 @@ def admit_scf(
     scratch += 2 * min(n_aux * row, max(row, _EXCHANGE_PANEL_BYTES))
     scratch += response_bytes
     if grid_plan is not None:
-        scratch += grid_plan.peak_bytes + _xc_workspace_bytes(
+        scratch += grid_plan.peak_bytes + grid_plan.device_bytes + _xc_workspace_bytes(
             n, min(grid_plan.chunk_size, grid_plan.grid.n_grid),
             channels=channels, gga=grid_plan.deriv == 1, metal=grid_fp32,
         )

@@ -1023,7 +1023,11 @@ class RKSConfig:
         ao_cache_budget_bytes: Maximum bytes of host AO values and gradients
             retained between XC passes. ``None`` keeps the 64 MiB all-or-stream
             default. A nonnegative integer retains as many complete leading
-            batches as fit. Zero streams every batch.
+            batches as fit after device retention. Zero streams the host portion.
+        ao_device_cache_budget_bytes: Maximum bytes of FP32 AO values and
+            gradients retained on Metal for this solve. Defaults to zero.
+            Device batches take precedence over host retention. On CPU the
+            entire grid follows the host budget.
     """
 
     functional: str | FunctionalSpec = "pbe"
@@ -1044,12 +1048,17 @@ class RKSConfig:
     ozaki_min_dim: int = 256
     ozaki_min_ops: int = 2**31
     ao_cache_budget_bytes: int | None = None
+    ao_device_cache_budget_bytes: int = 0
 
     def __post_init__(self) -> None:
         resolve_functional(self.functional)
         if self.ao_cache_budget_bytes is not None:
             budget = _require_nonneg_int(self.ao_cache_budget_bytes, "ao_cache_budget_bytes")
             object.__setattr__(self, "ao_cache_budget_bytes", budget)
+        device_budget = _require_nonneg_int(
+            self.ao_device_cache_budget_bytes, "ao_device_cache_budget_bytes",
+        )
+        object.__setattr__(self, "ao_device_cache_budget_bytes", device_budget)
         if not isinstance(self.grid_level, str) or self.grid_level not in (
             "coarse",
             "medium",
@@ -1147,7 +1156,12 @@ class UKSConfig:
         ao_cache_budget_bytes: Maximum bytes of host AO values and gradients
             retained between XC passes of each SCF stage. ``None`` keeps the
             64 MiB all-or-stream default. A nonnegative integer retains as
-            many complete leading batches as fit. Zero streams every batch.
+            many complete batches as fit after device retention. Zero streams
+            the host portion.
+        ao_device_cache_budget_bytes: Maximum bytes of FP32 AO values and
+            gradients retained on Metal for each SCF stage. Both spins use
+            the same panels. Defaults to zero. The host budget covers the
+            remaining grid, or the entire grid on CPU.
     """
 
     functional: str | FunctionalSpec = "pbe"
@@ -1170,12 +1184,17 @@ class UKSConfig:
     ozaki_min_dim: int = 256
     ozaki_min_ops: int = 2**31
     ao_cache_budget_bytes: int | None = None
+    ao_device_cache_budget_bytes: int = 0
 
     def __post_init__(self) -> None:
         resolve_functional(self.functional)
         if self.ao_cache_budget_bytes is not None:
             budget = _require_nonneg_int(self.ao_cache_budget_bytes, "ao_cache_budget_bytes")
             object.__setattr__(self, "ao_cache_budget_bytes", budget)
+        device_budget = _require_nonneg_int(
+            self.ao_device_cache_budget_bytes, "ao_device_cache_budget_bytes",
+        )
+        object.__setattr__(self, "ao_device_cache_budget_bytes", device_budget)
         if not isinstance(self.grid_level, str) or self.grid_level not in (
             "coarse",
             "medium",
@@ -1834,7 +1853,8 @@ def _warn_about_left_state(
 
 
 def _scf_grid_plan(
-    basis: BasisSet, grid: MolecularGrid, spec: FunctionalSpec, budget: int | None
+    basis: BasisSet, grid: MolecularGrid, spec: FunctionalSpec, budget: int | None,
+    *, device_budget: int = 0,
 ) -> _GridAOPlan:
     """Only SCF builders that release each streamed batch opt into a partial cache."""
 
@@ -1842,6 +1862,7 @@ def _scf_grid_plan(
         basis, grid, deriv=1 if spec.is_gga else 0,
         cache_budget_bytes=_AO_CACHE_BUDGET_BYTES if budget is None else budget,
         allow_partial=budget is not None,
+        device_budget_bytes=device_budget,
     )
 
 
@@ -1921,8 +1942,13 @@ def run_rks(
     n_aux = integrals.n_aux
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     exchange_cols = n_occ if initial_density is None else n_ao
-    ao_plan = _scf_grid_plan(basis, grid, spec, cfg.ao_cache_budget_bytes)
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
+    ao_plan = _scf_grid_plan(
+        basis, grid, spec, cfg.ao_cache_budget_bytes,
+        device_budget=(
+            cfg.ao_device_cache_budget_bytes if resolved_grid_backend == "mlx_fp32" else 0
+        ),
+    )
     _memory.admit_scf(
         integrals,
         channels=1,
@@ -1953,6 +1979,8 @@ def run_rks(
 
     need_full_k = spec.hf_exchange_alpha != 0.0
     need_lr_k = spec.lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    # Automatic exchange dispatch samples the live Metal allocation.
+    ao_cache = ao_plan.materialize() if ao_plan.device_points else None
     rhf_plan_cfg = RHFConfig(
         max_iterations=cfg.max_iterations,
         energy_tol=cfg.energy_tol,
@@ -1995,7 +2023,8 @@ def run_rks(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
-    ao_cache = ao_plan.materialize()
+    if ao_cache is None:
+        ao_cache = ao_plan.materialize()
 
     c_occ: np.ndarray | None
     if initial_guess is not None:
@@ -2595,8 +2624,13 @@ def _run_uks_scf(
     spec = resolve_functional(cfg.functional if functional is None else functional)
     b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
     exchange_cols = n_alpha if initial_density is None else n_ao
-    ao_plan = _scf_grid_plan(basis, grid, spec, cfg.ao_cache_budget_bytes)
     resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
+    ao_plan = _scf_grid_plan(
+        basis, grid, spec, cfg.ao_cache_budget_bytes,
+        device_budget=(
+            cfg.ao_device_cache_budget_bytes if resolved_grid_backend == "mlx_fp32" else 0
+        ),
+    )
     _memory.admit_scf(
         integrals,
         channels=2,
@@ -2627,6 +2661,8 @@ def _run_uks_scf(
 
     need_full_k = spec.hf_exchange_alpha != 0.0
     need_lr_k = spec.lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    # Keep these panels through the final spin and stationarity checks.
+    ao_cache = ao_plan.materialize() if ao_plan.device_points else None
     uhf_plan_cfg = UHFConfig(
         max_iterations=cfg.max_iterations,
         energy_tol=cfg.energy_tol,
@@ -2682,7 +2718,8 @@ def _run_uks_scf(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
-    ao_cache = ao_plan.materialize()
+    if ao_cache is None:
+        ao_cache = ao_plan.materialize()
 
     def build_vxc(
         p_alpha: np.ndarray, p_beta: np.ndarray, floor: float

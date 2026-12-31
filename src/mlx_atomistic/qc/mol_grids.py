@@ -6,7 +6,7 @@ import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import scipy.special
@@ -15,6 +15,9 @@ from mlx_atomistic import _admission
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp
 from mlx_atomistic.qc.basis import BasisSet, BasisShell
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc._grid_metal import _MetalAOPanel
 
 GridLevel = Literal["coarse", "medium", "fine"]
 
@@ -1213,6 +1216,24 @@ _AOBatches = tuple[tuple[np.ndarray, np.ndarray], ...]
 
 
 @dataclass(frozen=True)
+class _GridAOStorage:
+    """Bind a stage's disjoint Metal and host batches to one immutable quadrature."""
+
+    plan: _GridAOPlan
+    host: _AOBatches
+    metal: tuple[tuple[np.ndarray, _MetalAOPanel], ...] = ()
+
+
+def _stream_ao(
+    basis: BasisSet, grid: MolecularGrid, deriv: int, chunk_size: int, start: int, end: int,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    # Yield directly so the generator never keeps the previous AO block alive.
+    for g0 in range(start, end, chunk_size):
+        g1 = min(g0 + chunk_size, end)
+        yield grid.weights[g0:g1], eval_ao_on_grid(basis, grid.coords_bohr[g0:g1], deriv=deriv)
+
+
+@dataclass(frozen=True)
 class GridAOCache:
     """Bounded in-memory cache or streaming descriptor for AO grid batches.
 
@@ -1240,7 +1261,7 @@ class GridAOCache:
     cached_chunks: _AOBatches | None
     # dataclasses.replace carries this binding forward. Keep references only,
     # so a changed label cannot combine old values with a newly evaluated tail.
-    _source: tuple[_GridAOPlan, _AOBatches] | None = field(
+    _source: _GridAOStorage | None = field(
         default=None, repr=False, compare=False, kw_only=True,
     )
 
@@ -1251,15 +1272,15 @@ class GridAOCache:
             # As before, a caller-provided tuple is the entire batch sequence.
             # Only a solver plan can request evaluation of an uncached suffix.
             plan = _GridAOPlan(self.basis, self.grid, self.deriv, self.chunk_size, self.grid.n_grid)
-            object.__setattr__(self, "_source", (plan, self.cached_chunks))
+            object.__setattr__(self, "_source", _GridAOStorage(plan, self.cached_chunks))
         else:
-            plan, chunks = self._source
+            plan = self._source.plan
             if (
                 self.basis is not plan.basis
                 or self.grid is not plan.grid
                 or self.deriv != plan.deriv
                 or self.chunk_size != plan.chunk_size
-                or self.cached_chunks is not chunks
+                or self.cached_chunks is not self._source.host
             ):
                 raise ValueError("cannot relabel cached AO batches, prepare a new grid AO cache")
 
@@ -1278,20 +1299,27 @@ class GridAOCache:
             ``deriv == 0`` or ``(4, n_blk, n_ao)`` for ``deriv == 1``.
         """
 
+        if self._source is not None and self._source.metal:
+            # A host consumer must get genuine FP64 values, even after a device change.
+            yield from _stream_ao(
+                self.basis, self.grid, self.deriv, self.chunk_size, 0,
+                self._source.plan.device_points,
+            )
+        yield from self._host_batches()
+
+    def _metal_batches(self) -> Iterator[tuple[np.ndarray, np.ndarray | _MetalAOPanel]]:
+        if self._source is not None:
+            yield from self._source.metal
+        yield from self._host_batches()
+
+    def _host_batches(self) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         start = 0
-        if self.cached_chunks is not None:
-            yield from self.cached_chunks
-            assert self._source is not None
-            start = self._source[0].retained_points
-            if start == self.grid.n_grid:
-                return
-        n_pts = self.grid.n_grid
-        coords = self.grid.coords_bohr
-        weights = self.grid.weights
-        for g0 in range(start, n_pts, self.chunk_size):
-            g1 = min(n_pts, g0 + self.chunk_size)
-            # Yield without a local name so a released batch is freed before the next one.
-            yield weights[g0:g1], eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
+        if self._source is not None:
+            yield from self._source.host
+            start = self._source.plan.retained_points
+        yield from _stream_ao(
+            self.basis, self.grid, self.deriv, self.chunk_size, start, self.grid.n_grid,
+        )
 
 
 @dataclass(frozen=True)
@@ -1303,25 +1331,45 @@ class _GridAOPlan:
     deriv: int
     chunk_size: int
     retained_points: int
+    device_points: int = 0
+
+    @property
+    def device_bytes(self) -> int:
+        """Count only resident FP32 values and derivatives."""
+        return self.device_points * self.basis.n_ao * (4 if self.deriv else 1) * 4
 
     @property
     def peak_bytes(self) -> int:
-        """Count retained AO arrays plus the largest actual uncached batch."""
+        """Count peak FP64 payload across device preparation and host streaming."""
         rolling = min(self.chunk_size, self.grid.n_grid - self.retained_points)
-        return (self.retained_points + rolling) * self.basis.n_ao * (4 if self.deriv else 1) * 8
+        host = self.retained_points - self.device_points
+        staging = min(self.chunk_size, self.device_points)
+        # Also cover a host consumer regenerating the FP64 prefix after a fallback.
+        return (host + max(staging, rolling)) * self.basis.n_ao * (4 if self.deriv else 1) * 8
 
     def materialize(self) -> GridAOCache:
         """Build the admitted prefix once, sharing weight views with the grid."""
+        panels = ()
+        if self.device_points:
+            from mlx_atomistic.qc._grid_metal import _retain_ao_panels
+
+            panels = _retain_ao_panels(
+                _stream_ao(
+                    self.basis, self.grid, self.deriv, self.chunk_size, 0, self.device_points,
+                ),
+                is_gga=bool(self.deriv),
+            )
         chunks = []
-        for g0 in range(0, self.retained_points, self.chunk_size):
-            g1 = min(g0 + self.chunk_size, self.retained_points)
-            ao = eval_ao_on_grid(self.basis, self.grid.coords_bohr[g0:g1], deriv=self.deriv)
+        for weights, ao in _stream_ao(
+            self.basis, self.grid, self.deriv, self.chunk_size,
+            self.device_points, self.retained_points,
+        ):
             ao.setflags(write=False)
-            chunks.append((self.grid.weights[g0:g1], ao))
-        cached = tuple(chunks) if chunks or not self.grid.n_grid else None
+            chunks.append((weights, ao))
+        cached = tuple(chunks) if panels or chunks or not self.grid.n_grid else None
         return GridAOCache(
             self.basis, self.grid, self.deriv, self.chunk_size, cached,
-            _source=(self, cached) if cached is not None else None,
+            _source=_GridAOStorage(self, cached, panels) if cached is not None else None,
         )
 
 
@@ -1367,6 +1415,7 @@ def _plan_grid_ao_cache(
     chunk_size: int = _DEFAULT_GRID_CHUNK_SIZE,
     cache_budget_bytes: int = _AO_CACHE_BUDGET_BYTES,
     allow_partial: bool = False,
+    device_budget_bytes: int = 0,
 ) -> _GridAOPlan:
     """Validate and size the cache without allocating any AO arrays."""
 
@@ -1401,10 +1450,16 @@ def _plan_grid_ao_cache(
 
     eff_chunk = _chunk_size_for_ao(basis.n_ao, deriv=deriv_order, max_chunk=req_chunk)
     row_bytes = (4 if deriv_order else 1) * basis.n_ao * 8
-    if grid.n_grid * row_bytes <= budget:
+    # Only SCF passes a device budget, after resolving the grid backend.
+    device_row = row_bytes // 2
+    if grid.n_grid * device_row <= device_budget_bytes:
+        device_points = grid.n_grid
+    else:
+        device_points = device_budget_bytes // (device_row * eff_chunk) * eff_chunk
+    if (grid.n_grid - device_points) * row_bytes <= budget:
         retained = grid.n_grid
     elif allow_partial:
-        retained = budget // (eff_chunk * row_bytes) * eff_chunk
+        retained = device_points + budget // (eff_chunk * row_bytes) * eff_chunk
     else:
-        retained = 0
-    return _GridAOPlan(basis, grid, deriv_order, eff_chunk, retained)
+        retained = device_points
+    return _GridAOPlan(basis, grid, deriv_order, eff_chunk, retained, device_points)

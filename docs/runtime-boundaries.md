@@ -240,7 +240,7 @@ config = qc.RKSConfig(functional="pbe", ao_cache_budget_bytes=32 << 20)
 state = qc.run_rks(integrals, basis, grid, config=config)
 ```
 
-Zero streams every batch. An explicit budget preserves the grid order and
+Zero streams every batch outside the device cache. An explicit budget preserves the grid order and
 batch boundaries. LDA values cost 8 bytes per point per AO. GGA values
 and their three derivatives cost 32. For example, with seven AOs and GGA
 batches of 2,048, 2,048 and 224 points, 458,752 bytes retain the first
@@ -250,6 +250,20 @@ This budget limits only the AO values kept between passes. Before allocating
 them, the solver reserves the retained arrays and the largest remaining
 batch together with an estimate of the XC integration and SCF workspace.
 A refusal stops the solve. Each SCF stage prepares its own cache.
+
+For repeated Metal contractions, set `grid_backend="mlx_fp32"` and
+`ao_device_cache_budget_bytes` on the same config. The device budget
+defaults to zero. Metal keeps whole leading batches in float32 and the
+host budget applies to the remaining points. A batch occupies one cache.
+For example, 229,376 bytes retain one 2,048-point GGA batch with seven
+AOs on Metal. UKS shares that batch between spins. Set
+`ao_cache_budget_bytes=0` to stream the rest without retaining FP64 batches.
+If the grid backend resolves to CPU, the host policy covers the entire grid.
+
+The admission estimate includes the retained panels, a bounded staging
+batch and contraction work. Density changes still require the same matrix
+products on every pass. Pointwise XC and matrix accumulation remain on the
+host in float64. Device panels expire when their SCF stage ends.
 
 The standalone `qc.prepare_grid_ao_cache` keeps its all-or-stream policy.
 Treat the basis, grid, weights and cached arrays as immutable. Build a fresh
