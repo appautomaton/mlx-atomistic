@@ -193,6 +193,55 @@ def test_stage_0_second_derivatives_on_metal(metal, route):
         check(f"{route}, {name}", error, limits.G4_PARAMETER_GRADIENT_RELATIVE)
 
 
+CONTRACTIONS = ["channel product", "pair contraction", "pair contraction with vectors"]
+
+
+def higher_derivative(dtype, name, order, shift=0.0):
+    """Return a gradient after ``order - 1`` derivatives along one direction."""
+    rng = np.random.default_rng(8)
+    parameter, x, direction = (rng.normal(0, 0.6, (6, 4)) for _ in range(3))
+    parameter, x, direction = (
+        mx.array(value, dtype=dtype) for value in (parameter, x + shift * direction, direction)
+    )
+    energy = planned_operations(dtype)[name]
+
+    def along(function):
+        return lambda y: mx.sum(mx.grad(function)(y) * direction)
+
+    def value(y):
+        return energy(parameter, y)
+
+    for _ in range(order - 1):
+        value = along(value)
+    return np.array(mx.grad(value)(x), dtype=np.float64)
+
+
+@pytest.mark.parametrize("name", CONTRACTIONS)
+def test_third_derivatives_of_the_contractions(name):
+    """The derivative of a contraction is a contraction again, so no order is the last one."""
+
+    def difference(h):
+        plus, minus = (higher_derivative(mx.float64, name, 2, sign * h) for sign in (1, -1))
+        return (plus - minus) / (2 * h)
+
+    expected = (4 * difference(5e-4) - difference(1e-3)) / 3
+    error = largest_error(higher_derivative(mx.float64, name, 3), expected)
+    check(name, error, limits.G3_SECOND_DERIVATIVE_RELATIVE)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("name", CONTRACTIONS)
+def test_third_derivatives_of_the_contractions_on_metal(metal, monkeypatch, name, route):
+    expected = on_cpu(higher_derivative, mx.float64, name, 3)
+    calls = count_kernels(monkeypatch)
+    with contraction_route(route):
+        found = higher_derivative(mx.float32, name, 3)
+    assert bool(calls) == (route == "kernel")
+    error = difference_from_norm(found, expected)
+    check(f"{route}, {name}", error, limits.G4_PARAMETER_GRADIENT_RELATIVE)
+
+
 def loss_gradient(model, structure):
     """Return the parameter gradient of a loss on energy and forces."""
     numbers, positions, cell = structure
