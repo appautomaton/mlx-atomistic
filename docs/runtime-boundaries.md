@@ -225,6 +225,38 @@ new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
 
+### Reusing molecular grid values
+
+During a molecular RKS or UKS solve, the basis functions on the quadrature
+grid stay fixed while the density changes. By default, the solver retains
+all atomic orbital (AO) batches if they fit in 64 MiB and streams the whole
+grid otherwise. To keep just the first complete batches that fit, set
+`ao_cache_budget_bytes` on `qc.RKSConfig` or `qc.UKSConfig`.
+
+```python
+from mlx_atomistic import qc
+
+config = qc.RKSConfig(functional="pbe", ao_cache_budget_bytes=32 << 20)
+state = qc.run_rks(integrals, basis, grid, config=config)
+```
+
+Zero streams every batch. An explicit budget preserves the grid order and
+batch boundaries. LDA values cost 8 bytes per point per AO. GGA values
+and their three derivatives cost 32. For example, with seven AOs and GGA
+batches of 2,048, 2,048 and 224 points, 458,752 bytes retain the first
+batch. Evaluating the next one brings the live AO arrays to 917,504 bytes.
+
+This budget limits only the AO values kept between passes. Before allocating
+them, the solver reserves the retained arrays and the largest remaining
+batch together with an estimate of the XC integration and SCF workspace.
+A refusal stops the solve. Each SCF stage prepares its own cache.
+
+The standalone `qc.prepare_grid_ao_cache` keeps its all-or-stream policy.
+Treat the basis, grid, weights and cached arrays as immutable. Build a fresh
+cache after changing any of them. A supplied tuple of precomputed batches
+is trusted as the complete sequence. Relabeling retained batches with
+`dataclasses.replace` raises `ValueError`.
+
 ### Diffuse orbital functions
 
 Anions, polarizabilities and weakly bound molecules depend on the outer

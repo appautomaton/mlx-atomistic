@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Literal
 
@@ -1209,31 +1209,59 @@ def _chunk_size_for_ao(n_ao: int, *, deriv: int, max_chunk: int = _DEFAULT_GRID_
     return max(1, min(max_chunk, _GRID_SCRATCH_CAP_BYTES // bytes_per_pt))
 
 
+_AOBatches = tuple[tuple[np.ndarray, np.ndarray], ...]
+
+
 @dataclass(frozen=True)
 class GridAOCache:
     """Bounded in-memory cache or streaming descriptor for AO grid batches.
 
-    When the evaluated AO tensor fits within ``cache_budget_bytes`` (default
-    ``64 MiB``), chunked read-only AO arrays are materialized once and reused
-    across SCF iterations. Larger grids stream chunks on demand, sized so that
-    evaluating one AO batch stays within a ``32 MiB`` scratch cap. The cap does
-    not cover the caller's own work arrays, and a caller that still holds the
-    previous batch, as a plain ``for`` loop does, adds it to the peak.
+    The standalone factory caches all batches or streams them. A molecular
+    SCF with an explicit AO budget can retain just the first whole batches.
+    Both routes preserve the same batch boundaries and grid order. A caller
+    holding the previous streamed batch adds it to the peak.
+
+    Treat the basis, grid and batches as immutable. Caller-supplied batches
+    must match the declared inputs. Prepare a new cache when they change.
 
     Attributes:
         basis: Orbital `BasisSet` evaluated on the grid.
         grid: Read-only `MolecularGrid` providing coordinates and weights.
         deriv: Derivative order (``0`` for LDA, ``1`` for GGA).
         chunk_size: Maximum number of grid points processed per batch.
-        cached_chunks: Tuple of precomputed ``(weights, ao_batch)`` read-only
-            batches when cached, or ``None`` when streaming on demand.
+        cached_chunks: Read-only ``(weights, ao_batch)`` batches in grid order,
+            or ``None`` when streaming all batches.
     """
 
     basis: BasisSet
     grid: MolecularGrid
     deriv: int
     chunk_size: int
-    cached_chunks: tuple[tuple[np.ndarray, np.ndarray], ...] | None
+    cached_chunks: _AOBatches | None
+    # dataclasses.replace carries this binding forward. Keep references only,
+    # so a changed label cannot combine old values with a newly evaluated tail.
+    _source: tuple[_GridAOPlan, _AOBatches] | None = field(
+        default=None, repr=False, compare=False, kw_only=True,
+    )
+
+    def __post_init__(self) -> None:
+        if self.cached_chunks is None:
+            object.__setattr__(self, "_source", None)
+        elif self._source is None:
+            # As before, a caller-provided tuple is the entire batch sequence.
+            # Only a solver plan can request evaluation of an uncached suffix.
+            plan = _GridAOPlan(self.basis, self.grid, self.deriv, self.chunk_size, self.grid.n_grid)
+            object.__setattr__(self, "_source", (plan, self.cached_chunks))
+        else:
+            plan, chunks = self._source
+            if (
+                self.basis is not plan.basis
+                or self.grid is not plan.grid
+                or self.deriv != plan.deriv
+                or self.chunk_size != plan.chunk_size
+                or self.cached_chunks is not chunks
+            ):
+                raise ValueError("cannot relabel cached AO batches, prepare a new grid AO cache")
 
     @property
     def is_cached(self) -> bool:
@@ -1250,16 +1278,51 @@ class GridAOCache:
             ``deriv == 0`` or ``(4, n_blk, n_ao)`` for ``deriv == 1``.
         """
 
+        start = 0
         if self.cached_chunks is not None:
             yield from self.cached_chunks
-            return
+            assert self._source is not None
+            start = self._source[0].retained_points
+            if start == self.grid.n_grid:
+                return
         n_pts = self.grid.n_grid
         coords = self.grid.coords_bohr
         weights = self.grid.weights
-        for g0 in range(0, n_pts, self.chunk_size):
+        for g0 in range(start, n_pts, self.chunk_size):
             g1 = min(n_pts, g0 + self.chunk_size)
             # Yield without a local name so a released batch is freed before the next one.
             yield weights[g0:g1], eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
+
+
+@dataclass(frozen=True)
+class _GridAOPlan:
+    """One fixed partition for admission, retained AO values and the streamed suffix."""
+
+    basis: BasisSet
+    grid: MolecularGrid
+    deriv: int
+    chunk_size: int
+    retained_points: int
+
+    @property
+    def peak_bytes(self) -> int:
+        """Count retained AO arrays plus the largest actual uncached batch."""
+        rolling = min(self.chunk_size, self.grid.n_grid - self.retained_points)
+        return (self.retained_points + rolling) * self.basis.n_ao * (4 if self.deriv else 1) * 8
+
+    def materialize(self) -> GridAOCache:
+        """Build the admitted prefix once, sharing weight views with the grid."""
+        chunks = []
+        for g0 in range(0, self.retained_points, self.chunk_size):
+            g1 = min(g0 + self.chunk_size, self.retained_points)
+            ao = eval_ao_on_grid(self.basis, self.grid.coords_bohr[g0:g1], deriv=self.deriv)
+            ao.setflags(write=False)
+            chunks.append((self.grid.weights[g0:g1], ao))
+        cached = tuple(chunks) if chunks or not self.grid.n_grid else None
+        return GridAOCache(
+            self.basis, self.grid, self.deriv, self.chunk_size, cached,
+            _source=(self, cached) if cached is not None else None,
+        )
 
 
 def prepare_grid_ao_cache(
@@ -1288,6 +1351,24 @@ def prepare_grid_ao_cache(
         ValueError: If arguments have invalid types or out-of-range values, or
             ``grid`` was built for a different geometry than ``basis``.
     """
+
+    plan = _plan_grid_ao_cache(
+        basis, grid, deriv=deriv, chunk_size=chunk_size, cache_budget_bytes=cache_budget_bytes,
+    )
+    _admission.admit(additional_bytes=plan.peak_bytes)
+    return plan.materialize()
+
+
+def _plan_grid_ao_cache(
+    basis: BasisSet,
+    grid: MolecularGrid,
+    *,
+    deriv: int,
+    chunk_size: int = _DEFAULT_GRID_CHUNK_SIZE,
+    cache_budget_bytes: int = _AO_CACHE_BUDGET_BYTES,
+    allow_partial: bool = False,
+) -> _GridAOPlan:
+    """Validate and size the cache without allocating any AO arrays."""
 
     if not isinstance(basis, BasisSet):
         msg = f"basis must be a BasisSet, got {type(basis).__name__}"
@@ -1319,33 +1400,11 @@ def prepare_grid_ao_cache(
     budget = int(cache_budget_bytes)
 
     eff_chunk = _chunk_size_for_ao(basis.n_ao, deriv=deriv_order, max_chunk=req_chunk)
-    n_comp = 4 if deriv_order == 1 else 1
-    total_ao_bytes = n_comp * grid.n_grid * basis.n_ao * 8
-
-    # Streaming retains a single evaluated chunk, even when the cache is disabled.
-    chunk_bytes = n_comp * min(grid.n_grid, eff_chunk) * basis.n_ao * 8
-    _admission.admit(additional_bytes=total_ao_bytes if total_ao_bytes <= budget else chunk_bytes)
-    if total_ao_bytes <= budget:
-        chunks: list[tuple[np.ndarray, np.ndarray]] = []
-        coords = grid.coords_bohr
-        weights = grid.weights
-        for g0 in range(0, grid.n_grid, eff_chunk):
-            g1 = min(grid.n_grid, g0 + eff_chunk)
-            ao_blk = eval_ao_on_grid(basis, coords[g0:g1], deriv=deriv_order)
-            ao_blk.setflags(write=False)
-            chunks.append((weights[g0:g1], ao_blk))
-        return GridAOCache(
-            basis=basis,
-            grid=grid,
-            deriv=deriv_order,
-            chunk_size=eff_chunk,
-            cached_chunks=tuple(chunks),
-        )
-
-    return GridAOCache(
-        basis=basis,
-        grid=grid,
-        deriv=deriv_order,
-        chunk_size=eff_chunk,
-        cached_chunks=None,
-    )
+    row_bytes = (4 if deriv_order else 1) * basis.n_ao * 8
+    if grid.n_grid * row_bytes <= budget:
+        retained = grid.n_grid
+    elif allow_partial:
+        retained = budget // (eff_chunk * row_bytes) * eff_chunk
+    else:
+        retained = 0
+    return _GridAOPlan(basis, grid, deriv_order, eff_chunk, retained)
