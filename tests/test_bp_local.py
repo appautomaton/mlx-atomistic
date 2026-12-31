@@ -6,11 +6,14 @@ import mlx.utils as mutils
 import numpy as np
 import pytest
 
+import mlx_atomistic.md as md
 import mlx_atomistic.mlip_train as bp
 from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell
+from mlx_atomistic.force_runtime import _PreparedForcePipeline
+from mlx_atomistic.forcefields import CoulombPotential, HarmonicBondPotential
 from mlx_atomistic.mlip import MLIPForceTerm
-from mlx_atomistic.neighbors import build_neighbor_list
+from mlx_atomistic.neighbors import NeighborListManager, build_neighbor_list
 from tests.helpers.metal import metal_device
 
 
@@ -124,6 +127,64 @@ def test_committee_uses_one_prepared_graph_per_prediction(monkeypatch):
     assert len(layouts) == 2 and layouts[0] is layouts[1]
     np.testing.assert_allclose(actual.member_energies, expected.member_energies, atol=2e-6)
     np.testing.assert_allclose(actual.member_forces, expected.member_forces, atol=3e-6)
+
+
+def _optional_list_term(kind):
+    if kind == "ensemble":
+        return bp.MLIPEnsemble([_model()], cutoff=2.0, atomic_numbers=[1, 8])
+    return MLIPForceTerm(_model(), [1, 8], cutoff=2.0, periodic=False)
+
+
+@pytest.mark.parametrize("kind", ["ensemble", "isolated"])
+def test_nve_accepts_dense_or_covering_lists_and_rejects_short_cutoffs(kind):
+    listing_cell = Cell.cubic(10.0)
+    cell = listing_cell if kind == "ensemble" else None
+    x = mx.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    term = _optional_list_term(kind)
+
+    def run(manager):
+        return md.simulate_nve(
+            x,
+            mx.zeros_like(x),
+            force_terms=term,
+            cell=cell,
+            neighbor_manager=manager,
+            config=md.SimulationConfig(steps=2, dt=0.002, diagnostic_interval=2),
+        )
+
+    dense = run(None)
+    covered = run(NeighborListManager(listing_cell, cutoff=2.0, skin=0.0))
+    assert np.max(np.abs(np.asarray(dense.final_state.forces))) > 1e-4
+    np.testing.assert_allclose(covered.potential_energy, dense.potential_energy, atol=1e-6)
+    np.testing.assert_allclose(covered.final_state.forces, dense.final_state.forces, atol=1e-6)
+    for skin in (0.0, 1.0):
+        with pytest.raises(ValueError, match=f"{term.name} requires .*cutoff >= 2.0"):
+            run(NeighborListManager(listing_cell, cutoff=1.0, skin=skin))
+
+
+@pytest.mark.parametrize("kind", ["ensemble", "isolated"])
+def test_optional_list_forces_are_recomputed_after_a_speculative_neighbor_miss(kind):
+    listing_cell = Cell.cubic(10.0)
+    cell = listing_cell if kind == "ensemble" else None
+    outside = mx.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    inside = mx.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    manager = NeighborListManager(listing_cell, cutoff=2.0, skin=0.1)
+    terms = (
+        HarmonicBondPotential([(0, 1)], k=1.0, length=1.0),
+        _optional_list_term(kind),
+        CoulombPotential([1.0, -1.0], cutoff=2.0),
+    )
+    pipeline = _PreparedForcePipeline.prepare(terms, cell=cell)
+    old = pipeline.bind(manager.update(outside))
+    independent, dependent = old.split_forces(inside)
+    submission = md._SpeculativeForceSubmission(
+        probe=None, binding=old, independent_forces=independent, dependent_forces=dependent
+    )
+    current = pipeline.bind(manager.update(inside))
+    assert current is not old
+    actual, reused = md._resolve_speculative_step(submission, current, inside, inside)
+    assert not reused and actual is not None
+    np.testing.assert_allclose(actual, current.forces(inside), atol=1e-6)
 
 
 def _count_angular_slots(monkeypatch):

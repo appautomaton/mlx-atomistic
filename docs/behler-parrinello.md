@@ -30,6 +30,12 @@ new array, even when the number of pairs stays the same. Hand-built tables
 must contain every required candidate exactly once with `i < j`. The physical
 cutoff must cover the model cutoff before adding the skin.
 
+`source` **Compatibility change.** For `MLIPEnsemble` and
+`MLIPForceTerm(periodic=False)`, `uses_neighbor_list` changed from `False` to
+`None`. Both still run without a manager. Both now expose the term cutoff as
+`required_neighbor_cutoff`. MD rejects shorter lists and recomputes these
+forces after a list rebuild.
+
 `source` On a new compact table, the force term prepares the active region's
 directed indices before taking coordinate derivatives. The model reads the
 integer topology on the host and caches one generation. It groups centers by

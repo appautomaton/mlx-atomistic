@@ -1767,7 +1767,8 @@ class MLIPEnsemble:
     and reference energies on the host in float64. Only ``predict`` computes spreads.
     """
 
-    uses_neighbor_list = False
+    # Dense evaluation is allowed. Supplied candidates must be current and complete.
+    uses_neighbor_list: bool | None = None
     supports_compile = False
     supports_virial = False
     supports_npt = False
@@ -1807,6 +1808,11 @@ class MLIPEnsemble:
     def __len__(self) -> int:
         """Return ensemble member count."""
         return len(self._models)
+
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the physical radius any supplied MD neighbor list must cover."""
+        return self.cutoff
 
     @property
     def models(self) -> tuple[BehlerParrinelloMLP, ...]:

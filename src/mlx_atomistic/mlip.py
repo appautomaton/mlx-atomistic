@@ -68,8 +68,9 @@ class MLIPForceTerm:
     For periodic runs (``periodic=True``), supply a periodic neighbor manager
     whose cutoff covers the model cutoff. For isolated gas-phase runs
     (``periodic=False``), pass ``cell=None`` and omit ``neighbor_manager`` to
-    evaluate cached dense active pairs without periodic wrapping. Only pairs
-    with both endpoints active reach the model. This is an additive energy term
+    evaluate cached dense active pairs without periodic wrapping. If supplied,
+    a shared candidate list must cover the term cutoff in either mode. Only
+    pairs with both endpoints active reach the model. This is an additive energy term
     with no environment embedding or subtraction of classical terms. Use a delta
     model when retaining the corresponding classical interactions.
 
@@ -78,7 +79,7 @@ class MLIPForceTerm:
     Virials and NPT are unsupported.
     """
 
-    uses_neighbor_list = True
+    uses_neighbor_list: bool | None = True
     supports_virial = False
     supports_npt = False
 
@@ -125,7 +126,8 @@ class MLIPForceTerm:
         self.name = name
         self.cutoff = float(cutoff)
         self.periodic = periodic
-        self.uses_neighbor_list = periodic
+        # None permits dense evaluation but makes supplied pairs a force dependency.
+        self.uses_neighbor_list = True if periodic else None
         self._n_atoms = numbers.size
         self._lookup = None
         if active_indices is None:
@@ -175,14 +177,10 @@ class MLIPForceTerm:
         self._graph_admission = _admission.Workspace()
 
     @property
-    def required_neighbor_cutoff(self) -> float | None:
-        """Return the physical radius that the MD neighbor list must cover.
+    def required_neighbor_cutoff(self) -> float:
+        """Return the physical radius any supplied MD neighbor list must cover."""
 
-        Returns ``None`` when ``periodic=False`` because isolated molecules do
-        not use a periodic neighbor manager.
-        """
-
-        return self.cutoff if self.periodic else None
+        return self.cutoff
 
     def _dense_active_edge_index(self) -> mx.array:
         if self._cached_dense_edges is None:
