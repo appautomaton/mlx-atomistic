@@ -223,6 +223,14 @@ class MLIPForceTerm:
         self._cached_edges = (pairs, edge_index)
         return edge_index
 
+    def _prepared_edge_index(self, pairs: object | None) -> mx.array:
+        """Bind optional model-specific rows to the immutable candidate generation."""
+        edge_index = self._edge_index(pairs)
+        prepare = getattr(self.model, "_prepare_graph_edges", None)
+        if callable(prepare):
+            prepare(edge_index, self._numbers)
+        return edge_index
+
     def graph(
         self,
         positions: mx.array,
@@ -249,7 +257,7 @@ class MLIPForceTerm:
             positions = as_mx_array(positions)
             if positions.shape != (self._n_atoms, 3):
                 raise ValueError("positions must have shape (len(atomic_numbers), 3)")
-            edge_index = self._edge_index(pairs)
+            edge_index = self._prepared_edge_index(pairs)
         else:
             if cell is not None:
                 raise ValueError("non-periodic MLIPForceTerm requires cell=None")
@@ -257,7 +265,9 @@ class MLIPForceTerm:
             if positions.shape != (self._n_atoms, 3):
                 raise ValueError("positions must have shape (len(atomic_numbers), 3)")
             edge_index = (
-                self._dense_active_edge_index() if pairs is None else self._edge_index(pairs)
+                self._dense_active_edge_index()
+                if pairs is None
+                else self._prepared_edge_index(pairs)
             )
         if self._lookup is not None:
             positions = positions[self._active]
@@ -309,6 +319,10 @@ class MLIPForceTerm:
         Returns:
             Scalar energy and ``(N, 3)`` forces, zero on all inactive atoms.
         """
+
+        # Prepare static topology before differentiating any position-dependent work.
+        if pairs is not None and callable(getattr(self.model, "_prepare_graph_edges", None)):
+            self._prepared_edge_index(pairs)
 
         def energy(pos: mx.array) -> mx.array:
             value = self.model(self.graph(pos, cell, pairs))
