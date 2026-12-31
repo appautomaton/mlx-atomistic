@@ -138,13 +138,13 @@ def test_skew_dense_panels_match_full_mask_with_short_last_panel(metal, monkeypa
     assert panels == [13, 13, 13, 2]
     np.testing.assert_array_equal(result.pairs, expected)
 
-    # A lower limit exercises the existing large-skew fallback on the same input.
-    fallback = build_neighbor_list(
+    # A lower limit exercises the spatial skew builder on the same input.
+    spatial = build_neighbor_list(
         positions, cell, cutoff=2, skin=0, backend="auto", max_mlx_dense_atoms=40,
     )
-    assert fallback.backend == "periodic_cell_list"
-    assert fallback.compaction_backend == "cpu_distance_filter"
-    np.testing.assert_array_equal(fallback.pairs, result.pairs)
+    assert spatial.backend == "mlx_cell_pairs"
+    assert spatial.compaction_backend == "metal_fractional_prefix_scan"
+    np.testing.assert_array_equal(spatial.pairs, result.pairs)
 
 
 @pytest.mark.gpu
