@@ -1024,7 +1024,8 @@ def run_rhf(
         mo_current = None
         density = _validate_initial_density(initial_density, n_ao)
         c_occ = None
-    start: np.ndarray | None = None  # A stationary initial_density that the SCF leaves.
+    # A stationary initial_density of the caller that the SCF leaves. A guess may be left silently.
+    start: np.ndarray | None = None
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
@@ -1116,7 +1117,7 @@ def run_rhf(
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
                         converged = True
                         break
-                    if max_err <= cfg.grad_tol:
+                    if max_err <= cfg.grad_tol and initial_guess is None:
                         start = density
 
                 prev_density = density

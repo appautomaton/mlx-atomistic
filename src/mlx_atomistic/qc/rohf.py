@@ -33,6 +33,7 @@ from mlx_atomistic.qc._rohf_newton import (
     rotation_matrix,
     rotation_pairs,
     screen_curvature,
+    second_order_bytes,
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
@@ -1059,6 +1060,11 @@ def run_rohf(
     _memory.admit_scf(
         integrals, channels=2, history=min(cfg.diis_space, cfg.max_iterations),
         exchange_columns=n_alpha,
+        # The minimizer also finishes runs that DIIS leaves unconverged.
+        after_bytes=second_order_bytes(
+            n_ao, n_alpha * (n_ao - n_alpha) + n_open * n_closed,
+            searches=cfg.stability != "off", moves=True,
+        ),
     )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
@@ -1327,6 +1333,8 @@ def run_rohf(
         point = saved
     elif _is_clearly_lower(lowest, point):
         point = lowest
+    # Release what the iterations leave behind.
+    lowest = saved = diis = prev_f_eff = None
     if point.max_err > cfg.grad_tol and iterations < cfg.max_iterations:
         if point.energy_error > 0.0:
             iterations += 1
@@ -1359,18 +1367,21 @@ def run_rohf(
             generator = rotation_matrix(
                 _FOLLOW_STEP * screen.mode, rotation_pairs(n_mo, n_closed, n_alpha), n_mo
             )
-            starts = [
-                evaluate(point.u_orth @ scipy.linalg.expm(sign * generator)) for sign in (1.0, -1.0)
-            ]
+            start = evaluate(point.u_orth @ scipy.linalg.expm(generator))
+            other = evaluate(point.u_orth @ scipy.linalg.expm(-generator))
+            if other.e_tot < start.e_tot:
+                start = other
+            del other
             lower, n_evaluations = minimize_rohf_energy(
                 evaluate,
-                min(starts, key=lambda start: start.e_tot),
+                start,
                 b_tensor,
                 n_closed,
                 n_alpha,
                 grad_tol=cfg.grad_tol,
                 max_evaluations=budget - 2,
             )
+            del start
             iterations += 2 + n_evaluations
             if lower.max_err > cfg.grad_tol or not _is_clearly_lower(lower, point):
                 break

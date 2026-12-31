@@ -318,6 +318,11 @@ channels and energy gaps before rounding inputs. Inspect `backend_used`
 and `gemm_info` to see what ran. Production solves do not time both
 backends or repeat a calculation for parity.
 
+`source` UHF and ROHF search for a saddle point after convergence. This part
+runs on the CPU in float64 for every backend, and `gemm_info` does not list
+it. Set `stability="off"` to time the iterations alone. See the
+[stability settings](./runtime-boundaries.md#molecular-scf-results-and-starting-guesses).
+
 `project-derived` The [Ozaki-II tests](#ozaki-ii-precision-checks)
 check admitted raw dots against a single rounding to IEEE 754 binary64.
 QC row rounding and the double-float energy reduction need separate
