@@ -359,7 +359,9 @@ Gates 5a to 5c and 6 use scalar messages. Gate 5d also ran with `L = 1` over 32 
 
 A model with one density per product cannot see angles. Its error in the three-body test of gate
 5c is 45 %, so the test does measure what it should. A model with scalar messages cannot see the
-torsion. Its error in that test is 97 %.
+torsion. Its error in that test is 97 %. The torsion test is a fit with the normalization that
+`frame_statistics` gives. Before training, the effect of a torsion can be tiny. In a chain whose
+bonds are close to the cutoff, random weights change the energy by only a few parts in a million.
 
 What these gates do not show:
 
@@ -413,6 +415,9 @@ feature component. There, `L = 2` needs several times the memory of `L = 0`.
 - Nonlinear interaction blocks, short-range repulsion and density normalization are missing.
   Published models that use them are refused. The same holds for features of unnatural parity,
   such as axial vectors.
+- An MD checkpoint with a MACE term is refused if it comes from a revision before `message_degree`
+  existed, also for a scalar model. The new settings are part of the identity of the term. Start
+  such a run again. Saved models and training checkpoints of that revision still work.
 - Training uses energies and forces. Stress labels are ignored.
 - Pairs closer than 0.2 Å in the training data raise an error, because they come from wrong
   units or broken frames.

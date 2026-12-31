@@ -258,9 +258,17 @@ def chain(angle):
 
 
 @pytest.mark.parametrize("degree", [0, 1, 2])
-def test_only_higher_degrees_see_a_torsion(degree):
-    """No number of scalar layers can tell these chains apart, because each atom sees bonds only."""
-    # The bonds are close to the cutoff. This divisor gives the first densities a size of one.
+def test_only_higher_degrees_are_sensitive_to_a_torsion(degree):
+    """No number of scalar layers can tell these chains apart, because each atom sees bonds only.
+
+    This is an amplified fixture for the sensitivity of the equations. It says nothing about the
+    size of the effect in a usual model. Whether vectors learn a torsion is the question of
+    `test_training_learns_a_torsion_with_vectors_only`, which uses the statistics of its frames.
+    """
+    # The bonds are close to the cutoff, so the densities are small. With the actual mean of 1.5
+    # neighbors, random weights change the energy by 1.9e-6 for L = 1 and 4.9e-6 for L = 2. The
+    # first run used a divisor of 1, gave 4.8e-6 and 2.3e-5, and missed the limit of 1e-4. The limit
+    # is unchanged. The divisor below gives the first densities a size of one instead.
     config = small_config(cutoff=1.6, layers=3, message_degree=degree, mean_neighbors=0.03)
     model = MACEModel(config, seed=1, dtype=mx.float64)
     angles = np.linspace(0, np.pi, 7)
