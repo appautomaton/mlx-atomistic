@@ -3,17 +3,13 @@
 All widths differ from each other where the equations allow it, and the first block has a lower
 degree than the second. The official implementation evaluated this network once. The fixture
 ``tests/fixtures/dpa4/synthetic.json`` holds its results, so CPU tests can compare against it
-without a download. Run this module to write the input of the reference script::
-
-    uv run --no-project scripts/worktree.py run python -m tests.helpers.dpa4_synthetic FILE.npz
+without a download.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-import sys
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -215,20 +211,3 @@ def write_checkpoint(path: Path, parts: dict[str, Any]) -> DPA4Checkpoint:
         config=CONFIG,
         content_sha256=content_digest(synthetic_weights()),
     )
-
-
-def main(path: str) -> None:
-    """Write weights and settings for ``scripts/generate_dpa4_reference.py``."""
-    weights = synthetic_weights()
-    settings = {task: model_settings(row) for row, task in enumerate(CONFIG.tasks)}
-    np.savez(
-        path,
-        settings=json.dumps(settings),
-        digest=content_digest(weights),
-        element_energies=weights.element_energies,
-        **{f"arrays/{name}": value for name, value in weights.arrays.items()},
-    )
-
-
-if __name__ == "__main__":
-    main(sys.argv[1])

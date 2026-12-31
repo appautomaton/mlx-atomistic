@@ -12,8 +12,8 @@ inputs and results only. They contain no weights.
   `ff78ea25652927d55a888ba6c433073aba02a125`, LGPL-3.0. The package was built from this commit
   without TensorFlow and without the compiled PyTorch operators.
 - Environment: Python 3.13.18, PyTorch 2.15.0, NumPy 2.6.0, ASE 3.30.0.
-- [`scripts/generate_dpa4_reference.py`](../../../scripts/generate_dpa4_reference.py) made both
-  files. A second run gave identical bytes on the same machine.
+- Both files were recorded once, on 31 December 2026. A second run gave identical bytes on the
+  same machine. This project does not install PyTorch, so it keeps no script that makes them.
 - Energies are in eV, forces in eV/Angstrom, and virials in eV. The virial is minus the energy
   derivative for a strain. Its first index belongs to the displacement and its second index to
   the gradient. Upstream stores the transposed matrix.
