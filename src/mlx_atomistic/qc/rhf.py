@@ -37,6 +37,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
     _validate_scf_guess,
@@ -935,8 +936,8 @@ def run_rhf(
     Args:
         integrals: Validated `RIIntegrals` container with an even electron count.
         config: Optional `RHFConfig`. Uses automatic dispatch when omitted.
-        initial_guess: Orbitals from `project_scf_guess` for these integrals.
-            Mutually exclusive with `initial_density`.
+        initial_guess: Guess from `project_scf_guess` or `minao_scf_guess` for
+            these integrals. Mutually exclusive with `initial_density`.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix. Uses the core Hamiltonian guess when omitted. A
             ``RuntimeWarning`` is raised if the run converges to another state
@@ -961,9 +962,10 @@ def run_rhf(
     n_occ = integrals.n_electrons // 2
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    atomic_cols = _atomic_columns(initial_guess)
     _memory.admit_scf(
         integrals, channels=1, history=min(cfg.diis_space, cfg.max_iterations),
-        exchange_columns=n_occ if initial_density is None else n_ao,
+        exchange_columns=max((n_occ, *atomic_cols)) if initial_density is None else n_ao,
     )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
@@ -983,11 +985,11 @@ def run_rhf(
     if n_mo < n_occ:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
         raise ValueError(msg)
-    backend, (p_blk,) = plan_exchange(
+    backend, p_blks = plan_exchange(
         cfg,
         n_ao,
         n_aux,
-        (n_occ,),
+        (n_occ, *atomic_cols),
         extra_factors=integrals.b_tensor_mp2,
         has_initial_density=initial_density is not None,
     )
@@ -1010,17 +1012,18 @@ def run_rhf(
             initial_guess, integrals, spin=0, lindep_ao=cfg.lindep_ao,
             channels=1, other_start=initial_density,
         )
-        initial_density = initial_guess._densities()[0]
-    if initial_density is None:
+        mo_current = None
+        (density,), (c_occ,) = initial_guess._start(1)
+        if not atomic_cols:
+            initial_density = density
+        # A sum of atomic densities is no state that the caller chose, so it
+        # follows the rules of the default start below.
+    elif initial_density is None:
         _, mo_current, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
     else:
         mo_current = None
-        if initial_guess is None:
-            density = _validate_initial_density(initial_density, n_ao)
-            c_occ = None
-        else:
-            density = initial_density
-            c_occ = initial_guess.occupied_coefficients[0]
+        density = _validate_initial_density(initial_density, n_ao)
+        c_occ = None
     start: np.ndarray | None = None  # A stationary initial_density that the SCF leaves.
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
@@ -1063,7 +1066,8 @@ def run_rhf(
                         k_half, step_infos = _build_exchange_half(
                             b_tensor,
                             c_occ,
-                            p_blk=p_blk,
+                            # The factor of an atomic start has its own width.
+                            p_blk=p_blks[-1 if it == 1 else 0],
                             config=cfg,
                         )
                         gemm_infos.extend(step_infos)

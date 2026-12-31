@@ -77,6 +77,37 @@ shell with a single primitive to one. Normalization removes the size of that
 coefficient, so the change can only reverse the sign of a function. No exponent
 and no other coefficient was changed.
 
+Occupied ANO-RCC functions of neutral atoms
+-------------------------------------------
+
+The file ``ano_rcc_occupied.json.gz`` holds the part of ANO-RCC that carries
+electrons in the neutral atoms H through Kr. It serves only the starting guess
+of ``minao_scf_guess``. It is not complete enough for a calculation, so
+``available_basis_sets`` does not list it.
+
+- H and He: P.-O. Widmark, P.-A. Malmqvist, and B. O. Roos, Theor. Chim. Acta
+  77, 291, 1990.
+- Li, Be, Na, Mg, K, and Ca: B. O. Roos, V. Veryazov, and P.-O. Widmark, Theor.
+  Chem. Acc. 111, 345, 2004.
+- B-Ne, Al-Ar, and Ga-Kr: B. O. Roos, R. Lindh, P.-A. Malmqvist, V. Veryazov,
+  and P.-O. Widmark, J. Phys. Chem. A 108, 2851, 2004.
+- Sc-Zn: B. O. Roos, R. Lindh, P.-A. Malmqvist, V. Veryazov, and P.-O. Widmark,
+  J. Phys. Chem. A 109, 6575, 2005.
+
+Extracted from ANO-RCC, revision 1 (data from OpenMolcas), in the repository and
+at the commit given above. Files under basis_set_exchange/data:
+
+  ANO-RCC.1.table.json
+  ano/ANO-RCC.1.element.json
+  ano/ANO-RCC.1.json
+
+Changes made by mlx-atomistic: kept elements 1 through 36, and for each angular
+momentum only the leading contractions that hold electrons. No exponent and no
+coefficient was changed. Added the number of electrons in the s, p and d shells
+of each atom, which is not part of ANO-RCC. These are the non-relativistic
+spin-restricted configurations with spherically averaged occupations from
+S. Lehtola, Phys. Rev. A 101, 012516, 2020.
+
 Basis Set Exchange Provenance and License
 -----------------------------------------
 
@@ -91,8 +122,8 @@ BSD 3-Clause License
 Copyright (c) 2017-2025 The Molecular Sciences Software Institute (MolSSI)
 All rights reserved.
 
-The revision that supplies both def2-tzvpd sets states the same terms under
-this notice:
+The revision that supplies both def2-tzvpd sets and ANO-RCC states the same terms
+under this notice:
 Copyright (c) 2020 The Molecular Sciences Software Institute, Virginia Tech
 
 Redistribution and use in source and binary forms, with or without

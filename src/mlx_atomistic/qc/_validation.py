@@ -87,6 +87,17 @@ def _scf_overlap_mask(values: np.ndarray, cutoff: float) -> np.ndarray:
     return values > max(cutoff, floor)
 
 
+def _atomic_columns(guess: SCFGuess | None) -> tuple[int, ...]:
+    """Return the exchange width of a sum of atomic densities, and nothing for other starts.
+
+    That width usually exceeds the number of occupied orbitals, so the first Fock build needs
+    its own admission and its own exchange blocks.
+    """
+    if not getattr(guess, "is_atomic", False):
+        return ()
+    return (sum(c.shape[1] for c in guess.occupied_coefficients),)
+
+
 def _validate_scf_guess(
     guess: SCFGuess,
     integrals: RIIntegrals,
@@ -109,6 +120,25 @@ def _validate_scf_guess(
         or guess.lindep_ao != lindep_ao
     ):
         raise ValueError("initial_guess geometry, basis, electron count, spin or cutoff mismatch")
+    if guess.is_atomic:
+        if channels == 0:
+            raise ValueError(
+                "run_rohf needs a full set of orbitals, which a sum of atomic densities lacks"
+            )
+        # Fractional occupations and the electron count of neutral atoms are correct here, so
+        # neither orthonormality nor the number of columns can be tested.
+        if len(guess.occupied_coefficients) != 1 or guess.initial_mo_coefficients is not None:
+            raise ValueError("initial_guess orbital layout does not match the solver")
+        (c,) = guess.occupied_coefficients
+        if (
+            c.ndim != 2
+            or c.shape[0] != integrals.n_ao
+            or not 1 <= c.shape[1] <= integrals.n_ao
+            or c.dtype != np.float64
+            or not np.all(np.isfinite(c))
+        ):
+            raise ValueError("initial_guess has an invalid density factor")
+        return
     if (
         len(guess.occupied_coefficients) != channels
         or (guess.initial_mo_coefficients is not None) != (channels == 0)

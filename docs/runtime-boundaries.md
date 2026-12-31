@@ -225,6 +225,47 @@ new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
 
+#### Starting from neutral atoms
+
+Without a nearby state, `minao_scf_guess` sums the densities of the neutral
+atoms. Other programs call this guess MINAO. It uses the occupied ANO-RCC
+functions of H through Kr with spherically averaged occupations and projects
+them into your orbital basis. No previous calculation is needed.
+
+```python
+from mlx_atomistic import qc
+
+basis = qc.load_basis(molecule, "def2-svp")
+integrals = qc.build_ri_integrals(molecule, basis)
+guess = qc.minao_scf_guess(molecule, basis, integrals=integrals)
+state = qc.run_rhf(integrals, initial_guess=guess)
+```
+
+`run_rhf`, `run_rks`, `run_uhf` and `run_uks` accept the guess. Without it,
+the restricted solvers start from the core Hamiltonian and the unrestricted
+ones from a generalized Wolfsberg-Helmholz matrix. These remain the defaults.
+
+- **No chosen state.** The solvers treat this guess like their own default
+  start. UKS keeps its charge-transfer check and recovery. The two spins start
+  from equal densities, so a broken-symmetry singlet still needs
+  `mix_homo_lumo`, which cannot be combined with a guess.
+- **Ions.** The guess holds the electrons of the neutral atoms. The first
+  diagonalization sets the electron count of the molecule.
+- **Another state.** A different start can converge to a different
+  stationary state, which may be lower or higher. For small main-group
+  radicals the default start of `run_uhf` can stop at a saddle point that
+  this guess avoids. SH in def2-SVP is 0.157 Ha too high from the default
+  start. Stretched N2, TiO and FeO also changed, and FeO once ended higher.
+  Check stability before you compare energies.
+- **Cost.** The first exchange build uses the few atomic functions instead of
+  the whole density matrix. Building the guess can still take longer than the
+  iterations it saves in Hartree-Fock on molecules of up to about ten atoms.
+  `dev-qualitative` For octane with def2-SVP, RHF took 13 instead of 21
+  iterations and about a fifth less time, including the guess.
+- **Limits.** Elements beyond Kr are refused. `run_rohf` needs a full set of
+  orbitals and refuses this guess. A one-electron system gains nothing,
+  because the default start already solves it.
+
 ### Reusing molecular grid values
 
 During a molecular RKS or UKS solve, the basis functions on the quadrature
