@@ -15,16 +15,26 @@ _MAX_DETERMINANTS = 65_536
 _MAX_EXCITATION_VALUES = 8_000_000
 
 
-def _check_size(n: int, n_alpha: int, n_beta: int) -> int:
+def _sector_size(n: int, n_alpha: int, n_beta: int) -> int:
+    """Count the sector without constructing spin strings or addressing tables."""
     if not 1 <= n <= _MAX_ORBITALS:
         raise ValueError(f"an active space requires 1 to {_MAX_ORBITALS} spatial orbitals")
     if not (0 <= n_alpha <= n and 0 <= n_beta <= n):
         raise ValueError("each spin count must lie between zero and the orbital count")
-    size = comb(n, n_alpha) * comb(n, n_beta)
-    if size > _MAX_DETERMINANTS or n * n * size > _MAX_EXCITATION_VALUES:
+    return comb(n, n_alpha) * comb(n, n_beta)
+
+
+def _fits_full(n: int, size: int) -> bool:
+    return size <= _MAX_DETERMINANTS and n * n * size <= _MAX_EXCITATION_VALUES
+
+
+def _check_size(n: int, n_alpha: int, n_beta: int) -> int:
+    """Enforce limits specific to full-sector storage before enumeration."""
+    size = _sector_size(n, n_alpha, n_beta)
+    if not _fits_full(n, size):
         raise ValueError(
             f"active space exceeds the small CI limit ({size} determinants, "
-            f"{n * n * size} excitation values), including for selected CI"
+            f"{n * n * size} excitation values). Use run_selected_ci with a smaller cap."
         )
     return size
 
@@ -32,6 +42,11 @@ def _check_size(n: int, n_alpha: int, n_beta: int) -> int:
 def _readonly(a: np.ndarray) -> np.ndarray:
     """Return an immutable snapshot, including when the caller still owns a."""
     return np.frombuffer(a.tobytes(), dtype=a.dtype).reshape(a.shape)
+
+
+def _davidson_values(size: int) -> int:
+    """Allow for the ground-state Davidson basis, actions and complement check."""
+    return size * (2 * min(256, size) + 8 * min(48, size) + 32) + 16 * min(256, size) ** 2
 
 
 def _spin_links(n: int, count: int) -> tuple[np.ndarray, csr_matrix]:
@@ -68,6 +83,11 @@ class _DeterminantSpace:
     def __init__(self, h: np.ndarray, eri: np.ndarray, n_alpha: int, n_beta: int):
         self.n = n = len(h)
         self.size = _check_size(n, n_alpha, n_beta)
+        # COO and CSR links, bit-mask ranks, orbital populations and diagonal.
+        strings = comb(n, n_alpha) + comb(n, n_beta)
+        links = sum(comb(n, k) * k * (n - k + 1) for k in (n_alpha, n_beta))
+        scratch = 64 * links + (512 + 16 * n**2) * strings + 8 * (8 * self.size + n**4)
+        _admission.admit(additional_bytes=scratch)
         self.alpha, self.a = _spin_links(n, n_alpha)
         if n_alpha == n_beta:
             self.beta, self.b = self.alpha, self.a
@@ -97,9 +117,7 @@ class _DeterminantSpace:
         # pair-by-determinant buffers. The ground-state Davidson complement
         # keeps up to 256 vectors and their actions alongside 48 Ritz vectors.
         values = 4 * self.n**2 * self.size + 20 * self.size + 8 * self.n**4
-        if solve_size:
-            values += solve_size * (2 * min(256, solve_size) + 8 * min(48, solve_size) + 32)
-            values += 16 * min(256, solve_size) ** 2
+        values += _davidson_values(solve_size)
         _admission.admit(additional_bytes=8 * values)
 
     def _excite(self, c: np.ndarray) -> np.ndarray:

@@ -398,6 +398,22 @@ reproducible CPU runs or `backend="ozaki"` to request Ozaki-II explicitly.
 The latter still checks the hardware and can use BLAS for small products.
 Where supported, `mlx_fp32` requires an explicit request.
 
+For molecular CAM-B3LYP, `RKSConfig.backend` and `UKSConfig.backend` govern
+both full-range and long-range exchange. The CPU path uses float64. Automatic
+Ozaki-II selection checks both metric ranks against the same set of live
+factors. An explicit `mlx_fp32` solve shares a 512 MiB residency cap across
+the two factors and streams slabs for a factor that does not fit. Only the
+full-range factor contributes to the Coulomb matrix. The quadrature grid
+has its own backend setting.
+
+To check a Metal request, look for `long-range occupied exchange` or
+`long-range density exchange` in each `gemm_info` entry's `reason`. The latter
+applies to a supplied starting density. A `gpu` route indicates an Ozaki-II
+product, `gpu_fp32` indicates an FP32 Metal slab and `blas` records a CPU
+fallback. The [CAM-B3LYP tests](../tests/test_qc_ks_lr_exchange.py) compare
+water and the hydroxyl radical with explicit spin contractions and CPU
+analytical forces from the resulting orbitals.
+
 Automatic dispatch plans exchange once before the self-consistent field
 loop. For correlation it uses the active orbitals after freezing and the
 transformed factors before any row rounding. Both plans respect

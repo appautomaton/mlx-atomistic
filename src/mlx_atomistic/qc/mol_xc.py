@@ -11,7 +11,12 @@ import mlx.core as mx
 import numpy as np
 import scipy.special
 
+from mlx_atomistic.qc import _grid_metal
 from mlx_atomistic.qc._backend import bounded_qc_cache
+from mlx_atomistic.qc._grid_metal import (
+    _GRID_METAL_CACHE_LIMIT_BYTES,
+    _MetalAOPanel,
+)
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.mol_grids import (
@@ -36,7 +41,6 @@ __all__ = [
 ]
 
 _DEFAULT_DENSITY_FLOOR = 1e-15
-_GRID_METAL_CACHE_LIMIT_BYTES = 64 << 20
 
 # Slater / Dirac exchange constant C_x = (3/4) * (3/pi)^(1/3).
 _SLATER_CX = 0.75 * ((3.0 / math.pi) ** (1.0 / 3.0))
@@ -1345,19 +1349,20 @@ def _chunk_vxc_cpu(
 
 
 def _chunk_density_and_grad_metal_fp32(
-    ao_blk: np.ndarray,
+    ao_blk: np.ndarray | _MetalAOPanel,
     d_gpu: mx.array,
     *,
     is_gga: bool,
 ) -> tuple[np.ndarray, np.ndarray | None, mx.array, mx.array | None]:
     with mx.stream(mx.gpu):
+        if isinstance(ao_blk, _MetalAOPanel):
+            chi_gpu, dchi_gpu = ao_blk
+        else:
+            chi_gpu, dchi_gpu = _grid_metal._upload_ao_panel(ao_blk, is_gga=is_gga)
+        f_gpu = _gpu_gemm_fp32_nn(chi_gpu, d_gpu)
+        rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
         if is_gga:
-            chi_gpu = mx.array(np.ascontiguousarray(ao_blk[0], dtype=np.float32), dtype=mx.float32)
-            dchi_gpu = mx.array(
-                np.ascontiguousarray(ao_blk[1:4], dtype=np.float32), dtype=mx.float32
-            )
-            f_gpu = _gpu_gemm_fp32_nn(chi_gpu, d_gpu)
-            rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
+            assert dchi_gpu is not None
             gx_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[0], axis=1)
             gy_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[1], axis=1)
             gz_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[2], axis=1)
@@ -1369,9 +1374,6 @@ def _chunk_density_and_grad_metal_fp32(
                 chi_gpu,
                 dchi_gpu,
             )
-        chi_gpu = mx.array(np.ascontiguousarray(ao_blk, dtype=np.float32), dtype=mx.float32)
-        f_gpu = _gpu_gemm_fp32_nn(chi_gpu, d_gpu)
-        rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
         mx.eval(rho_gpu)
         return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
 
@@ -1485,8 +1487,8 @@ def build_vxc_matrix(
     if resolved_gb == "mlx_fp32":
         with bounded_qc_cache(_GRID_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
             d_gpu = mx.array(np.ascontiguousarray(d_sym, dtype=np.float32), dtype=mx.float32)
-            for w_blk, ao_raw in cache.iter_batches():
-                ao_blk = ao_raw[0] if values_only else ao_raw
+            for w_blk, ao_raw in cache._metal_batches():
+                ao_blk = ao_raw[0] if values_only and isinstance(ao_raw, np.ndarray) else ao_raw
                 rho, grad, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
                     ao_blk,
                     d_gpu,
@@ -1608,8 +1610,8 @@ def build_vxc_matrix_uks(
         with bounded_qc_cache(_GRID_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
             pa_gpu = mx.array(np.ascontiguousarray(pa_sym, dtype=np.float32), dtype=mx.float32)
             pb_gpu = mx.array(np.ascontiguousarray(pb_sym, dtype=np.float32), dtype=mx.float32)
-            for w_blk, ao_raw in cache.iter_batches():
-                ao_blk = ao_raw[0] if values_only else ao_raw
+            for w_blk, ao_raw in cache._metal_batches():
+                ao_blk = ao_raw[0] if values_only and isinstance(ao_raw, np.ndarray) else ao_raw
                 rho_a, grad_a, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
                     ao_blk,
                     pa_gpu,

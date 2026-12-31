@@ -47,16 +47,40 @@ tests passed. Raw evidence is under
 | Backend | Intended use | Representation |
 | --- | --- | --- |
 | `mlx_dense_pairs` | small periodic systems | exact explicit pairs |
-| `mlx_cell_pairs` | general large orthorhombic systems | device-built exact pairs |
+| `mlx_cell_pairs` | large orthorhombic systems and triclinic systems on Metal | device-built exact pairs |
 | `mlx_cell_blocks` | fixed-shape compatibility and diagnostics | padded blocks |
 | `mlx_cell_tiles` | explicit/checkpoint-compatible Metal fallback | exact masked 4-by-4 force tiles |
 | `mlx_interaction32` | default for eligible prepared Metal PME runs | retained device-built 32-atom schedule |
 
-The general `auto` policy selects dense pairs below its atom limit and cell
-pairs above it. The prepared production selector chooses `mlx_interaction32`
-under the
+The general `auto` policy selects dense pairs up to its atom limit (4,096
+by default). Above that limit, Metal uses cell pairs for both box shapes.
+On CPU, large triclinic systems use the periodic cell list. The prepared production
+selector chooses `mlx_interaction32` under the
 [conditions in the engine guide](./metal-interaction-engine.md#when-a-run-uses-this-engine),
 which also lists the fallback for every other PME run.
+
+For a triclinic box, Metal bins atoms along the fractional axes of the
+compact lattice used by `Cell.minimum_image`. Rounding margins can widen
+the bins for coordinates many cells from the origin. The host schedules
+touching bins from their occupancies. Metal keeps the coordinates, candidate
+indices and cutoff masks on device, checks the shortest images in bounded
+panels, and compacts the accepted pairs. Look for `metal_fractional_prefix_scan`
+in `compaction_backend`. A crowded bin can still produce quadratic work.
+The builder rejects a cell pair that exceeds the batch capacity. The
+explicit `periodic_cell_list` remains available for CPU construction.
+
+On Metal, `mlx_dense_pairs` keeps coordinates and the cutoff mask on device.
+The builder uses the same minimum image as the force calculation and accepts
+`i < j` only at distances strictly below the cutoff plus skin. It scans one
+count per row and writes the accepted indices in row order for either sort
+setting. The host reads cell lengths, a finite-position flag and the output
+count. CPU builds still compact the mask with NumPy.
+
+The dense mask and worst-case pair output still grow quadratically. The
+Metal builder reserves space before constructing the mask and limits how
+many rows of periodic images are live together. A skew cell can need 27
+images per displacement. The reported candidate bytes estimate peak scratch
+separately from the accepted pair storage.
 
 The tile builder now has four distinct granularities:
 

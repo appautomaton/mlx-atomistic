@@ -283,9 +283,9 @@ def test_non_periodic_graph_caches_dense_edges_and_matches_finite_differences(mo
         smooth_model, numbers, cutoff=cutoff, active_indices=active, periodic=False
     )
     assert MLIPForceTerm.uses_neighbor_list is True
-    assert term.uses_neighbor_list is False
+    assert term.uses_neighbor_list is None
     assert term.periodic is False
-    assert term.required_neighbor_cutoff is None
+    assert term.required_neighbor_cutoff == cutoff
 
     first = term.graph(positions, cell=None, pairs=None)
     assert first.cell is None
@@ -369,7 +369,7 @@ def test_non_periodic_validation_and_single_active_atom():
         MLIPForceTerm(model, [6, 1, 8], 4.0, periodic=False)
     # Inactive unsupported atom is allowed when active_indices excludes it.
     active_only = MLIPForceTerm(model, [6, 1, 8], 4.0, active_indices=[1, 2], periodic=False)
-    assert active_only.uses_neighbor_list is False
+    assert active_only.uses_neighbor_list is None
     with pytest.raises(ValueError, match="must be >= model.config.cutoff"):
         MLIPForceTerm(model, [1, 8], 3.5, periodic=False)
 

@@ -36,7 +36,7 @@ def _model(n=3, na=2, nb=1):
 def _oracle(model):
     """Jordan-Wigner matrices on the entire Fock space, restricted only at the end."""
     n = len(model.one_body)
-    assert n <= 3
+    assert n <= 4
     dim = 1 << (2 * n)
     z = np.diag([1.0, -1.0])
     a = np.array([[0.0, 1.0], [0.0, 0.0]])
@@ -356,6 +356,7 @@ def test_inputs_results_and_signed_spin_are_safe():
 
 def test_count_and_budget_guards_precede_enumeration_and_actions(monkeypatch):
     model = _model()
+    large = ci.ActiveSpaceHamiltonian(np.eye(12), np.zeros((12,) * 4), 6, 6)
     seen = []
 
     def deny(*args, additional_bytes, **kwargs):
@@ -364,7 +365,7 @@ def test_count_and_budget_guards_precede_enumeration_and_actions(monkeypatch):
 
     monkeypatch.setattr(_admission, "admit", deny)
     with pytest.raises(ValueError, match="small CI limit"):
-        ci.ActiveSpaceHamiltonian(np.eye(12), np.zeros((12,) * 4), 6, 6)
+        ci.run_active_space_ci(large)
     with pytest.raises(ValueError, match="spatial orbitals"):
         ci.ActiveSpaceHamiltonian(np.eye(17), np.zeros((1,)), 1, 1)
     assert not seen
@@ -429,3 +430,231 @@ def test_stretched_nitrogen_retains_external_error_and_spin_diagnostics():
     # Arbitrary rotations of degenerate orbitals can change which determinants
     # win selection. No fixed spin or PT2 accuracy is assumed for this truncation.
     _check_observables(model, selected)
+
+
+@pytest.mark.parametrize("na,nb", [(2, 2), (2, 1), (1, 2), (0, 2), (2, 0), (4, 1)])
+def test_noncontiguous_selected_space_matches_independent_fermion_matrices(na, nb):
+    # Four orbitals permit two disjoint same-spin moves, including exchange.
+    model = _model(4, na, nb)
+    h, masks, observe = _oracle(model)
+    keep = np.arange(0, len(masks), 2)
+    selected = ci.run_selected_ci(
+        model, max_determinants=len(keep), initial_determinants=masks[keep[::-1]]
+    )
+    assert "_space" not in vars(model)
+    np.testing.assert_array_equal(selected.determinant_indices, keep)
+    np.testing.assert_array_equal(selected.determinants, masks[keep])
+    c = np.zeros(len(masks))
+    c[keep] = selected.coefficients
+    assert c[np.argmax(np.abs(c))] > 0
+    energy = np.linalg.eigvalsh(h[np.ix_(keep, keep)])[0]
+    residual = h @ c - energy * c
+    assert selected.total_energy == pytest.approx(energy, abs=2e-12)
+    assert selected.residual_norm < 2e-12
+    assert selected.full_residual_norm == pytest.approx(np.linalg.norm(residual), abs=2e-12)
+    one, two, spin = observe(c)
+    np.testing.assert_allclose(selected.rdm1, one, atol=2e-12, rtol=0)
+    np.testing.assert_allclose(selected.rdm2, two, atol=2e-12, rtol=0)
+    assert selected.spin_squared == pytest.approx(spin, abs=2e-12)
+    _check_observables(model, selected)
+    # Explicitly test every matrix column, not just this eigensolution.
+    keys, _ = ci._initial_keys(model, len(keep), masks[keep])
+    block = ci._SelectedSpace(model, keys)
+    projected = np.column_stack([block.apply(v) for v in np.eye(len(keep))])
+    np.testing.assert_allclose(
+        projected + model.constant_energy * np.eye(len(keep)), h[np.ix_(keep, keep)],
+        rtol=0, atol=2e-12,
+    )
+    outside_keys, _ = block.external_action(selected.coefficients)
+    ids, _ = ci._determinant_labels(model, outside_keys)
+    external = np.column_stack([block.external_action(v)[1] for v in np.eye(len(keep))])
+    np.testing.assert_allclose(external, h[np.ix_(ids, keep)], atol=2e-12)
+    assert len(ids) == selected.connected_external_count
+    outside = np.setdiff1d(np.arange(len(masks)), np.union1d(ids, keep))
+    np.testing.assert_allclose(h[np.ix_(outside, keep)], 0.0, atol=2e-12)
+    order = np.random.default_rng(44).permutation(keep)
+    v = np.linspace(-1.0, 1.0, len(order))
+    actual = model.apply_selected(v, determinants=masks[order])
+    np.testing.assert_allclose(actual, h[np.ix_(order, order)] @ v, rtol=0, atol=2e-12)
+    assert "_space" not in vars(model)
+
+
+def test_selected_and_full_agree_for_an_invariant_correlated_block():
+    rhf, ri = _molecule("H", 3.7)
+    model = ci.build_ri_active_space(rhf, ri)
+    # Both closed-shell configurations, reached by a double excitation.
+    part = ci.run_selected_ci(model, max_determinants=2)
+    assert "_space" not in vars(model)
+    full = ci.run_active_space_ci(model)
+    assert len(part.coefficients) == 2 and np.min(np.abs(part.coefficients)) > 0.1
+    assert part.total_energy == pytest.approx(full.total_energy, abs=1e-11)
+    assert part.full_residual_norm < 1e-10
+    assert part.spin_squared == pytest.approx(full.spin_squared, abs=1e-11)
+    np.testing.assert_allclose(part.rdm1, full.rdm1, atol=1e-10)
+    np.testing.assert_allclose(part.rdm2, full.rdm2, atol=1e-10)
+
+
+def test_external_paths_interfere_before_squaring_and_intruders_veto_pt2():
+    # The retained ground vector is (1,-1)/sqrt(2). The two paths to orbital
+    # 2 cancel exactly. Adding their squared contributions would give 1/16.
+    h = np.array([[0.0, 0.25, 0.25], [0.25, 0.0, 0.25], [0.25, 0.25, 0.75]])
+    m = ci.ActiveSpaceHamiltonian(h, np.zeros((3,) * 4), 1, 0, constant_energy=13.0)
+    options = dict(max_determinants=2, initial_determinants=[(1, 0), (2, 0)])
+    state = ci.run_selected_ci(m, **options)
+    assert state.connected_external_count == 1
+    assert state.min_external_gap == pytest.approx(1.0)
+    assert state.full_residual_norm < 1e-12
+    assert state.pt2_correction == pytest.approx(0.0, abs=1e-15)
+    h[1, 2] = h[2, 1] = -0.25
+    state = ci.run_selected_ci(replace(m, one_body=h), **options)
+    assert state.full_residual_norm == pytest.approx(np.sqrt(0.125))
+    assert state.pt2_correction == pytest.approx(-0.125)
+    h[2, 2] = -0.25 + 1e-12
+    state = ci.run_selected_ci(replace(m, one_body=h), **options)
+    assert state.pt2_correction is None and state.corrected_energy is None
+
+
+def test_disconnected_state_needs_an_explicit_seed_even_if_residual_is_zero():
+    m = ci.ActiveSpaceHamiltonian(np.diag([1.0, 2.0, -3.0]), np.zeros((3,) * 4), 1, 0)
+    first = ci.run_selected_ci(m, max_determinants=2)
+    assert first.history == ((1, 1.0),)
+    assert first.connected_external_count == 0 and first.min_external_gap is None
+    assert first.full_residual_norm == first.pt2_correction == 0
+    seeded = ci.run_selected_ci(m, max_determinants=2, initial_determinants=[(1, 0), (4, 0)])
+    assert seeded.total_energy == ci.run_active_space_ci(m).total_energy == -3.0
+
+
+def test_selected_validation_and_fresh_projected_residual(monkeypatch):
+    model = _model()
+    for invalid in (
+        [], [(1, 1)], [(3, 8)], [(3, -1)], [(3, True)], [(3, 1)] * 2, [(3, 1, 0)],
+        [(3, 1), (3, 2), (3, 4)], [(3, 1.0)], [(2**60 + 1, 2)], 7,
+    ):
+        with pytest.raises(ValueError, match="initial_determinants"):
+            ci.run_selected_ci(model, max_determinants=2, initial_determinants=invalid)
+
+    def false_success(_op, diagonal, *args, **kwargs):
+        return np.array([0.0]), np.ones((len(diagonal), 1)), True, 1
+
+    monkeypatch.setattr(ci, "davidson_eigensolver", false_success)
+    with pytest.raises(RuntimeError, match="residual"):
+        ci.run_selected_ci(model, max_determinants=2)
+
+
+def test_large_selected_problem_never_builds_full_strings_or_sector_arrays(monkeypatch):
+    from mlx_atomistic.qc import _active_space_operators as operators
+
+    def forbid(*args, **kwargs):
+        pytest.fail("full sector was requested")
+
+    monkeypatch.setattr(operators, "_spin_links", forbid)
+    monkeypatch.setattr(operators._DeterminantSpace, "__init__", forbid)
+    bincount = np.bincount
+
+    def compact_only(values, *args, **kwargs):
+        # Sparse external targets must be remapped before a dense reduction.
+        assert values.max(initial=-1) < 8 * 5792
+        return bincount(values, *args, **kwargs)
+
+    monkeypatch.setattr(np, "bincount", compact_only)
+    widths = []
+    apply = ci._SelectedSpace.apply
+
+    def counted(space, v):
+        widths.append(len(v))
+        assert space.internal.shape == (len(v), len(v))
+        assert space._outside.size <= 5792 * len(v)
+        return apply(space, v)
+
+    monkeypatch.setattr(ci._SelectedSpace, "apply", counted)
+    h = np.diag(np.arange(16, dtype=float) - 7.5)
+    h[7, 8] = h[8, 7] = 0.2
+    model = ci.ActiveSpaceHamiltonian(h, np.zeros((16,) * 4), 8, 8)
+    assert model.dimension == 165_636_900
+    state = ci.run_selected_ci(model, max_determinants=8)
+    assert [k for k, _ in state.history] == [1, 2, 4]
+    assert state.connected_external_count == 0
+    energies, vectors = np.linalg.eigh(h)
+    assert state.total_energy == pytest.approx(2 * energies[:8].sum(), abs=1e-11)
+    assert state.full_residual_norm < 1e-10 and abs(state.spin_squared) < 1e-10
+    np.testing.assert_allclose(state.rdm1, 2 * vectors[:, :8] @ vectors[:, :8].T, atol=1e-11)
+    _check_observables(model, state)
+    assert set(widths) == {1, 2, 4} and state.matvec_count == len(widths)
+    widths.clear()
+    # Dense two-electron integrals exercise the full connected neighborhood.
+    interacting = _model(16, 8, 8)
+    result = ci.run_selected_ci(interacting, max_determinants=8)
+    assert max(widths) == 8 and result.full_residual_norm > 1e-4
+    assert 5792 < result.connected_external_count <= 5792 * 8
+    action = interacting.apply_selected(result.coefficients, determinants=result.determinants)
+    np.testing.assert_allclose(action, result.total_energy * result.coefficients, atol=1e-10)
+    assert "_space" not in vars(interacting)
+    _check_observables(interacting, result)
+
+
+def test_ri_active_space_larger_than_full_ci_does_not_request_full_tables():
+    n = 12
+    ri = RIIntegrals(
+        np.eye(n), np.diag(np.arange(n, dtype=float) - 5.5), np.zeros((n, n)),
+        np.zeros((1, n, n)), 2.0, 12,
+    )
+    rhf = run_rhf(ri, config=RHFConfig(backend="cpu"))
+    model = ci.build_ri_active_space(rhf, ri, active_orbitals=tuple(reversed(range(n))))
+    assert model.dimension == 853776
+    occupied = ((1 << 6) - 1) << 6
+    state = ci.run_selected_ci(
+        model, max_determinants=4, initial_determinants=[(occupied, occupied)]
+    )
+    assert state.total_energy == pytest.approx(rhf.total_energy, abs=1e-10)
+    assert state.determinant_indices.tolist() == [model.dimension - 1]
+    assert state.full_residual_norm == 0 and state.connected_external_count == 0
+    _check_observables(model, state)
+    assert "_space" not in vars(model)
+
+
+def test_projected_action_validates_inputs_and_handles_empty_spin_sectors():
+    h = _model()
+    for wrong in (np.ones(1), np.ones(2, complex), np.array([0.0, np.nan])):
+        with pytest.raises(ValueError, match="coefficients"):
+            h.apply_selected(wrong, determinants=[(3, 1), (5, 1)])
+    with pytest.raises(ValueError, match="distinct"):
+        h.apply_selected(np.ones(2), determinants=[(3, 1), (3, 1)])
+    for k in (0, 3):
+        model = _model(3, k, k)
+        mask = (1 << k) - 1
+        projected = model.apply_selected(np.array([-0.7]), determinants=[(mask, mask)])
+        np.testing.assert_allclose(projected, model.apply(np.array([-0.7])), atol=1e-12)
+
+
+def test_selected_refusal_names_the_full_solve_only_when_it_fits():
+    # 7 alpha and 7 beta electrons in 10 orbitals: 14,400 determinants, 609 links each.
+    h = _model(10, 7, 7)
+    with pytest.raises(ValueError, match="run_active_space_ci"):
+        ci.run_selected_ci(h, max_determinants=3285)
+    with pytest.raises(ValueError, match="links") as refusal:
+        ci.run_selected_ci(_model(16, 8, 8), max_determinants=346)
+    assert "run_active_space_ci" not in str(refusal.value)
+
+
+def test_selected_budget_refuses_before_link_construction(monkeypatch):
+    h = _model(16, 8, 8)
+    forecasts = []
+
+    def deny(*, additional_bytes):
+        forecasts.append(additional_bytes)
+        raise MemoryError("selected-workspace refusal")
+
+    def forbid(*args, **kwargs):
+        pytest.fail("neighbor assembly before admission")
+
+    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(ci, "_SelectedSpace", forbid)
+    with pytest.raises(ValueError, match="links"):
+        ci.run_selected_ci(h, max_determinants=346)
+    with pytest.raises(ValueError, match="small CI limit"):
+        ci.run_selected_ci(h, max_determinants=h.dimension)
+    with pytest.raises(ValueError, match="small CI limit"):
+        _ = h.alpha_strings
+    with pytest.raises(MemoryError, match="selected-workspace refusal"):
+        ci.run_selected_ci(h, max_determinants=8)
+    assert len(forecasts) == 1 and 0 < forecasts[0] < 64 << 20

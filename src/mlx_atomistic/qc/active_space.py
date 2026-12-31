@@ -1,13 +1,22 @@
-"""Full and selected configuration interaction in a small fixed orbital space."""
+"""Full and selected configuration interaction in a fixed orbital space."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 from ._active_space_integrals import ActiveSpaceHamiltonian, _scalar, build_ri_active_space
-from ._active_space_operators import _readonly
+from ._active_space_operators import _DeterminantSpace, _readonly
+from ._active_space_selected import (
+    _admit_selected,
+    _densities,
+    _determinant_labels,
+    _diagonal,
+    _initial_keys,
+    _SelectedSpace,
+)
 from .excited import _require_pos_int, davidson_eigensolver
 
 __all__ = [
@@ -40,12 +49,15 @@ class ActiveSpaceResult:
             Its contraction with the chemists' integrals carries a factor of 1/2.
         spin_squared: Expectation of S² in units of hbar². Fixed spin counts
             constrain S_z and do not impose a pure total spin.
-        pt2_correction: External Epstein-Nesbet energy in Hartree, zero for
-            the full space and None if a denominator is unsafe.
-        min_external_gap: Smallest external diagonal minus the variational
-            energy in Hartree, or None for the full space.
+        pt2_correction: Epstein-Nesbet contribution of directly coupled external
+            determinants in Hartree. Zero for an empty neighborhood and None
+            if any included denominator is unsafe.
+        min_external_gap: Smallest directly coupled external diagonal minus the
+            variational energy in Hartree, or None for an empty neighborhood.
         history: (determinant count, variational energy) after each eigensolve.
         matvec_count: Number of Hamiltonian applications including fresh residuals.
+        connected_external_count: Number of unique external determinants with a
+            nonzero matrix element to at least one retained determinant.
     """
 
     total_energy: float
@@ -62,6 +74,7 @@ class ActiveSpaceResult:
     min_external_gap: float | None
     history: tuple[tuple[int, float], ...]
     matvec_count: int
+    connected_external_count: int = 0
 
     @property
     def corrected_energy(self) -> float | None:
@@ -69,42 +82,10 @@ class ActiveSpaceResult:
         return None if self.pt2_correction is None else self.total_energy + self.pt2_correction
 
 
-def _external_space(
-    diagonal: np.ndarray, indices: np.ndarray, energy: float, residual: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    outside = np.ones(len(diagonal), dtype=bool)
-    outside[indices] = False
-    ids = np.flatnonzero(outside)
-    gaps = diagonal[ids] - energy
-    safe = gaps > _MIN_EXTERNAL_GAP
-    # Resolve intruders variationally before ranking ordinary EN contributions.
-    # Never use a regularized or omitted near-pole term in the reported PT2.
-    importance = np.abs(residual[ids])
-    importance[safe] *= importance[safe] / gaps[safe]
-    if not np.isfinite(importance).all() or not np.isfinite(gaps).all():
-        raise FloatingPointError("nonfinite external CI contribution")
-    order = np.lexsort((ids, gaps, -importance, safe))
-    return ids[order], gaps, importance
-
-
-def _solve(
-    hamiltonian: ActiveSpaceHamiltonian,
-    max_determinants: int | None,
-    residual_tol: float,
-    max_iterations: int,
-) -> ActiveSpaceResult:
-    if not isinstance(hamiltonian, ActiveSpaceHamiltonian):
-        raise ValueError("supply an ActiveSpaceHamiltonian")
-    tol = _scalar(residual_tol, "residual_tol")
-    if tol <= 0:
-        raise ValueError("residual_tol must be positive")
-    iterations = _require_pos_int(max_iterations, "max_iterations")
-    space = hamiltonian._space
-    limit = space.size if max_determinants is None else min(space.size, max_determinants)
-    space.admit(solve_size=limit)
-    diagonal = space.diagonal
-    indices = np.arange(space.size) if limit == space.size else np.array([np.argmin(diagonal)])
-    history: list[tuple[int, float]] = []
+def _lowest(
+    space: _DeterminantSpace | _SelectedSpace, tol: float, iterations: int
+) -> tuple[np.ndarray, float, float, int]:
+    """Solve in exactly the supplied basis and reapply its electronic operator."""
     calls = 0
 
     def apply(c: np.ndarray) -> np.ndarray:
@@ -112,50 +93,107 @@ def _solve(
         calls += 1
         return space.apply(c)
 
-    def project(v: np.ndarray) -> np.ndarray:
-        if len(indices) == space.size:
-            return apply(v)
-        c = np.zeros(space.size)
-        c[indices] = v
-        return apply(c)[indices]
+    _, vectors, converged, _ = davidson_eigensolver(
+        apply, space.diagonal, 1, tol=tol, max_iter=iterations
+    )
+    if not converged:
+        raise RuntimeError(f"CI eigensolver did not converge on {len(space.diagonal)} determinants")
+    vector = vectors[:, 0]
+    length = np.linalg.norm(vector)
+    if not 0 < length < np.inf:
+        raise RuntimeError("invalid CI eigenvector")
+    c = vector / length
+    if c[np.argmax(np.abs(c))] < 0:
+        c *= -1
+    action = apply(c)
+    energy = float(c @ action)
+    norm = float(np.linalg.norm(action - energy * c))
+    if not np.isfinite(norm) or norm > tol:
+        raise RuntimeError(f"CI residual {norm:.3e} Ha exceeds tolerance or is nonfinite")
+    return c, energy, norm, calls
 
-    while True:
-        _, vectors, converged, _ = davidson_eigensolver(
-            project, diagonal[indices], 1, tol=tol, max_iter=iterations
-        )
-        if not converged:
-            raise RuntimeError(f"CI eigensolver did not converge on {len(indices)} determinants")
-        vector = vectors[:, 0]
-        c = np.zeros(space.size)
-        c[indices] = vector / np.linalg.norm(vector)
-        if c[np.argmax(np.abs(c))] < 0:
-            c *= -1
-        action = apply(c)
-        # Shift out the constant throughout the solve, residual and EN gaps.
-        energy = float(c @ action)
-        residual = action - energy * c
-        norm = float(np.linalg.norm(residual[indices]))
-        full_norm = float(np.linalg.norm(residual))
+
+def _external_space(
+    h: ActiveSpaceHamiltonian, space: _SelectedSpace, energy: float, c: np.ndarray, add: int
+) -> tuple[np.ndarray, float, float | None, float | None, int]:
+    """Accumulate every signed connection before taking a norm or ranking a term."""
+    outside, coupling = space.external_action(c)
+    external_norm = float(np.linalg.norm(coupling))
+    gaps = _diagonal(h, outside) - energy
+    safe = gaps > _MIN_EXTERNAL_GAP
+    importance = np.abs(coupling)
+    importance[safe] *= importance[safe] / gaps[safe]
+    if not (
+        np.isfinite(external_norm) and np.isfinite(importance).all() and np.isfinite(gaps).all()
+    ):
+        raise FloatingPointError("nonfinite external CI contribution")
+    if add:
+        # Put intruders first, then descending importance, diagonal and index.
+        order = np.lexsort((outside, gaps, -importance, safe))
+        chosen = outside[order[:add]]
+    else:
+        chosen = outside[:0]
+    minimum = float(gaps.min()) if len(gaps) else None
+    pt2 = -float(importance.sum()) if safe.all() else None
+    return chosen, external_norm, minimum, pt2, len(outside)
+
+
+def _solve(
+    hamiltonian: ActiveSpaceHamiltonian,
+    max_determinants: int | None,
+    residual_tol: float,
+    max_iterations: int,
+    initial: Sequence[Sequence[int]] | None = None,
+) -> ActiveSpaceResult:
+    if not isinstance(hamiltonian, ActiveSpaceHamiltonian):
+        raise ValueError("supply an ActiveSpaceHamiltonian")
+    tol = _scalar(residual_tol, "residual_tol")
+    if tol <= 0:
+        raise ValueError("residual_tol must be positive")
+    iterations = _require_pos_int(max_iterations, "max_iterations")
+    size = hamiltonian.dimension
+    history: list[tuple[int, float]] = []
+    if max_determinants is None or max_determinants >= size:
+        full = hamiltonian._space
+        full.admit(solve_size=size)
+        if initial is not None:
+            _initial_keys(hamiltonian, size, initial)
+        c, energy, norm, calls = _lowest(full, tol, iterations)
         total = energy + hamiltonian.constant_energy
-        if not np.isfinite([norm, full_norm, total]).all() or norm > tol:
-            raise RuntimeError(f"CI residual {norm:.3e} Ha exceeds tolerance or is nonfinite")
-        if history and total > history[-1][1] + max(tol, 1e-12):
-            raise RuntimeError("nested CI variational energy increased")
-        history.append((len(indices), total))
-        outside, gaps, importance = _external_space(diagonal, indices, energy, residual)
-        if len(indices) == limit:
-            break
-        add = min(len(indices), limit - len(indices))
-        indices = np.sort(np.concatenate((indices, outside[:add])))
+        history.append((size, total))
+        indices = np.arange(size)
+        alpha, beta = np.divmod(indices, len(full.beta))
+        masks = np.column_stack((full.alpha[alpha], full.beta[beta]))
+        full_norm, min_gap, pt2, external_count = norm, None, 0.0, 0
+        one, two = full.densities(c)
+    else:
+        _admit_selected(hamiltonian, max_determinants)
+        keys, _ = _initial_keys(hamiltonian, max_determinants, initial)
+        calls = 0
+        while True:
+            space = _SelectedSpace(hamiltonian, keys)
+            c, energy, norm, actions = _lowest(space, tol, iterations)
+            calls += actions
+            total = energy + hamiltonian.constant_energy
+            if history and total > history[-1][1] + max(tol, 1e-12):
+                raise RuntimeError("nested CI variational energy increased")
+            history.append((len(keys), total))
+            add = min(len(keys), max_determinants - len(keys))
+            new, outside_norm, min_gap, pt2, external_count = _external_space(
+                hamiltonian, space, energy, c, add
+            )
+            del space
+            if not len(new):
+                break
+            keys = np.sort(np.concatenate((keys, new)))
+        full_norm = float(np.hypot(norm, outside_norm))
+        indices, masks = _determinant_labels(hamiltonian, keys)
+        one, two = _densities(hamiltonian, keys, c)
 
-    min_gap = float(gaps.min()) if gaps.size else None
-    pt2 = None if min_gap is not None and min_gap <= _MIN_EXTERNAL_GAP else -float(importance.sum())
+    if not np.isfinite([total, full_norm]).all():
+        raise FloatingPointError("nonfinite CI energy or residual")
     if pt2 is not None and not np.isfinite(total + pt2):
         raise FloatingPointError("nonfinite perturbative CI energy")
-
-    # Retain the full intermediate space in the density product even for
-    # selected CI. Projecting between the generators would omit valid terms.
-    one, two = space.densities(c)
     n = hamiltonian.n_alpha + hamiltonian.n_beta
     s2 = n * (4 - n) / 4 - 0.5 * float(np.einsum("pqqp->", two))
     reconstructed = np.sum(hamiltonian.one_body * one) + 0.5 * np.sum(hamiltonian.two_body * two)
@@ -165,14 +203,12 @@ def _solve(
         and abs(reconstructed - energy) <= 1e-10 * max(1.0, abs(energy))
     ):
         raise RuntimeError("CI densities did not recover the electron count and energy")
-    alpha, beta = np.divmod(indices, len(space.beta))
-    masks = np.column_stack((space.alpha[alpha], space.beta[beta]))
     return ActiveSpaceResult(
         total_energy=total,
-        coefficients=_readonly(c[indices]),
+        coefficients=_readonly(c),
         determinant_indices=_readonly(indices),
         determinants=_readonly(masks),
-        dimension=space.size,
+        dimension=size,
         residual_norm=norm,
         full_residual_norm=full_norm,
         rdm1=_readonly(one),
@@ -182,6 +218,7 @@ def _solve(
         min_external_gap=min_gap,
         history=tuple(history),
         matvec_count=calls,
+        connected_external_count=external_count,
     )
 
 
@@ -216,21 +253,28 @@ def run_selected_ci(
     hamiltonian: ActiveSpaceHamiltonian,
     *,
     max_determinants: int,
+    initial_determinants: Sequence[Sequence[int]] | None = None,
     residual_tol: float = 1e-9,
     max_iterations: int = 200,
 ) -> ActiveSpaceResult:
     """Grow a reproducible variational subspace and estimate the external energy.
 
-    Start at the lowest diagonal and double the retained count up to the cap.
-    Prefer external diagonals at or below E + 1e-10 Ha, then rank by absolute
+    Grow from the supplied determinants through nonzero single and double
+    couplings, up to twice the current count each round. Prefer directly
+    coupled external diagonals at or below E + 1e-10 Ha, then rank by absolute
     Epstein-Nesbet contribution. Use diagonal then determinant index for ties.
-    Withhold the entire correction while any such intruder remains. This small
-    reference still scans the complete sector and does not remove its size limit.
+    Withhold the correction while any such intruder remains. The full residual
+    is exact for this Hamiltonian, but no search for disconnected lower states
+    or global minimum diagonal is performed.
 
     Args:
         hamiltonian: Real fixed-orbital Hamiltonian.
         max_determinants: Positive variational cap. At or above the full
             dimension this delegates directly to the full-space solve.
+        initial_determinants: Optional distinct (alpha, beta) mask pairs in
+            active column order. Defaults to the first n_alpha and n_beta
+            columns occupied. Include seeds in different symmetry sectors to
+            explore disconnected states. A full solve uses every determinant.
         residual_tol: Convergence criterion in Hartree inside each retained space.
         max_iterations: Positive Davidson iteration limit per selection round.
 
@@ -240,9 +284,9 @@ def run_selected_ci(
         uncorrected state.
 
     Raises:
-        ValueError: For invalid inputs.
+        ValueError: For invalid inputs or an oversized neighbor forecast.
         RuntimeError: If a projected solve or final check fails.
         MemoryError: If shared admission refuses the workspace.
     """
     limit = _require_pos_int(max_determinants, "max_determinants")
-    return _solve(hamiltonian, limit, residual_tol, max_iterations)
+    return _solve(hamiltonian, limit, residual_tol, max_iterations, initial_determinants)

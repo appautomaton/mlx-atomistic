@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
@@ -33,6 +33,7 @@ __all__ = [
     "DEFAULT_EDM_NOISE_SCALE",
     "DEFAULT_EDM_RHO",
     "DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES",
+    "DEFAULT_PAIR_BIAS_CACHE_BYTES",
     "DenoiseOutput",
     "EnsembleSamplingDiagnostics",
     "SamplingDiagnostics",
@@ -61,6 +62,7 @@ DEFAULT_EDM_GAMMA_0: float = 0.8
 DEFAULT_EDM_GAMMA_MIN: float = 1.0
 DEFAULT_EDM_RHO: int = 7
 DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES: int = 512 * 1024 * 1024
+DEFAULT_PAIR_BIAS_CACHE_BYTES: int = 64 << 20
 
 _LAYER_NORM_EPS = 1e-5
 _ATTENTION_MASK_VALUE = -1e6
@@ -124,6 +126,32 @@ class StaticContext:
     p_atom: mx.array
 
 
+@dataclass
+class _PairBiasCache:
+    """Own unmasked FP32 projections for one sampler call, including its chunks."""
+
+    features: BioEmu2Features
+    context: StaticContext
+    weights: Mapping[str, mx.array]
+    config: BioEmu2Config
+    capacity: int
+    values: dict[str, tuple[mx.array, mx.array, mx.array, mx.array]] = field(default_factory=dict)
+    retained: int = 0
+
+    def check_inputs(
+        self,
+        features: BioEmu2Features,
+        context: StaticContext,
+        weights: Mapping[str, mx.array],
+        config: BioEmu2Config,
+    ) -> None:
+        if (
+            self.features is not features or self.context is not context
+            or self.weights is not weights or self.config is not config
+        ):
+            raise ValueError("pair bias cache belongs to another sampling context")
+
+
 @dataclass(frozen=True)
 class _DenoiseStaticFeatures:
     """Pre-converted MLX static conditioning tensors for repeated denoising steps."""
@@ -141,11 +169,13 @@ class _DenoiseStaticFeatures:
     batch_base: int
     num_atoms: int
     num_tokens: int
+    pair_bias_cache: _PairBiasCache | None = None
 
 
 def _prepare_denoise_static_features(
     features: BioEmu2Features,
     multiplicity: int,
+    pair_bias_cache: _PairBiasCache | None = None,
 ) -> _DenoiseStaticFeatures:
     """Convert and expand static denoising feature tensors onto MLX once."""
     atom_pad_mask = _as_mlx(features.atom_pad_mask, mx.bool_)
@@ -178,6 +208,7 @@ def _prepare_denoise_static_features(
         batch_base=int(atom_pad_mask.shape[0]),
         num_atoms=int(atom_pad_mask.shape[1]),
         num_tokens=int(token_pad_mask.shape[1]),
+        pair_bias_cache=pair_bias_cache,
     )
 
 
@@ -672,6 +703,32 @@ def _gather_center_tokens_from_atomic(
     return mx.where(tok_mask[..., None], gathered, 0.0)
 
 
+def _pair_bias(
+    pair: mx.array,
+    weights: Mapping[str, mx.array],
+    prefix: str,
+    cache: _PairBiasCache | None,
+) -> mx.array:
+    """Project only the base batch. Masks and sample-specific logits stay in attention."""
+    scale = weights[f"{prefix}.norm_z.weight"]
+    projection = weights[f"{prefix}.proj_z.weight"]
+    if cache is not None and prefix in cache.values:
+        source, old_scale, old_projection, bias = cache.values[prefix]
+        if source is not pair or old_scale is not scale or old_projection is not projection:
+            raise ValueError(f"pair bias inputs changed during sampling for {prefix}")
+        return bias
+
+    normalized = _layer_norm(pair, scale, None)
+    bias = mx.moveaxis(_linear(normalized, projection), -1, -3)[:, None]
+    if cache is not None:
+        if bias.dtype != mx.float32 or bias.nbytes > cache.capacity - cache.retained:
+            raise ValueError(f"pair bias for {prefix} exceeds the planned FP32 storage")
+        # The first step's mx.eval materializes these views along with its output.
+        cache.values[prefix] = (pair, scale, projection, bias)
+        cache.retained += bias.nbytes
+    return bias
+
+
 def _attention_pair_bias_full(
     x: mx.array,
     z: mx.array,
@@ -679,12 +736,13 @@ def _attention_pair_bias_full(
     weights: Mapping[str, mx.array],
     prefix: str,
     multiplicity: int,
+    pair_bias_cache: _PairBiasCache | None = None,
 ) -> mx.array:
     """Compute full token-level attention with pair bias and output gating."""
     batch_mult, num_tokens, dim = x.shape
     batch = batch_mult // multiplicity
-    proj_z_w = weights[f"{prefix}.proj_z.weight"]
-    num_heads = proj_z_w.shape[0]
+    bias = _pair_bias(z, weights, prefix, pair_bias_cache)
+    num_heads = bias.shape[-3]
     head_dim = dim // num_heads
     scale = 1.0 / math.sqrt(head_dim)
 
@@ -695,9 +753,6 @@ def _attention_pair_bias_full(
     q = q.reshape(batch, multiplicity, num_tokens, num_heads, head_dim).transpose(0, 1, 3, 2, 4)
     k = k.reshape(batch, multiplicity, num_tokens, num_heads, head_dim).transpose(0, 1, 3, 2, 4)
     v = v.reshape(batch, multiplicity, num_tokens, num_heads, head_dim).transpose(0, 1, 3, 2, 4)
-
-    z_norm = _layer_norm(z, weights[f"{prefix}.norm_z.weight"], None)
-    bias = _linear(z_norm, proj_z_w).transpose(0, 3, 1, 2)[:, None, :, :, :]
 
     logits = matmul_fp32(q * scale, mx.swapaxes(k, -1, -2)) + bias
     logits = mx.where(token_pad_mask[:, None, None, None, :], logits, _ATTENTION_MASK_VALUE)
@@ -717,13 +772,14 @@ def _attention_pair_bias_windowed(
     window_queries: int,
     window_keys: int,
     multiplicity: int,
+    pair_bias_cache: _PairBiasCache | None = None,
 ) -> mx.array:
     """Compute sliding-window atom attention with pair bias and output gating."""
     batch_mult, num_atoms, dim = x.shape
     batch = batch_mult // multiplicity
     num_windows = num_atoms // window_queries
-    proj_z_w = weights[f"{prefix}.proj_z.weight"]
-    num_heads = proj_z_w.shape[0]
+    bias = _pair_bias(p, weights, prefix, pair_bias_cache)
+    num_heads = bias.shape[-3]
     head_dim = dim // num_heads
     scale = 1.0 / math.sqrt(head_dim)
 
@@ -743,8 +799,6 @@ def _attention_pair_bias_windowed(
         batch, multiplicity, num_windows, window_keys, num_heads, head_dim
     ).transpose(0, 1, 2, 4, 3, 5)
 
-    p_norm = _layer_norm(p, weights[f"{prefix}.norm_z.weight"], None)
-    bias = _linear(p_norm, proj_z_w).transpose(0, 1, 4, 2, 3)[:, None, :, :, :, :]
     mask_win = _unfold_1d_windows(atom_pad_mask, window_queries, window_keys, pad_value=False)
 
     logits = matmul_fp32(q * scale, mx.swapaxes(k_win, -1, -2)) + bias
@@ -771,6 +825,7 @@ def _conditioned_transformer_layer(
     windowed: bool,
     window_queries: int = 0,
     window_keys: int = 0,
+    pair_bias_cache: _PairBiasCache | None = None,
 ) -> mx.array:
     """Evaluate one AdaLN-conditioned transformer block with raw gamma gating."""
     c_norm = _layer_norm(cond, weights[f"{prefix}.cond.0.weight"], weights[f"{prefix}.cond.0.bias"])
@@ -788,11 +843,14 @@ def _conditioned_transformer_layer(
     if windowed:
         attn_prefix = f"{prefix}.attention.attention_layer.pair_bias_attn"
         attn_out = _attention_pair_bias_windowed(
-            h, pair, mask, weights, attn_prefix, window_queries, window_keys, multiplicity
+            h, pair, mask, weights, attn_prefix, window_queries, window_keys, multiplicity,
+            pair_bias_cache,
         )
     else:
         attn_prefix = f"{prefix}.attention.pair_bias_attn"
-        attn_out = _attention_pair_bias_full(h, pair, mask, weights, attn_prefix, multiplicity)
+        attn_out = _attention_pair_bias_full(
+            h, pair, mask, weights, attn_prefix, multiplicity, pair_bias_cache
+        )
     x = x + attn_gamma * attn_out
 
     h_mlp = scale * _ada_ln(x, mlp_alpha, mlp_beta)
@@ -1038,11 +1096,24 @@ def _atom_context_values(config: BioEmu2Config, atoms: int) -> int:
 
 
 def _denoise_values(config: BioEmu2Config, tokens: int, atoms: int) -> int:
-    # One denoising step's FP32 score, attention and stream workspace.
-    token_attention = tokens**2 * (4 * config.token_attention_heads + config.token_z)
-    atom_attention = atoms * config.atoms_per_window_keys * (4 * config.atom_attention_heads)
+    # Include the normalized pairs needed on a miss, in addition to saved biases.
+    token_attention = tokens**2 * (4 * config.token_attention_heads + config.a_z)
+    atom_attention = atoms * config.atoms_per_window_keys * (
+        4 * config.atom_attention_heads + config.atom_z
+    )
     streams = 16 * (tokens * (config.a_s + config.token_s) + atoms * config.atom_s)
     return token_attention + atom_attention + streams
+
+
+def _pair_bias_bytes(
+    config: BioEmu2Config, batch: int, tokens: int, atoms: int, budget: int, *, repeated: bool,
+) -> int:
+    """Retain all layer projections only if they fit and will be used again."""
+    budget = _validate_int_arg(budget, "pair_bias_cache_bytes", min_value=0)
+    token = tokens**2 * config.token_attention_heads
+    atom = atoms * config.atoms_per_window_keys * config.atom_attention_heads
+    size = 4 * batch * config.diffusion_transformer_depth * (token + atom)
+    return size if repeated and size <= budget else 0
 
 
 def _admit_sampling(
@@ -1056,15 +1127,28 @@ def _admit_sampling(
     records: int,
     *,
     chunk_noise: bool,
+    pair_bias_bytes: int,
+    build_trunk: bool = False,
+    build_context: bool = False,
 ) -> None:
     workspace = batch * chunk * _denoise_values(config, tokens, atoms)
     # Outputs, recorded coordinates and scores, and host stack/concatenation copies.
     retained = 2 * batch * samples * atoms * 3 * (1 + 2 * records)
-    # An ensemble generates or copies full-chunk noise arrays up front.
-    noise = batch * chunk * steps * (3 * atoms + 7) if chunk_noise else 0
-    # One ensemble keeps its outputs while reusing the sampler workspace
-    # across chunks. A new call can coexist with an earlier returned result.
-    _admission.ensure_workspace(4 * (workspace + retained + noise + 8 * steps))
+    # The current noise chunk can coexist with its per-sample parts or staging array.
+    noise = 2 * batch * chunk * (3 * atoms + steps * (3 * atoms + 7)) if chunk_noise else 0
+    # Only charge inputs that the ensemble will create after this reservation.
+    # They remain live alongside the projections and the largest denoising chunk.
+    if build_trunk:
+        retained += batch * (
+            tokens * (config.s_input_dim + config.token_s)
+            + tokens**2 * (2 * config.token_z + config.num_bins_distogram)
+        )
+    if build_context:
+        retained += batch * (
+            tokens**2 * config.a_z + 2 * atoms * config.atom_s
+            + atoms * config.atoms_per_window_keys * config.atom_z
+        )
+    _admission.ensure_workspace(4 * (workspace + retained + noise + 8 * steps) + pair_bias_bytes)
 
 
 def compute_trunk_embeddings(
@@ -1406,6 +1490,10 @@ def denoise_step(
             )
         static_feats = _static_features
 
+    pair_bias_cache = static_feats.pair_bias_cache
+    if pair_bias_cache is not None:
+        pair_bias_cache.check_inputs(features, static_context, weights, config)
+
     atom_pad_mask = static_feats.atom_pad_mask
     is_padded_atom = static_feats.is_padded_atom
     atom_mask_exp = static_feats.atom_mask_exp
@@ -1523,6 +1611,7 @@ def denoise_step(
             windowed=True,
             window_queries=config.atoms_per_window_queries,
             window_keys=config.atoms_per_window_keys,
+            pair_bias_cache=pair_bias_cache,
         )
         a = _conditioned_transformer_layer(
             a,
@@ -1535,6 +1624,7 @@ def denoise_step(
             use_lns=config.use_lns,
             multiplicity=multiplicity,
             windowed=False,
+            pair_bias_cache=pair_bias_cache,
         )
         q, a = _dual_stream_coupling(
             q,
@@ -1938,6 +2028,8 @@ def run_edm_sampler(
     injected_noise: Mapping[str, np.ndarray | mx.array] | None = None,
     record_steps: Sequence[int] | None = None,
     mode: Literal["structure", "equilibrium"] | None = None,
+    pair_bias_cache_bytes: int = DEFAULT_PAIR_BIAS_CACHE_BYTES,
+    _pair_bias_cache: _PairBiasCache | None = None,
 ) -> SamplingDiagnostics:
     """Run the unsteered BioEmu-2 EDM reverse diffusion sampler.
 
@@ -1973,6 +2065,10 @@ def run_edm_sampler(
         mode: Optional verified BioEmu-2 mode (``"structure"`` or
             ``"equilibrium"``) used to resolve default ``step_scale`` when
             ``step_scale`` is ``None``.
+        pair_bias_cache_bytes: Maximum bytes of static FP32 attention biases
+            retained across steps. Defaults to 64 MiB. Zero or a budget below
+            the complete set of projections recomputes them on every step.
+        _pair_bias_cache: Internal storage shared by chunks of this ensemble.
 
     Returns:
         Sampled coordinates together with per-step active memory, peak MLX
@@ -2018,11 +2114,22 @@ def run_edm_sampler(
 
     batch, atoms = features.atom_mask.shape
     tokens = features.token_pad_mask.shape[1]
+    bias_bytes = _pair_bias_bytes(
+        config, batch, tokens, atoms, pair_bias_cache_bytes,
+        repeated=num_steps > 1 or _pair_bias_cache is not None,
+    )
     _admit_sampling(
         config, batch, tokens, atoms, num_samples, num_samples, num_steps, len(record_step_set),
         chunk_noise=injected_noise is not None,
+        pair_bias_bytes=bias_bytes,
     )
-    static_features = _prepare_denoise_static_features(features, num_samples)
+    if _pair_bias_cache is not None:
+        if _pair_bias_cache.capacity != bias_bytes:
+            raise ValueError("pair bias cache does not match the sampler budget")
+        _pair_bias_cache.check_inputs(features, static_context, weights, config)
+    elif bias_bytes:
+        _pair_bias_cache = _PairBiasCache(features, static_context, weights, config, bias_bytes)
+    static_features = _prepare_denoise_static_features(features, num_samples, _pair_bias_cache)
     batch_base = static_features.batch_base
     num_atoms = static_features.num_atoms
     batch_total = batch_base * num_samples
@@ -2207,58 +2314,22 @@ def _slice_or_draw_chunk_noise(
     chunk_batch = batch_base * chunk_size
     chunk_noise: dict[str, mx.array] = {}
 
-    if injected_noise is not None and "init_noise" in injected_noise:
-        raw = injected_noise["init_noise"]
-        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
-            np.asarray(raw, dtype=np.float32), dtype=mx.float32
-        )
-        expected = (batch_base * total_samples, num_atoms, 3)
-        if tuple(arr.shape) != expected:
-            raise ValueError(
-                f"injected_noise['init_noise'] expected shape {expected}, got {tuple(arr.shape)}."
-            )
-        chunk_noise["init_noise"] = arr.reshape(
-            batch_base, total_samples, num_atoms, 3
-        )[:, start:end, :, :].reshape(chunk_batch, num_atoms, 3)
-    if injected_noise is not None and "quat_gauss" in injected_noise:
-        raw = injected_noise["quat_gauss"]
-        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
-            np.asarray(raw, dtype=np.float32), dtype=mx.float32
-        )
-        expected = (num_steps, batch_base * total_samples, 4)
-        if tuple(arr.shape) != expected:
-            raise ValueError(
-                f"injected_noise['quat_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
-            )
-        chunk_noise["quat_gauss"] = arr.reshape(
-            num_steps, batch_base, total_samples, 4
-        )[:, :, start:end, :].reshape(num_steps, chunk_batch, 4)
-    if injected_noise is not None and "trans_gauss" in injected_noise:
-        raw = injected_noise["trans_gauss"]
-        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
-            np.asarray(raw, dtype=np.float32), dtype=mx.float32
-        )
-        expected = (num_steps, batch_base * total_samples, 1, 3)
-        if tuple(arr.shape) != expected:
-            raise ValueError(
-                f"injected_noise['trans_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
-            )
-        chunk_noise["trans_gauss"] = arr.reshape(
-            num_steps, batch_base, total_samples, 1, 3
-        )[:, :, start:end, :, :].reshape(num_steps, chunk_batch, 1, 3)
-    if injected_noise is not None and "eps_gauss" in injected_noise:
-        raw = injected_noise["eps_gauss"]
-        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
-            np.asarray(raw, dtype=np.float32), dtype=mx.float32
-        )
-        expected = (num_steps, batch_base * total_samples, num_atoms, 3)
-        if tuple(arr.shape) != expected:
-            raise ValueError(
-                f"injected_noise['eps_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
-            )
-        chunk_noise["eps_gauss"] = arr.reshape(
-            num_steps, batch_base, total_samples, num_atoms, 3
-        )[:, :, start:end, :, :].reshape(num_steps, chunk_batch, num_atoms, 3)
+    if injected_noise is not None:
+        # Split the sample axis before converting. A full-ensemble FP32 copy
+        # would exceed the per-chunk reservation and repeat on every pass.
+        for key in ("init_noise", "quat_gauss", "trans_gauss", "eps_gauss"):
+            if key not in injected_noise:
+                continue
+            raw = injected_noise[key]
+            values = raw if isinstance(raw, mx.array) else np.asarray(raw)
+            axis = 0 if key == "init_noise" else 1
+            before, after = values.shape[:axis], values.shape[axis + 1:]
+            split = values.reshape(*before, batch_base, total_samples, *after)
+            subset = split[:, start:end] if axis == 0 else split[:, :, start:end]
+            chunk = subset.reshape(*before, chunk_batch, *after)
+            if not isinstance(chunk, mx.array):
+                chunk = np.ascontiguousarray(chunk, dtype=np.float32)
+            chunk_noise[key] = _as_mlx(chunk, mx.float32)
 
     need_init = "init_noise" not in chunk_noise
     need_quat = "quat_gauss" not in chunk_noise
@@ -2335,6 +2406,7 @@ def sample_bioemu2_ensemble(
     method_feature: int | None = None,
     trunk: TrunkEmbeddings | None = None,
     static_context: StaticContext | None = None,
+    pair_bias_cache_bytes: int = DEFAULT_PAIR_BIAS_CACHE_BYTES,
 ) -> EnsembleSamplingDiagnostics:
     """Sample a BioEmu-2 conformational ensemble in bounded-memory chunks.
 
@@ -2376,6 +2448,9 @@ def sample_bioemu2_ensemble(
             calling ``compute_trunk_embeddings``.
         static_context: Optional precomputed ``StaticContext`` to reuse instead
             of calling ``compute_static_context``.
+        pair_bias_cache_bytes: Maximum storage for unmasked FP32 pair biases
+            shared by all denoising steps and chunks. Defaults to 64 MiB.
+            Zero or a budget below the complete set disables this reuse.
 
     Returns:
         ``EnsembleSamplingDiagnostics`` containing concatenated float32
@@ -2494,9 +2569,14 @@ def sample_bioemu2_ensemble(
                         f"injected_noise[{key!r}] expected shape {expected}, got {arr_shape}."
                     )
 
+    bias_bytes = _pair_bias_bytes(
+        config, batch_base, num_tokens, num_atoms, pair_bias_cache_bytes,
+        repeated=num_steps > 1 or total_samples > batch_size,
+    )
     _admit_sampling(
         config, batch_base, num_tokens, num_atoms, total_samples, min(batch_size, total_samples),
         num_steps, len(validated_record_steps or ()), chunk_noise=True,
+        pair_bias_bytes=bias_bytes, build_trunk=trunk is None, build_context=static_context is None,
     )
     child_seeds = np.random.SeedSequence(seed).spawn(total_samples)
     chunk_bounds = [
@@ -2527,6 +2607,10 @@ def sample_bioemu2_ensemble(
                 else static_context
             )
 
+        pair_bias_cache = (
+            _PairBiasCache(features_for_run, static_used, weights, config, bias_bytes)
+            if bias_bytes else None
+        )
         for chunk_start, chunk_end in chunk_bounds:
             chunk_size = chunk_end - chunk_start
             chunk_sizes.append(chunk_size)
@@ -2558,6 +2642,8 @@ def sample_bioemu2_ensemble(
                 injected_noise=chunk_noise,
                 record_steps=validated_record_steps,
                 mode=resolved_mode if method_feature is None else None,
+                pair_bias_cache_bytes=pair_bias_cache_bytes,
+                _pair_bias_cache=pair_bias_cache,
             )
             # Detach a host copy from the MLX buffer view before releasing the chunk.
             chunk_coords = np.array(diag.coords, dtype=np.float32, copy=True)
@@ -2582,7 +2668,9 @@ def sample_bioemu2_ensemble(
             chunk_peaks.append(chunk_peak)
             overall_peak = max(overall_peak, chunk_peak)
             all_step_active.extend(diag.step_active_memory_bytes)
-            del diag
+            del diag, chunk_noise
+            if chunk_end == total_samples:
+                pair_bias_cache = None
             chunk_post_caches.append(int(release_mlx_memory()))
 
     if len(chunk_coords_list) == 1:

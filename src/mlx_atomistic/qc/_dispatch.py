@@ -161,6 +161,7 @@ def plan_exchange(
     occupied: tuple[int, ...],
     *,
     extra_factors: np.ndarray | None = None,
+    resident_bytes: int | None = None,
     has_initial_density: bool = False,
 ) -> tuple[Literal["cpu", "ozaki", "mlx_fp32"], tuple[int, ...]]:
     """Choose spin-specific exchange blocks without changing a caller's config."""
@@ -195,9 +196,11 @@ def plan_exchange(
         return "cpu", blocks(None)
     host, free = candidate
     # Host NumPy factors occupy unified memory outside MLX's allocator.
-    free -= 8 * n_aux * n_ao**2
-    if extra_factors is not None:
-        free -= extra_factors.nbytes
+    if resident_bytes is None:
+        resident_bytes = 8 * n_aux * n_ao**2
+        if extra_factors is not None:
+            resident_bytes += extra_factors.nbytes
+    free -= resident_bytes
     budget = min(ozaki_effective_budget(workspace, host.recommended_bytes), free)
     if budget <= 0:
         return "cpu", blocks(None)

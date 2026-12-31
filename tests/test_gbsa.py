@@ -38,8 +38,8 @@ def _finite_difference_force(term, positions, *, cell=None, epsilon=1e-3):
             minus = positions.copy()
             plus[atom, axis] += epsilon
             minus[atom, axis] -= epsilon
-            e_plus = float(np.asarray(term.energy_forces(plus, cell=cell)[0]))
-            e_minus = float(np.asarray(term.energy_forces(minus, cell=cell)[0]))
+            e_plus = float(np.asarray(term.potential_energy(plus, cell=cell)))
+            e_minus = float(np.asarray(term.potential_energy(minus, cell=cell)))
             forces[atom, axis] = -(e_plus - e_minus) / (2.0 * epsilon)
     return forces
 
@@ -108,6 +108,7 @@ def test_gbsa_energy_forces_are_finite_and_match_finite_difference_periodic(char
         charges=charges,
         radius=[1.7, 1.55, 1.5],
         scale=[0.72, 0.79, 0.85],
+        tile_size=2,
     )
 
     energy, forces = term.energy_forces(positions, cell=cell)
@@ -294,26 +295,23 @@ def test_gbsa_prepared_system_save_load_round_trips_parameters(tmp_path: Path):
     np.testing.assert_allclose(reloaded.gbsa_scale, gbsa_scale)
 
 
-def test_gbsa_rejects_pair_inventory_before_allocation(monkeypatch):
+def test_gbsa_admits_only_linear_parameters_at_construction(monkeypatch):
     n = 100_000
     charges = np.zeros(n, dtype=np.float32)
     radii = np.ones_like(charges)
     requests = []
 
-    def deny(*, additional_bytes):
+    def record(*, additional_bytes):
         requests.append(additional_bytes)
-        raise MemoryError("pair budget")
 
     def forbid(*args, **kwargs):
-        pytest.fail("pair indices were allocated before admission")
+        pytest.fail("a global triangle of pair indices was allocated")
 
-    monkeypatch.setattr(_admission, "admit", deny)
+    monkeypatch.setattr(_admission, "admit", record)
     monkeypatch.setattr(np, "triu_indices", forbid)
-    with pytest.raises(MemoryError, match="pair budget"):
-        GBSAForcePotential(charges, radii, radii)
-    # At the stack, both intp arrays and their int32 casts are still live.
-    assert len(requests) == 1
-    assert requests[0] >= (n * (n - 1) // 2) * (2 * np.dtype(np.intp).itemsize + 16)
+    term = GBSAForcePotential(charges, radii, radii)
+    assert requests == [6 * n * 4]
+    assert sum(v.size for v in vars(term).values() if isinstance(v, mx.array)) == 3 * n
 
 
 def test_gbsa_compile_request_keeps_eager_validation():
@@ -325,7 +323,7 @@ def test_gbsa_compile_request_keeps_eager_validation():
         force(x * float("nan"))
 
 
-def test_gbsa_caches_all_pairs_and_uses_single_value_and_grad_pass():
+def test_gbsa_evaluation_never_builds_pair_indices(monkeypatch):
     positions = np.asarray(
         [[0.0, 0.0, 0.0], [1.8, 0.2, 0.1], [0.4, 2.0, -0.2], [2.5, 2.1, 0.3]],
         dtype=np.float32,
@@ -334,13 +332,13 @@ def test_gbsa_caches_all_pairs_and_uses_single_value_and_grad_pass():
         charges=[0.4, -0.7, 0.3, 0.2],
         radius=[1.7, 1.55, 1.5, 1.2],
         scale=[0.72, 0.79, 0.85, 0.85],
+        tile_size=2,
     )
 
-    first_pairs = term._all_pairs(4)
-    second_pairs = term._all_pairs(4)
-    assert first_pairs is second_pairs
-    assert np.asarray(first_pairs).tolist() == [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]
+    def forbid(*args, **kwargs):
+        pytest.fail("energy and forces allocated a global pair table")
 
+    monkeypatch.setattr(np, "triu_indices", forbid)
     energy, forces = term.energy_forces(positions)
     np.testing.assert_allclose(
         np.asarray(energy),
@@ -368,6 +366,7 @@ def test_gbsa_polar_energy_matches_the_born_and_coulomb_limits():
         solute_dielectric=solute,
         solvent_dielectric=solvent,
         surface_area_energy=0.0,
+        tile_size=1,
     )
     energy, _ = term.energy_forces(
         np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]], dtype=np.float32)

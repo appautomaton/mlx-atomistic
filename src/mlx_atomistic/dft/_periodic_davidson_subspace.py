@@ -12,13 +12,14 @@ import numpy as np
 
 from mlx_atomistic.dft._compact import _CompactLaneState, _require_layout
 from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
-from mlx_atomistic.dft._periodic_execution import _to_numpy
+from mlx_atomistic.dft._periodic_execution import _materialize, _to_numpy
 from mlx_atomistic.dft._periodic_orthonormalization import (
     _complex_matmul,
     _complex_matmul_nax_tf32,
     _nax_tf32_matmul_eligible,
     _RankResult,
 )
+from mlx_atomistic.dft._rayleigh_metal import _checked_rayleigh_sums, _stage_rayleigh_summary
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 
 _EIGH_THREAD_THRESHOLD = 8
@@ -96,11 +97,43 @@ def _rayleigh_quotients_float64(
     applied: _CompactLaneState,
     *,
     observer: RuntimeObserver | None = None,
+    summary: mx.array | None = None,
 ) -> np.ndarray:
-    """Compute float64 Rayleigh quotients on the CPU from compact X and H(X)."""
+    """Use compensated Metal sums when safe, with a per-band CPU reference."""
 
-    vec = np.asarray(vectors.values, dtype=np.complex128)
-    act = np.asarray(applied.values, dtype=np.complex128)
+    x, hx = vectors.values, applied.values
+    if summary is None:
+        summary = _stage_rayleigh_summary(x, hx)
+        if summary is None:
+            return _cpu_rayleigh_quotients(x, hx, observer)
+        _materialize(observer, summary)
+    packed = np.asarray(summary, dtype=np.float64)
+    numerators, denominators, safe = _checked_rayleigh_sums(packed, x.shape[1])
+    retry = np.flatnonzero(~safe)
+    if observer is not None:
+        observer.add_work("cpu_bridge_calls")
+        observer.add_work("cpu_bridge_elements", summary.size)
+        if observer.detail_events:
+            observer.emit(
+                "rayleigh_reduction", device="metal", bands=x.shape[0],
+                cpu_fallback_bands=retry.size, summary_elements=summary.size,
+            )
+    result = np.empty(x.shape[0], dtype=np.float64)
+    np.divide(numerators, denominators, out=result, where=safe)
+    if retry.size:
+        if retry.size != x.shape[0]:
+            indices = mx.array(retry, dtype=mx.int32)
+            x, hx = mx.take(x, indices, axis=0), mx.take(hx, indices, axis=0)
+            _materialize(observer, x, hx)
+        result[retry] = _cpu_rayleigh_quotients(x, hx, observer)
+    return result
+
+
+def _cpu_rayleigh_quotients(
+    x: mx.array, hx: mx.array, observer: RuntimeObserver | None,
+) -> np.ndarray:
+    vec = np.asarray(x, dtype=np.complex128)
+    act = np.asarray(hx, dtype=np.complex128)
     # Davidson evaluates both stacks collectively across lanes. Count the
     # NumPy conversions without introducing per-array mx.eval calls.
     if observer is not None:
@@ -116,6 +149,10 @@ def _rayleigh_quotients_float64(
         axis=1,
         dtype=np.float64,
     )
+    if not np.isfinite(numerators).all() or not np.all(
+        np.isfinite(denominators) & (denominators > 0)
+    ):
+        raise ValueError("Rayleigh quotients require finite inputs and positive norms")
     return np.asarray(numerators / denominators, dtype=np.float64)
 
 

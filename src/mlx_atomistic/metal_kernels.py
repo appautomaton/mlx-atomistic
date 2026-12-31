@@ -7455,6 +7455,55 @@ def _fused_bonded_force_only_kernel():
     return _fused_bonded_force_only_kernel_singleton
 
 
+@cache
+def _dense_pair_scatter_kernel():
+    return mx.fast.metal_kernel(
+        name="dense_pair_row_scatter",
+        input_names=["mask", "ends", "size"],
+        output_names=["pairs"],
+        source=r"""
+            // One SIMD group per row. The inclusive row ends give disjoint
+            // output slices. Prefix ranks preserve increasing column order.
+            uint i = thread_position_in_grid.y;
+            uint lane = thread_position_in_grid.x;
+            uint width = min(32u, uint(threads_per_simdgroup));
+            if (lane >= width) return;
+            uint n = uint(size[0]);
+            uint out = i == 0u ? 0u : uint(ends[i - 1u]);
+            if (out == uint(ends[i])) return;
+            for (uint base = i + 1u; base < n; base += width) {
+                uint j = base + lane;
+                uint keep = j < n && mask[i * n + j] ? 1u : 0u;
+                uint rank = simd_prefix_exclusive_sum(keep);
+                if (keep) {
+                    pairs[2u * (out + rank)] = int(i);
+                    pairs[2u * (out + rank) + 1u] = int(j);
+                }
+                out += simd_sum(keep);
+            }
+        """,
+    )
+
+
+def _compact_dense_pairs_metal(mask: mx.array) -> mx.array:
+    """Compact a strict upper-triangular boolean mask in row-major order."""
+
+    n = int(mask.shape[0])
+    ends = mx.cumsum(mx.sum(mask, axis=1).astype(mx.int32))
+    count = int(ends[-1].item())
+    if count == 0:
+        return mx.zeros((0, 2), dtype=mx.int32)
+    (pairs,) = _dense_pair_scatter_kernel()(
+        inputs=[mask, ends, mx.array([n], dtype=mx.int32)],
+        output_shapes=[(count, 2)],
+        output_dtypes=[mx.int32],
+        grid=(32, n, 1),
+        threadgroup=(32, 1, 1),
+    )
+    mx.eval(pairs)
+    return pairs
+
+
 def neighbor_pair_cutoff_mask(
     positions: mx.array,
     pairs_i: mx.array,

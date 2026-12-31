@@ -225,6 +225,52 @@ new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
 
+### Reusing molecular grid values
+
+During a molecular RKS or UKS solve, the basis functions on the quadrature
+grid stay fixed while the density changes. By default, the solver retains
+all atomic orbital (AO) batches if they fit in 64 MiB and streams the whole
+grid otherwise. To keep just the first complete batches that fit, set
+`ao_cache_budget_bytes` on `qc.RKSConfig` or `qc.UKSConfig`.
+
+```python
+from mlx_atomistic import qc
+
+config = qc.RKSConfig(functional="pbe", ao_cache_budget_bytes=32 << 20)
+state = qc.run_rks(integrals, basis, grid, config=config)
+```
+
+Zero streams every batch outside the device cache. An explicit budget preserves the grid order and
+batch boundaries. LDA values cost 8 bytes per point per AO. GGA values
+and their three derivatives cost 32. For example, with seven AOs and GGA
+batches of 2,048, 2,048 and 224 points, 458,752 bytes retain the first
+batch. Evaluating the next one brings the live AO arrays to 917,504 bytes.
+
+This budget limits only the AO values kept between passes. Before allocating
+them, the solver reserves the retained arrays and the largest remaining
+batch together with an estimate of the XC integration and SCF workspace.
+A refusal stops the solve. Each SCF stage prepares its own cache.
+
+For repeated Metal contractions, set `grid_backend="mlx_fp32"` and
+`ao_device_cache_budget_bytes` on the same config. The device budget
+defaults to zero. Metal keeps whole leading batches in float32 and the
+host budget applies to the remaining points. A batch occupies one cache.
+For example, 229,376 bytes retain one 2,048-point GGA batch with seven
+AOs on Metal. UKS shares that batch between spins. Set
+`ao_cache_budget_bytes=0` to stream the rest without retaining FP64 batches.
+If the grid backend resolves to CPU, the host policy covers the entire grid.
+
+The admission estimate includes the retained panels, a bounded staging
+batch and contraction work. Density changes still require the same matrix
+products on every pass. Pointwise XC and matrix accumulation remain on the
+host in float64. Device panels expire when their SCF stage ends.
+
+The standalone `qc.prepare_grid_ao_cache` keeps its all-or-stream policy.
+Treat the basis, grid, weights and cached arrays as immutable. Build a fresh
+cache after changing any of them. A supplied tuple of precomputed batches
+is trusted as the complete sequence. Relabeling retained batches with
+`dataclasses.replace` raises `ValueError`.
+
 ### Diffuse orbital functions
 
 Anions, polarizabilities and weakly bound molecules depend on the outer
@@ -610,12 +656,14 @@ and dense PME image groups. An estimate above `memory_budget_bytes`
 `NeighborListManager` for larger systems. The dense Ewald reference sum
 and differentiation through a retained graph require separate memory.
 
-`GBSAForcePotential` uses every pair for implicit solvent, even when other
-terms use a neighbor list. Its constructor reserves space for the pair
-indices and their temporary copies before allocating them. The retained
-index table costs `4 * N * (N - 1)` bytes for `N` atoms. Energy and force
-evaluation also need quadratic workspace. The force evaluator stays eager
-so it can reject nonfinite positions before differentiating the energy.
+[`GBSAForcePotential`](./gbsa.md) uses every pair for implicit solvent,
+even when other terms use a neighbor list. It retains three parameter
+vectors and admits per-atom accumulators and a bounded pair tile before
+evaluation. The default tile spans at most 256 atoms on each side.
+At fixed tile size, energy and force workspace grows linearly with atom
+count. The work remains quadratic. Evaluation stays eager to check finite
+positions and release each tile. Both scalar energies support first
+derivatives with respect to positions and the periodic cell.
 
 For a `Simulation` without a neighbor list, the initial forecast includes
 dense or tiled nonbonded scratch as well as any explicit all-pairs terms.
@@ -623,6 +671,13 @@ This also covers the standalone `CHARMMNBFIXPairOverridePotential`. If
 the forecast is refused before the first step, the session remains usable.
 The batched replica runner counts shared pair data once and reserves the
 position-dependent workspace for every replica.
+
+For Metal `mlx_dense_pairs`, the working set includes a bounded panel of
+periodic images, the full boolean mask, row counts and the worst-case
+accepted pairs. A running manager can overlap two lists during replacement.
+Only that manager can reuse its reservation during the run. Separate
+`build_neighbor_list` calls reserve their own outputs, even inside a
+reporter or pressure diagnostic.
 
 For `mlx_interaction32`, `Simulation.run`, the direct NVE, NVT and NPT
 functions and `prep.run_mlx` estimate packed neighbor schedules before

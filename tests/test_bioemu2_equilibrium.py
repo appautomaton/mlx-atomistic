@@ -787,7 +787,7 @@ def test_mode_and_precomputed_trunk_method_feature_mismatch_rejected() -> None:
 
 
 @pytest.mark.data
-def test_real_weight_equilibrium_ensemble_cpu_smoke() -> None:
+def test_real_weight_equilibrium_ensemble_cpu_smoke(monkeypatch) -> None:
     model_dir = Path(__file__).resolve().parents[1] / "results" / "models" / "bioemu2-preview"
     ckpt_path = model_dir / "checkpoint.ckpt"
     cfg_path = model_dir / "config.yaml"
@@ -797,10 +797,23 @@ def test_real_weight_equilibrium_ensemble_cpu_smoke() -> None:
     cfg = load_bioemu2_config(cfg_path)
     loaded = load_bioemu2_checkpoint(ckpt_path, cfg)
     feats = build_chignolin_features(mode="equilibrium")
-    res = sample_bioemu2_ensemble(
-        feats,
-        loaded.weights,
-        cfg,
+    projection_ids = {
+        id(value) for name, value in loaded.weights.items()
+        if name.startswith("structure_module.layers.") and name.endswith(".proj_z.weight")
+    }
+    assert len(projection_ids) == 2 * cfg.diffusion_transformer_depth
+    linear = bioemu2_model.linear_fp32
+    calls = 0
+
+    def track(x, weight):
+        nonlocal calls
+        if id(weight) in projection_ids:
+            assert mx.default_device() == mx.cpu
+            calls += 1
+        return linear(x, weight)
+
+    monkeypatch.setattr(bioemu2_model, "linear_fp32", track)
+    options = dict(
         total_samples=2,
         batch_size=1,
         mode="equilibrium",
@@ -809,6 +822,15 @@ def test_real_weight_equilibrium_ensemble_cpu_smoke() -> None:
         seed=0,
         record_steps=(0, 1),
     )
+    res = sample_bioemu2_ensemble(feats, loaded.weights, cfg, **options)
+    assert calls == len(projection_ids)
+    calls = 0
+    control = sample_bioemu2_ensemble(
+        feats, loaded.weights, cfg, **options, pair_bias_cache_bytes=0
+    )
+    assert calls == 4 * len(projection_ids)
+    for key in ("coords", "trajectory_coords", "trajectory_denoised", "trajectory_sigmas"):
+        np.testing.assert_array_equal(getattr(res, key), getattr(control, key))
     assert res.coords.shape == (2, feats.num_atoms_padded, 3)
     assert np.all(np.isfinite(res.coords[:, :CHIGNOLIN_NUM_ATOMS, :]))
     assert res.trajectory_sigmas is not None

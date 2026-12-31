@@ -153,6 +153,27 @@ files cover:
   [commands](./pet-mad.md#run-the-gates) for v1.6. The [version 2 checks](./pet-mad.md#validation-of-version-2)
   use `tests/test_pet_mad2.py` with small, separate controls.
 
+### Reusing BioEmu-2 pair biases
+
+`run_edm_sampler` and `sample_bioemu2_ensemble` retain unmasked FP32
+attention biases for one call. Samples in the same batch and successive
+ensemble chunks share these projections. Each step still computes the
+noise and time conditioning, queries, keys, values and masked attention.
+Keep the inputs and weights fixed during the call. Later calls build fresh
+projections, even when given the same precomputed trunk and static context.
+
+`pair_bias_cache_bytes` defaults to 64 MiB. Set it to zero for an uncached
+control. A single denoising pass or a budget too small for all projections
+also skips retention. This limit is separate from the MLX allocator cache
+limit. The sampling reservation includes the retained projections, temporary
+workspace, noise and outputs.
+
+`project-derived` With the preview checkpoint, ten tokens and 96 padded
+atoms, the projections for one Chignolin input occupy 3,248,128 bytes.
+The [pair-bias tests](../tests/test_bioemu2_pair_bias.py) compare cached and
+uncached trajectories at the same injected noise and count projections on
+CPU and, with `MLX_ENABLE_TF32=0` and `--run-gpu`, on Metal.
+
 ### Model validation criteria
 
 Choose a whole molecule in explicit water or a covalently embedded active

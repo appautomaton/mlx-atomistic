@@ -1020,11 +1020,12 @@ class Simulation:
                 when ``True``. Defaults to ``False`` so misaligned segments
                 preserve exact sample parity with an unbroken run.
             max_working_set_bytes: Optional boundary limit for MLX active and cached
-                memory, projected frame buffers, Interaction32 schedules and
-                declared sample analysis scratch. Checks run before stepping and
-                at most every ``evaluation_interval`` steps. If usage grows past the
-                limit, the last completed step stays available. Transient allocations
-                between observations can exceed this limit.
+                memory, projected frame buffers, Interaction32 schedules, dense
+                Metal neighbor builds and declared sample analysis scratch.
+                Checks run before stepping and at most every ``evaluation_interval``
+                steps. If usage grows past the limit, the last completed step
+                stays available. Transient allocations between observations
+                can exceed this limit.
             reporters: Optional one-segment `RuntimeReporter` callbacks.
 
         Returns:
@@ -1134,6 +1135,8 @@ class Simulation:
 
         grant, cache_limit = check_boundary()
         _admission.cover_workspace(force_bytes)
+        if self._carry.neighbor_manager is not None:
+            self._carry.neighbor_manager._cover_dense_pairs(effective_atoms, advancing=steps > 0)
         for workspace, size in workspaces.items():
             workspace.cover(size)
         self._frames.preflight_segment(planned_frames)

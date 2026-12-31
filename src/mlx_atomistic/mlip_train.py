@@ -23,7 +23,7 @@ import mlx.optimizers as optim
 import mlx.utils as mutils
 import numpy as np
 
-from mlx_atomistic import _admission
+from mlx_atomistic import _admission, _bp_ensemble, _bp_local
 from mlx_atomistic._metal_precision import linear_fp32
 from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm, MLIPGraph
@@ -48,6 +48,7 @@ _SAFETENSORS_FORMAT_TAG = "mlx_atomistic.behler_parrinello.v1"
 _MIN_DIST_SQ: float = 1e-12
 _ANGULAR_CHUNK_THRESHOLD = 64
 _ANGULAR_CHUNK_SIZE = 16
+_BATCH_LAYOUT_ADMISSION = _admission.Workspace()
 _FROZEN_BUFFER_KEYS = ["descriptor_mean", "descriptor_std", "output_scale"]
 
 
@@ -669,11 +670,11 @@ def _compute_angular_chunk(
     config: BehlerParrinelloConfig,
 ) -> list[mx.array]:
     assert config.angular_etas is not None
-    n_atoms, dtype = vec_c.shape[2], vec_c.dtype
+    width, dtype = vec_c.shape[2], vec_c.dtype
     zero, one, rc2 = mx.array(0.0, dtype=dtype), mx.array(1.0, dtype=dtype), config.cutoff**2
     vec_ij, vec_ik = vec_c[:, :, :, None, :], vec_c[:, :, None, :, :]
     r_jk2 = mx.sum((vec_ik - vec_ij) ** 2, axis=-1)
-    neq_jk = ~mx.eye(n_atoms, dtype=mx.bool_)[None, None, :, :]
+    neq_jk = ~mx.eye(width, dtype=mx.bool_)[None, None, :, :]
     valid_jk = (
         valid_c[:, :, :, None]
         & valid_c[:, :, None, :]
@@ -704,7 +705,7 @@ def _compute_angular_chunk(
     blocks: list[mx.array] = []
     for idx_a in range(len(config.species)):
         for idx_b in range(idx_a, len(config.species)):
-            w = sp_masks[idx_a][:, None, :, None] * sp_masks[idx_b][:, None, None, :]
+            w = sp_masks[idx_a][..., :, None] * sp_masks[idx_b][..., None, :]
             if idx_a == idx_b:
                 w = 0.5 * w
             blocks.append(mx.sum(stacked * w[..., None], axis=(2, 3)))
@@ -714,6 +715,7 @@ def _compute_angular_chunk(
 def _compute_descriptors_batch(
     vec: mx.array, adj: mx.array, atomic_numbers: mx.array, config: BehlerParrinelloConfig
 ) -> mx.array:
+    """Evaluate G2 and G4 for dense or center-specific neighbor columns."""
     assert config.radial_etas is not None and config.radial_shifts is not None
     assert config.angular_etas is not None
     n_atoms, dtype = vec.shape[1], vec.dtype
@@ -723,27 +725,48 @@ def _compute_descriptors_batch(
     valid = adj & (r2 > _MIN_DIST_SQ) & (r2 < rc2)
     r = mx.sqrt(mx.where(valid, r2, one))
     fc = _cutoff_envelope(r, valid, config.cutoff, config.cutoff_envelope)
-    sp_masks = [(atomic_numbers == z).astype(dtype) for z in config.species]
+    # Dense geometry shares one neighbor order across all centers. Packed
+    # geometry has its own species vector for each row.
+    neighbors = atomic_numbers[:, None, :] if atomic_numbers.ndim == 2 else atomic_numbers
+    sp_masks = [(neighbors == z).astype(dtype) for z in config.species]
 
     etas = mx.array(config.radial_etas, dtype=dtype)[None, None, None, :]
     shifts = mx.array(config.radial_shifts, dtype=dtype)[None, None, None, :]
     rad_basis = mx.exp((-etas) * ((r[..., None] - shifts) ** 2)) * fc[..., None]
-    blocks = [mx.sum(rad_basis * sp_mask[:, None, :, None], axis=2) for sp_mask in sp_masks]
+    blocks = [mx.sum(rad_basis * sp_mask[..., None], axis=2) for sp_mask in sp_masks]
 
     if config.angular_etas and config.angular_zetas and config.angular_lambdas:
-        if n_atoms <= _ANGULAR_CHUNK_THRESHOLD:
+        if vec.shape[2] < 2:
+            angular_dim = config.descriptor_dim - len(config.species) * len(config.radial_etas)
+            blocks.append(mx.zeros((*vec.shape[:2], angular_dim), dtype=dtype))
+        elif n_atoms <= _ANGULAR_CHUNK_THRESHOLD:
             blocks.extend(_compute_angular_chunk(vec, r, r2, fc, valid, sp_masks, config))
         else:
             accum: list[list[mx.array]] = [[] for _ in config.species_pairs]
             for s in range(0, n_atoms, _ANGULAR_CHUNK_SIZE):
                 e = min(n_atoms, s + _ANGULAR_CHUNK_SIZE)
+                masks = sp_masks if atomic_numbers.ndim == 2 else [m[:, s:e] for m in sp_masks]
                 chunk = _compute_angular_chunk(
-                    vec[:, s:e], r[:, s:e], r2[:, s:e], fc[:, s:e], valid[:, s:e], sp_masks, config
+                    vec[:, s:e], r[:, s:e], r2[:, s:e], fc[:, s:e], valid[:, s:e], masks, config
                 )
                 for p_idx, block in enumerate(chunk):
                     accum[p_idx].append(block)
             blocks.extend(mx.concatenate(parts, axis=1) for parts in accum)
     return mx.concatenate(blocks, axis=-1)
+
+
+def _local_graph_descriptors(
+    graph: MLIPGraph, layout: _bp_local.EdgeRows, config: BehlerParrinelloConfig
+) -> mx.array:
+    """Gather current directed vectors, including their original periodic images."""
+    blocks = [mx.zeros((1, config.descriptor_dim), dtype=graph.positions.dtype)]
+    for rows in layout.groups:
+        edges = mx.maximum(rows, 0)
+        adj = (rows >= 0) & graph.edge_mask[edges]
+        vec = mx.where(adj[..., None], graph.edge_vectors[edges], 0.0)
+        z = graph.atomic_numbers[graph.edge_index[1][edges]]
+        blocks.append(_compute_descriptors_batch(vec[None], adj[None], z[None], config)[0])
+    return mx.concatenate(blocks, axis=0)[layout.restore][None]
 
 
 def _graph_to_batch_geometry(graph: MLIPGraph) -> tuple[mx.array, mx.array, mx.array]:
@@ -760,13 +783,13 @@ def _graph_to_batch_geometry(graph: MLIPGraph) -> tuple[mx.array, mx.array, mx.a
 
 
 def _positions_to_batch_geometry(
-    positions: mx.array, cutoff: float, cells: mx.array | None = None
+    positions: mx.array, cutoff: float, cells: mx.array | Cell | None = None
 ) -> tuple[mx.array, mx.array]:
     batch_size, n_atoms, _ = positions.shape
     if cells is None:
         vec = positions[:, None, :, :] - positions[:, :, None, :]
     else:
-        if cells.ndim != 3 or cells.shape != (batch_size, 3, 3):
+        if not isinstance(cells, Cell) and cells.shape != (batch_size, 3, 3):
             raise ValueError(f"cells must have shape ({batch_size}, 3, 3), got {cells.shape}")
         if n_atoms <= 1:
             vec = mx.zeros((batch_size, n_atoms, n_atoms, 3), dtype=positions.dtype)
@@ -777,13 +800,67 @@ def _positions_to_batch_geometry(
             dst = as_mx_array(dst_np.astype(np.int32), dtype=mx.int32)
             frames: list[mx.array] = []
             for idx in range(batch_size):
-                wrapped = Cell(cells[idx]).minimum_image(positions[idx, dst] - positions[idx, src])
+                cell = cells if isinstance(cells, Cell) else Cell(cells[idx])
+                wrapped = cell.minimum_image(positions[idx, dst] - positions[idx, src])
                 mat = mx.zeros((n_atoms, n_atoms, 3), dtype=positions.dtype)
                 frames.append(mat.at[src, dst].add(wrapped).at[dst, src].add(-wrapped))
             vec = mx.stack(frames, axis=0)
     r2 = mx.sum(vec * vec, axis=-1)
     adj = (~mx.eye(n_atoms, dtype=mx.bool_)[None, :, :]) & (r2 < cutoff * cutoff)
     return vec, adj
+
+
+@dataclass(frozen=True)
+class _BatchRows:
+    """Neighbors for one fixed dataset minibatch, prepared before autodiff."""
+
+    neighbors: mx.array
+    cells: tuple[Cell, ...] | None
+
+
+def _uses_batch_rows(config: BehlerParrinelloConfig, atoms: int) -> bool:
+    return atoms > _ANGULAR_CHUNK_THRESHOLD and bool(
+        config.angular_etas and config.angular_zetas and config.angular_lambdas
+    )
+
+
+def _prepare_batch_rows(
+    positions: mx.array, cells: mx.array | None, config: BehlerParrinelloConfig
+) -> _BatchRows | None:
+    """Screen a fixed dataset batch once, before taking any derivatives."""
+    batch, atoms = positions.shape[:2]
+    if not _uses_batch_rows(config, atoms):
+        return None
+    # Include integer sort staging and, for triclinic cells, the 27 image candidates.
+    _BATCH_LAYOUT_ADMISSION.check(4 * batch * atoms**2 * (20 if cells is None else 180))
+    _, adj = _positions_to_batch_geometry(positions, config.cutoff, cells)
+    width = int(mx.max(mx.sum(adj, axis=-1)).item())
+    if width == atoms - 1:
+        return None
+    columns = mx.where(adj, mx.arange(atoms, dtype=mx.int32), atoms)
+    neighbors = mx.sort(columns, axis=-1)[..., : max(width, 1)]
+    neighbors = mx.where(neighbors < atoms, neighbors, -1)
+    mx.eval(neighbors)
+    boxes = None if cells is None else tuple(Cell(cells[i]) for i in range(batch))
+    return _BatchRows(neighbors, boxes)
+
+
+def _local_batch_descriptors(
+    positions: mx.array, z: mx.array, rows: _BatchRows, config: BehlerParrinelloConfig
+) -> mx.array:
+    """Reconstruct differentiable displacements using fixed minibatch membership."""
+    batch, atoms = positions.shape[:2]
+    frames = mx.arange(batch, dtype=mx.int32)[:, None, None]
+    valid = rows.neighbors >= 0
+    dst = mx.maximum(rows.neighbors, 0)
+    vec = positions[frames, dst] - positions[:, :, None, :]
+    if rows.cells is not None:
+        # As in the dense oracle, choose the image in increasing atom order.
+        sign = mx.where(dst > mx.arange(atoms)[None, :, None], 1.0, -1.0)[..., None]
+        forward = sign * vec
+        vec = sign * mx.stack([cell.minimum_image(forward[i]) for i, cell in enumerate(rows.cells)])
+    vec = mx.where(valid[..., None], vec, 0.0)
+    return _compute_descriptors_batch(vec, valid, z[frames, dst], config)
 
 
 class _ExactLinear(nn.Module):
@@ -852,14 +929,19 @@ def _batch_slice(
     return pos, z, cells
 
 
-def _descriptor_workspace_values(config: BehlerParrinelloConfig, atoms: int) -> int:
-    pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
+def _descriptor_workspace_values(
+    config: BehlerParrinelloConfig, atoms: int, width: int | None = None
+) -> int:
+    neighbors = atoms if width is None else width
+    pair_values = atoms * neighbors * (16 + 4 * len(config.radial_etas))
     angular_terms = (
         len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
     )
-    if angular_terms:
-        centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
-        pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
+    if angular_terms and neighbors > 1:
+        # Concatenation and force derivatives can keep every lazy chunk live.
+        # Budget all centers, including when a full-degree row selects dense geometry.
+        per_angle = 32 + 10 * angular_terms + len(config.species_pairs)
+        pair_values += atoms * neighbors**2 * per_angle
     return pair_values + 4 * atoms * config.descriptor_dim
 
 
@@ -870,18 +952,29 @@ def _fit_descriptor_stats(
     _validate_species_in_config(dataset.atomic_numbers, config)
     dim = config.descriptor_dim
     peak_batch = min(dataset.n_frames, batch_size_int)
-    descriptor_bytes = 4 * peak_batch * _descriptor_workspace_values(config, dataset.n_atoms)
+    use_rows = _uses_batch_rows(config, dataset.n_atoms)
+    descriptor_bytes = (
+        0 if use_rows else 4 * peak_batch * _descriptor_workspace_values(config, dataset.n_atoms)
+    )
     # Host FP64 batch copy, centered-square staging, and retained mean/m2 accumulators.
     stats_staging_bytes = 24 * peak_batch * dataset.n_atoms * dim + 40 * dim
     _admission.admit(additional_bytes=descriptor_bytes + stats_staging_bytes)
     z_mat = dataset.atomic_numbers_matrix()
     count, mean, m2 = 0, np.zeros(dim, dtype=np.float64), np.zeros(dim, dtype=np.float64)
-    with _bounded_metal_cache():
+    with _bounded_metal_cache(), _admission.workspace_scope():
         for start in range(0, dataset.n_frames, batch_size_int):
             stop = min(dataset.n_frames, start + batch_size_int)
             pos, z, cells = _batch_slice(dataset, z_mat, slice(start, stop))
-            vec, adj = _positions_to_batch_geometry(pos, config.cutoff, cells=cells)
-            desc = _compute_descriptors_batch(vec, adj, z, config)
+            rows = _prepare_batch_rows(pos, cells, config)
+            if use_rows:
+                width = None if rows is None else rows.neighbors.shape[-1]
+                values = _descriptor_workspace_values(config, dataset.n_atoms, width)
+                _BATCH_LAYOUT_ADMISSION.check(stats_staging_bytes + 4 * peak_batch * values)
+            if rows is None:
+                vec, adj = _positions_to_batch_geometry(pos, config.cutoff, cells=cells)
+                desc = _compute_descriptors_batch(vec, adj, z, config)
+            else:
+                desc = _local_batch_descriptors(pos, z, rows, config)
             mx.eval(desc)
             batch_np = np.asarray(desc, dtype=np.float64).reshape(-1, dim)
             n_b = batch_np.shape[0]
@@ -914,6 +1007,8 @@ class BehlerParrinelloMLP(nn.Module):
         self._descriptor_dim = config.descriptor_dim
         self._descriptor_standardized = False
         self._validated_z_array: mx.array | None = None
+        self._prepared_edges: tuple[mx.array, int, _bp_local.EdgeRows | None] | None = None
+        self._packing_admission = _admission.Workspace()
 
         self._inference_admission = _admission.Workspace()
         widths = (self._descriptor_dim, *config.hidden_dims, 1)
@@ -966,20 +1061,79 @@ class BehlerParrinelloMLP(nn.Module):
     def _frame_ref_energies_f64(self, z_matrix: np.ndarray) -> np.ndarray:
         return np.sum(self._ref_table_f64[z_matrix], axis=1, dtype=np.float64)
 
-    def _validate_graph_species_cached(self, graph: MLIPGraph) -> None:
-        if graph.atomic_numbers is not self._validated_z_array:
-            _validate_species_in_config(np.asarray(graph.atomic_numbers), self._config)
-            self._validated_z_array = graph.atomic_numbers
+    def _validate_species_cached(self, z: mx.array) -> None:
+        if z is not self._validated_z_array:
+            _validate_species_in_config(np.asarray(z), self._config)
+            self._validated_z_array = z
+
+    def _prepare_graph_edges(self, edge_index: mx.array, z: mx.array) -> None:
+        """Bind rows to one immutable candidate generation before autodiff."""
+        self._validate_species_cached(z)
+        cached = self._prepared_edges
+        if cached is None or cached[0] is not edge_index or cached[1] != z.size:
+            rows = _bp_local.pack_edges(edge_index, z.size, self._packing_admission)
+            # Retain the edge array so a later allocation cannot reuse its identity.
+            self._prepared_edges = edge_index, z.size, rows
+
+    def _forward_graph(
+        self, graph: MLIPGraph
+    ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
+        self._validate_species_cached(graph.atomic_numbers)
+        atoms = graph.positions.shape[0]
+        cached = self._prepared_edges
+        layout = (
+            cached[2]
+            if cached is not None and cached[0] is graph.edge_index and cached[1] == atoms
+            else None
+        )
+        return self._forward_graph_with_rows(graph, layout)
+
+    def _forward_graph_with_rows(
+        self, graph: MLIPGraph, layout: _bp_local.EdgeRows | None
+    ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
+        atoms = graph.positions.shape[0]
+        config = self._config
+        if layout is None:
+            values = _descriptor_workspace_values(config, atoms)
+        else:
+            values = 4 * atoms * self._descriptor_dim + sum(
+                _descriptor_workspace_values(config, *rows.shape) for rows in layout.groups
+            )
+        values += 3 * atoms * sum(config.hidden_dims)
+        self._inference_admission.check(graph.positions.itemsize * values)
+        if layout is None:
+            vec, adj, z = _graph_to_batch_geometry(graph)
+            descriptors = _compute_descriptors_batch(vec, adj, z, config)
+        else:
+            descriptors = _local_graph_descriptors(graph, layout, config)
+        return self._readout(descriptors, graph.atomic_numbers[None])
 
     def _forward_batch(
-        self, vec: mx.array, adj: mx.array, atomic_numbers: mx.array
+        self,
+        positions: mx.array,
+        atomic_numbers: mx.array,
+        cells: mx.array | Cell | None,
+        rows: _BatchRows | None,
+        *,
+        cutoff: float | None = None,
     ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
         config = self._config
-        batch, atoms = vec.shape[:2]
-        values = _descriptor_workspace_values(config, atoms) + 3 * atoms * sum(config.hidden_dims)
-        itemsize = 8 if vec.dtype == mx.float64 else 4
-        self._inference_admission.check(itemsize * batch * values)
-        descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, config)
+        batch, atoms = positions.shape[:2]
+        width = None if rows is None else rows.neighbors.shape[-1]
+        values = _descriptor_workspace_values(config, atoms, width)
+        values += 3 * atoms * sum(config.hidden_dims)
+        self._inference_admission.check(positions.itemsize * batch * values)
+        if rows is None:
+            radius = config.cutoff if cutoff is None else cutoff
+            vec, adj = _positions_to_batch_geometry(positions, radius, cells)
+            descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, config)
+        else:
+            descriptors = _local_batch_descriptors(positions, atomic_numbers, rows, config)
+        return self._readout(descriptors, atomic_numbers)
+
+    def _readout(
+        self, descriptors: mx.array, atomic_numbers: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
         norm_desc = (descriptors - self.descriptor_mean) / self.descriptor_std
         batch_size, n_atoms, _ = descriptors.shape
         dtype = descriptors.dtype
@@ -998,14 +1152,18 @@ class BehlerParrinelloMLP(nn.Module):
         return atomic_int * self.output_scale, atomic_ref, descriptors, tuple(layer_accum)
 
     def _interaction_energies_batch_unchecked(
-        self, positions: mx.array, atomic_numbers: mx.array, *, cells: mx.array | None = None
+        self,
+        positions: mx.array,
+        atomic_numbers: mx.array,
+        *,
+        cells: mx.array | None = None,
+        rows: _BatchRows | None = None,
     ) -> mx.array:
         pos = as_mx_array(positions)
         z = as_mx_array(atomic_numbers, dtype=mx.int32)
         if z.ndim == 1:
             z = mx.broadcast_to(z[None, :], (pos.shape[0], pos.shape[1]))
-        vec, adj = _positions_to_batch_geometry(pos, self._config.cutoff, cells=cells)
-        atomic_int, _, _, _ = self._forward_batch(vec, adj, z)
+        atomic_int, _, _, _ = self._forward_batch(pos, z, cells, rows)
         return mx.sum(atomic_int, axis=1)
 
     def interaction_energies_batch(
@@ -1032,9 +1190,7 @@ class BehlerParrinelloMLP(nn.Module):
         ``total_energy_f64`` or ``inspect`` when a ``float64`` total energy is
         required.
         """
-        self._validate_graph_species_cached(graph)
-        vec, adj, z = _graph_to_batch_geometry(graph)
-        atomic_int, atomic_ref, _, _ = self._forward_batch(vec, adj, z)
+        atomic_int, atomic_ref, _, _ = self._forward_graph(graph)
         return (atomic_int + atomic_ref)[0]
 
     def total_energy_f64(self, graph: MLIPGraph) -> float:
@@ -1045,10 +1201,8 @@ class BehlerParrinelloMLP(nn.Module):
         ``float32`` graph so large constant baselines do not swamp small
         interaction-energy differences.
         """
-        self._validate_graph_species_cached(graph)
         z_graph_np = np.asarray(graph.atomic_numbers, dtype=np.int32)
-        vec, adj, z = _graph_to_batch_geometry(graph)
-        atomic_int, _, _, _ = self._forward_batch(vec, adj, z)
+        atomic_int, _, _, _ = self._forward_graph(graph)
         return self._sum_total_energy_f64(atomic_int[0], z_graph_np)
 
     def __call__(self, graph: MLIPGraph) -> mx.array:
@@ -1062,9 +1216,7 @@ class BehlerParrinelloMLP(nn.Module):
         ``total_energy_f64`` or ``inspect`` when a ``float64`` total energy is
         required.
         """
-        self._validate_graph_species_cached(graph)
-        vec, adj, z = _graph_to_batch_geometry(graph)
-        atomic_int, atomic_ref, _, _ = self._forward_batch(vec, adj, z)
+        atomic_int, atomic_ref, _, _ = self._forward_graph(graph)
         return mx.sum(atomic_int[0]) + mx.sum(atomic_ref[0])
 
     def inspect(
@@ -1076,22 +1228,25 @@ class BehlerParrinelloMLP(nn.Module):
         if isinstance(graph_or_positions, MLIPGraph):
             if atomic_numbers is not None:
                 raise ValueError("omit atomic_numbers when passing an MLIPGraph to inspect")
-            graph = graph_or_positions
+            z_np = np.asarray(graph_or_positions.atomic_numbers, dtype=np.int32)
+            prediction = self._forward_graph(graph_or_positions)
         else:
             if atomic_numbers is None:
                 raise ValueError("atomic_numbers is required when passing positions to inspect")
             z_np = _parse_atomic_numbers(atomic_numbers)
             if z_np.ndim != 1:
                 raise ValueError("atomic_numbers must be 1D when inspecting one geometry")
-            term = MLIPForceTerm(self, z_np, cutoff=self._config.cutoff, periodic=False)
-            graph = term.graph(as_mx_array(graph_or_positions), cell=None, pairs=None)
+            _validate_species_in_config(z_np, self._config)
+            positions = as_mx_array(graph_or_positions)
+            if positions.shape != (z_np.size, 3):
+                raise ValueError("positions must have shape (len(atomic_numbers), 3)")
+            rows = _prepare_batch_rows(positions[None], None, self._config)
+            z = as_mx_array(z_np, dtype=mx.int32)
+            prediction = self._forward_batch(positions[None], z[None], None, rows)
 
-        z_graph_np = np.asarray(graph.atomic_numbers, dtype=np.int32)
-        _validate_species_in_config(z_graph_np, self._config)
-        vec, adj, z = _graph_to_batch_geometry(graph)
-        atomic_int, atomic_ref, descriptors, layer_outputs = self._forward_batch(vec, adj, z)
+        atomic_int, atomic_ref, descriptors, layer_outputs = prediction
         atomic_int_1d, atomic_ref_1d = atomic_int[0], atomic_ref[0]
-        total_f64 = self._sum_total_energy_f64(atomic_int_1d, z_graph_np)
+        total_f64 = self._sum_total_energy_f64(atomic_int_1d, z_np)
         return AtomicInspection(
             total_energy=total_f64,
             atomic_energies=atomic_int_1d + atomic_ref_1d,
@@ -1343,12 +1498,15 @@ def _batch_energy_forces_bp(
     positions: mx.array,
     atomic_numbers: mx.array,
     cells: mx.array | None,
+    rows: _BatchRows | None = None,
 ) -> tuple[mx.array, mx.array]:
     # Use mx.vjp instead of mx.value_and_grad with aux outputs because MLX
     # detaches value_and_grad auxiliary tensors from an outer nn.value_and_grad.
     cotangent = mx.ones((positions.shape[0],), dtype=positions.dtype)
     outputs, vjps = mx.vjp(
-        lambda pos: model._interaction_energies_batch_unchecked(pos, atomic_numbers, cells=cells),
+        lambda pos: model._interaction_energies_batch_unchecked(
+            pos, atomic_numbers, cells=cells, rows=rows
+        ),
         [positions],
         [cotangent],
     )
@@ -1380,7 +1538,8 @@ def _evaluate_mlip_batches(
     for start in range(0, dataset.n_frames, batch_size_int):
         stop = min(dataset.n_frames, start + batch_size_int)
         pos, z, cells = _batch_slice(dataset, z_mat, slice(start, stop))
-        pe, pf = _batch_energy_forces_bp(model, pos, z, cells)
+        rows = _prepare_batch_rows(pos, cells, model.config)
+        pe, pf = _batch_energy_forces_bp(model, pos, z, cells, rows)
         mx.eval(pe, pf)
         dae, dse, daf, dsf, dnf = _residual_sums(
             pe, e_target_int_f64[start:stop], pf, dataset.forces[start:stop]
@@ -1490,8 +1649,9 @@ def train_mlip(
         cells: mx.array | None,
         target_e: mx.array,
         target_f: mx.array,
+        rows: _BatchRows | None,
     ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
-        pe, pf = _batch_energy_forces_bp(net, pos, z, cells)
+        pe, pf = _batch_energy_forces_bp(net, pos, z, cells, rows)
         loss = cfg.energy_weight * mx.mean((pe - target_e) ** 2) + cfg.force_weight * mx.mean(
             (pf - target_f) ** 2
         )
@@ -1518,7 +1678,8 @@ def train_mlip(
                 te = as_mx_array(e_target_int_f64[idx], dtype=mx.float32)
                 tf = as_mx_array(train_data.forces[idx], dtype=mx.float32)
 
-                (loss, (pe, pf)), grads = value_and_grad_fn(model, pos, z, cells, te, tf)
+                rows = _prepare_batch_rows(pos, cells, model.config)
+                (loss, (pe, pf)), grads = value_and_grad_fn(model, pos, z, cells, te, tf, rows)
                 if cfg.grad_clip_norm is not None:
                     grads, _ = optim.clip_grad_norm(grads, cfg.grad_clip_norm)
                 optimizer.update(model, grads)
@@ -1603,12 +1764,12 @@ class EnsemblePrediction:
 class MLIPEnsemble:
     """Committee of ``BehlerParrinelloMLP`` models for uncertainty estimation.
 
-    MD uses eager evaluation because the energy mean combines member interactions
-    and reference energies on the host in float64. Only ``predict`` computes spreads.
+    MD reduces interaction energies in MLX. Only ``predict`` materializes the
+    member energies on the host and computes spreads.
     """
 
-    uses_neighbor_list = False
-    supports_compile = False
+    # Dense evaluation is allowed. Supplied candidates must be current and complete.
+    uses_neighbor_list: bool | None = None
     supports_virial = False
     supports_npt = False
 
@@ -1643,10 +1804,31 @@ class MLIPEnsemble:
             [float(np.sum(m._ref_table_f64[z_np], dtype=np.float64)) for m in members],
             dtype=np.float64,
         )
+        with mx.stream(mx.cpu):
+            self._cpu_references = mx.array(self._member_ref_f64, dtype=mx.float64)
+        self._shared_reference = _bp_ensemble.SharedReference.prepare(self._member_ref_f64)
+        self._graph_term: MLIPForceTerm | None = None
 
     def __len__(self) -> int:
         """Return ensemble member count."""
         return len(self._models)
+
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the physical radius any supplied MD neighbor list must cover."""
+        return self.cutoff
+
+    @property
+    def energy_mean_route(self) -> Literal["cpu_fp64", "metal_compensated", "cpu_fp64_fallback"]:
+        """Return the MD energy reduction selected for the current MLX device."""
+        if mx.default_device() == mx.cpu:
+            return "cpu_fp64"
+        return "metal_compensated" if self._shared_reference is not None else "cpu_fp64_fallback"
+
+    @property
+    def supports_compile(self) -> bool:
+        """Allow CPU tracing and keep Metal compensation or cross-stream fallback eager."""
+        return self.energy_mean_route == "cpu_fp64"
 
     @property
     def models(self) -> tuple[BehlerParrinelloMLP, ...]:
@@ -1660,7 +1842,8 @@ class MLIPEnsemble:
         cell: Cell | None = None,
         pairs: object | None = None,
         include_atomic_energies: bool = False,
-    ) -> tuple[mx.array, mx.array, mx.array | None]:
+        forces_only: bool = False,
+    ) -> tuple[mx.array | None, mx.array, mx.array | None]:
         """Return interaction energies, forces and optional atomic totals on MLX."""
         pos = as_mx_array(positions)
         n_atoms = self._atomic_numbers_np.size
@@ -1678,22 +1861,19 @@ class MLIPEnsemble:
             raise ValueError(f"positions must have 2 or 3 dimensions, got {pos.shape}")
 
         batch_size = pos_batch.shape[0]
-        use_pairs = single and pairs is not None
-        graph_term = (
-            MLIPForceTerm(
-                self._models[0],
-                self._atomic_numbers_np,
-                cutoff=self.cutoff,
-                periodic=(cell is not None),
-            )
-            if use_pairs
-            else None
-        )
-        cells_mx = (
-            None
-            if cell is None or use_pairs
-            else mx.broadcast_to(cell.matrix[None, :, :], (batch_size, 3, 3))
-        )
+        graph_term = None
+        layout = None
+        if pairs is not None:
+            periodic = cell is not None
+            if self._graph_term is None or self._graph_term.periodic != periodic:
+                self._graph_term = MLIPForceTerm(
+                    self._models[0], self._atomic_numbers_np, cutoff=self.cutoff, periodic=periodic
+                )
+            graph_term = self._graph_term
+            graph_term._prepared_edge_index(pairs)
+            prepared = self._models[0]._prepared_edges
+            assert prepared is not None
+            layout = prepared[2]
         z_batch = mx.broadcast_to(self._atomic_numbers[None, :], (batch_size, n_atoms))
 
         member_e_int: list[mx.array] = []
@@ -1704,26 +1884,27 @@ class MLIPEnsemble:
                 p: mx.array, net: BehlerParrinelloMLP = member
             ) -> tuple[mx.array, tuple[mx.array, mx.array | None]]:
                 if graph_term is not None:
-                    vec, adj, z_in = _graph_to_batch_geometry(
-                        graph_term.graph(p[0], cell=cell, pairs=pairs)
-                    )
+                    graph = graph_term.graph(p[0], cell=cell, pairs=pairs)
+                    atomic_int, atomic_ref, _, _ = net._forward_graph_with_rows(graph, layout)
                 else:
-                    vec, adj = _positions_to_batch_geometry(p, self.cutoff, cells_mx)
-                    z_in = z_batch
-                atomic_int, atomic_ref, _, _ = net._forward_batch(vec, adj, z_in)
+                    atomic_int, atomic_ref, _, _ = net._forward_batch(
+                        p, z_batch, cell, None, cutoff=self.cutoff
+                    )
                 frame_e_int = mx.sum(atomic_int, axis=1)
                 totals = atomic_int + atomic_ref if include_atomic_energies else None
                 return mx.sum(frame_e_int), (frame_e_int, totals)
 
             (_, (frame_e_int, atomic_tot)), grad_p = mx.value_and_grad(_eval_member)(pos_batch)
             forces_b = -grad_p
-            member_e_int.append(frame_e_int[0] if single else frame_e_int)
+            if not forces_only:
+                member_e_int.append(frame_e_int[0] if single else frame_e_int)
             member_f.append(forces_b[0] if single else forces_b)
             if atomic_tot is not None:
                 member_ae.append(atomic_tot[0] if single else atomic_tot)
 
         ae_stack = mx.stack(member_ae, axis=0) if member_ae else None
-        return mx.stack(member_e_int, axis=0), mx.stack(member_f, axis=0), ae_stack
+        e_stack = mx.stack(member_e_int, axis=0) if member_e_int else None
+        return e_stack, mx.stack(member_f, axis=0), ae_stack
 
     def _energy_components(self, e_int_stack: mx.array) -> tuple[np.ndarray, np.ndarray]:
         """Keep interactions and references separate until both are in float64."""
@@ -1742,7 +1923,7 @@ class MLIPEnsemble:
         e_int_stack, f_stack, ae_stack = self._member_outputs(
             positions, cell=cell, pairs=pairs, include_atomic_energies=True
         )
-        assert ae_stack is not None
+        assert e_int_stack is not None and ae_stack is not None
         e_int_f64, ref_f64 = self._energy_components(e_int_stack)
         ref_delta_f64 = ref_f64 - np.mean(ref_f64, axis=0, keepdims=True)
         member_energies_f64 = e_int_f64 + ref_f64
@@ -1771,15 +1952,19 @@ class MLIPEnsemble:
     ) -> tuple[mx.array, mx.array]:
         """Return ensemble mean energy and forces for ``ForceTerm`` compatibility."""
         e_int_stack, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
-        e_int_f64, ref_f64 = self._energy_components(e_int_stack)
-        mean_energy = np.mean(e_int_f64 + ref_f64, axis=0)
-        return as_mx_array(mean_energy, dtype=mx.float32), mx.mean(f_stack, axis=0)
+        assert e_int_stack is not None
+        if self.energy_mean_route == "metal_compensated":
+            assert self._shared_reference is not None
+            mean_energy = self._shared_reference.mean(e_int_stack)
+        else:
+            mean_energy = _bp_ensemble.cpu_mean(e_int_stack, self._cpu_references)
+        return mean_energy, mx.mean(f_stack, axis=0)
 
     def _runtime_forces(
         self, positions: mx.array, *, cell: Cell | None = None, pairs: object | None = None
     ) -> mx.array:
         """Return mean forces without reading member energies back to the host."""
-        _, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs)
+        _, f_stack, _ = self._member_outputs(positions, cell=cell, pairs=pairs, forces_only=True)
         return mx.mean(f_stack, axis=0)
 
 

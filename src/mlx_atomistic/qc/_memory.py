@@ -10,6 +10,7 @@ from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent
 
 if TYPE_CHECKING:
     from mlx_atomistic.qc.integrals import RIIntegrals
+    from mlx_atomistic.qc.mol_grids import _GridAOPlan
 
 
 def ri_build_bytes(n_ao: int, n_aux: int) -> int:
@@ -26,6 +27,31 @@ def admit_integrals(n_ao: int, scf_aux: int, mp2_aux: int = 0) -> None:
     _admission.cover_workspace(peak)
 
 
+def _xc_workspace_bytes(
+    n: int, points: int, *, channels: int, gga: bool, metal: bool
+) -> int:
+    """Estimate a live XC batch separately from the cache's FP64 AO payload."""
+
+    # Symmetric densities, accumulators, results and a matrix product. The
+    # two spins use the same panel workspace in sequence. In a GGA, weighted
+    # AO values and one gradient product coexist in _chunk_vxc_cpu.
+    matrices = (3 * channels + 1) * n**2
+    panels = points * n * (2 if gga else 1)
+    # Allow 64 vectors for both spins' densities, weights and XC outputs
+    # across a batch boundary, plus masked functional work (LYP/PBE or LDA).
+    pointwise = points * (64 + (96 if gga else 32))
+    host = 8 * (matrices + panels + pointwise)
+    if not metal or not points:
+        return host
+
+    # Previous, staged and current FP32 AO panels, transpose and GEMM work,
+    # density uploads and padded results. Pointwise XC still runs on the host.
+    pn = _fp32_padded_extent(n) if n >= 64 else n
+    pg = _fp32_padded_extent(points) if min(n, points) >= 64 else points
+    components = 4 if gga else 1
+    return host + 4 * ((2 * channels + 3) * pn**2 + (3 * components + 6) * pn * pg + 24 * pg)
+
+
 def admit_scf(
     integrals: RIIntegrals,
     *,
@@ -34,11 +60,16 @@ def admit_scf(
     exchange_columns: int,
     lr_bytes: int = 0,
     response_bytes: int = 0,
+    fock_bytes: int = 0,
+    grid_plan: _GridAOPlan | None = None,
+    grid_fp32: bool = False,
 ) -> None:
     """Count shared inputs once and forecast dense orbital and DIIS storage.
 
     ``response_bytes`` is what an environment that relaxes with the density
-    holds in addition. It is still to be allocated, like the SCF arrays.
+    holds in addition. ``fock_bytes`` covers the joint Metal workspace of
+    full- and long-range factors. A molecular grid adds retained and streamed AO arrays
+    as well as the workspace used to form the XC potentials.
     """
     # Three shared matrices plus density, Fock, coefficients, error and a
     # Fock/error pair per DIIS record in each spin channel.
@@ -49,15 +80,20 @@ def admit_scf(
     row = 8 * n * exchange_columns
     n_aux = max(integrals.n_aux, lr_bytes // (8 * n**2))
     scratch += 2 * min(n_aux * row, max(row, _EXCHANGE_PANEL_BYTES))
-    scratch += response_bytes
+    scratch += response_bytes + fock_bytes
+    if grid_plan is not None:
+        scratch += grid_plan.peak_bytes + grid_plan.device_bytes + _xc_workspace_bytes(
+            n, min(grid_plan.chunk_size, grid_plan.grid.n_grid),
+            channels=channels, gga=grid_plan.deriv == 1, metal=grid_fp32,
+        )
     resident = resident_factor_bytes(integrals, integrals.b_tensor) + lr_bytes
     _admission.admit(int(resident) + scratch, additional_bytes=scratch)
 
 
-def admit_fp32_fock(
+def _fp32_fock_storage(
     n_aux: int, n_ao: int, *, slab_cap: int, resident_cap: int
-) -> tuple[int, bool]:
-    """Use the same slab width and residency decision for the forecast and the builder."""
+) -> tuple[int, int, int]:
+    """Return the slab width, retained bytes and peak bytes for one factor."""
     row = 4 * n_ao**2
     width = max(1, min(n_aux, slab_cap // (5 * row)))
     resident = n_aux * row <= resident_cap
@@ -74,8 +110,36 @@ def admit_fp32_fock(
         if n_ao >= 64 else width * row
     )
     work = staging + 6 * padded + 8 * width + 64 * n_ao**2
-    _admission.admit(additional_bytes=int(held + max(held, work)))
-    return width, resident
+    return width, held if resident else 0, int(held + max(held, work))
+
+
+def admit_fp32_fock(
+    n_aux: int, n_ao: int, *, slab_cap: int, resident_cap: int
+) -> tuple[int, bool]:
+    """Use the same slab width and residency decision for the forecast and the builder."""
+    width, retained, peak = _fp32_fock_storage(
+        n_aux, n_ao, slab_cap=slab_cap, resident_cap=resident_cap
+    )
+    _admission.admit(additional_bytes=peak)
+    return width, bool(retained)
+
+
+def plan_fp32_ks_fock(
+    n_aux: int, n_lr: int, n_ao: int, *, slab_cap: int, resident_cap: int
+) -> tuple[int, tuple[int, bool], tuple[int, bool] | None]:
+    """Share one resident cap across full and long-range factors used in sequence."""
+    width, full, full_peak = _fp32_fock_storage(
+        n_aux, n_ao, slab_cap=slab_cap, resident_cap=resident_cap
+    )
+    if not n_lr:
+        return full_peak, (width, bool(full)), None
+    lr_width, lr, lr_peak = _fp32_fock_storage(
+        n_lr, n_ao, slab_cap=slab_cap, resident_cap=resident_cap - full
+    )
+    # Both retained copies survive every iteration. Only one factor needs
+    # staging, exchange panels and GEMM work at a time.
+    peak = max(full_peak + lr, lr_peak + full)
+    return peak, (width, bool(full)), (lr_width, bool(lr))
 
 
 def admit_mo_blocks(

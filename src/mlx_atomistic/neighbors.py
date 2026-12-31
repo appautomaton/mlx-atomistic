@@ -14,6 +14,8 @@ from typing import Any, Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission, _triclinic_pairs
+from mlx_atomistic._nearest_image import IMAGE_OFFSETS
 from mlx_atomistic._neighbor_interaction32 import (
     _build_interaction32_neighbor_generation,
     _Interaction32NeighborBuildSpec,
@@ -36,6 +38,7 @@ from mlx_atomistic.interaction_engine import (
 from mlx_atomistic.metal_kernels import (
     _TILE_PME_COLUMN_DESCRIPTOR_INDEX_MASK,
     _TILE_PME_COLUMN_DESCRIPTOR_MEMBER_DIVISOR,
+    _compact_dense_pairs_metal,
     _neighbor_cell_atom_blocks_sized,
     _neighbor_cell_pair_candidates,
     _neighbor_cell_tile_candidates,
@@ -1009,6 +1012,12 @@ class NeighborListManager:
         repr=False,
         compare=False,
     )
+    _dense_workspace: _admission.Workspace = field(
+        default_factory=_admission.Workspace, init=False, repr=False, compare=False,
+    )
+    _skew_workspace: _admission.Workspace = field(
+        default_factory=_admission.Workspace, init=False, repr=False, compare=False,
+    )
     _interaction32: _Interaction32NeighborLifecycle = field(
         default_factory=_Interaction32NeighborLifecycle,
         init=False,
@@ -1182,10 +1191,31 @@ class NeighborListManager:
             return _INTERACTION32_TWO_LEVEL_INNER_SKIN
         return None
 
-    def _schedule_growth_bytes(self, atom_count: int, *, advancing: bool) -> int:
-        """Forecast packed storage beyond the live generation in the MLX sample."""
-        if self.backend != "mlx_interaction32":
+    def _dense_pair_bytes(self, atom_count: int, *, advancing: bool) -> int:
+        """Return the Metal dense build peak for the same selection as the builder."""
+
+        if (
+            self.backend not in {"auto", "mlx_dense_pairs"}
+            or atom_count > self.max_mlx_dense_atoms
+            or atom_count < 2
+            or not _uses_metal_device()
+        ):
             return 0
+        _, scratch = _dense_pair_panel_plan(atom_count, self.cell)
+        # The previous list may still be bound when a new one is built.
+        output = estimate_pair_list_bytes(atom_count * (atom_count - 1) // 2)
+        return scratch + (2 if advancing else 1) * output
+
+    def _cover_dense_pairs(self, atom_count: int, *, advancing: bool) -> None:
+        """Keep prepaid scratch specific to this manager and the current run."""
+
+        if size := self._dense_pair_bytes(atom_count, advancing=advancing):
+            self._dense_workspace.cover(size)
+
+    def _schedule_growth_bytes(self, atom_count: int, *, advancing: bool) -> int:
+        """Forecast Metal builder storage beyond the generation in the MLX sample."""
+        if self.backend != "mlx_interaction32":
+            return self._dense_pair_bytes(atom_count, advancing=advancing)
         lifecycle = self._interaction32
         rows = len(self.interaction32_exclusion_pairs) + len(self.interaction32_one_four_pairs)
         volume = None
@@ -1353,9 +1383,10 @@ class NeighborListManager:
         neighbor_list = (
             self._build_interaction32_neighbor_list(reference)
             if self.backend == "mlx_interaction32"
-            else build_neighbor_list(
+            else _build_neighbor_list(
                 reference,
                 self.cell,
+                owner=self,
                 cutoff=self.cutoff,
                 skin=self.skin,
                 sort_pairs=self.sort_pairs,
@@ -1649,8 +1680,9 @@ def build_neighbor_list(
         max_workers: Worker count for the threaded CPU builder. Defaults to
             ``None``.
         backend: Neighbor construction backend. Defaults to ``None``, which
-            resolves to ``"auto"`` on Metal GPU (selecting Metal GPU pair lists
-            for orthorhombic boxes) and ``"periodic_cell_list"`` on CPU.
+            resolves to ``"auto"`` on Metal GPU and ``"periodic_cell_list"`` on
+            CPU. Above the dense limit, ``"auto"`` bins triclinic cells in
+            fractional coordinates on Metal and uses the periodic list on CPU.
         max_mlx_dense_atoms: Largest atom count the dense MLX pair backend
             accepts. Defaults to `DEFAULT_MLX_DENSE_PAIR_LIMIT`.
         block_size: Atom-block width for block-structured backends. Defaults to
@@ -1663,6 +1695,27 @@ def build_neighbor_list(
         The constructed neighbor list.
     """
 
+    return _build_neighbor_list(
+        positions, cell, owner=None, cutoff=cutoff, skin=skin, sort_pairs=sort_pairs,
+        max_workers=max_workers, backend=backend, max_mlx_dense_atoms=max_mlx_dense_atoms,
+        block_size=block_size, generation=generation,
+    )
+
+
+def _build_neighbor_list(
+    positions,
+    cell: Cell,
+    *,
+    owner: NeighborListManager | None,
+    cutoff: float,
+    skin: float,
+    sort_pairs: bool,
+    max_workers: int | None,
+    backend: NeighborBackend | None,
+    max_mlx_dense_atoms: int,
+    block_size: int,
+    generation: int,
+) -> NeighborList:
     resolved_backend = (
         ("auto" if _uses_metal_device() else "periodic_cell_list")
         if backend is None
@@ -1687,7 +1740,7 @@ def build_neighbor_list(
     if backend == "auto":
         if positions_mx.shape[0] <= max_mlx_dense_atoms:
             backend = "mlx_dense_pairs"
-        elif not cell.is_orthorhombic:
+        elif not cell.is_orthorhombic and not _uses_metal_device():
             backend = "periodic_cell_list"
         else:
             backend = DEFAULT_LARGE_SYSTEM_NEIGHBOR_BACKEND
@@ -1695,6 +1748,7 @@ def build_neighbor_list(
         return _build_mlx_spatial_cell_pair_list(
             positions_mx,
             cell,
+            owner=owner,
             cutoff=cutoff,
             skin=skin,
             search_radius=search_radius,
@@ -1717,19 +1771,20 @@ def build_neighbor_list(
         )
         raise ValueError(msg)
 
-    positions_np = np.asarray(positions_mx, dtype=np.float32)
-    if not np.all(np.isfinite(positions_np)):
-        msg = "positions must be finite"
-        raise ValueError(msg)
     if backend == "mlx_dense_pairs":
         return _build_mlx_dense_pair_list(
-            positions_np,
+            positions_mx,
             cell,
+            owner=owner,
             cutoff=cutoff,
             skin=skin,
             search_radius=search_radius,
             max_atoms=max_mlx_dense_atoms,
         )
+    positions_np = np.asarray(positions_mx, dtype=np.float32)
+    if not np.all(np.isfinite(positions_np)):
+        msg = "positions must be finite"
+        raise ValueError(msg)
     if backend == "mlx_cell_pairs":
         return _build_mlx_cell_pair_list_cpu(
             positions_np,
@@ -1792,15 +1847,54 @@ def _require_orthorhombic_cell_for_compact_neighbor_backend(
         return
     msg = (
         f"{backend} neighbor backend currently supports orthorhombic cells only, "
-        "triclinic cell matrices require periodic_cell_list or mlx_dense_pairs"
+        "triclinic cells support periodic_cell_list, mlx_dense_pairs or Metal mlx_cell_pairs"
     )
     raise ValueError(msg)
 
 
+def _dense_pair_panel_plan(n: int, cell: Cell) -> tuple[int, int]:
+    """Bound simultaneous displacement images and forecast scratch without the output."""
+
+    if n * (n - 1) // 2 > np.iinfo(np.int32).max:
+        raise ValueError("dense Metal pair count exceeds the int32 prefix range")
+    images = 1 if cell.is_orthorhombic else len(IMAGE_OFFSETS)
+    rows = min(n, max(1, DEFAULT_MLX_CELL_PAIR_CANDIDATE_CHUNK // (images * n)))
+    # Coordinates, rounded translations, selected images and squared distances.
+    # A skew cell also builds the three-vector image search and its reductions.
+    floats = 32 + (0 if cell.is_orthorhombic else 10 * images)
+    panel = rows * n * floats * _FLOAT_BYTES
+    # The completed masks can coexist with their concatenation. The scan
+    # needs counts and offsets per row, never a prefix for every pair.
+    return rows, panel + 2 * n * n * _BOOL_BYTES + 64 * n + 4096
+
+
+def _dense_pair_mask(
+    positions: mx.array, cell: Cell, search_radius: float, rows: int
+) -> mx.array:
+    """Use the force path's exact minimum image and strict upper triangle."""
+
+    n = int(positions.shape[0])
+    indices = mx.arange(n)
+    masks = []
+    for start in range(0, n, rows):
+        stop = min(start + rows, n)
+        displacement = positions[start:stop, None, :] - positions[None, :, :]
+        displacement = cell.minimum_image(displacement)
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        mask = (indices[start:stop, None] < indices[None, :]) & (r2 < search_radius * search_radius)
+        if rows < n:
+            # Finish this panel before allocating the next image table.
+            mx.eval(mask)
+        masks.append(mask)
+        del displacement, r2
+    return masks[0] if len(masks) == 1 else mx.concatenate(masks, axis=0)
+
+
 def _build_mlx_dense_pair_list(
-    positions_np: np.ndarray,
+    positions_mx: mx.array,
     cell: Cell,
     *,
+    owner: NeighborListManager | None,
     cutoff: float,
     skin: float,
     search_radius: float,
@@ -1809,7 +1903,7 @@ def _build_mlx_dense_pair_list(
     if max_atoms <= 0:
         msg = "max_mlx_dense_atoms must be positive"
         raise ValueError(msg)
-    n_atoms = int(positions_np.shape[0])
+    n_atoms = int(positions_mx.shape[0])
     if n_atoms > max_atoms:
         msg = (
             "mlx_dense_pairs is limited to small-system candidate checks: "
@@ -1824,33 +1918,45 @@ def _build_mlx_dense_pair_list(
         msg = "cell lengths must be finite and positive"
         raise ValueError(msg)
 
-    positions_mx = as_mx_array(positions_np)
-    displacement = positions_mx[:, None, :] - positions_mx[None, :, :]
-    displacement = cell.minimum_image(displacement)
-    r2 = mx.sum(displacement * displacement, axis=-1)
-    indices = mx.arange(n_atoms)
-    pair_mask = (indices[:, None] < indices[None, :]) & (r2 < search_radius * search_radius)
-    mx.eval(pair_mask)
-    pair_array = np.argwhere(np.asarray(pair_mask)).astype(np.int32, copy=False)
-
     candidate_count = n_atoms * max(n_atoms - 1, 0) // 2
+    metal = _uses_metal_device()
+    if not mx.all(mx.isfinite(positions_mx)).item():
+        raise ValueError("positions must be finite")
+    if not candidate_count:
+        pairs = mx.zeros((0, 2), dtype=mx.int32)
+        candidate_bytes = 0
+    elif metal:
+        rows, candidate_bytes = _dense_pair_panel_plan(n_atoms, cell)
+        output = estimate_pair_list_bytes(candidate_count)
+        if owner is None:
+            # Standalone callers can retain arbitrarily many lists in one scope.
+            _admission.admit(additional_bytes=candidate_bytes + output)
+        else:
+            copies = 2 if owner.neighbor_list is not None else 1
+            owner._dense_workspace.check(candidate_bytes + copies * output)
+        mask = _dense_pair_mask(positions_mx, cell, search_radius, rows)
+        pairs = _compact_dense_pairs_metal(mask)
+    else:
+        mask = _dense_pair_mask(positions_mx, cell, search_radius, n_atoms)
+        pairs = mx.array(np.argwhere(np.asarray(mask)).astype(np.int32, copy=False))
+        candidate_bytes = n_atoms * n_atoms * (3 * _FLOAT_BYTES + _BOOL_BYTES)
     stats = PairListStats(
-        pair_count=int(pair_array.shape[0]),
+        pair_count=int(pairs.shape[0]),
         n_cells=(1, 1, 1),
         cell_count=1,
         occupied_cell_count=1 if n_atoms else 0,
         search_radius=search_radius,
-        estimated_pair_bytes=estimate_pair_list_bytes(int(pair_array.shape[0])),
+        estimated_pair_bytes=estimate_pair_list_bytes(int(pairs.shape[0])),
         estimated_cell_list_bytes=0,
         backend="mlx_dense_pairs",
         representation_kind="pairs",
         candidate_count=candidate_count,
-        estimated_candidate_bytes=n_atoms * n_atoms * (3 * _FLOAT_BYTES + _BOOL_BYTES),
-        compaction_backend="cpu_argwhere",
-        fallback_reason="mlx_argwhere_or_nonzero_unavailable",
+        estimated_candidate_bytes=candidate_bytes,
+        compaction_backend="metal_row_prefix_scan" if metal else "cpu_argwhere",
+        fallback_reason=None if metal else "mlx_argwhere_or_nonzero_unavailable",
     )
     return NeighborList(
-        mx.array(pair_array, dtype=mx.int32),
+        pairs,
         cutoff=cutoff,
         skin=skin,
         stats=stats,
@@ -2604,6 +2710,7 @@ def _build_mlx_spatial_cell_pair_list(
     positions_mx: mx.array,
     cell: Cell,
     *,
+    owner: NeighborListManager | None = None,
     cutoff: float,
     skin: float,
     search_radius: float,
@@ -2613,7 +2720,6 @@ def _build_mlx_spatial_cell_pair_list(
 ) -> NeighborList:
     """Build compact pairs from a device-resident, spatially pruned cell grid."""
 
-    _require_orthorhombic_cell_for_compact_neighbor_backend(cell, "mlx_cell_pairs")
     lengths_mx = as_mx_array(cell.lengths, dtype=mx.float32)
     mx.eval(lengths_mx)
     lengths = np.asarray(lengths_mx, dtype=np.float32)
@@ -2634,21 +2740,43 @@ def _build_mlx_spatial_cell_pair_list(
         raise ValueError(msg)
 
     n_atoms = int(positions_mx.shape[0])
-    lengths64 = lengths.astype(np.float64)
-    n_cells_array = _bounded_spatial_grid(
-        lengths64,
-        search_radius=search_radius,
-        subdivision=subdivision,
-        n_atoms=n_atoms,
-    )
+    skew = not cell.is_orthorhombic
+    if skew:
+        # Each standalone list has its own owner, including pressure probes.
+        workspace = owner._skew_workspace if owner is not None else _admission.Workspace()
+        retained = (
+            estimate_pair_list_bytes(owner.neighbor_list.pair_count)
+            if owner is not None and owner.neighbor_list is not None else 0
+        )
+        # Up to 14 canonical tasks per cell. Include host stencil construction,
+        # sort and unique buffers, occupancy, task counts and device indices.
+        grid_bytes = retained + 4096 + 192 * n_atoms
+        workspace.check(grid_bytes)
+        extent = float(mx.max(mx.abs(positions_mx)).item()) if n_atoms else 0.0
+        n_cells_array = _triclinic_pairs._fractional_grid(cell, search_radius, n_atoms, extent)
+        grid_bytes += 1536 * int(np.prod(n_cells_array, dtype=np.int64))
+        workspace.check(grid_bytes)
+        cell_indices = _triclinic_pairs._fractional_bins(
+            positions_mx, cell, mx.array(n_cells_array)
+        )
+        # Unit widths and reach select exactly the touching bins. Cartesian
+        # AABB pruning in an oblique basis would discard valid neighbors.
+        cell_widths = np.ones(3)
+    else:
+        lengths64 = lengths.astype(np.float64)
+        n_cells_array = _bounded_spatial_grid(
+            lengths64,
+            search_radius=search_radius,
+            subdivision=subdivision,
+            n_atoms=n_atoms,
+        )
+        cell_widths = lengths64 / n_cells_array.astype(np.float64)
+        n_cells_mx = mx.array(n_cells_array, dtype=mx.int32)
+        wrapped = positions_mx - mx.floor(positions_mx / lengths_mx) * lengths_mx
+        cell_indices = mx.floor(wrapped / lengths_mx * n_cells_mx).astype(mx.int32)
+        cell_indices = mx.clip(cell_indices, 0, n_cells_mx - 1)
     n_cells = tuple(int(value) for value in n_cells_array)
     cell_count = int(np.prod(n_cells_array.astype(np.int64)))
-    cell_widths = lengths64 / n_cells_array.astype(np.float64)
-
-    n_cells_mx = mx.array(n_cells_array, dtype=mx.int32)
-    wrapped = positions_mx - mx.floor(positions_mx / lengths_mx) * lengths_mx
-    cell_indices = mx.floor(wrapped / lengths_mx * n_cells_mx).astype(mx.int32)
-    cell_indices = mx.clip(cell_indices, 0, n_cells_mx - 1)
     cell_ids = (cell_indices[:, 0] * n_cells[1] + cell_indices[:, 1]) * n_cells[2] + cell_indices[
         :, 2
     ]
@@ -2669,7 +2797,7 @@ def _build_mlx_spatial_cell_pair_list(
         cell_counts,
         n_cells,
         cell_widths,
-        search_radius=search_radius,
+        search_radius=1.0 if skew else search_radius,
     )
     candidate_count = int(np.sum(task_candidate_counts, dtype=np.int64))
     if task_candidate_counts.size and int(np.max(task_candidate_counts)) > candidate_batch:
@@ -2681,6 +2809,13 @@ def _build_mlx_spatial_cell_pair_list(
         )
         raise ValueError(msg)
 
+    if skew:
+        scratch = _triclinic_pairs._skew_scratch_bytes(
+            min(candidate_batch, candidate_count), DEFAULT_MLX_CELL_PAIR_CANDIDATE_CHUNK,
+        )
+        # All candidates could pass. Reserve chunks, concatenation and sort
+        # permutations before emitting the first batch.
+        workspace.check(grid_bytes + scratch + candidate_count * (40 if sort_pairs else 16))
     cell_starts_mx = mx.array(cell_starts, dtype=mx.int32)
     compact_chunks: list[mx.array] = []
     compact_pair_count = 0
@@ -2711,13 +2846,19 @@ def _build_mlx_spatial_cell_pair_list(
             mx.array(task_offsets, dtype=mx.int32),
             candidate_count=batch_candidate_count,
         )
-        close = neighbor_pair_cutoff_mask(
-            positions_mx,
-            candidates_i,
-            candidates_j,
-            lengths_mx,
-            search_radius=search_radius,
-        )
+        if skew:
+            close = _triclinic_pairs._skew_cutoff_mask(
+                positions_mx, cell, candidates_i, candidates_j,
+                search_radius, DEFAULT_MLX_CELL_PAIR_CANDIDATE_CHUNK,
+            )
+        else:
+            close = neighbor_pair_cutoff_mask(
+                positions_mx,
+                candidates_i,
+                candidates_j,
+                lengths_mx,
+                search_radius=search_radius,
+            )
         prefix = mx.cumsum(close.astype(mx.int32))
         mx.eval(prefix)
         accepted_count = int(np.asarray(prefix[-1]))
@@ -2764,8 +2905,12 @@ def _build_mlx_spatial_cell_pair_list(
         backend="mlx_cell_pairs",
         representation_kind="pairs",
         candidate_count=candidate_count,
-        estimated_candidate_bytes=(peak_candidate_count * (3 * _FLOAT_BYTES + _BOOL_BYTES)),
-        compaction_backend="metal_spatial_prefix_scan",
+        estimated_candidate_bytes=(
+            _triclinic_pairs._skew_scratch_bytes(
+                peak_candidate_count, DEFAULT_MLX_CELL_PAIR_CANDIDATE_CHUNK,
+            ) if skew else peak_candidate_count * (3 * _FLOAT_BYTES + _BOOL_BYTES)
+        ),
+        compaction_backend="metal_fractional_prefix_scan" if skew else "metal_spatial_prefix_scan",
         fallback_reason=None,
     )
     return NeighborList(
