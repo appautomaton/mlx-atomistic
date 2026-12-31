@@ -75,6 +75,8 @@ _AGNESI_A, _AGNESI_P, _AGNESI_Q = 1.0805, 4.5791, 0.9183
 # channels, up to 40 elements and every message degree. The plain route also copies the radial
 # functions to every directed edge.
 _LIVE_COPIES = {"kernel": (2, 6), "plain": (8, 16)}
+# Entries that identify an original file, with their types.
+_SOURCE_ENTRIES = {"sha256": str, "byte_size": int, "head": str, "convention": str}
 
 
 @dataclass(frozen=True)
@@ -500,6 +502,9 @@ class MACEModel:
     Attributes:
         config: Settings of the model.
         parameters: Current parameters.
+        source: Origin of the first parameters if they come from an original MACE file, else
+            ``None``. It holds the SHA-256 and size of the file, the selected head and the
+            conventions of the file. Later training does not change it.
     """
 
     def __init__(
@@ -509,6 +514,7 @@ class MACEModel:
         seed: int = 0,
         parameters: Mapping[str, mx.array | np.ndarray] | None = None,
         dtype: mx.Dtype = mx.float32,
+        source: Mapping[str, str | int] | None = None,
     ) -> None:
         """Create a model with random or given parameters.
 
@@ -517,15 +523,22 @@ class MACEModel:
             seed: Seed of the random parameters.
             parameters: Parameters to use instead of random ones.
             dtype: ``mx.float32`` or ``mx.float64``. FP64 needs the CPU device.
+            source: Origin of the parameters, as in the attribute. `load` sets it.
 
         Raises:
-            ValueError: If the type is not supported or the parameters do not fit.
+            ValueError: If the type is not supported, or the parameters or the source do not fit.
         """
 
         if dtype not in (mx.float32, mx.float64):
             raise ValueError("dtype must be mx.float32 or mx.float64")
+        if source is not None and (
+            parameters is None
+            or {name: type(value) for name, value in source.items()} != _SOURCE_ENTRIES
+        ):
+            raise ValueError(f"source needs parameters and the entries {sorted(_SOURCE_ENTRIES)}")
         self.config = config
         self.dtype = dtype
+        self.source = None if source is None else dict(source)
         shapes = parameter_shapes(config)
         count = sum(math.prod(shape) for shape in shapes.values())
         _admission.admit(additional_bytes=(8 + dtype.size) * count)
@@ -572,13 +585,20 @@ class MACEModel:
         return np.array(self.config.reference_energies)
 
     def describe(self) -> dict[str, Any]:
-        """Return the settings that identify the function of this model."""
+        """Return the settings that identify this model, without its parameters.
 
-        return {
+        A model from an original file also names that file and the head. Saved models, training
+        checkpoints and MD state therefore do not accept another file or head.
+        """
+
+        result = {
             "model": "mace",
             "convention": _convention(self.config),
             "settings": self.config.to_dict(),
         }
+        if self.source is not None:
+            result["source"] = dict(self.source)
+        return result
 
     def workspace_bytes(self, atoms: int, pairs: int, *, training: bool) -> int:
         """Estimate the memory that one evaluation with derivatives keeps alive.
@@ -673,25 +693,36 @@ class MACEModel:
             return generation.publish()
 
     @classmethod
-    def load(cls, path: str | Path, *, dtype: mx.Dtype = mx.float32) -> MACEModel:
-        """Load a saved model.
+    def load(
+        cls, path: str | Path, *, head: str | None = None, dtype: mx.Dtype = mx.float32
+    ) -> MACEModel:
+        """Load a saved model or an original file of the MACE authors.
 
-        The model is complete in memory afterwards, and nothing is written. To build a model from
-        arrays without a file, give the settings and ``parameters`` to the constructor.
+        The model is complete in memory afterwards, and nothing is written. An original file is
+        read as data, so nothing in it can run. If it has several heads, the model gets the one
+        that you name. To build a model from arrays without a file, give the settings and
+        ``parameters`` to the constructor.
 
         Args:
-            path: Path of a model that `save` has written.
+            path: Directory that `save` has written, or a file that ``torch.save(model)`` of the
+                MACE authors has written, usually with the suffix ``.model``. A file with the name
+                of a known release must have the size and SHA-256 of that release.
+            head: Name of the head of an original file. A file with several heads needs it. For a
+                saved model it must be the head that the model was made from.
             dtype: Floating-point type of the model. FP64 needs the CPU device.
 
         Returns:
             The model.
 
         Raises:
-            ArtifactIntegrityError: If the files are incomplete or changed.
-            ValueError: If the path holds another kind of model, or a MACE model with a
-                convention version that this code does not know.
+            ArtifactIntegrityError: If a saved model is incomplete or changed.
+            ValueError: If the path holds another kind of model, a convention version or a part of
+                a network that this code does not know, or if the head is missing or unknown.
         """
 
+        path = Path(path)
+        if path.is_file():
+            return _load_original(path, head, dtype)
         stored = load_mlip_safetensors_package(path)
         if stored.config.get("model") != "mace":
             raise ValueError(f"{path} does not hold a MACE model")
@@ -701,12 +732,15 @@ class MACEModel:
                 f"{path} uses the MACE convention {convention!r}, but this version of "
                 f"mlx-atomistic reads only {MACE_CONVENTION!r} and {MACE_MESSAGE_CONVENTION!r}"
             )
-        if set(stored.config) != {"model", "convention", "settings"}:
+        if set(stored.config) - {"source"} != {"model", "convention", "settings"}:
             raise ValueError(f"{path} has unknown or missing entries in its description")
         config = MACEConfig.from_dict(stored.config["settings"])
         if convention != _convention(config):
             raise ValueError(f"{path} has settings that do not belong to {convention!r}")
-        return cls(config, parameters=stored.weights, dtype=dtype)
+        source = stored.config.get("source")
+        if head is not None and head != (source or {}).get("head"):
+            raise ValueError(f"{path} was not made from a head {head!r}")
+        return cls(config, parameters=stored.weights, dtype=dtype, source=source)
 
     def _layers(
         self,
@@ -822,6 +856,22 @@ class MACEModel:
         if layer == self.config.layers - 1:
             output = _mix(_activate(output), parameters[f"readouts.{layer}.1.weight"])
         return output[:, 0]
+
+
+def _load_original(path: Path, head: str | None, dtype: mx.Dtype) -> MACEModel:
+    from mlx_atomistic._mace_source import SOURCE_CONVENTION, read_mace
+    from mlx_atomistic._module_archive import KNOWN_RELEASES, read_module_archive
+
+    size, digest = KNOWN_RELEASES.get(path.name, (None, None))
+    stored = read_module_archive(path, expected_sha256=digest, expected_byte_size=size)
+    result = read_mace(stored.root, head=head)
+    source = {
+        "sha256": stored.sha256,
+        "byte_size": stored.byte_size,
+        "head": result.head,
+        "convention": SOURCE_CONVENTION,
+    }
+    return MACEModel(result.config, parameters=result.parameters, dtype=dtype, source=source)
 
 
 def _convention(config: MACEConfig) -> str:

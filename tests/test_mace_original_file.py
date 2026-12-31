@@ -1,0 +1,324 @@
+"""An original MACE file through the public interface, from its bytes to forces, MD and training.
+
+The files are generated in the layout of ``torch.save(model)`` with random weights. They prove the
+path and the equations. They do not prove that a published file can be read.
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from mlx_atomistic import _module_archive
+from mlx_atomistic.mace import MACEForceTerm, MACEModel
+from mlx_atomistic.mlip_frames import LabeledFrame
+from mlx_atomistic.mlip_graph_train import PotentialTrainingConfig, train_potential
+from mlx_atomistic.simulation import Simulation
+from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
+from tests.helpers.mace_source_form import Settings, evaluate, random_record, with_type
+from tests.helpers.module_archive_writer import module_archive
+
+mx = pytest.importorskip("mlx.core")
+
+# Set before the first run. Relative to the largest value.
+EXACT = {"energy": 1e-11, "derivative": 1e-10}
+# A file in FP32 has rounded tables and constants, which our network replaces by exact ones.
+ROUNDED = {"energy": 1e-6, "derivative": 1e-5}
+
+HEADS = ("omega", "alpha")
+CASES = {
+    "scalar": Settings(hidden="4x0e", l_max=3, correlation=3, heads=HEADS),
+    "vector": Settings(l_max=3, correlation=3, heads=HEADS, agnesi=True, one_product=True),
+    "tensor": Settings(hidden="3x0e+3x1o+3x2e", correlation=3, heads=HEADS, reduced=True),
+}
+NUMBERS = np.array([8, 1, 6, 1, 8])
+POSITIONS = np.array(
+    [[0.1, 0.0, 0.2], [1.1, 0.3, -0.1], [-0.5, 1.2, 0.4], [0.7, -0.9, 1.3], [1.9, 1.5, 1.1]]
+)
+CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
+
+
+def archive(record, **options):
+    return module_archive(record, code=[b"compiled"], **options)
+
+
+@pytest.fixture
+def original(tmp_path):
+    """Write a model into a directory of its own and return the path."""
+
+    def write(name="vector", dtype=np.float64, file="network.model", **options):
+        path = tmp_path / file
+        path.write_bytes(archive(with_type(random_record(CASES[name]), dtype), **options))
+        return path
+
+    return write
+
+
+def largest(value, expected):
+    return np.abs(np.asarray(value) - expected).max() / np.abs(expected).max()
+
+
+def results(model, positions=POSITIONS, cell=CELL):
+    term = MACEForceTerm(model, NUMBERS)
+    _, forces, virial = term.energy_forces_virial(positions, cell)
+    atoms = term.per_atom_energies(positions, cell)
+    return [np.array(value) / EV_TO_KJ_MOL_CODATA for value in (atoms, forces, virial)]
+
+
+def check(model, record, head, limits):
+    """Compare the complete energy of every atom, the network part alone, forces and virial."""
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
+    atoms, forces, virial = results(model)
+    config = model.config
+    species = np.searchsorted(config.elements, NUMBERS)
+    # Reference energies are large and would hide an error of the network.
+    constant = np.array(config.reference_energies)[species] + config.shift
+    assert largest(atoms, expected.atoms) < limits["energy"]
+    assert largest(atoms - constant, expected.atoms - constant) < limits["energy"]
+    assert largest(forces, expected.forces) < limits["derivative"]
+    assert largest(virial, expected.virial) < limits["derivative"]
+    return atoms
+
+
+# Results
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_every_head_of_a_file_gives_the_results_of_the_reference(original, name):
+    path, record = original(name), random_record(CASES[name])
+    energies = [
+        check(MACEModel.load(path, head=head, dtype=mx.float64), record, head, EXACT)
+        for head in HEADS
+    ]
+    # The heads differ in the readout, the references, the scale and the shift.
+    assert largest(energies[0], energies[1]) > 1e-3
+
+
+@pytest.mark.parametrize("options", [{"old": True}, {"byteorder": "big"}, {"dtype": np.float32}])
+def test_other_forms_of_the_file(original, options):
+    path = original(**options)
+    record = with_type(random_record(CASES["vector"]), options.get("dtype", np.float64))
+    limits = ROUNDED if "dtype" in options else EXACT
+    check(MACEModel.load(path, head="alpha", dtype=mx.float64), record, "alpha", limits)
+
+
+def test_the_usual_type_is_fp32(original):
+    path = original()
+    model = MACEModel.load(path, head="alpha")
+    assert {value.dtype for value in model.parameters.values()} == {mx.float32}
+    exact = results(MACEModel.load(path, head="alpha", dtype=mx.float64))
+    for value, expected in zip(results(model), exact, strict=True):
+        assert largest(value, expected) < 1e-5
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", CASES)
+def test_the_kernels_on_metal_agree_with_the_reference(original, name):
+    from mlx_atomistic._sparse_contraction import selected_route
+
+    path = original(name)
+    expected = evaluate(random_record(CASES[name]), NUMBERS, POSITIONS, CELL, "alpha")
+    previous, limit = mx.default_device(), mx.set_cache_limit(256 * 1024**2)
+    try:
+        mx.set_default_device(mx.gpu)
+        assert selected_route(mx.float32) == "kernel"
+        mx.reset_peak_memory()
+        atoms, forces, virial = results(MACEModel.load(path, head="alpha"))
+        assert mx.get_peak_memory() > 0
+    finally:
+        mx.set_default_device(previous)
+        mx.set_cache_limit(limit)
+        mx.clear_cache()
+    assert largest(atoms, expected.atoms) < 1e-5
+    assert largest(forces, expected.forces) < 1e-5
+    assert largest(virial, expected.virial) < 1e-5
+
+
+# The file
+
+
+ISOLATED = """
+import json, os, sys
+import numpy as np
+import mlx_atomistic.mace as mace, mlx.core as mx
+import mlx_atomistic._mace_source, mlx_atomistic._module_archive
+import encodings.cp437  # zipfile loads this codec of Python for the names of members.
+mx.set_default_device(mx.cpu)
+path, numbers, positions, cell = json.loads(sys.argv[1])
+before, events = set(sys.modules), []
+
+def watch(event, arguments):
+    if event == "open" and isinstance(arguments[2], int):
+        if arguments[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            events.append(str(arguments[0]))
+    elif event.startswith(("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn",
+                           "exec", "compile", "pickle.find_class", "os.mkdir", "os.rename")):
+        events.append(f"{event} {arguments}")
+
+sys.addaudithook(watch)
+model = mace.MACEModel.load(path, head="alpha", dtype=mx.float64)
+found = list(events)
+added = sorted(set(sys.modules) - before)
+_, forces, _ = mace.MACEForceTerm(model, np.array(numbers)).energy_forces_virial(
+    np.array(positions), np.array(cell))
+open(os.devnull, "w").close()  # The watcher has to notice this.
+print(json.dumps([np.array(forces).tolist(), found, added, os.devnull in events]))
+"""
+
+
+def test_loading_reads_and_does_nothing_else(tmp_path):
+    """Load from a read-only directory in a new process that reports every other action."""
+    place, home = tmp_path / "read-only", tmp_path / "home"
+    place.mkdir()
+    home.mkdir()
+    path, record = place / "network.model", random_record(CASES["vector"])
+    path.write_bytes(archive(record))
+    path.chmod(0o444)
+    place.chmod(0o555)
+    before = hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
+    try:
+        job = json.dumps([str(path), NUMBERS.tolist(), POSITIONS.tolist(), CELL.tolist()])
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", ISOLATED, job],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home), "TMPDIR": str(home)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    finally:
+        place.chmod(0o755)
+    forces, events, added, works = json.loads(run.stdout.splitlines()[-1])
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, "alpha")
+    assert largest(np.array(forces) / EV_TO_KJ_MOL_CODATA, expected.forces) < EXACT["derivative"]
+    assert events == [] and works
+    assert not {name.partition(".")[0] for name in added} & {"torch", "e3nn", "mace"}
+    assert before == (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+    assert [item.name for item in place.iterdir()] == ["network.model"]
+    assert list(home.rglob("*")) == []
+
+
+def test_a_damaged_file_with_a_published_name_is_refused(original, monkeypatch):
+    path = original(file="mace-mh-1.model")
+    with pytest.raises(ValueError, match="mace-mh-1.model.*byte size"):
+        MACEModel.load(path, head="alpha")
+    size = path.stat().st_size
+    monkeypatch.setattr(_module_archive, "KNOWN_RELEASES", {path.name: (size, "0" * 64)})
+    with pytest.raises(ValueError, match="mace-mh-1.model.*SHA-256"):
+        MACEModel.load(path, head="alpha")
+    # A matching digest proves the origin and relaxes nothing.
+    data = path.read_bytes().replace(b"ScaleShiftBlock", b"ScaleShiftBlork")
+    path.write_bytes(data)
+    known = {path.name: (len(data), hashlib.sha256(data).hexdigest())}
+    monkeypatch.setattr(_module_archive, "KNOWN_RELEASES", known)
+    with pytest.raises(ValueError):
+        MACEModel.load(path, head="alpha")
+
+
+@pytest.mark.parametrize("head", [None, "beta"])
+def test_a_file_with_several_heads_needs_one_of_its_names(original, head):
+    with pytest.raises(ValueError, match="omega, alpha"):
+        MACEModel.load(original(), head=head)
+
+
+def test_an_unsupported_network_is_refused_before_any_calculation(tmp_path):
+    path = tmp_path / "network.model"
+    path.write_bytes(archive(random_record(Settings(repulsion=True))))
+    with pytest.raises(ValueError, match="repulsion"):
+        MACEModel.load(path)
+
+
+# Identity
+
+
+def test_the_description_names_the_file_and_the_head(original, tmp_path):
+    path = original()
+    model = MACEModel.load(path, head="alpha")
+    source = model.describe()["source"]
+    assert source["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert (source["byte_size"], source["head"]) == (path.stat().st_size, "alpha")
+    assert source["convention"].startswith("mace-torch")
+
+    model.save(tmp_path / "package")
+    again = MACEModel.load(tmp_path / "package", head="alpha")
+    assert again.describe() == model.describe()
+    for name, value in model.parameters.items():
+        assert np.array_equal(np.array(again.parameters[name]), np.array(value))
+    with pytest.raises(ValueError, match="omega"):
+        MACEModel.load(tmp_path / "package", head="omega")
+
+
+def test_a_model_from_settings_names_no_file(original, tmp_path):
+    model = MACEModel.load(original(), head="alpha")
+    own = MACEModel(model.config)
+    assert own.source is None and "source" not in own.describe()
+    own.save(tmp_path / "package")
+    with pytest.raises(ValueError, match="alpha"):
+        MACEModel.load(tmp_path / "package", head="alpha")
+    for source in ({"head": "alpha"}, {**model.source, "byte_size": "1"}):
+        with pytest.raises(ValueError, match="source"):
+            MACEModel(model.config, parameters=model.parameters, source=source)
+    with pytest.raises(ValueError, match="source"):
+        MACEModel(model.config, source=model.source)
+
+
+def test_training_continues_only_with_the_same_file_and_head(original, tmp_path):
+    path, checkpoint = original(), tmp_path / "run.safetensors"
+    rng = np.random.default_rng(4)
+    frames = [
+        LabeledFrame(
+            NUMBERS,
+            POSITIONS + rng.normal(0, 0.05, POSITIONS.shape),
+            energy=-9.0,
+            forces=rng.normal(size=POSITIONS.shape),
+            group="run",
+            cell=CELL,
+        )
+        for _ in range(4)
+    ]
+    config = PotentialTrainingConfig(epochs=2, batch_size=2, seed=1)
+    first = MACEModel.load(path, head="alpha")
+    start = {name: np.array(value) for name, value in first.parameters.items()}
+    trained = train_potential(first, frames, config=config, checkpoint=checkpoint).model
+    assert trained.source == MACEModel.load(path, head="alpha").source
+    changed = [
+        n for n, v in trained.parameters.items() if not np.array_equal(np.array(v), start[n])
+    ]
+    assert len(changed) == len(start)
+
+    # The same weights under another name, so that only the description can tell them apart.
+    other = MACEModel.load(path, head="alpha")
+    other.source = {**other.source, "head": "omega"}
+    with pytest.raises(ValueError, match="checkpoint"):
+        train_potential(other, frames, config=config, checkpoint=checkpoint)
+    same = MACEModel.load(path, head="alpha")
+    assert train_potential(same, frames, config=config, checkpoint=checkpoint).finished
+
+
+def test_an_md_state_continues_only_with_the_same_file_and_head(original):
+    path = original()
+
+    def term(head="alpha", **changes):
+        model = MACEModel.load(path, head=head)
+        if changes:
+            model.source = {**model.source, **changes}
+        return MACEForceTerm(model, NUMBERS)
+
+    simulation = Simulation(
+        POSITIONS,
+        np.zeros_like(POSITIONS),
+        masses=np.array([16.0, 1.0, 12.0, 1.0, 16.0]),
+        force_terms=term(),
+        dt=1e-5,
+    )
+    simulation.run(2)
+    stored = simulation.checkpoint()
+    assert Simulation.from_checkpoint(stored, force_terms=term()).step == 2
+    for other in (term("omega"), term(sha256="0" * 64), term(head="alpha", convention="other")):
+        with pytest.raises(ValueError, match="do not match"):
+            Simulation.from_checkpoint(stored, force_terms=other)

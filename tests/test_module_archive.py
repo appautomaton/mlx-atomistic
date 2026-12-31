@@ -35,6 +35,7 @@ from mlx_atomistic._module_archive import (
 )
 from mlx_atomistic._module_record import ModuleRecord, Named, Skipped
 from mlx_atomistic.mlip_weights import MLIP_CHECKPOINTS, load_aceff2_zip_checkpoint
+from tests.helpers import mace_source_form as source_form
 from tests.helpers.module_archive_writer import (
     GRAPH_MODULE,
     IRREPS,
@@ -555,16 +556,15 @@ def test_no_setting_is_required_and_none_is_added(read):
 
 
 def test_the_records_of_the_source_form_survive(read):
-    form = pytest.importorskip("tests.helpers.mace_source_form", reason="part C is not merged")
     nonlinear = "RealAgnosticResidualNonLinearInteractionBlock"
     cases = [
-        form.Settings(),
-        form.Settings(kind="MACE", layers=1, correlation=3, l_max=3, heads=("a", "b")),
-        form.Settings(
+        source_form.Settings(),
+        source_form.Settings(kind="MACE", layers=1, correlation=3, l_max=3, heads=("a", "b")),
+        source_form.Settings(
             hidden="4x0e", agnesi=True, repulsion=True, edge="2x0e+2x1o", edge_first=True
         ),
         *(
-            form.Settings(
+            source_form.Settings(
                 first=nonlinear,
                 later=nonlinear,
                 old_gate=old_gate,
@@ -576,8 +576,8 @@ def test_the_records_of_the_source_form_survive(read):
     ]
     for settings in cases:
         for record in (
-            form.random_record(settings),
-            form.with_type(form.random_record(settings), "f4"),
+            source_form.random_record(settings),
+            source_form.with_type(source_form.random_record(settings), "f4"),
         ):
             for options in ({}, {"old": True}, {"byteorder": "big"}):
                 data = module_archive(record, code=[b"compiled"], **options)
@@ -1391,9 +1391,10 @@ def test_the_expected_size_and_digest_come_first(read, refuse, monkeypatch):
     refuse(data, "SHA-256 mismatch", expected_sha256="0" * 64)
 
 
-def test_known_releases_are_digests():
-    assert "mace-mh-0.model" in KNOWN_RELEASES
-    for digest in KNOWN_RELEASES.values():
+def test_known_releases_have_a_size_and_a_digest():
+    assert {"mace-mh-0.model", "mace-mh-1.model"} <= set(KNOWN_RELEASES)
+    for size, digest in KNOWN_RELEASES.values():
+        assert 0 < size < _module_archive._MAX_FILE_BYTES
         assert len(bytes.fromhex(digest)) == 32 and digest == digest.lower()
 
 

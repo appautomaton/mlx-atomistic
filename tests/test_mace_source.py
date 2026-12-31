@@ -31,7 +31,6 @@ LIMITS = {
     "control": 1e-6,
 }
 
-FEATURES_IN_NETWORK = "message_degree" in {f.name for f in dataclasses.fields(mace.MACEConfig)}
 NONLINEAR = "RealAgnosticResidualNonLinearInteractionBlock"
 RESIDUAL = "RealAgnosticResidualInteractionBlock"
 CASES = {
@@ -60,19 +59,12 @@ POSITIONS = np.array(
 CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
 
 
-@pytest.fixture(autouse=True)
-def documented_products(monkeypatch):
-    """Use the documented products on a branch without features of higher degree."""
-    if not FEATURES_IN_NETWORK:
-        monkeypatch.setattr(mace, "_Products", interface.Products, raising=False)
-
-
 def relative(value, expected):
     return np.abs(value - expected).max() / np.abs(expected).max()
 
 
 def convert(record, head=None):
-    """Return settings and parameters also for features that the network does not support yet."""
+    """Return settings and parameters without the checks of `MACEConfig`."""
     stored, _, _ = _mace_source._read(record, head)
     parameters, _, _ = _mace_source._convert(stored)
     return stored.settings, parameters
@@ -127,7 +119,6 @@ def test_the_documented_couplings_have_the_documented_values():
     assert abs(factors[48] - 1.632993162) < limit
 
 
-@pytest.mark.skipif(not FEATURES_IN_NETWORK, reason="the network has no message_degree yet")
 def test_the_documented_products_are_those_of_the_network():
     density = np.random.default_rng(0).normal(size=(4, 16, 3))
     for highest in range(3):
@@ -168,11 +159,9 @@ def test_the_documented_network_reproduces_the_stored_model(name, head):
     assert relative(virial, expected.virial) < LIMITS["derivative"]
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_the_network_reproduces_the_stored_model(name):
-    if CASES[name].hidden != "4x0e" and not FEATURES_IN_NETWORK:
-        pytest.skip("MACEConfig on this branch has no message_degree yet")
-    record, head = random_record(CASES[name]), CASES[name].heads[-1]
+@pytest.mark.parametrize(("name", "head"), [(n, h) for n, s in CASES.items() for h in s.heads])
+def test_the_network_reproduces_the_stored_model(name, head):
+    record = random_record(CASES[name])
     expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
     result = read_mace(record, head=head)
     assert result.head == head

@@ -39,22 +39,32 @@ from mlx_atomistic.mlip_weights import (
     _zip_members,
 )
 
-# SHA-256 digests of published files, for a caller that wants to prove the origin of a file. They
-# are quoted from ``tests/golden/foundation_artifacts.py`` of mace-torch 0.3.18, commit 79e484ac,
-# and agree with ``provenance`` in ``tests/golden/references/{mpa0_medium,mp_small,mh_0,off_small}
-# _e3nn_cpu_fp64.json``. There are no sizes, and there is no digest for MACE-MH-1. A file without an
-# entry is no error, and a match does not relax any check of the reader.
-KNOWN_RELEASES: Mapping[str, str] = MappingProxyType(
+# Size and SHA-256 of published files by their name. A digest proves the origin of a file and
+# relaxes no check of the reader. A file without an entry is no error. The digest of MACE-MH-1 is
+# the one that the GitHub release ``mace_mh_1`` of ACEsuit/mace-foundations stated on 31 December
+# 2026. The others are quoted from ``tests/golden/foundation_artifacts.py`` of mace-torch at commit
+# 79e484ac, and GitHub states the same one for MACE-MH-0. All sizes are those that GitHub states.
+KNOWN_RELEASES: Mapping[str, tuple[int, str]] = MappingProxyType(
     {
+        "mace-mh-1.model": (
+            59_208_139,
+            "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+        ),
+        "mace-mh-0.model": (
+            39_921_174,
+            "d62ff8f293664e6556cfa49364b28ee72a70cf1e6150f3c111a578397fed609d",
+        ),
         "mace-mpa-0-medium.model": (
-            "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638"
+            79_462_305,
+            "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638",
         ),
         "2023-12-10-mace-128-L0_energy_epoch-249.model": (
-            "2ddb079cee0e131eaaf6912ba581b394551ead283e95c99cfe78c605d10b5736"
+            32_581_838,
+            "2ddb079cee0e131eaaf6912ba581b394551ead283e95c99cfe78c605d10b5736",
         ),
-        "mace-mh-0.model": "d62ff8f293664e6556cfa49364b28ee72a70cf1e6150f3c111a578397fed609d",
         "MACE-OFF23_small.model": (
-            "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f"
+            7_347_350,
+            "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f",
         ),
     }
 )
@@ -253,8 +263,8 @@ def read_module_archive(
 
     Args:
         path: File that ``torch.save(model)`` has written. It is only read.
-        expected_sha256: SHA-256 hex digest that the file must have, such as one of
-            `KNOWN_RELEASES`.
+        expected_sha256: SHA-256 hex digest that the file must have. `KNOWN_RELEASES` has those of
+            some published files.
         expected_byte_size: Exact size that the file must have.
 
     Returns:

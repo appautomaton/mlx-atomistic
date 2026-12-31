@@ -38,6 +38,10 @@ from mlx_atomistic._module_record import ModuleRecord, Named
 # trained in FP32 and sometimes stored in FP64, so the type of a tensor does not tell its error.
 TOLERANCE = 1e-6
 
+# Names the upstream conventions that this module undoes. They give the numbers in a file their
+# meaning. A change of the conversion that gives the same file another energy needs a new version.
+SOURCE_CONVENTION = "mace-torch.e3nn-0.4.4.v1"
+
 _LINEAR = "e3nn.o3._linear.Linear"
 _CONVOLUTION = "e3nn.o3._tensor_product._tensor_product.TensorProduct"
 _ELEMENT_PRODUCT = "e3nn.o3._tensor_product._sub.FullyConnectedTensorProduct"
