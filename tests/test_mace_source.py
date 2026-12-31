@@ -37,15 +37,19 @@ RESIDUAL = "RealAgnosticResidualInteractionBlock"
 CASES = {
     "scalar": Settings(hidden="4x0e", l_max=3, correlation=3),
     "scalar, reduced tables": Settings(
-        kind="MACE", hidden="4x0e", l_max=3, correlation=3, reduced=True, first=RESIDUAL, agnesi=True
+        kind="MACE",
+        hidden="4x0e",
+        l_max=3,
+        correlation=3,
+        reduced=True,
+        first=RESIDUAL,
+        agnesi=True,
     ),
     "scalar, two heads": Settings(hidden="4x0e", heads=("first", "second"), one_product=True),
     "vector": Settings(l_max=3, correlation=3, agnesi=True),
     "vector, two heads": Settings(heads=("first", "second"), one_product=True, reduced=True),
     "vector, one density": Settings(correlation=1, layers=3),
-    "tensor": Settings(
-        hidden="3x0e+3x1o+3x2e", l_max=3, correlation=3, layers=3, first=RESIDUAL
-    ),
+    "tensor": Settings(hidden="3x0e+3x1o+3x2e", l_max=3, correlation=3, layers=3, first=RESIDUAL),
     "tensor, reduced tables": Settings(hidden="3x0e+3x1o+3x2e", correlation=3, reduced=True),
 }
 
@@ -58,8 +62,8 @@ CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
 
 @pytest.fixture(autouse=True)
 def documented_products(monkeypatch):
-    """Use the documented products where the network does not have them yet."""
-    if not hasattr(mace, "_Products"):
+    """Use the documented products on a branch without features of higher degree."""
+    if not FEATURES_IN_NETWORK:
         monkeypatch.setattr(mace, "_Products", interface.Products, raising=False)
 
 
@@ -70,7 +74,7 @@ def relative(value, expected):
 def convert(record, head=None):
     """Return settings and parameters also for features that the network does not support yet."""
     stored, _, _ = _mace_source._read(record, head)
-    parameters, _ = _mace_source._convert(stored)
+    parameters, _, _ = _mace_source._convert(stored)
     return stored.settings, parameters
 
 
@@ -109,7 +113,10 @@ def test_the_documented_couplings_have_the_documented_values():
     products = interface.Products(3, 3, 2)
     rows, start, factors = products(density)[0, :, 0], 0, []
     for degree in products.degrees:
-        values, direction = rows[start : start + 2 * degree + 1], density[0, interface.block(degree), 0]
+        values, direction = (
+            rows[start : start + 2 * degree + 1],
+            density[0, interface.block(degree), 0],
+        )
         start += 2 * degree + 1
         factors.append(values @ direction / (direction @ direction))
         assert np.abs(values - factors[-1] * direction).max() < limit
@@ -120,10 +127,7 @@ def test_the_documented_couplings_have_the_documented_values():
     assert abs(factors[48] - 1.632993162) < limit
 
 
-@pytest.mark.skipif(
-    interface.Products is getattr(mace, "_Products", interface.Products),
-    reason="this branch does not have the products of the network yet",
-)
+@pytest.mark.skipif(not FEATURES_IN_NETWORK, reason="the network has no message_degree yet")
 def test_the_documented_products_are_those_of_the_network():
     density = np.random.default_rng(0).normal(size=(4, 16, 3))
     for highest in range(3):
@@ -183,16 +187,22 @@ def test_the_network_reproduces_the_stored_model(name):
     assert relative(np.array(virial) / EV_TO_KJ_MOL_CODATA, expected.virial) < LIMITS["derivative"]
 
 
-def test_a_single_precision_file_has_the_error_of_its_tables_only():
-    """Separate the rounding of the stored tables from an error of the mapping."""
+def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only():
+    """Separate the rounding of the file from an error of the mapping.
+
+    Exact numbers replace the coupling tables and the constants of the file. With exact values in
+    these places the file and our network agree, although all weights are still rounded.
+    """
     record = random_record(CASES["vector"])
     single = source.with_type(record, np.float32)
-    exact_tables = copy.deepcopy(single)
-    for path, module in exact_tables.walk():
-        tables = source.find(record, path).tensors
-        module.tensors.update({k: v for k, v in tables.items() if k.startswith("U_matrix")})
+    _, _, uses = _mace_source._read(single, None)
+    exact = copy.deepcopy(single)
+    for use in uses:
+        if use.use == "constant" or ".U_matrix_" in use.path:
+            path, _, name = use.path.rpartition(".")
+            source.find(exact, path).tensors[name] = source.find(record, path).tensors[name]
     errors = []
-    for stored in (exact_tables, single):
+    for stored in (exact, single):
         settings, parameters = convert(stored)
         atoms, _, _ = documented_network(settings, parameters)
         expected = evaluate(stored, NUMBERS, POSITIONS, CELL).atoms
@@ -250,7 +260,9 @@ def test_every_tensor_is_listed_once_with_its_type(name):
         for path in ("atomic_energies_fn.atomic_energies", "readouts.1.linear_2.weight"):
             assert "second" in notes[path]
     assert 0 < result.table_error < LIMITS["rounded_table"]
-    assert "float32" in result.precision[0]
+    assert 0 < max(use.deviation for use in result.tensors) < LIMITS["rounded_table"]
+    assert "float32" in result.notes[0]
+    assert ("confirm the signs" in result.notes[-1]) is not CASES[name].reduced
 
 
 # Refusals

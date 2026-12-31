@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -29,7 +30,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic import mace
+from mlx_atomistic import _admission, mace
 from mlx_atomistic._harmonics import coupling, degree_slice, harmonic_tables
 from mlx_atomistic._module_record import ModuleRecord, Named
 
@@ -74,9 +75,9 @@ class TensorUse:
         path: Path in the module tree.
         dtype: Type in the file.
         shape: Shape in the file.
-        use: ``"used"``, ``"constant"`` for a value that was compared with a known one, or
-            ``"unused"``.
-        note: Reason, measured deviation or the part that was left out.
+        use: ``"used"``, or ``"constant"`` for a value that was compared with a known one.
+        note: The part of the tensor that enters the model, if it is not all of it.
+        deviation: Relative deviation of a constant from the exact value that replaces it.
     """
 
     path: str
@@ -84,6 +85,7 @@ class TensorUse:
     shape: tuple[int, ...]
     use: str
     note: str = ""
+    deviation: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -97,7 +99,8 @@ class MACESource:
         tensors: Use of every stored tensor.
         table_error: Largest relative deviation of the stored coupling tables from the space of our
             products. It is the rounding of the tables, because their exact space is ours.
-        precision: Each place where a number changes its precision.
+        notes: Each place where a number changes its precision, and what the file says about the
+            signs of its couplings.
     """
 
     config: mace.MACEConfig
@@ -105,7 +108,7 @@ class MACESource:
     head: str
     tensors: tuple[TensorUse, ...]
     table_error: float
-    precision: tuple[str, ...]
+    notes: tuple[str, ...]
 
 
 class _Module:
@@ -207,7 +210,7 @@ class _Module:
             self.fail(
                 f"{name} differs from the constant of our network by {error:.1e} of its value"
             )
-        self.uses[-1] = replace(self.uses[-1], note=f"relative deviation {error:.1e}")
+        self.uses[-1] = replace(self.uses[-1], deviation=float(error))
 
     def leftovers(self) -> list[str]:
         """Return everything that has not been read."""
@@ -305,9 +308,7 @@ def _cut(weight: np.ndarray, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarr
     return [p.reshape(s) for p, s in zip(np.split(weight, stops[:-1]), shapes, strict=True)]
 
 
-def _element_product(
-    module: _Module, before: str, elements: int, after: str
-) -> list[np.ndarray]:
+def _element_product(module: _Module, before: str, elements: int, after: str) -> list[np.ndarray]:
     """Read the maps that depend on the element, each input by element by output."""
 
     module.irreps("irreps_in1", before)
@@ -439,7 +440,7 @@ def _read_interaction(
     block.irreps("target_irreps", target)
     block.irreps("irreps_out", target)
     block.irreps("hidden_irreps", after)
-    edge = block.attribute("edge_irreps", before)
+    edge = block.attribute("edge_irreps", None) or before
     if _parse(edge) != _parse(before):
         block.fail(f"edge channels {edge} that differ from the features {before} are not supported")
     for name in ("cueq_config", "oeq_config"):
@@ -606,11 +607,11 @@ def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[Ten
     }.items():
         if model.has(name):
             model.fail(problem)
-    model.expect("apply_cutoff", True, optional=True)
     for name in ("use_so3", "use_last_readout_only", "keep_last_layer_irreps", "pair_repulsion"):
         model.expect(name, False, optional=True)
     # These repeat what the blocks and tables say, or they matter for LAMMPS only.
     for name in (
+        "apply_cutoff",
         "use_reduced_cg",
         "use_agnostic_product",
         "use_edge_irreps_first",
@@ -776,12 +777,12 @@ def _contract(table: np.ndarray, densities: int, density: np.ndarray) -> np.ndar
 
 def _project(
     tables: list[np.ndarray], degree: int, l_max: int, change: np.ndarray, path: str
-) -> tuple[list[np.ndarray], float]:
+) -> tuple[list[np.ndarray], float, bool]:
     """Express the stored products of one output degree in ours.
 
     Returns:
-        One matrix for each number of densities with ``stored = M @ ours``, and the largest relative
-        error of these equations.
+        One matrix for each number of densities with ``stored = M @ ours``, the largest relative
+        error of these equations, and whether the table shows the signs of the coupling symbols.
     """
 
     correlation = len(tables)
@@ -803,7 +804,9 @@ def _project(
             raise ValueError(f"{name} is neither symmetric nor made of ordered couplings")
         theirs = _contract(table, densities, samples @ change.T)
         theirs = np.einsum("lm,slk->smk", change[block, block], theirs)
-        basis = ours[:, orders == densities].transpose(0, 2, 1).reshape(-1, sum(orders == densities))
+        basis = (
+            ours[:, orders == densities].transpose(0, 2, 1).reshape(-1, sum(orders == densities))
+        )
         target = theirs.reshape(-1, table.shape[-1])
         fit, _, rank, _ = np.linalg.lstsq(basis, target)
         error = np.abs(basis @ fit - target).max() / max(np.abs(target).max(), 1e-300)
@@ -814,7 +817,7 @@ def _project(
             )
         maps.append(fit.T)
         largest = max(largest, float(error))
-    return maps, largest
+    return maps, largest, ordered
 
 
 def _squeeze(matrices: list[np.ndarray]) -> np.ndarray:
@@ -823,14 +826,14 @@ def _squeeze(matrices: list[np.ndarray]) -> np.ndarray:
     return matrices[0] if len(matrices) == 1 else np.stack(matrices)
 
 
-def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float]:
-    """Return our parameters and the largest error of the stored coupling tables."""
+def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float, bool]:
+    """Return our parameters, the largest error of the tables and whether they show all signs."""
 
     settings = stored.settings
     l_max, layers = settings["l_max"], settings["layers"]
     elements, channels = len(settings["elements"]), settings["channels"]
     change = basis_change(l_max)
-    result, largest = {"embedding.weight": stored.embedding}, 0.0
+    result, largest, shown = {"embedding.weight": stored.embedding}, 0.0, True
     for t, layer in enumerate(stored.layers):
         name = f"layers.{t}."
         result[name + "up.weight"] = _squeeze([weight.T for weight in layer.up])
@@ -849,8 +852,8 @@ def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float]:
         products = []
         for degree, (tables, weights) in enumerate(zip(layer.tables, layer.weights, strict=True)):
             path = f"products.{t}.symmetric_contractions.contractions.{degree}"
-            maps, error = _project(tables, degree, l_max, change, path)
-            largest = max(largest, error)
+            maps, error, signs = _project(tables, degree, l_max, change, path)
+            largest, shown = max(largest, error), shown and signs
             products += [
                 np.einsum("qk,zqc->zkc", matrix, weight)
                 for matrix, weight in zip(maps, weights, strict=True)
@@ -864,22 +867,26 @@ def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float]:
         result[f"readouts.{t}.0.weight"] = weight.T
     last = stored.factor / mace._SILU_SCALE * stored.readouts[-1].T
     result[f"readouts.{layers - 1}.1.weight"] = last
-    return result, largest
+    return result, largest, shown
 
 
-def _precision(uses: Sequence[TensorUse], error: float) -> tuple[str, ...]:
-    """Say where numbers change their precision."""
+def _notes(uses: Sequence[TensorUse], error: float, signs: bool) -> tuple[str, ...]:
+    """Say where numbers change their precision, and where the signs of the couplings come from."""
 
-    counts: dict[str, int] = {}
-    for use in uses:
-        counts[use.dtype] = counts.get(use.dtype, 0) + 1
-    tables = sorted({use.dtype for use in uses if ".U_matrix_" in use.path})
+    counts = Counter(use.dtype for use in uses)
     listed = ", ".join(f"{count} tensors in {dtype}" for dtype, count in sorted(counts.items()))
+    tables = " and ".join(sorted({use.dtype for use in uses if ".U_matrix_" in use.path}))
+    constant = max(use.deviation for use in uses)
     return (
         f"The file has {listed}. All floating-point tensors are widened to float64 without a loss.",
-        f"The coupling tables are {' and '.join(tables)}. Exact couplings replace them, and the "
-        f"tables deviate from the exact space by {error:.1e} of their size.",
+        f"Exact constants replace stored ones that deviate by up to {constant:.1e} of their value.",
+        f"Exact couplings replace the tables in {tables}, which deviate by up to {error:.1e} of "
+        "their size.",
         "The parameters are calculated in float64. MACEModel rounds them to its own type.",
+        "The tables of the file confirm the signs of the couplings between features and harmonics."
+        if signs
+        else "The tables of the file do not show the signs of the couplings between features and "
+        "harmonics. They follow e3nn 0.4.4.",
     )
 
 
@@ -902,9 +909,12 @@ def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
             if the tree has a part that this version does not know.
     """
 
+    # One copy of each number in FP64 and one in our layout.
+    count = sum(array.size for array in root.all_tensors().values())
+    _admission.admit(additional_bytes=16 * count)
     stored, name, uses = _read(root, head)
     settings: Mapping[str, Any] = stored.settings
     # The checks of the settings come before the calculation.
     config = mace.MACEConfig(**settings)
-    parameters, error = _convert(stored)
-    return MACESource(config, parameters, name, uses, error, _precision(uses, error))
+    parameters, error, signs = _convert(stored)
+    return MACESource(config, parameters, name, uses, error, _notes(uses, error, signs))

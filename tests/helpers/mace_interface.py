@@ -22,8 +22,36 @@ PAIRS = {
 }
 TRIPLES = {
     0: ["0000", "1100", "2200", "3300", "1211", "2311", "2222", "3322"],
-    1: "0110 1210 2310 1101 1123 2201 2221 3301 3321 2312 2223 3323".split(),
-    2: "0220 1120 1320 2220 3320 1102 1122 2311 1213 1322 2202 3302 2313 3322".split(),
+    1: [
+        "0110",
+        "1210",
+        "2310",
+        "1101",
+        "1123",
+        "2201",
+        "2221",
+        "3301",
+        "3321",
+        "2312",
+        "2223",
+        "3323",
+    ],
+    2: [
+        "0220",
+        "1120",
+        "1320",
+        "2220",
+        "3320",
+        "1102",
+        "1122",
+        "2311",
+        "1213",
+        "1322",
+        "2202",
+        "3302",
+        "2313",
+        "3322",
+    ],
 }
 
 
@@ -150,7 +178,9 @@ def atom_energies(settings, parameters, numbers, positions, edges, cell):
         radii = np.array(s["agnesi_radii"])[species]
         ratio = distance / (0.5 * (radii[atoms] + radii[neighbors]))
         distance = 1 / (1 + 1.0805 * ratio**0.9183 / (1 + ratio ** (0.9183 - 4.5791)))
-    waves = np.sin(np.outer(distance, np.arange(1, s["bessel_functions"] + 1) * np.pi / s["cutoff"]))
+    waves = np.sin(
+        np.outer(distance, np.arange(1, s["bessel_functions"] + 1) * np.pi / s["cutoff"])
+    )
     basis = math.sqrt(2 / s["cutoff"]) * waves / distance[:, None] * envelope[:, None]
 
     features = parameters["embedding.weight"][species][:, None] / math.sqrt(elements)
