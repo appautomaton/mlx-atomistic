@@ -656,12 +656,14 @@ and dense PME image groups. An estimate above `memory_budget_bytes`
 `NeighborListManager` for larger systems. The dense Ewald reference sum
 and differentiation through a retained graph require separate memory.
 
-`GBSAForcePotential` uses every pair for implicit solvent, even when other
-terms use a neighbor list. Its constructor reserves space for the pair
-indices and their temporary copies before allocating them. The retained
-index table costs `4 * N * (N - 1)` bytes for `N` atoms. Energy and force
-evaluation also need quadratic workspace. The force evaluator stays eager
-so it can reject nonfinite positions before differentiating the energy.
+[`GBSAForcePotential`](./gbsa.md) uses every pair for implicit solvent,
+even when other terms use a neighbor list. It retains three parameter
+vectors and admits per-atom accumulators and a bounded pair tile before
+evaluation. The default tile spans at most 256 atoms on each side.
+At fixed tile size, energy and force workspace grows linearly with atom
+count. The work remains quadratic. Evaluation stays eager to check finite
+positions and release each tile. Both scalar energies support first
+derivatives with respect to positions and the periodic cell.
 
 For a `Simulation` without a neighbor list, the initial forecast includes
 dense or tiled nonbonded scratch as well as any explicit all-pairs terms.
