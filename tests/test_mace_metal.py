@@ -26,6 +26,7 @@ from tests.helpers.mace_cases import (
     metal_configs,
     molecule,
     on_cpu,
+    pair_inputs,
     small_config,
     supercell,
 )
@@ -78,6 +79,43 @@ def test_gate_4_executed_route(monkeypatch, changes):
     for found, expected, other in zip(run(), first, plain, strict=True):
         np.testing.assert_array_equal(found, expected)
         assert np.abs(other - expected).max() <= limits.G4_FORCE * np.abs(expected).max()
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("name", ["full", "full, vectors", "full, tensors"])
+def test_workspace_estimate_covers_the_peak(name, route):
+    """The estimate asks for the memory before the evaluation, so it must not be too small."""
+    model = MACEModel(CONFIGS[name], seed=1)
+    species, pairs, vectors = pair_inputs(model, *supercell())
+    mx.eval(species, pairs.arrays(), vectors, model.parameters)
+
+    def derivatives(parameters):
+        (energies,), (gradient,) = mx.vjp(
+            lambda v: model.atomic_energies(parameters, species, pairs, v),
+            [vectors],
+            [mx.ones(species.shape)],
+        )
+        return energies, pairs.forces(gradient)
+
+    def loss(parameters):
+        energies, forces = derivatives(parameters)
+        return mx.mean(energies) ** 2 + mx.mean(forces**2)
+
+    with contraction_route(route):
+        for training, function in ((False, derivatives), (True, mx.grad(loss))):
+            estimate = model.workspace_bytes(
+                len(species), int(mx.sum(pairs.first >= 0)), training=training
+            )
+            mx.clear_cache()
+            before = mx.get_active_memory()
+            mx.reset_peak_memory()
+            result = function(model.parameters)
+            mx.eval(result)
+            peak = mx.get_peak_memory() - before
+            del result
+            print(f"\n  {route}, training {training}: {peak / 1e6:.0f} MB", end="")
+            print(f" of {estimate / 1e6:.0f} MB", end="")
+            assert peak <= estimate
 
 
 def test_fp32_products_of_strided_batches():

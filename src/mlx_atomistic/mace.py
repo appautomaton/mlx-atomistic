@@ -71,9 +71,9 @@ _SILU_SCALE = 1.6765324703310907
 # Constants of the Agnesi transform in the published MACE models, https://doi.org/10.1063/5.0158783
 _AGNESI_A, _AGNESI_P, _AGNESI_Q = 1.0805, 4.5791, 0.9183
 # Number of times that the arrays of one forward pass are alive at the peak, without and with the
-# gradient of a loss on forces. These bounds cover measured peaks for 125 to 1000 atoms, 32 to 256
-# channels and up to 40 elements. The plain route also copies the radial functions to every
-# directed edge.
+# gradient of a loss on forces. These bounds cover measured peaks for 64 to 1000 atoms, 16 to 256
+# channels, up to 40 elements and every message degree. The plain route also copies the radial
+# functions to every directed edge.
 _LIVE_COPIES = {"kernel": (2, 6), "plain": (8, 16)}
 
 
@@ -347,6 +347,7 @@ class _Products:
             pair_row, triple_row = pair_end, triple_end
         self.degrees, self.orders = np.array(kinds).T
         self.count = len(kinds)
+        self.row_count = int(np.sum(2 * self.degrees + 1))
 
     def __call__(self, density: mx.array) -> mx.array:
         """Evaluate all products.
@@ -592,16 +593,25 @@ class MACEModel:
         """
 
         config = self.config
-        size, degrees = (config.l_max + 1) ** 2, config.l_max + 1
+        route = selected_route(self.dtype)
+        size, elements = (config.l_max + 1) ** 2, len(config.elements)
         radial = 3 * sum(config.radial_widths) + 4 * (config.bessel_functions + size)
-        for_pair = radial + 2 * degrees * config.channels
-        # A matrix for each element is applied to all atoms before the selection.
-        elements = 2 * len(config.elements)
-        for_atom = config.channels * (6 * size + 4 * self._products[0].count + 8 + elements)
-        numbers = config.layers * (atoms * for_atom + pairs * for_pair)
+        numbers = 0
+        for layer in range(config.layers):
+            given, wanted = _layer_degrees(config, layer)
+            neighbors, products = self._neighbors[given], self._products[wanted]
+            paths, _, _, rows = neighbors.sizes
+            # The plain route stores the product of each radial function with each component of the
+            # features that it applies to.
+            stored = paths if route == "kernel" else neighbors.group_count
+            for_pair = radial + 2 * stored * config.channels
+            for_atom = 4 * rows + 2 * size + 4 * products.row_count + 8 * (wanted + 1) ** 2
+            # A matrix for each element is applied to all atoms before the selection.
+            for_atom += 2 * elements * (min(given, wanted) + 1) ** 2
+            numbers += atoms * for_atom * config.channels + pairs * for_pair
         if not config.first_residual:
-            numbers += atoms * config.channels * elements * size
-        return self.dtype.size * _LIVE_COPIES[selected_route(self.dtype)][training] * numbers
+            numbers += atoms * config.channels * 2 * elements * size
+        return self.dtype.size * _LIVE_COPIES[route][training] * numbers
 
     def atomic_energies(
         self,

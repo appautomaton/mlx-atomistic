@@ -271,6 +271,12 @@ class PairContraction:
             return self._partial(_DENSITY)(radial, features, harmonics, *index, pairs.degree)
         return self._plain(radial, features, harmonics, pairs)
 
+    @property
+    def group_count(self) -> int:
+        """Number of products of a radial function and a feature component in the table."""
+
+        return len(self._groups)
+
     def _prepare_plain(self) -> None:
         """Group the entries by radial function and feature, so that each group is one product."""
 
@@ -293,10 +299,13 @@ class PairContraction:
         used = mx.abs(pairs.signs)
         parity = mx.stack([pairs.signs if odd else used for odd in self.odd], axis=-1)
         seen = (harmonics[pairs.slots] * parity.astype(harmonics.dtype)).swapaxes(1, 2)
-        gathered_radial, gathered_features = radial[pairs.slots], features[pairs.neighbors]
+        # The gradient of a split joins the parts. That of a slice is an array of full size, which
+        # would add up over many groups.
+        gathered_radial = mx.split(radial[pairs.slots], self.sizes[_RADIAL], axis=2)
+        gathered_features = mx.split(features[pairs.neighbors], self.sizes[_FEATURES], axis=2)
         parts = []
         for p, i, block in self._groups:
-            weighted = gathered_radial[:, :, p] * gathered_features[:, :, i]
+            weighted = gathered_radial[p][:, :, 0] * gathered_features[i][:, :, 0]
             low, high = block[0], block[-1] + 1
             rows = (
                 seen[:, low:high]
