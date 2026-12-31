@@ -82,6 +82,10 @@ def split(values, terms):
     return parts
 
 
+def empty(count, terms, dtype):
+    return [np.zeros((count, copies, 2 * degree + 1), dtype) for copies, degree, _ in terms]
+
+
 def join(parts):
     return np.concatenate([part.reshape(*part.shape[:-2], -1) for part in parts], axis=-1)
 
@@ -864,23 +868,15 @@ def with_type(record, dtype):
     )
 
 
-# Parameters of the network, which excludes buffers
-
-
 def parameter_count(record):
-    """Count the weights that upstream trains."""
-    total = 0
-    for _, module in record.walk():
-        kind = module.kind.rpartition(".")[2]
-        if kind in ("Linear", "FullyConnectedTensorProduct", "_Layer", "LayerNorm"):
-            total += sum(module.tensors[name].size for name in ("weight", "bias") if name in module.tensors)
-        elif kind == "Contraction":
-            total += module.tensors["weights_max"].size
-        elif kind == "ParameterList":
-            total += sum(array.size for array in module.tensors.values())
-        else:
-            total += sum(module.tensors[name].size for name in ("alpha", "beta") if name in module.tensors)
-    return total
+    """Count the weights that upstream trains, without its constant buffers."""
+    names = ("weight", "bias", "weights_max", "alpha", "beta")
+    return sum(
+        array.size
+        for _, module in record.walk()
+        for name, array in module.tensors.items()
+        if name in names or _kind(module) == "ParameterList"
+    )
 
 
 # Evaluation
@@ -908,7 +904,7 @@ def _tensor(record, name):
 def _apply_linear(record, values):
     before, after = parse(record.attributes["irreps_in"]), parse(record.attributes["irreps_out"])
     parts, weights, start = split(values, before), _tensor(record, "weight"), 0
-    results = [np.zeros((len(values), width, 2 * l + 1), values.dtype) for width, l, _ in after]
+    results = empty(len(values), after, values.dtype)
     inputs = [sum(copies for copies, *kind in before if kind == list(term[1:])) for term in after]
     for (part, (copies, *kind)), (o, (width, *to)) in itertools.product(
         zip(parts, before, strict=True), enumerate(after)
@@ -946,7 +942,7 @@ def _apply_convolution(record, features, attributes, weights):
 def _apply_element_product(record, features, attributes):
     before, after = parse(record.attributes["irreps_in1"]), parse(record.attributes["irreps_out"])
     elements, weights, start = attributes.shape[1], _tensor(record, "weight"), 0
-    results = [np.zeros((len(features), width, 2 * l + 1), features.dtype) for width, l, _ in after]
+    results = empty(len(features), after, features.dtype)
     for (part, (copies, *kind)), (o, (width, *to)) in itertools.product(
         zip(split(features, before), before, strict=True), enumerate(after)
     ):
@@ -1168,9 +1164,8 @@ def _edges(positions, cell, cutoff):
         spread = np.ptp(positions @ np.linalg.inv(cell), axis=0)
         reach = np.ceil(cutoff / heights + spread).astype(int)
     images = np.array(list(itertools.product(*(range(-n, n + 1) for n in reach))))
-    sender, receiver, image = (
-        grid.ravel() for grid in np.indices((count, count, len(images)))
-    )
+    grids = np.indices((count, count, len(images)))
+    sender, receiver, image = (grid.ravel() for grid in grids)
     shifts = images[image].astype(float)
     vectors = edge_vectors(positions, cell, sender, receiver, shifts)
     distance = np.linalg.norm(vectors, axis=1)

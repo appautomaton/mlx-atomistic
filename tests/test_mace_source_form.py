@@ -285,7 +285,9 @@ def test_harmonics_are_those_in_the_source_text_of_e3nn():
 
 
 TRIPLES = [
-    (a, b, c) for a, b in itertools.product(range(4), repeat=2) for c in range(abs(a - b), a + b + 1)
+    (a, b, c)
+    for a, b in itertools.product(range(4), repeat=2)
+    for c in range(abs(a - b), a + b + 1)
 ]
 
 
@@ -383,8 +385,12 @@ def test_heads_differ_in_everything_and_a_choice_is_needed(records):
 # Negative controls
 
 
-def energy(record, head=None):
-    return source.energies(record, NUMBERS, POSITIONS, CELL, head).sum()
+def network_energy(record, head=None):
+    """Return the energy before scale, shift and reference, which would hide a small change."""
+    head = source.head_index(record, head)
+    edges = source._edges(POSITIONS, CELL, float(record.tensors["r_max"]))
+    parts = source._atom_energies(record, NUMBERS, POSITIONS + 0j, CELL, edges, head)
+    return parts["network"].sum().real
 
 
 def changed(record, path, name, function):
@@ -406,11 +412,11 @@ def test_the_direction_of_all_edges_is_free_but_must_be_the_same_everywhere(reco
     One layer with another direction than the others does change the energy.
     """
     record, right = records["vector"], source._interact
-    expected = energy(record)
+    expected = network_energy(record)
     vectors = source.edge_vectors
     with monkeypatch.context() as patch:
         patch.setattr(source, "edge_vectors", lambda *a: -vectors(*a))
-        assert abs(energy(record) - expected) < LIMITS["energy_symmetry"] * abs(expected)
+        assert abs(network_energy(record) - expected) < LIMITS["energy_symmetry"] * abs(expected)
 
     def interact(block, attributes, features, angular, *rest):
         if features.shape[1] > 4:
@@ -419,17 +425,17 @@ def test_the_direction_of_all_edges_is_free_but_must_be_the_same_everywhere(reco
         return right(block, attributes, features, angular, *rest)
 
     monkeypatch.setattr(source, "_interact", interact)
-    assert_changes(energy(record), expected)
+    assert_changes(network_energy(record), expected)
 
 
 @pytest.mark.parametrize("triple", [(1, 1, 2), (1, 2, 1), (1, 3, 2), (1, 1, 0)])
 def test_a_wrong_sign_of_a_coupling_symbol_changes_the_energy(records, monkeypatch, triple):
     record = records["vector"]
-    expected, right = energy(record), source.wigner_3j
+    expected, right = network_energy(record), source.wigner_3j
     monkeypatch.setattr(
         source, "wigner_3j", lambda *degrees: right(*degrees) * (-1 if degrees == triple else 1)
     )
-    assert_changes(energy(record), expected)
+    assert_changes(network_energy(record), expected)
 
 
 @pytest.mark.parametrize(
@@ -451,7 +457,7 @@ def test_another_order_of_the_weights_changes_the_energy(records, path):
 
     record = records["vector"]
     name = "0" if path.endswith("weights") else "weight"
-    assert_changes(energy(changed(record, path, name, swap)), energy(record))
+    assert_changes(network_energy(changed(record, path, name, swap)), network_energy(record))
 
 
 def test_the_exact_activation_constant_changes_the_energy(records):
@@ -460,20 +466,20 @@ def test_the_exact_activation_constant_changes_the_energy(records):
     second = np.sum(silu**2 * np.exp(-(points**2) / 2)) * (points[1] - points[0])
     exact = (second / math.sqrt(2 * math.pi)) ** -0.5
     record = records["vector"]
-    path = "interactions.0.conv_tp_weights.layer0.act"
-    assert_changes(energy(changed(record, path, "cst", lambda _: exact)), energy(record))
+    other = changed(record, "interactions.0.conv_tp_weights.layer0.act", "cst", lambda _: exact)
+    assert_changes(network_energy(other), network_energy(record))
 
 
 @pytest.mark.parametrize("name", ["nonlinear", "nonlinear early cutoff"])
 def test_a_missing_mask_of_the_heads_changes_the_energy(records, name):
     record, head = records[name], last_head(name)
     missing = changed(record, "readouts.1", "num_heads", lambda _: 1)
-    assert_changes(energy(missing, head), energy(record, head))
+    assert_changes(network_energy(missing, head), network_energy(record, head))
 
 
 def test_other_wrong_readings_change_the_energy(records):
     record = records["nonlinear"]
-    expected = energy(record, "second")
+    expected = network_energy(record, "second")
     gate = "interactions.0.equivariant_nonlin"
     wrong = [
         (gate, "_act_gate", lambda _: Named("torch.nn.functional.silu")),
@@ -484,7 +490,14 @@ def test_other_wrong_readings_change_the_energy(records):
         ("interactions.1.linear_res", "weight", lambda weight: 0 * weight),
     ]
     for path, name, function in wrong:
-        assert_changes(energy(changed(record, path, name, function), "second"), expected)
+        assert_changes(network_energy(changed(record, path, name, function), "second"), expected)
+
+
+def symmetrized(table, order):
+    """Average a table over all orders of its densities, with the output degree in front."""
+    table = table if table.ndim == order + 2 else table[None]
+    axes = itertools.permutations(range(1, order + 1))
+    return sum(table.transpose(0, *axis, order + 1) for axis in axes) / math.factorial(order)
 
 
 def test_ordered_and_reduced_tables_give_the_same_model():
@@ -492,35 +505,21 @@ def test_ordered_and_reduced_tables_give_the_same_model():
     ordered = random_record(Settings(l_max=3, correlation=3))
     reduced = random_record(Settings(l_max=3, correlation=3, reduced=True))
     for path, module in ordered.walk():
-        if not module.kind.endswith("Contraction") or "correlation" not in module.attributes:
+        kind, other = module.kind.rpartition(".")[2], source.find(reduced, path)
+        if kind == "ParameterList":
             continue
-        other = source.find(reduced, path)
-        degree = int(path.rpartition(".")[2])
+        if kind != "Contraction":
+            other.tensors.update(module.tensors)
+            continue
         for order in (1, 2, 3):
-            table = other.tensors[f"U_matrix_{order}"]
-            before = module.tensors[f"U_matrix_{order}"]
-            axes = [axis + (degree > 0) for axis in range(order)]
-            rest = [axis for axis in range(before.ndim) if axis not in axes]
-            symmetric = sum(
-                np.moveaxis(before, axes, new) for new in itertools.permutations(axes)
-            ) / math.factorial(order)
-            assert rest
-            flat, target = (t.reshape(-1, t.shape[-1]) for t in (table, symmetric))
+            name = f"U_matrix_{order}"
+            before, after = (symmetrized(m.tensors[name], order) for m in (module, other))
+            flat, target = (table.reshape(-1, table.shape[-1]) for table in (after, before))
             move = np.linalg.lstsq(flat, target)[0]
             assert np.abs(flat @ move - target).max() < LIMITS["table"]
-            if order == 3:
-                module_weight = module.tensors["weights_max"]
-                other.tensors["weights_max"] = np.einsum("rk,ekc->erc", move, module_weight)
-            else:
-                slot = str(2 - order)
-                module_weight = module.children["weights"].tensors[slot]
-                moved = np.einsum("rk,ekc->erc", move, module_weight)
-                other.children["weights"].tensors[slot] = moved
-    for path, module in ordered.walk():
-        if not path.startswith("products") or path.endswith("linear"):
-            source.find(reduced, path).tensors.update(
-                {name: array for name, array in module.tensors.items() if "products" not in path}
-            )
-        else:
-            source.find(reduced, path).tensors.update(module.tensors)
-    assert abs(energy(reduced) - energy(ordered)) < LIMITS["energy_symmetry"] * abs(energy(ordered))
+            holders = [m if order == 3 else m.children["weights"] for m in (module, other)]
+            name = "weights_max" if order == 3 else str(2 - order)
+            weight = np.einsum("rk,ekc->erc", move, holders[0].tensors[name])
+            holders[1].tensors[name] = weight
+    expected = network_energy(ordered)
+    assert abs(network_energy(reduced) - expected) < LIMITS["energy_symmetry"] * abs(expected)
