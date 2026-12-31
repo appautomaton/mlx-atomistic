@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from math import comb
+from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
 from mlx_atomistic import _admission
 
-from ._active_space_operators import _check_size, _DeterminantSpace, _readonly
+from ._active_space_operators import _DeterminantSpace, _readonly, _sector_size
+from ._active_space_selected import _admit_selected, _initial_keys, _mask_count, _SelectedSpace
 from ._dispatch import resident_factor_bytes
 from ._validation import validate_scf_integrals_pair
 from .excited import _require_nonneg_int
@@ -87,7 +88,6 @@ class ActiveSpaceHamiltonian:
     constant_energy: float = 0.0
     active_orbitals: tuple[int, ...] | None = None
     frozen_orbitals: tuple[int, ...] = ()
-    _space: _DeterminantSpace = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.one_body, np.ndarray) or self.one_body.ndim != 2:
@@ -95,19 +95,15 @@ class ActiveSpaceHamiltonian:
         n = len(self.one_body)
         na = _require_nonneg_int(self.n_alpha, "n_alpha")
         nb = _require_nonneg_int(self.n_beta, "n_beta")
-        size = _check_size(n, na, nb)
+        _sector_size(n, na, nb)
         constant = _scalar(self.constant_energy, "constant_energy")
         active = tuple(range(n)) if self.active_orbitals is None else self.active_orbitals
         if _label_count(active, "active_orbitals") != n:
             raise ValueError("active_orbitals must label all columns")
         n_frozen = _label_count(self.frozen_orbitals, "frozen_orbitals")
 
-        # Construction overlaps COO and CSR links, bit-mask ranks, orbital
-        # populations, the determinant diagonal and integral symmetry copies.
-        strings = comb(n, na) + comb(n, nb)
-        links = sum(comb(n, k) * k * (n - k + 1) for k in (na, nb))
-        scratch = 64 * links + (512 + 16 * n**2) * strings + 8 * (8 * size + 12 * n**4)
-        _admission.admit(additional_bytes=scratch + 128 * n_frozen)
+        # Input validation and symmetrization need only the orbital tensors.
+        _admission.admit(additional_bytes=8 * 12 * n**4 + 128 * n_frozen)
         active = _labels(active, "active_orbitals")
         frozen = _labels(self.frozen_orbitals, "frozen_orbitals")
         if set(active).intersection(frozen):
@@ -131,12 +127,16 @@ class ActiveSpaceHamiltonian:
         object.__setattr__(self, "constant_energy", constant)
         object.__setattr__(self, "one_body", h)
         object.__setattr__(self, "two_body", eri)
-        object.__setattr__(self, "_space", _DeterminantSpace(h, eri, na, nb))
+
+    @cached_property
+    def _space(self) -> _DeterminantSpace:
+        """Construct full spin-string tables only for explicit full-space operations."""
+        return _DeterminantSpace(self.one_body, self.two_body, self.n_alpha, self.n_beta)
 
     @property
     def dimension(self) -> int:
         """Return the determinant count in the complete fixed-spin sector."""
-        return self._space.size
+        return _sector_size(len(self.one_body), self.n_alpha, self.n_beta)
 
     @property
     def alpha_strings(self) -> np.ndarray:
@@ -164,6 +164,34 @@ class ActiveSpaceHamiltonian:
         out = self._space.apply(c) + self.constant_energy * c
         if not np.isfinite(out).all():
             raise FloatingPointError("nonfinite CI Hamiltonian action")
+        return out
+
+    def apply_selected(
+        self, coefficients: np.ndarray, *, determinants: Sequence[Sequence[int]]
+    ) -> np.ndarray:
+        """Apply the projected Hamiltonian in the supplied determinant order.
+
+        This one-shot product builds sparse links from the supplied masks. It
+        includes the constant energy but does not return the discarded part of
+        the action. The selected solver reuses links during each eigensolve.
+
+        Args:
+            coefficients: Real vector with one entry per supplied determinant.
+            determinants: Distinct (alpha, beta) mask pairs as in the result.
+
+        Returns:
+            Projected float64 vector in the original input order.
+        """
+        count = _mask_count(determinants)
+        if count > self.dimension:
+            raise ValueError("too many determinants for the declared sector")
+        _admit_selected(self, count)
+        keys, order = _initial_keys(self, count, determinants)
+        c = _array(coefficients, (count,), "coefficients")
+        out = self.constant_energy * c
+        out[order] += _SelectedSpace(self, keys).apply(c[order])
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite selected CI Hamiltonian action")
         return out
 
 
@@ -206,7 +234,7 @@ def build_ri_active_space(
         exactly once. Each active spin count is n_occ minus the frozen count.
 
     Raises:
-        ValueError: For inconsistent or unsupported inputs or an oversized sector.
+        ValueError: For inconsistent inputs or too many active spatial orbitals.
         MemoryError: If the shared budget refuses the workspace.
     """
     if not isinstance(rhf, RHFResult) or not isinstance(integrals, RIIntegrals):
@@ -231,7 +259,7 @@ def build_ri_active_space(
         raise ValueError("partition all occupied orbitals between active and frozen exactly once")
     n = len(active)
     count = occ - len(frozen)
-    _check_size(n, count, count)
+    _sector_size(n, count, count)
     # At most one half-transform and one packed transpose at a time.
     width = max(1, min(integrals.n_aux, (8 << 20) // (8 * nao * max(occ, n))))
     scratch = 8 * (20 * nao**2 + 3 * width * nao * max(occ, n) + 4 * n**4)

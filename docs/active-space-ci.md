@@ -85,77 +85,148 @@ on this constructor only name the supplied basis.
 ## Read a state
 
 - `determinants[i]` gives the alpha and beta occupation masks for
-  `coefficients[i]`. Bit p names column p in the active list. Creation
-  operators are ordered by ascending active index, all alpha before beta.
-  Each string list is in ascending integer order, with beta varying fastest.
-- `rdm1` and `rdm2` are spin-summed over the **active electrons**. They
-  describe the variational state. The energy and residual can be checked
-  without rebuilding the determinant matrix.
+  `coefficients[i]`. Bit p names column p in the active list, regardless of
+  its original MO label. Creation operators are ordered by ascending
+  active index, all alpha before beta. States are sorted by alpha mask,
+  then by beta mask. The first coefficient of largest magnitude is positive.
+- `determinant_indices` contains the corresponding zero-based ranks in
+  the full sector. The selected solver computes these ranks only for
+  retained masks.
+- `rdm1` and `rdm2` are spin-summed densities of the active electrons
+  in the variational state. The second-order estimate does not enter
+  these densities, the spin or the residual.
+
+For the one-electron example above, check the projected residual without
+allocating a full vector. The supplied masks can be in any order as long
+as the coefficients follow the same order.
 
 ```python
-c = np.zeros(h.dimension)
-c[state.determinant_indices] = state.coefficients
-residual = h.apply(c) - state.total_energy * c
-energy = (
-    h.constant_energy
-    + np.sum(h.one_body * state.rdm1)
-    + 0.5 * np.sum(h.two_body * state.rdm2)
+action = model.apply_selected(
+    selected.coefficients, determinants=selected.determinants
 )
-np.testing.assert_allclose(energy, state.total_energy, rtol=0, atol=1e-10)
-print(np.linalg.norm(residual), state.full_residual_norm)
+projected = action - selected.total_energy * selected.coefficients
+np.testing.assert_allclose(
+    np.linalg.norm(projected), selected.residual_norm, rtol=0, atol=1e-10
+)
+energy = (
+    model.constant_energy
+    + np.sum(model.one_body * selected.rdm1)
+    + 0.5 * np.sum(model.two_body * selected.rdm2)
+)
+np.testing.assert_allclose(energy, selected.total_energy, rtol=0, atol=1e-10)
+print(selected.residual_norm, selected.full_residual_norm)  # 0.0, 0.2
 ```
 
-The Hamiltonian uses sparse alpha and beta one-electron links on both
-sides of the orbital-pair integral contraction. The same intermediates
-give the two densities. The real symmetric Davidson solver diagonalizes
-spaces of at most 64 determinants directly. Larger spaces use iterative
-operator applications. A fresh residual must meet `residual_tol` in the
-solved space. An unconverged solve raises an exception.
+Full CI uses sparse one-electron spin-string links and dense orbital-pair
+contractions. Selected CI builds a sparse projected matrix from Slater–Condon
+single and double excitations. Each solve reuses that matrix. The public
+`apply_selected` builds links afresh for a single product. Both solvers use
+direct diagonalization for up to 64 retained configurations and Davidson
+iteration for larger spaces. Each checks a fresh residual against
+`residual_tol` in the space it solved. An unconverged solve raises an error.
 
-## Interpret selected CI
+## Choose the initial determinants
 
-Selection starts at the smallest diagonal. Each solve doubles the space
-up to the requested cap. An external diagonal at or below the variational
-energy plus 1e−10 Ha takes priority. Otherwise rank by the magnitude of
-the Epstein–Nesbet term `|<a|H|ψ>|² / (E − H_aa)`. Ties use diagonal then
-determinant index. The sum is withheld if any unsafe denominator remains.
-A cap covering the entire spin sector invokes full CI.
+By default, `run_selected_ci` occupies the first `n_alpha` and `n_beta`
+**active columns** of each spin. If you reorder columns or want to include
+different symmetry sectors, supply distinct (alpha, beta) mask pairs in
+`initial_determinants`. A bit set to one means occupied. For example, with
+two alpha electrons and one beta electron, `(0b101, 0b001)` occupies alpha
+orbitals 0 and 2 and beta orbital 0. To solve on an exact list, set the cap
+equal to the number of supplied pairs.
 
-Check both `residual_norm` in the selected space and `full_residual_norm`
-including the discarded determinants. A small projected residual can coexist
-with a poor expansion. Selection fixes spin projection but can mix total
-spins. Inspect `spin_squared` even if the energy appears stable. Degenerate
-roots and nearly tied configurations can depend on the supplied orbital
-basis and floating-point ordering.
+Each round adds at most the current number of determinants. Growth stops at
+the cap or when no nonzero links leave the retained space. A cap covering the
+entire sector instead requests full CI and is subject to its size limits.
 
-A local CPU check used N₂ in STO-3G with def2-SVP-JKFIT and all 14 electrons
-in 10 spatial orbitals. Full CI agreed with independent PySCF 2.15.1 FCI on
-the same fitted integrals at both distances to within 1e−9 Ha. A fixed
-128-determinant selection illustrates the limitation of convergence inside
-a subspace.
+**Change from 0.1.0.** The original selected solver started from the global
+diagonal minimum and ranked all other determinants. The current solver
+examines only direct neighbors of the retained set. It can choose a different
+expansion even from the same seed. An isolated determinant can have zero
+residual and a lower state in a disconnected sector. Check the physics of
+your seed, vary it when appropriate, and use the small exact solver as a
+control where possible.
 
-| Distance (bohr) | Full energy (Ha) | Selected energy (Ha) | Selected + PT2 (Ha) | Selected ⟨S²⟩ | Squared overlap with full CI |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 2.1 | −107.660106 | −107.658702 | −107.660116 | 0.00049 | 0.99961 |
-| 3.7 | −107.459344 | −107.456570 | −107.457946 | 0.24337 | 0.95825 |
+## Interpret the external correction
 
-Both projected residuals were below 1e−9 Ha. At 3.7 bohr the full residual
-was 0.0522 Ha and the full solution was a singlet. The selected result
-is unsuitable as a spin-pure substitute at that geometry. This check
-isolates the CI solver at given integrals. It does not test basis or
-density-fitting error.
+For each external determinant a the solver first sums the signed contributions
+`H[a,i] * c[i]` from all retained determinants i. Call this sum `r[a]`.
+The complete residual norm combines the projected residual and all these
+external components. This is exact up to roundoff because a one- and
+two-body Hamiltonian has no other matrix elements. The densities contract
+matching hole configurations after removing one or two electrons, so all
+intermediate configurations contribute even for a truncated expansion.
 
-## Limits and verification
+The external set consists of determinants with at least one nonzero link.
+`connected_external_count` and `min_external_gap` describe this set alone.
+A diagonal gap `H[a,a] - E` at or below 1e−10 Ha takes priority in selection.
+Any such denominator withholds the entire Epstein–Nesbet estimate, even
+if signed contributions cancel. Otherwise the solver ranks by
+`abs(r[a])**2 / (H[a,a] - E)`. Ties use the diagonal then the determinant
+index. The correction is minus the sum of these terms, or zero for an empty
+set. This gives no bound on the energy error and no test for disconnected
+intruders. Selection fixes spin projection but can mix total spins.
 
-The full sector size D is `comb(n, n_alpha) * comb(n, n_beta)`. Both paths
-require n ≤ 16, D ≤ 65,536 and n²D ≤ 8,000,000. The selected reference
-scans the same external sector and uses the same full-space action. Its
-determinant cap reduces the variational space without promising lower wall
-time or eliminating full-space storage. Shared memory admission can refuse
-a calculation below these limits.
+## A sector too large for full CI
 
-The [focused tests](../tests/test_qc_active_space.py) include a direct
-occupation-space calculation, hidden external weight, imperfect spin,
-frozen-core bookkeeping, denominator refusal and a separate opt-in
-[reference comparison](testing.md) on H₂ and N₂. The solver provides one
-state per sector and no gradients, state tracking or orbital optimization.
+This noninteracting control has 165,636,900 determinants. Only orbitals 7
+and 8 mix, so the connected set closes at four configurations. The exact
+one-body eigenvalues provide a separate check.
+
+```python
+h1 = np.diag(np.arange(16, dtype=float) - 7.5)
+h1[7, 8] = h1[8, 7] = 0.2
+h16 = ActiveSpaceHamiltonian(h1, np.zeros((16,) * 4), n_alpha=8, n_beta=8)
+trial = run_selected_ci(h16, max_determinants=8)
+assert len(trial.coefficients) == 4
+np.testing.assert_allclose(
+    trial.total_energy, 2 * np.linalg.eigvalsh(h1)[:8].sum(), rtol=0, atol=1e-10
+)
+```
+
+A generic interacting model of the same size need not close at four
+determinants. Always read both residuals.
+
+## Molecular control and limits
+
+The small full solver previously agreed with PySCF 2.15.1 on identical
+fitted N₂ integrals within 1e−9 Ha at 2.1 and 3.7 bohr. At 3.7 bohr with
+STO-3G, def2-SVP-JKFIT and 14 active electrons in 10 orbitals, a CPU check
+gave the following results. The 0.1.0 list was held fixed for the second row.
+
+| State | Energy (Ha) | Energy + PT2 (Ha) | ⟨S²⟩ | Full residual (Ha) |
+| --- | ---: | ---: | ---: | ---: |
+| Full CI, 14,400 determinants | −107.459344 | −107.459344 | 0.00000 | <1e−9 |
+| Previous 128 masks, solved again | −107.456570 | −107.457946 | 0.24337 | 0.05223 |
+| 128 from the first occupied columns | −107.457713 | −107.458958 | 0.00923 | 0.05099 |
+
+The fixed-list energy agreed with the original projected solve within
+1e−10 Ha. Both truncated states met the projected residual tolerance of
+1e−9 Ha, while neither reproduced the exact singlet. A comparison at fixed
+integrals does not check orbital optimization, basis error or density fitting.
+
+Both solvers accept at most 16 active spatial orbitals. The integrals and
+two-particle density require storage proportional to n⁴. Additional limits
+depend on the calculation.
+
+- Full CI uses `D = comb(n, n_alpha) * comb(n, n_beta)` and requires
+  D ≤ 65,536 and n²D ≤ 8,000,000. Requesting `alpha_strings`, `beta_strings`
+  or `apply` builds and retains those full-space tables on demand. Reading
+  `dimension` only counts the sector.
+- The selected path checks the worst-case neighbor count before allocating.
+  For each spin with k electrons there are `k * (n - k)` singles and
+  `comb(k, 2) * comb(n - k, 2)` same-spin doubles. Add both spins' counts
+  and the product of their single counts for opposite-spin doubles.
+  The requested cap times this sum must be at most 2,000,000 links. At
+  half filling with 16 orbitals the limit is 345 retained determinants.
+  The same check applies to the list supplied to `apply_selected`.
+- The shared launcher can refuse a smaller calculation. The estimate
+  includes link assembly, unique external targets, selection, eigensolver
+  work and density contractions. No external terms are dropped to fit.
+
+The [focused tests](../tests/test_qc_active_space.py) cover independent
+occupation matrices, a large structural control, disconnected seeds,
+signed cancellations and denominator refusal. The optional
+[reference checks](testing.md) use H₂ and N₂. Each solve returns one
+state. Gradients, state tracking and orbital optimization are outside
+this interface.
