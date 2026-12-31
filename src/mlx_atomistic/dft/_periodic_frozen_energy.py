@@ -21,6 +21,7 @@ from mlx_atomistic.dft._periodic_davidson_planner import (
 )
 from mlx_atomistic.dft._periodic_davidson_subspace import _rayleigh_quotients_float64
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
+from mlx_atomistic.dft._periodic_execution import _materialize
 from mlx_atomistic.dft._periodic_hamiltonian import PeriodicKohnShamOperator
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
@@ -40,6 +41,7 @@ from mlx_atomistic.dft._periodic_spin_validation import (
     _validated_periodic_spin_densities,
     _validated_real_density_array,
 )
+from mlx_atomistic.dft._rayleigh_metal import _stage_rayleigh_summary
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.grids import ReciprocalGrid
@@ -252,11 +254,18 @@ def _frozen_band_energy(
                     observer=observer,
                     policy=policy,
                 )
+                actions = [outcome.action_for(offset) for offset in range(len(chunk))]
+                summaries = [
+                    _stage_rayleigh_summary(state.values, action.values)
+                    for state, action in zip(group_states, actions, strict=True)
+                ]
+                _materialize(observer, *(s for s in summaries if s is not None))
                 for offset, index in enumerate(chunk):
                     point = results[index]
-                    state = states[index]
-                    action = outcome.action_for(offset)
-                    rayleigh = _rayleigh_quotients_float64(state, action, observer=observer)
+                    rayleigh = _rayleigh_quotients_float64(
+                        states[index], actions[offset], observer=observer,
+                        summary=summaries[offset],
+                    )
                     occupations = point.occupations
                     if occupations is None:
                         occupation_values = np.full(rayleigh.shape, 2.0, dtype=np.float64)

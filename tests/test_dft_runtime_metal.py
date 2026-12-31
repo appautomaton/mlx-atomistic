@@ -17,6 +17,7 @@ from mlx_atomistic.dft import (
     PseudopotentialData,
     PseudopotentialFormat,
     RealSpaceGrid,
+    _rayleigh_metal,
     run_periodic_scf,
     solve_periodic_eigenproblem,
 )
@@ -356,6 +357,25 @@ def test_representative_k_batch_scf_executes_on_real_metal(monkeypatch):
                 ),
             ]
         )
+        pending = set()
+        boundaries = []
+        kernel = _rayleigh_metal._rayleigh_kernel()
+        evaluate = mx.eval
+
+        def stage(**kwargs):
+            (summary,) = kernel(**kwargs)
+            pending.add(id(summary))
+            return (summary,)
+
+        def track(*args):
+            current = pending.intersection(map(id, args))
+            if current:
+                boundaries.append(len(current))
+                pending.difference_update(current)
+            return evaluate(*args)
+
+        monkeypatch.setattr(_rayleigh_metal, "_rayleigh_kernel", lambda: stage)
+        monkeypatch.setattr(mx, "eval", track)
         observer = RuntimeObserver(synchronize=mx.synchronize)
         result = run_periodic_scf(
             system,
@@ -384,6 +404,7 @@ def test_representative_k_batch_scf_executes_on_real_metal(monkeypatch):
         snapshot = observer.snapshot()
         events = [event for event in snapshot["events"] if event["event"] == "kpoint_batch"]
         assert len(result.owned_kpoints) == 2
+        assert boundaries == [2] * result.iterations and not pending
         assert np.isfinite(result.total_energy)
         assert any(event["status"] == "completed" and event["batch_size"] == 2 for event in events)
         assert snapshot["work_counters"]["hpsi_calls"] > 0

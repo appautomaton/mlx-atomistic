@@ -50,6 +50,7 @@ from mlx_atomistic.dft._periodic_orthonormalization import (
     _Complex64RankPolicy,
     _WaveOrthonormalizeItem,
 )
+from mlx_atomistic.dft._rayleigh_metal import _stage_rayleigh_summary
 from mlx_atomistic.dft._runtime_observer import (
     RuntimeObserver,
     add_observed_work,
@@ -1342,6 +1343,7 @@ class _DavidsonEngine:
         progress: _DavidsonLaneProgress,
         *,
         prevalidated_orthonormality: float | None = None,
+        rayleigh_summary: mx.array | None = None,
     ) -> PeriodicEigenResult:
         request = progress.request
         paired = progress.paired
@@ -1379,6 +1381,7 @@ class _DavidsonEngine:
             ritz_pair.vectors,
             ritz_pair.applied,
             observer=request.observer,
+            summary=rayleigh_summary,
         )
         return PeriodicEigenResult._from_compact(
             eigenvalues=ritz_pair.eigenvalues,
@@ -1819,6 +1822,8 @@ class _DavidsonEngine:
             ]
         ] = []
         arrays_to_eval: list[mx.array] = []
+        summaries: dict[str, mx.array] = {}
+        observed: set[int] = set()
         for lane_id, progress in progress_by_lane.items():
             if lane_id in failures:
                 continue
@@ -1837,8 +1842,14 @@ class _DavidsonEngine:
                 if request.capture_orbital_density and progress.orbital_density is None:
                     msg = "Davidson result has no final-orbital density"
                     raise RuntimeError(msg)
-                arrays_to_eval.append(ritz_pair.vectors.values)
-                arrays_to_eval.append(ritz_pair.applied.values)
+                lane_arrays = [ritz_pair.vectors.values, ritz_pair.applied.values]
+                # Schedule all reductions at the existing collective boundary.
+                summary = _stage_rayleigh_summary(
+                    ritz_pair.vectors.values, ritz_pair.applied.values,
+                )
+                if summary is not None:
+                    summaries[lane_id] = summary
+                    lane_arrays.append(summary)
                 if (
                     progress.validated_vectors is ritz_pair.vectors
                     and progress.validated_orthonormality is not None
@@ -1853,10 +1864,18 @@ class _DavidsonEngine:
                     err_array, overlap_finite = (
                         request.rank_policy.overlap_error_arrays(values)
                     )
-                    arrays_to_eval.extend((stack_finite, err_array, overlap_finite))
+                    lane_arrays.extend((stack_finite, err_array, overlap_finite))
                     staged.append(
                         (lane_id, progress, stack_finite, err_array, overlap_finite)
                     )
+                arrays_to_eval.extend(lane_arrays)
+                # Lanes can share one observer or have separate observers.
+                observer = request.observer
+                if observer is not None:
+                    if id(observer) not in observed:
+                        observer.add_work("device_materializations")
+                        observed.add(id(observer))
+                    observer.add_work("device_materialized_arrays", len(lane_arrays))
             except Exception as error:
                 self._fail_lane(progress, failures, error)
 
@@ -1864,6 +1883,10 @@ class _DavidsonEngine:
             return results
         try:
             mx.eval(*arrays_to_eval)
+        except MemoryError as error:
+            for _, progress, *_ in staged:
+                self._fail_lane(progress, failures, error)
+            return results
         except Exception:
             for lane_id, progress, *_ in staged:
                 try:
@@ -1896,6 +1919,7 @@ class _DavidsonEngine:
                 results[lane_id] = self._finalize_lane(
                     progress,
                     prevalidated_orthonormality=orthonormality,
+                    rayleigh_summary=summaries.get(lane_id),
                 )
             except Exception as error:
                 self._fail_lane(progress, failures, error)
