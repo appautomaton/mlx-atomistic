@@ -529,6 +529,12 @@ def test_converted_custom_and_unlabeled_units_still_work(build, units):
     assert live._carry.force_terms == (term,)
 
 
+def test_isolated_cluster_rejects_a_periodic_dft_term():
+    for units in (None, NANOMETER):
+        with pytest.raises(ValueError, match="PeriodicDFTForceTerm has.*periodic cell.*isolated"):
+            capped(periodic_dft(unit_system=units), units=units)
+
+
 def test_every_listed_model_class_exists():
     for name in {*model_contracts._INPUTS, *model_contracts._UNITS}:
         module, _, cls = name.rpartition(".")

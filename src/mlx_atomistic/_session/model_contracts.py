@@ -189,6 +189,28 @@ def _is_builtin_functional(functional: object) -> bool:
     )
 
 
+def _is_periodic_dft(term: object) -> bool:
+    return any(
+        _class_name(cls) == "mlx_atomistic.bomd.PeriodicDFTForceTerm"
+        for cls in type(term).__mro__
+    )
+
+
+def is_periodic_model(term: object) -> bool:
+    """Return whether a built-in model is set up for periodic images.
+
+    Args:
+        term: Any force term.
+
+    Returns:
+        ``True`` for periodic DFT and for PET or MACE with an explicit periodic axis. Other
+        terms give ``False``, also if they become periodic when they get a cell.
+    """
+
+    pbc = getattr(getattr(term, "_graphs", None), "_options", {}).get("pbc")
+    return _is_periodic_dft(term) or (pbc is not None and bool(np.any(pbc)))
+
+
 def require_verifiable_models(terms: Sequence[object]) -> None:
     """Reject a DFT term whose functional a checkpoint cannot identify.
 
@@ -200,10 +222,7 @@ def require_verifiable_models(terms: Sequence[object]) -> None:
     """
 
     for term in terms:
-        if not any(
-            _class_name(cls) == "mlx_atomistic.bomd.PeriodicDFTForceTerm"
-            for cls in type(term).__mro__
-        ):
+        if not _is_periodic_dft(term):
             continue
         functional = term._xc_functional
         if functional is not None and not _is_builtin_functional(functional):
@@ -249,6 +268,23 @@ _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
     "mlx_atomistic.qc.dispersion.D3ForceTerm": _own_units,
     "mlx_atomistic.qc.qmmm.ElectrostaticQMMMForceTerm": _own_units,
 }
+
+
+def model_units(term: object) -> tuple[str, str] | None:
+    """Return the units of a built-in model.
+
+    Args:
+        term: Any force term. A subclass counts as its built-in base class.
+
+    Returns:
+        Unit of the positions the term reads and unit of the energies it returns, or
+        ``None`` for every other class.
+    """
+
+    for cls in type(term).__mro__:
+        if (declared := _UNITS.get(_class_name(cls))) is not None:
+            return declared(term)
+    return None
 
 
 def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | None) -> None:
