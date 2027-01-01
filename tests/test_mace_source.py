@@ -510,7 +510,7 @@ def test_leftovers_of_older_versions_are_listed_as_unused():
     assert all("covalent radii" in note for note in unused.values())
 
 
-def test_a_mask_of_another_network_is_listed_and_changes_nothing():
+def test_a_mask_with_other_contents_is_listed_and_changes_nothing():
     """MACE-MH-1 has such masks. e3nn stores a mask with each map and never reads it."""
     record = random_record(CASES["nonlinear"])
     expected = read_mace(record, head="first")

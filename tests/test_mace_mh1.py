@@ -6,6 +6,9 @@ The file is ``results/models/mace_mh_1/original/mace-mh-1.model``. No test downl
 independent reference is the NumPy evaluation of the stored form in
 `tests.helpers.mace_source_form`. The tests of upstream record no energies of this model, so no
 number here comes from upstream.
+
+These tests check arithmetic. They do not show that a head suits a material. For example, silicon
+is not among the elements of ``spice_wB97M``, so its check there only compares two evaluations.
 """
 
 import dataclasses
@@ -189,7 +192,8 @@ def test_the_file_is_known_and_every_tensor_has_a_use(record):
     assert record.attributes["heads"] == HEADS
     result = read_mace(record, head="omat_pbe")
     assert Counter(use.use for use in result.tensors) == {"used": 92, "constant": 65, "unused": 2}
-    # These masks belong to another network. No evaluation of upstream reads them.
+    # They have the right shape, but also mark outputs without a connection. Upstream never reads
+    # them.
     assert {use.path for use in result.tensors if use.use == "unused"} == {
         f"interactions.{layer}.linear_res.output_mask" for layer in range(2)
     }

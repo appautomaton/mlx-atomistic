@@ -329,27 +329,33 @@ The licenses of the published files differ, and some exclude commercial use.
 `current-verified` The file `mace-mh-1.model` of the release `mace_mh_1` has the heads `omat_pbe`,
 `matpes_r2scan`, `mp_pbe_refit_add`, `oc20_usemppbe`, `omol` and `spice_wB97M`.
 
-| Check | Result | Limit |
-| --- | ---: | ---: |
-| Energy against an independent evaluation of the file, every head, FP64 | 4.3e-7 eV/atom | 1e-5 |
-| Forces, the same | 1.9e-6 eV/Å | 5e-5 |
-| The same with exact constants on both sides, relative to the largest force | 4e-14 | 1e-11 |
-| Energy in FP32 on Metal against FP64, molecules and crystals of 3 to 64 atoms | 8.9e-7 eV/atom | 1e-5 |
-| Forces, the same | 2.1e-5 eV/Å | 5e-5 |
+The tests in `tests/test_mace_mh1.py` repeat these checks:
 
-The file stores its constants and coupling tables with the precision of FP32, and this package uses
-exact ones. The third row shows that this explains the first two.
+| Check | Heads and structures | Energy | Forces |
+| --- | --- | ---: | ---: |
+| FP64 against an independent evaluation of the file | All six. Water, silicon | 1.8e-7 eV for each atom | 9.0e-7 eV/Å |
+| The same with exact constants on both sides, relative | `omol`, `omat_pbe`. Water, silicon | below 1e-11 | 4e-14 |
+| FP32 on Metal against FP64 | `omol`, `omat_pbe`. Glycine, and MgO and silicon with 64 atoms | 5.7e-7 eV/atom | 1.4e-5 eV/Å |
 
-The independent evaluation follows the source text of the MACE authors. Their own program was not
-run, and they publish no reference energies for this model in their tests. So these checks do not
-compare with the original program.
+The limits are 1e-5 eV/atom and 5e-5 eV/Å, and 1e-11 for exact constants. The file stores its
+constants and coupling tables with the precision of FP32, and this package uses exact ones. The
+second row shows that this explains the first.
+
+`dev-qualitative` Single runs during development covered more, and no test repeats them. The largest
+differences were 4.3e-7 eV/atom and 1.9e-6 eV/Å in FP64, with ethanol and MgO. On Metal they were
+8.9e-7 eV/atom and 2.1e-5 eV/Å. Every head ran there, each with two to eight structures of up to 64
+atoms. One step of MD with 64 atoms of MgO took 6 ms on an M5 Max.
+
+**These checks compare arithmetic. They do not show that a head suits a material.** Some use a head
+outside its elements, such as silicon with `spice_wB97M`. The independent evaluation follows the
+source text of the MACE authors. Their own program was not run, and their tests record no energies of
+this model.
 
 - **Not every head knows every element.** `spice_wB97M` has reference energies for H, C, N, O, F, P,
   S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. For other elements the
-  model still returns a number, without a warning. Do not use it. `model.reference_energies` is zero
-  for these elements.
+  model still returns a number, without a warning. Do not use it. In this file, the reference energy
+  of these elements is zero. In other models a zero can be a valid reference.
 - **Energies of different heads are not comparable.** Each head follows another reference method.
-- **Cost.** `dev-qualitative` One step of MD with 64 atoms of MgO takes 6 ms on an M5 Max.
 
 ### Files with two meanings
 

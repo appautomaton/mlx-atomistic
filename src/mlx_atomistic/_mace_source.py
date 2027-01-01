@@ -270,9 +270,10 @@ class _Module:
     def output_mask(self, expected: np.ndarray) -> None:
         """Check the mask that says which outputs of a map can differ from zero.
 
-        e3nn creates it with the module and never reads it in an evaluation. A model that was made
-        from another one can keep the mask of its origin, as MACE-MH-1 does. The connections and
-        the shape of the weights, which are checked, say what the map does.
+        e3nn creates it with the module and never reads it in an evaluation. Its shape must fit. Its
+        contents can differ: two masks of MACE-MH-1 also mark outputs without a connection, which
+        are always zero. The connections and the shape of the weights, which are checked, say what
+        the map does.
         """
 
         name = "output_mask"
