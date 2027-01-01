@@ -190,6 +190,13 @@ solvent, protein scaffold, and coupling interactions. The active region's
 classical internal terms must be removed first so interactions are never double
 counted.
 
+For a covalently embedded region, `mlx_atomistic.mlmm.CovalentMLMMForceTerm` also
+accepts PET, MACE and the molecular terms of `mlx_atomistic.qc`. It converts the
+units of these built-in terms to those of the system. Build the term for an
+isolated cluster, with the active atoms in the order of `active_indices` and then
+the link atoms. The units of a custom term are unknown, so pass `length_scale` and
+`energy_scale` if it does not use those of the system.
+
 | Milestone | Evidence needed before moving on |
 | --- | --- |
 | Periodic neighbor graph | Reconstruct directed edge vectors from integer image shifts. Check skin crossings, atom reordering, active-region indices, and zero gradients on excluded atoms against independent geometry. |

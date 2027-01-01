@@ -12,7 +12,6 @@ forces back onto the boundary atoms by the exact chain rule.
 
 from __future__ import annotations
 
-import sys
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -66,7 +65,14 @@ DEFAULT_LINK_SCALE_FACTORS: dict[tuple[str, str], float] = {
     ("S", "S"): 0.654,
 }
 _HARTREE_TO_EV = 27.211386245988
-_HARTREE_TO_KJ_MOL = _HARTREE_TO_EV * EV_TO_KJ_MOL_CODATA
+# Units that the built-in molecular terms can have.
+_KJ_MOL_PER_ENERGY_UNIT = {
+    "kJ/mol": 1.0,
+    "kcal/mol": 4.184,
+    "eV": EV_TO_KJ_MOL_CODATA,
+    "hartree": _HARTREE_TO_EV * EV_TO_KJ_MOL_CODATA,
+}
+_ANGSTROM_PER_LENGTH_UNIT = {"angstrom": 1.0, "bohr": BOHR_TO_ANGSTROM}
 _TRICLINIC_OFFSETS_F64 = np.asarray(
     [
         (i, j, k)
@@ -462,7 +468,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
       include the response of the charges to the solute coordinates.
 
     The environment also receives forces from ``dE``. The checks and limits of
-    `AceFFSoluteForceTerm` apply here too.
+    `AceFFSoluteForceTerm` apply here too. Every arm evaluates the neural pairs that
+    ``model`` selects with ``neural_pairs``. This choice does not change ``dE``, which
+    always has all charge pairs.
     """
 
     def __init__(
@@ -711,6 +719,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             coulomb_cutoff=None,
             remove_ref_energy=True,
             charge_cotangent=potential / self.energy_scale,
+            neural_pairs=self.model._neural_pairs,
         )
         resp_charges = output.final_charges[:, 0]
         difference = resp_charges - self._classical_charges
@@ -1539,14 +1548,78 @@ def _parse_covalent_record(
     return active, active_bonds, tuple(specs), qm_z
 
 
+def _require_cluster_elements(
+    label: str,
+    numbers: object,
+    qm_atomic_numbers: np.ndarray | None,
+    link_numbers: Sequence[int],
+) -> None:
+    """Compare the elements of a term with the cluster, or only with its known link atoms."""
+
+    given = np.asarray(numbers)
+    if qm_atomic_numbers is not None:
+        matches = np.array_equal(given, qm_atomic_numbers)
+        expected = f"active plus link cluster {qm_atomic_numbers.tolist()}"
+    else:
+        matches = np.array_equal(given[given.size - len(link_numbers) :], link_numbers)
+        expected = f"link atoms {list(link_numbers)} at the end"
+    if not matches:
+        msg = (
+            f"{label} atomic numbers do not match {expected}, got {given.tolist()}. Build it with "
+            "the active atoms in the order of active_indices, then the link atoms"
+        )
+        raise ValueError(msg)
+
+
+def _require_isolated_cluster(
+    term: object,
+    n_qm: int,
+    qm_atomic_numbers: np.ndarray | None,
+    link_numbers: Sequence[int],
+) -> None:
+    """Check that a built-in term describes the capped cluster without periodic images."""
+
+    from mlx_atomistic._session.model_contracts import is_periodic_model
+
+    label = type(term).__name__
+    if is_periodic_model(term):
+        msg = (
+            f"{label} has periodic pbc axes or a periodic cell, but the active plus link "
+            "cluster is isolated. Use a term without them. To compute the cluster in a vacuum "
+            "cell on purpose, pass a callable that evaluates this term"
+        )
+        raise ValueError(msg)
+    subset = getattr(getattr(term, "_graphs", None), "_options", {}).get("active_indices")
+    if subset is not None and not np.array_equal(subset, np.arange(n_qm)):
+        msg = (
+            f"{label} used inside CovalentMLMMForceTerm must act on all {n_qm} active plus "
+            "link atoms without subset active_indices"
+        )
+        raise ValueError(msg)
+    numbers = getattr(term, "atomic_numbers", None)
+    if numbers is None:
+        # A QM/MM term does not know the elements of its MM atoms.
+        return
+    if len(numbers) != n_qm:
+        msg = (
+            f"{label} expects {len(numbers)} atoms, but active plus link cluster has {n_qm}. "
+            "Build it with the active atoms and the link atoms"
+        )
+        raise ValueError(msg)
+    _require_cluster_elements(label, numbers, qm_atomic_numbers, link_numbers)
+
+
 def _resolve_active_term_adapter(
     active_term: object,
     *,
     n_qm: int,
     qm_atomic_numbers: np.ndarray | None,
     sys_to_angstrom: float,
+    link_numbers: Sequence[int] = (),
 ) -> tuple[str, float, float]:
     """Inspect ``active_term`` and return ``(mode, auto_energy_scale, auto_length_scale)``."""
+
+    from mlx_atomistic._session.model_contracts import model_units
 
     if isinstance(active_term, AceFFForceTerm):
         if active_term._n_atoms != n_qm:
@@ -1555,10 +1628,9 @@ def _resolve_active_term_adapter(
                 f"but active plus link cluster has {n_qm}"
             )
             raise ValueError(msg)
-        if qm_atomic_numbers is not None:
-            term_z = np.asarray(active_term._z_mx)[0]
-            if not np.array_equal(term_z, qm_atomic_numbers):
-                raise ValueError("AceFFForceTerm atomic numbers do not match active+link cluster")
+        _require_cluster_elements(
+            "AceFFForceTerm", np.asarray(active_term._z_mx)[0], qm_atomic_numbers, link_numbers
+        )
         term_energy_scale = _require_positive_float(
             active_term.energy_scale,
             label="AceFFForceTerm.energy_scale",
@@ -1583,73 +1655,20 @@ def _resolve_active_term_adapter(
                 f"active plus link atoms, got subset of {active_term._n_active}"
             )
             raise ValueError(msg)
-        if qm_atomic_numbers is not None:
-            term_z = np.asarray(active_term._numbers)
-            if not np.array_equal(term_z, qm_atomic_numbers):
-                raise ValueError("MLIPForceTerm atomic numbers do not match active+link cluster")
+        _require_cluster_elements(
+            "MLIPForceTerm", active_term._numbers, qm_atomic_numbers, link_numbers
+        )
         return "force_term", 1.0, 1.0
 
-    qc_mod = sys.modules.get("mlx_atomistic.qc.grad")
-    if qc_mod is not None and isinstance(active_term, qc_mod.QCForceTerm):
-        if active_term.n_atoms != n_qm:
-            msg = (
-                f"QCForceTerm expects {active_term.n_atoms} atoms, "
-                f"but active plus link cluster has {n_qm}"
-            )
-            raise ValueError(msg)
-        if qm_atomic_numbers is not None and tuple(active_term.atomic_numbers) != tuple(
-            qm_atomic_numbers.tolist()
-        ):
-            raise ValueError("QCForceTerm atomic numbers do not match active+link cluster")
-        auto_length = (
-            sys_to_angstrom
-            if active_term.unit == "angstrom"
-            else sys_to_angstrom / BOHR_TO_ANGSTROM
+    units = model_units(active_term)
+    if units is not None:
+        _require_isolated_cluster(active_term, n_qm, qm_atomic_numbers, link_numbers)
+        length_unit, energy_unit = units
+        return (
+            "force_term",
+            _KJ_MOL_PER_ENERGY_UNIT[energy_unit],
+            sys_to_angstrom / _ANGSTROM_PER_LENGTH_UNIT[length_unit],
         )
-        if active_term.energy_unit == "kJ/mol":
-            auto_energy = 1.0
-        elif active_term.energy_unit == "hartree":
-            auto_energy = _HARTREE_TO_KJ_MOL
-        elif active_term.energy_unit == "eV":
-            auto_energy = EV_TO_KJ_MOL_CODATA
-        else:
-            msg = f"unsupported QCForceTerm energy_unit {active_term.energy_unit!r}"
-            raise ValueError(msg)
-        return "force_term", auto_energy, auto_length
-
-    pet_mod = sys.modules.get("mlx_atomistic.pet")
-    if pet_mod is not None and isinstance(active_term, pet_mod.PETForceTerm):
-        if active_term._atom_count != n_qm:
-            msg = (
-                f"PETForceTerm expects {active_term._atom_count} atoms, "
-                f"but active plus link cluster has {n_qm}"
-            )
-            raise ValueError(msg)
-        graph_opts = getattr(getattr(active_term, "_graphs", None), "_options", {})
-        pet_pbc = graph_opts.get("pbc")
-        if pet_pbc is not None and any(bool(flag) for flag in pet_pbc):
-            raise ValueError(
-                "PETForceTerm used inside CovalentMLMMForceTerm must not enable periodic pbc"
-            )
-        pet_active = graph_opts.get("active_indices")
-        if pet_active is not None:
-            pet_active_arr = np.asarray(pet_active, dtype=np.int64).reshape(-1)
-            if not np.array_equal(pet_active_arr, np.arange(n_qm, dtype=np.int64)):
-                msg = (
-                    "PETForceTerm used inside CovalentMLMMForceTerm must act on all "
-                    f"{n_qm} active plus link atoms without subset active_indices"
-                )
-                raise ValueError(msg)
-        term_z = getattr(active_term, "atomic_numbers", None)
-        if qm_atomic_numbers is not None and term_z is not None:
-            expected_z = np.asarray(term_z, dtype=np.int32).reshape(-1)
-            if not np.array_equal(expected_z, qm_atomic_numbers):
-                msg = (
-                    "PETForceTerm atomic_numbers do not match active plus link "
-                    "cluster atomic numbers"
-                )
-                raise ValueError(msg)
-        return "force_term", 1.0, sys_to_angstrom
 
     if callable(getattr(active_term, "energy_forces", None)):
         return "force_term", 1.0, 1.0
@@ -1672,10 +1691,13 @@ class CovalentMLMMForceTerm:
     This term projects the active atoms and covalent-boundary link atoms into an
     isolated cluster, evaluates ``active_term`` on that cluster, and distributes
     link-atom forces back onto each ``(Q1, M1)`` boundary pair using the exact
-    chain rule. It composes with `MLIPForceTerm`, `QCForceTerm`,
-    `AceFFForceTerm`, `PETForceTerm`, any custom `ForceTerm` accepting
-    ``energy_forces(qm_positions, cell=None)``, or a raw callable
-    ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+    chain rule. It composes with `MLIPForceTerm`, `AceFFForceTerm`,
+    `PETForceTerm`, `MACEForceTerm`, the molecular terms of ``mlx_atomistic.qc``,
+    any custom `ForceTerm` accepting ``energy_forces(qm_positions, cell=None)``,
+    or a raw callable ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+
+    The cluster has no periodic cell. The cell of the system only serves to unwrap
+    it, and a built-in model with periodic axes is rejected.
 
     Pair this term with the classical force terms of a system stripped by
     ``strip_covalent_active_region``. Virials, pressure diagnostics, and NPT
@@ -1715,26 +1737,34 @@ class CovalentMLMMForceTerm:
             atom_count: Total atom count of the full system.
             atomic_numbers: Optional 1D integer atomic numbers for the active plus
                 link cluster of length ``len(active_indices) + len(link_specs)``.
-                Required when ``active_term`` is a raw callable.
+                Required when ``active_term`` is a raw callable. A built-in term must
+                have the same numbers in the same order. If ``atomic_numbers`` is
+                omitted, the number of atoms and the link atoms at the end are checked,
+                but not the elements of the active atoms.
             active_bonds: Optional global index pairs of bonds internal to the
                 active region used for periodic spanning-forest unwrapping.
             units: Optional physical unit system of the classical simulation.
                 Defaults to Angstrom and kJ/mol when omitted.
             energy_scale: Optional explicit multiplier converting the energy
                 returned by ``active_term`` into simulation energy units. When
-                omitted, automatically converts known terms (`QCForceTerm` and
-                `AceFFForceTerm`) to kJ/mol and defaults to ``1.0`` otherwise.
+                omitted, it follows from the energy unit of `AceFFForceTerm`,
+                `PETForceTerm`, `MACEForceTerm` and the molecular terms
+                `QCForceTerm`, `KSForceTerm`, `TDAForceTerm`, `CISForceTerm`,
+                `D3ForceTerm` and `ElectrostaticQMMMForceTerm`. It is ``1.0`` for
+                `MLIPForceTerm`, which uses simulation units, and for every other
+                term, whose units are unknown here.
             length_scale: Optional explicit multiplier converting simulation
                 coordinates into the length unit expected by ``active_term``.
-                When omitted, automatically aligns `QCForceTerm`,
-                `AceFFForceTerm`, and `PETForceTerm` with ``units`` and defaults
-                to ``1.0`` otherwise.
+                When omitted, it follows from ``units`` and the length unit of
+                the same terms, and is ``1.0`` otherwise. A subclass counts as
+                its base class. Pass both scales if it has other units.
             name: Energy component label for MD diagnostics.
 
         Raises:
             TypeError: If ``active_term`` or ``link_specs`` have unsupported types.
             ValueError: If indices, atom counts, atomic numbers, units, or
-                scaling factors are invalid or inconsistent.
+                scaling factors are invalid or inconsistent, or if a built-in
+                ``active_term`` is periodic or bound to other atoms.
         """
 
         active, specs = _validate_active_and_links(active_indices, link_specs, atom_count)
@@ -1772,6 +1802,7 @@ class CovalentMLMMForceTerm:
             n_qm=n_qm,
             qm_atomic_numbers=qm_z,
             sys_to_angstrom=sys_to_angstrom,
+            link_numbers=[spec.atomic_number for spec in specs],
         )
         eff_energy_scale = (
             auto_energy
