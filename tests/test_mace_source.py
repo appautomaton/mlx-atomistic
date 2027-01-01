@@ -6,18 +6,22 @@ weights are random, so these tests prove equations and conventions, not a publis
 
 import copy
 import dataclasses
+import itertools
 import math
+import types
 
 import numpy as np
 import pytest
 
 from mlx_atomistic import _mace_source, mace
 from mlx_atomistic._mace_source import read_mace
+from mlx_atomistic._module_archive import read_module_archive
 from mlx_atomistic._module_record import ModuleRecord, Named
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from tests.helpers import mace_interface as interface
 from tests.helpers import mace_source_form as source
 from tests.helpers.mace_source_form import Settings, evaluate, random_record
+from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
 
@@ -29,6 +33,10 @@ LIMITS = {
     "derivative": 1e-10,
     "rounded_table": 1e-6,
     "control": 1e-6,
+    "constant": 1e-12,
+    "recorded_energy": 1e-9,  # eV. Upstream allows 1e-6 between machines.
+    "recorded_force": 1e-8,  # eV/Angstrom
+    "recorded_stress": 1e-10,  # eV/Angstrom^3
 }
 
 NONLINEAR = "RealAgnosticResidualNonLinearInteractionBlock"
@@ -50,6 +58,51 @@ CASES = {
     "vector, one density": Settings(correlation=1, layers=3),
     "tensor": Settings(hidden="3x0e+3x1o+3x2e", l_max=3, correlation=3, layers=3, first=RESIDUAL),
     "tensor, reduced tables": Settings(hidden="3x0e+3x1o+3x2e", correlation=3, reduced=True),
+    # The options of MACE-MH-1 with few channels.
+    "nonlinear": Settings(
+        edge="3x0e+3x1o",
+        edge_first=True,
+        l_max=3,
+        correlation=3,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        one_product=True,
+        repulsion=True,
+        agnesi=True,
+        heads=("first", "second"),
+        old_gate=True,
+    ),
+    "nonlinear, tensor": Settings(
+        hidden="3x0e+3x1o+3x2e",
+        edge="5x0e+5x1o+5x2e",
+        first=NONLINEAR,
+        later=NONLINEAR,
+        layers=3,
+        radial=(7,),
+        reduced=True,
+        heads=("first", "second"),
+        readout="NonLinearBiasReadoutBlock",
+    ),
+    "nonlinear, scalar": Settings(
+        kind="MACE",
+        hidden="4x0e",
+        l_max=1,
+        correlation=3,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        repulsion=True,
+    ),
+    "nonlinear, one layer": Settings(layers=1, first=NONLINEAR, later=NONLINEAR, one_product=True),
+    "edge channels": Settings(edge="2x0e+2x1o", edge_first=True, l_max=3),
+    "edge channels, not in the first layer": Settings(
+        edge="6x0e+6x1o", l_max=1, layers=3, first=RESIDUAL
+    ),
+    "repulsion": Settings(repulsion=True, heads=("first", "second"), agnesi=True),
+    "repulsion, no scale": Settings(kind="MACE", repulsion=True, cutoff_power=6),
+    "readout with a bias": Settings(
+        heads=("first", "second", "third"), readout="NonLinearBiasReadoutBlock"
+    ),
+    "one layer": Settings(layers=1, heads=("first", "second"), correlation=3),
 }
 
 NUMBERS = np.array([8, 1, 6, 1, 8])
@@ -57,6 +110,22 @@ POSITIONS = np.array(
     [[0.1, 0.0, 0.2], [1.1, 0.3, -0.1], [-0.5, 1.2, 0.4], [0.7, -0.9, 1.3], [1.9, 1.5, 1.1]]
 )
 CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
+
+
+CONFIG = mace.MACEConfig
+SUPPORTED = {field.name for field in dataclasses.fields(CONFIG)}
+
+
+@pytest.fixture(autouse=True)
+def documented_settings(monkeypatch):
+    """Accept the documented settings on a branch where the network does not have them yet."""
+
+    def config(**settings):
+        known = set(settings) <= SUPPORTED
+        return CONFIG(**settings) if known else types.SimpleNamespace(**settings)
+
+    if "nonlinear" not in SUPPORTED:
+        monkeypatch.setattr(mace, "MACEConfig", config)
 
 
 def relative(value, expected):
@@ -70,15 +139,28 @@ def convert(record, head=None):
     return stored.settings, parameters
 
 
-def documented_network(settings, parameters):
+def documented_network(settings, parameters, numbers=NUMBERS, positions=POSITIONS, cell=CELL):
     """Evaluate the documented network with the same pairs as the reference."""
-    sender, receiver, shifts = source._edges(POSITIONS, CELL, settings["cutoff"])
+    positions, cell = np.array(positions, float), np.array(cell, float)
+    sender, receiver, shifts = source._edges(positions, cell, settings["cutoff"])
     edges = receiver, sender, -shifts
 
     def energies(positions, cell):
-        return interface.atom_energies(settings, parameters, NUMBERS, positions, edges, cell)
+        return interface.atom_energies(settings, parameters, numbers, positions, edges, cell)
 
-    return energies(POSITIONS + 0j, CELL).real, *source.derivatives(energies, POSITIONS, CELL)
+    return energies(positions + 0j, cell).real, *source.derivatives(energies, positions, cell)
+
+
+def network(result, numbers=NUMBERS, positions=POSITIONS, cell=CELL):
+    """Evaluate the network of this package in FP64 on the CPU, in eV and Angstrom."""
+    if isinstance(result.config, types.SimpleNamespace):
+        pytest.skip("the network on this branch does not have these settings yet")
+    model = mace.MACEModel(result.config, parameters=result.parameters, dtype=mx.float64)
+    term = mace.MACEForceTerm(model, numbers)
+    positions, cell = np.array(positions, float), None if cell is None else np.array(cell, float)
+    _, forces, virial = term.energy_forces_virial(positions, cell)
+    values = term.per_atom_energies(positions, cell), np.array(forces), np.array(virial)
+    return [value / EV_TO_KJ_MOL_CODATA for value in values]
 
 
 def network_part(settings, atoms):
@@ -162,29 +244,81 @@ def test_the_documented_network_reproduces_the_stored_model(name, head):
 @pytest.mark.parametrize(("name", "head"), [(n, h) for n, s in CASES.items() for h in s.heads])
 def test_the_network_reproduces_the_stored_model(name, head):
     record = random_record(CASES[name])
-    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
     result = read_mace(record, head=head)
     assert result.head == head
-    model = mace.MACEModel(result.config, parameters=result.parameters, dtype=mx.float64)
-    term = mace.MACEForceTerm(model, NUMBERS)
-    atoms = term.per_atom_energies(POSITIONS, CELL) / EV_TO_KJ_MOL_CODATA
-    _, forces, virial = term.energy_forces_virial(POSITIONS, CELL)
+    atoms, forces, virial = network(result)
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
     settings = result.config.to_dict()
     ours, theirs = (network_part(settings, values) for values in (atoms, expected.atoms))
     assert relative(ours, theirs) < LIMITS["energy"]
-    assert relative(np.array(forces) / EV_TO_KJ_MOL_CODATA, expected.forces) < LIMITS["derivative"]
-    assert relative(np.array(virial) / EV_TO_KJ_MOL_CODATA, expected.virial) < LIMITS["derivative"]
+    assert relative(forces, expected.forces) < LIMITS["derivative"]
+    assert relative(virial, expected.virial) < LIMITS["derivative"]
 
 
-def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only():
+@pytest.mark.parametrize("name", source.RECORDED)
+@pytest.mark.parametrize("which", ["documented network", "network"])
+def test_the_converted_model_has_the_energies_that_upstream_recorded(which, name):
+    """Compare with numbers that upstream itself has produced. No reference is in between."""
+    result, case = read_mace(source.tiny_record()), source.RECORDED[name]
+    structure = case["numbers"], case["positions"], case.get("cell")
+    if which == "network":
+        atoms, forces, virial = network(result, *structure)
+    else:
+        settings, parameters = convert(source.tiny_record())
+        cell = np.zeros((3, 3)) if structure[2] is None else structure[2]
+        atoms, forces, virial = documented_network(settings, parameters, *structure[:2], cell)
+    assert np.abs(atoms - case["energies"]).max() < LIMITS["recorded_energy"]
+    assert np.abs(forces - case["forces"]).max() < LIMITS["recorded_force"]
+    if "stress" in case:
+        stress = -virial / np.linalg.det(case["cell"])
+        assert np.abs(stress - case["stress"]).max() < LIMITS["recorded_stress"]
+
+
+def test_the_constant_of_the_gate():
+    points, weights = np.polynomial.hermite_e.hermegauss(80)
+    second = np.sum(weights / (1 + np.exp(-points)) ** 2) / math.sqrt(2 * math.pi)
+    for value in (_mace_source._GATE_SCALE, interface.GATE_SCALE):
+        assert abs(value - second**-0.5) < LIMITS["constant"]
+
+
+def test_wrong_readings_of_the_new_parts_change_the_energy():
+    """Each control undoes one step of the conversion."""
+    settings, parameters = convert(random_record(CASES["nonlinear"]), "second")
+
+    def energies(parameters, **changes):
+        atoms, _, _ = documented_network({**settings, **changes}, parameters)
+        return network_part(settings, atoms)
+
+    expected = energies(parameters)
+    functions, elements = settings["bessel_functions"], len(settings["elements"])
+    exchange = np.r_[: functions + 2 * elements]
+    exchange[functions:] = np.roll(exchange[functions:], elements)
+    wrong = {
+        "sender and receiver": {"layers.1.radial.0.weight": lambda w: w[:, exchange]},
+        "order of the gates": {"layers.1.gate.weight": lambda w: w[::-1]},
+        "order of the paths in a gate": {"layers.1.gate.weight": lambda w: w[:, ::-1]},
+        "factor of the gate": {"layers.0.remix.weight": lambda w: w * [[[1]], *[[[1.001]]] * 3]},
+        "part of the atom itself": {"layers.1.own.weight": lambda w: 0 * w},
+        "parts of the divisor": {"layers.0.divisor.weight": lambda w: w[::-1]},
+    }
+    for changes in wrong.values():
+        changed = parameters | {name: change(parameters[name]) for name, change in changes.items()}
+        assert relative(energies(changed), expected) > LIMITS["control"]
+    # The repulsion has the scale of the head in this class and none in the other one.
+    assert settings["repulsion_scale"] == settings["scale"] != 1
+    assert relative(energies(parameters, repulsion_scale=1.0), expected) > LIMITS["control"]
+
+
+@pytest.mark.parametrize("name", ["vector", "nonlinear"])
+def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only(name):
     """Separate the rounding of the file from an error of the mapping.
 
     Exact numbers replace the coupling tables and the constants of the file. With exact values in
     these places the file and our network agree, although all weights are still rounded.
     """
-    record = random_record(CASES["vector"])
+    record, head = random_record(CASES[name]), CASES[name].heads[-1]
     single = source.with_type(record, np.float32)
-    _, _, uses = _mace_source._read(single, None)
+    _, _, uses = _mace_source._read(single, head)
     exact = copy.deepcopy(single)
     for use in uses:
         if use.use == "constant" or ".U_matrix_" in use.path:
@@ -192,9 +326,9 @@ def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only():
             source.find(exact, path).tensors[name] = source.find(record, path).tensors[name]
     errors = []
     for stored in (exact, single):
-        settings, parameters = convert(stored)
+        settings, parameters = convert(stored, head)
         atoms, _, _ = documented_network(settings, parameters)
-        expected = evaluate(stored, NUMBERS, POSITIONS, CELL).atoms
+        expected = evaluate(stored, NUMBERS, POSITIONS, CELL, head).atoms
         errors.append(relative(*(network_part(settings, v) for v in (atoms, expected))))
     assert errors[0] < LIMITS["energy"]
     assert LIMITS["energy"] < errors[1] < LIMITS["rounded_table"]
@@ -220,6 +354,38 @@ def test_the_mask_of_the_heads_decides_what_can_be_left_out():
     assert relative(results[width], results[2 * width]) > LIMITS["control"]
 
 
+def test_weights_between_heads_are_masked_as_in_later_versions_of_upstream(monkeypatch):
+    """mace-torch up to 0.3.14 has no mask after the first layer of the readout with a bias."""
+    record = random_record(CASES["readout with a bias"])
+    result = read_mace(record, head="second")
+    assert any("0.3.14" in note for note in result.notes)
+    right = source.head_mask
+
+    def energy():
+        return evaluate(record, NUMBERS, POSITIONS, CELL, "second").parts["network"]
+
+    def convert_and_evaluate():
+        settings, parameters = convert(record, "second")
+        atoms, _, _ = documented_network(settings, parameters)
+        return network_part(settings, atoms) / settings["scale"]
+
+    assert relative(convert_and_evaluate(), energy()) < LIMITS["energy"]
+    calls = itertools.count()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            source, "head_mask", lambda *a: right(*a) if next(calls) % 2 else np.ones(a[:2])
+        )
+        older = energy()
+    assert relative(older, convert_and_evaluate()) > LIMITS["control"]
+
+    # Without such weights all versions agree, and there is nothing to say.
+    middle = source.find(record, "readouts.1.linear_mid")
+    width, heads = CASES["readout with a bias"].readout_width, 3
+    inside = np.kron(np.eye(heads), np.ones((width, width))).ravel()
+    middle.tensors["weight"] = middle.tensors["weight"] * inside
+    assert not any("0.3.14" in note for note in read_mace(record, head="second").notes)
+
+
 @pytest.mark.parametrize("head", [None, "third"])
 def test_a_model_with_several_heads_needs_a_known_name(head):
     with pytest.raises(ValueError, match="first, second"):
@@ -235,7 +401,10 @@ def test_a_model_with_one_head_refuses_another_name():
 # The use of every tensor
 
 
-@pytest.mark.parametrize("name", ["scalar, two heads", "scalar, reduced tables"])
+@pytest.mark.parametrize(
+    "name",
+    ["scalar, two heads", "scalar, reduced tables", "nonlinear", "nonlinear, tensor", "one layer"],
+)
 def test_every_tensor_is_listed_once_with_its_type(name):
     record = source.with_type(random_record(CASES[name]), np.float32)
     result = read_mace(record, head=CASES[name].heads[-1])
@@ -246,12 +415,71 @@ def test_every_tensor_is_listed_once_with_its_type(name):
         assert use.use in ("used", "constant")
     notes = {use.path: use.note for use in result.tensors}
     if len(CASES[name].heads) > 1:
-        for path in ("atomic_energies_fn.atomic_energies", "readouts.1.linear_2.weight"):
+        last = "readouts.0.linear" if CASES[name].layers == 1 else "readouts.1.linear"
+        readouts = [path for path in notes if path.startswith(last) and path.endswith("weight")]
+        for path in ("atomic_energies_fn.atomic_energies", *readouts):
             assert "second" in notes[path]
     assert 0 < result.table_error < LIMITS["rounded_table"]
     assert 0 < max(use.deviation for use in result.tensors) < LIMITS["rounded_table"]
     assert "float32" in result.notes[0]
-    assert ("confirm the signs" in result.notes[-1]) is not CASES[name].reduced
+    shown = any("confirm the signs" in note for note in result.notes)
+    assert shown is not CASES[name].reduced
+
+
+@pytest.mark.parametrize("old_gate", [False, True])
+@pytest.mark.parametrize(
+    "name", ["nonlinear", "edge channels", "repulsion", "readout with a bias", "one layer"]
+)
+def test_the_bytes_of_a_file_give_the_same_model(name, old_gate, tmp_path):
+    """The reader gives read-only records and leaves out code, unlike the generator."""
+    settings = dataclasses.replace(CASES[name], old_gate=old_gate)
+    record, head = random_record(settings), settings.heads[-1]
+    path = tmp_path / "network.model"
+    path.write_bytes(module_archive(record, code=[b"compiled"]))
+    found, expected = (
+        read_mace(root, head=head) for root in (read_module_archive(path).root, record)
+    )
+    assert vars(found.config) == vars(expected.config)
+    assert found.tensors == expected.tensors and found.notes == expected.notes
+    assert found.parameters.keys() == expected.parameters.keys()
+    for key, value in expected.parameters.items():
+        assert np.array_equal(found.parameters[key], value)
+
+
+def test_leftovers_of_older_versions_are_listed_as_unused():
+    """``mace/tools/checkpoint.py`` names these tensors of older ZBL modules."""
+    record = random_record(CASES["repulsion"])
+    block = source.find(record, "pair_repulsion_fn")
+    cutoff = {"p": np.array(5, np.int32), "r_max": np.array(3.5)}
+    block.tensors["r_max"] = np.array(3.5)
+    block.children["cutoff"] = ModuleRecord("mace.modules.radial.PolynomialCutoff", {}, cutoff, {})
+    result = read_mace(record, head="first")
+    unused = {use.path: use.note for use in result.tensors if use.use == "unused"}
+    names = {"r_max", "cutoff.p", "cutoff.r_max"}
+    assert set(unused) == {f"pair_repulsion_fn.{name}" for name in names}
+    assert all("covalent radii" in note for note in unused.values())
+
+
+def test_settings_that_an_older_file_lacks_follow_from_its_blocks():
+    """The published MACE-MH-1 is such a file, see ``mace/tools/scripts_utils.py``."""
+    old, missing = CASES["nonlinear"], ("use_edge_irreps_first", "keep_last_layer_irreps")
+    for first, edges in ((True, (3, 3)), (False, (4, 3))):
+        record = random_record(dataclasses.replace(old, edge_first=first))
+        assert not set(missing) & set(record.attributes)
+        result = read_mace(record, head="first")
+        assert result.config.edge_channels == edges
+        assert any(all(name in note for name in missing) for note in result.notes)
+    new = read_mace(random_record(dataclasses.replace(old, old_gate=False)), head="first")
+    assert not any("does not store" in note for note in new.notes)
+
+    # The blocks also show edge channels that neither the model nor the block names.
+    for path, name in (("", "edge_irreps"), ("interactions.0", "edge_irreps")):
+        record = edit(random_record(CASES["edge channels"]), path, **{name: None})
+        if path:
+            assert read_mace(record).config.edge_channels == (2, 2)
+        else:
+            with pytest.raises(ValueError, match="does not fit the edge channels"):
+                read_mace(record)
 
 
 # Refusals
@@ -267,19 +495,20 @@ def edit(record, path, **changes):
         if place is None:
             place = module.tensors if isinstance(value, np.ndarray) else module.attributes
         value = value(place[name]) if callable(value) else value
-        place.pop(name, None)
-        if value is not None:
+        if value is None:
+            del place[name]
+        else:
             place[name] = value
     return record
 
 
 UNSUPPORTED = {
-    "cutoff after the radial network": Settings(apply_cutoff=False),
-    "not supported in this place": Settings(first=NONLINEAR, later=NONLINEAR, apply_cutoff=True),
-    "edge channels": Settings(edge="2x0e+2x1o"),
-    "ZBL repulsion": Settings(repulsion=True),
-    "NonLinearBiasReadoutBlock": Settings(readout="NonLinearBiasReadoutBlock"),
-    "LinearReadoutBlock": Settings(layers=1),
+    "for nonlinear blocks only": Settings(apply_cutoff=False),
+    "jumps at the cutoff": Settings(first=NONLINEAR, later=NONLINEAR, apply_cutoff=True),
+    "Residual.* is not supported in this place": Settings(later=NONLINEAR, apply_cutoff=True),
+    "InteractionBlock is not supported in this place": Settings(first=NONLINEAR),
+    "the same number for each degree": Settings(edge="2x0e+3x1o"),
+    "for each degree of the features 4x0e.4x1o": Settings(edge="2x0e"),
     "same number of 0e, 1o and 2e": Settings(hidden="4x0e+4x1e"),
 }
 
@@ -288,9 +517,7 @@ UNSUPPORTED = {
 def test_unsupported_models_are_refused_before_a_calculation(message, monkeypatch):
     settings = UNSUPPORTED[message]
     if "1e" in settings.hidden:
-        record = random_record(Settings())
-        irreps = {"irreps_out": settings.hidden}
-        record = edit(record, "products.0.linear", **irreps)
+        record = edit(random_record(Settings()), "products.0.linear", irreps_out=settings.hidden)
     else:
         record = random_record(settings)
     monkeypatch.setattr(_mace_source, "_convert", lambda stored: pytest.fail("calculated"))
@@ -313,7 +540,7 @@ CHANGED = [
     ("interactions.0.linear", {"irreps_in": "4x0e"}, "irreps_in"),
     ("interactions.0.linear", {"instructions": lambda i: i[::-1]}, "order or the factors"),
     ("interactions.0.conv_tp_weights.layer0.act", {"f": Named("torch.tanh")}, "torch.tanh"),
-    ("interactions.0.conv_tp_weights.layer0.act", {"cst": 1.0}, "normalization of SiLU"),
+    ("interactions.0.conv_tp_weights.layer0.act", {"cst": 1.0}, "is no normalization"),
     ("radial_embedding.bessel_fn", {"bessel_weights": lambda w: w * 1.001}, "constant"),
     ("radial_embedding.bessel_fn", {"kind": "mace.modules.radial.GaussianBasis"}, "GaussianBasis"),
     ("spherical_harmonics", {"normalization": "integral"}, "normalization"),
@@ -322,18 +549,81 @@ CHANGED = [
 ]
 
 
-@pytest.mark.parametrize(("path", "changes", "message"), CHANGED)
-def test_an_unknown_or_changed_part_is_refused(path, changes, message, monkeypatch):
-    record = random_record(CASES["scalar"])
+BLOCK, GATE = "interactions.1", "interactions.1.equivariant_nonlin"
+NEW_CHANGED = [
+    ("", {"pair_repulsion": None}, "pair_repulsion"),
+    ("", {"pair_repulsion_fn": None}, "pair_repulsion"),
+    ("", {"apply_cutoff": True}, "apply_cutoff"),
+    ("", {"use_edge_irreps_first": False}, "does not fit the edge channels"),
+    ("", {"edge_irreps": "2x0e+2x1o"}, "does not fit the edge channels"),
+    ("", {"edge_irreps": None}, "does not fit the edge channels"),
+    ("", {"keep_last_layer_irreps": True}, "keep_last_layer_irreps"),
+    ("", {"use_agnostic_product": False}, "use_agnostic_product"),
+    ("radial_embedding", {"apply_cutoff": None}, "apply_cutoff"),
+    ("pair_repulsion_fn", {"a_exp": np.array(0.23)}, "a_exp differs"),
+    ("pair_repulsion_fn", {"c": lambda c: c[::-1]}, "c differs"),
+    ("pair_repulsion_fn", {"p": np.array(6, np.int32)}, "another power"),
+    ("pair_repulsion_fn", {"covalent_radii": lambda r: r[:5]}, "no value for some elements"),
+    ("pair_repulsion_fn", {"trained": np.array(1.0)}, "pair_repulsion_fn.trained"),
+    (BLOCK, {"alpha": None}, "alpha is missing"),
+    (BLOCK, {"gamma": np.array(1.0)}, "interactions.1.gamma"),
+    (BLOCK, {"edge_irreps": "4x0e+4x1o"}, "irreps_in1"),
+    (BLOCK, {"irreps_nonlin": "4x0e"}, "irreps_nonlin"),
+    (BLOCK, {"transpose_mul_ir": "swap"}, "transpose_mul_ir"),
+    (BLOCK, {"linear_res": None}, "linear_res is missing"),
+    (f"{BLOCK}.target_embedding", {"irreps_out": "5x0e"}, "irreps_out"),
+    (f"{BLOCK}.conv_tp_weights", {"hs": (1, 2)}, "hs"),
+    (f"{BLOCK}.conv_tp_weights.net.1", {"eps": 1e-3}, "eps"),
+    (f"{BLOCK}.conv_tp_weights.net.1", {"elementwise_affine": False}, "elementwise_affine"),
+    (f"{BLOCK}.conv_tp_weights.net.2", {"kind": "torch.nn.modules.activation.GELU"}, "GELU"),
+    (f"{BLOCK}.conv_tp_weights.net", {"1": None}, "not numbered"),
+    (f"{BLOCK}.density_fn.net.0", {"bias": None}, "bias is missing"),
+    (f"{BLOCK}.density_fn.net.3", {"in_features": 32}, "do not fit 64 values"),
+]
+NEW_GATE = [
+    (GATE, {"_act_gate": Named("torch.nn.functional.silu")}, "_act_gate"),
+    (GATE, {"_gate_cst": 1.0}, "_gate_cst"),
+    (GATE, {"_gated_info": lambda g: g[::-1]}, "_gated_info"),
+    (GATE, {"_layout_is_ir_mul": True}, "_layout_is_ir_mul"),
+]
+OLD_GATE = [
+    (f"{GATE}.act_gates.acts.1", {"cst": 1.7}, "one activation|normalization"),
+    (f"{GATE}.sc", {"irreps_outs": lambda i: i[::-1]}, "irreps_outs"),
+    (f"{GATE}.sc.cut", {"instructions": ((1,), (0,), (2, 3, 4))}, "instructions"),
+    (f"{GATE}.mul", {"instructions": lambda i: i[::-1]}, "order or the factors"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "path", "changes", "message"),
+    [
+        *(("scalar", *row) for row in CHANGED),
+        *(("nonlinear, new file", *row) for row in NEW_CHANGED + NEW_GATE),
+        *(("nonlinear", *row) for row in OLD_GATE),
+        (
+            "readout with a bias",
+            "readouts.1.linear_mid",
+            {"bias": lambda b: b[1:]},
+            "bias has the shape",
+        ),
+        ("readout with a bias", "readouts.1", {"num_heads": 2}, "num_heads = 2"),
+    ],
+)
+def test_an_unknown_or_changed_part_is_refused(name, path, changes, message, monkeypatch):
+    if name == "nonlinear, new file":
+        settings = dataclasses.replace(CASES["nonlinear"], old_gate=False)
+    else:
+        settings = CASES[name]
+    record, head = random_record(settings), settings.heads[0]
     if "kind" in changes:
-        parent, _, name = path.rpartition(".")
+        parent, _, child = path.rpartition(".")
         changed = dataclasses.replace(source.find(record, path), kind=changes["kind"])
-        record = edit(record, parent, **{name: changed}) if path else changed
+        record = edit(record, parent, **{child: changed}) if path else changed
     else:
         record = edit(record, path, **changes)
     monkeypatch.setattr(_mace_source, "_convert", lambda stored: pytest.fail("calculated"))
     with pytest.raises(ValueError, match=message):
-        read_mace(record)
+        read_mace(record, head=head)
 
 
 def test_wrong_coupling_tables_are_refused():

@@ -19,7 +19,6 @@ close numbers.
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import math
 from dataclasses import dataclass
@@ -27,7 +26,8 @@ from functools import cache
 
 import numpy as np
 
-from mlx_atomistic._module_record import ModuleRecord, Named, Skipped
+from mlx_atomistic._module_record import ModuleRecord, Named
+from tests.helpers.module_archive_writer import GRAPH_MODULE, skipped
 
 STEP = 1e-30
 SILU = Named("torch.nn.functional.silu")
@@ -327,6 +327,8 @@ class Settings:
     references: tuple | None = None
     scale: tuple | None = None
     shift: tuple | None = None
+    # The layout of mace-torch 0.3.14 instead of 0.3.18. The equations are the same, apart from the
+    # readout with a bias for several heads.
     old_gate: bool = False
 
 
@@ -346,8 +348,13 @@ def _list(records, kind="ModuleList"):
 
 
 def _compiled(*names):
-    digest = hashlib.sha256(b"compiled").hexdigest()
-    return {"__codegen__": {name: Skipped("TorchScript", 8, digest) for name in names}}
+    return {"__codegen__": {name: skipped("TorchScript", 40) for name in names}}
+
+
+def _graphs(count):
+    """Return a list of traced contractions. They repeat the settings and are not evaluated."""
+    graphs = {str(index): skipped(GRAPH_MODULE, 90) for index in range(count)}
+    return ModuleRecord("torch.nn.modules.container.ModuleList", graphs, {}, {})
 
 
 def _mask(terms, used):
@@ -378,6 +385,7 @@ def _linear(before, after, numbers, biases=False):
             "instructions": tuple(instructions),
             "weight_numel": count,
             "bias_numel": bias.size,
+            "_optimize_einsums": True,
             **_compiled("_compiled_main"),
         },
         {
@@ -414,6 +422,8 @@ def _tensor_product(kind, first, second, after, instructions, weight):
             "internal_weights": weight.size > 0,
             "shared_weights": weight.size > 0,
             "weight_numel": sum(math.prod(entry[-1]) for entry in instructions),
+            "_specialized_code": True,
+            "_optimize_einsums": True,
             "_profiling_str": kind.rpartition(".")[2],
             **_compiled("_compiled_main_left_right", "_compiled_main_right"),
         },
@@ -471,6 +481,7 @@ def _plain_network(widths, numbers):
     for index, (before, after) in enumerate(itertools.pairwise(widths)):
         last = index == len(widths) - 2
         attributes = {"h_in": before, "h_out": after, "var_in": 1, "var_out": 1}
+        attributes["_profiling_str"] = f"Layer({before}->{after})"
         layers[f"layer{index}"] = _module(
             "e3nn.nn._fc._Layer",
             {**attributes, "act": None} if last else attributes,
@@ -522,10 +533,27 @@ def _gate(after, old):
         "_irreps_out": render(first + gated),
     }
     if old:
+        groups = [simplify(terms) for terms in (first, gates, gated)]
+        outs = tuple(render(terms) for terms in groups)
+        stops = np.cumsum([len(terms) for terms in groups]).tolist()
+        cut = _module(
+            "e3nn.nn._extract.Extract",
+            {
+                "irreps_in": "+".join(outs),
+                "irreps_outs": outs,
+                "instructions": tuple(
+                    tuple(range(stop - len(terms), stop))
+                    for stop, terms in zip(stops, groups, strict=True)
+                ),
+                **_compiled("_compiled_forward"),
+            },
+        )
         return before, _module(
             "e3nn.nn._gate.Gate",
-            {**attributes, "irreps_gates": render(simplify(gates))},
-            sc=_module("e3nn.nn._gate._Sortcut", {"irreps_in": before}),
+            {**attributes, "irreps_gates": outs[1]},
+            sc=_module(
+                "e3nn.nn._gate._Sortcut", {"irreps_outs": outs, "irreps_in": before}, cut=cut
+            ),
             act_scalars=_activation(first, SILU),
             act_gates=_activation(gates, SIGMOID),
             mul=_tensor_product(
@@ -540,15 +568,28 @@ def _gate(after, old):
                 _array([]),
             ),
         )
+    count, opening = scalars(first), scalars(gates)
+    slices, start, offset = [], count + opening, 0
+    for copies, degree, _ in gated:
+        length = copies * (2 * degree + 1)
+        slices.append((start, length, 2 * degree + 1, copies, offset))
+        start, offset = start + length, offset + copies
     return before, _module(
         "mace.modules.gate.GatedEquivariantBlock",
         {
-            **attributes,
             "_layout_is_ir_mul": False,
+            **attributes,
+            "_s_start": 0,
+            "_s_len": count,
+            "_g_start": count,
+            "_g_len": opening,
+            "_gated_info": tuple(slices),
             "_act_scalar": SILU,
             "_scalar_cst": sampled_scale(SILU.name),
             "_act_gate": SIGMOID,
             "_gate_cst": sampled_scale(SIGMOID.name),
+            "_has_act_scalar": True,
+            "_has_act_gate": True,
         },
     )
 
@@ -585,7 +626,11 @@ def _interaction(settings, name, before, hidden, edge, numbers):
     network = _normalized_network if nonlinear else _plain_network
     children["conv_tp_weights"] = network(widths, numbers)
     tensors = {"avg_num_neighbors": _array(settings.neighbors)}
-    extra = {}
+    extra = {"transpose_mul_ir": None, "transpose_ir_mul": None} if nonlinear else {}
+    if settings.old_gate:
+        extra["avg_num_neighbors"] = float(tensors.pop("avg_num_neighbors"))
+    else:
+        extra = {}
     if nonlinear:
         children["skip_tp"] = _linear(before, hidden, numbers)
         children["reshape"] = _reshape(target)
@@ -653,6 +698,7 @@ def _contraction(settings, degree, elements, numbers):
             "num_features": channels,
             "coupling_irreps": render(harmonic_terms(settings.l_max)),
             "correlation": settings.correlation,
+            "graph_opt_main": skipped(GRAPH_MODULE, 90),
         },
         {
             **{f"U_matrix_{order}": _array(table) for order, table in tables.items()},
@@ -660,11 +706,11 @@ def _contraction(settings, degree, elements, numbers):
             **flags,
             "weights_max_zeroed": _array(False, bool),
         },
-        contractions_weighting=_list([]),
-        contractions_features=_list([]),
+        contractions_weighting=_graphs(len(weights)),
+        contractions_features=_graphs(len(weights)),
         weights=ModuleRecord(
             "torch.nn.modules.container.ParameterList",
-            {},
+            {"_size": len(weights)},
             {str(index): _array(weight) for index, weight in enumerate(weights)},
             {},
         ),
@@ -785,9 +831,12 @@ def random_record(settings, numbers=None):
         "use_agnostic_product": settings.one_product,
         "use_so3": False,
         "use_last_readout_only": False,
-        "use_edge_irreps_first": settings.edge_first,
-        "keep_last_layer_irreps": False,
     }
+    if not settings.old_gate:
+        attributes |= {
+            "use_edge_irreps_first": settings.edge_first,
+            "keep_last_layer_irreps": False,
+        }
     children = {
         "node_embedding": _module(
             "mace.modules.blocks.LinearNodeEmbeddingBlock",
@@ -808,6 +857,7 @@ def random_record(settings, numbers=None):
             "_ls_list": tuple(range(settings.l_max + 1)),
             "_lmax": settings.l_max,
             "_is_range_lmax": True,
+            "_prof_str": f"spherical_harmonics({list(range(settings.l_max + 1))})",
         },
     )
     references = settings.references
@@ -1299,3 +1349,134 @@ def evaluate(record, numbers, positions, cell=None, head=None):
     still = {name: value.real for name, value in parts(positions + 0j, cell).items()}
     forces, virial = derivatives(lambda *moved: parts(*moved)["total"], positions, cell)
     return Evaluation(still.pop("total"), still, forces, virial)
+
+
+# Recorded numbers of upstream
+
+
+# Energies, forces and stresses that upstream records for a model that it builds from the seed
+# 20260810 and never trains: `mace/tests/golden/references/tiny_mace_e3nn_cpu_fp64.json` and
+# `mace/tests/golden/fixtures/*.xyz` at commit 79e484ac, MIT License, ACEsuit. The weights are not
+# stored there. They follow from the seed.
+TINY = Settings(
+    kind="MACE",
+    hidden="16x0e+16x1o",
+    l_max=2,
+    correlation=3,
+    radial=(64, 64, 64),
+    bessel=8,
+    cutoff=3.5,
+    cutoff_power=5,
+    repulsion=True,
+    readout_width=8,
+    neighbors=8.0,
+    references=(-1.5, -5.25, -8.75),
+)
+RECORDED = {
+    "short dimer": {
+        "numbers": [6, 8],
+        "positions": [[0, 0, 0], [0, 0, 0.62]],
+        "energies": [0.19583362365333734, -3.3259539115582983],
+        "forces": [[0, 0, -81.4623127079839], [0, 0, 81.4623127079839]],
+    },
+    "slab": {
+        "numbers": [6, 8, 6, 1],
+        "positions": [
+            [0.30973393, 0.37079747, 0.19706319],
+            [2.27804517, 0.54135334, 0.34158802],
+            [0.52615052, 2.33688945, 1.54426787],
+            [2.50675500, 2.21299481, 1.66164688],
+        ],
+        "cell": [[4, 0, 0], [0, 4, 0], [0, 0, 12]],
+        "energies": [-5.245416445777622, -8.7601623608898, -5.252902072732683, -1.4898387027610482],
+        "forces": [
+            [0.00161650879330804, 0.00905663910393515, 0.02331626973011662],
+            [-0.002573472015574188, -0.028746304299915957, -0.01345620167652025],
+            [-0.005179499346067454, 5.981375545001345e-05, -0.02065806240880169],
+            [0.006136462568333603, 0.019629851440530796, 0.010797994355205325],
+        ],
+        "stress": [
+            [0.0001487945962325653, -1.305825735241757e-05, -8.52909701686082e-06],
+            [-1.305825735241757e-05, 0.00022951823789919203, -0.00012851868169854908],
+            [-8.52909701686082e-06, -0.00012851868169854908, 7.271264166285796e-05],
+        ],
+    },
+    "triclinic crystal": {
+        "numbers": [8, 6, 1, 8, 6, 1],
+        "positions": [
+            [0.38660089, 0.43419621, 0.35159478],
+            [2.78956776, 0.91253001, 2.25688203],
+            [1.34772579, 2.80883417, 2.34990180],
+            [3.34863251, 2.60399222, 0.16497031],
+            [1.93038522, 1.75522364, 1.32543608],
+            [4.90039750, 4.21908802, 3.49690121],
+        ],
+        "cell": [[4.3, 0, 0], [1.05, 4.1, 0], [0.65, 0.85, 4.45]],
+        "energies": [
+            -8.75491701477195,
+            -5.223745497604806,
+            -1.486221368854727,
+            -8.75824134292011,
+            -5.211838637545303,
+            -1.482279193297557,
+        ],
+        "forces": [
+            [0.010587713783931101, -0.0036882355295639485, 0.009582631787307817],
+            [0.014122166133935571, -0.03002900303357072, 0.016336396338137125],
+            [-0.008317307110546259, 0.01675948011796054, -0.0048902626272549436],
+            [0.0047646990214510986, 0.009895122894551914, -0.011664163819428542],
+            [-0.02520301118068075, 0.04465180462363881, -0.06127872386668802],
+            [0.004045739351909236, -0.037589169073016584, 0.05191412218792656],
+        ],
+        "stress": [
+            [-0.0001900552285456206, 0.0010272642273425248, -0.0012356384224181136],
+            [0.0010272642273425248, -0.00016022260473718924, 0.00027054180635431585],
+            [-0.0012356384224181136, 0.00027054180635431585, -0.000443606390342778],
+        ],
+    },
+    "water": {
+        "numbers": [8, 1, 1] * 3,
+        "positions": [
+            [0.00973393, -0.02920253, 0.11606319],
+            [-0.02195483, 0.75435334, -0.48541198],
+            [-0.02384948, -0.77611055, -0.48273213],
+            [2.90675500, 0.36299481, 0.28064688],
+            [2.84459014, 1.15648243, -0.28337594],
+            [2.82626500, -0.39294132, -0.25973253],
+            [1.32201099, 2.59823609, -0.31689857],
+            [1.30212991, 3.38121799, -0.94890892],
+            [1.32324612, 1.84669261, -0.92112220],
+        ],
+        "energies": [
+            -8.730757993844211,
+            -1.4747269193897161,
+            -1.4785435983473079,
+            -8.72960221312568,
+            -1.473634920724663,
+            -1.4768069378702549,
+            -8.734530231123898,
+            -1.4821855926844332,
+            -1.4688146919520693,
+        ],
+        "forces": [
+            [0.01700792632595901, 0.0289256350742563, 0.14384772743250895],
+            [-0.052960329025109075, 0.05133297278271308, -0.04707841577698456],
+            [0.004994530691705181, -0.10842342605484656, -0.08323757753460234],
+            [0.01842156112657619, 0.11139653576428996, 0.20256718116001943],
+            [0.07151380330108635, 0.07476031746381097, -0.03932323900728657],
+            [-0.031059524416909876, -0.22489425162908466, -0.14223453241404665],
+            [-0.015354204642143243, 0.03500428187380024, 0.1374206435630527],
+            [-0.0031736690461882577, 0.0839433207559469, -0.05986204974495078],
+            [-0.009390094314976281, -0.05204538603088621, -0.1120997376777102],
+        ],
+    },
+}
+
+
+def tiny_record():
+    """Return the model that belongs to the recorded numbers.
+
+    ``tiny_scaleshift``, the other small model of upstream, was trained. Its weights do not follow
+    from its seed, so its recorded energies cannot be used here.
+    """
+    return random_record(TINY, SeededNumbers(20260810))

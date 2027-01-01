@@ -5,6 +5,7 @@ energies of upstream belong to a small model that upstream builds from a seed an
 """
 
 import copy
+import dataclasses
 import itertools
 import math
 
@@ -62,6 +63,13 @@ CASES = {
         reduced=True,
         heads=("first", "second", "third"),
     ),
+    "one layer": Settings(
+        layers=1,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        heads=("first", "second"),
+        readout="NonLinearBiasReadoutBlock",
+    ),
 }
 
 NUMBERS = np.array([8, 1, 6, 1, 8])
@@ -84,102 +92,19 @@ def relative(value, expected):
     return np.abs(value - expected).max() / np.abs(expected).max()
 
 
-# Energies, forces and stresses that upstream records for a model that it builds from the seed
-# 20260810 and never trains: `mace/tests/golden/references/tiny_mace_e3nn_cpu_fp64.json` and
-# `mace/tests/golden/fixtures/*.xyz` at commit 79e484ac, MIT License, ACEsuit. The weights are not
-# stored there. They follow from the seed.
-TINY = Settings(
-    kind="MACE",
-    hidden="16x0e+16x1o",
-    l_max=2,
-    correlation=3,
-    radial=(64, 64, 64),
-    bessel=8,
-    cutoff=3.5,
-    cutoff_power=5,
-    repulsion=True,
-    readout_width=8,
-    neighbors=8.0,
-    references=(-1.5, -5.25, -8.75),
-)
-RECORDED = {
-    "short dimer": {
-        "numbers": [6, 8],
-        "positions": [[0, 0, 0], [0, 0, 0.62]],
-        "energies": [0.19583362365333734, -3.3259539115582983],
-        "forces": [[0, 0, -81.4623127079839], [0, 0, 81.4623127079839]],
-    },
-    "slab": {
-        "numbers": [6, 8, 6, 1],
-        "positions": [
-            [0.30973393, 0.37079747, 0.19706319],
-            [2.27804517, 0.54135334, 0.34158802],
-            [0.52615052, 2.33688945, 1.54426787],
-            [2.50675500, 2.21299481, 1.66164688],
-        ],
-        "cell": [[4, 0, 0], [0, 4, 0], [0, 0, 12]],
-        "energies": [-5.245416445777622, -8.7601623608898, -5.252902072732683, -1.4898387027610482],
-        "forces": [
-            [0.00161650879330804, 0.00905663910393515, 0.02331626973011662],
-            [-0.002573472015574188, -0.028746304299915957, -0.01345620167652025],
-            [-0.005179499346067454, 5.981375545001345e-05, -0.02065806240880169],
-            [0.006136462568333603, 0.019629851440530796, 0.010797994355205325],
-        ],
-        "stress": [
-            [0.0001487945962325653, -1.305825735241757e-05, -8.52909701686082e-06],
-            [-1.305825735241757e-05, 0.00022951823789919203, -0.00012851868169854908],
-            [-8.52909701686082e-06, -0.00012851868169854908, 7.271264166285796e-05],
-        ],
-    },
-    "triclinic crystal": {
-        "numbers": [8, 6, 1, 8, 6, 1],
-        "positions": [
-            [0.38660089, 0.43419621, 0.35159478],
-            [2.78956776, 0.91253001, 2.25688203],
-            [1.34772579, 2.80883417, 2.34990180],
-            [3.34863251, 2.60399222, 0.16497031],
-            [1.93038522, 1.75522364, 1.32543608],
-            [4.90039750, 4.21908802, 3.49690121],
-        ],
-        "cell": [[4.3, 0, 0], [1.05, 4.1, 0], [0.65, 0.85, 4.45]],
-        "energies": [
-            -8.75491701477195,
-            -5.223745497604806,
-            -1.486221368854727,
-            -8.75824134292011,
-            -5.211838637545303,
-            -1.482279193297557,
-        ],
-        "forces": [
-            [0.010587713783931101, -0.0036882355295639485, 0.009582631787307817],
-            [0.014122166133935571, -0.03002900303357072, 0.016336396338137125],
-            [-0.008317307110546259, 0.01675948011796054, -0.0048902626272549436],
-            [0.0047646990214510986, 0.009895122894551914, -0.011664163819428542],
-            [-0.02520301118068075, 0.04465180462363881, -0.06127872386668802],
-            [0.004045739351909236, -0.037589169073016584, 0.05191412218792656],
-        ],
-        "stress": [
-            [-0.0001900552285456206, 0.0010272642273425248, -0.0012356384224181136],
-            [0.0010272642273425248, -0.00016022260473718924, 0.00027054180635431585],
-            [-0.0012356384224181136, 0.00027054180635431585, -0.000443606390342778],
-        ],
-    },
-}
-
-
 @pytest.fixture(scope="module")
 def tiny():
-    return random_record(TINY, source.SeededNumbers(20260810))
+    return source.tiny_record()
 
 
-@pytest.mark.parametrize("name", RECORDED)
+@pytest.mark.parametrize("name", source.RECORDED)
 def test_a_seeded_model_has_the_energies_that_upstream_recorded(tiny, name):
-    case = RECORDED[name]
+    case = source.RECORDED[name]
     cell = case.get("cell")
     result = evaluate(tiny, case["numbers"], case["positions"], cell)
     assert np.abs(result.atoms - case["energies"]).max() < LIMITS["recorded_energy"]
     assert np.abs(result.forces - case["forces"]).max() < LIMITS["recorded_force"]
-    if cell:
+    if "stress" in case:
         stress = -result.virial / np.linalg.det(cell)
         assert np.abs(stress - case["stress"]).max() < LIMITS["recorded_stress"]
 
@@ -188,7 +113,7 @@ def test_parameter_counts_are_those_of_upstream(tiny):
     # `num_parameters` in tiny_mace.build.json, and `n_elements` in
     # tiny_scaleshift_train_step_grad_fp64.json. tiny_scaleshift.build.json has no count.
     assert source.parameter_count(tiny) == 37704
-    settings = {**TINY.__dict__, "kind": "ScaleShiftMACE", "references": None}
+    settings = {**source.TINY.__dict__, "kind": "ScaleShiftMACE", "references": None}
     assert source.parameter_count(random_record(Settings(**settings))) == 37704
 
 
@@ -475,6 +400,17 @@ def test_a_missing_mask_of_the_heads_changes_the_energy(records, name):
     record, head = records[name], last_head(name)
     missing = changed(record, "readouts.1", "num_heads", lambda _: 1)
     assert_changes(network_energy(missing, head), network_energy(record, head))
+
+
+def test_both_gates_of_the_nonlinear_block_are_one_equation(records):
+    """Version 0.3.14 uses the gate of e3nn, and later versions have a gate of their own."""
+    record, settings = records["nonlinear"], dataclasses.replace(CASES["nonlinear"], old_gate=True)
+    older = random_record(settings)
+    gates = [source.find(r, "interactions.1.equivariant_nonlin").kind for r in (record, older)]
+    assert gates[0] != gates[1]
+    value, expected = (evaluate(r, NUMBERS, POSITIONS, CELL, "second") for r in (older, record))
+    assert relative(value.atoms, expected.atoms) < LIMITS["energy_symmetry"]
+    assert relative(value.forces, expected.forces) < LIMITS["derivative_symmetry"]
 
 
 def test_other_wrong_readings_change_the_energy(records):
