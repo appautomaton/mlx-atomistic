@@ -1,5 +1,6 @@
 """Explicit real and complex Metal 4 products. Importing this module never creates a GPU stream."""
 
+import logging
 import platform
 import sys
 from contextlib import suppress
@@ -625,22 +626,60 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
     return contractions(ar, br, ai, bi)
 
 
+def _int8_launch(spec: Kernel, mpp):
+    """Resolve the lazy Metal pipeline once, retaining no input or output buffers."""
+    import mlx.core as mx
+
+    selected = None
+
+    def launch(**kwargs):
+        nonlocal selected
+        if selected is not None:
+            return selected(**kwargs)
+        # MLX only builds the pipeline at evaluation. Use the first real tile
+        # so admission, shapes and the Metal stream match the requested work.
+        try:
+            result = mpp(**kwargs)
+            mx.eval(*result)
+        except RuntimeError as error:
+            # A virtual GPU can expose Metal 4 but reject cooperative_tensor.
+            # Never retry a failed command buffer or an unrelated kernel.
+            reason = str(error)
+            if (
+                f"Unable to load kernel custom_kernel_{spec.name}_" not in reason
+                or "unsupported deferred-static-alloca-size" not in reason
+                or "cooperative_tensor" not in reason
+            ):
+                raise
+            logging.getLogger(__name__).info("%s uses portable Metal INT8", spec.name)
+            selected = kernel(portable_product(spec))
+            return selected(**kwargs)
+        logging.getLogger(__name__).info("%s uses Metal MPP INT8", spec.name)
+        selected = mpp
+        return result
+
+    return launch
+
+
 @cache
 def kernel(spec: Kernel):
     """Build an MLX kernel factory without evaluating or dispatching any work."""
     import mlx.core as mx
 
-    return mx.fast.metal_kernel(
+    factory = mx.fast.metal_kernel(
         name=spec.name,
         input_names=list(spec.inputs),
         output_names=[spec.output],
         header=spec.header,
         source=spec.body,
     )
+    if spec is TILE or spec in FUSED.values():
+        return _int8_launch(spec, factory)
+    return factory
 
 
 def hardware() -> Hardware:
-    """Inspect the active stream and working set. MPP selects the INT8 implementation."""
+    """Inspect the GPU stream and working set without inferring capabilities from a name."""
     if sys.platform != "darwin":
         return Hardware()
     import mlx.core as mx
