@@ -1162,6 +1162,215 @@ def test_simulate_metadynamics_nvt_multistep_block_size_parity_and_fresh_splines
     assert out_zero_steps.bias_snapshot_steps.tolist() == [0]
 
 
+def _paced_parts(split, *, pace=4, start=0, mode="eager", interval=1, reporter=None):
+    """Run one seeded chain in the parts of ``split``, storing the bias between them."""
+
+    positions = mx.array(_chain(40.0, rotated=True, seed=19))
+    bias = WellTemperedMetadynamicsBias(
+        DihedralCV([0, 1, 2, 3], name="phi"),
+        height=2.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48,
+    )
+    config = SimulationConfig(
+        dt=0.001,
+        sample_interval=interval,
+        diagnostic_interval=interval,
+        compile_force_evaluator=mode == "compiled",
+        block_size=4 if mode == "blocks" else 1,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+    cell = Cell.cubic(20.0) if mode == "blocks" else None
+    manager = None if cell is None else NeighborListManager(cell, cutoff=6.0, skin=1.5)
+    velocities, step, time = mx.zeros_like(positions), start, 0.001 * start
+    parts = []
+    for steps in split:
+        out = simulate_metadynamics_nvt(
+            positions,
+            velocities,
+            base_force_terms=(
+                HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=400.0, length=1.45),
+                HarmonicAnglePotential([[0, 1, 2], [1, 2, 3], [2, 3, 4]], k=80.0, angle=1.95),
+            ),
+            bias=bias,
+            pace=pace,
+            masses=mx.full((5,), 12.0, dtype=mx.float32),
+            cell=cell,
+            neighbor_manager=manager,
+            config=replace(config, steps=steps, initial_step=step, initial_time=time),
+            thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=41),
+            reporters=reporter,
+            grid_snapshot_interval=pace,
+        )
+        parts.append(out)
+        bias = WellTemperedMetadynamicsBias.from_state_dict(out.bias.to_state_dict())
+        final = out.result.final_state
+        positions, velocities = final.positions, final.velocities
+        step, time = int(final.step), float(final.time)
+    return parts
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled"])
+@pytest.mark.parametrize("start", [0, 3, 4])
+@pytest.mark.parametrize("split", [(4, 4), (3, 5), (5, 3), (2, 2, 2, 2)])
+def test_split_metadynamics_reproduces_the_continuous_run(split, start, mode):
+    """Hills follow the absolute step, so a stored bias continues the same trajectory."""
+
+    (full,) = _paced_parts((8,), start=start, mode=mode)
+    parts = _paced_parts(split, start=start, mode=mode)
+    last = parts[-1]
+    end = start + 8
+
+    expected = [step for step in range(start + 1, end + 1) if step % 4 == 0]
+    assert full.hill_steps.tolist() == last.hill_steps.tolist() == expected
+    # Every step is a diagnostic step, so both runs evaluate the same force route
+    # from the same FP32 state and the FP64 grid. Only the clock is summed differently.
+    for name in ("hill_centers", "hill_heights", "final_bias_grid"):
+        np.testing.assert_array_equal(getattr(last, name), getattr(full, name))
+    np.testing.assert_allclose(last.hill_time, full.hill_time, rtol=1e-12)
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(last.result.final_state, name)),
+            np.asarray(getattr(full.result.final_state, name)),
+        )
+
+    # A part repeats the last frame of the part before it.
+    steps = np.concatenate([parts[0].cv_steps, *(part.cv_steps[1:] for part in parts[1:])])
+    series = np.concatenate(
+        [parts[0].cv_trajectory, *(part.cv_trajectory[1:] for part in parts[1:])]
+    )
+    np.testing.assert_array_equal(steps, full.cv_steps)
+    np.testing.assert_array_equal(series, full.cv_trajectory)
+    edges = full.grid_edges[0]
+    np.testing.assert_array_equal(
+        np.histogram(series, bins=edges)[0], np.histogram(full.cv_trajectory, bins=edges)[0]
+    )
+    stored = {
+        int(step): grid
+        for part in parts
+        for step, grid in zip(part.bias_snapshot_steps, part.bias_snapshots, strict=True)
+    }
+    assert set(expected) <= set(full.bias_snapshot_steps.tolist())
+    for step, grid in zip(full.bias_snapshot_steps, full.bias_snapshots, strict=True):
+        np.testing.assert_array_equal(stored[int(step)], grid)
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled"])
+@pytest.mark.parametrize(
+    ("split", "start", "pace", "expected"),
+    [
+        ((3,), 0, 4, []),
+        ((3,), 3, 4, [4]),
+        ((6,), 0, 10, []),
+        ((6,), 7, 10, [10]),
+        ((3, 3, 3, 3), 0, 10, [10]),
+        ((1, 2), 5, 1, [6, 7, 8]),
+        ((0, 4), 4, 4, [8]),
+    ],
+)
+def test_metadynamics_pace_counts_absolute_steps(split, start, pace, expected, mode):
+    out = _paced_parts(split, start=start, pace=pace, mode=mode)[-1]
+    assert out.hill_steps.tolist() == expected
+    np.testing.assert_allclose(out.hill_time, 0.001 * np.asarray(expected), rtol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled"])
+@pytest.mark.parametrize("stop", [4, 5])
+def test_metadynamics_continuation_starts_from_the_deposited_bias(stop, mode):
+    """A stop on or just after a deposit resumes with the force of the grown bias."""
+
+    seen: dict[int, list[np.ndarray]] = {}
+
+    def record(event):
+        if event.event_type == "sample":
+            seen.setdefault(int(event.step), []).append(np.asarray(event.state.forces).copy())
+
+    _paced_parts((8,), mode=mode, reporter=record)
+    continuous = {step: forces for step, (forces,) in seen.items()}
+    seen.clear()
+    _, last = _paced_parts((stop, 8 - stop), mode=mode, reporter=record)
+    before, first = seen[stop]
+    np.testing.assert_array_equal(before, continuous[stop])
+    if stop == 4:
+        # The hill at this step is newer than the force that ends the first part.
+        assert np.any(first != before)
+    else:
+        np.testing.assert_array_equal(first, before)
+    np.testing.assert_array_equal(seen[8][0], continuous[8])
+    assert last.hill_steps.tolist() == [4, 8]
+
+
+@pytest.mark.parametrize(
+    ("start", "steps", "blocks", "size"),
+    [(0, 8, [4, 4], 4), (3, 8, [1, 4, 3], 4), (3, 4, [1, 3], 3), (3, 2, [], 1)],
+)
+def test_metadynamics_blocks_end_at_absolute_deposits(monkeypatch, start, steps, blocks, size):
+    advanced: list[int] = []
+    advance = _LangevinBlockExecutor.advance
+
+    def spy(self, state, n_substeps):
+        advanced.append(int(n_substeps))
+        return advance(self, state, n_substeps)
+
+    monkeypatch.setattr(_LangevinBlockExecutor, "advance", spy)
+    (out,) = _paced_parts((steps,), start=start, mode="blocks", interval=100)
+    assert advanced == blocks
+    assert out.result.nonbonded_report["langevin_block_size"] == size
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled", "blocks"])
+@pytest.mark.parametrize("split", [(4, 4), (3, 5), (5, 3), (2, 2, 2, 2)])
+def test_split_metadynamics_keeps_parity_without_inner_output(split, mode):
+    (full,) = _paced_parts((8,), start=3, mode=mode, interval=100)
+    last = _paced_parts(split, start=3, mode=mode, interval=100)[-1]
+    assert full.hill_steps.tolist() == last.hill_steps.tolist() == [4, 8]
+    # A part made only of single-step chunks declines compiled blocks and takes the
+    # per-step path. Its FP32 velocity update is ordered differently and rounds apart.
+    atol = 2e-6 if mode == "blocks" else 0.0
+    for actual, expected in (
+        (last.result.final_state.positions, full.result.final_state.positions),
+        (last.result.final_state.velocities, full.result.final_state.velocities),
+        (last.hill_centers, full.hill_centers),
+        (last.hill_heights, full.hill_heights),
+        (last.final_bias_grid, full.final_bias_grid),
+    ):
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=0.0, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("start", "steps", "pace", "interval"),
+    [(0, 8, 4, 4), (3, 8, 4, 4), (3, 2, 4, 4), (3, 2, 4, 100), (4, 3, 4, 2), (5, 3, 1, 2)],
+)
+def test_metadynamics_forecast_covers_shifted_hills(monkeypatch, start, steps, pace, interval):
+    (out,) = _paced_parts((steps,), start=start, pace=pace, interval=interval)
+    requests: list[int] = []
+    monkeypatch.setattr(metadynamics_mod, "_admit_direct_md", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        metadynamics_mod._admission,
+        "admit",
+        lambda **kwargs: requests.append(kwargs["additional_bytes"]),
+    )
+    empty = WellTemperedMetadynamicsBias(
+        out.bias.cv, height=2.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+    metadynamics_mod._admit_metadynamics_md(
+        mx.zeros((5, 3)),
+        SimulationConfig(steps=steps, sample_interval=interval, initial_step=start),
+        (),
+        (),
+        bias=empty,
+        pace=pace,
+        grid_snapshot_interval=pace,
+        neighbor_manager=None,
+        cell=None,
+    )
+    hills = (out.hill_steps, out.hill_time, out.hill_centers, out.hill_heights, out.hill_sigmas)
+    frames = (out.cv_steps, out.cv_time, out.cv_trajectory)
+    # Snapshots exist twice while the returned stack is built.
+    needed = 2 * out.bias_snapshots.nbytes + sum(array.nbytes for array in (*hills, *frames))
+    assert requests[0] >= needed
+
+
 @pytest.mark.parametrize(("bias_factor", "scale"), [(2.0, 2.0), (5.0, 1.25), (math.inf, 1.0)])
 def test_free_energy_estimate_rescales_the_bias(bias_factor, scale):
     """The well-tempered bias converges to -(1 - 1/gamma) F, so F = -V gamma/(gamma - 1)."""
