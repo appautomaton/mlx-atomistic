@@ -226,9 +226,12 @@ class PairContraction:
     features[m, i_t, c] harmonics[e, y_t]``. A pair ``e`` of atoms is stored once. Seen from its
     second atom, harmonics of odd degree change their sign.
 
-    Features of degree 0 need one entry for each harmonic. Features of higher degree need the
-    coupling coefficients as weights and one radial function for each path, so only the table
-    changes.
+    Features of degree 0 need one entry for each harmonic. Features of higher degree have the
+    coupling coefficients as weights and one radial function for each path.
+
+    The radial functions can depend on the direction of a pair, for example through the elements
+    of the sender and the receiver. The rows ``e`` then belong to the first atom of each pair as
+    the center, and the rows ``P + e`` to the second atom.
     """
 
     def __init__(
@@ -236,6 +239,8 @@ class PairContraction:
         table: Sequence[tuple[int, int, int, int, float]],
         sizes: tuple[int, int, int, int],
         odd: Sequence[bool],
+        *,
+        directed: bool = False,
     ) -> None:
         """Store the table and prepare one map for each argument of the form.
 
@@ -243,11 +248,13 @@ class PairContraction:
             table: Entries ``(p, i, y, k, w)``.
             sizes: Number of radial functions, feature components, harmonics and outputs.
             odd: True for each harmonic that changes sign under inversion.
+            directed: The radial functions have one row for each direction of a pair.
         """
 
         self.terms = tuple(_Term((p, i, y, k), float(w)) for p, i, y, k, w in table)
         self.sizes = sizes
         self.odd = tuple(bool(flag) for flag in odd)
+        self.directed = directed
         self._kernels: dict[tuple[int, int], Callable[..., mx.array]] = {}
         self._partials: dict[int, Callable[..., mx.array]] = {}
         self._prepare_plain()
@@ -258,7 +265,8 @@ class PairContraction:
         """Evaluate the density of every atom on the selected route.
 
         Args:
-            radial: Radial functions of each pair, shape ``(P, R, C)``.
+            radial: Radial functions of each pair, shape ``(P, R, C)``, or ``(2 P, R, C)`` if they
+                depend on the direction.
             features: Features of each atom, shape ``(A, I, C)``.
             harmonics: Harmonics of each pair vector, shape ``(P, Y)``.
             pairs: Pairs and their positions in the neighbor table.
@@ -271,6 +279,12 @@ class PairContraction:
             index = (pairs.first, pairs.second, pairs.neighbors, pairs.slots, pairs.signs)
             return self._partial(_DENSITY)(radial, features, harmonics, *index, pairs.degree)
         return self._plain(radial, features, harmonics, pairs)
+
+    @property
+    def group_count(self) -> int:
+        """Number of products of a radial function and a feature component in the table."""
+
+        return len(self._groups)
 
     def _prepare_plain(self) -> None:
         """Group the entries by radial function and feature, so that each group is one product."""
@@ -294,10 +308,14 @@ class PairContraction:
         used = mx.abs(pairs.signs)
         parity = mx.stack([pairs.signs if odd else used for odd in self.odd], axis=-1)
         seen = (harmonics[pairs.slots] * parity.astype(harmonics.dtype)).swapaxes(1, 2)
-        gathered_radial, gathered_features = radial[pairs.slots], features[pairs.neighbors]
+        # The gradient of a split joins the parts. That of a slice is an array of full size, which
+        # would add up over many groups.
+        rows = pairs.directed_slots() if self.directed else pairs.slots
+        gathered_radial = mx.split(radial[rows], self.sizes[_RADIAL], axis=2)
+        gathered_features = mx.split(features[pairs.neighbors], self.sizes[_FEATURES], axis=2)
         parts = []
         for p, i, block in self._groups:
-            weighted = gathered_radial[:, :, p] * gathered_features[:, :, i]
+            weighted = gathered_radial[p][:, :, 0] * gathered_features[i][:, :, 0]
             low, high = block[0], block[-1] + 1
             rows = (
                 seen[:, low:high]
@@ -351,6 +369,8 @@ class PairContraction:
             )
         lanes = _Lanes(channels)
         sites = first.shape[0] if output in (_RADIAL, _HARMONICS) else neighbors.shape[0]
+        if output == _RADIAL and self.directed:
+            sites *= 2
         shape: tuple[int, ...] = (sites, self.sizes[output], channels)
         grid = (lanes.count, sites)
         group = _group_size(lanes.count, grid)
@@ -400,7 +420,8 @@ class _PairSource:
             "const uint e = slots[s], m = neighbors[s];",
             f"const float sign = {'' if density else '-'}signs[s];",
             *self._load_harmonics(),
-            *(self._edge("n", "m", "sign * ") if density else self._edge("m", "n", "sign * ")),
+            *self._directed_row("sign > 0.0f"),
+            *self._edge(*("nm" if density else "mn"), "sign * ", self._row),
             "}",
             *self._store("n"),
         ]
@@ -410,7 +431,10 @@ class _PairSource:
         """Visit both directions of the pair that owns the output."""
 
         radial = self.output == _RADIAL
-        directions = [*self._edge("a", "b", ""), *self._edge("b", "a", "-")]
+        if radial and self.form.directed:
+            return self._over_directions()
+        back = "(e + first_shape[0])" if self.form.directed else "e"
+        directions = [*self._edge("a", "b", ""), *self._edge("b", "a", "-", back)]
         lines = [
             "const uint e = thread_position_in_grid.y;",
             "const int a = first[e], b = second[e];",
@@ -442,11 +466,42 @@ class _PairSource:
             lines.append(f"out[(e * {parts} + part) * {len(self.rows)} + {row}] = {total};")
         return "\n".join(lines)
 
-    def _edge(self, center: str, neighbor: str, sign: str) -> list[str]:
+    def _over_directions(self) -> str:
+        """Visit the one direction of a pair that owns a row of the radial functions."""
+
+        lines = [
+            "const uint q = thread_position_in_grid.y;",
+            "const bool forward = q < first_shape[0];",
+            "const uint e = forward ? q : q - first_shape[0];",
+            "const int a = forward ? first[e] : second[e], b = forward ? second[e] : first[e];",
+            "const float sign = forward ? 1.0f : -1.0f;",
+            *self._accumulators(),
+            f"const uint c = thread_position_in_grid.x * {self.lanes.width};",
+            "if (a >= 0) {",
+            *self._load_harmonics(),
+            *self._edge("a", "b", "sign * "),
+            "}",
+            *self._store("q"),
+        ]
+        return "\n".join(lines)
+
+    @property
+    def _row(self) -> str:
+        return "row" if self.form.directed else "e"
+
+    def _directed_row(self, forward: str) -> list[str]:
+        """Find the row of the radial functions, whose center is the first atom if ``forward``."""
+
+        if not self.form.directed:
+            return []
+        return [f"const uint row = {forward} ? e : e + first_shape[0];"]
+
+    def _edge(self, center: str, neighbor: str, sign: str, row: str = "e") -> list[str]:
         """Add the terms of one directed edge to the accumulators.
 
         The density belongs to ``center`` and the features to ``neighbor``. ``sign`` is a prefix
-        that applies the orientation of the edge to harmonics of odd degree.
+        that applies the orientation of the edge to harmonics of odd degree. ``row`` is the row of
+        the radial functions.
         """
 
         lines: list[str] = []
@@ -463,20 +518,23 @@ class _PairSource:
         groups: dict[tuple[int, int], list[_Term]] = {}
         for term in self.form.terms:
             groups.setdefault(term.indices[:2], []).append(term)
+        # Both directions of a pair can appear in one kernel with different radial functions.
+        prefix = "r" if row == "e" else "r_"
         for (p, i), terms in groups.items():
             radial = feature = ""
             if self.output != _RADIAL:
-                radial = value(f"r{p}", self._load(_RADIAL, "e", p))
+                radial = value(f"{prefix}{p}", self._load(_RADIAL, row, p))
             if self.output != _FEATURES:
                 feature = value(f"h_{neighbor}{i}", self._load(_FEATURES, neighbor, i))
             if self.output in (_DENSITY, _HARMONICS):
                 shared = value(f"g_{neighbor}{p}_{i}", f"{radial} * {feature}")
                 for (_, _, y, k), weight in terms:
                     if self.output == _DENSITY:
-                        row, other = k, f"y{y}"
+                        target, other = k, f"y{y}"
                     else:
-                        row, other = y, value(f"d_{center}{k}", self._load(_DENSITY, center, k))
-                    lines.append(f"o{row} += {_scaled(weight, f'{shared} * {signed(y, other)}')};")
+                        target, other = y, value(f"d_{center}{k}", self._load(_DENSITY, center, k))
+                    term = _scaled(weight, f"{shared} * {signed(y, other)}")
+                    lines.append(f"o{target} += {term};")
                 continue
             projected = " + ".join(
                 _scaled(
@@ -486,8 +544,8 @@ class _PairSource:
                 )
                 for (_, _, y, k), weight in terms
             )
-            row, factor = (p, feature) if self.output == _RADIAL else (i, radial)
-            lines.append(f"o{row} += {factor} * ({projected});")
+            target, factor = (p, feature) if self.output == _RADIAL else (i, radial)
+            lines.append(f"o{target} += {factor} * ({projected});")
         return lines
 
     def _accumulators(self) -> list[str]:

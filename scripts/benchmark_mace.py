@@ -76,6 +76,9 @@ def run(task: str, measure: Callable[[MACEModel, int, int], dict[str, float]]) -
     parser = argparse.ArgumentParser(description=task)
     parser.add_argument("--atoms", type=int, nargs="+", default=[64, 1000])
     parser.add_argument("--channels", type=int, default=128)
+    parser.add_argument("--message-degree", type=int, default=0)
+    parser.add_argument("--nonlinear", action="store_true")
+    parser.add_argument("--edge-channels", type=int, help="the same number in both layers")
     parser.add_argument("--repeats", type=int, default=24)
     parser.add_argument("--cold", action="store_true", help="defeat the kernel cache of macOS")
     arguments = parser.parse_args()
@@ -85,7 +88,15 @@ def run(task: str, measure: Callable[[MACEModel, int, int], dict[str, float]]) -
         build = mx.fast.metal_kernel
         mark = f"\n// {uuid.uuid4()}"
         mx.fast.metal_kernel = lambda *, source, **options: build(source=source + mark, **options)
-    config = MACEConfig((14,), 5.0, channels=arguments.channels, mean_neighbors=50.0)
+    config = MACEConfig(
+        (14,),
+        5.0,
+        channels=arguments.channels,
+        mean_neighbors=50.0,
+        message_degree=arguments.message_degree,
+        nonlinear=arguments.nonlinear,
+        edge_channels=(arguments.edge_channels,) * 2 if arguments.edge_channels else (),
+    )
     label = {"evidence": "dev-qualitative", "calibration_eligible": False}
     print(json.dumps({**label, "device": mx.device_info()["device_name"], **config.to_dict()}))
     with _stricter_limit(mx.set_cache_limit, CACHE_BYTES), _admission.workspace_scope():

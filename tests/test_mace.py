@@ -33,19 +33,34 @@ from mlx_atomistic.mlip_graph import (
 from tests.helpers import mace_gate_limits as limits
 from tests.helpers.mace_cases import (
     EV,
+    GENERAL,
+    NONLINEAR,
+    NONLINEAR_SCALARS,
+    NONLINEAR_TENSORS,
     PUBLISHED_VARIANT,
+    TENSORS,
+    VECTORS,
     crystal,
     evaluate,
     molecule,
     pair_inputs,
     random_rotation,
+    settled_model,
     small_config,
 )
 from tests.helpers.mace_published_form import PublishedMACE, ordered_products
 from tests.helpers.mace_reference import ReferenceMACE, harmonics, silu
 
 CASES = {"crystal": crystal, "molecule": molecule}
-VARIANTS = {"defaults": {}, "published variant": PUBLISHED_VARIANT}
+VARIANTS = {
+    "defaults": {},
+    "published variant": PUBLISHED_VARIANT,
+    "vectors": VECTORS,
+    "tensors": TENSORS,
+    "general": GENERAL,
+    "nonlinear": NONLINEAR,
+    "nonlinear tensors": NONLINEAR_TENSORS,
+}
 
 
 def relative(found, expected):
@@ -62,31 +77,39 @@ def model():
 
 @pytest.fixture(scope="module", params=VARIANTS)
 def each_model(request):
-    return MACEModel(small_config(**VARIANTS[request.param]), seed=3, dtype=mx.float64)
+    return settled_model(small_config(**VARIANTS[request.param]))
 
 
 # Gate 1, exact properties.
 
 
 @pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("change", ["rotation", "inversion", "translation", "permutation"])
+@pytest.mark.parametrize(
+    "change", ["rotation", "inversion", "reflection", "translation", "permutation"]
+)
 def test_gate_1_symmetry(each_model, case, change):
     model = each_model
     numbers, positions, cell = CASES[case]()
-    energies, forces, _ = evaluate(model, numbers, positions, cell)
+    energies, forces, virial = evaluate(model, numbers, positions, cell)
     turn, move, order = np.eye(3), np.zeros(3), np.arange(len(numbers))
     if change == "rotation":
         turn = random_rotation(5)
     elif change == "inversion":
         turn = -np.eye(3)
+    elif change == "reflection":
+        turn = -random_rotation(6)
     elif change == "translation":
         move = np.array([1.3, -7.7, 2.9])
     else:
         order = np.random.default_rng(2).permutation(len(numbers))
     new_cell = None if cell is None else cell @ turn
-    found, turned, _ = evaluate(model, numbers[order], positions[order] @ turn + move, new_cell)
+    found, turned, strain = evaluate(
+        model, numbers[order], positions[order] @ turn + move, new_cell
+    )
     limits.check("energy", relative(found, energies[order]), limits.G1_SYMMETRY_RELATIVE)
     limits.check("force", relative(turned, forces[order] @ turn), limits.G1_SYMMETRY_RELATIVE)
+    expected = turn.T @ virial @ turn
+    limits.check("virial", relative(strain, expected), limits.G1_SYMMETRY_RELATIVE)
     assert np.abs(forces.sum(axis=0)).max() <= limits.G1_SYMMETRY_RELATIVE * np.abs(forces).max()
 
 
@@ -141,7 +164,9 @@ def pair_curve(model):
     return [lambda r, curve=curve: curve(mx.array(r, dtype=mx.float64)).item() for curve in curves]
 
 
-def test_gate_1_energy_force_and_slope_are_continuous_at_the_cutoff(model):
+@pytest.mark.parametrize("name", ["defaults", "vectors", "tensors"])
+def test_gate_1_energy_force_and_slope_are_continuous_at_the_cutoff(name):
+    model = MACEModel(small_config(**VARIANTS[name]), seed=3, dtype=mx.float64)
     curves = pair_curve(model)
     for name, curve in zip(("energy", "force", "slope"), curves, strict=True):
         inside, outside = (curve(model.cutoff + sign * limits.G1_CUTOFF_OFFSET) for sign in (-1, 1))
@@ -151,13 +176,15 @@ def test_gate_1_energy_force_and_slope_are_continuous_at_the_cutoff(model):
     assert abs(curves[1](2.0)) > 1e-3
 
 
-def test_agnesi_variant_is_continuous_at_the_cutoff():
-    """Its force slope goes to zero in proportion to the gap.
+@pytest.mark.parametrize("name", ["published variant", "nonlinear", "nonlinear tensors"])
+def test_other_variants_are_continuous_at_the_cutoff(name):
+    """Their force slope goes to zero in proportion to the gap.
 
-    The Bessel functions of the plain distance vanish at the cutoff, those of the transformed
-    distance do not. The slope therefore misses the limit of gate 1 at the offset of that gate.
+    The Bessel functions of the plain distance vanish at the cutoff. Those of the transformed
+    distance do not, and the biases of a nonlinear radial network do not either. The slope
+    therefore misses the limit of gate 1 at the offset of that gate.
     """
-    model = MACEModel(small_config(**PUBLISHED_VARIANT), seed=3, dtype=mx.float64)
+    model = settled_model(small_config(**VARIANTS[name]))
     energy, force, slope = pair_curve(model)
     offset = limits.G1_CUTOFF_OFFSET
     for name, curve in (("energy", energy), ("force", force)):
@@ -192,11 +219,12 @@ def test_gate_1_distant_molecules_are_additive(each_model):
     limits.check("additivity per atom", error, limits.G1_ADDITIVITY_PER_ATOM)
 
 
-def invariant_count(l_max, order):
-    """Count symmetric invariant products with characters of the rotation group.
+def product_count(l_max, order, output=0, symmetric=True):
+    """Count products with an output degree of natural parity with characters of O(3).
 
-    The characters of symmetric powers follow from the power sums. The product of the degrees
-    decides the parity, so odd products are removed with the same count for the inversion.
+    The characters of symmetric powers follow from the power sums. Inversion has the character
+    ``(-1)^l`` for each degree. Without ``symmetric``, the order of the densities matters, as in
+    the published form.
     """
     angles = (np.arange(4000) + 0.5) * np.pi / 4000
     measure = (1 - np.cos(angles)) / 4000
@@ -215,25 +243,71 @@ def invariant_count(l_max, order):
             2: (p[0] ** 2 + p[1]) / 2,
             3: (p[0] ** 3 + 3 * p[0] * p[1] + 2 * p[2]) / 6,
         }[order]
-        total += np.sum(measure * character) / 2
+        if not symmetric:
+            character = p[0] ** order
+        own = sign**output * np.sin((output + 0.5) * angles) / np.sin(0.5 * angles)
+        total += np.sum(measure * character * own) / 2
     assert abs(total - round(total)) < 1e-6
     return round(total)
 
 
-@pytest.mark.parametrize("l_max", [1, 2, 3])
-def test_gate_1_product_count_equals_the_character_count(l_max):
-    products = mace._InvariantProducts(l_max, 3)
-    size = (l_max + 1) ** 2
-    density = np.random.default_rng(0).normal(size=(60, size, 1))
-    values = np.array(products(mx.array(density, dtype=mx.float64)))[:, :, 0]
-    for order in (1, 2, 3):
-        expected = invariant_count(l_max, order)
+def product_values(l_max, output, density):
+    """Return our products of one output degree for each order, ``(K, samples, orders)``."""
+    products = mace._Products(l_max, 3, output)
+    values = np.array(products(mx.array(density[..., None], dtype=mx.float64)))[:, :, 0]
+    rows = np.repeat(np.arange(products.count), 2 * products.degrees + 1)
+    return {
+        order: np.array(
+            [
+                values[:, rows == k]
+                for k in range(products.count)
+                if (products.degrees[k], products.orders[k]) == (output, order)
+            ]
+        )
+        for order in (1, 2, 3)
+    }
+
+
+DEGREES = [(l_max, output) for l_max in (1, 2, 3) for output in range(min(l_max, 2) + 1)]
+# From characters, for harmonics up to degree 3 and one, two and three densities.
+COUNTS = {1: (1, 3, 12), 2: (1, 5, 14)}
+
+
+@pytest.mark.parametrize(("l_max", "output"), DEGREES)
+def test_gate_1_product_count_equals_the_character_count(l_max, output):
+    density = np.random.default_rng(0).normal(size=(60, (l_max + 1) ** 2))
+    for order, values in product_values(l_max, output, density).items():
+        expected = product_count(l_max, order, output)
         if l_max == 3:
-            assert expected == limits.G1_PRODUCT_COUNTS[order]
-        block = values[:, products.orders == order]
+            known = COUNTS[output][order - 1] if output else limits.G1_PRODUCT_COUNTS[order]
+            assert expected == known
         # All functions of one order are independent, and none is missing.
-        assert block.shape[1] == expected
-        assert np.linalg.matrix_rank(block) == expected
+        assert len(values) == expected
+        assert np.linalg.matrix_rank(values.reshape(expected, -1)) == expected
+
+
+@pytest.mark.parametrize(("l_max", "output"), DEGREES)
+def test_products_span_the_published_ones(l_max, output):
+    """Each path of the published form is a combination of our products of the same order.
+
+    Those paths include partial results of the other parity and of degrees above ``l_max``.
+    """
+    density = np.random.default_rng(1).normal(size=(40, (l_max + 1) ** 2))
+    for order, ours in product_values(l_max, output, density).items():
+        tensors = ordered_products(l_max, order, output)
+        assert len(tensors) == product_count(l_max, order, output, symmetric=False)
+        if not output:
+            tensors = tensors[:, None]
+        letters = "abc"[:order]
+        densities = [density] * order
+        factors = ",".join(f"s{letter}" for letter in letters)
+        theirs = np.einsum(f"pm{letters},{factors}->psm", tensors, *densities, optimize=True)
+        design, expected = (values.reshape(len(values), -1).T for values in (ours, theirs))
+        fit = np.linalg.lstsq(design, expected)[0]
+        error = np.abs(design @ fit - expected).max() / np.abs(expected).max()
+        limits.check(f"order {order}, {len(tensors)} paths", error, limits.G2_OPERATOR_RELATIVE)
+        # The published paths reach all of our products as well.
+        assert np.linalg.matrix_rank(fit) == len(ours)
 
 
 # Gate 2, separate NumPy version.
@@ -249,8 +323,20 @@ def test_gate_2_edge_basis(each_model):
     species, first, second = rng.integers(0, 3, 9), *rng.integers(0, 9, (2, 30))
     pairs = PairList(mx.array(first), mx.array(second), *[None] * 4)
     given = mx.array(vectors, dtype=mx.float64)
-    basis, angular = model._edge_basis(mx.array(species), pairs, given)
+    kinds = mx.array(np.eye(3)[species], dtype=mx.float64)
+    basis, envelope, angular, _ = model._edges(mx.array(species), kinds, pairs, given)
     config = model.config
+    if config.nonlinear:
+        # The first rows have the first atom of each pair as the receiver.
+        half, count = len(vectors), config.bessel_functions
+        one_hot = np.eye(3)[species]
+        given_kinds = np.array(basis)[:, count:]
+        first_kinds, second_kinds = one_hot[first], one_hot[second]
+        np.testing.assert_array_equal(given_kinds[:half], np.hstack([second_kinds, first_kinds]))
+        np.testing.assert_array_equal(given_kinds[half:], np.hstack([first_kinds, second_kinds]))
+        basis = (basis[:, :count] * envelope).reshape(2, half, count)
+        np.testing.assert_array_equal(np.array(basis[0]), np.array(basis[1]))
+        basis = basis[0]
     reference = ReferenceMACE(config, model.parameters)
     expected = [
         reference.basis(species[i], species[j], np.linalg.norm(v))
@@ -276,25 +362,44 @@ def test_gate_2_layers(each_model, case):
         for i, j, sign in ((a, b, 1), (b, a, -1))
         if a >= 0
     ]
-    basis, angular = model._edge_basis(species, pairs, vectors)
     one_hot = mx.array(np.eye(3)[kinds], dtype=mx.float64)
+    shared = model._edges(species, one_hot, pairs, vectors)
     limit = limits.G2_OPERATOR_RELATIVE
 
-    features = np.random.default_rng(8).normal(size=(len(numbers), model.config.channels))
-    given = mx.array(features, dtype=mx.float64)
-    for layer in (0, 1):
+    rng = np.random.default_rng(8)
+    highest = model.config.message_degree
+    shapes = [(len(numbers), 2 * d + 1, model.config.channels) for d in range(highest + 1)]
+    blocks = [rng.normal(size=shape) for shape in shapes]
+    for layer, degrees in ((0, 1), (1, highest + 1)):
         weights = mace._Layer(model.parameters, f"layers.{layer}.")
-        density = model._density(weights, given, one_hot, basis, angular, pairs)
-        blocks = reference.density(layer, kinds, features, edges)
-        limits.check("density", relative(density, np.concatenate(blocks, axis=1)), limit)
+        arrays = [mx.array(block, dtype=mx.float64) for block in blocks[:degrees]]
+        density = model._density(weights, arrays, one_hot, shared)
+        if model.config.nonlinear:
+            expected = reference.gated_density(layer, kinds, blocks[:degrees], edges)
+        else:
+            expected = reference.density(layer, kinds, blocks[:degrees], edges)
+            expected = [block / model.config.mean_neighbors for block in expected]
+        limits.check("density", relative(density, np.concatenate(expected, axis=1)), limit)
 
-    products = [reference.products([block[atom] for block in blocks]) for atom in range(len(kinds))]
-    limits.check("products", relative(model._products(density), products), limit)
+    chosen = rng.normal(size=(len(kinds), model._products[highest].count, 4))
+    messages = model._products[highest].messages(density, mx.array(chosen, dtype=mx.float64))
+    assert len(messages) == highest + 1
+    used = 0
+    for output, message in enumerate(messages):
+        products = np.array(
+            [reference.products([b[atom] for b in expected], output) for atom in range(len(kinds))]
+        )
+        table = chosen[:, used : used + products.shape[1], None]
+        used += products.shape[1]
+        limits.check("products", relative(message, np.sum(table * products, axis=1)), limit)
 
-    skip = np.array(model.parameters["layers.1.skip.weight"])
-    expected = [skip[z] @ h / math.sqrt(3 * 4) for z, h in zip(kinds, features, strict=True)]
-    residual = mace._mix_by_element(given, weights["skip"], one_hot)
-    limits.check("residual", relative(residual, expected), limit)
+    features = blocks[0][:, 0]
+    given = mx.array(features, dtype=mx.float64)
+    if not model.config.nonlinear:
+        skip = np.array(model.parameters["layers.1.skip.weight"])
+        expected = [skip[z] @ h / math.sqrt(3 * 4) for z, h in zip(kinds, features, strict=True)]
+        residual = mace._mix_by_element(given, weights["skip"], one_hot)
+        limits.check("residual", relative(residual, expected), limit)
     for layer in (0, 1):
         found = model._readout(model.parameters, layer, given)
         expected = [reference.readout(layer, h) for h in features]
@@ -310,11 +415,31 @@ def test_gate_2_layers(each_model, case):
         {"l_max": 2, "correlation": 2, "layers": 1, "cutoff_power": 7},
         {"correlation": 1, "channels": 5, "bessel_functions": 4, "radial_widths": (7,)},
         PUBLISHED_VARIANT,
+        {**PUBLISHED_VARIANT, "message_degree": 1},
+        {**VECTORS, "l_max": 1, "layers": 3},
+        {**TENSORS, "l_max": 2, "layers": 3},
+        {**TENSORS, "correlation": 1, "channels": 5},
+        GENERAL,
+        {
+            **GENERAL,
+            "first_residual": False,
+            "readout": "linear",
+            "layers": 1,
+            "edge_channels": (7,),
+        },
+        NONLINEAR,
+        NONLINEAR_SCALARS,
+        NONLINEAR_TENSORS,
+        {**NONLINEAR, "layers": 1, "edge_channels": (), "l_max": 1, "radial_widths": (7,)},
+        {**NONLINEAR, "shared_product": False, "readout": "mlp", "correlation": 2, "l_max": 2},
     ],
-    ids=["l3 v3 t2", "l1 v3 t3", "l2 v2 t1", "l3 v1 t2", "published variant"],
+    ids=["l3 v3 t2", "l1 v3 t3", "l2 v2 t1", "l3 v1 t2", "published variant"]
+    + ["vectors, published variant", "vectors, l1 t3", "tensors, l2 t3", "tensors, v1"]
+    + ["general", "general, one layer", "nonlinear", "nonlinear scalars", "nonlinear tensors"]
+    + ["nonlinear, one layer", "nonlinear, v2"],
 )
 def test_gate_2_energies(case, changes):
-    model = MACEModel(small_config(**changes), seed=1, dtype=mx.float64)
+    model = settled_model(small_config(**changes), seed=1)
     numbers, positions, cell = CASES[case]()
     expected = ReferenceMACE(model.config, model.parameters).structure_energies(
         numbers, positions, cell
@@ -413,6 +538,21 @@ def test_pair_table_lists_every_edge_once():
         {"first_residual": 1},
         {"agnesi_radii": (0.3, 0.7)},
         {"agnesi_radii": (0.3, 0.7, 0.0)},
+        {"message_degree": 3},
+        {"message_degree": -1},
+        {"message_degree": True},
+        {"message_degree": 2, "l_max": 1},
+        {"nonlinear": 1},
+        {"nonlinear": True, "first_residual": False},
+        {"edge_channels": (4,)},
+        {"edge_channels": (4, 0)},
+        {"edge_channels": (4, 2.0)},
+        {"shared_product": None},
+        {"readout": "network"},
+        {"repulsion_radii": (0.3, 0.7)},
+        {"repulsion_radii": (0.3, -0.7, 1.0)},
+        {"repulsion_scale": 0.0},
+        {"repulsion_scale": float("inf")},
     ],
 )
 def test_config_rejects_invalid_settings(changes):
@@ -450,12 +590,22 @@ def test_parameters_have_the_documented_layout():
 
 @pytest.mark.parametrize(
     "changes",
-    [{}, PUBLISHED_VARIANT, {"l_max": 1, "correlation": 2, "layers": 3, "channels": 6}],
-    ids=["defaults", "published variant", "small"],
+    [
+        {},
+        PUBLISHED_VARIANT,
+        {"l_max": 1, "correlation": 2, "layers": 3, "channels": 6},
+        VECTORS,
+        {**TENSORS, "layers": 3},
+        GENERAL,
+        NONLINEAR,
+        NONLINEAR_TENSORS,
+    ],
+    ids=["defaults", "published variant", "small", "vectors", "tensors"]
+    + ["general", "nonlinear", "nonlinear tensors"],
 )
 def test_saved_model_is_restored_exactly(tmp_path, changes):
     """One call loads every configuration, with the same energies and forces to the last bit."""
-    model = MACEModel(small_config(**changes), seed=2)
+    model = settled_model(small_config(**changes), seed=2, dtype=mx.float32)
     manifest = model.save(tmp_path / "model")
     assert {item["path"] for item in manifest["files"]} == {"config.json", "model.safetensors"}
     loaded = MACEModel.load(tmp_path / "model")
@@ -481,7 +631,7 @@ def test_damaged_and_existing_packages_are_refused(tmp_path):
         MACEModel.load(tmp_path / "model")
 
 
-@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v2", None])
+@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v4", None])
 def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
     """The checksums of these packages are valid, so only the version can stop them."""
     description = MACEModel(small_config()).describe()
@@ -497,10 +647,19 @@ def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
 
 @pytest.mark.parametrize(
     ("changes", "expected"),
-    [({}, -0.8599378717516348), (PUBLISHED_VARIANT, -1.201485224113718)],
-    ids=VARIANTS,
+    [
+        ({}, -0.8599378717516348),
+        (PUBLISHED_VARIANT, -1.201485224113718),
+        ({**VECTORS, "layers": 3}, -1.1436838754937824),
+        ({**TENSORS, "layers": 3}, -0.7372009377769251),
+        (GENERAL, -5.279073519849211),
+        (NONLINEAR, 1.6941924356160285),
+        (NONLINEAR_TENSORS, -3.261109978682095),
+    ],
+    ids=["defaults", "published variant", "vectors", "tensors"]
+    + ["general", "nonlinear", "nonlinear tensors"],
 )
-def test_convention_v1_is_frozen(changes, expected):
+def test_conventions_are_frozen(changes, expected):
     """A saved model must keep its energy. If this fails, raise the convention version."""
     config = small_config(**changes)
     shapes = mace.parameter_shapes(config)
@@ -523,9 +682,12 @@ print(json.dumps([energy.item(), forces.tolist(), sorted(sys.modules)]))
 """
 
 
-def test_inference_loads_no_training_code(tmp_path):
+@pytest.mark.parametrize(
+    "changes", [{}, VECTORS, NONLINEAR], ids=["scalars", "vectors", "nonlinear"]
+)
+def test_inference_loads_no_training_code(tmp_path, changes):
     """A new process loads and evaluates a saved model without the trainer and the frames."""
-    model = MACEModel(small_config(), seed=2)
+    model = MACEModel(small_config(**changes), seed=2)
     model.save(tmp_path / "model")
     numbers, positions, cell = crystal()
     structure = {"numbers": numbers, "positions": positions, "cell": cell}
@@ -613,9 +775,14 @@ def test_ase_calculator(model):
     np.testing.assert_allclose(atoms.get_stress(), expected, atol=1e-10)
 
 
-def test_molecular_dynamics_runs_at_constant_energy():
+@pytest.mark.parametrize(
+    "changes",
+    [{}, VECTORS, TENSORS, NONLINEAR],
+    ids=["scalars", "vectors", "tensors", "nonlinear"],
+)
+def test_molecular_dynamics_runs_at_constant_energy(changes):
     numbers, positions, cell = crystal()
-    term = MACEForceTerm(MACEModel(small_config(), seed=3), numbers)
+    term = MACEForceTerm(MACEModel(small_config(**changes), seed=3), numbers)
     result = simulate_nve(
         mx.array(positions, dtype=mx.float32),
         mx.zeros((4, 3)),
