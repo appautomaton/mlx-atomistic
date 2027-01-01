@@ -1,0 +1,75 @@
+name: Metal
+
+on:
+  pull_request:
+    paths:
+      - 'src/mlx_atomistic/**'
+      - 'tests/conftest.py'
+      - 'tests/helpers/**'
+      - 'tests/test_*metal*.py'
+      - 'tests/test_enhanced_sampling_metadynamics.py'
+      - 'tests/test_triclinic_cell_pairs.py'
+      - 'tests/test_qc_ks_lr_exchange.py'
+      - 'tests/test_dft_local_phase_bounds.py'
+      - 'scripts/ci_smoke.py'
+      - '.github/workflows/metal.yml'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metal:
+    name: Metal correctness
+    runs-on: xcode-27
+    timeout-minutes: 10
+    env:
+      MLX_ENABLE_TF32: "0"
+      VECLIB_MAXIMUM_THREADS: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: false
+      - name: Install locked Python packages
+        run: |
+          uv python install 3.13.12
+          uv sync --locked --no-default-groups --group test
+      - name: Check the hosted Metal device
+        run: |
+          sw_vers
+          echo "Testing $(git rev-parse HEAD) on $RUNNER_ARCH"
+          uv run --locked --no-default-groups --group test python -u - <<'PY'
+          import platform
+          import mlx.core as mx
+          print("Python", platform.python_version(), platform.machine(), "MLX", mx.__version__)
+          if platform.machine() != "arm64" or not mx.metal.is_available():
+              raise SystemExit("Expected an arm64 runner with Metal")
+          with mx.stream(mx.gpu):
+              print("Metal device", mx.device_info())
+              a = mx.arange(16, dtype=mx.float32).reshape(4, 4)
+              result = a @ a.T
+              mx.eval(result)
+              if mx.default_device().type != mx.gpu or result[3, 3].item() != 734:
+                  raise SystemExit("GPU matrix product failed")
+          PY
+      # Installation can leave less free RAM than the runtime reserve on this 7 GiB VM.
+      # Release filesystem cache only on this disposable GitHub-hosted runner.
+      - name: Make space for the project memory reserve
+        if: runner.environment == 'github-hosted'
+        run: |
+          vm_stat | sed -n '1,6p'
+          sudo -n /usr/sbin/purge
+          vm_stat | sed -n '1,6p'
+      - name: Compare project GPU paths with reference results
+        run: uv run --locked --no-default-groups --group test python -m scripts.ci_smoke metal

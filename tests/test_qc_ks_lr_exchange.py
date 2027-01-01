@@ -231,9 +231,21 @@ def test_cam_metal_fp32_uses_exchange_only_for_the_lr_factor(case, monkeypatch):
 def test_cam_ozaki_routes_and_small_blas_fallback(case, ozaki_gpu):
     config = replace(case.config, backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0)
     _check_metal(case, config, "gpu", 1e-8)
+    # The occupied width is smaller than the AO count for both molecules.
+    mixed = case.solve(replace(config, ozaki_min_dim=case.ri.n_ao))
+    assert mixed.converged and mixed.backend_used == "ozaki"
+    assert mixed.total_energy == pytest.approx(case.cpu.total_energy, rel=0, abs=1e-8)
+    for long_range in (False, True):
+        infos = [
+            item for item in mixed.gemm_info
+            if item.reason.startswith("long-range occupied exchange") == long_range
+        ]
+        assert any(g.route == "blas" and "[occupied half-transform]" in g.reason for g in infos)
+        assert any(g.route == "gpu" and g.copy_bytes > 0 for g in infos)
     small = case.solve(replace(case.config, backend="ozaki"), initial_density=case.density)
     lr = [item for item in small.gemm_info if item.reason.startswith("long-range density")]
     assert small.converged and lr
+    assert any("[density half-transform]" in item.reason for item in lr)
     assert all(item.route == "blas" and "below ozaki crossover" in item.reason for item in lr)
 
 

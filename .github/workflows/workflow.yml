@@ -8,10 +8,8 @@ on:
 jobs:
   build:
     name: Build release distributions
-    # Hosted macOS VMs have no GPU and abort during MLX Metal initialization
-    # (ml-explore/mlx#3148). Ubuntu 24.04 satisfies mlx-cpu >= 0.33.0's
-    # manylinux_2_39 (glibc >= 2.39) floor, builds the pure-Python py3-none-any
-    # wheel cleanly, and runs the isolated wheel import smoke on mlx-cpu.
+    # Verify the platform-independent wheel in an isolated Linux CPU environment.
+    # The hosted Metal workflow exercises GPU paths separately.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

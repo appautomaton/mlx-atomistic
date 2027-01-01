@@ -26,7 +26,8 @@ from functools import cache
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.mace import MACEConfig, _InvariantProducts
+from mlx_atomistic._harmonics import degree_slice, harmonic_tables
+from mlx_atomistic.mace import MACEConfig, _Products
 from tests.helpers import mace_reference
 
 SAMPLED_SILU_SCALE = 1.679177
@@ -67,14 +68,25 @@ def random_units(count, seed):
 
 @cache
 def rotation_matrices():
-    """Return the action of two random rotations on the harmonics of each degree up to 3."""
+    """Return the action of two random rotations on the harmonics of each degree up to 5."""
     points, result = random_units(40, 0), []
+    exponents, table, _ = harmonic_tables(5)
+
+    def higher(p):
+        # Only partial results have these degrees, so the choice of their basis cancels.
+        return np.prod(np.asarray(p) ** exponents, axis=1) @ table
+
     for seed in (1, 2):
         turn, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(3, 3)))
         turn = turn * np.sign(np.linalg.det(turn))
         before = np.array([harmonics(p, 3) for p in points])
         after = np.array([harmonics(turn @ p, 3) for p in points])
         fits = [np.linalg.lstsq(before[:, block(d)], after[:, block(d)])[0].T for d in range(4)]
+        before = np.array([higher(p) for p in points])
+        after = np.array([higher(turn @ p) for p in points])
+        for d in (4, 5):
+            own = degree_slice(d)
+            fits.append(np.linalg.lstsq(before[:, own], after[:, own])[0].T)
         result.append(fits)
     return result
 
@@ -96,17 +108,24 @@ def wigner(first, second, third):
 
 
 @cache
-def ordered_products(l_max, order):
-    """Couple ``order`` densities from left to right to all invariants that inversion keeps."""
+def ordered_products(l_max, order, output=0):
+    """Couple ``order`` densities from left to right to one degree of natural parity.
+
+    Partial results have any degree and any parity that can still reach the output.
+
+    Returns:
+        Array of shape ``(paths, 2 output + 1, size, ...)`` with one axis for each density.
+        Invariants have no axis for the output.
+    """
     size = (l_max + 1) ** 2
     paths = [(d, (-1) ** d, np.eye(size)[block(d)]) for d in range(l_max + 1)]
     for step in range(1, order):
-        longer = []
+        longer, last = [], step == order - 1
         for (left, parity, tensor), right in itertools.product(paths, range(l_max + 1)):
             highest = left + right
             for degree in range(abs(left - right), highest + 1):
-                # The last density has a degree up to l_max, so higher values never reach zero.
-                if degree > l_max or (step == order - 1 and degree > 0):
+                # The last density has a degree up to l_max, so higher values never arrive.
+                if degree > output + l_max or (last and degree != output):
                     continue
                 joined = np.zeros((2 * degree + 1, *tensor.shape[1:], size))
                 joined[..., block(right)] = math.sqrt(2 * degree + 1) * np.einsum(
@@ -114,7 +133,9 @@ def ordered_products(l_max, order):
                 )
                 longer.append((degree, parity * (-1) ** right, joined))
         paths = longer
-    return np.array([tensor[0] for degree, parity, tensor in paths if (degree, parity) == (0, 1)])
+    wanted = output, (-1) ** output
+    result = np.array([tensor for degree, parity, tensor in paths if (degree, parity) == wanted])
+    return result if output else result[:, 0]
 
 
 def contract(tensors, density):
@@ -253,7 +274,7 @@ class PublishedMACE:
         result = {"embedding.weight": weights["node_embedding"]}
         orders = range(1, config.correlation + 1)
         table = np.concatenate([product_map(config.l_max, order) for order in orders])
-        table = table[:, : _InvariantProducts(config.l_max, config.correlation).count]
+        table = table[:, : _Products(config.l_max, config.correlation).count]
         for t in range(config.layers):
             name = f"layers.{t}."
             result[name + "up.weight"] = weights[f"{t}.linear_up"].T
@@ -290,7 +311,7 @@ def product_map(l_max, order):
     theirs = np.array([harmonics(-u, l_max) for u in units])
     change = np.linalg.lstsq(ours, theirs)[0].T
     density = np.random.default_rng(6).normal(size=(60, size, 1))
-    basis = _InvariantProducts(l_max, 3)
+    basis = _Products(l_max, 3)
     chosen = basis.orders == order
     values = np.array(basis(mx.array(density, dtype=mx.float64)))[:, chosen, 0]
     tensors = ordered_products(l_max, order)

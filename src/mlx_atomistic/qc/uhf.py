@@ -21,6 +21,7 @@ from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
+    _half_transform_info,
     bounded_qc_allocator,
     ensure_ozaki_available,
     ozaki_effective_budget,
@@ -309,8 +310,8 @@ class UHFResult:
         max_diis_error: Final maximum absolute orthonormal commutator entry.
         backend_used: Resolved execution backend (``"cpu"``, ``"ozaki"``, or
             ``"mlx_fp32"``).
-        gemm_info: Recorded GEMM routing metadata from GPU-dispatched Fock
-            builds.
+        gemm_info: Recorded GEMM routes from Fock builds, including BLAS
+            fallbacks for exchange half-transforms on the Ozaki path.
         geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
             geometry used for SCF.
         basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
@@ -899,8 +900,7 @@ def _build_spin_exchange_from_mo_ozaki(
                 min_dim=config.ozaki_min_dim,
                 min_ops=config.ozaki_min_ops,
             )
-            if info_ht.route == "gpu":
-                infos.append(info_ht)
+            infos.append(_half_transform_info(info_ht, "occupied"))
             l_pui = l_flat.reshape(bp, n_ao, n_occ)
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
             del l_flat, l_pui
@@ -920,8 +920,7 @@ def _build_spin_exchange_from_mo_ozaki(
                     min_dim=config.ozaki_min_dim,
                     min_ops=config.ozaki_min_ops,
                 )
-                if info_ht.route == "gpu":
-                    infos.append(info_ht)
+                infos.append(_half_transform_info(info_ht, "occupied"))
                 l_pui[q0:q1] = l_sub.reshape(bq, n_ao, n_occ)
                 del l_sub
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
@@ -987,8 +986,7 @@ def _build_spin_exchange_from_density_ozaki(
             min_dim=config.ozaki_min_dim,
             min_ops=config.ozaki_min_ops,
         )
-        if info1.route == "gpu":
-            infos.append(info1)
+        infos.append(_half_transform_info(info1, "density"))
         w_2d = np.ascontiguousarray(
             t_2d.reshape(bp, n_ao, n_ao).transpose(0, 2, 1),
             dtype=np.float64,
