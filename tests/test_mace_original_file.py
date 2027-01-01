@@ -440,6 +440,14 @@ def test_a_published_head_refuses_the_elements_that_it_lacks(release, tmp_path):
     MACEForceTerm(MACEModel.load(release, head="omega"), NUMBERS)
 
 
+def test_the_table_names_two_heads_of_mace_mh_1():
+    """`test_mace_mh1.py` compares the elements with the file, which most runs do not have."""
+    digest = _module_archive.KNOWN_RELEASES["mace-mh-1.model"][1]
+    spice, omol = {1, 6, 7, 8, 9, 15, 16, 17, 35, 53}, set(range(1, 84)) - {10}
+    table = dict(_module_archive.RELEASE_ELEMENTS)
+    assert table == {(digest, "spice_wB97M"): spice, (digest, "omol"): omol}
+
+
 def test_the_elements_of_a_published_head_follow_its_source_alone(release):
     model = MACEModel.load(release, head="alpha")
     MACEForceTerm(with_references(model, (0.0, 0.0, 0.0), model.source), [8, 1, 1])

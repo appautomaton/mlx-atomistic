@@ -348,10 +348,10 @@ differences were 4.3e-7 eV/atom and 1.9e-6 eV/Å in FP64, with ethanol and MgO. 
 8.9e-7 eV/atom and 2.1e-5 eV/Å. Every head ran there, each with two to eight structures of up to 64
 atoms. One step of MD with 64 atoms of MgO took 6 ms on an M5 Max.
 
-**These checks compare arithmetic. They do not show that a head suits a material.** One uses a head
-outside its elements, silicon with `spice_wB97M`, in a model without `source`. Normal use refuses
-that. The independent evaluation follows the source text of the MACE authors. Their own program was
-not run, and their tests record no energies of this model.
+**These checks compare arithmetic. They do not show that a head suits a material.** Some use a head
+outside its elements, such as silicon with `spice_wB97M`. Normal use refuses that. The independent
+evaluation follows the source text of the MACE authors. Their own program was not run, and their
+tests record no energies of this model.
 
 - **Not every head knows every element.** `spice_wB97M` has reference energies for H, C, N, O, F, P,
   S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. `MACEForceTerm` refuses
