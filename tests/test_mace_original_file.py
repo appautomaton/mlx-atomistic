@@ -25,6 +25,9 @@ from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
 
+# One case has the readout whose meaning changed between versions. `test_mace_source.py` checks this.
+pytestmark = pytest.mark.filterwarnings("ignore:The last readout has weights between")
+
 # Set before the first run. Relative to the largest value.
 EXACT = {"energy": 1e-11, "derivative": 1e-10}
 # A file in FP32 has rounded tables and constants, which our network replaces by exact ones.

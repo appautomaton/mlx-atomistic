@@ -263,7 +263,7 @@ def test_the_converted_model_has_the_energies_that_upstream_recorded(which, name
 def test_the_constant_of_the_gate():
     points, weights = np.polynomial.hermite_e.hermegauss(80)
     second = np.sum(weights / (1 + np.exp(-points)) ** 2) / math.sqrt(2 * math.pi)
-    for value in (_mace_source._GATE_SCALE, interface.GATE_SCALE):
+    for value in (mace._GATE_SCALE, interface.GATE_SCALE):
         assert abs(value - second**-0.5) < LIMITS["constant"]
 
 
