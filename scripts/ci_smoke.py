@@ -8,6 +8,7 @@ import pytest
 
 # One input for each distinct failure mode. These are also the local reproducer IDs.
 METAL = (
+    "tests/test_dft_local_phase_bounds.py::test_metal_local_phase_groups",
     "tests/test_dft_runtime_metal.py::"
     "test_compact_batched_fft_executes_real_metal_op_and_restores_runtime",
     "tests/test_enhanced_sampling_metadynamics.py::test_metadynamics_metal_matches_cpu[2]",

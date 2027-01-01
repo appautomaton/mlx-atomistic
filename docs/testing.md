@@ -169,8 +169,8 @@ device, then evaluates a matrix product on the GPU. The dedicated VM
 releases installation file cache before pytest to keep the runtime memory
 reserve intact.
 
-[The focused cases](../scripts/ci_smoke.py) check compact FFT round trips,
-bias forces, triclinic pair membership, strided products and their derivatives,
+[The focused cases](../scripts/ci_smoke.py) check GTH and UPF force groups,
+compact FFT round trips, bias forces, triclinic pair membership, strided products and their derivatives,
 MACE custom kernel calls and long-range molecular exchange. Missing or skipped
 cases fail the job. The virtual GPU cannot certify Apple10-only Ozaki operations
 or performance on a physical Mac. No model download or external engine is needed.

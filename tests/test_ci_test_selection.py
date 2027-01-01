@@ -410,7 +410,13 @@ def test_later_reviewed_modules_select_the_same_tests_when_only_modified(
             [("100644", "100644", "M", "src/mlx_atomistic/unknown_feature.py")],
             "path_outside_allowlist",
         ),
-        ([("100644", "100644", "M", "docs/dft-production-core.md")], "path_outside_allowlist"),
+        (
+            [
+                ("100644", "100644", "M", "docs/dft-production-core.md"),
+                ("100644", "100644", "M", "src/mlx_atomistic/dft/periodic_scf.py"),
+            ],
+            "path_outside_allowlist",
+        ),
         ([("000000", "100644", "A", "unknown/path.txt")], "path_outside_allowlist"),
     ],
 )
@@ -1202,6 +1208,10 @@ def test_activation_modes_nul_outputs_and_workflow_shell_runner(
 
 def test_policy_selection_stops_at_science_and_shared_helpers(repo_tracked):
     modes, loader = repo_tracked
+    doc = _edit("docs/dft-production-core.md")
+    docs_only = sel.decide_selection((doc,), modes, loader, mode="enforce")
+    assert docs_only.actual_scope == "narrow"
+    assert "tests/test_site_docs.py" in docs_only.selected_tests
     paths = (".github/workflows/metal.yml", "docs/testing.md", "scripts/ci_smoke.py")
     modes = {**modes, **dict.fromkeys(paths, "100644")}
     changes = tuple(_edit(path) for path in paths)
