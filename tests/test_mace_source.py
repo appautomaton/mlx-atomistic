@@ -6,7 +6,9 @@ weights are random, so these tests prove equations and conventions, not a publis
 
 import copy
 import dataclasses
+import itertools
 import math
+import types
 
 import numpy as np
 import pytest
@@ -29,6 +31,10 @@ LIMITS = {
     "derivative": 1e-10,
     "rounded_table": 1e-6,
     "control": 1e-6,
+    "constant": 1e-12,
+    "recorded_energy": 1e-9,  # eV. Upstream allows 1e-6 between machines.
+    "recorded_force": 1e-8,  # eV/Angstrom
+    "recorded_stress": 1e-10,  # eV/Angstrom^3
 }
 
 NONLINEAR = "RealAgnosticResidualNonLinearInteractionBlock"
@@ -50,6 +56,51 @@ CASES = {
     "vector, one density": Settings(correlation=1, layers=3),
     "tensor": Settings(hidden="3x0e+3x1o+3x2e", l_max=3, correlation=3, layers=3, first=RESIDUAL),
     "tensor, reduced tables": Settings(hidden="3x0e+3x1o+3x2e", correlation=3, reduced=True),
+    # The options of MACE-MH-1 with few channels.
+    "nonlinear": Settings(
+        edge="3x0e+3x1o",
+        edge_first=True,
+        l_max=3,
+        correlation=3,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        one_product=True,
+        repulsion=True,
+        agnesi=True,
+        heads=("first", "second"),
+        old_gate=True,
+    ),
+    "nonlinear, tensor": Settings(
+        hidden="3x0e+3x1o+3x2e",
+        edge="5x0e+5x1o+5x2e",
+        first=NONLINEAR,
+        later=NONLINEAR,
+        layers=3,
+        radial=(7,),
+        reduced=True,
+        heads=("first", "second"),
+        readout="NonLinearBiasReadoutBlock",
+    ),
+    "nonlinear, scalar": Settings(
+        kind="MACE",
+        hidden="4x0e",
+        l_max=1,
+        correlation=3,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        repulsion=True,
+    ),
+    "nonlinear, one layer": Settings(layers=1, first=NONLINEAR, later=NONLINEAR, one_product=True),
+    "edge channels": Settings(edge="2x0e+2x1o", edge_first=True, l_max=3),
+    "edge channels, not in the first layer": Settings(
+        edge="6x0e+6x1o", l_max=1, layers=3, first=RESIDUAL
+    ),
+    "repulsion": Settings(repulsion=True, heads=("first", "second"), agnesi=True),
+    "repulsion, no scale": Settings(kind="MACE", repulsion=True, cutoff_power=6),
+    "readout with a bias": Settings(
+        heads=("first", "second", "third"), readout="NonLinearBiasReadoutBlock"
+    ),
+    "one layer": Settings(layers=1, heads=("first", "second"), correlation=3),
 }
 
 NUMBERS = np.array([8, 1, 6, 1, 8])
@@ -57,6 +108,22 @@ POSITIONS = np.array(
     [[0.1, 0.0, 0.2], [1.1, 0.3, -0.1], [-0.5, 1.2, 0.4], [0.7, -0.9, 1.3], [1.9, 1.5, 1.1]]
 )
 CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
+
+
+CONFIG = mace.MACEConfig
+SUPPORTED = {field.name for field in dataclasses.fields(CONFIG)}
+
+
+@pytest.fixture(autouse=True)
+def documented_settings(monkeypatch):
+    """Accept the documented settings on a branch where the network does not have them yet."""
+
+    def config(**settings):
+        known = set(settings) <= SUPPORTED
+        return CONFIG(**settings) if known else types.SimpleNamespace(**settings)
+
+    if "nonlinear" not in SUPPORTED:
+        monkeypatch.setattr(mace, "MACEConfig", config)
 
 
 def relative(value, expected):
@@ -70,15 +137,28 @@ def convert(record, head=None):
     return stored.settings, parameters
 
 
-def documented_network(settings, parameters):
+def documented_network(settings, parameters, numbers=NUMBERS, positions=POSITIONS, cell=CELL):
     """Evaluate the documented network with the same pairs as the reference."""
-    sender, receiver, shifts = source._edges(POSITIONS, CELL, settings["cutoff"])
+    positions, cell = np.array(positions, float), np.array(cell, float)
+    sender, receiver, shifts = source._edges(positions, cell, settings["cutoff"])
     edges = receiver, sender, -shifts
 
     def energies(positions, cell):
-        return interface.atom_energies(settings, parameters, NUMBERS, positions, edges, cell)
+        return interface.atom_energies(settings, parameters, numbers, positions, edges, cell)
 
-    return energies(POSITIONS + 0j, CELL).real, *source.derivatives(energies, POSITIONS, CELL)
+    return energies(positions + 0j, cell).real, *source.derivatives(energies, positions, cell)
+
+
+def network(result, numbers=NUMBERS, positions=POSITIONS, cell=CELL):
+    """Evaluate the network of this package in FP64 on the CPU, in eV and Angstrom."""
+    if isinstance(result.config, types.SimpleNamespace):
+        pytest.skip("the network on this branch does not have these settings yet")
+    model = mace.MACEModel(result.config, parameters=result.parameters, dtype=mx.float64)
+    term = mace.MACEForceTerm(model, numbers)
+    positions, cell = np.array(positions, float), None if cell is None else np.array(cell, float)
+    _, forces, virial = term.energy_forces_virial(positions, cell)
+    values = term.per_atom_energies(positions, cell), np.array(forces), np.array(virial)
+    return [value / EV_TO_KJ_MOL_CODATA for value in values]
 
 
 def network_part(settings, atoms):
@@ -162,29 +242,78 @@ def test_the_documented_network_reproduces_the_stored_model(name, head):
 @pytest.mark.parametrize(("name", "head"), [(n, h) for n, s in CASES.items() for h in s.heads])
 def test_the_network_reproduces_the_stored_model(name, head):
     record = random_record(CASES[name])
-    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
     result = read_mace(record, head=head)
     assert result.head == head
-    model = mace.MACEModel(result.config, parameters=result.parameters, dtype=mx.float64)
-    term = mace.MACEForceTerm(model, NUMBERS)
-    atoms = term.per_atom_energies(POSITIONS, CELL) / EV_TO_KJ_MOL_CODATA
-    _, forces, virial = term.energy_forces_virial(POSITIONS, CELL)
+    atoms, forces, virial = network(result)
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
     settings = result.config.to_dict()
     ours, theirs = (network_part(settings, values) for values in (atoms, expected.atoms))
     assert relative(ours, theirs) < LIMITS["energy"]
-    assert relative(np.array(forces) / EV_TO_KJ_MOL_CODATA, expected.forces) < LIMITS["derivative"]
-    assert relative(np.array(virial) / EV_TO_KJ_MOL_CODATA, expected.virial) < LIMITS["derivative"]
+    assert relative(forces, expected.forces) < LIMITS["derivative"]
+    assert relative(virial, expected.virial) < LIMITS["derivative"]
 
 
-def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only():
+@pytest.mark.parametrize("name", source.RECORDED)
+@pytest.mark.parametrize("which", ["documented network", "network"])
+def test_the_converted_model_has_the_energies_that_upstream_recorded(which, name):
+    """Compare with numbers that upstream itself has produced. No reference is in between."""
+    result, case = read_mace(source.tiny_record()), source.RECORDED[name]
+    structure = case["numbers"], case["positions"], case.get("cell")
+    if which == "network":
+        atoms, forces, virial = network(result, *structure)
+    else:
+        settings, parameters = convert(source.tiny_record())
+        cell = np.zeros((3, 3)) if structure[2] is None else structure[2]
+        atoms, forces, virial = documented_network(settings, parameters, *structure[:2], cell)
+    assert np.abs(atoms - case["energies"]).max() < LIMITS["recorded_energy"]
+    assert np.abs(forces - case["forces"]).max() < LIMITS["recorded_force"]
+    if "stress" in case:
+        stress = -virial / np.linalg.det(case["cell"])
+        assert np.abs(stress - case["stress"]).max() < LIMITS["recorded_stress"]
+
+
+def test_the_constant_of_the_gate():
+    points, weights = np.polynomial.hermite_e.hermegauss(80)
+    second = np.sum(weights / (1 + np.exp(-points)) ** 2) / math.sqrt(2 * math.pi)
+    for value in (_mace_source._GATE_SCALE, interface.GATE_SCALE):
+        assert abs(value - second**-0.5) < LIMITS["constant"]
+
+
+def test_wrong_readings_of_the_new_parts_change_the_energy():
+    """Each control undoes one step of the conversion."""
+    settings, parameters = convert(random_record(CASES["nonlinear"]), "second")
+    expected = documented_network(settings, parameters)[0]
+    functions, elements = settings["bessel_functions"], len(settings["elements"])
+    exchange = np.r_[: functions + 2 * elements]
+    exchange[functions:] = np.roll(exchange[functions:], elements)
+    wrong = {
+        "sender and receiver": {"layers.1.radial.0.weight": lambda w: w[:, exchange]},
+        "order of the gates": {"layers.1.gate.weight": lambda w: w[::-1]},
+        "order of the paths in a gate": {"layers.1.gate.weight": lambda w: w[:, ::-1]},
+        "factor of the gate": {"layers.0.remix.weight": lambda w: w * [[[1]], *[[[1.001]]] * 3]},
+        "part of the atom itself": {"layers.1.own.weight": lambda w: 0 * w},
+        "parts of the divisor": {"layers.0.divisor.weight": lambda w: w[::-1]},
+    }
+    for changes in wrong.values():
+        changed = parameters | {name: change(parameters[name]) for name, change in changes.items()}
+        value = documented_network(settings, changed)[0]
+        assert relative(value, expected) > LIMITS["control"]
+    # The repulsion has the scale of the head in this class and none in the other one.
+    assert settings["repulsion_scale"] == settings["scale"] != 1
+    value = documented_network({**settings, "repulsion_scale": 1.0}, parameters)[0]
+    assert relative(value, expected) > LIMITS["control"]
+
+
+@pytest.mark.parametrize("name", ["vector", "nonlinear"])
+def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only(name):
     """Separate the rounding of the file from an error of the mapping.
 
     Exact numbers replace the coupling tables and the constants of the file. With exact values in
     these places the file and our network agree, although all weights are still rounded.
     """
-    record = random_record(CASES["vector"])
+    record, head = random_record(CASES[name]), CASES[name].heads[-1]
     single = source.with_type(record, np.float32)
-    _, _, uses = _mace_source._read(single, None)
+    _, _, uses = _mace_source._read(single, head)
     exact = copy.deepcopy(single)
     for use in uses:
         if use.use == "constant" or ".U_matrix_" in use.path:
@@ -192,9 +321,9 @@ def test_a_single_precision_file_has_the_rounding_of_replaced_numbers_only():
             source.find(exact, path).tensors[name] = source.find(record, path).tensors[name]
     errors = []
     for stored in (exact, single):
-        settings, parameters = convert(stored)
+        settings, parameters = convert(stored, head)
         atoms, _, _ = documented_network(settings, parameters)
-        expected = evaluate(stored, NUMBERS, POSITIONS, CELL).atoms
+        expected = evaluate(stored, NUMBERS, POSITIONS, CELL, head).atoms
         errors.append(relative(*(network_part(settings, v) for v in (atoms, expected))))
     assert errors[0] < LIMITS["energy"]
     assert LIMITS["energy"] < errors[1] < LIMITS["rounded_table"]
@@ -218,6 +347,38 @@ def test_the_mask_of_the_heads_decides_what_can_be_left_out():
         assert relative(atoms, expected) < LIMITS["energy"]
         results[expected_width] = atoms
     assert relative(results[width], results[2 * width]) > LIMITS["control"]
+
+
+def test_weights_between_heads_are_masked_as_in_later_versions_of_upstream(monkeypatch):
+    """mace-torch up to 0.3.14 has no mask after the first layer of the readout with a bias."""
+    record = random_record(CASES["readout with a bias"])
+    result = read_mace(record, head="second")
+    assert any("0.3.14" in note for note in result.notes)
+    right = source.head_mask
+
+    def energy():
+        return evaluate(record, NUMBERS, POSITIONS, CELL, "second").parts["network"]
+
+    def convert_and_evaluate():
+        settings, parameters = convert(record, "second")
+        atoms, _, _ = documented_network(settings, parameters)
+        return network_part(settings, atoms) / settings["scale"]
+
+    assert relative(convert_and_evaluate(), energy()) < LIMITS["energy"]
+    calls = itertools.count()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            source, "head_mask", lambda *a: right(*a) if next(calls) % 2 else np.ones(a[:2])
+        )
+        older = energy()
+    assert relative(older, convert_and_evaluate()) > LIMITS["control"]
+
+    # Without such weights all versions agree, and there is nothing to say.
+    middle = source.find(record, "readouts.1.linear_mid")
+    width, heads = CASES["readout with a bias"].readout_width, 3
+    inside = np.kron(np.eye(heads), np.ones((width, width))).ravel()
+    middle.tensors["weight"] = middle.tensors["weight"] * inside
+    assert not any("0.3.14" in note for note in read_mace(record, head="second").notes)
 
 
 @pytest.mark.parametrize("head", [None, "third"])

@@ -1,7 +1,8 @@
 """The MACE network of this package in NumPy, written from its documented interface alone.
 
 The importer of upstream models has to give parameters for the network that the class docstring of
-`MACEModel` describes. This version follows that description literally and shares no code with the
+`MACEModel` describes. This version follows that description literally, with the nonlinear
+interaction, separate edge channels, the ZBL repulsion and all readouts. It shares no code with the
 network, so it also checks the description. Couplings are integrals by quadrature. Positions can be
 complex, as in `mace_source_form`.
 """
@@ -13,6 +14,7 @@ from functools import cache
 import numpy as np
 
 SILU_SCALE = 1.6765324703310907
+GATE_SCALE = 1.8462285453386054
 # Products of two and three densities for each output degree. A product (a, b, j, c) couples the
 # first two densities to degree j and the result with the third one.
 PAIRS = {
@@ -139,13 +141,121 @@ class Products:
         return np.concatenate(results, axis=1)
 
 
+def _sigmoid(x):
+    """Return the logistic function without an overflow, also for complex numbers."""
+    small = np.exp(np.where(x.real >= 0, -x, x))
+    return np.where(x.real >= 0, 1, small) / (1 + small)
+
+
 def _silu(x):
-    return SILU_SCALE * x / (1 + np.exp(-x))
+    return SILU_SCALE * x * _sigmoid(x)
+
+
+def _cutoff(distance, limit, p):
+    x = distance / limit
+    value = (
+        1
+        - (p + 1) * (p + 2) / 2 * x**p
+        + p * (p + 2) * x ** (p + 1)
+        - p * (p + 1) / 2 * x ** (p + 2)
+    )
+    return value * (x.real < 1)
+
+
+def _small_network(parameters, name, count, values):
+    """Evaluate a network with biases and layer norms. Its matrices have no divisor."""
+    for k in range(count):
+        values = values @ parameters[f"{name}.{k}.weight"].T + parameters[f"{name}.{k}.bias"]
+        if k < count - 1:
+            shifted = values - values.mean(axis=1, keepdims=True)
+            shifted = shifted / np.sqrt((shifted**2).mean(axis=1, keepdims=True) + 1e-5)
+            scaled = parameters[f"{name}.{k}.norm.weight"] * shifted
+            values = scaled + parameters[f"{name}.{k}.norm.bias"]
+            values = values * _sigmoid(values)
+    return values
+
+
+def _sum_over(atoms, values, count):
+    total = np.zeros((count, *values.shape[1:]), complex)
+    np.add.at(total, atoms, values)
+    return total
+
+
+def _repulsion(numbers, radii, power, distance, atoms, neighbors):
+    """Return half of the ZBL energy of each directed pair."""
+    first, second = numbers[atoms], numbers[neighbors]
+    length = 0.4543 * 0.529 / (first**0.3 + second**0.3)
+    factors = zip((0.1818, 0.5099, 0.2802, 0.02817), (3.2, 0.9423, 0.4028, 0.2016), strict=True)
+    screen = sum(c * np.exp(-e * distance / length) for c, e in factors)
+    value = 14.3996 * first * second / distance * screen
+    return value * _cutoff(distance, radii[atoms] + radii[neighbors], power) / 2
+
+
+def _readout(parameters, name, form, values):
+    """Evaluate the last readout from scalar features."""
+    values = values @ parameters[f"{name}.0.weight"].T / math.sqrt(values.shape[1])
+    for k in range(1, {"linear": 1, "mlp": 2, "deep": 3}[form]):
+        values = _silu(values) @ parameters[f"{name}.{k}.weight"].T / math.sqrt(values.shape[1])
+        if form == "deep":
+            values = values + parameters[f"{name}.{k}.bias"]
+    return values
+
+
+def _plain_density(layer, s, species, raw, listed, channels):
+    """Mix the raw densities of a plain interaction."""
+    mix, elements = layer["mix"], len(s["elements"])
+    result = []
+    for degree in range(s["l_max"] + 1):
+        chosen = [p for p, path in enumerate(listed) if path[0] == degree]
+        total = 0
+        for p in chosen:
+            if mix.ndim == 4:
+                matrix, inputs = mix[species][:, p], elements * channels
+            else:
+                matrix, inputs = mix[p][None], len(chosen) * channels
+            total = total + raw[p] @ matrix.swapaxes(1, 2) / math.sqrt(inputs)
+        result.append(total / s["mean_neighbors"])
+    return result
+
+
+def _nonlinear_density(layer, s, raw, listed, own, amount):
+    """Mix the raw densities of a nonlinear interaction and apply the gate."""
+    l_max, channels = s["l_max"], raw[0].shape[-1]
+    divisor = (layer["divisor"][0] + layer["divisor"][1] * amount)[:, None, None]
+    by_degree = [[p for p, path in enumerate(listed) if path[0] == d] for d in range(l_max + 1)]
+    owns = _by_degree(layer["own"], len(own))
+    values = []
+    for degree, chosen in enumerate(by_degree):
+        total = sum(raw[p] @ layer["mix"][p].T for p in chosen)
+        total = total / math.sqrt(len(chosen) * channels) / divisor
+        if degree < len(own):
+            total = total + own[degree] @ owns[degree].T / math.sqrt(channels)
+        values.append(total)
+    width = values[0].shape[-1]
+    result = [SILU_SCALE * values[0] * _sigmoid(values[0])]
+    for degree in range(1, l_max + 1):
+        gate = sum(raw[p] @ layer["gate"][degree - 1, i].T for i, p in enumerate(by_degree[0]))
+        gate = gate / math.sqrt(len(by_degree[0]) * channels) / divisor
+        gate = gate + own[0] @ layer["own_gate"][degree - 1].T / math.sqrt(channels)
+        result.append(GATE_SCALE * _sigmoid(gate) * values[degree])
+    return [v @ layer["remix"][d].T / math.sqrt(width) for d, v in enumerate(result)]
 
 
 def _by_degree(weight, degrees):
     """Add the axis for the degree that is absent for scalar features."""
     return weight if degrees > 1 else weight[..., None, :, :]
+
+
+DEFAULTS = {
+    "message_degree": 0,
+    "agnesi_radii": (),
+    "nonlinear": False,
+    "edge_channels": (),
+    "shared_product": False,
+    "readout": "mlp",
+    "repulsion_radii": (),
+    "repulsion_scale": 1.0,
+}
 
 
 def atom_energies(settings, parameters, numbers, positions, edges, cell):
@@ -159,21 +269,17 @@ def atom_energies(settings, parameters, numbers, positions, edges, cell):
         edges: Atoms, neighbors and the cell shifts of the neighbors.
         cell: Lattice vectors in rows.
     """
-    s = {"message_degree": 0, "agnesi_radii": (), **settings}
+    s = {**DEFAULTS, **settings}
     l_max, channels, layers = s["l_max"], s["channels"], s["layers"]
-    species = [s["elements"].index(number) for number in numbers]
+    numbers = np.asarray(numbers)
+    species = np.array([s["elements"].index(number) for number in numbers])
     count, elements = len(species), len(s["elements"])
     atoms, neighbors, shifts = edges
     vectors = positions[neighbors] + shifts @ cell - positions[atoms]
     distance = np.sqrt(np.sum(vectors**2, axis=1))
     angular = np.array([harmonics(v / d, l_max) for v, d in zip(vectors, distance, strict=True)])
-    x, p = distance / s["cutoff"], s["cutoff_power"]
-    envelope = (
-        1
-        - (p + 1) * (p + 2) / 2 * x**p
-        + p * (p + 2) * x ** (p + 1)
-        - p * (p + 1) / 2 * x ** (p + 2)
-    )
+    envelope = _cutoff(distance, s["cutoff"], s["cutoff_power"])[:, None]
+    plain = distance
     if s["agnesi_radii"]:
         radii = np.array(s["agnesi_radii"])[species]
         ratio = distance / (0.5 * (radii[atoms] + radii[neighbors]))
@@ -181,61 +287,73 @@ def atom_energies(settings, parameters, numbers, positions, edges, cell):
     waves = np.sin(
         np.outer(distance, np.arange(1, s["bessel_functions"] + 1) * np.pi / s["cutoff"])
     )
-    basis = math.sqrt(2 / s["cutoff"]) * waves / distance[:, None] * envelope[:, None]
+    bare = math.sqrt(2 / s["cutoff"]) * waves / distance[:, None]
+    ends = np.eye(elements)[species[neighbors]], np.eye(elements)[species[atoms]]
 
-    features = parameters["embedding.weight"][species][:, None] / math.sqrt(elements)
+    features = [parameters["embedding.weight"][species][:, None] / math.sqrt(elements)]
     total = np.zeros(count, complex)
     for t in range(layers):
-        weights = {k: parameters[f"layers.{t}.{k}.weight"] for k in ("up", "mix", "product", "out")}
+        prefix = f"layers.{t}."
+        names = {name.removeprefix(prefix): value for name, value in parameters.items()}
+        layer = {name.removesuffix(".weight"): value for name, value in names.items()}
         before = s["message_degree"] if t else 0
         after = s["message_degree"] if t < layers - 1 else 0
-        up = _by_degree(weights["up"], before + 1)
-        sent = np.concatenate(
-            [features[:, block(d)] @ up[d].T for d in range(before + 1)], axis=1
-        ) / math.sqrt(channels)
-        radial = basis
-        for i in range(len(s["radial_widths"]) + 1):
-            matrix = parameters[f"layers.{t}.radial.{i}.weight"]
-            radial = (_silu(radial) if i else radial) @ matrix.T / math.sqrt(matrix.shape[1])
-        listed = paths(l_max, before)
-        density = np.zeros((count, (l_max + 1) ** 2, channels), complex)
-        for index, (degree, f, h) in enumerate(listed):
-            value = radial[:, index * channels : (index + 1) * channels]
-            raw = np.einsum(
+        edge = s["edge_channels"][t] if s["edge_channels"] else channels
+        up = _by_degree(layer["up"], before + 1)
+        sent = [h @ up[d].T / math.sqrt(channels) for d, h in enumerate(features)]
+        depth = len(s["radial_widths"]) + 1
+        if s["nonlinear"]:
+            inputs = np.concatenate([bare, *ends], axis=1)
+            radial = _small_network(names, "radial", depth, inputs) * envelope
+            amount = np.tanh(_small_network(names, "density", 2, inputs) ** 2) * envelope
+            amount = _sum_over(atoms, amount, count)[:, 0]
+        else:
+            radial = bare * envelope
+            for i in range(depth):
+                matrix = names[f"radial.{i}.weight"]
+                radial = (_silu(radial) if i else radial) @ matrix.T / math.sqrt(matrix.shape[1])
+        listed, raw = paths(l_max, before), []
+        assert radial.shape[1] == len(listed) * edge
+        for p, (degree, f, h) in enumerate(listed):
+            value = np.einsum(
                 "miy,ec,eic,ey->emc",
                 projection(degree, f, h),
-                value,
-                sent[neighbors][:, block(f)],
+                radial[:, p * edge : (p + 1) * edge],
+                sent[f][neighbors],
                 angular[:, block(h)],
             )
-            summed = np.zeros((count, 2 * degree + 1, channels), complex)
-            np.add.at(summed, atoms, raw)
-            mix, inputs = weights["mix"], channels * sum(p[0] == degree for p in listed)
-            if mix.ndim == 4:
-                mix, inputs = mix[species][:, index], channels * elements
-            else:
-                mix = np.broadcast_to(mix[index], (count, channels, channels))
-            mixed = np.einsum("noc,nmc->nmo", mix, summed) / math.sqrt(inputs)
-            density[:, block(degree)] += mixed / s["mean_neighbors"]
+            raw.append(_sum_over(atoms, value, count))
+        if s["nonlinear"]:
+            density = _nonlinear_density(layer, s, raw, listed, sent, amount)
+        else:
+            density = _plain_density(layer, s, species, raw, listed, edge)
         products = Products(l_max, s["correlation"], after)
-        rows, new = products(density), np.zeros((count, (after + 1) ** 2, channels), complex)
-        out, start = _by_degree(weights["out"], after + 1), 0
+        rows = products(np.concatenate(density, axis=1))
+        assert layer["product"].shape[0] == (1 if s["shared_product"] else elements)
+        weights = layer["product"][np.zeros_like(species) if s["shared_product"] else species]
+        new, start = [0] * (after + 1), 0
         for k, degree in enumerate(products.degrees):
             part = rows[:, start : start + 2 * degree + 1]
             start += 2 * degree + 1
-            part = part * weights["product"][species][:, None, k]
-            new[:, block(degree)] += part @ out[degree].T / math.sqrt(channels)
-        if t or s["first_residual"]:
-            both = min(before, after)
-            skip = _by_degree(parameters[f"layers.{t}.skip.weight"], both + 1)[species]
+            new[degree] = new[degree] + part * weights[:, None, k]
+        out = _by_degree(layer["out"], after + 1)
+        new = [value @ out[degree].T / math.sqrt(channels) for degree, value in enumerate(new)]
+        both = min(before, after)
+        if s["nonlinear"]:
+            skip = _by_degree(layer["skip"], both + 1)
             for degree in range(both + 1):
-                old = np.einsum("noc,nmc->nmo", skip[:, degree], features[:, block(degree)])
-                new[:, block(degree)] += old / math.sqrt(elements * channels)
+                new[degree] = new[degree] + features[degree] @ skip[degree].T / math.sqrt(channels)
+        elif t or s["first_residual"]:
+            skip = _by_degree(layer["skip"], both + 1)[species].swapaxes(2, 3)
+            for degree in range(both + 1):
+                old = features[degree] @ skip[:, degree]
+                new[degree] = new[degree] + old / math.sqrt(elements * channels)
         features = new
-        value = features[:, 0] @ parameters[f"readouts.{t}.0.weight"].T / math.sqrt(channels)
-        if t == layers - 1:
-            matrix = parameters[f"readouts.{t}.1.weight"]
-            value = _silu(value) @ matrix.T / math.sqrt(matrix.shape[1])
-        total = total + value[:, 0]
-    references = np.array(s["reference_energies"])[species]
-    return s["scale"] * total + s["shift"] + references
+        form = s["readout"] if t == layers - 1 else "linear"
+        total = total + _readout(parameters, f"readouts.{t}", form, features[0][:, 0])[:, 0]
+    total = s["scale"] * total + s["shift"] + np.array(s["reference_energies"])[species]
+    if s["repulsion_radii"]:
+        radii = np.array(s["repulsion_radii"])[species]
+        pairs = _repulsion(numbers, radii, s["cutoff_power"], plain, atoms, neighbors)
+        total = total + s["repulsion_scale"] * _sum_over(atoms, pairs, count)
+    return total

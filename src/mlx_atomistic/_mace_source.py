@@ -16,6 +16,11 @@ The upstream network differs from ours in its conventions, not in its equations:
 - The constant of an activation is an estimate from samples. The difference to our exact constant
   moves into the next matrix.
 - Matrices are stored input by output.
+- The nonlinear block embeds the elements of sender and receiver before its radial network. Our
+  network has the product of each embedding and the first matrix.
+
+Where versions of upstream read the same file in different ways, this module follows mace-torch
+0.3.15 and later, and the result says so.
 """
 
 from __future__ import annotations
@@ -48,8 +53,18 @@ _ELEMENT_PRODUCT = "e3nn.o3._tensor_product._sub.FullyConnectedTensorProduct"
 _LIST = "torch.nn.modules.container.ModuleList"
 _FIRST_BLOCK = "mace.modules.blocks.RealAgnosticInteractionBlock"
 _RESIDUAL_BLOCK = "mace.modules.blocks.RealAgnosticResidualInteractionBlock"
+_NONLINEAR_BLOCK = "mace.modules.blocks.RealAgnosticResidualNonLinearInteractionBlock"
+_NORMALIZED = "e3nn.math._normalize_activation.normalize2mom"
+_ACTIVATION = "e3nn.nn._activation.Activation"
 _SILU = Named("torch.nn.functional.silu")
+_SIGMOID = Named("torch.nn.functional.sigmoid")
 _MISSING = object()
+
+# Constants of our network that have no setting. They are part of its convention.
+_GATE_SCALE = 1.8462285453386054
+_DENSITY_WIDTH = 64
+_NORM_EPSILON = 1e-5
+_ZBL = {"c": (0.1818, 0.5099, 0.2802, 0.02817), "a_exp": 0.300, "a_prefactor": 0.4543}
 
 # Attributes that repeat other settings, name a profiler entry or hold compiled code.
 _DESCRIPTIVE = {
@@ -61,8 +76,10 @@ _DESCRIPTIVE = {
         "shared_weights",
     },
     "torch.nn.modules.container.ParameterList": {"_size"},
+    "torch.nn.modules.activation.SiLU": {"inplace"},
 }
-_DESCRIPTIVE[_ELEMENT_PRODUCT] = _DESCRIPTIVE[_CONVOLUTION]
+_ELEMENTWISE = "e3nn.o3._tensor_product._sub.ElementwiseTensorProduct"
+_DESCRIPTIVE[_ELEMENT_PRODUCT] = _DESCRIPTIVE[_ELEMENTWISE] = _DESCRIPTIVE[_CONVOLUTION]
 _DESCRIPTIVE_EVERYWHERE = {
     "__codegen__",
     "_optimize_einsums",
@@ -79,8 +96,10 @@ class TensorUse:
         path: Path in the module tree.
         dtype: Type in the file.
         shape: Shape in the file.
-        use: ``"used"``, or ``"constant"`` for a value that was compared with a known one.
-        note: The part of the tensor that enters the model, if it is not all of it.
+        use: ``"used"``, ``"constant"`` for a value that was compared with a known one, or
+            ``"unused"``.
+        note: The part of the tensor that enters the model, if it is not all of it, or the reason
+            why it is not used.
         deviation: Relative deviation of a constant from the exact value that replaces it.
     """
 
@@ -103,8 +122,8 @@ class MACESource:
         tensors: Use of every stored tensor.
         table_error: Largest relative deviation of the stored coupling tables from the space of our
             products. It is the rounding of the tables, because their exact space is ours.
-        notes: Each place where a number changes its precision, and what the file says about the
-            signs of its couplings.
+        notes: Each place where a number changes its precision, settings that the file does not
+            store, and what the file says about the signs of its couplings.
     """
 
     config: mace.MACEConfig
@@ -151,11 +170,18 @@ class _Module:
         if not any(type(value) is type(other) and value == other for other in allowed):
             self.fail(f"{name} = {value!r} is not supported, expected {allowed[0]!r}")
 
-    def irreps(self, name: str, expected: str, *, optional: bool = False) -> None:
-        """Read representations that must be the expected ones."""
+    def irreps(self, name: str, expected: str, *, joined: bool = False) -> None:
+        """Read representations that must be the expected ones.
 
-        value = self.attribute(name, expected if optional else _MISSING)
-        if value is None or _parse(value) != _parse(expected):
+        Args:
+            name: Name of the setting.
+            expected: Expected representations.
+            joined: Treat neighbors of the same kind as one term.
+        """
+
+        value = self.attribute(name)
+        form = _joined if joined else _parse
+        if not isinstance(value, str) or form(value) != form(expected):
             self.fail(f"{name} = {value} is not supported here, expected {expected}")
 
     def child(self, name: str, *kinds: str) -> _Module:
@@ -175,6 +201,12 @@ class _Module:
 
         parent = self.child(name, _LIST)
         return [parent.child(key) for key in list(parent._children)]
+
+    def peek(self, name: str, setting: str) -> Any:
+        """Return a setting of a module inside this one without reading it."""
+
+        record = self._children.get(name)
+        return None if record is None else record.attributes.get(setting)
 
     def compiled(self, name: str) -> None:
         """Skip compiled code. It repeats the other settings and holds no numbers."""
@@ -216,6 +248,11 @@ class _Module:
             )
         self.uses[-1] = replace(self.uses[-1], deviation=float(error))
 
+    def unused(self, name: str, reason: str) -> None:
+        """Leave out a tensor that upstream does not use either."""
+
+        self._take(name, None, "unused", reason)
+
     def leftovers(self) -> list[str]:
         """Return everything that has not been read."""
 
@@ -232,6 +269,17 @@ def _parse(irreps: str) -> list[tuple[int, int, str]]:
     for term in irreps.replace(" ", "").split("+"):
         copies, _, name = term.rpartition("x")
         terms.append((int(copies or 1), int(name[:-1]), name[-1]))
+    return terms
+
+
+def _joined(irreps: str) -> list[tuple[int, int, str]]:
+    """Parse representations and join neighbors of the same kind."""
+
+    terms: list[tuple[int, int, str]] = []
+    for copies, *kind in _parse(irreps):
+        if terms and terms[-1][1:] == tuple(kind):
+            copies += terms.pop()[0]
+        terms.append((copies, *kind))
     return terms
 
 
@@ -274,11 +322,21 @@ def _instructions(module: _Module, expected: list[tuple[Any, ...]]) -> None:
         module.fail("the order or the factors of the weights are not those of e3nn 0.4.4")
 
 
-def _linear(module: _Module, before: str, after: str, note: str = "") -> list[np.ndarray]:
-    """Read an equivariant linear map without a bias.
+def _linear(
+    module: _Module, before: str, after: str, note: str = "", biases: int = 0
+) -> list[np.ndarray]:
+    """Read an equivariant linear map.
+
+    Args:
+        module: Stored map.
+        before: Representations of the input.
+        after: Representations of the output.
+        note: Part of the weights that enters the model.
+        biases: Number of biases of a map between scalars.
 
     Returns:
-        One matrix for each connection, input by output, in the order of the inputs.
+        One matrix for each connection, input by output, in the order of the inputs. The biases are
+        the last entry, if there are any.
     """
 
     module.irreps("irreps_in", before)
@@ -291,14 +349,15 @@ def _linear(module: _Module, before: str, after: str, note: str = "") -> list[np
     ]
     totals = {o: sum(inputs[i][0] for i, other in pairs if other == o) for _, o in pairs}
     shapes = [(inputs[i][0], outputs[o][0]) for i, o in pairs]
-    _instructions(
-        module,
-        [(i, o, s, totals[o] ** -0.5) for (i, o), s in zip(pairs, shapes, strict=True)],
-    )
-    weight = module.tensor("weight", (sum(map(math.prod, shapes)),), note)
-    module.constant("bias", np.zeros(0))
+    listed = [(i, o, s, totals[o] ** -0.5) for (i, o), s in zip(pairs, shapes, strict=True)]
+    _instructions(module, listed + ([(-1, 0, (biases,), 1.0)] if biases else []))
+    matrices = _cut(module.tensor("weight", (sum(map(math.prod, shapes)),), note), shapes)
+    if biases:
+        matrices.append(module.tensor("bias", (biases,), note))
+    else:
+        module.constant("bias", np.zeros(0))
     module.constant("output_mask", _mask(outputs, {o for _, o in pairs}))
-    return _cut(weight, shapes)
+    return matrices
 
 
 def _mask(terms: list[tuple[int, int, str]], reached: set[int]) -> np.ndarray:
@@ -338,29 +397,80 @@ def _element_product(module: _Module, before: str, elements: int, after: str) ->
     return _cut(weight, shapes)
 
 
-def _activation(module: _Module) -> float:
-    """Read a scaled SiLU and return its factor."""
+def _factor(module: _Module, name: str, exact: float) -> float:
+    """Read the factor of an activation. It is an estimate of ours from samples."""
 
-    module.expect("f", _SILU)
-    module.expect("_is_id", False)
-    factor = module.attribute("cst")
-    if not isinstance(factor, float) or not 1.6 < factor < 1.75:
-        module.fail(f"cst = {factor!r} is not a normalization of SiLU")
+    factor = module.attribute(name)
+    if not isinstance(factor, float) or not abs(factor / exact - 1) < 0.01:
+        module.fail(f"{name} = {factor!r} is no normalization of this activation, near {exact}")
     return factor
+
+
+def _activation(module: _Module, function: Named = _SILU, exact: float = mace._SILU_SCALE) -> float:
+    """Read a scaled activation and return its factor."""
+
+    module.expect("f", function)
+    module.expect("_is_id", False)
+    return _factor(module, "cst", exact)
+
+
+def _activations(module: _Module, irreps: str, *settings: Any) -> float:
+    """Read the same activation for all scalars and return its factor."""
+
+    module.irreps("irreps_in", irreps, joined=True)
+    module.irreps("irreps_out", irreps, joined=True)
+    factors = {_activation(act, *settings) for act in module.items("acts")}
+    if len(factors) != 1:
+        module.fail("expected one activation for all scalars")
+    return factors.pop()
+
+
+@dataclass
+class _Network:
+    """A network with biases and layer norms. Matrices are output by input here, also upstream."""
+
+    weights: list[np.ndarray]
+    biases: list[np.ndarray]
+    norms: list[tuple[np.ndarray, np.ndarray]]
+
+
+@dataclass
+class _Nonlinear:
+    """What a nonlinear block has in addition, in the layout of upstream."""
+
+    sender: np.ndarray
+    receiver: np.ndarray
+    radial: _Network
+    density: _Network
+    divisor: np.ndarray
+    own: list[np.ndarray]
+    remix: list[np.ndarray]
+    factors: tuple[float, float]
 
 
 @dataclass
 class _Layer:
     """Weights of one layer in the layout of upstream."""
 
+    edge: int
     up: list[np.ndarray]
-    radial: list[np.ndarray]
-    factors: list[float]
     mix: list[np.ndarray]
     skip: list[np.ndarray]
+    radial: list[np.ndarray]
+    factors: list[float]
+    nonlinear: _Nonlinear | None
     tables: list[list[np.ndarray]]
     weights: list[list[np.ndarray]]
     out: list[np.ndarray]
+
+
+@dataclass
+class _Readout:
+    """Last readout for one head. Biases are absent apart from the deep form."""
+
+    weights: list[np.ndarray]
+    biases: list[np.ndarray]
+    factor: float
 
 
 @dataclass
@@ -371,7 +481,8 @@ class _Stored:
     embedding: np.ndarray
     layers: list[_Layer]
     readouts: list[np.ndarray]
-    factor: float
+    last: _Readout
+    notes: list[str]
 
 
 def _read_heads(model: _Module, head: str | None) -> tuple[tuple[str, ...], int]:
@@ -405,10 +516,20 @@ def _read_hidden(model: ModuleRecord, layers: int) -> tuple[int, int]:
     return copies[0], len(copies) - 1
 
 
-def _read_radial(model: _Module, settings: dict[str, Any], elements: np.ndarray) -> None:
+def _radii(block: _Module, elements: np.ndarray) -> tuple[float, ...]:
+    radii = block.tensor("covalent_radii", note="only the elements of the model")
+    if radii.ndim != 1 or len(radii) <= elements[-1]:
+        block.fail("covalent_radii has no value for some elements of the model")
+    return tuple(radii[elements].tolist())
+
+
+def _read_radial(model: _Module, settings: dict[str, Any], elements: np.ndarray) -> bool:
+    """Read the radial basis and return whether it contains the cutoff."""
+
     block = model.child("radial_embedding", "mace.modules.blocks.RadialEmbeddingBlock")
-    if block.attribute("apply_cutoff", True) is not True:
-        block.fail("a cutoff after the radial network is not supported")
+    # Upstream applies the cutoff to the basis if the block does not say anything else.
+    early = block.attribute("apply_cutoff", True)
+    model.expect("apply_cutoff", early, optional=True)
     cutoff, count = settings["cutoff"], block.attribute("out_dim")
     basis = block.child("bessel_fn", "mace.modules.radial.BesselBasis")
     basis.constant("bessel_weights", np.arange(1, count + 1) * math.pi / cutoff)
@@ -423,14 +544,203 @@ def _read_radial(model: _Module, settings: dict[str, Any], elements: np.ndarray)
         transform.constant("a", mace._AGNESI_A)
         transform.constant("p", mace._AGNESI_P)
         transform.constant("q", mace._AGNESI_Q)
-        radii = transform.tensor("covalent_radii", note="other elements are not used")
-        if radii.ndim != 1 or len(radii) <= elements[-1]:
-            transform.fail("covalent_radii has no value for some elements of the model")
-        settings["agnesi_radii"] = tuple(radii[elements].tolist())
+        settings["agnesi_radii"] = _radii(transform, elements)
+    return early
+
+
+def _read_repulsion(model: _Module, settings: dict[str, Any], elements: np.ndarray) -> None:
+    """Read the ZBL repulsion, which has fixed constants in our network."""
+
+    # Upstream asks for the setting and then uses the module.
+    present = model.has("pair_repulsion_fn")
+    model.expect("pair_repulsion", present, optional=not present)
+    if not present:
+        return
+    block = model.child("pair_repulsion_fn", "mace.modules.radial.ZBLBasis")
+    for name, value in _ZBL.items():
+        block.constant(name, value)
+    if int(block.tensor("p", ())) != settings["cutoff_power"]:
+        block.fail("the repulsion has another power of the cutoff than the radial basis")
+    settings["repulsion_radii"] = _radii(block, elements)
+    # `mace/tools/checkpoint.py` lists these leftovers of older versions.
+    reason = "left over from older versions, the range is the sum of two covalent radii"
+    if block.has("r_max"):
+        block.unused("r_max", reason)
+    if block.has("cutoff"):
+        cutoff = block.child("cutoff", "mace.modules.radial.PolynomialCutoff")
+        cutoff.unused("p", reason)
+        cutoff.unused("r_max", reason)
+
+
+def _read_edge(block: _Module, before: str) -> int:
+    """Return the number of channels that travel along edges."""
+
+    edge = block.attribute("edge_irreps", None)
+    if edge is None:
+        # Older models do not store it, but the convolution shows it.
+        edge = block.peek("conv_tp", "irreps_in1") or before
+    copies = [count for count, _, _ in _parse(edge)]
+    degrees = len(_parse(before))
+    if _parse(edge) != _parse(_natural(copies)) or len(set(copies)) > 1 or len(copies) != degrees:
+        block.fail(
+            f"the edge channels {edge} are not supported. This version needs the same number for "
+            f"each degree of the features {before}"
+        )
+    return copies[0]
+
+
+def _read_plain_network(block: _Module) -> tuple[tuple[int, ...], list[np.ndarray], list[float]]:
+    """Read a network without biases and return its widths, matrices and activation factors."""
+
+    network = block.child("conv_tp_weights", "e3nn.nn._fc.FullyConnectedNet")
+    widths, matrices, factors = network.attribute("hs"), [], []
+    for index, (inputs, outputs) in enumerate(itertools.pairwise(widths)):
+        layer = network.child(f"layer{index}", "e3nn.nn._fc._Layer")
+        for name, value in (("h_in", inputs), ("h_out", outputs), ("var_in", 1), ("var_out", 1)):
+            layer.expect(name, value, float(value))
+        matrices.append(layer.tensor("weight", (inputs, outputs)))
+        if index < len(widths) - 2:
+            factors.append(_activation(layer.child("act", _NORMALIZED)))
+        else:
+            layer.expect("act", None, optional=True)
+    return widths, matrices, factors
+
+
+def _read_network(block: _Module, name: str) -> tuple[tuple[int, ...], _Network]:
+    """Read a network with biases and layer norms and return its widths and weights."""
+
+    outer = block.child(name, "mace.modules.radial.RadialMLP")
+    net = outer.child("net", "torch.nn.modules.container.Sequential")
+    steps = [net.child(key) for key in list(net._children)]
+    result, widths = _Network([], [], []), []
+    kinds = itertools.cycle(("linear.Linear", "normalization.LayerNorm", "activation.SiLU"))
+    for step, kind in zip(steps, kinds, strict=False):
+        if step.kind != f"torch.nn.modules.{kind}":
+            step.fail(f"expected a {kind.rpartition('.')[2]} here, not {step.kind}")
+        if kind == "linear.Linear":
+            inputs, outputs = step.attribute("in_features"), step.attribute("out_features")
+            widths = widths or [inputs]
+            if widths[-1] != inputs:
+                step.fail(f"{inputs} inputs do not fit {widths[-1]} values")
+            widths.append(outputs)
+            result.weights.append(step.tensor("weight", (outputs, inputs)))
+            result.biases.append(step.tensor("bias", (outputs,)))
+        elif kind == "normalization.LayerNorm":
+            step.expect("normalized_shape", (widths[-1],))
+            step.expect("eps", _NORM_EPSILON)
+            step.expect("elementwise_affine", True)
+            shape = (widths[-1],)
+            result.norms.append((step.tensor("weight", shape), step.tensor("bias", shape)))
+    if len(steps) % 3 != 1 or len(widths) < 3:
+        outer.fail("expected hidden layers with a norm and an activation, then one matrix")
+    outer.expect("hs", tuple(widths), optional=True)
+    return tuple(widths), result
+
+
+def _read_gate(block: _Module, settings: dict[str, Any]) -> tuple[str, tuple[float, float]]:
+    """Read either class of the gate, which compute the same.
+
+    Returns:
+        Representations of its input, and the factors of its two activations.
+    """
+
+    channels, l_max = settings["channels"], settings["l_max"]
+    first, gates = f"{channels}x0e", f"{channels * l_max}x0e"
+    gated = "+".join(_natural([channels] * (l_max + 1)).split("+")[1:])
+    before = f"{channels * (l_max + 1)}x0e+{gated}"
+    kinds = ("mace.modules.gate.GatedEquivariantBlock", "e3nn.nn._gate.Gate")
+    gate = block.child("equivariant_nonlin", *kinds)
+    for name, expected in (
+        ("irreps_scalars", first),
+        ("irreps_gates", gates),
+        ("irreps_gated", gated),
+        ("_irreps_in", before),
+        ("_irreps_out", f"{first}+{gated}"),
+    ):
+        gate.irreps(name, expected, joined=True)
+    if gate.kind == kinds[0]:
+        gate.expect("_layout_is_ir_mul", False)
+        slices, start = [], channels * (l_max + 1)
+        for degree in range(1, l_max + 1):
+            size = 2 * degree + 1
+            slices.append((start, channels * size, size, channels, channels * (degree - 1)))
+            start += channels * size
+        places = {"_s_start": 0, "_s_len": channels, "_g_start": channels}
+        places |= {"_g_len": channels * l_max, "_gated_info": tuple(slices)}
+        for name, value in places.items():
+            gate.expect(name, value)
+        gate.expect("_has_act_scalar", True, optional=True)
+        gate.expect("_has_act_gate", True, optional=True)
+        gate.expect("_act_scalar", _SILU)
+        gate.expect("_act_gate", _SIGMOID)
+        factors = (
+            _factor(gate, "_scalar_cst", mace._SILU_SCALE),
+            _factor(gate, "_gate_cst", _GATE_SCALE),
+        )
+        return before, factors
+    groups = (first, gates, gated)
+    split = gate.child("sc", "e3nn.nn._gate._Sortcut")
+    split.expect("irreps_outs", groups)
+    split.irreps("irreps_in", before)
+    cut = split.child("cut", "e3nn.nn._extract.Extract")
+    cut.irreps("irreps_in", "+".join(groups))
+    cut.expect("irreps_outs", groups)
+    cut.expect("instructions", ((0,), (1,), tuple(range(2, l_max + 2))))
+    product = gate.child("mul", _ELEMENTWISE)
+    product.irreps("irreps_in1", gated)
+    product.irreps("irreps_in2", gates, joined=True)
+    product.irreps("irreps_out", gated)
+    _instructions(
+        product,
+        [(i, i, i, "uuu", False, math.sqrt(2 * i + 3), (channels,)) for i in range(l_max)],
+    )
+    product.constant("weight", np.zeros(0))
+    product.constant("output_mask", _mask(_parse(gated), set(range(l_max))))
+    return before, (
+        _activations(gate.child("act_scalars", _ACTIVATION), first),
+        _activations(gate.child("act_gates", _ACTIVATION), gates, _SIGMOID, _GATE_SCALE),
+    )
+
+
+def _read_nonlinear(
+    block: _Module, settings: dict[str, Any], edge: str, inputs: int
+) -> tuple[_Nonlinear, tuple[int, ...], str]:
+    """Read the parts that only a nonlinear block has.
+
+    Returns:
+        These parts, the widths of the radial network, and the representations before the gate.
+    """
+
+    channels, elements = settings["channels"], len(settings["elements"])
+    target, scalars = _natural([channels] * (settings["l_max"] + 1)), f"{channels}x0e"
+    for name in ("transpose_mul_ir", "transpose_ir_mul"):
+        block.expect(name, None, optional=True)
+    sender, receiver = (
+        _linear(block.child(name, _LINEAR), f"{elements}x0e", scalars)[0]
+        for name in ("source_embedding", "target_embedding")
+    )
+    widths, radial = _read_network(block, "conv_tp_weights")
+    small, density = _read_network(block, "density_fn")
+    total = inputs + 2 * channels
+    if widths[0] != total or small != (total, _DENSITY_WIDTH, 1):
+        block.fail(f"the networks have the widths {widths} and {small}, expected {total} inputs")
+    before, factors = _read_gate(block, settings)
+    block.irreps("irreps_nonlin", before)
+    parts = _Nonlinear(
+        sender=sender,
+        receiver=receiver,
+        radial=radial,
+        density=density,
+        divisor=np.array([float(block.tensor(name, ())) for name in ("alpha", "beta")]),
+        own=_linear(block.child("linear_res", _LINEAR), edge, before),
+        remix=_linear(block.child("linear_2", _LINEAR), target, target),
+        factors=factors,
+    )
+    return parts, widths, before
 
 
 def _read_interaction(
-    block: _Module, settings: dict[str, Any], before: str, after: str, residual: bool
+    block: _Module, settings: dict[str, Any], before: str, after: str
 ) -> tuple[dict[str, Any], float]:
     """Read one interaction block without the products."""
 
@@ -444,47 +754,26 @@ def _read_interaction(
     block.irreps("target_irreps", target)
     block.irreps("irreps_out", target)
     block.irreps("hidden_irreps", after)
-    edge = block.attribute("edge_irreps", None) or before
-    if _parse(edge) != _parse(before):
-        block.fail(f"edge channels {edge} that differ from the features {before} are not supported")
+    channels_sent, degrees = _read_edge(block, before), len(_parse(before))
+    edge = _natural([channels_sent] * degrees)
     for name in ("cueq_config", "oeq_config"):
         block.expect(name, None, optional=True)
 
-    highest = len(_parse(before)) - 1
-    paths = _paths(highest, l_max)
-    middle = "+".join(f"{channels}x{degree}{'eo'[degree % 2]}" for degree, _, _ in paths)
+    paths = _paths(degrees - 1, l_max)
+    middle = "+".join(f"{channels_sent}x{degree}{'eo'[degree % 2]}" for degree, _, _ in paths)
     convolution = block.child("conv_tp", _CONVOLUTION)
-    convolution.irreps("irreps_in1", before)
+    convolution.irreps("irreps_in1", edge)
     convolution.irreps("irreps_in2", harmonics)
     convolution.irreps("irreps_out", middle)
     _instructions(
         convolution,
         [
-            (feature, harmonic, p, "uvu", True, math.sqrt(2 * degree + 1), (channels, 1))
+            (feature, harmonic, p, "uvu", True, math.sqrt(2 * degree + 1), (channels_sent, 1))
             for p, (degree, feature, harmonic) in enumerate(paths)
         ],
     )
     convolution.constant("weight", np.zeros(0))
     convolution.constant("output_mask", _mask(_parse(middle), set(range(len(paths)))))
-
-    network = block.child("conv_tp_weights", "e3nn.nn._fc.FullyConnectedNet")
-    widths = network.attribute("hs")
-    if widths[0] != settings["bessel_functions"] or widths[-1] != len(paths) * channels:
-        network.fail(f"the widths {widths} do not fit the other settings")
-    block.expect("radial_MLP", tuple(widths[1:-1]), optional=True)
-    if settings.setdefault("radial_widths", tuple(widths[1:-1])) != tuple(widths[1:-1]):
-        network.fail("the layers have radial networks with different widths")
-    radial, factors = [], []
-    for index, (inputs, outputs) in enumerate(itertools.pairwise(widths)):
-        layer = network.child(f"layer{index}", "e3nn.nn._fc._Layer")
-        for name, value in (("h_in", inputs), ("h_out", outputs), ("var_in", 1), ("var_out", 1)):
-            layer.expect(name, value, float(value))
-        radial.append(layer.tensor("weight", (inputs, outputs)))
-        if index < len(widths) - 2:
-            act = layer.child("act", "e3nn.math._normalize_activation.normalize2mom")
-            factors.append(_activation(act))
-        else:
-            layer.expect("act", None, optional=True)
 
     reshape = block.child("reshape", "mace.modules.irreps_tools.reshape_irreps")
     reshape.irreps("irreps", target)
@@ -492,19 +781,33 @@ def _read_interaction(
     reshape.expect("dims", tuple(2 * degree + 1 for degree in range(l_max + 1)))
     reshape.expect("muls", (channels,) * (l_max + 1))
 
-    ends = (before, after) if residual else (target, target)
-    parts = {
-        "up": _linear(block.child("linear_up", _LINEAR), before, before),
-        "radial": radial,
-        "factors": factors,
-        "mix": _linear(block.child("linear", _LINEAR), middle, target),
-        "skip": _element_product(
-            block.child("skip_tp", _ELEMENT_PRODUCT), ends[0], elements, ends[1]
-        ),
-    }
+    basis = settings["bessel_functions"]
+    parts: dict[str, Any] = {"edge": channels_sent, "radial": [], "factors": [], "nonlinear": None}
+    parts["up"] = _linear(block.child("linear_up", _LINEAR), before, edge)
+    note = ""
+    if block.kind == _NONLINEAR_BLOCK:
+        parts["nonlinear"], widths, inside = _read_nonlinear(block, settings, edge, basis)
+        parts["mix"] = _linear(block.child("linear_1", _LINEAR), middle, inside)
+        parts["skip"] = _linear(block.child("skip_tp", _LINEAR), before, after)
+        note = "not part of the energy of a nonlinear block"
+    else:
+        widths, parts["radial"], parts["factors"] = _read_plain_network(block)
+        if widths[0] != basis:
+            block.fail(f"the radial network has {widths[0]} inputs for {basis} functions")
+        parts["mix"] = _linear(block.child("linear", _LINEAR), middle, target)
+        ends = (before, after) if block.kind == _RESIDUAL_BLOCK else (target, target)
+        product = block.child("skip_tp", _ELEMENT_PRODUCT)
+        parts["skip"] = _element_product(product, ends[0], elements, ends[1])
+    if widths[-1] != len(paths) * channels_sent:
+        block.fail(f"the widths {widths} of the radial network do not fit the edge channels")
+    block.expect("radial_MLP", tuple(widths[1:-1]), optional=True)
+    if settings.setdefault("radial_widths", tuple(widths[1:-1])) != tuple(widths[1:-1]):
+        block.fail("the layers have radial networks with different widths")
     # Older models store a number here and newer ones a tensor.
     mean = block.attribute("avg_num_neighbors", None)
-    return parts, float(block.tensor("avg_num_neighbors", ()) if mean is None else mean)
+    if mean is None:
+        mean = block.tensor("avg_num_neighbors", (), note)
+    return parts, float(mean)
 
 
 def _read_product(
@@ -519,9 +822,11 @@ def _read_product(
     else:
         block.attribute("use_sc")  # Without a residual there is nothing to add.
     block.expect("cueq_config", None, optional=True)
-    elements = len(settings["elements"])
+    # The shape of the weights shows this too, so a missing setting cannot be wrong in silence.
     single = block.attribute("use_agnostic_product", False)
-    kinds = 1 if single else elements
+    if settings.setdefault("shared_product", single) != single:
+        block.fail("only some layers have one product weight for all elements")
+    kinds = 1 if single else len(settings["elements"])
     outer = block.child(
         "symmetric_contractions", "mace.modules.symmetric_contraction.SymmetricContraction"
     )
@@ -549,8 +854,7 @@ def _read_product(
                 part.fail(f"U_matrix_{densities} has the shape {table.shape}")
             highest = densities == order
             holder, name = (part, "weights_max") if highest else (later, str(order - 1 - densities))
-            note = "one weight for all elements" if single else ""
-            weights[-1].append(holder.tensor(name, (kinds, table.shape[-1], channels), note))
+            weights[-1].append(holder.tensor(name, (kinds, table.shape[-1], channels)))
             tables[-1].append(table)
             flag = f"weights_{'max' if highest else order - 1 - densities}_zeroed"
             if part.has(flag):
@@ -560,11 +864,18 @@ def _read_product(
 
 
 def _read_last_readout(
-    block: _Module, settings: dict[str, Any], names: tuple[str, ...], index: int
-) -> tuple[list[np.ndarray], float]:
+    block: _Module, settings: dict[str, Any], names: tuple[str, ...], index: int, notes: list[str]
+) -> _Readout:
     """Read the readout of the last layer for one head."""
 
-    before, heads = f"{settings['channels']}x0e", len(names)
+    before, heads, name = f"{settings['channels']}x0e", len(names), names[index]
+    form = {"LinearReadoutBlock": "linear", "NonLinearBiasReadoutBlock": "deep"}
+    form = form.get(block.kind.rpartition(".")[2], "mlp")
+    if form == "linear":
+        settings["readout"] = form
+        note = f"only head {name}" if heads > 1 else ""
+        weight = _linear(block.child("linear", _LINEAR), before, f"{heads}x0e", note)[0]
+        return _Readout([weight[:, index : index + 1]], [], 1.0)
     hidden = block.attribute("hidden_irreps")
     total = _parse(hidden)[0][0]
     if _parse(hidden) != [(total, 0, "e")]:
@@ -573,26 +884,78 @@ def _read_last_readout(
     masked = block.attribute("num_heads", 1)
     if masked not in (1, heads) or total % masked:
         block.fail(f"num_heads = {masked} does not fit the heads {', '.join(names)}")
-    kept = slice(None)
-    note = ""
+    width = total // masked
+    kept, note = slice(None), f"only head {name}" if heads > 1 else ""
     if masked > 1:
-        width = total // masked
         kept = slice(index * width, (index + 1) * width)
-        note = f"only head {names[index]}, the mask sets the inputs of other heads to zero"
-    settings["readout_width"] = total // masked
-    first = _linear(block.child("linear_1", _LINEAR), before, hidden, note)
-    second = _linear(
-        block.child("linear_2", _LINEAR), hidden, f"{heads}x0e", note or f"head {names[index]}"
-    )
-    activation = block.child("non_linearity", "e3nn.nn._activation.Activation")
-    activation.irreps("irreps_in", hidden)
-    activation.irreps("irreps_out", hidden)
-    acts = activation.items("acts")
-    if len(acts) != 1:
-        activation.fail("expected one activation")
+        note += ", the mask sets the hidden channels of other heads to zero"
+    elif heads > 1:
+        notes.append("The last readout has no mask, so all hidden channels stay for each head.")
+    settings["readout_width"] = width
+    if form == "deep":
+        settings["readout"] = form
     # The divisor counts the channels of all heads, also those that the mask removes.
-    last = second[0][kept, index : index + 1] / math.sqrt(masked)
-    return [first[0][:, kept], last], _activation(acts[0])
+    share = 1 / math.sqrt(masked)
+    weights = [_linear(block.child("linear_1", _LINEAR), before, hidden, note)[0][:, kept]]
+    biases, last = [], block.child("linear_2", _LINEAR)
+    if form == "deep":
+        middle = block.child("linear_mid", _LINEAR)
+        matrix, bias = _linear(middle, hidden, hidden, note, biases=total)
+        weights.append(share * matrix[kept, kept])
+        biases.append(bias[kept])
+        others = np.delete(matrix[:, kept], np.arange(total)[kept], axis=0)
+        if others.any():
+            notes.append(
+                "The last readout has weights between the hidden channels of different heads. "
+                "mace-torch masks them from 0.3.15 on and used them up to 0.3.14. This conversion "
+                "masks them. A model that an older version trained has other energies there."
+            )
+        matrix, bias = _linear(last, hidden, f"{heads}x0e", note, biases=heads)
+        biases.append(bias[index : index + 1])
+    else:
+        matrix = _linear(last, hidden, f"{heads}x0e", note)[0]
+    weights.append(share * matrix[kept, index : index + 1])
+    factor = _activations(block.child("non_linearity", _ACTIVATION), hidden)
+    return _Readout(weights, biases, factor)
+
+
+def _check_edges(model: _Module, settings: dict[str, Any], edges: list[int]) -> None:
+    """Compare the settings of the model with the edge channels of its blocks.
+
+    Files from before ``use_edge_irreps_first`` existed can still have been built with it. As in
+    ``mace/tools/scripts_utils.py``, the first block then decides.
+    """
+
+    stated = model.attribute("edge_irreps", None)
+    first = model.attribute("use_edge_irreps_first", None)
+    channels = settings["channels"]
+    count = _parse(stated)[0][0] if stated else channels
+    allowed = {None: {channels, count}, True: {count}, False: {channels}}[first]
+    if edges[0] not in allowed or any(edge != count for edge in edges[1:]):
+        model.fail(f"edge_irreps = {stated} does not fit the edge channels {edges} of the blocks")
+    if any(edge != channels for edge in edges):
+        settings["edge_channels"] = tuple(edges)
+
+
+def _read_blocks(model: _Module, layers: int) -> tuple[list[tuple[_Module, ...]], bool]:
+    """Open the blocks of all layers and return whether they are nonlinear."""
+
+    lists = [model.items(name) for name in ("interactions", "products", "readouts")]
+    if any(len(blocks) != layers for blocks in lists):
+        model.fail("the numbers of interactions, products and readouts are not the same")
+    nonlinear = lists[0][0].kind == _NONLINEAR_BLOCK
+    for t, (interaction, _, readout) in enumerate(zip(*lists, strict=True)):
+        allowed = (_NONLINEAR_BLOCK,) if nonlinear else (_RESIDUAL_BLOCK, *[_FIRST_BLOCK] * (t < 1))
+        if interaction.kind not in allowed:
+            name = interaction.kind.rpartition(".")[2]
+            interaction.fail(f"{name} is not supported in this place")
+        names = ["LinearReadoutBlock"]
+        if t == layers - 1:
+            names += ["NonLinearReadoutBlock", "NonLinearBiasReadoutBlock"]
+        name = readout.kind.rpartition(".")[2]
+        if readout.kind not in [f"mace.modules.blocks.{name}" for name in names]:
+            readout.fail(f"a {name} is not supported in this place, only {' or '.join(names)}")
+    return list(zip(*lists, strict=True)), nonlinear
 
 
 def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[TensorUse, ...]]:
@@ -605,23 +968,20 @@ def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[Ten
         raise ValueError(f"{root.kind} is not supported, only MACE and ScaleShiftMACE are")
     names, index = _read_heads(model, head)
     for name, problem in {
-        "pair_repulsion_fn": "a ZBL repulsion is not supported",
         "joint_embedding": "extra inputs such as charge or spin are not supported",
         "embedding_readout": "a readout of the embedding is not supported",
     }.items():
         if model.has(name):
             model.fail(problem)
-    for name in ("use_so3", "use_last_readout_only", "keep_last_layer_irreps", "pair_repulsion"):
+    # Older files lack some settings. The harmonics, blocks and representations below show each of
+    # them, so a default here cannot hide another value.
+    derived = ("use_so3", "use_last_readout_only", "keep_last_layer_irreps")
+    missing = [n for n in (*derived, "use_edge_irreps_first", "apply_cutoff") if not model.has(n)]
+    notes = [f"The file does not store {', '.join(missing)}. Its blocks decide."] if missing else []
+    for name in derived:
         model.expect(name, False, optional=True)
-    # These repeat what the blocks and tables say, or they matter for LAMMPS only.
-    for name in (
-        "apply_cutoff",
-        "use_reduced_cg",
-        "use_agnostic_product",
-        "use_edge_irreps_first",
-        "edge_irreps",
-        "lammps_mliap",
-    ):
+    # The tables show the first one, and the second one matters for LAMMPS only.
+    for name in ("use_reduced_cg", "lammps_mliap"):
         model.attribute(name, None)
     model.expect("cueq_config", None, optional=True)
 
@@ -650,7 +1010,8 @@ def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[Ten
     }
     if highest:
         settings["message_degree"] = highest
-    _read_radial(model, settings, elements)
+    early = _read_radial(model, settings, elements)
+    _read_repulsion(model, settings, elements)
 
     note = f"only head {names[index]}" if len(names) > 1 else ""
     energies = model.child("atomic_energies_fn", "mace.modules.blocks.AtomicEnergiesBlock")
@@ -665,43 +1026,50 @@ def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[Ten
             if values.shape != (len(names),):
                 block.fail(f"{name} needs one value for each head, not {values.shape}")
             settings[name] = float(values[index])
+    if "repulsion_radii" in settings:
+        # ScaleShiftMACE adds the repulsion before the scale and MACE has no scale.
+        settings["repulsion_scale"] = settings["scale"]
 
     scalars, full = f"{channels}x0e", _natural([channels] * (highest + 1))
     embedding = model.child("node_embedding", "mace.modules.blocks.LinearNodeEmbeddingBlock")
     table = _linear(embedding.child("linear", _LINEAR), f"{len(elements)}x0e", scalars)[0]
-    lists = {name: model.items(name) for name in ("interactions", "products", "readouts")}
-    if any(len(blocks) != layers for blocks in lists.values()):
-        model.fail("the numbers of interactions, products and readouts are not the same")
-    stored, neighbors, readouts, factor = [], [], [], 1.0
-    for t, (interaction, product, readout) in enumerate(zip(*lists.values(), strict=True)):
-        residual = interaction.kind == _RESIDUAL_BLOCK
-        if not residual and (interaction.kind != _FIRST_BLOCK or t > 0):
-            name = interaction.kind.rpartition(".")[2]
-            interaction.fail(f"{name} is not supported in this place")
+    blocks, nonlinear = _read_blocks(model, layers)
+    if early == nonlinear:
+        model.fail(
+            "a nonlinear block with the cutoff in its radial basis is not supported, because its "
+            "energy jumps at the cutoff"
+            if nonlinear
+            else "a cutoff after the radial network is supported for nonlinear blocks only"
+        )
+    stored, neighbors, readouts = [], [], []
+    for t, (interaction, product, readout) in enumerate(blocks):
         last = t == layers - 1
         before, after = full if t else scalars, scalars if last else full
-        parts, mean = _read_interaction(interaction, settings, before, after, residual)
+        parts, mean = _read_interaction(interaction, settings, before, after)
         neighbors.append(mean)
+        residual = interaction.kind != _FIRST_BLOCK
         stored.append(_Layer(**parts, **_read_product(product, settings, after, residual)))
-        kind = "NonLinearReadoutBlock" if last else "LinearReadoutBlock"
-        if readout.kind != f"mace.modules.blocks.{kind}":
-            name = readout.kind.rpartition(".")[2]
-            readout.fail(f"a {name} is not supported in this place, only a {kind}")
         if last:
-            matrices, factor = _read_last_readout(readout, settings, names, index)
-            readouts += matrices
+            final = _read_last_readout(readout, settings, names, index, notes)
         else:
             weight = _linear(readout.child("linear", _LINEAR), after, f"{len(names)}x0e", note)
             readouts.append(weight[0][:, index : index + 1])
     if len(set(neighbors)) > 1:
         model.fail("the layers have different mean numbers of neighbors")
     settings["mean_neighbors"] = neighbors[0]
-    settings["first_residual"] = lists["interactions"][0].kind == _RESIDUAL_BLOCK
+    settings["first_residual"] = blocks[0][0].kind != _FIRST_BLOCK
+    _check_edges(model, settings, [layer.edge for layer in stored])
+    model.expect("use_agnostic_product", settings["shared_product"], optional=True)
+    # Our settings have these entries only where a model differs from the usual form.
+    if not settings["shared_product"]:
+        del settings["shared_product"]
+    if nonlinear:
+        settings["nonlinear"] = True
     unknown = [name for module in opened for name in module.leftovers()]
     if unknown:
         raise ValueError(f"the model has parts that this version does not know: {unknown}")
     uses = tuple(use for module in opened for use in module.uses)
-    return _Stored(settings, table, stored, readouts, factor), names[index], uses
+    return _Stored(settings, table, stored, readouts, final, notes), names[index], uses
 
 
 # Conversion
@@ -830,29 +1198,85 @@ def _squeeze(matrices: list[np.ndarray]) -> np.ndarray:
     return matrices[0] if len(matrices) == 1 else np.stack(matrices)
 
 
+def _convert_network(network: _Network, name: str) -> dict[str, np.ndarray]:
+    """Name the parts of a network with biases and layer norms."""
+
+    result = {}
+    for index, (weight, bias) in enumerate(zip(network.weights, network.biases, strict=True)):
+        result[f"{name}.{index}.weight"], result[f"{name}.{index}.bias"] = weight, bias
+    for index, (weight, bias) in enumerate(network.norms):
+        result[f"{name}.{index}.norm.weight"], result[f"{name}.{index}.norm.bias"] = weight, bias
+    return result
+
+
+def _convert_nonlinear(
+    layer: _Layer, parts: _Nonlinear, settings: dict[str, Any]
+) -> dict[str, np.ndarray]:
+    """Return the parameters of a nonlinear interaction by their names in one layer."""
+
+    channels, l_max = settings["channels"], settings["l_max"]
+    basis, elements = settings["bessel_functions"], len(settings["elements"])
+    result = {}
+    for network, name in ((parts.radial, "radial"), (parts.density, "density")):
+        # The network of upstream reads two embeddings, which are maps of the one-hot elements.
+        first = network.weights[0]
+        ends = zip(
+            np.split(first[:, basis:], 2, axis=1), (parts.sender, parts.receiver), strict=True
+        )
+        columns = [matrix @ table.T / math.sqrt(elements) for matrix, table in ends]
+        weights = [np.concatenate([first[:, :basis], *columns], axis=1), *network.weights[1:]]
+        result |= _convert_network(replace(network, weights=weights), name)
+
+    def separate(weight: np.ndarray) -> list[np.ndarray]:
+        """Split the scalars before the gate in the values themselves and one gate per degree."""
+        return np.split(weight.T, l_max + 1, axis=0)
+
+    count = sum(weight.shape[1] > channels for weight in layer.mix)
+    mixed = [separate(weight) for weight in layer.mix[:count]]
+    result["mix.weight"] = np.stack([m[0] for m in mixed] + [w.T for w in layer.mix[count:]])
+    result["gate.weight"] = np.stack([np.stack(m[1:]) for m in mixed], axis=1)
+    own = separate(parts.own[0])
+    result["own.weight"] = _squeeze([own[0], *(weight.T for weight in parts.own[1:])])
+    result["own_gate.weight"] = np.stack(own[1:])
+    factors = [parts.factors[0] / mace._SILU_SCALE] + [parts.factors[1] / _GATE_SCALE] * l_max
+    remix = zip(factors, parts.remix, strict=True)
+    result["remix.weight"] = np.stack([factor * weight.T for factor, weight in remix])
+    result["divisor.weight"] = parts.divisor
+    result["skip.weight"] = _squeeze([weight.T for weight in layer.skip])
+    return result
+
+
+def _convert_interaction(layer: _Layer, residual: bool) -> dict[str, np.ndarray]:
+    """Return the parameters of a plain interaction by their names in one layer."""
+
+    result, factors = {}, [1.0] + [factor / mace._SILU_SCALE for factor in layer.factors]
+    for index, (factor, weight) in enumerate(zip(factors, layer.radial, strict=True)):
+        result[f"radial.{index}.weight"] = factor * weight.T
+    mix = np.stack([weight.T for weight in layer.mix])
+    if residual:
+        skip = [weight.transpose(1, 2, 0) for weight in layer.skip]
+        result["skip.weight"] = skip[0] if len(skip) == 1 else np.stack(skip, axis=1)
+    else:
+        # Upstream applies a common matrix and then one for the element.
+        skip = np.stack(layer.skip).transpose(2, 0, 3, 1)
+        mix = skip @ mix / math.sqrt(skip.shape[-1])
+    result["mix.weight"] = mix
+    return result
+
+
 def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float, bool]:
     """Return our parameters, the largest error of the tables and whether they show all signs."""
 
     settings = stored.settings
-    l_max, layers = settings["l_max"], settings["layers"]
-    elements, channels = len(settings["elements"]), settings["channels"]
+    l_max, last = settings["l_max"], settings["layers"] - 1
     change = basis_change(l_max)
     result, largest, shown = {"embedding.weight": stored.embedding}, 0.0, True
     for t, layer in enumerate(stored.layers):
-        name = f"layers.{t}."
-        result[name + "up.weight"] = _squeeze([weight.T for weight in layer.up])
-        factors = [1.0] + [factor / mace._SILU_SCALE for factor in layer.factors]
-        for index, (factor, weight) in enumerate(zip(factors, layer.radial, strict=True)):
-            result[f"{name}radial.{index}.weight"] = factor * weight.T
-        mix = np.stack([weight.T for weight in layer.mix])
-        if t == 0 and not settings["first_residual"]:
-            # Upstream applies a common matrix and then one for the element.
-            skip = np.stack(layer.skip).transpose(2, 0, 3, 1)
-            result[name + "mix.weight"] = skip @ mix / math.sqrt(channels)
+        parts = {"up.weight": _squeeze([weight.T for weight in layer.up])}
+        if layer.nonlinear:
+            parts |= _convert_nonlinear(layer, layer.nonlinear, settings)
         else:
-            result[name + "mix.weight"] = mix
-            skip = [weight.transpose(1, 2, 0) for weight in layer.skip]
-            result[name + "skip.weight"] = skip[0] if len(skip) == 1 else np.stack(skip, axis=1)
+            parts |= _convert_interaction(layer, t > 0 or settings["first_residual"])
         products = []
         for degree, (tables, weights) in enumerate(zip(layer.tables, layer.weights, strict=True)):
             path = f"products.{t}.symmetric_contractions.contractions.{degree}"
@@ -862,15 +1286,16 @@ def _convert(stored: _Stored) -> tuple[dict[str, np.ndarray], float, bool]:
                 np.einsum("qk,zqc->zkc", matrix, weight)
                 for matrix, weight in zip(maps, weights, strict=True)
             ]
-        joined = np.concatenate(products, axis=1)
-        result[name + "product.weight"] = np.broadcast_to(
-            joined, (elements, *joined.shape[1:])
-        ).copy()
-        result[name + "out.weight"] = _squeeze([weight.T for weight in layer.out])
-    for t, weight in enumerate(stored.readouts[:-1]):
+        parts["product.weight"] = np.concatenate(products, axis=1)
+        parts["out.weight"] = _squeeze([weight.T for weight in layer.out])
+        result |= {f"layers.{t}.{name}": value for name, value in parts.items()}
+    for t, weight in enumerate(stored.readouts):
         result[f"readouts.{t}.0.weight"] = weight.T
-    last = stored.factor / mace._SILU_SCALE * stored.readouts[-1].T
-    result[f"readouts.{layers - 1}.1.weight"] = last
+    for index, weight in enumerate(stored.last.weights):
+        factor = stored.last.factor / mace._SILU_SCALE if index else 1.0
+        result[f"readouts.{last}.{index}.weight"] = factor * weight.T
+    for index, bias in enumerate(stored.last.biases, start=1):
+        result[f"readouts.{last}.{index}.bias"] = bias
     return result, largest, shown
 
 
@@ -897,9 +1322,10 @@ def _notes(uses: Sequence[TensorUse], error: float, signs: bool) -> tuple[str, .
 def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
     """Convert a stored MACE model of upstream.
 
-    Supported are ``MACE`` and ``ScaleShiftMACE`` with the agnostic interaction blocks, features
-    with the same number of ``0e``, ``1o`` and ``2e``, Bessel functions with the cutoff in the
-    radial basis, and one hidden layer in the last readout.
+    Supported are ``MACE`` and ``ScaleShiftMACE`` with the agnostic interaction blocks or with
+    nonlinear blocks in all layers, features with the same number of ``0e``, ``1o`` and ``2e``,
+    another number of channels on the edges, Bessel functions, the ZBL repulsion, and the linear,
+    nonlinear and biased readouts.
 
     Args:
         root: Outermost module.
@@ -921,4 +1347,5 @@ def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
     # The checks of the settings come before the calculation.
     config = mace.MACEConfig(**settings)
     parameters, error, signs = _convert(stored)
-    return MACESource(config, parameters, name, uses, error, _notes(uses, error, signs))
+    notes = (*_notes(uses, error, signs), *stored.notes)
+    return MACESource(config, parameters, name, uses, error, notes)
