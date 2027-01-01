@@ -378,7 +378,7 @@ with `L` = 0, 1 and 2, with linear and with nonlinear interactions.
 | 2 | Ordered products of the published form as combinations of ours, relative, FP64 | 2.7e-15 | 1e-12 |
 | 4 | Energy in FP32 on Metal against FP64, up to 128 channels | 6.6e-6 eV/atom | 1e-5 |
 | 4 | The same with the sizes of MACE-MH-1, 512 channels | **1.9e-5 eV/atom, missed** | 1e-5 |
-| 4 | Forces in FP32 on Metal against FP64 | 1.5e-5 eV/Å | 5e-5 |
+| 4 | Forces in FP32 on Metal against FP64 | 1.6e-5 eV/Å | 5e-5 |
 | | Original form with `L` of 0, 1 and 2 and random weights, energies, relative | 3.2e-13 | 1e-11 |
 | | The same, forces and virial, relative | 4.2e-15 | 1e-10 |
 
