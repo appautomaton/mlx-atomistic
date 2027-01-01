@@ -7,8 +7,9 @@ independent reference is the NumPy evaluation of the stored form in
 `tests.helpers.mace_source_form`. The tests of upstream record no energies of this model, so no
 number here comes from upstream.
 
-These tests check arithmetic. They do not show that a head suits a material. For example, silicon
-is not among the elements of ``spice_wB97M``, so its check there only compares two evaluations.
+These tests check arithmetic. They do not show that a head suits a material. For example,
+``spice_wB97M`` has no reference energy for silicon, and `MACEForceTerm` refuses it. Its check there
+only compares two evaluations and uses a model that does not name its file.
 """
 
 import dataclasses
@@ -24,7 +25,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic._mace_source import _read, read_mace
-from mlx_atomistic._module_archive import KNOWN_RELEASES, read_module_archive
+from mlx_atomistic._module_archive import KNOWN_RELEASES, RELEASE_ELEMENTS, read_module_archive
 from mlx_atomistic.mace import MACEForceTerm, MACEModel
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from tests.helpers import mace_gate_limits as limits
@@ -216,8 +217,26 @@ def test_every_head_agrees_with_the_reference(record, head):
     assert model.source["sha256"] == KNOWN_RELEASES[FILE.name][1] and model.source["head"] == head
     energy = results(model, *WATER)[0].sum()
     assert abs(energy - WATER_ENERGIES[head]) < 1e-4
-    for structure in (WATER, SILICON):
+    known = head != "spice_wB97M"
+    for structure in (WATER, SILICON if known else GLYCINE):
         check(model, record, head, structure)
+    if not known:
+        with pytest.raises(ValueError, match=r"'spice_wB97M' has no reference energy .* \[14\]"):
+            MACEForceTerm(model, SILICON[0])
+        # The arithmetic is the same for every element, so a model without source still shows it.
+        same = MACEModel(model.config, parameters=model.parameters, dtype=mx.float64)
+        check(same, record, head, SILICON)
+
+
+def test_the_table_has_the_elements_with_a_reference_energy_in_the_file(record):
+    elements = record.tensors["atomic_numbers"]
+    energies = record.children["atomic_energies_fn"].tensors["atomic_energies"]
+    assert elements.shape == (89,) and energies.shape == (len(HEADS), 89)
+    digest = KNOWN_RELEASES[FILE.name][1]
+    assert set(RELEASE_ELEMENTS) == {(digest, "spice_wB97M"), (digest, "omol")}
+    for head, values in zip(record.attributes["heads"], energies, strict=True):
+        known = RELEASE_ELEMENTS.get((digest, head), frozenset(elements.tolist()))
+        assert known == set(elements[values != 0].tolist()), head
 
 
 @pytest.mark.parametrize("head", ["omol", "omat_pbe"])

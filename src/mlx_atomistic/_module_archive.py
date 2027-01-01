@@ -68,6 +68,20 @@ KNOWN_RELEASES: Mapping[str, tuple[int, str]] = MappingProxyType(
         ),
     }
 )
+# Atomic numbers that `MACEForceTerm` accepts for a head of a published file, by SHA-256 and head.
+# This is a policy for MACE-MH-1: the elements for which the head has a reference energy in the
+# file, where the others have zero. It proves nothing about the training data, and zero can be a
+# valid reference in other models. A head without an entry keeps all elements of its model. The
+# other four heads of this file have all 89 reference energies. MACE-MH-0 and the other files above
+# have not been examined.
+RELEASE_ELEMENTS: Mapping[tuple[str, str], frozenset[int]] = MappingProxyType(
+    {
+        (KNOWN_RELEASES["mace-mh-1.model"][1], "spice_wB97M"): frozenset(
+            {1, 6, 7, 8, 9, 15, 16, 17, 35, 53}
+        ),
+        (KNOWN_RELEASES["mace-mh-1.model"][1], "omol"): frozenset(range(1, 84)) - {10},
+    }
+)
 
 # A generated tree with the settings of MACE-MH-1 has 28 MB of tensors in single precision, 165
 # members, 24,338 opcodes, 6,251 remembered values and a depth of 27. It expands to 13,268 values,

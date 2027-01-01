@@ -308,7 +308,9 @@ term = MACEForceTerm(model, atomic_numbers)
   keeps it. A training run or an MD state continues only with the same file, head and rule for
   [several heads](#files-with-two-meanings).
 - **Training.** The model is an ordinary `MACEModel`. Continue with your own frames as in
-  [Train a model](#train-a-model). Several heads cannot be trained at the same time.
+  [Train a model](#train-a-model). Several heads cannot be trained at the same time. Training does
+  not change the reference energies. To add elements to a head of MACE-MH-1, see
+  [below](#mace-mh-1).
 
 Supported are `MACE` and `ScaleShiftMACE` with these parts. Any other part is refused by its name.
 
@@ -333,7 +335,7 @@ The tests in `tests/test_mace_mh1.py` repeat these checks:
 
 | Check | Heads and structures | Energy | Forces |
 | --- | --- | ---: | ---: |
-| FP64 against an independent evaluation of the file | All six. Water, silicon | 1.8e-7 eV for each atom | 9.0e-7 eV/Å |
+| FP64 against an independent evaluation of the file | All six. Water and silicon, also glycine for `spice_wB97M` | 4.2e-7 eV for each atom | 1.2e-6 eV/Å |
 | The same with exact constants on both sides, relative | `omol`, `omat_pbe`. Water, silicon | below 1e-11 | 4e-14 |
 | FP32 on Metal against FP64 | `omol`, `omat_pbe`. Glycine, and MgO and silicon with 64 atoms | 5.7e-7 eV/atom | 1.4e-5 eV/Å |
 
@@ -346,16 +348,32 @@ differences were 4.3e-7 eV/atom and 1.9e-6 eV/Å in FP64, with ethanol and MgO. 
 8.9e-7 eV/atom and 2.1e-5 eV/Å. Every head ran there, each with two to eight structures of up to 64
 atoms. One step of MD with 64 atoms of MgO took 6 ms on an M5 Max.
 
-**These checks compare arithmetic. They do not show that a head suits a material.** Some use a head
-outside its elements, such as silicon with `spice_wB97M`. The independent evaluation follows the
-source text of the MACE authors. Their own program was not run, and their tests record no energies of
-this model.
+**These checks compare arithmetic. They do not show that a head suits a material.** One uses a head
+outside its elements, silicon with `spice_wB97M`, in a model without `source`. Normal use refuses
+that. The independent evaluation follows the source text of the MACE authors. Their own program was
+not run, and their tests record no energies of this model.
 
 - **Not every head knows every element.** `spice_wB97M` has reference energies for H, C, N, O, F, P,
-  S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. For other elements the
-  model still returns a number, without a warning. Do not use it. In this file, the reference energy
-  of these elements is zero. In other models a zero can be a valid reference.
+  S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. `MACEForceTerm` refuses
+  a structure with such an element. Use another head then. The other four heads accept all 89
+  elements. This is a rule for this file, and it proves nothing about the training data. In other
+  models a reference energy of zero can be valid, so they are not checked.
+- **The rule follows `model.source`.** A saved model keeps it. A model that you train further in
+  place also keeps it, and is still refused for the missing elements.
 - **Energies of different heads are not comparable.** Each head follows another reference method.
+
+To extend a head, build a new model with reference energies for the missing elements and without
+`source`. Here `energies` has one value in eV for each element of `model.elements`. Then train it on
+frames with these elements. `MACEForceTerm` accepts the new model even before the training. Do not
+use its results for these elements until then.
+
+```python
+from dataclasses import replace
+
+extended = MACEModel(
+    replace(model.config, reference_energies=energies), parameters=model.parameters
+)
+```
 
 ### Files with two meanings
 

@@ -1404,7 +1404,9 @@ class MACEForceTerm(EdgeForceTerm):
             name: Energy component label for MD diagnostics.
 
         Raises:
-            ValueError: If the model does not support an element.
+            ValueError: If the model does not support an element. Also if its source is the
+                published MACE-MH-1 and the head has no reference energy for an element in that
+                file.
         """
 
         numbers = np.array(atomic_numbers)
@@ -1414,6 +1416,18 @@ class MACEForceTerm(EdgeForceTerm):
         unsupported = sorted(set(numbers.tolist()) - set(model.elements))
         if unsupported:
             raise ValueError(f"the model does not support atomic numbers {unsupported}")
+        if model.source is not None:
+            from mlx_atomistic._module_archive import RELEASE_ELEMENTS
+
+            # The source decides alone. Other reference energies do not teach a head an element.
+            head = model.source["head"]
+            known = RELEASE_ELEMENTS.get((model.source["sha256"], head))
+            if known is not None and (missing := sorted(set(numbers.tolist()) - known)):
+                raise ValueError(
+                    f"head {head!r} has no reference energy for atomic numbers {missing} in the "
+                    "published file. Use another head. To train it for these elements, build a "
+                    "MACEModel with their reference energies and without source"
+                )
         self.model = model
         self.atomic_numbers = numbers
         self.name = name

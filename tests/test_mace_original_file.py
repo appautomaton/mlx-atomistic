@@ -4,6 +4,7 @@ The files are generated in the layout of ``torch.save(model)`` with random weigh
 path and the equations. They do not prove that a published file can be read.
 """
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -402,6 +403,69 @@ def test_training_continues_only_with_the_same_choice(original, frames, tmp_path
         with pytest.raises(ValueError, match="checkpoint.*model.source"):
             train_potential(model, frames, config=config, checkpoint=checkpoint)
     assert train_potential(load(choice), frames, config=config, checkpoint=checkpoint).finished
+
+
+# Elements of a published head
+
+
+LACKS_CARBON = dataclasses.replace(
+    CASES["scalar"], references=((-1.0, -2.0, -3.0), (-4.0, 0, -6.0))
+)
+
+
+@pytest.fixture
+def release(tmp_path, monkeypatch):
+    """Write a file whose head ``alpha`` lacks carbon, and list it like a published one."""
+    path = tmp_path / "network.model"
+    path.write_bytes(archive(random_record(LACKS_CARBON)))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    table = {(digest, "alpha"): frozenset({1, 8})}
+    monkeypatch.setattr(_module_archive, "RELEASE_ELEMENTS", table)
+    return path
+
+
+def with_references(model, energies, source):
+    settings = dataclasses.replace(model.config, reference_energies=energies)
+    return MACEModel(settings, parameters=model.parameters, source=source)
+
+
+def test_a_published_head_refuses_the_elements_that_it_lacks(release, tmp_path):
+    model = MACEModel.load(release, head="alpha")
+    model.save(tmp_path / "package")
+    for given in (model, MACEModel.load(tmp_path / "package")):
+        for numbers in ([6], NUMBERS):
+            with pytest.raises(ValueError, match=r"'alpha' has no reference energy .* \[6\]"):
+                MACEForceTerm(given, numbers)
+        MACEForceTerm(given, [8, 1, 1])
+    MACEForceTerm(MACEModel.load(release, head="omega"), NUMBERS)
+
+
+def test_the_elements_of_a_published_head_follow_its_source_alone(release):
+    model = MACEModel.load(release, head="alpha")
+    MACEForceTerm(with_references(model, (0.0, 0.0, 0.0), model.source), [8, 1, 1])
+    extended = (-4.0, -5.0, -6.0)
+    with pytest.raises(ValueError, match="reference energy"):
+        MACEForceTerm(with_references(model, extended, model.source), NUMBERS)
+    MACEForceTerm(with_references(model, extended, None), NUMBERS)
+
+
+def test_other_files_keep_all_their_elements(release):
+    """A reference energy of zero is valid there."""
+    listed = MACEModel.load(release, head="alpha")
+    release.write_bytes(archive(random_record(LACKS_CARBON), old=True))
+    model = MACEModel.load(release, head="alpha")
+    assert model.config == listed.config and model.source["sha256"] != listed.source["sha256"]
+    MACEForceTerm(model, NUMBERS)
+
+
+def test_training_accepts_elements_that_a_published_head_lacks(release, frames):
+    model = MACEModel.load(release, head="alpha")
+    config = PotentialTrainingConfig(epochs=1, batch_size=2)
+    # Training in place keeps the source, and so the elements.
+    with pytest.raises(ValueError, match="reference energy"):
+        MACEForceTerm(train_potential(model, frames, config=config).model, NUMBERS)
+    extended = with_references(model, (-4.0, -5.0, -6.0), None)
+    MACEForceTerm(train_potential(extended, frames, config=config).model, NUMBERS)
 
 
 def run_md(term):
