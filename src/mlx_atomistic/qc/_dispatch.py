@@ -332,7 +332,15 @@ def plan_auto_correlation(
     *,
     resident_bytes: int = 0,
 ) -> tuple[Hardware | None, int | None]:
-    """Admit all active spin channels and their tail blocks or keep full CPU inputs."""
+    """Admit all active spin channels and their tail blocks or keep full CPU inputs.
+
+    Callers rely on a returned host as proof of safety. It means that every
+    active channel passed `ozaki_correlation_channel_safe` with
+    ``allow_zero=False`` and every pair of active channels passed
+    `ozaki_opposite_spin_safe`, both for ``config.ozaki_target_prefix``. The
+    proof covers the factors and energies as passed in, so it ends once a caller
+    changes them.
+    """
     active = [(b, o, v) for b, o, v in channels if b is not None and o.size and v.size]
     cpu = (None, config.block_size)
     if not active or not config.ozaki_min_dim <= n_aux <= SLAB_K:

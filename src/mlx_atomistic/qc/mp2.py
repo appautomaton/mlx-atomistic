@@ -518,12 +518,14 @@ def _run_rimp2_impl(
         if profile is not None:
             profile["b_iap_transform_s"] = b_iap_transform_s
 
+        planner_checked = False
         if cfg.backend == "auto":
             host, block = plan_auto_correlation(
                 cfg, n_aux, ((b_iap, eps_occ, eps_vir),),
                 resident_bytes=resident_factor_bytes(integrals, resolved_b),
             )
-            cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
+            planner_checked = host is not None
+            cfg = replace(cfg, backend="ozaki" if planner_checked else "cpu", block_size=block)
 
         if cfg.block_size is None:
             block_size = _select_mp2_block_size(
@@ -541,7 +543,7 @@ def _run_rimp2_impl(
             profile["block_size"] = block_size
 
         ozaki_safe = True
-        if cfg.backend == "ozaki":
+        if cfg.backend == "ozaki" and not planner_checked:
             ozaki_safe = ozaki_correlation_channel_safe(
                 b_iap,
                 eps_occ,
