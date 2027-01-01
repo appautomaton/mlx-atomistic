@@ -468,7 +468,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
       include the response of the charges to the solute coordinates.
 
     The environment also receives forces from ``dE``. The checks and limits of
-    `AceFFSoluteForceTerm` apply here too.
+    `AceFFSoluteForceTerm` apply here too. Every arm evaluates the neural pairs that
+    ``model`` selects with ``neural_pairs``. This choice does not change ``dE``, which
+    always has all charge pairs.
     """
 
     def __init__(
@@ -717,6 +719,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             coulomb_cutoff=None,
             remove_ref_energy=True,
             charge_cotangent=potential / self.energy_scale,
+            neural_pairs=self.model._neural_pairs,
         )
         resp_charges = output.final_charges[:, 0]
         difference = resp_charges - self._classical_charges
