@@ -29,7 +29,7 @@ from mlx_atomistic.dpa4_weights import (
     check_arrays,
     parameter_shapes,
 )
-from mlx_atomistic.qc.molecule import _ELEMENT_SYMBOLS
+from mlx_atomistic.mlip_frames import _SYMBOLS
 from tests.test_mlip_weights import _dtype_to_storage, _make_global_pickle_bytes, _tensor_call
 
 NAME = "synthetic-dpa4"
@@ -137,7 +137,7 @@ def model_settings(task: int) -> dict[str, Any]:
     """Return the complete settings of one task in the upstream layout."""
     model = {
         **_FIXED_MODEL,
-        "type_map": list(_ELEMENT_SYMBOLS[1:]),
+        "type_map": _SYMBOLS.split(),
         "descriptor": descriptor_settings(),
         "fitting_net": {**_FIXED_FITTING, "dim_case_embd": len(CONFIG.tasks), "seed": 42},
     }

@@ -31,6 +31,7 @@ from mlx_atomistic.dpa4 import (
     _MULTIPLICITY_ROWS,
     DPA4Config,
 )
+from mlx_atomistic.mlip_frames import _SYMBOLS
 from mlx_atomistic.mlip_weights import (
     MLIP_ARTIFACT_KIND,
     MLIP_PACKAGE_SCHEMA_VERSION,
@@ -39,7 +40,6 @@ from mlx_atomistic.mlip_weights import (
     load_mlip_safetensors_package,
 )
 from mlx_atomistic.pet_weights import _digests, _item, _require_equal
-from mlx_atomistic.qc.molecule import _ELEMENT_SYMBOLS
 
 DPA4_CONVERTER_SCHEMA_VERSION = "dpa4-safetensors-v1"
 
@@ -542,7 +542,7 @@ def _check_model_settings(model: Mapping[str, Any], first: Mapping[str, Any]) ->
     fitting = _item(model, "fitting_net", dict)
     for name, expected in _FIXED_FITTING.items():
         _require_equal(f"fitting setting {name}", fitting.get(name), expected)
-    _require_equal("type_map", model.get("type_map"), list(_ELEMENT_SYMBOLS[1:]))
+    _require_equal("type_map", model.get("type_map"), _SYMBOLS.split())
 
 
 def _has_isolated_energies(model: Mapping[str, Any]) -> bool:
