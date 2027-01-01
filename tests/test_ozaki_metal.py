@@ -13,7 +13,7 @@ from mlx_atomistic._ozaki import gemm, metal, unpack_words
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
 from mlx_atomistic._ozaki.tiles import GROUP, Geometry
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 @pytest.mark.parametrize(
@@ -83,11 +83,6 @@ def test_invalid_shapes_slabs_and_budget():
         {"gpu_stream": False},
         {"metal": False},
         {"macos_major": 15},
-        {"apple_family": 7},
-        {"apple_family": 8},
-        {"apple_family": 9},
-        {"apple_family": 11},
-        {"apple_family": None},
         {"recommended_bytes": None},
     ],
 )
@@ -167,6 +162,23 @@ def test_debug_parity_checks_exact_word_bits():
         metal._check_words(np.array([[-0.0]]), planes, (0,), (0,))
 
 
+def test_portable_product_preserves_kernel_contract():
+    names = set()
+    for spec in (metal.TILE, *metal.FUSED.values()):
+        portable = metal.portable_product(spec)
+        assert portable is metal.portable_product(spec)
+        assert (portable.inputs, portable.output) == (spec.inputs, spec.output)
+        assert portable.name != spec.name
+        names.add(portable.name)
+        source = portable.header + portable.body
+        assert "OZ_" not in source and "metal_tensor" not in source
+        assert "matmul2d" not in source and "float" not in source
+        assert ("oz_mod" in source) == (spec.output == "merged")
+    assert len(names) == 4
+    with pytest.raises(ValueError, match="product"):
+        metal.portable_product(metal.REDUCE)
+
+
 def test_launch_contract_with_cpu_buffers_only(monkeypatch):
     import mlx.core as mx
 
@@ -202,6 +214,42 @@ def test_launch_contract_with_cpu_buffers_only(monkeypatch):
         ("ozaki_reduce", (64, 128, 16), (32, 4, 1)),
         ("ozaki_garner", (64, 128, 1), (32, 4, 1)),
     ]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("height", "width", "k", "fused"),
+    [(64, 32, 1025, False), (64, 32, 67, True), (64, 64, 67, True), (128, 64, 1025, True)],
+)
+def test_portable_signed_product(ozaki_gpu, height, width, k, fused):
+    # Exercise nonzero tile and plane offsets, padding, and both signs at full INT8 range.
+    g = Geometry(2 * height - 1, 2 * width - 1, k, 3)
+    rows, cols = g.padded
+    ((_, depth),) = g.slabs()
+    rng = np.random.default_rng(771)
+    lhs = rng.integers(-128, 128, (g.planes, rows, depth), dtype=np.int8)
+    rhs = rng.integers(-128, 128, (g.planes, depth, cols), dtype=np.int8)
+    lhs[:, -1] = rhs[:, :, -1] = 0
+    lhs[:, :, k:] = rhs[:, k:] = 0
+    lhs[:, 0, :k] = rhs[:, :k, 0] = -128
+    rhs[:, :k, 1] = 127
+    # At k=1025 this makes the first dot odd and larger than 2**24.
+    lhs[:, 0, k - 1] = rhs[:, k - 1, 0] = -127
+    spec = metal.FUSED[height, width] if fused else metal.TILE
+    (result,) = metal.kernel(metal.portable_product(spec))(
+        inputs=[ozaki_gpu.array(lhs), ozaki_gpu.array(rhs), ozaki_gpu.array(g.dimensions(depth))],
+        output_shapes=[(g.planes, rows, cols)],
+        output_dtypes=[ozaki_gpu.uint8 if fused else ozaki_gpu.int32],
+        grid=(GROUP[0] * (cols // width), rows // height, g.planes),
+        threadgroup=GROUP,
+        stream=ozaki_gpu.gpu,
+    )
+    ozaki_gpu.eval(result)
+    expected = lhs.astype(np.int64) @ rhs.astype(np.int64)
+    if fused:
+        expected %= np.array(MODULI[: g.planes])[:, None, None]
+    expected = expected.astype(np.uint8 if fused else np.int32)
+    np.testing.assert_array_equal(np.asarray(result), expected, strict=True)
 
 
 @pytest.mark.gpu

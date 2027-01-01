@@ -107,13 +107,12 @@ def _h2_321g_uhf_and_ints(*, spin: int = 0, charge: int = 0):
     return sys_h2, basis, ri_ints, uhf, dip_ao
 
 
-def _fake_apple10(recommended_bytes: int = 32 << 30) -> Hardware:
+def _fake_metal(recommended_bytes: int = 32 << 30) -> Hardware:
     return Hardware(
         system="darwin",
         gpu_stream=True,
         metal=True,
         macos_major=26,
-        apple_family=10,
         recommended_bytes=recommended_bytes,
     )
 
@@ -420,7 +419,7 @@ def test_planner_frozen_thresholds_and_exchange_boundaries(
     assert _dispatch._MIN_EXCHANGE_ROWS == 1024
     assert _dispatch._MIN_CORRELATION_ROWS == 1536
 
-    host = _fake_apple10(32 << 30)
+    host = _fake_metal(32 << 30)
     free_bytes = 24 << 30
     monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (host, free_bytes))
 
@@ -567,7 +566,7 @@ class _FactorDescriptor:
 def test_planner_correlation_boundaries_and_fallback_before_rounding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    host = _fake_apple10(32 << 30)
+    host = _fake_metal(32 << 30)
     free_bytes = 24 << 30
     monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (host, free_bytes))
 

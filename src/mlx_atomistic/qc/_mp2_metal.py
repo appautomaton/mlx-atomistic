@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import platform
+import sys
 import time
 from dataclasses import dataclass
 from functools import cache
@@ -562,9 +564,41 @@ def _mpp_fp32_kernel(rows_per_group: int):
     )
 
 
+@cache
+def _supports_mpp_fp32_gpu() -> bool:
+    """Check both MPP tile shapes once on the GPU, even under a CPU default."""
+    if sys.platform != "darwin" or not mx.metal.is_available():
+        return False
+    major = platform.mac_ver()[0].partition(".")[0]
+    if not major.isdecimal() or int(major) < 26:
+        return False
+
+    # The largest tile needs 80 KiB for operands and output. Allow for the
+    # descriptor, scalar fills, page rounding and a host comparison as well.
+    _admission.admit(additional_bytes=384 << 10)
+    with mx.stream(mx.gpu):
+        rhs = mx.ones((64, 64), dtype=mx.float32)
+        for rows in (64, 128):
+            # Every partial sum is exact in FP32. TF32 rounds the input to 1.
+            lhs = mx.full((rows, 64), 1.0 + 2.0**-12, dtype=mx.float32)
+            dims = mx.array([rows, 64, 64, 0, 0, 0, 0, 0], dtype=mx.int32)
+            (out,) = _mpp_fp32_kernel(rows)(
+                inputs=[lhs, rhs, dims],
+                output_shapes=[(rows, 64)],
+                output_dtypes=[mx.float32],
+                grid=(128, 1, 1),
+                threadgroup=GROUP,
+                stream=mx.gpu,
+            )
+            mx.eval(out)
+            if not np.all(np.asarray(out) == 64.015625):
+                return False
+            del lhs, dims, out
+    return True
+
+
 def _supports_mpp_fp32() -> bool:
-    host = _ozaki_metal.hardware()
-    return host.apple_family == 10 and host.macos_major >= 26
+    return mx.default_device().type == mx.DeviceType.gpu and _supports_mpp_fp32_gpu()
 
 
 def _block_matmul_gpu(a: mx.array, b: mx.array) -> mx.array:
@@ -960,7 +994,7 @@ def contract_ri_b_metal(
             ``(n_eff, n_aux)``.
         eri_2d: Flattened three-center ERI matrix of shape
             ``(n_aux, n_ao * n_ao)``.
-        precision: Contraction precision, ``"fp64"`` (Apple10 Ozaki-II) or
+        precision: Contraction precision, ``"fp64"`` (Metal 4 Ozaki-II) or
             ``"fp32"`` (exact IEEE-754 Metal FP32).
         workspace: Metal workspace cap in bytes for Ozaki-II GEMMs.
         target_prefix: CRT modulus prefix target for Ozaki-II, ``16`` or ``18``.
@@ -1841,9 +1875,7 @@ def run_rimp2_mlx_fp32(
     contract_reduce_s = 0.0
 
     with mx.stream(mx.gpu):
-        # On Apple10 Metal 4, MLX mx.matmul uses reduced-precision TF32 NAX.
-        # Use exact IEEE-754 FP32 MPP matmul2d (relaxed_precision=false) on
-        # Apple10, and exact FP32 matmul_fp32 on earlier or unrecognized GPUs.
+        # Decide before packing so the forecast includes any MPP padding.
         use_mpp = _supports_mpp_fp32()
         stripes = _partition_stripes(
             range(n_blocks),
@@ -2057,26 +2089,8 @@ def warmup_mp2_metal_kernels(*, include_ozaki: bool = True) -> None:
         dummy_planes = mx.zeros((16, 64, 64), dtype=mx.int8)
         transposed = _transpose_ozaki_planes(dummy_planes)
         if _supports_mpp_fp32():
-            a64 = mx.zeros((64, 64), dtype=mx.float32)
-            a128 = mx.zeros((128, 64), dtype=mx.float32)
-            (c64,) = _mpp_fp32_kernel(64)(
-                inputs=[a64, a64, mx.array([64, 64, 64, 0, 0, 0, 0, 0], dtype=mx.int32)],
-                output_shapes=[(64, 64)],
-                output_dtypes=[mx.float32],
-                grid=(128, 1, 1),
-                threadgroup=GROUP,
-                stream=mx.gpu,
-            )
-            (c128,) = _mpp_fp32_kernel(128)(
-                inputs=[a128, a64, mx.array([128, 64, 64, 0, 0, 0, 0, 0], dtype=mx.int32)],
-                output_shapes=[(128, 64)],
-                output_dtypes=[mx.float32],
-                grid=(128, 1, 1),
-                threadgroup=GROUP,
-                stream=mx.gpu,
-            )
-            mx.eval(p_f32, p_u64, transposed, c64, c128)
-            del a64, a128, c64, c128
+            # The precision check already evaluated both production kernels.
+            mx.eval(p_f32, p_u64, transposed)
         else:
             a32 = mx.array(rng.standard_normal((256, 256)).astype(np.float32))
             b32 = mx.array(rng.standard_normal((256, 256)).astype(np.float32))

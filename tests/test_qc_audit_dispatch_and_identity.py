@@ -44,12 +44,12 @@ from mlx_atomistic.qc import rohf as _rohf_mod
 from mlx_atomistic.qc import uhf as _uhf_mod
 from mlx_atomistic.qc import ump2 as _ump2_mod
 
-_FAKE_APPLE10 = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_FAKE_METAL = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 def _fake_ozaki_available(workspace: int = MAX_WORKSPACE) -> Hardware:
     _ = workspace
-    return _FAKE_APPLE10
+    return _FAKE_METAL
 
 
 def _h2_system(z_bond: float = 1.4, *, axis: str = "z", swap: bool = False) -> MolecularSystem:
@@ -344,7 +344,7 @@ def test_p1f_density_exchange_preflight_and_tiling(monkeypatch: pytest.MonkeyPat
     )
 
     # When workspace cannot fit even 1 aux density slab, plan_exchange falls back to CPU.
-    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_METAL, 24 << 30))
     tiny_ws_cfg = RHFConfig(
         backend="auto",
         ozaki_workspace_bytes=16 << 20,
@@ -655,7 +655,7 @@ def test_p1g_astra_replay_3_same_spin_double_float_decode_and_guard(
     eps_o = np.zeros(o_dim, dtype=np.float64)
     eps_v = np.full(v_dim, 0.5, dtype=np.float64)
 
-    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_METAL, 24 << 30))
     cfg_auto = RIUMP2Config(block_size=32)
     assert _dispatch.plan_auto_correlation(cfg_auto, p_dim, ((b_alpha_large, eps_o, eps_v),)) == (
         None,
@@ -947,7 +947,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         workspace=MAX_WORKSPACE,
         min_dim=0,
         min_ops=0,
-        host=_FAKE_APPLE10,
+        host=_FAKE_METAL,
     )
     blk_upload = 2 * n_virt * n_aux * 8 + 12 * (2 * n_virt)
     assert len(infos_single) == 6
@@ -966,7 +966,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         workspace=MAX_WORKSPACE,
         min_dim=0,
         min_ops=0,
-        host=_FAKE_APPLE10,
+        host=_FAKE_METAL,
         _pack_cap_bytes=1,
     )
     assert len(infos_multi) == 6
@@ -987,7 +987,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         workspace=MAX_WORKSPACE,
         min_dim=4,
         min_ops=4096,
-        host=_FAKE_APPLE10,
+        host=_FAKE_METAL,
     )
     gpu_tail_infos = [info for info in infos_tail if info.route == "gpu"]
     assert len(gpu_tail_infos) == 2
@@ -1010,7 +1010,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         workspace=MAX_WORKSPACE,
         min_dim=4,
         min_ops=4096,
-        host=_FAKE_APPLE10,
+        host=_FAKE_METAL,
         _pack_cap_bytes=1,
     )
     gpu_tail_ms = [info for info in infos_tail_ms if info.route == "gpu"]
@@ -1036,7 +1036,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         workspace=MAX_WORKSPACE,
         min_dim=0,
         min_ops=0,
-        host=_FAKE_APPLE10,
+        host=_FAKE_METAL,
     )
     assert len(infos_os) == 4
     expected_os = (2 + 2) * blk_upload + 4 * partials_bytes
@@ -1379,7 +1379,7 @@ def test_ump2_opposite_spin_cross_channel_ozaki_preflight(
     assert _dispatch.ozaki_opposite_spin_safe(b_good_a, b_good_b, target_prefix=16)
 
     # 3. plan_auto_correlation must reject Ozaki when cross-channel safety fails.
-    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_METAL, 24 << 30))
     monkeypatch.setattr(_dispatch, "_MIN_CORRELATION_ROWS", 1)
     cfg_auto = RIUMP2Config(
         backend="auto",

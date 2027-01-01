@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -13,7 +14,7 @@ from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, Hardware
 from mlx_atomistic.qc import _dispatch, _mp2_metal, _ump2_metal, mp2, ump2
 
-_HOST = Hardware("darwin", True, True, 26, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 26, 32 << 30)
 _SMALL_OZ = {"block_size": 1, "ozaki_min_dim": 0, "ozaki_min_ops": 0}
 
 
@@ -114,19 +115,19 @@ def test_fp32_pack_views_outer_cpu_mpp_probe_and_prealloc_denial(monkeypatch, ca
 
     eps_o, eps_v = np.full(6, -0.5), np.full(4, 0.5)
     gpu_b, host_b = mx.ones((6, 4, 64), dtype=mx.float32), np.ones((6, 4, 64), dtype=np.float64)
-    monkeypatch.setattr(_mp2_metal._ozaki_metal, "hardware", lambda: Hardware())
+    monkeypatch.setattr(
+        mx, "default_device", lambda: SimpleNamespace(type=getattr(mx.DeviceType, active_dev[0]))
+    )
+    monkeypatch.setattr(_mp2_metal, "_supports_mpp_fp32_gpu", lambda: False)
     _mp2_metal.run_rimp2_mlx_fp32(gpu_b, eps_o, eps_v, block_size=2, working_set_bytes=16 << 30)
     _mp2_metal.run_rimp2_mlx_fp32(host_b, eps_o, eps_v, block_size=2, working_set_bytes=16 << 30)
     assert len(calls) == 2 and not mpp_dispatches
     assert 0 < calls[0] < 4 * 6 * 4 * 64 < calls[1] < (1 << 20)
 
-    # Under an outer CPU default device, probing inside mx.stream(mx.gpu) sees Apple10 MPP.
+    # Only the inner GPU stream can select the exact FP32 MPP path.
     calls.clear()
-    monkeypatch.setattr(
-        _mp2_metal._ozaki_metal,
-        "hardware",
-        lambda: _HOST if active_dev[0] == "gpu" else Hardware(),
-    )
+    monkeypatch.setattr(_mp2_metal, "_supports_mpp_fp32_gpu", lambda: True)
+    assert not _mp2_metal._supports_mpp_fp32()
     _mp2_metal.run_rimp2_mlx_fp32(gpu_b, eps_o, eps_v, block_size=2, working_set_bytes=16 << 30)
     _ump2_metal.run_riump2_os_mlx_fp32(
         gpu_b[:4], host_b[:2], eps_o[:4], eps_v, eps_o[:2], eps_v,

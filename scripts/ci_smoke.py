@@ -8,6 +8,11 @@ import pytest
 
 # One input for each distinct failure mode. These are also the local reproducer IDs.
 METAL = (
+    "tests/test_ozaki_metal.py::test_g2_signed_tile_and_reduced_planes",
+    "tests/test_ozaki_metal.py::test_g4_real_dgemm",
+    "tests/test_ozaki_metal.py::test_dynamic_k_uses_full_padded_depth[1025]",
+    "tests/test_qc_auto.py::test_automatic_metal_routes_and_explicit_cpu",
+    "tests/test_qc_mpp_fp32.py::test_mpp_fp32_real_tiles_under_cpu_default",
     "tests/test_dft_local_phase_bounds.py::test_metal_local_phase_groups",
     "tests/test_dft_runtime_metal.py::"
     "test_compact_batched_fft_executes_real_metal_op_and_restores_runtime",
@@ -51,7 +56,7 @@ def main() -> int:
     metal = parser.parse_args().device == "metal"
     cases = METAL if metal else CPU
     paths = list(cases)
-    flags = ["--run-gpu", "-m", "gpu"] if metal else ["-m", "not gpu"]
+    flags = ["--run-gpu", "-m", "gpu", "--log-cli-level=INFO"] if metal else ["-m", "not gpu"]
     results = _Executed()
     status = pytest.main(["-vv", "-ra", *flags, *paths], plugins=[results])
     if status:

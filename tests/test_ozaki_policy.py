@@ -23,7 +23,7 @@ from mlx_atomistic._ozaki.policy import (
     workspace_bytes,
 )
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 def test_import_and_cpu_product_do_not_initialize_mlx():
@@ -46,11 +46,6 @@ assert 'mlx.core' not in sys.modules
         ({"gpu_stream": False}, "CPU stream"),
         ({"metal": False}, "Metal 4 unavailable"),
         ({"macos_major": 15}, "Metal 4 unavailable"),
-        ({"apple_family": 7}, "no integer matrix hardware"),
-        ({"apple_family": 8}, "no integer matrix hardware"),
-        ({"apple_family": 9}, "no integer matrix hardware"),
-        ({"apple_family": 11}, "unknown GPU family"),
-        ({"apple_family": None}, "unknown GPU family"),
         ({"recommended_bytes": None}, "unknown memory budget"),
         ({"recommended_bytes": 1024}, "workspace limit"),
         ({}, "Metal execution not validated"),
@@ -151,3 +146,56 @@ def test_g3_sharp_int32_bound(modulus):
         assert (bound + 1) * product == 2**31
     if modulus == 255:
         assert bound == 133_144
+
+
+def test_lazy_int8_pipeline_selection_preserves_inputs_and_real_failures(monkeypatch):
+    """Only a rejected cooperative pipeline may retry, once, on the other GPU kernel."""
+    import mlx.core as mx
+
+    from mlx_atomistic._ozaki import metal
+
+    events = []
+    pending = object()
+    error = (
+        "[metal::Device] Unable to load kernel custom_kernel_ozaki_tile_int8_t_int8_t_int32_t\n"
+        "error: unsupported deferred-static-alloca-size function body in cooperative_tensor"
+    )
+
+    def mpp(**kwargs):
+        events.append(("mpp", kwargs))
+        return (pending,)
+
+    def portable(spec):
+        assert spec == metal.portable_product(metal.TILE)
+
+        def run(**kwargs):
+            events.append(("portable", kwargs))
+            return ("integer result",)
+
+        return run
+
+    def evaluate(value):
+        assert value is pending
+        events.append("eval")
+        raise RuntimeError(error)
+
+    monkeypatch.setattr(mx, "eval", evaluate)
+    monkeypatch.setattr(metal, "kernel", portable)
+    launch = metal._int8_launch(metal.TILE, mpp)
+    first, second = {"inputs": [1], "stream": mx.gpu}, {"inputs": [2], "stream": mx.gpu}
+    assert launch(**first) == launch(**second) == ("integer result",)
+    assert events == [("mpp", first), "eval", ("portable", first), ("portable", second)]
+
+    for message in (error.replace("ozaki_tile", "ozaki_pack"), "command buffer failed"):
+        events.clear()
+        error = message
+        with pytest.raises(RuntimeError) as exc:
+            metal._int8_launch(metal.TILE, mpp)(**first)
+        assert str(exc.value) == message
+        assert events == [("mpp", first), "eval"]
+
+    events.clear()
+    monkeypatch.setattr(mx, "eval", lambda *_: events.append("eval"))
+    launch = metal._int8_launch(metal.TILE, mpp)
+    assert launch(**first) == launch(**second) == (pending,)
+    assert events == [("mpp", first), "eval", ("mpp", second)]

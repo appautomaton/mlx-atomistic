@@ -159,16 +159,6 @@ def _gpu_exact_matmul(a: mx.array, b: mx.array) -> mx.array:
     return _block_matmul_gpu(a, b)
 
 
-@cache
-def _supports_mpp_for_device(device_type: object) -> bool:
-    del device_type
-    return _supports_mpp_fp32()
-
-
-def _use_mpp_fp32() -> bool:
-    return _supports_mpp_for_device(mx.default_device().type)
-
-
 def _mpp_fits_int32(pm: int, pn: int, k: int) -> bool:
     return max(pm, pn, k, pm * pn, pm * k, pn * k) < 2**31
 
@@ -177,7 +167,7 @@ def gpu_matmul_nt_fp32(a: mx.array, b: mx.array) -> mx.array:
     """Compute exact IEEE-754 FP32 ``a @ b.T`` on Metal GPU.
 
     Uses Metal Performance Primitives ``matmul2d`` with relaxed precision off
-    on Apple10 Metal 4 for large 2D products, and falls back to exact FP32
+    on capable Metal 4 devices for large 2D products, and falls back to exact FP32
     ``block_masked_mm`` or ``mx.matmul`` for smaller or batched tensors. Must
     be called inside ``with mx.stream(mx.gpu):``.
 
@@ -206,7 +196,7 @@ def gpu_matmul_nt_fp32(a: mx.array, b: mx.array) -> mx.array:
             raise ValueError(msg)
         if m == 0 or n == 0 or k == 0:
             return mx.zeros((m, n), dtype=mx.float32)
-        if m >= 64 and n >= 64 and _use_mpp_fp32():
+        if m >= 64 and n >= 64 and _supports_mpp_fp32():
             pm = _fp32_padded_extent(m)
             pn = _padded(n, 64)
             if _mpp_fits_int32(pm, pn, k):
@@ -245,8 +235,8 @@ def gpu_matmul_nt_fp32(a: mx.array, b: mx.array) -> mx.array:
 def gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
     """Compute exact IEEE-754 FP32 ``a @ b`` on Metal GPU.
 
-    Dispatches large 2D products through ``gpu_matmul_nt_fp32`` on Apple10
-    Metal 4 and uses exact FP32 ``block_masked_mm`` or ``mx.matmul`` otherwise.
+    Dispatches large 2D products through ``gpu_matmul_nt_fp32`` on capable
+    Metal 4 devices and uses exact FP32 ``block_masked_mm`` or ``mx.matmul`` otherwise.
     Must be called inside ``with mx.stream(mx.gpu):``.
 
     Args:
@@ -274,7 +264,7 @@ def gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
             raise ValueError(msg)
         if m == 0 or n == 0 or k == 0:
             return mx.zeros((m, n), dtype=mx.float32)
-        if m >= 64 and n >= 64 and _use_mpp_fp32():
+        if m >= 64 and n >= 64 and _supports_mpp_fp32():
             pm = _fp32_padded_extent(m)
             pn = _padded(n, 64)
             if _mpp_fits_int32(pm, pn, k):

@@ -1,6 +1,6 @@
 """Explicit real and complex Metal 4 products. Importing this module never creates a GPU stream."""
 
-import os
+import logging
 import platform
 import sys
 from contextlib import suppress
@@ -339,6 +339,61 @@ PAIR = Kernel(
 )
 
 
+# The 128 threads form an 8 by 16 grid. Adjacent threads read adjacent
+# columns. Process the taller tile in two strips to bound register use.
+_PORTABLE_PRODUCT = """
+    const uint3 tile = threadgroup_position_in_grid;
+    const uint lane = thread_index_in_threadgroup;
+    const uint rows = dims[0], cols = dims[1], depth = dims[2];
+    const size_t row = size_t(tile.z) * rows + tile.y * OZ_ROWS + lane / 16;
+    const uint col = tile.x * OZ_COLS + lane % 16;
+    const size_t right = size_t(tile.z) * depth * cols + col;
+    for (uint strip = 0; strip < OZ_ROWS; strip += 64) {
+        intOZ_LANES sums[8];
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) sums[i] = intOZ_LANES(0);
+        for (uint k = 0; k < depth; ++k) {
+            intOZ_LANES b;
+            #pragma unroll
+            for (uint j = 0; j < OZ_LANES; ++j) b[j] = int(rhs[right + k * cols + 16 * j]);
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const int a = int(lhs[(row + strip + 8 * i) * depth + k]);
+                sums[i] += a * b;
+            }
+        }
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (uint j = 0; j < OZ_LANES; ++j) {
+                const size_t idx = (row + strip + 8 * i) * cols + col + 16 * j;
+                OZ_STORE
+            }
+        }
+    }
+"""
+_PORTABLE_REDUCE = """const int m = int(oz_mod[tile.z]);
+                const int r = sums[i][j] % m;
+                merged[idx] = uchar(r < 0 ? r + m : r);"""
+_PRODUCT_SHAPES = {TILE: (TILE_M, TILE_N)} | {spec: shape for shape, spec in FUSED.items()}
+
+
+@cache
+def portable_product(spec: Kernel) -> Kernel:
+    """Build the same signed INT8 product and epilogue using ordinary Metal integers."""
+    if spec not in _PRODUCT_SHAPES:
+        raise ValueError("Expected an Ozaki tile or fused product")
+    height, width = _PRODUCT_SHAPES[spec]
+    fused = spec.output == "merged"
+    body = (
+        _PORTABLE_PRODUCT.replace("OZ_ROWS", str(height))
+        .replace("OZ_COLS", str(width))
+        .replace("OZ_LANES", str(width // 16))
+        .replace("OZ_STORE", _PORTABLE_REDUCE if fused else "raw[idx] = sums[i][j];")
+    )
+    return replace(spec, name=f"{spec.name}_portable", header=_MODULI if fused else "", body=body)
+
+
 _SCAN_HEADER = """
 inline int3 oz_bounds(uint lo, uint hi, int3 bounds) {
     const uint field = (hi >> 20) & 2047u;
@@ -626,22 +681,60 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
     return contractions(ar, br, ai, bi)
 
 
+def _int8_launch(spec: Kernel, mpp):
+    """Resolve the lazy Metal pipeline once, retaining no input or output buffers."""
+    import mlx.core as mx
+
+    selected = None
+
+    def launch(**kwargs):
+        nonlocal selected
+        if selected is not None:
+            return selected(**kwargs)
+        # MLX only builds the pipeline at evaluation. Use the first real tile
+        # so admission, shapes and the Metal stream match the requested work.
+        try:
+            result = mpp(**kwargs)
+            mx.eval(*result)
+        except RuntimeError as error:
+            # A virtual GPU can expose Metal 4 but reject cooperative_tensor.
+            # Never retry a failed command buffer or an unrelated kernel.
+            reason = str(error)
+            if (
+                f"Unable to load kernel custom_kernel_{spec.name}_" not in reason
+                or "unsupported deferred-static-alloca-size" not in reason
+                or "cooperative_tensor" not in reason
+            ):
+                raise
+            logging.getLogger(__name__).info("%s uses portable Metal INT8", spec.name)
+            selected = kernel(portable_product(spec))
+            return selected(**kwargs)
+        logging.getLogger(__name__).info("%s uses Metal MPP INT8", spec.name)
+        selected = mpp
+        return result
+
+    return launch
+
+
 @cache
 def kernel(spec: Kernel):
     """Build an MLX kernel factory without evaluating or dispatching any work."""
     import mlx.core as mx
 
-    return mx.fast.metal_kernel(
+    factory = mx.fast.metal_kernel(
         name=spec.name,
         input_names=list(spec.inputs),
         output_names=[spec.output],
         header=spec.header,
         source=spec.body,
     )
+    if spec is TILE or spec in FUSED.values():
+        return _int8_launch(spec, factory)
+    return factory
 
 
 def hardware() -> Hardware:
-    """Inspect only explicit GPU requests and fail closed for unrecognized devices."""
+    """Inspect the GPU stream and working set without inferring capabilities from a name."""
     if sys.platform != "darwin":
         return Hardware()
     import mlx.core as mx
@@ -649,20 +742,12 @@ def hardware() -> Hardware:
     if mx.default_device().type != mx.DeviceType.gpu or not mx.metal.is_available():
         return Hardware()
     info = mx.device_info(mx.gpu)
-    # MLX has no public supportsFamily query. Require both identifiers and no override.
-    name = info.get("device_name", "")
-    arch = info.get("architecture", "")
-    recognized = (
-        name in {"Apple M5", "Apple M5 Pro", "Apple M5 Max"}
-        and arch.startswith("applegpu_g17")
-        and not os.environ.get("MLX_METAL_GPU_ARCH")
-    )
     major = platform.mac_ver()[0].partition(".")[0]
     return Hardware(
+        system=sys.platform,
         gpu_stream=True,
         metal=True,
         macos_major=int(major) if major.isdecimal() else 0,
-        apple_family=10 if recognized else None,
         recommended_bytes=info.get("max_recommended_working_set_size"),
     )
 
