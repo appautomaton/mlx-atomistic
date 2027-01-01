@@ -25,7 +25,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from itertools import combinations_with_replacement
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -92,6 +92,8 @@ _ZBL_SCREENING = ((0.1818, 3.2), (0.5099, 0.9423), (0.2802, 0.4028), (0.02817, 0
 _LIVE_COPIES = {"kernel": (2, 6), "plain": (8, 16)}
 # Entries that identify an original file, with their types.
 _SOURCE_ENTRIES = {"sha256": str, "byte_size": int, "head": str, "convention": str}
+# Values of one more entry, ``readout_heads``. Only a file has it whose energy depends on it.
+_READOUT_HEADS = ("separate", "mixed")
 
 
 @dataclass(frozen=True)
@@ -623,7 +625,8 @@ class MACEModel:
         parameters: Current parameters.
         source: Origin of the first parameters if they come from an original MACE file, else
             ``None``. It holds the SHA-256 and size of the file, the selected head and the
-            conventions of the file. Later training does not change it.
+            conventions of the file, and ``readout_heads`` if the energy depends on it. Later
+            training does not change it.
     """
 
     def __init__(
@@ -650,11 +653,14 @@ class MACEModel:
 
         if dtype not in (mx.float32, mx.float64):
             raise ValueError("dtype must be mx.float32 or mx.float64")
-        if source is not None and (
-            parameters is None
-            or {name: type(value) for name, value in source.items()} != _SOURCE_ENTRIES
-        ):
-            raise ValueError(f"source needs parameters and the entries {sorted(_SOURCE_ENTRIES)}")
+        if source is not None:
+            types = {name: type(value) for name, value in source.items() if name != "readout_heads"}
+            rule = source.get("readout_heads", _READOUT_HEADS[0])
+            if parameters is None or types != _SOURCE_ENTRIES or rule not in _READOUT_HEADS:
+                raise ValueError(
+                    f"source needs parameters and the entries {sorted(_SOURCE_ENTRIES)}, and "
+                    f"readout_heads can only be one of {_READOUT_HEADS}"
+                )
         self.config = config
         self.dtype = dtype
         self.source = None if source is None else dict(source)
@@ -708,8 +714,9 @@ class MACEModel:
     def describe(self) -> dict[str, Any]:
         """Return the settings that identify this model, without its parameters.
 
-        A model from an original file also names that file and the head. Saved models, training
-        checkpoints and MD state therefore do not accept another file or head.
+        A model from an original file also names that file, the head, and ``readout_heads`` if the
+        energy depends on it. Saved models, training checkpoints and MD state therefore do not
+        accept another file, head or rule.
         """
 
         result = {
@@ -832,7 +839,12 @@ class MACEModel:
 
     @classmethod
     def load(
-        cls, path: str | Path, *, head: str | None = None, dtype: mx.Dtype = mx.float32
+        cls,
+        path: str | Path,
+        *,
+        head: str | None = None,
+        readout_heads: Literal["separate", "mixed"] | None = None,
+        dtype: mx.Dtype = mx.float32,
     ) -> MACEModel:
         """Load a saved model or an original file of the MACE authors.
 
@@ -847,6 +859,14 @@ class MACEModel:
                 of a known release must have the size and SHA-256 of that release.
             head: Name of the head of an original file. A file with several heads needs it. For a
                 saved model it must be the head that the model was made from.
+            readout_heads: Rule for the hidden channels of several heads in the biased readout of
+                an original file. With ``"separate"``, a head uses only its own channels in both
+                hidden layers, as in mace-torch 0.3.15 and later. With ``"mixed"``, the second
+                hidden layer also takes the channels of the other heads, as in mace-torch 0.3.14.
+                The file does not say which rule its training has used. If the energy depends on
+                it, this choice is needed and becomes part of `describe`. Other original files
+                give the same model with every choice. For a saved model it must be the recorded
+                choice.
             dtype: Floating-point type of the model. FP64 needs the CPU device.
 
         Returns:
@@ -855,12 +875,13 @@ class MACEModel:
         Raises:
             ArtifactIntegrityError: If a saved model is incomplete or changed.
             ValueError: If the path holds another kind of model, a convention version or a part of
-                a network that this code does not know, or if the head is missing or unknown.
+                a network that this code does not know, or if ``head`` or ``readout_heads`` is
+                unknown, or missing where it is needed.
         """
 
         path = Path(path)
         if path.is_file():
-            return _load_original(path, head, dtype)
+            return _load_original(path, head, readout_heads, dtype)
         stored = load_mlip_safetensors_package(path)
         if stored.config.get("model") != "mace":
             raise ValueError(f"{path} does not hold a MACE model")
@@ -879,6 +900,8 @@ class MACEModel:
         source = stored.config.get("source")
         if head is not None and head != (source or {}).get("head"):
             raise ValueError(f"{path} was not made from a head {head!r}")
+        if readout_heads is not None and readout_heads != (source or {}).get("readout_heads"):
+            raise ValueError(f"{path} was not made with readout_heads={readout_heads!r}")
         return cls(config, parameters=stored.weights, dtype=dtype, source=source)
 
     def _layers(
@@ -1083,19 +1106,23 @@ class MACEModel:
         return output[:, 0]
 
 
-def _load_original(path: Path, head: str | None, dtype: mx.Dtype) -> MACEModel:
+def _load_original(
+    path: Path, head: str | None, readout_heads: str | None, dtype: mx.Dtype
+) -> MACEModel:
     from mlx_atomistic._mace_source import SOURCE_CONVENTION, read_mace
     from mlx_atomistic._module_archive import KNOWN_RELEASES, read_module_archive
 
     size, digest = KNOWN_RELEASES.get(path.name, (None, None))
     stored = read_module_archive(path, expected_sha256=digest, expected_byte_size=size)
-    result = read_mace(stored.root, head=head)
+    result = read_mace(stored.root, head=head, readout_heads=readout_heads)
     source = {
         "sha256": stored.sha256,
         "byte_size": stored.byte_size,
         "head": result.head,
         "convention": SOURCE_CONVENTION,
     }
+    if result.readout_heads is not None:
+        source["readout_heads"] = result.readout_heads
     return MACEModel(result.config, parameters=result.parameters, dtype=dtype, source=source)
 
 

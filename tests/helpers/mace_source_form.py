@@ -1188,15 +1188,16 @@ def head_mask(count, width, heads, head):
     return mask.transpose(0, 2, 1).reshape(count, width)
 
 
-def _read(block, values, head):
+def _read(block, values, head, old_mask):
     kind, part = _kind(block), block.children
     if kind == "LinearReadoutBlock":
         return _apply_linear(part["linear"], values)[:, head]
     assert kind in ("NonLinearReadoutBlock", "NonLinearBiasReadoutBlock")
     heads = block.attributes.get("num_heads", 1)
-    for name in ("linear_1", "linear_mid") if "linear_mid" in part else ("linear_1",):
+    layers = ("linear_1", "linear_mid") if "linear_mid" in part else ("linear_1",)
+    for name in layers:
         values = _apply_activation(part["non_linearity"], _apply_linear(part[name], values))
-        if heads > 1:
+        if heads > 1 and (name == layers[-1] or not old_mask):
             values = values * head_mask(*values.shape, heads, head)
     return _apply_linear(part["linear_2"], values)[:, head]
 
@@ -1233,7 +1234,7 @@ def head_index(record, head):
     return names.index(head)
 
 
-def _atom_energies(record, numbers, positions, cell, edges, head):
+def _atom_energies(record, numbers, positions, cell, edges, head, old_mask=False):
     """Return the parts of the energy of each atom."""
     part = record.children
     species = [record.tensors["atomic_numbers"].tolist().index(number) for number in numbers]
@@ -1265,7 +1266,7 @@ def _atom_energies(record, numbers, positions, cell, edges, head):
     if len(readouts) == 1:
         kept = kept[-1:]
     result["network"] = sum(
-        _read(block, values, head) for block, values in zip(readouts, kept, strict=True)
+        _read(block, values, head, old_mask) for block, values in zip(readouts, kept, strict=True)
     )
     inside = result["network"] + result["repulsion"]
     if _kind(record) == "ScaleShiftMACE":
@@ -1328,7 +1329,7 @@ def derivatives(function, positions, cell):
     return forces, virial
 
 
-def evaluate(record, numbers, positions, cell=None, head=None):
+def evaluate(record, numbers, positions, cell=None, head=None, old_mask=False):
     """Evaluate a stored model for one structure.
 
     Args:
@@ -1337,6 +1338,8 @@ def evaluate(record, numbers, positions, cell=None, head=None):
         positions: Positions in Angstrom.
         cell: Lattice vectors in rows, or None for a molecule.
         head: Name of the head. A model with one head needs no name.
+        old_mask: Mask the hidden channels of other heads as in mace-torch 0.3.14, which does so
+            only after the last hidden layer. Later versions mask every hidden layer.
     """
     numbers, positions = np.asarray(numbers), np.asarray(positions, dtype=float)
     cell = np.zeros((3, 3)) if cell is None else np.asarray(cell, dtype=float)
@@ -1344,7 +1347,7 @@ def evaluate(record, numbers, positions, cell=None, head=None):
     index = head_index(record, head)
 
     def parts(moved, strained):
-        return _atom_energies(record, numbers, moved, strained, edges, index)
+        return _atom_energies(record, numbers, moved, strained, edges, index, old_mask)
 
     still = {name: value.real for name, value in parts(positions + 0j, cell).items()}
     forces, virial = derivatives(lambda *moved: parts(*moved)["total"], positions, cell)

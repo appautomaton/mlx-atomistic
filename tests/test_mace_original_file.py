@@ -25,10 +25,6 @@ from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
 
-# One case has the readout whose meaning changed between versions. `test_mace_source.py` checks
-# the warning.
-pytestmark = pytest.mark.filterwarnings("ignore:The last readout has weights between")
-
 # Set before the first run. Relative to the largest value.
 EXACT = {"energy": 1e-11, "derivative": 1e-10}
 # A file in FP32 has rounded tables and constants, which our network replaces by exact ones.
@@ -67,6 +63,9 @@ CASES = {
         heads=HEADS,
     ),
 }
+# The readout with a bias has one meaning in mace-torch 0.3.14 and another one in later versions.
+AMBIGUOUS = "nonlinear, other options"
+MODELS = [(n, c) for n in CASES for c in (("separate", "mixed") if n == AMBIGUOUS else (None,))]
 NUMBERS = np.array([8, 1, 6, 1, 8])
 POSITIONS = np.array(
     [[0.1, 0.0, 0.2], [1.1, 0.3, -0.1], [-0.5, 1.2, 0.4], [0.7, -0.9, 1.3], [1.9, 1.5, 1.1]]
@@ -101,9 +100,9 @@ def results(model, positions=POSITIONS, cell=CELL):
     return [np.array(value) / EV_TO_KJ_MOL_CODATA for value in (atoms, forces, virial)]
 
 
-def check(model, record, head, limits):
+def check(model, record, head, limits, choice=None):
     """Compare the complete energy of every atom, the network part alone, forces and virial."""
-    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head, old_mask=choice == "mixed")
     atoms, forces, virial = results(model)
     config = model.config
     species = np.searchsorted(config.elements, NUMBERS)
@@ -119,15 +118,30 @@ def check(model, record, head, limits):
 # Results
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_every_head_of_a_file_gives_the_results_of_the_reference(original, name):
+@pytest.mark.parametrize(("name", "choice"), MODELS)
+def test_every_head_of_a_file_gives_the_results_of_the_reference(original, name, choice):
     path, record = original(name), random_record(CASES[name])
-    energies = [
-        check(MACEModel.load(path, head=head, dtype=mx.float64), record, head, EXACT)
-        for head in HEADS
-    ]
+    energies = []
+    for head in HEADS:
+        model = MACEModel.load(path, head=head, readout_heads=choice, dtype=mx.float64)
+        energies.append(check(model, record, head, EXACT, choice))
     # The heads differ in the readout, the references, the scale and the shift.
     assert largest(energies[0], energies[1]) > 1e-3
+
+
+@pytest.mark.parametrize("head", HEADS)
+def test_an_ambiguous_file_needs_a_choice_that_changes_the_results(original, head):
+    path = original(AMBIGUOUS)
+    with pytest.raises(ValueError, match="readout_heads='mixed' for 0.3.14, or readout_heads='sep"):
+        MACEModel.load(path, head=head)
+    with pytest.raises(ValueError, match="must be 'separate' or 'mixed', not 'both'"):
+        MACEModel.load(path, head=head, readout_heads="both")
+    separate, mixed = (
+        results(MACEModel.load(path, head=head, readout_heads=choice, dtype=mx.float64))
+        for choice in ("separate", "mixed")
+    )
+    for value, other in zip(separate, mixed, strict=True):
+        assert largest(value, other) > 1e-3
 
 
 @pytest.mark.parametrize("options", [{"old": True}, {"byteorder": "big"}, {"dtype": np.float32}])
@@ -148,18 +162,19 @@ def test_the_usual_type_is_fp32(original):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("name", CASES)
-def test_the_kernels_on_metal_agree_with_the_reference(original, name):
+@pytest.mark.parametrize(("name", "choice"), MODELS)
+def test_the_kernels_on_metal_agree_with_the_reference(original, name, choice):
     from mlx_atomistic._sparse_contraction import selected_route
 
-    path = original(name)
-    expected = evaluate(random_record(CASES[name]), NUMBERS, POSITIONS, CELL, "alpha")
+    path, record = original(name), random_record(CASES[name])
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, "alpha", old_mask=choice == "mixed")
     previous, limit = mx.default_device(), mx.set_cache_limit(256 * 1024**2)
     try:
         mx.set_default_device(mx.gpu)
         assert selected_route(mx.float32) == "kernel"
         mx.reset_peak_memory()
-        atoms, forces, virial = results(MACEModel.load(path, head="alpha"))
+        model = MACEModel.load(path, head="alpha", readout_heads=choice)
+        atoms, forces, virial = results(model)
         assert mx.get_peak_memory() > 0
     finally:
         mx.set_default_device(previous)
@@ -284,6 +299,33 @@ def test_the_description_names_the_file_and_the_head(original, tmp_path):
         MACEModel.load(tmp_path / "package", head="omega")
 
 
+def test_the_description_names_the_choice_only_if_the_file_needs_one(original, tmp_path):
+    usual = {"sha256", "byte_size", "head", "convention"}
+    plain = MACEModel.load(original(), head="alpha")
+    assert plain.describe()["source"].keys() == usual
+    # Both choices mean the same for this file, so they leave no trace.
+    for choice in ("separate", "mixed"):
+        same = MACEModel.load(original(), head="alpha", readout_heads=choice)
+        assert json.dumps(same.describe()) == json.dumps(plain.describe())
+    plain.save(tmp_path / "plain")
+    for choice in ("separate", "mixed", "both"):
+        with pytest.raises(ValueError, match=f"not made with readout_heads='{choice}'"):
+            MACEModel.load(tmp_path / "plain", readout_heads=choice)
+
+    for choice, other in (("separate", "mixed"), ("mixed", "separate")):
+        model = MACEModel.load(original(AMBIGUOUS), head="alpha", readout_heads=choice)
+        source = model.describe()["source"]
+        assert source.keys() == usual | {"readout_heads"} and source["readout_heads"] == choice
+        model.save(tmp_path / choice)
+        for given in (None, choice):
+            again = MACEModel.load(tmp_path / choice, readout_heads=given)
+            assert again.describe() == model.describe()
+            for name, value in model.parameters.items():
+                assert np.array_equal(np.array(again.parameters[name]), np.array(value))
+        with pytest.raises(ValueError, match=f"not made with readout_heads='{other}'"):
+            MACEModel.load(tmp_path / choice, head="alpha", readout_heads=other)
+
+
 def test_a_model_from_settings_names_no_file(original, tmp_path):
     model = MACEModel.load(original(), head="alpha")
     own = MACEModel(model.config)
@@ -291,17 +333,18 @@ def test_a_model_from_settings_names_no_file(original, tmp_path):
     own.save(tmp_path / "package")
     with pytest.raises(ValueError, match="alpha"):
         MACEModel.load(tmp_path / "package", head="alpha")
-    for source in ({"head": "alpha"}, {**model.source, "byte_size": "1"}):
+    wrong = ({"byte_size": "1"}, {"readout_heads": "both"}, {"readout_heads": None}, {"more": "1"})
+    for source in ({"head": "alpha"}, *({**model.source, **change} for change in wrong)):
         with pytest.raises(ValueError, match="source"):
             MACEModel(model.config, parameters=model.parameters, source=source)
     with pytest.raises(ValueError, match="source"):
         MACEModel(model.config, source=model.source)
 
 
-def test_training_continues_only_with_the_same_file_and_head(original, tmp_path):
-    path, checkpoint = original(), tmp_path / "run.safetensors"
+@pytest.fixture
+def frames():
     rng = np.random.default_rng(4)
-    frames = [
+    return [
         LabeledFrame(
             NUMBERS,
             POSITIONS + rng.normal(0, 0.05, POSITIONS.shape),
@@ -312,6 +355,10 @@ def test_training_continues_only_with_the_same_file_and_head(original, tmp_path)
         )
         for _ in range(4)
     ]
+
+
+def test_training_continues_only_with_the_same_file_and_head(original, frames, tmp_path):
+    path, checkpoint = original(), tmp_path / "run.safetensors"
     config = PotentialTrainingConfig(epochs=2, batch_size=2, seed=1)
     first = MACEModel.load(path, head="alpha")
     start = {name: np.array(value) for name, value in first.parameters.items()}
@@ -331,6 +378,63 @@ def test_training_continues_only_with_the_same_file_and_head(original, tmp_path)
     assert train_potential(same, frames, config=config, checkpoint=checkpoint).finished
 
 
+@pytest.mark.parametrize("choice", ["separate", "mixed"])
+def test_training_continues_only_with_the_same_choice(original, frames, tmp_path, choice):
+    path, checkpoint = original(AMBIGUOUS), tmp_path / "run.safetensors"
+    other = {"separate": "mixed", "mixed": "separate"}[choice]
+    config = PotentialTrainingConfig(epochs=2, batch_size=2, seed=1)
+
+    def load(readout_heads):
+        return MACEModel.load(path, head="alpha", readout_heads=readout_heads)
+
+    start = {name: np.array(value) for name, value in load(choice).parameters.items()}
+    trained = train_potential(load(choice), frames, config=config, checkpoint=checkpoint).model
+    assert trained.source["readout_heads"] == choice
+    # The mask of upstream leaves weights without a gradient. Here they are zero and stay zero.
+    masked = ["readouts.2.1.weight", "readouts.2.1.bias", "readouts.2.2.weight"]
+    for name, value in trained.parameters.items():
+        value, zero = np.array(value), start[name] == 0
+        assert zero.any() == (choice == "mixed" and name in masked), name
+        assert not value[zero].any() and np.all(value[~zero] != start[name][~zero]), name
+
+    # One model follows the other rule. The other one has the same weights and only says so.
+    renamed = load(choice)
+    renamed.source = {**renamed.source, "readout_heads": other}
+    for model in (load(other), renamed):
+        with pytest.raises(ValueError, match="checkpoint.*model.source"):
+            train_potential(model, frames, config=config, checkpoint=checkpoint)
+    assert train_potential(load(choice), frames, config=config, checkpoint=checkpoint).finished
+
+
+def run_md(term):
+    """Return the state after two steps."""
+    simulation = Simulation(
+        POSITIONS,
+        np.zeros_like(POSITIONS),
+        masses=np.array([16.0, 1.0, 12.0, 1.0, 16.0]),
+        force_terms=term,
+        dt=1e-5,
+    )
+    simulation.run(2)
+    return simulation.checkpoint()
+
+
+@pytest.mark.parametrize(("choice", "other"), [("separate", "mixed"), ("mixed", "separate")])
+def test_an_md_state_continues_only_with_the_same_choice(original, choice, other):
+    path = original(AMBIGUOUS)
+
+    def term(rule, **changes):
+        model = MACEModel.load(path, head="alpha", readout_heads=rule)
+        model.source = {**model.source, **changes}
+        return MACEForceTerm(model, NUMBERS)
+
+    stored = run_md(term(choice))
+    assert Simulation.from_checkpoint(stored, force_terms=term(choice)).step == 2
+    for wrong in (term(other), term(choice, readout_heads=other)):
+        with pytest.raises(ValueError, match="do not match"):
+            Simulation.from_checkpoint(stored, force_terms=wrong)
+
+
 def test_an_md_state_continues_only_with_the_same_file_and_head(original):
     path = original()
 
@@ -340,15 +444,7 @@ def test_an_md_state_continues_only_with_the_same_file_and_head(original):
             model.source = {**model.source, **changes}
         return MACEForceTerm(model, NUMBERS)
 
-    simulation = Simulation(
-        POSITIONS,
-        np.zeros_like(POSITIONS),
-        masses=np.array([16.0, 1.0, 12.0, 1.0, 16.0]),
-        force_terms=term(),
-        dt=1e-5,
-    )
-    simulation.run(2)
-    stored = simulation.checkpoint()
+    stored = run_md(term())
     assert Simulation.from_checkpoint(stored, force_terms=term()).step == 2
     for other in (term("omega"), term(sha256="0" * 64), term(head="alpha", convention="other")):
         with pytest.raises(ValueError, match="do not match"):

@@ -19,16 +19,14 @@ The upstream network differs from ours in its conventions, not in its equations:
 - The nonlinear block embeds the elements of sender and receiver before its radial network. Our
   network has the product of each embedding and the first matrix.
 
-Where versions of upstream read the same file in different ways, this module follows mace-torch
-0.3.15 and later, and the result says so.
+Versions of upstream read one kind of file in different ways. The file does not show which one is
+right, so the caller has to say it, see `_heads_can_mix`.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-import os
-import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -62,11 +60,12 @@ _SILU = Named("torch.nn.functional.silu")
 _SIGMOID = Named("torch.nn.functional.sigmoid")
 _MISSING = object()
 
-_MIXED_HEADS = (
-    "The last readout has weights between the hidden channels of different heads. mace-torch masks "
-    "them from 0.3.15 on, and this conversion does the same. mace-torch up to 0.3.14 uses them and "
-    "gives other energies for this file. A model that 0.3.15 or later has trained can have such "
-    "weights too, because the mask leaves them without a gradient. They have no meaning there."
+_AMBIGUOUS = (
+    "this file has two possible energies for head {head}, and nothing in it shows the right one. "
+    "Hidden channels of other heads have weights into the channels of this head. mace-torch 0.3.14 "
+    "uses these weights, and 0.3.15 and later mask them. Choose the rule of the version that "
+    "trained the model: readout_heads='mixed' for 0.3.14, or readout_heads='separate' for 0.3.15 "
+    "and later"
 )
 # Our network has the screening length as one number, in Angstrom and with a Bohr radius of 0.529.
 _ZBL = {
@@ -128,6 +127,8 @@ class MACESource:
         config: Settings for `MACEModel`.
         parameters: Parameters for `MACEModel` in FP64.
         head: Name of the selected head.
+        readout_heads: Rule for the hidden channels of several heads if the energy depends on it,
+            else ``None``.
         tensors: Use of every stored tensor.
         table_error: Largest relative deviation of the stored coupling tables from the space of our
             products. It is the rounding of the tables, because their exact space is ours.
@@ -138,6 +139,7 @@ class MACESource:
     config: mace.MACEConfig
     parameters: dict[str, np.ndarray]
     head: str
+    readout_heads: str | None
     tensors: tuple[TensorUse, ...]
     table_error: float
     notes: tuple[str, ...]
@@ -480,13 +482,13 @@ class _Layer:
 class _Readout:
     """Last readout for one head. Biases are absent apart from the deep form.
 
-    ``mixed`` says that the mask removes weights between heads that are not zero.
+    ``rule`` is the choice of the caller if it has changed the result, see `_heads_can_mix`.
     """
 
     weights: list[np.ndarray]
     biases: list[np.ndarray]
     factor: float
-    mixed: bool = False
+    rule: str | None = None
 
 
 @dataclass
@@ -878,8 +880,36 @@ def _read_product(
     return {"tables": tables, "weights": weights, "out": out}
 
 
+def _heads_can_mix(weights: Sequence[np.ndarray], own: np.ndarray) -> bool:
+    """Say whether the biased readout of one head depends on the version of upstream.
+
+    With the activation ``f``, whose value at zero is zero, the output of a head is::
+
+        y = sum_j last[j] f(sum_i middle[i, j] f(sum_k first[k, i] x[k]) + bias[j]) + bias
+
+    The channels ``j`` are those of this head in every version. Version 0.3.14, the first one with
+    this readout, sums over the channels ``i`` of all heads. Version 0.3.15 masks the first layer
+    too and keeps only the ``i`` of this head. So only a path from a channel ``i`` of another head
+    to a channel ``j`` of this head makes a difference, and only if none of its weights is zero.
+    Weights that leave the channels of this head end in masked channels in every version.
+
+    Args:
+        weights: The three matrices, input by output. The last one has the column of this head.
+        own: Whether each hidden channel belongs to this head.
+    """
+
+    first, middle, last = weights
+    paths = first.any(axis=0)[:, None] & (middle != 0) & (last[:, 0] != 0)
+    return bool(paths[~own][:, own].any())
+
+
 def _read_last_readout(
-    block: _Module, settings: dict[str, Any], names: tuple[str, ...], index: int, notes: list[str]
+    block: _Module,
+    settings: dict[str, Any],
+    names: tuple[str, ...],
+    index: int,
+    notes: list[str],
+    readout_heads: str | None,
 ) -> _Readout:
     """Read the readout of the last layer for one head."""
 
@@ -899,33 +929,42 @@ def _read_last_readout(
     masked = block.attribute("num_heads", 1)
     if masked not in (1, heads) or total % masked:
         block.fail(f"num_heads = {masked} does not fit the heads {', '.join(names)}")
-    width = total // masked
-    kept, note = slice(None), f"only head {name}" if heads > 1 else ""
+    width, note = total // masked, f"only head {name}" if heads > 1 else ""
     if masked > 1:
-        kept = slice(index * width, (index + 1) * width)
-        note += ", the mask sets the hidden channels of other heads to zero"
+        note += " and the hidden channels that reach it"
     elif heads > 1:
         notes.append("The last readout has no mask, so all hidden channels stay for each head.")
-    settings["readout_width"] = width
+    weights, biases = [_linear(block.child("linear_1", _LINEAR), before, hidden, note)[0]], []
     if form == "deep":
         settings["readout"] = form
-    # The divisor counts the channels of all heads, also those that the mask removes.
-    share = 1 / math.sqrt(masked)
-    weights = [_linear(block.child("linear_1", _LINEAR), before, hidden, note)[0][:, kept]]
-    biases, last, mixed = [], block.child("linear_2", _LINEAR), False
-    if form == "deep":
-        middle = block.child("linear_mid", _LINEAR)
-        matrix, bias = _linear(middle, hidden, hidden, note, biases=total)
-        weights.append(share * matrix[kept, kept])
-        biases.append(bias[kept])
-        mixed = bool(np.delete(matrix[:, kept], np.arange(total)[kept], axis=0).any())
-        matrix, bias = _linear(last, hidden, f"{heads}x0e", note, biases=heads)
-        biases.append(bias[index : index + 1])
-    else:
-        matrix = _linear(last, hidden, f"{heads}x0e", note)[0]
-    weights.append(share * matrix[kept, index : index + 1])
+        matrix, bias = _linear(block.child("linear_mid", _LINEAR), hidden, hidden, note, total)
+        weights.append(matrix)
+        biases.append(bias)
+    last = block.child("linear_2", _LINEAR)
+    matrix, *bias = _linear(last, hidden, f"{heads}x0e", note, heads if form == "deep" else 0)
+    weights.append(matrix[:, index : index + 1])
+    biases += [values[index : index + 1] for values in bias]
     factor = _activations(block.child("non_linearity", _ACTIVATION), hidden)
-    return _Readout(weights, biases, factor, mixed)
+
+    own = np.full(total, True) if masked == 1 else np.arange(total) // width == index
+    mix = form == "deep" and _heads_can_mix(weights, own)
+    if mix and readout_heads is None:
+        block.fail(_AMBIGUOUS.format(head=name))
+    first, *middle, end = weights
+    if mix and readout_heads == "mixed":
+        # The channels of other heads end after the second layer. With zeros on both sides they
+        # also have no gradient there, as with the mask of upstream.
+        width = total
+        middle, end = [matrix * own for matrix in middle], end * own[:, None]
+        biases[0] = biases[0] * own
+    else:
+        # The divisor counts the channels of all heads, also those that the mask removes.
+        share = 1 / math.sqrt(masked)
+        first, end = first[:, own], share * end[own]
+        middle = [share * matrix[own][:, own] for matrix in middle]
+        biases[:1] = [bias[own] for bias in biases[:1]]
+    settings["readout_width"] = width
+    return _Readout([first, *middle, end], biases, factor, readout_heads if mix else None)
 
 
 def _check_edges(model: _Module, settings: dict[str, Any], edges: list[int]) -> None:
@@ -967,7 +1006,9 @@ def _read_blocks(model: _Module, layers: int) -> tuple[list[tuple[_Module, ...]]
     return list(zip(*lists, strict=True)), nonlinear
 
 
-def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[TensorUse, ...]]:
+def _read(
+    root: ModuleRecord, head: str | None, readout_heads: str | None = None
+) -> tuple[_Stored, str, tuple[TensorUse, ...]]:
     """Read and check the whole tree without a calculation."""
 
     opened: list[_Module] = []
@@ -1059,7 +1100,7 @@ def _read(root: ModuleRecord, head: str | None) -> tuple[_Stored, str, tuple[Ten
         residual = interaction.kind != _FIRST_BLOCK
         stored.append(_Layer(**parts, **_read_product(product, settings, after, residual)))
         if last:
-            final = _read_last_readout(readout, settings, names, index, notes)
+            final = _read_last_readout(readout, settings, names, index, notes, readout_heads)
         else:
             weight = _linear(readout.child("linear", _LINEAR), after, f"{len(names)}x0e", note)
             readouts.append(weight[0][:, index : index + 1])
@@ -1328,7 +1369,9 @@ def _notes(uses: Sequence[TensorUse], error: float, signs: bool) -> tuple[str, .
     )
 
 
-def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
+def read_mace(
+    root: ModuleRecord, *, head: str | None = None, readout_heads: str | None = None
+) -> MACESource:
     """Convert a stored MACE model of upstream.
 
     Supported are ``MACE`` and ``ScaleShiftMACE`` with the agnostic interaction blocks or with
@@ -1339,31 +1382,29 @@ def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
     Args:
         root: Outermost module.
         head: Name of the head. A model with several heads needs it.
+        readout_heads: Rule for the hidden channels of several heads in the biased readout,
+            ``"separate"`` or ``"mixed"``. Only a model whose energy depends on it needs it, see
+            `MACEModel.load`. It changes nothing in other models.
 
     Returns:
         Settings, parameters and the use of every tensor.
 
     Raises:
-        ValueError: If the head is missing or unknown, if our network cannot represent the model, or
-            if the tree has a part that this version does not know.
-
-    Warns:
-        UserWarning: If versions of mace-torch give different energies for this file. That happens
-            if the biased readout has weights between heads that are not zero. The mask leaves them
-            without a gradient, so their values do not show which version has trained the model.
+        ValueError: If the head is missing or unknown, if our network cannot represent the model, if
+            the tree has a part that this version does not know, or if ``readout_heads`` is unknown
+            or the model needs it.
     """
 
+    if readout_heads is not None and readout_heads not in mace._READOUT_HEADS:
+        known = " or ".join(map(repr, mace._READOUT_HEADS))
+        raise ValueError(f"readout_heads must be {known}, not {readout_heads!r}")
     # One copy of each number in FP64 and one in our layout.
     count = sum(array.size for array in root.all_tensors().values())
     _admission.admit(additional_bytes=16 * count)
-    stored, name, uses = _read(root, head)
+    stored, name, uses = _read(root, head, readout_heads)
     settings: Mapping[str, Any] = stored.settings
     # The checks of the settings come before the calculation.
     config = mace.MACEConfig(**settings)
     parameters, error, signs = _convert(stored)
     notes = (*_notes(uses, error, signs), *stored.notes)
-    if stored.last.mixed:
-        notes += (_MIXED_HEADS,)
-        # Name the line of the user, who calls `MACEModel.load`.
-        warnings.warn(_MIXED_HEADS, UserWarning, skip_file_prefixes=(os.path.dirname(__file__),))
-    return MACESource(config, parameters, name, uses, error, notes)
+    return MACESource(config, parameters, name, stored.last.rule, uses, error, notes)

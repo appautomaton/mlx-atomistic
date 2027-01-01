@@ -6,9 +6,7 @@ weights are random, so these tests prove equations and conventions, not a publis
 
 import copy
 import dataclasses
-import itertools
 import math
-import warnings
 
 import numpy as np
 import pytest
@@ -112,17 +110,22 @@ POSITIONS = np.array(
 CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
 
 
-# Random weights between the heads are not zero. Two tests below look at this warning.
-pytestmark = pytest.mark.filterwarnings("ignore:The last readout has weights:UserWarning")
+def choices(settings):
+    """Return every value of ``readout_heads`` that gives another model with random weights."""
+    both = len(settings.heads) > 1 and settings.readout == "NonLinearBiasReadoutBlock"
+    return ("separate", "mixed") if both else (None,)
+
+
+EVERY_HEAD = [(n, h, c) for n, s in CASES.items() for h in s.heads for c in choices(s)]
 
 
 def relative(value, expected):
     return np.abs(value - expected).max() / np.abs(expected).max()
 
 
-def convert(record, head=None):
+def convert(record, head=None, readout_heads=None):
     """Return the settings that differ from the documented defaults, and the parameters."""
-    stored, _, _ = _mace_source._read(record, head)
+    stored, _, _ = _mace_source._read(record, head, readout_heads)
     parameters, _, _ = _mace_source._convert(stored)
     return stored.settings, parameters
 
@@ -210,15 +213,13 @@ def test_the_change_of_basis_joins_the_two_harmonics():
 # The mapping
 
 
-@pytest.mark.parametrize(
-    ("name", "head"),
-    [(n, h if len(s.heads) > 1 else None) for n, s in CASES.items() for h in s.heads],
-)
-def test_the_documented_network_reproduces_the_stored_model(name, head):
+@pytest.mark.parametrize(("name", "head", "choice"), EVERY_HEAD)
+def test_the_documented_network_reproduces_the_stored_model(name, head, choice):
     """Compare forces, virial and the complete energy of each atom."""
     record = random_record(CASES[name])
-    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
-    settings, parameters = convert(record, head)
+    head = head if len(CASES[name].heads) > 1 else None
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head, old_mask=choice == "mixed")
+    settings, parameters = convert(record, head, choice)
     atoms, forces, virial = documented_network(settings, parameters)
     ours, theirs = (network_part(settings, values) for values in (atoms, expected.atoms))
     assert relative(ours, theirs) < LIMITS["energy"]
@@ -227,13 +228,13 @@ def test_the_documented_network_reproduces_the_stored_model(name, head):
     assert relative(virial, expected.virial) < LIMITS["derivative"]
 
 
-@pytest.mark.parametrize(("name", "head"), [(n, h) for n, s in CASES.items() for h in s.heads])
-def test_the_network_reproduces_the_stored_model(name, head):
+@pytest.mark.parametrize(("name", "head", "choice"), EVERY_HEAD)
+def test_the_network_reproduces_the_stored_model(name, head, choice):
     record = random_record(CASES[name])
-    result = read_mace(record, head=head)
-    assert result.head == head
+    result = read_mace(record, head=head, readout_heads=choice)
+    assert (result.head, result.readout_heads) == (head, choice)
     atoms, forces, virial = network(result)
-    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head)
+    expected = evaluate(record, NUMBERS, POSITIONS, CELL, head, old_mask=choice == "mixed")
     settings = result.config.to_dict()
     ours, theirs = (network_part(settings, values) for values in (atoms, expected.atoms))
     assert relative(ours, theirs) < LIMITS["energy"]
@@ -340,55 +341,98 @@ def test_the_mask_of_the_heads_decides_what_can_be_left_out():
     assert relative(results[width], results[2 * width]) > LIMITS["control"]
 
 
-def test_weights_between_heads_are_masked_as_in_later_versions_of_upstream(monkeypatch):
-    """mace-torch up to 0.3.14 has no mask after the first layer of the readout with a bias."""
-    record = random_record(CASES["readout with a bias"])
-    result = read_mace(record, head="second")
-    assert any("0.3.14" in note for note in result.notes)
-    right = source.head_mask
+# The readout with a bias has six hidden channels for each of three heads, one head after the other.
+# Each case starts from a model without weights between heads, gives one weight from channel 0 of
+# the first head to channel 7 of the second head, and sets other weights on its path to zero.
+PATHS = {
+    "no weight": ({}, ()),
+    "one weight": ({"linear_mid": (0, 7, 1.5)}, ("second",)),
+    "one weight, channel without input": (
+        {"linear_mid": (0, 7, 1.5), "linear_1": (slice(None), 0, 0.0)},
+        (),
+    ),
+    "one weight, channel without output": (
+        {"linear_mid": (0, 7, 1.5), "linear_2": (7, 1, 0.0)},
+        (),
+    ),
+    "one weight, channel without output for another head": (
+        {"linear_mid": (0, 7, 1.5), "linear_2": (7, 0, 0.0)},
+        ("second",),
+    ),
+}
 
-    def energy():
-        return evaluate(record, NUMBERS, POSITIONS, CELL, "second").parts["network"]
 
-    def convert_and_evaluate():
-        settings, parameters = convert(record, "second")
-        atoms, _, _ = documented_network(settings, parameters)
-        return network_part(settings, atoms) / settings["scale"]
+def without_weights_between_heads(record, settings):
+    """Return a copy in which the second hidden layer of the last readout keeps heads apart."""
+    record, width = copy.deepcopy(record), settings.readout_width
+    middle = source.find(record, "readouts.1.linear_mid").tensors
+    inside = np.kron(np.eye(len(settings.heads)), np.ones((width, width)))
+    middle["weight"] = middle["weight"] * inside.ravel()
+    return record
 
-    assert relative(convert_and_evaluate(), energy()) < LIMITS["energy"]
-    calls = itertools.count()
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            source, "head_mask", lambda *a: right(*a) if next(calls) % 2 else np.ones(a[:2])
+
+@pytest.mark.parametrize("name", PATHS)
+def test_a_choice_is_needed_only_where_versions_of_upstream_differ(name):
+    """The reference follows both versions and says for which heads a weight matters.
+
+    For the first head the weight leaves its channels, and for the third one it joins two others.
+    """
+    settings = CASES["readout with a bias"]
+    (changes, affected), total = PATHS[name], settings.readout_width * len(settings.heads)
+    record = without_weights_between_heads(random_record(settings), settings)
+    for layer, (inputs, outputs, value) in changes.items():
+        tensors = source.find(record, f"readouts.1.{layer}").tensors
+        columns = len(settings.heads) if layer == "linear_2" else total
+        matrix = tensors["weight"].reshape(-1, columns).copy()
+        matrix[inputs, outputs] = value
+        tensors["weight"] = matrix.ravel()
+    for head in settings.heads:
+        older, later = (
+            evaluate(record, NUMBERS, POSITIONS, CELL, head, old_mask=old).parts["network"]
+            for old in (True, False)
         )
-        older = energy()
-    assert relative(older, convert_and_evaluate()) > LIMITS["control"]
+        if head in affected:
+            assert relative(older, later) > LIMITS["control"]
+            with pytest.raises(ValueError, match=f"two possible energies for head {head}"):
+                read_mace(record, head=head)
+        else:
+            assert relative(older, later) < LIMITS["energy"]
+            assert read_mace(record, head=head).readout_heads is None
 
 
-def test_the_user_of_a_file_learns_that_versions_of_upstream_disagree(tmp_path):
+def test_an_ambiguous_model_is_refused_before_a_calculation(monkeypatch):
     record = random_record(CASES["readout with a bias"])
-    path = tmp_path / "network.model"
-    path.write_bytes(module_archive(record))
-    message = "(?s)0.3.15 on, and this conversion does the same.*0.3.14.*other energies"
-    with pytest.warns(UserWarning, match=message) as caught:
-        mace.MACEModel.load(path, head="second")
-    # The warning names the line above and not a line of this package.
-    assert [warning.filename for warning in caught] == [__file__]
+    monkeypatch.setattr(_mace_source, "_convert", lambda stored: pytest.fail("calculated"))
+    message = "(?s)readouts.1: .*0.3.14 uses.*0.3.15 and later mask.*'mixed' for.*'separate' for"
+    with pytest.raises(ValueError, match=message):
+        read_mace(record, head="second")
+    for value in ("0.3.14", "Mixed", "", False):
+        with pytest.raises(ValueError, match="must be 'separate' or 'mixed'"):
+            read_mace(record, head="second", readout_heads=value)
 
 
-def test_there_is_no_warning_where_all_versions_agree():
+@pytest.mark.parametrize("case", ["one head", "zero weights", "no bias", "linear", "no mask"])
+def test_the_choice_changes_nothing_where_all_versions_agree(case):
     biased = CASES["readout with a bias"]
-    masked, width = random_record(biased), biased.readout_width
-    middle = source.find(masked, "readouts.1.linear_mid")
-    inside = np.kron(np.eye(len(biased.heads)), np.ones((width, width))).ravel()
-    middle.tensors["weight"] = middle.tensors["weight"] * inside
-    one_head = random_record(dataclasses.replace(biased, heads=("second",)))
-    no_bias = random_record(CASES["vector, two heads"])
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        for record in (masked, one_head, no_bias):
-            result = read_mace(record, head="second")
-            assert not any("0.3.14" in note for note in result.notes)
+    if case == "one head":
+        record = random_record(dataclasses.replace(biased, heads=("second",)))
+    elif case == "zero weights":
+        record = without_weights_between_heads(random_record(biased), biased)
+    elif case == "no mask":
+        # Without this setting no version masks anything.
+        record = edit(random_record(biased), "readouts.1", num_heads=1)
+    else:
+        record = random_record(CASES["vector, two heads" if case == "no bias" else "one layer"])
+    plain = read_mace(record, head="second")
+    assert plain.readout_heads is None
+    for choice in ("separate", "mixed"):
+        result = read_mace(record, head="second", readout_heads=choice)
+        assert result.config == plain.config and result.readout_heads is None
+        assert result.tensors == plain.tensors and result.notes == plain.notes
+        for name, value in plain.parameters.items():
+            assert np.array_equal(result.parameters[name], value)
+    with pytest.raises(ValueError, match="must be 'separate' or 'mixed'"):
+        read_mace(record, head="second", readout_heads="both")
 
 
 @pytest.mark.parametrize("head", [None, "third"])
@@ -412,7 +456,7 @@ def test_a_model_with_one_head_refuses_another_name():
 )
 def test_every_tensor_is_listed_once_with_its_type(name):
     record = source.with_type(random_record(CASES[name]), np.float32)
-    result = read_mace(record, head=CASES[name].heads[-1])
+    result = read_mace(record, head=CASES[name].heads[-1], readout_heads=choices(CASES[name])[-1])
     stored = record.all_tensors()
     assert sorted(use.path for use in result.tensors) == sorted(stored)
     for use in result.tensors:
@@ -442,7 +486,8 @@ def test_the_bytes_of_a_file_give_the_same_model(name, old_gate, tmp_path):
     path = tmp_path / "network.model"
     path.write_bytes(module_archive(record, code=[b"compiled"]))
     found, expected = (
-        read_mace(root, head=head) for root in (read_module_archive(path).root, record)
+        read_mace(root, head=head, readout_heads=choices(settings)[-1])
+        for root in (read_module_archive(path).root, record)
     )
     assert vars(found.config) == vars(expected.config)
     assert found.tensors == expected.tensors and found.notes == expected.notes
