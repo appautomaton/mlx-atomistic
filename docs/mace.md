@@ -387,8 +387,8 @@ with `L` = 0, 1 and 2, with linear and with nonlinear interactions.
 | 1 | Number of independent products for each degree against characters of the rotation group | Equal | Equal |
 | 2 | Every operator against a separate NumPy version, relative, FP64 | 3.4e-14 | 1e-12 |
 | 2 | Ordered products of the published form as combinations of ours, relative, FP64 | 2.7e-15 | 1e-12 |
-| 4 | Energy in FP32 on Metal against FP64, up to 128 channels | 6.6e-6 eV/atom | 1e-5 |
-| 4 | The same with the sizes of MACE-MH-1, 512 channels | **1.9e-5 eV/atom, missed** | 1e-5 |
+| 4 | Energy in FP32 on Metal against FP64, one random model for each of 11 settings | 6.6e-6 eV/atom | 1e-5 |
+| 4 | The same for one random model with the sizes of MACE-MH-1, 512 channels | **1.9e-5 eV/atom, missed** | 1e-5 |
 | 4 | Forces in FP32 on Metal against FP64 | 1.6e-5 eV/Å | 5e-5 |
 | | Original form with `L` of 0, 1 and 2 and random weights, energies, relative | 3.2e-13 | 1e-11 |
 | | The same, forces and virial, relative | 4.2e-15 | 1e-10 |
@@ -397,10 +397,9 @@ With `agnesi_radii` or `nonlinear`, the force slope misses the limit of gate 1. 
 and 2e-5 eV/Å² at 1e-6 Å from the cutoff. The slope is still continuous and goes to zero in
 proportion to the gap. The same holds for the end of the repulsion.
 
-With 512 channels, the energy misses its limit in gate 4. The reason is the rounding of FP32 in
-many long sums. FP32 on the CPU has the same error, and no single step stands out. Between
-structures of one crystal, the error of the energy varied by 1.5e-5 eV/atom. The forces stay
-within their limit.
+The energy of the model with 512 channels misses its limit in gate 4, and the miss is open. Single
+atoms of these test structures have energies of up to 49 eV. Other random weights can miss the limit
+with 128 channels too. See [Rounding of the energy in FP32](#rounding-of-the-energy-in-fp32).
 
 | Gate | Check of the training | Result | Limit |
 | --- | --- | ---: | ---: |
@@ -434,6 +433,37 @@ What these gates do not show:
   network with random weights and three structures.
 - `L = 1` learned a torsion that `L = 0` cannot learn. That does not mean that it is more accurate
   on your data.
+
+### Rounding of the energy in FP32
+
+The table compares FP32 on Metal with FP64 for 24 random models of each kind and four structures of
+32 atoms. The energies of each model are scaled to a root mean square force of 1 eV/Å. The largest
+energy of an atom is then typically 70 to 100 eV, without the reference energies. The limit of
+gate 4 is 1e-5 eV/atom.
+
+| Interaction, channels on atoms and edges | Error, root mean square | Largest error | Above the limit | Varies between structures by |
+| --- | ---: | ---: | ---: | ---: |
+| Linear, `L = 0`, 128 | 6.6e-6 eV/atom | 1.8e-5 | 12 % | 2.1e-6 |
+| Linear, `L = 1`, 128 | 1.1e-5 eV/atom | 3.0e-5 | 31 % | 2.5e-6 |
+| Linear, `L = 2`, 128 | 9.1e-6 eV/atom | 2.1e-5 | 28 % | 1.8e-6 |
+| Nonlinear, `L = 1`, 128 and 128 | 2.6e-5 eV/atom | 9.0e-5 | 56 % | 7.6e-6 |
+| Nonlinear, `L = 1`, 256 and 128 | 2.6e-5 eV/atom | 1.0e-4 | 47 % | 5.2e-6 |
+| Nonlinear, `L = 1`, 512 and 128 | 2.2e-5 eV/atom | 7.4e-5 | 50 % | 1.1e-5 |
+
+- **Cause.** In nonlinear models, most of it comes from the matrix products over the channels. The
+  relative error of one product grows with the root of the number of channels. It is 2e-7 for 128
+  channels and 4e-7 for 512. The sums over neighbors add little. FP32 on the CPU has errors of the
+  same size.
+- **Size.** The error is proportional to `scale` and to the outputs of the readouts. For a single
+  atom, it is typically 3e-7 of their sum in linear models, and 1.1e-6 with 512 channels.
+- **What cancels.** Most of the error in the table is a constant. It was the same in all disturbed
+  structures of one crystal, so it drops out of their energy differences. The rest varies from
+  atom to atom. Its mean over the atoms falls with the root of their number.
+- **Forces.** They stay within their limit in gate 4.
+
+These numbers are for random weights. No trained model of this size was measured. To check yours,
+load it a second time with `dtype=mx.float64`, and compare the energies of some structures on the
+CPU. Use FP64 if you need energies that are more precise than that.
 
 ## Speed and memory
 
