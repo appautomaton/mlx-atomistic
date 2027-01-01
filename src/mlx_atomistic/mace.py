@@ -86,10 +86,12 @@ _AGNESI_A, _AGNESI_P, _AGNESI_Q = 1.0805, 4.5791, 0.9183
 _ZBL_POWER, _ZBL_LENGTH, _ZBL_COULOMB = 0.3, 0.4543 * 0.529, 14.3996
 _ZBL_SCREENING = ((0.1818, 3.2), (0.5099, 0.9423), (0.2802, 0.4028), (0.02817, 0.2016))
 # Number of times that the arrays of one forward pass are alive at the peak, without and with the
-# gradient of a loss on forces. These bounds cover measured peaks for 64 to 1000 atoms, 16 to 256
-# channels, up to 40 elements and every message degree. The plain route also copies the radial
+# gradient of a loss on forces. These bounds cover measured peaks for 1 to 1000 atoms, 4 to 512
+# channels, up to 89 elements and every message degree. The plain route also copies the radial
 # functions to every directed edge.
 _LIVE_COPIES = {"kernel": (2, 6), "plain": (8, 16)}
+# Small arrays occupy whole pages of memory, which only shows in the smallest evaluations.
+_PAGE_BYTES = 1_000_000
 # Entries that identify an original file, with their types.
 _SOURCE_ENTRIES = {"sha256": str, "byte_size": int, "head": str, "convention": str}
 
@@ -730,7 +732,7 @@ class MACEModel:
             training: Include the gradient of a loss on forces for the parameters.
 
         Returns:
-            Number of bytes without the parameters.
+            Number of bytes without the parameters themselves.
         """
 
         config = self.config
@@ -766,7 +768,9 @@ class MACEModel:
             numbers += atoms * (for_atom + own * config.channels) + pairs * for_pair
         if not config.first_residual:
             numbers += atoms * config.channels * 2 * elements * size
-        return self.dtype.size * _LIVE_COPIES[route][training] * numbers
+        # Every evaluation makes scaled copies of the matrices, whatever the number of atoms.
+        numbers += sum(array.size for array in self.parameters.values())
+        return self.dtype.size * _LIVE_COPIES[route][training] * numbers + _PAGE_BYTES
 
     def atomic_energies(
         self,

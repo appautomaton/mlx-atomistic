@@ -102,11 +102,15 @@ def test_gate_4_executed_route(monkeypatch, changes):
 
 
 @pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("atoms", [1, 4, 32])
 @pytest.mark.parametrize("name", ["full", "full, vectors", "full, tensors", "full, nonlinear"])
-def test_workspace_estimate_covers_the_peak(name, route):
+def test_workspace_estimate_covers_the_peak(name, atoms, route):
     """The estimate asks for the memory before the evaluation, so it must not be too small."""
     model = MACEModel(CONFIGS[name], seed=1)
-    species, pairs, vectors = pair_inputs(model, *supercell())
+    numbers, positions, cell = supercell() if atoms == 32 else crystal()
+    # In a few atoms, the copies of the matrices need more memory than everything else.
+    structure = numbers[:atoms], positions[:atoms], None if atoms == 1 else cell
+    species, pairs, vectors = pair_inputs(model, *structure)
     mx.eval(species, pairs.arrays(), vectors, model.parameters)
 
     def derivatives(parameters):
