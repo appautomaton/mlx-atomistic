@@ -196,11 +196,14 @@ class _Module:
             self.fail(f"{name} is a {found}, and this version supports only {names}")
         return _Module(record, self._at(name), self._opened)
 
-    def items(self, name: str) -> list[_Module]:
-        """Open a list of modules."""
+    def items(self, name: str, kind: str = _LIST) -> list[_Module]:
+        """Open a list of modules, which must be numbered in its order."""
 
-        parent = self.child(name, _LIST)
-        return [parent.child(key) for key in list(parent._children)]
+        parent = self.child(name, kind)
+        names = list(parent._children)
+        if names != [str(index) for index in range(len(names))]:
+            parent.fail(f"the modules {', '.join(names)} are not numbered in their order")
+        return [parent.child(name) for name in names]
 
     def peek(self, name: str, setting: str) -> Any:
         """Return a setting of a module inside this one without reading it."""
@@ -610,8 +613,7 @@ def _read_network(block: _Module, name: str) -> tuple[tuple[int, ...], _Network]
     """Read a network with biases and layer norms and return its widths and weights."""
 
     outer = block.child(name, "mace.modules.radial.RadialMLP")
-    net = outer.child("net", "torch.nn.modules.container.Sequential")
-    steps = [net.child(key) for key in list(net._children)]
+    steps = outer.items("net", "torch.nn.modules.container.Sequential")
     result, widths = _Network([], [], []), []
     kinds = itertools.cycle(("linear.Linear", "normalization.LayerNorm", "activation.SiLU"))
     for step, kind in zip(steps, kinds, strict=False):
