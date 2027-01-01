@@ -29,6 +29,7 @@ from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.pseudopotentials import NonlocalProjectorData, RadialGrid
 from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 from mlx_atomistic.dft.xc import LDACorrelationPZ81, LDAExchangeCorrelation
+from mlx_atomistic.dpa4 import DPA4ForceTerm
 from mlx_atomistic.forcefields import HarmonicBondPotential
 from mlx_atomistic.mace import MACEConfig, MACEForceTerm, MACEModel
 from mlx_atomistic.mlip import MLIPForceTerm
@@ -55,6 +56,7 @@ from mlx_atomistic.tensornet2 import (
     TensorNet2Weights,
 )
 from mlx_atomistic.units import MDUnitSystem
+from tests.helpers import dpa4_synthetic
 from tests.helpers.pet_synthetic import synthetic_weights
 from tests.helpers.tensornet2_numpy_oracle import (
     make_synthetic_resp_fixture,
@@ -78,6 +80,13 @@ def pet(numbers=WATER, *, seed=0, energy_scale=1.7, **options):
 def mace(numbers=WATER, *, seed=0, scale=1.0, dtype=mx.float32, **options):
     config = MACEConfig((1, 8), 3.0, channels=4, layers=1, radial_widths=(4,), scale=scale)
     return MACEForceTerm(MACEModel(config, seed=seed, dtype=dtype), numbers, **options)
+
+
+def dpa(numbers=WATER, *, scale=1.0, **options):
+    weights = dpa4_synthetic.synthetic_weights()
+    name = "descriptor.envelope_mass"
+    weights = replace(weights, arrays={**weights.arrays, name: scale * weights.arrays[name]})
+    return DPA4ForceTerm(weights, numbers, task=weights.config.tasks[0], **options)
 
 
 def aceff(numbers=WATER, *, seed=13, fixture=make_synthetic_tensornet2_fixture, **options):
@@ -199,6 +208,9 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
     "MACE settings": (mace, lambda: mace(scale=1.1)),
     "MACE precision": (mace, lambda: mace(dtype=mx.float64)),
     "MACE boundary": (mace, lambda: mace(pbc=(True, True, False))),
+    "DPA parameters": (dpa, lambda: dpa(scale=np.float32(1.1))),
+    "DPA precision": (dpa, lambda: dpa(dtype=mx.float64)),
+    "DPA boundary": (dpa, lambda: dpa(pbc=(True, True, False))),
     "capped PET solver": (
         lambda: capped(pet(CLUSTER)),
         lambda: capped(pet(CLUSTER, solver="upstream")),
@@ -437,6 +449,7 @@ def test_identities_of_other_terms_are_unchanged(monkeypatch):
 MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
     "PET in nm": (pet, NANOMETER, "positions in angstrom"),
     "MACE in nm": (mace, NANOMETER, "positions in angstrom"),
+    "DPA in nm": (dpa, NANOMETER, "positions in angstrom"),
     "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
     "AceFF in kcal/mol": (
         lambda: aceff(energy_scale=23.06055),
@@ -635,7 +648,7 @@ def test_ase_calculator_reads_the_units_of_quantum_chemistry_terms(method, calcu
 @pytest.mark.parametrize("case", MISMATCHED)
 def test_ase_calculator_rejects_the_same_models_as_a_simulation(case, calculator):
     build, units, message = MISMATCHED[case]
-    if case in {"PET in nm", "MACE in nm"}:
+    if case in {"PET in nm", "MACE in nm", "DPA in nm"}:
         message = "needs angstrom, not nanometer"  # The check of ``length_unit`` comes first.
     with pytest.raises(ValueError, match=message):
         calculator(build(), unit_system=units)

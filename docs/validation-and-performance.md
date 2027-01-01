@@ -156,6 +156,10 @@ files cover:
   `tests/test_pet_size_gates.py` all gates of S and M. See the
   [commands](./pet-mad.md#run-the-gates) for v1.6. The [version 2 checks](./pet-mad.md#validation-of-version-2)
   use `tests/test_pet_mad2.py` with small, separate controls.
+- **DPA-4.5-Plus (`DPA4ForceTerm`):** `tests/test_dpa4.py` and `tests/test_dpa4_weights.py`
+  run on the CPU with a random network that the official code also evaluated.
+  `tests/test_dpa4_gates.py` holds the checks with the real weights and on Metal. They cover
+  energy, forces and virial of single structures. [Molecular dynamics is not validated](./dpa45.md).
 - **MACE (`MACEForceTerm`):** `tests/test_mace.py` runs on the CPU and compares every
   operator with a separate NumPy version. `tests/test_mace_metal.py` compares FP32 on Metal
   with FP64. The [MACE page](./mace.md#results) holds the results, limits and commands.

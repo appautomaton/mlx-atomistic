@@ -11,6 +11,7 @@ import pytest
 from mlx_atomistic._session.model_contracts import require_model_units
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
 from mlx_atomistic.core import Cell
+from mlx_atomistic.dpa4 import DPA4ForceTerm
 from mlx_atomistic.mace import MACEForceTerm, MACEModel
 from mlx_atomistic.md import (
     LangevinThermostat,
@@ -51,6 +52,7 @@ from mlx_atomistic.tensornet2 import (
     TensorNet2Weights,
 )
 from mlx_atomistic.units import MDUnitSystem
+from tests.helpers.dpa4_synthetic import synthetic_weights
 from tests.helpers.mace_cases import small_config
 from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
 
@@ -1850,6 +1852,27 @@ def test_mace_cluster_must_match_the_capped_atoms_and_be_isolated() -> None:
     with pytest.raises(ValueError, match="MACEForceTerm.*periodic pbc.*isolated"):
         _capped(_random_mace(pbc=(True, True, False)))
     assert _capped(_random_mace(pbc=(False, False, False))).length_scale == 1.0
+
+
+def test_dpa_cluster_uses_its_units_elements_and_isolation() -> None:
+    def dpa(numbers=CAPPED_NUMBERS, **options):
+        weights = synthetic_weights()
+        options = {"task": weights.config.tasks[0], "dtype": mx.float64, **options}
+        return DPA4ForceTerm(weights, numbers, **options)
+
+    energy, forces = _in_cell(_capped(dpa(), units=MDUnitSystem()), CAPPED_POSITIONS)
+    nanometer = _capped(dpa(), units=NANOMETER)
+    energy_nm, forces_nm = _in_cell(nanometer, CAPPED_POSITIONS, 0.1)
+    assert np.linalg.norm(np.asarray(forces)) > 1.0
+    assert energy_nm.item() == pytest.approx(energy.item(), rel=1e-9)
+    np.testing.assert_allclose(forces_nm, 10.0 * np.asarray(forces), rtol=1e-7, atol=1e-6)
+
+    with pytest.raises(ValueError, match="expects 2 atoms.*has 3"):
+        _capped(dpa((8, 1)))
+    with pytest.raises(ValueError, match=r"do not match.*order"):
+        _capped(dpa((1, 8, 1)))
+    with pytest.raises(ValueError, match="DPA4ForceTerm.*periodic pbc.*isolated"):
+        _capped(dpa(pbc=(True, True, False)))
 
 
 def test_link_elements_are_checked_without_atomic_numbers() -> None:

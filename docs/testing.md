@@ -224,6 +224,9 @@ uv run --locked --no-default-groups --extra prep --group test \
   python -m pytest -rs --run-data --run-gpu tests/test_pet_metal_gates.py
 uv run --locked --no-default-groups --extra prep --group test \
   python -m pytest -rs --run-data --run-gpu tests/test_pet_size_gates.py -k size_s
+# DPA-4.5-Plus. MLX_ATOMISTIC_DPA45_CHECKPOINT can name the checkpoint file.
+uv run --locked --no-default-groups --extra prep --group test \
+  python -m pytest -rs --run-data --run-gpu tests/test_dpa4_gates.py
 
 # Full local reference suite via the persistent external reference environment
 python3 scripts/run_ref.py -m pytest --run-reference -m reference
