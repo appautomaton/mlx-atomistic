@@ -42,6 +42,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSpinBandEnergiesResult,
 )
 from mlx_atomistic.dft._periodic_orthonormalization import _DAVIDSON_RANK_POLICY
+from mlx_atomistic.dft._periodic_pseudopotential import _local_workspace_bytes
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _has_upf_nlcc,
     _periodic_local_potential_grid,
@@ -693,6 +694,7 @@ def _spin_band_workspace_bytes(
         + density_copy_bytes
         + density_check_bytes
         + local_hartree_bytes
+        + _local_workspace_bytes(grid, request.system.pseudopotentials)
         + spin_xc_bytes
         + nlcc_bytes
     )
@@ -1049,6 +1051,7 @@ class _PeriodicBandController:
         retained_bytes = active * (56 + 8 * request.solved_bands) * len(unique_indices)
         workspace_bytes = (
             128 * grid.size
+            + _local_workspace_bytes(grid, request.system.pseudopotentials)
             + density_copy_bytes
             + nlcc_bytes
             + retained_bytes

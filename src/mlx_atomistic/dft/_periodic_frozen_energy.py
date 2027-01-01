@@ -30,6 +30,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSCFConfig,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_pseudopotential import _local_workspace_bytes
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _has_upf_nlcc,
     _periodic_local_potential_grid,
@@ -505,6 +506,8 @@ def _frozen_evaluation_bytes(
         + transported_bytes
         + projector_bytes
         + spline_persistent_bytes
+        # UPF spline growth is already covered for the strained cell above.
+        + _local_workspace_bytes(system.grid, system.pseudopotentials, include_splines=False)
         + max(
             xc_bytes + core_field_bytes,
             batch_bytes,

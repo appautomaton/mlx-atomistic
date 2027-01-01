@@ -445,6 +445,15 @@ reproducible CPU runs or `backend="ozaki"` to request Ozaki-II explicitly.
 The latter still checks the hardware and can use BLAS for small products.
 Where supported, `mlx_fp32` requires an explicit request.
 
+For RHF, UHF, ROHF, RKS and UKS, `backend_used="ozaki"` identifies the
+selected exchange backend. Inspect each entry in `gemm_info` for the route
+that ran. The Ozaki exchange path records each dispatched half-transform
+in order before the final contraction of its panel. Look for
+`[occupied half-transform]` or `[density half-transform]` in `reason`.
+For example, a narrow occupied space can run the half-transform on BLAS
+and the larger Gram product on Metal. The log omits direct NumPy work
+such as the Coulomb build and diagonalization.
+
 For molecular CAM-B3LYP, `RKSConfig.backend` and `UKSConfig.backend` govern
 both full-range and long-range exchange. The CPU path uses float64. Automatic
 Ozaki-II selection checks both metric ranks against the same set of live

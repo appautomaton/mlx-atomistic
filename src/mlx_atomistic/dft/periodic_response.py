@@ -23,6 +23,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_pseudopotential import _local_workspace_bytes
 from mlx_atomistic.dft._periodic_spin_validation import (
     _validate_real_density_metadata,
     _validated_real_density_array,
@@ -33,8 +34,8 @@ from mlx_atomistic.dft.periodic_electrostatics import _ewald_force_response, _ew
 from mlx_atomistic.dft.periodic_forces import _validated_periodic_force_metadata
 from mlx_atomistic.dft.periodic_gth import (
     PeriodicGTHNonlocalOperator,
+    _gth_local_potential_grid_cached,
     _ProjectorCache,
-    gth_local_potential_grid,
 )
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
@@ -156,14 +157,15 @@ def _workspace_bytes(system, result, n, moving):
     )
     krylov = 16 * n * (16 * sum(counts) + (len(counts) + 8) * sites)
     ionic = _ewald_response_bytes(system.grid.cell, system.ion_count) if moving else 0
-    return 1024 * sites + krylov + 12 * projected + ionic
+    local = _local_workspace_bytes(system.grid, system.pseudopotentials)
+    return 1024 * sites + krylov + 12 * projected + ionic + local
 
 
 def _prepare_blocks(system, result, density, n, cache):
     """Validate the actual occupied states and measure the indirect sampled gap."""
     grid = system.grid
     basis = result.kpoints[0].basis
-    local = gth_local_potential_grid(system.pseudopotentials, basis, system.positions)
+    local = _gth_local_potential_grid_cached(system.pseudopotentials, basis, system.positions)
     xc = ProductionPBEExchangeCorrelation().evaluate(density, grid)
     potential = local + hartree_potential(density, grid) + xc.potential
     mx.eval(potential)

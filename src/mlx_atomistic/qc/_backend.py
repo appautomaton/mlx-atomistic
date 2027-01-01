@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from typing import Literal
 
 import mlx.core as mx
@@ -492,6 +493,11 @@ def ozaki_operands_safe(
         rel_tol=rel_tol,
         transpose_rows=True,
     )
+
+
+def _half_transform_info(info: GemmInfo, source: Literal["occupied", "density"]) -> GemmInfo:
+    """Identify each exchange half-transform while keeping its actual dispatch reason."""
+    return replace(info, reason=f"{info.reason} [{source} half-transform]")
 
 
 def qc_gemm(
