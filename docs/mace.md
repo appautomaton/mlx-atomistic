@@ -331,22 +331,22 @@ The licenses of the published files differ, and some exclude commercial use.
 
 | Check | Result | Limit |
 | --- | ---: | ---: |
-| Energy of an atom against an independent evaluation of the file, every head, FP64 | 2e-7 eV | 1e-5 |
-| Forces, the same | 9e-7 eV/Å | 5e-5 |
+| Energy against an independent evaluation of the file, every head, FP64 | 4.3e-7 eV/atom | 1e-5 |
+| Forces, the same | 1.9e-6 eV/Å | 5e-5 |
 | The same with exact constants on both sides, relative to the largest force | 4e-14 | 1e-11 |
 | Energy in FP32 on Metal against FP64, molecules and crystals of 3 to 64 atoms | 8.9e-7 eV/atom | 1e-5 |
 | Forces, the same | 2.1e-5 eV/Å | 5e-5 |
 
 The file stores its constants and coupling tables with the precision of FP32, and this package uses
-exact ones. That is the whole difference in the first two rows.
+exact ones. The third row shows that this explains the first two.
 
 The independent evaluation follows the source text of the MACE authors. Their own program was not
 run, and they publish no reference energies for this model in their tests. So these checks do not
 compare with the original program.
 
 - **Not every head knows every element.** `spice_wB97M` has reference energies for H, C, N, O, F, P,
-  S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. The network still returns
-  a number for the others, and it has no meaning. Check `model.reference_energies`, which is zero
+  S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. For other elements the
+  model still returns a number, without a warning. Do not use it. `model.reference_energies` is zero
   for these elements.
 - **Energies of different heads are not comparable.** Each head follows another reference method.
 - **Cost.** `dev-qualitative` One step of MD with 64 atoms of MgO takes 6 ms on an M5 Max.
