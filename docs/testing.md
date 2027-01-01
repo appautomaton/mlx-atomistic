@@ -171,9 +171,13 @@ reserve intact.
 
 [The focused cases](../scripts/ci_smoke.py) check GTH and UPF force groups,
 compact FFT round trips, bias forces, triclinic pair membership, strided products and their derivatives,
-MACE custom kernel calls and long-range molecular exchange. Missing or skipped
-cases fail the job. The virtual GPU cannot certify Apple10-only Ozaki operations
-or performance on a physical Mac. No model download or external engine is needed.
+MACE custom kernel calls and long-range molecular exchange. Ozaki-II checks
+compare signed integer products with an integer reference, check padded depth
+and compare reconstructed binary64 results with exactly rounded dots. A small
+solver case lowers the size thresholds for the test only and requires actual GPU
+products alongside an explicit CPU control. Missing or skipped cases fail the job.
+Results on a virtual GPU establish neither the hardware instruction used nor
+performance on a physical Mac. No model download or external engine is needed.
 
 Two frozen references bring external engines into the pull-request lane without
 installing them. `tests/fixtures/openmm/golden-reference.json` holds OpenMM energies and
@@ -359,6 +363,13 @@ device and memory constraints, exchange tolerances, or active spin
 channels and energy gaps before rounding inputs. Inspect `backend_used`
 and `gemm_info` to see what ran. Production solves do not time both
 backends or repeat a calculation for parity.
+
+Ozaki-II uses the Metal Performance Primitives `matmul2d` operation with
+signed INT8 inputs and INT32 accumulation on a Metal GPU stream. The
+operation requires the Metal 4 API on macOS 26 or later. The Metal
+implementation selects the instructions. Device names do not determine
+eligibility. The solver still checks memory, input range and numerical
+tolerances. An explicit GPU request reports unsupported execution.
 
 `source` UHF and ROHF search for a saddle point after convergence. This part
 runs on the CPU in float64 for every backend, and `gemm_info` does not list
