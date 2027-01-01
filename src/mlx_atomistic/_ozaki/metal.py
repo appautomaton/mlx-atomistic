@@ -338,6 +338,61 @@ PAIR = Kernel(
 )
 
 
+# The 128 threads form an 8 by 16 grid. Adjacent threads read adjacent
+# columns. Process the taller tile in two strips to bound register use.
+_PORTABLE_PRODUCT = """
+    const uint3 tile = threadgroup_position_in_grid;
+    const uint lane = thread_index_in_threadgroup;
+    const uint rows = dims[0], cols = dims[1], depth = dims[2];
+    const size_t row = size_t(tile.z) * rows + tile.y * OZ_ROWS + lane / 16;
+    const uint col = tile.x * OZ_COLS + lane % 16;
+    const size_t right = size_t(tile.z) * depth * cols + col;
+    for (uint strip = 0; strip < OZ_ROWS; strip += 64) {
+        intOZ_LANES sums[8];
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) sums[i] = intOZ_LANES(0);
+        for (uint k = 0; k < depth; ++k) {
+            intOZ_LANES b;
+            #pragma unroll
+            for (uint j = 0; j < OZ_LANES; ++j) b[j] = int(rhs[right + k * cols + 16 * j]);
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const int a = int(lhs[(row + strip + 8 * i) * depth + k]);
+                sums[i] += a * b;
+            }
+        }
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (uint j = 0; j < OZ_LANES; ++j) {
+                const size_t idx = (row + strip + 8 * i) * cols + col + 16 * j;
+                OZ_STORE
+            }
+        }
+    }
+"""
+_PORTABLE_REDUCE = """const int m = int(oz_mod[tile.z]);
+                const int r = sums[i][j] % m;
+                merged[idx] = uchar(r < 0 ? r + m : r);"""
+_PRODUCT_SHAPES = {TILE: (TILE_M, TILE_N)} | {spec: shape for shape, spec in FUSED.items()}
+
+
+@cache
+def portable_product(spec: Kernel) -> Kernel:
+    """Build the same signed INT8 product and epilogue using ordinary Metal integers."""
+    if spec not in _PRODUCT_SHAPES:
+        raise ValueError("Expected an Ozaki tile or fused product")
+    height, width = _PRODUCT_SHAPES[spec]
+    fused = spec.output == "merged"
+    body = (
+        _PORTABLE_PRODUCT.replace("OZ_ROWS", str(height))
+        .replace("OZ_COLS", str(width))
+        .replace("OZ_LANES", str(width // 16))
+        .replace("OZ_STORE", _PORTABLE_REDUCE if fused else "raw[idx] = sums[i][j];")
+    )
+    return replace(spec, name=f"{spec.name}_portable", header=_MODULI if fused else "", body=body)
+
+
 _SCAN_HEADER = """
 inline int3 oz_bounds(uint lo, uint hi, int3 bounds) {
     const uint field = (hi >> 20) & 2047u;
