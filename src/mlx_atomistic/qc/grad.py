@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -49,6 +49,7 @@ from mlx_atomistic.qc._supplied_results import (
     validate_supplied_occupied_orbitals,
 )
 from mlx_atomistic.qc._validation import (
+    _SCFConvergenceError,
     compute_basis_fingerprint,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
@@ -92,6 +93,7 @@ from mlx_atomistic.qc.rhf import (
     _require_pos_float,
     run_rhf,
 )
+from mlx_atomistic.qc.scf_guess import SCFGuess, _PreviousSCF, _run_from_previous
 from mlx_atomistic.qc.uhf import (
     UHFConfig,
     UHFResult,
@@ -99,6 +101,9 @@ from mlx_atomistic.qc.uhf import (
     run_uhf,
 )
 from mlx_atomistic.qc.ump2 import RIUMP2Config, _build_spin_b_iap
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.mol_ks import UKSConfig
 
 # CODATA 2018 / exact SI 2019 conversion constants matching mlx_atomistic.ase.
 _HARTREE_TO_EV = 27.211386245988
@@ -414,6 +419,8 @@ class RHFGradientResult:
         mm_forces: Optional analytical forces ``-mm_gradient`` on MM point
             charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. Not compared.
     """
 
     gradient: np.ndarray
@@ -424,6 +431,7 @@ class RHFGradientResult:
     total_energy: float
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: RHFResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -499,6 +507,8 @@ class UHFGradientResult:
         mm_forces: Optional analytical forces ``-mm_gradient`` on MM point
             charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. Not compared.
     """
 
     gradient: np.ndarray
@@ -510,6 +520,7 @@ class UHFGradientResult:
     s_squared: float
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: UHFResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -788,6 +799,8 @@ class RIMP2GradientResult:
         mm_forces: Optional total analytical forces ``-mm_gradient`` on MM
             point charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. Not compared.
     """
 
     gradient: np.ndarray
@@ -803,6 +816,7 @@ class RIMP2GradientResult:
     cphf_residual: float
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: RHFResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -899,6 +913,8 @@ class RIUMP2GradientResult:
         mm_forces: Optional total analytical forces ``-mm_gradient`` on MM
             point charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. Not compared.
     """
 
     gradient: np.ndarray
@@ -917,6 +933,7 @@ class RIUMP2GradientResult:
     cphf_residual: float
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: UHFResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -2960,6 +2977,44 @@ def _build_ump2_separable_scf_densities(
     return gamma_3c, gamma_2c
 
 
+def _solve_rhf(
+    integrals: RIIntegrals, *, config: RHFConfig | None, guess: SCFGuess | None
+) -> RHFResult:
+    """Run the SCF of a gradient, tightly unless the caller chose the limits."""
+
+    cfg = _DEFAULT_GRAD_RHF_CONFIG if config is None else config
+    rhf = run_rhf(integrals, config=cfg, initial_guess=guess)
+    if not rhf.converged:
+        msg = (
+            f"RI-RHF failed to converge in {rhf.iterations} iterations "
+            f"(max_diis_error={rhf.max_diis_error:.3e})"
+        )
+        raise _SCFConvergenceError(msg)
+    return rhf
+
+
+def _solve_uhf(
+    integrals: RIIntegrals, *, spin: int, config: UHFConfig | None, guess: SCFGuess | None
+) -> UHFResult:
+    """Run the SCF of a gradient, tightly unless the caller chose the limits."""
+
+    cfg = _DEFAULT_GRAD_UHF_CONFIG if config is None else config
+    uhf = run_uhf(integrals, spin=spin, config=cfg, initial_guess=guess)
+    if not uhf.converged:
+        msg = (
+            f"RI-UHF failed to converge in {uhf.iterations} iterations "
+            f"(max_diis_error={uhf.max_diis_error:.3e})"
+        )
+        raise _SCFConvergenceError(msg)
+    return uhf
+
+
+def _refuse_guess_with_result(guess: SCFGuess | None, result: object, name: str) -> None:
+    if guess is not None and result is not None:
+        msg = f"pass either {name} or initial_guess, not both. A supplied result runs no SCF"
+        raise ValueError(msg)
+
+
 def run_rhf_gradient(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -2968,6 +3023,8 @@ def run_rhf_gradient(
     rhf_result: RHFResult | None = None,
     integrals: RIIntegrals | None = None,
     rhf_config: RHFConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     grad_config: RHFGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
@@ -2998,6 +3055,11 @@ def run_rhf_gradient(
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``) so Pulay stationarity
             holds cleanly.
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``rhf_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         grad_config: Optional `RHFGradientConfig` selecting the execution
             backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
@@ -3037,6 +3099,7 @@ def run_rhf_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, rhf_result, "rhf_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if rhf_config is not None and not isinstance(rhf_config, RHFConfig):
@@ -3164,14 +3227,7 @@ def run_rhf_gradient(
                 eri_precision=actual_eri_precision,
                 eri_schwarz_tol=scf_schwarz_tol,
             )
-            cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
-            rhf = run_rhf(ints_local, config=cfg)
-            if not rhf.converged:
-                msg = (
-                    f"RI-RHF failed to converge in {rhf.iterations} iterations "
-                    f"(max_diis_error={rhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            rhf = _solve_rhf(ints_local, config=rhf_config, guess=initial_guess)
         else:
             rhf = rhf_result
     else:
@@ -3214,14 +3270,7 @@ def run_rhf_gradient(
                     in_place=True,
                 )
         if rhf_result is None:
-            cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
-            rhf = run_rhf(integrals, config=cfg)
-            if not rhf.converged:
-                msg = (
-                    f"RI-RHF failed to converge in {rhf.iterations} iterations "
-                    f"(max_diis_error={rhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            rhf = _solve_rhf(integrals, config=rhf_config, guess=initial_guess)
         else:
             rhf = rhf_result
 
@@ -3311,6 +3360,7 @@ def run_rhf_gradient(
         total_energy=float(rhf.total_energy),
         mm_gradient=mm_grad,
         mm_forces=mm_forces,
+        scf_result=rhf if keep_scf_result else None,
     )
 
 
@@ -3323,6 +3373,8 @@ def run_rimp2_gradient(
     rhf_result: RHFResult | None = None,
     integrals: RIIntegrals | None = None,
     rhf_config: RHFConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     mp2_config: RIMP2Config | None = None,
     grad_config: RIMP2GradientConfig | None = None,
     point_charges: PointChargeField | None = None,
@@ -3356,6 +3408,11 @@ def run_rimp2_gradient(
         integrals: Optional `RIIntegrals` matching the requested bases. Built
             autonomously when omitted.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``rhf_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         mp2_config: Optional `RIMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
@@ -3398,6 +3455,7 @@ def run_rimp2_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, rhf_result, "rhf_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if rhf_config is not None and not isinstance(rhf_config, RHFConfig):
@@ -3535,14 +3593,7 @@ def run_rimp2_gradient(
                 eri_precision=actual_eri_precision,
                 eri_schwarz_tol=scf_schwarz_tol,
             )
-            cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
-            rhf = run_rhf(ints_local, config=cfg)
-            if not rhf.converged:
-                msg = (
-                    f"RI-RHF failed to converge in {rhf.iterations} iterations "
-                    f"(max_diis_error={rhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            rhf = _solve_rhf(ints_local, config=rhf_config, guess=initial_guess)
         else:
             rhf = rhf_result
     else:
@@ -3585,14 +3636,7 @@ def run_rimp2_gradient(
                     in_place=True,
                 )
         if rhf_result is None:
-            cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
-            rhf = run_rhf(integrals, config=cfg)
-            if not rhf.converged:
-                msg = (
-                    f"RI-RHF failed to converge in {rhf.iterations} iterations "
-                    f"(max_diis_error={rhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            rhf = _solve_rhf(integrals, config=rhf_config, guess=initial_guess)
         else:
             rhf = rhf_result
 
@@ -3699,6 +3743,7 @@ def run_rimp2_gradient(
             cphf_residual=0.0,
             mm_gradient=mm_grad_scf,
             mm_forces=None if mm_grad_scf is None else -mm_grad_scf,
+            scf_result=rhf if keep_scf_result else None,
         )
 
     eps_frz = eps_mo[:n_frozen]
@@ -4160,6 +4205,7 @@ def run_rimp2_gradient(
         cphf_residual=cphf_res,
         mm_gradient=mm_grad,
         mm_forces=None if mm_grad is None else -mm_grad,
+        scf_result=rhf if keep_scf_result else None,
     )
 
 
@@ -4171,6 +4217,8 @@ def run_uhf_gradient(
     uhf_result: UHFResult | None = None,
     integrals: RIIntegrals | None = None,
     uhf_config: UHFConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     grad_config: UHFGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
@@ -4203,6 +4251,11 @@ def run_uhf_gradient(
         uhf_config: Optional `UHFConfig` used when ``uhf_result`` is omitted.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``uhf_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         grad_config: Optional `UHFGradientConfig` selecting the execution
             backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
@@ -4241,6 +4294,7 @@ def run_uhf_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, uhf_result, "uhf_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if uhf_config is not None and not isinstance(uhf_config, UHFConfig):
@@ -4369,14 +4423,7 @@ def run_uhf_gradient(
                 eri_precision=actual_eri_precision,
                 eri_schwarz_tol=scf_schwarz_tol,
             )
-            cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
-            uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
-            if not uhf.converged:
-                msg = (
-                    f"RI-UHF failed to converge in {uhf.iterations} iterations "
-                    f"(max_diis_error={uhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            uhf = _solve_uhf(ints_local, spin=system.spin, config=uhf_config, guess=initial_guess)
         else:
             uhf = uhf_result
     else:
@@ -4419,14 +4466,7 @@ def run_uhf_gradient(
                     in_place=True,
                 )
         if uhf_result is None:
-            cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
-            uhf = run_uhf(integrals, spin=system.spin, config=cfg)
-            if not uhf.converged:
-                msg = (
-                    f"RI-UHF failed to converge in {uhf.iterations} iterations "
-                    f"(max_diis_error={uhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            uhf = _solve_uhf(integrals, spin=system.spin, config=uhf_config, guess=initial_guess)
         else:
             uhf = uhf_result
 
@@ -4535,6 +4575,7 @@ def run_uhf_gradient(
         s_squared=float(uhf.s_squared),
         mm_gradient=mm_grad,
         mm_forces=mm_forces,
+        scf_result=uhf if keep_scf_result else None,
     )
 
 
@@ -4547,6 +4588,8 @@ def run_riump2_gradient(
     uhf_result: UHFResult | None = None,
     integrals: RIIntegrals | None = None,
     uhf_config: UHFConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     ump2_config: RIUMP2Config | None = None,
     grad_config: RIUMP2GradientConfig | None = None,
     point_charges: PointChargeField | None = None,
@@ -4581,6 +4624,11 @@ def run_riump2_gradient(
         integrals: Optional `RIIntegrals` matching the requested bases. Built
             autonomously when omitted.
         uhf_config: Optional `UHFConfig` used when ``uhf_result`` is omitted.
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``uhf_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         ump2_config: Optional `RIUMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIUMP2GradientConfig` controlling the coupled
@@ -4623,6 +4671,7 @@ def run_riump2_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, uhf_result, "uhf_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if uhf_config is not None and not isinstance(uhf_config, UHFConfig):
@@ -4760,14 +4809,7 @@ def run_riump2_gradient(
                 eri_precision=actual_eri_precision,
                 eri_schwarz_tol=scf_schwarz_tol,
             )
-            cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
-            uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
-            if not uhf.converged:
-                msg = (
-                    f"RI-UHF failed to converge in {uhf.iterations} iterations "
-                    f"(max_diis_error={uhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            uhf = _solve_uhf(ints_local, spin=system.spin, config=uhf_config, guess=initial_guess)
         else:
             uhf = uhf_result
     else:
@@ -4810,14 +4852,7 @@ def run_riump2_gradient(
                     in_place=True,
                 )
         if uhf_result is None:
-            cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
-            uhf = run_uhf(integrals, spin=system.spin, config=cfg)
-            if not uhf.converged:
-                msg = (
-                    f"RI-UHF failed to converge in {uhf.iterations} iterations "
-                    f"(max_diis_error={uhf.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+            uhf = _solve_uhf(integrals, spin=system.spin, config=uhf_config, guess=initial_guess)
         else:
             uhf = uhf_result
 
@@ -4992,6 +5027,7 @@ def run_riump2_gradient(
             cphf_residual=0.0,
             mm_gradient=mm_grad_scf,
             mm_forces=None if mm_grad_scf is None else -mm_grad_scf,
+            scf_result=uhf if keep_scf_result else None,
         )
 
     # Validate non-degenerate energy gaps across HOMO/LUMO and frozen/active blocks.
@@ -5674,6 +5710,7 @@ def run_riump2_gradient(
         cphf_residual=cphf_res,
         mm_gradient=mm_grad,
         mm_forces=None if mm_grad is None else -mm_grad,
+        scf_result=uhf if keep_scf_result else None,
     )
 
 
@@ -5681,6 +5718,20 @@ ri_rhf_gradient = run_rhf_gradient
 ri_mp2_gradient = run_rimp2_gradient
 ri_uhf_gradient = run_uhf_gradient
 ri_ump2_gradient = run_riump2_gradient
+
+
+def _validate_reuse_previous_scf(
+    reuse: object, open_shell_config: UHFConfig | UKSConfig | None
+) -> None:
+    if not isinstance(reuse, bool):
+        msg = f"reuse_previous_scf must be a bool, got {reuse!r}"
+        raise ValueError(msg)
+    if reuse and open_shell_config is not None and open_shell_config.mix_homo_lumo:
+        msg = (
+            "reuse_previous_scf cannot be combined with mix_homo_lumo=True, "
+            "which changes only the default start"
+        )
+        raise ValueError(msg)
 
 
 def _energy_scale_from_hartree(energy_unit: str) -> tuple[str, float]:
@@ -5696,6 +5747,11 @@ def _energy_scale_from_hartree(energy_unit: str) -> tuple[str, float]:
         return "eV", _HARTREE_TO_EV
     msg = f"unsupported energy_unit {energy_unit!r}, expected 'kJ/mol', 'hartree', or 'eV'"
     raise ValueError(msg)
+
+
+type _HFGradientResult = (
+    RHFGradientResult | UHFGradientResult | RIMP2GradientResult | RIUMP2GradientResult
+)
 
 
 class QCForceTerm:
@@ -5753,6 +5809,7 @@ class QCForceTerm:
         eri_precision: EriPrecision | None = None,
         eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
+        reuse_previous_scf: bool = False,
         name: str = "qc",
     ) -> None:
         """Configure a quantum chemistry `ForceTerm` for isolated molecules.
@@ -5801,6 +5858,16 @@ class QCForceTerm:
                 gradient backend.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
                 or ``"metal"``. Defaults to ``"auto"``.
+            reuse_previous_scf: Whether each SCF starts from the state of the last
+                successful evaluation, projected onto the new geometry. This
+                usually saves a few SCF iterations in MD, minimization and scans.
+                Results then depend on the history within the SCF limits. This can
+                add energy drift in NVE, and a restarted run does not repeat the
+                same numbers. The calculation also follows the electronic state of
+                the previous geometry, which a fresh start need not find. A state
+                that cannot be used is ignored without a message. Cannot be
+                combined with ``mix_homo_lumo=True``. Use one term for each image
+                or replica. Defaults to ``False``.
             name: Force-term label for diagnostics. Defaults to ``"qc"``.
 
         Raises:
@@ -5914,6 +5981,8 @@ class QCForceTerm:
             msg = "ump2_config cannot be used with closed-shell methods, pass mp2_config"
             raise ValueError(msg)
 
+        _validate_reuse_previous_scf(reuse_previous_scf, uhf_config)
+
         backend_req = _merge_grad_backend_request(
             backend,
             None if grad_config is None else grad_config.backend,
@@ -5998,6 +6067,24 @@ class QCForceTerm:
         self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
+        # Private, so that a checkpoint without the option keeps its identity.
+        self._reuse_previous_scf = reuse_previous_scf
+        # Replaced as a whole after energy and forces succeeded. It is never changed in place.
+        self._previous_scf: _PreviousSCF | None = None
+
+    @property
+    def reuse_previous_scf(self) -> bool:
+        """Whether each SCF starts from the state of the previous geometry."""
+
+        return self._reuse_previous_scf
+
+    def reset_history(self) -> None:
+        """Forget the previous SCF state, so that the next SCF uses the default start.
+
+        Without ``reuse_previous_scf=True`` there is no such state, and this does nothing.
+        """
+
+        self._previous_scf = None
 
     def energy_forces_with_mm(
         self,
@@ -6053,9 +6140,43 @@ class QCForceTerm:
             spin=self.spin,
             unit=self.unit,
         )
-        mm_forces_raw: np.ndarray | None
+        result: _HFGradientResult
+        state: _PreviousSCF | None = None
+        if self._reuse_previous_scf:
+            result, state = self._run_from_previous_scf(system, active_pc)
+        else:
+            result = self._run_gradient(system, active_pc, None)
+        energy_out = result.total_energy * self._energy_scale
+        forces_out = result.forces * self._force_scale
+        mm_forces_raw = result.mm_forces
+
+        # Preserve full float64 precision on CPU so L-BFGS line searches never stall
+        # on total-energy float32 ULP quantization, while staying Metal-safe on GPU.
+        out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+        mm_forces_mx = (
+            None
+            if mm_forces_raw is None
+            else as_mx_array(mm_forces_raw * self._force_scale, dtype=out_dtype)
+        )
+        outputs = (
+            as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
+            as_mx_array(forces_out, dtype=out_dtype),
+            mm_forces_mx,
+        )
+        if state is not None:
+            self._previous_scf = state
+        return outputs
+
+    def _run_gradient(
+        self,
+        system: MolecularSystem,
+        point_charges: PointChargeField | None,
+        initial_guess: SCFGuess | None,
+    ) -> _HFGradientResult:
+        """Run the gradient of ``self.method`` and refuse an unconverged Z-vector."""
+
         if self.method == "rhf":
-            res_rhf = run_rhf_gradient(
+            return run_rhf_gradient(
                 system,
                 self.basis,
                 aux_basis=self.aux_basis,
@@ -6066,7 +6187,7 @@ class QCForceTerm:
                     eri_precision=self.eri_precision,
                     eri_backend=self.eri_backend,
                 ),
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -6074,10 +6195,9 @@ class QCForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
-            energy_out = res_rhf.total_energy * self._energy_scale
-            forces_out = res_rhf.forces * self._force_scale
-            mm_forces_raw = res_rhf.mm_forces
         elif self.method == "rimp2":
             if self.grad_config is None:
                 r_gcfg = RIMP2GradientConfig(
@@ -6106,7 +6226,7 @@ class QCForceTerm:
                 rhf_config=self.rhf_config,
                 mp2_config=self.mp2_config,
                 grad_config=r_gcfg,
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -6114,6 +6234,8 @@ class QCForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
             if not res_mp2.cphf_converged:
                 msg = (
@@ -6121,11 +6243,9 @@ class QCForceTerm:
                     f"iterations (residual={res_mp2.cphf_residual:.3e})"
                 )
                 raise RuntimeError(msg)
-            energy_out = res_mp2.total_energy * self._energy_scale
-            forces_out = res_mp2.forces * self._force_scale
-            mm_forces_raw = res_mp2.mm_forces
+            return res_mp2
         elif self.method == "uhf":
-            res_uhf = run_uhf_gradient(
+            return run_uhf_gradient(
                 system,
                 self.basis,
                 aux_basis=self.aux_basis,
@@ -6136,7 +6256,7 @@ class QCForceTerm:
                     eri_precision=self.eri_precision,
                     eri_backend=self.eri_backend,
                 ),
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -6144,10 +6264,9 @@ class QCForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
-            energy_out = res_uhf.total_energy * self._energy_scale
-            forces_out = res_uhf.forces * self._force_scale
-            mm_forces_raw = res_uhf.mm_forces
         else:
             if self.grad_config is None:
                 u_gcfg = RIUMP2GradientConfig(
@@ -6176,7 +6295,7 @@ class QCForceTerm:
                 uhf_config=self.uhf_config,
                 ump2_config=self.ump2_config,
                 grad_config=u_gcfg,
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -6184,6 +6303,8 @@ class QCForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
             if not res_ump2.cphf_converged:
                 msg = (
@@ -6191,22 +6312,36 @@ class QCForceTerm:
                     f"iterations (residual={res_ump2.cphf_residual:.3e})"
                 )
                 raise RuntimeError(msg)
-            energy_out = res_ump2.total_energy * self._energy_scale
-            forces_out = res_ump2.forces * self._force_scale
-            mm_forces_raw = res_ump2.mm_forces
+            return res_ump2
 
-        # Preserve full float64 precision on CPU so L-BFGS line searches never stall
-        # on total-energy float32 ULP quantization, while staying Metal-safe on GPU.
-        out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
-        mm_forces_mx = (
-            None
-            if mm_forces_raw is None
-            else as_mx_array(mm_forces_raw * self._force_scale, dtype=out_dtype)
-        )
-        return (
-            as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
-            as_mx_array(forces_out, dtype=out_dtype),
-            mm_forces_mx,
+    def _run_from_previous_scf(
+        self, system: MolecularSystem, point_charges: PointChargeField | None
+    ) -> tuple[_HFGradientResult, _PreviousSCF]:
+        """Run a gradient from the previous state and return the state to keep."""
+
+        # Public attributes can be assigned. Elements, charge, spin and basis are checked by the
+        # projection, and the other inputs of the SCF here.
+        config: RHFConfig | UHFConfig
+        if self.method in ("uhf", "riump2"):
+            config = _DEFAULT_GRAD_UHF_CONFIG if self.uhf_config is None else self.uhf_config
+        else:
+            config = _DEFAULT_GRAD_RHF_CONFIG if self.rhf_config is None else self.rhf_config
+        return _run_from_previous(
+            self._previous_scf,
+            partial(self._run_gradient, system, point_charges),
+            system=system,
+            basis=load_basis(system, self.basis, spherical=self.spherical),
+            lindep_ao=config.lindep_ao,
+            settings=(
+                config,
+                self.aux_basis,
+                self.lindep,
+                self.pair_screen_tol,
+                self.schwarz_tol,
+                self.eri_precision,
+                self.eri_backend,
+                self.backend,
+            ),
         )
 
     def energy_forces(

@@ -81,6 +81,10 @@ def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray, name: str) -> None
     hasher.update(payload)
 
 
+class _SCFConvergenceError(ValueError):
+    """The SCF of a gradient did not converge. Public functions document it as a `ValueError`."""
+
+
 def _scf_overlap_mask(values: np.ndarray, cutoff: float) -> np.ndarray:
     """Discard numerically null AO directions consistently in projection and SCF."""
     floor = values.size * np.finfo(np.float64).eps * values[-1]

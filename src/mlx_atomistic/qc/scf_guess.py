@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Protocol
 
 import numpy as np
 import scipy.linalg
@@ -13,6 +16,7 @@ from mlx_atomistic import _admission
 from mlx_atomistic.qc._supplied_results import validate_supplied_density
 from mlx_atomistic.qc._validation import (
     _scf_overlap_mask,
+    _SCFConvergenceError,
     compute_geometry_basis_fingerprint,
     validate_integrals_identity,
     validate_scf_identity,
@@ -460,6 +464,73 @@ def project_scf_guess(
         n_electrons=target_system.n_electrons,
         lindep_ao=lindep,
     )
+
+
+class _GradientWithSCF(Protocol):
+    @property
+    def scf_result(self) -> _Result | None: ...
+
+
+@dataclass(frozen=True, eq=False)
+class _PreviousSCF:
+    """The state that a force term keeps for the start of its next SCF.
+
+    It holds AO matrices and the basis, but no integrals, RI factors or grid.
+    ``settings`` are the options of the term that defined the calculation.
+    """
+
+    result: _Result
+    system: MolecularSystem
+    basis: BasisSet
+    settings: tuple[object, ...]
+
+
+def _run_from_previous[GradientT: _GradientWithSCF](
+    previous: _PreviousSCF | None,
+    run: Callable[[SCFGuess | None], GradientT],
+    *,
+    system: MolecularSystem,
+    basis: BasisSet,
+    lindep_ao: float,
+    settings: tuple[object, ...],
+) -> tuple[GradientT, _PreviousSCF]:
+    """Run a gradient from the previous state, or from the default start if that is unusable.
+
+    Args:
+        previous: State of the last geometry, if there is one.
+        run: Calculates the gradient at ``system`` from a guess, or from the default start for
+            ``None``. Its result must contain the SCF state.
+        system: Molecule at the new geometry.
+        basis: Orbital basis at the new geometry.
+        lindep_ao: Overlap cutoff of the SCF.
+        settings: Current options of the term. A state from other options is not used.
+
+    Returns:
+        The gradient and the state to keep. The caller stores it after its own work succeeded.
+    """
+
+    guess = None
+    if previous is not None and previous.settings == settings:
+        # A refused projection or a refusal of its memory only means that there is no guess.
+        # A failed allocation is an ordinary MemoryError and is not hidden.
+        with suppress(ValueError, _admission._Denied):
+            guess = project_scf_guess(
+                previous.result,
+                source_system=previous.system,
+                source_basis=previous.basis,
+                target_system=system,
+                target_basis=basis,
+                lindep_ao=lindep_ao,
+            )
+    gradient = None
+    if guess is not None:
+        with suppress(_SCFConvergenceError):
+            gradient = run(guess)
+    if gradient is None:
+        # The error of a failed run is gone here, and its integrals with it.
+        gradient = run(None)
+    assert gradient.scf_result is not None
+    return gradient, _PreviousSCF(gradient.scf_result, system, basis, settings)
 
 
 @lru_cache(maxsize=1)

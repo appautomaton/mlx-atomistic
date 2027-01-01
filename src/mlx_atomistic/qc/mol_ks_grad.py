@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Literal
 
 import mlx.core as mx
@@ -55,11 +56,12 @@ from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model, require_sc
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
 from mlx_atomistic.qc._supplied_results import validate_supplied_occupied_orbitals
 from mlx_atomistic.qc._validation import (
+    _SCFConvergenceError,
     compute_geometry_fingerprint,
     validate_integrals_identity,
     validate_scf_identity,
 )
-from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
     compute_point_charge_attraction,
@@ -89,6 +91,7 @@ from mlx_atomistic.qc.grad import (
     _merge_schwarz_tol_with_explicit,
     _MetricFactor,
     _optional_arrays_equal,
+    _refuse_guess_with_result,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
     _resolve_grad_eri_options,
@@ -98,6 +101,7 @@ from mlx_atomistic.qc.grad import (
     _validate_optional_eri_precision,
     _validate_optional_nonneg_real,
     _validate_point_charges_for_integrals,
+    _validate_reuse_previous_scf,
     _verify_or_align_b_gauge,
 )
 from mlx_atomistic.qc.integrals import (
@@ -128,6 +132,7 @@ from mlx_atomistic.qc.mol_ks import (
     UKSConfig,
     UKSResult,
     _attenuated_rho_and_scale,
+    _drop_rebuildable_grid,
     build_lr_exchange_matrix,
     compute_eri_2c_lr,
     compute_eri_3c_lr,
@@ -149,6 +154,7 @@ from mlx_atomistic.qc.molecule import (
     _validate_real_numeric_positions,
 )
 from mlx_atomistic.qc.rhf import _require_nonneg_int
+from mlx_atomistic.qc.scf_guess import SCFGuess, _PreviousSCF, _run_from_previous
 
 __all__ = [
     "KSForceTerm",
@@ -1649,6 +1655,9 @@ class RKSGradientResult:
         mm_forces: Optional analytical forces ``-mm_gradient`` on MM point
             charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. A grid that the driver built is left out. Not
+            compared.
     """
 
     gradient: np.ndarray
@@ -1664,6 +1673,7 @@ class RKSGradientResult:
     grid_level: GridLevel
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: RKSResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -1766,6 +1776,9 @@ class UKSGradientResult:
         mm_forces: Optional analytical forces ``-mm_gradient`` on MM point
             charges of shape ``(n_mm, 3)`` in Hartree/bohr when
             ``point_charges`` is provided, otherwise ``None``.
+        scf_result: SCF state of this gradient if ``keep_scf_result=True``,
+            otherwise ``None``. A grid that the driver built is left out. Not
+            compared.
     """
 
     gradient: np.ndarray
@@ -1782,6 +1795,7 @@ class UKSGradientResult:
     grid_level: GridLevel
     mm_gradient: np.ndarray | None = None
     mm_forces: np.ndarray | None = None
+    scf_result: UKSResult | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -2796,6 +2810,8 @@ def run_rks_gradient(
     integrals: RIIntegrals | None = None,
     b_tensor_lr: np.ndarray | None = None,
     rks_config: RKSConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     grad_config: RKSGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
@@ -2846,6 +2862,11 @@ def run_rks_gradient(
             result only ``density_floor`` is used, and it must be the one of the SCF.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``rks_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         grad_config: Optional `RKSGradientConfig` selecting the execution
             backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
@@ -2880,6 +2901,7 @@ def run_rks_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, rks_result, "rks_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if rks_config is not None and not isinstance(rks_config, RKSConfig):
@@ -3054,13 +3076,14 @@ def run_rks_gradient(
                 functional=spec,
                 b_tensor_lr=b_lr,
                 config=eff_rks_cfg,
+                initial_guess=initial_guess,
             )
             if not rks.converged:
                 msg = (
                     f"RI-RKS failed to converge in {rks.iterations} iterations "
                     f"(max_diis_error={rks.max_diis_error:.3e})"
                 )
-                raise ValueError(msg)
+                raise _SCFConvergenceError(msg)
         else:
             rks = rks_result
     else:
@@ -3110,13 +3133,14 @@ def run_rks_gradient(
                 functional=spec,
                 b_tensor_lr=b_lr,
                 config=eff_rks_cfg,
+                initial_guess=initial_guess,
             )
             if not rks.converged:
                 msg = (
                     f"RI-RKS failed to converge in {rks.iterations} iterations "
                     f"(max_diis_error={rks.max_diis_error:.3e})"
                 )
-                raise ValueError(msg)
+                raise _SCFConvergenceError(msg)
         else:
             rks = rks_result
 
@@ -3235,6 +3259,10 @@ def run_rks_gradient(
     g_xc = g_xc_ao + g_xc_wt
     total_grad = g_nuc + g_1e + g_2e + g_xc
 
+    scf_result: RKSResult | None = None
+    if keep_scf_result:
+        is_own_grid = grid is None and rks_result is None
+        scf_result = _drop_rebuildable_grid(rks) if is_own_grid else rks
     return RKSGradientResult(
         gradient=total_grad,
         forces=-total_grad,
@@ -3249,6 +3277,7 @@ def run_rks_gradient(
         grid_level=mol_grid.level,
         mm_gradient=mm_grad,
         mm_forces=mm_forces,
+        scf_result=scf_result,
     )
 
 
@@ -3264,6 +3293,8 @@ def run_uks_gradient(
     integrals: RIIntegrals | None = None,
     b_tensor_lr: np.ndarray | None = None,
     uks_config: UKSConfig | None = None,
+    initial_guess: SCFGuess | None = None,
+    keep_scf_result: bool = False,
     grad_config: UKSGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
@@ -3314,6 +3345,11 @@ def run_uks_gradient(
             result only ``density_floor`` is used, and it must be the one of the SCF.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
+        initial_guess: Optional start for the SCF from `project_scf_guess` or
+            `minao_scf_guess`. Cannot be combined with ``uks_result``.
+        keep_scf_result: Whether ``scf_result`` of the returned gradient holds the
+            SCF state. It is off by default, because the state holds several AO
+            matrices. Defaults to ``False``.
         grad_config: Optional `UKSGradientConfig` selecting the execution
             backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
@@ -3348,6 +3384,7 @@ def run_uks_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    _refuse_guess_with_result(initial_guess, uks_result, "uks_result")
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     if uks_config is not None and not isinstance(uks_config, UKSConfig):
@@ -3524,9 +3561,10 @@ def run_uks_gradient(
                 functional=spec,
                 b_tensor_lr=b_lr,
                 config=eff_uks_cfg,
+                initial_guess=initial_guess,
             )
             if not uks.converged:
-                raise ValueError(_uks_failure_message(uks))
+                raise _SCFConvergenceError(_uks_failure_message(uks))
         else:
             uks = uks_result
     else:
@@ -3577,9 +3615,10 @@ def run_uks_gradient(
                 functional=spec,
                 b_tensor_lr=b_lr,
                 config=eff_uks_cfg,
+                initial_guess=initial_guess,
             )
             if not uks.converged:
-                raise ValueError(_uks_failure_message(uks))
+                raise _SCFConvergenceError(_uks_failure_message(uks))
         else:
             uks = uks_result
 
@@ -3735,6 +3774,10 @@ def run_uks_gradient(
     g_xc = g_xc_ao + g_xc_wt
     total_grad = g_nuc + g_1e + g_2e + g_xc
 
+    scf_result: UKSResult | None = None
+    if keep_scf_result:
+        is_own_grid = grid is None and uks_result is None
+        scf_result = _drop_rebuildable_grid(uks) if is_own_grid else uks
     return UKSGradientResult(
         gradient=total_grad,
         forces=-total_grad,
@@ -3750,6 +3793,7 @@ def run_uks_gradient(
         grid_level=mol_grid.level,
         mm_gradient=mm_grad,
         mm_forces=mm_forces,
+        scf_result=scf_result,
     )
 
 
@@ -3944,6 +3988,7 @@ class KSForceTerm:
         eri_precision: EriPrecision | None = None,
         eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
+        reuse_previous_scf: bool = False,
         name: str = "ks",
     ) -> None:
         """Configure a molecular Kohn-Sham DFT `ForceTerm` for isolated molecules.
@@ -3991,6 +4036,16 @@ class KSForceTerm:
                 ``"cpu"``, or ``"metal"``.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
                 or ``"metal"``. Defaults to ``"auto"``.
+            reuse_previous_scf: Whether each SCF starts from the state of the last
+                successful evaluation, projected onto the new geometry. This
+                usually saves a few SCF iterations in MD, minimization and scans.
+                Results then depend on the history within the SCF limits. This can
+                add energy drift in NVE, and a restarted run does not repeat the
+                same numbers. The calculation also follows the electronic state of
+                the previous geometry, which a fresh start need not find. A state
+                that cannot be used is ignored without a message. Cannot be
+                combined with ``mix_homo_lumo=True``. Use one term for each image
+                or replica. Defaults to ``False``.
             name: Force-term label for diagnostics. Defaults to ``"ks"``.
 
         Raises:
@@ -4093,6 +4148,7 @@ class KSForceTerm:
         ):
             msg = "grad_config must be RKSGradientConfig or None for closed-shell KSForceTerm"
             raise ValueError(msg)
+        _validate_reuse_previous_scf(reuse_previous_scf, uks_config)
 
         backend_req = _merge_grad_backend_request(
             backend,
@@ -4152,6 +4208,24 @@ class KSForceTerm:
         self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
+        # Private, so that a checkpoint without the option keeps its identity.
+        self._reuse_previous_scf = reuse_previous_scf
+        # Replaced as a whole after energy and forces succeeded. It is never changed in place.
+        self._previous_scf: _PreviousSCF | None = None
+
+    @property
+    def reuse_previous_scf(self) -> bool:
+        """Whether each SCF starts from the state of the previous geometry."""
+
+        return self._reuse_previous_scf
+
+    def reset_history(self) -> None:
+        """Forget the previous SCF state, so that the next SCF uses the default start.
+
+        Without ``reuse_previous_scf=True`` there is no such state, and this does nothing.
+        """
+
+        self._previous_scf = None
 
     def energy_forces_with_mm(
         self,
@@ -4206,8 +4280,41 @@ class KSForceTerm:
             spin=self.spin,
             unit=self.unit,
         )
+        result: RKSGradientResult | UKSGradientResult
+        state: _PreviousSCF | None = None
+        if self._reuse_previous_scf:
+            result, state = self._run_from_previous_scf(system, active_pc)
+        else:
+            result = self._run_gradient(system, active_pc, None)
+        energy_out = result.total_energy * self._energy_scale
+        forces_out = result.forces * self._force_scale
+        mm_forces_raw = result.mm_forces
+
+        out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+        mm_forces_mx = (
+            None
+            if mm_forces_raw is None
+            else as_mx_array(mm_forces_raw * self._force_scale, dtype=out_dtype)
+        )
+        outputs = (
+            as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
+            as_mx_array(forces_out, dtype=out_dtype),
+            mm_forces_mx,
+        )
+        if state is not None:
+            self._previous_scf = state
+        return outputs
+
+    def _run_gradient(
+        self,
+        system: MolecularSystem,
+        point_charges: PointChargeField | None,
+        initial_guess: SCFGuess | None,
+    ) -> RKSGradientResult | UKSGradientResult:
+        """Run the restricted or the unrestricted gradient with the options of this term."""
+
         if self.unrestricted:
-            res_uks = run_uks_gradient(
+            return run_uks_gradient(
                 system,
                 self.basis,
                 functional=self.functional,
@@ -4220,7 +4327,7 @@ class KSForceTerm:
                     eri_precision=self.eri_precision,
                     eri_backend=self.eri_backend,
                 ),
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -4228,12 +4335,11 @@ class KSForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
-            energy_out = res_uks.total_energy * self._energy_scale
-            forces_out = res_uks.forces * self._force_scale
-            mm_forces_raw = res_uks.mm_forces
         else:
-            res_rks = run_rks_gradient(
+            return run_rks_gradient(
                 system,
                 self.basis,
                 functional=self.functional,
@@ -4246,7 +4352,7 @@ class KSForceTerm:
                     eri_precision=self.eri_precision,
                     eri_backend=self.eri_backend,
                 ),
-                point_charges=active_pc,
+                point_charges=point_charges,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
@@ -4254,21 +4360,38 @@ class KSForceTerm:
                 eri_precision=self.eri_precision,
                 eri_backend=self.eri_backend,
                 backend=self.backend,
+                initial_guess=initial_guess,
+                keep_scf_result=self._reuse_previous_scf,
             )
-            energy_out = res_rks.total_energy * self._energy_scale
-            forces_out = res_rks.forces * self._force_scale
-            mm_forces_raw = res_rks.mm_forces
 
-        out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
-        mm_forces_mx = (
-            None
-            if mm_forces_raw is None
-            else as_mx_array(mm_forces_raw * self._force_scale, dtype=out_dtype)
-        )
-        return (
-            as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
-            as_mx_array(forces_out, dtype=out_dtype),
-            mm_forces_mx,
+    def _run_from_previous_scf(
+        self, system: MolecularSystem, point_charges: PointChargeField | None
+    ) -> tuple[RKSGradientResult | UKSGradientResult, _PreviousSCF]:
+        """Run a gradient from the previous state and return the state to keep."""
+
+        config = self.uks_config if self.unrestricted else self.rks_config
+        default = UKSConfig() if self.unrestricted else RKSConfig()
+        # Public attributes can be assigned. Elements, charge, spin and basis are checked by the
+        # projection, and the other inputs of the SCF here.
+        return _run_from_previous(
+            self._previous_scf,
+            partial(self._run_gradient, system, point_charges),
+            system=system,
+            basis=load_basis(system, self.basis, spherical=self.spherical),
+            lindep_ao=(default if config is None else config).lindep_ao,
+            settings=(
+                self.unrestricted,
+                config,
+                self.functional,
+                self.grid_level,
+                self.aux_basis,
+                self.lindep,
+                self.pair_screen_tol,
+                self.schwarz_tol,
+                self.eri_precision,
+                self.eri_backend,
+                self.backend,
+            ),
         )
 
     def energy_forces(

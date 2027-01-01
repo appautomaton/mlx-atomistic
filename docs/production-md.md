@@ -161,7 +161,11 @@ functional can be saved but not resumed.
 
 The density history of a periodic DFT term is not saved. The first SCF after a
 resume starts cold, so expect agreement with an unbroken run within the SCF
-convergence and not identical steps.
+convergence and not identical steps. The same holds for `QCForceTerm` and
+`KSForceTerm` with
+[`reuse_previous_scf=True`](runtime-boundaries.md#starting-from-the-previous-geometry).
+Resume such a run with the same setting. Checkpoints of runs without it stay
+valid.
 
 For an independent analysis process, attach a
 [shared-memory trajectory reader](md-shared-memory.md) before advancing.
