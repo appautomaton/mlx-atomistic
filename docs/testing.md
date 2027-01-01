@@ -321,6 +321,11 @@ channels and energy gaps before rounding inputs. Inspect `backend_used`
 and `gemm_info` to see what ran. Production solves do not time both
 backends or repeat a calculation for parity.
 
+`source` UHF and ROHF search for a saddle point after convergence. This part
+runs on the CPU in float64 for every backend, and `gemm_info` does not list
+it. Set `stability="off"` to time the iterations alone. See the
+[stability settings](./runtime-boundaries.md#molecular-scf-results-and-starting-guesses).
+
 `project-derived` The [Ozaki-II tests](#ozaki-ii-precision-checks)
 check admitted raw dots against a single rounding to IEEE 754 binary64.
 QC row rounding and the double-float energy reduction need separate
@@ -400,6 +405,15 @@ reference checks outside the timed region of performance benchmarks.
 reproducible CPU runs or `backend="ozaki"` to request Ozaki-II explicitly.
 The latter still checks the hardware and can use BLAS for small products.
 Where supported, `mlx_fp32` requires an explicit request.
+
+For RHF, UHF, ROHF, RKS and UKS, `backend_used="ozaki"` identifies the
+selected exchange backend. Inspect each entry in `gemm_info` for the route
+that ran. The Ozaki exchange path records each dispatched half-transform
+in order before the final contraction of its panel. Look for
+`[occupied half-transform]` or `[density half-transform]` in `reason`.
+For example, a narrow occupied space can run the half-transform on BLAS
+and the larger Gram product on Metal. The log omits direct NumPy work
+such as the Coulomb build and diagonalization.
 
 For molecular CAM-B3LYP, `RKSConfig.backend` and `UKSConfig.backend` govern
 both full-range and long-range exchange. The CPU path uses float64. Automatic

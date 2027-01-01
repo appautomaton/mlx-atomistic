@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal
 
@@ -170,6 +171,25 @@ def _extrapolate_density(
     return tuple(guess), mode
 
 
+def _with_own_densities(result: PeriodicSCFResult) -> PeriodicSCFResult:
+    """Return the result with new array handles, which in-place changes do not reach.
+
+    The handles share the grids, and the copy keeps the projectors and the core density.
+    """
+
+    kept = copy(result)
+    channels = tuple(replace(item, density=item.density[...]) for item in result.spin_channels)
+    object.__setattr__(kept, "density", result.density[...])
+    object.__setattr__(kept, "spin_channels", channels)
+    return kept
+
+
+def _output_arrays(energy: float, forces: np.ndarray | None) -> tuple[mx.array, mx.array | None]:
+    """Return new arrays, because callers can change an MLX array in place."""
+
+    return as_mx_array(energy), None if forces is None else as_mx_array(forces)
+
+
 class PeriodicDFTForceTerm:
     """Periodic plane-wave DFT force term compatible with native MD integrators.
 
@@ -192,6 +212,20 @@ class PeriodicDFTForceTerm:
     per-ion pseudopotential assignment changes, the result cache and
     extrapolation history reset automatically.
 
+    `energy` and `potential_energy` run the SCF only. The first query for forces
+    at the same geometry calculates them from that SCF result. If this fails,
+    the energy stays valid. `energy_forces` and `forces` at a new geometry store
+    a result only when both parts have succeeded.
+
+    An evaluation that fails or is interrupted changes nothing. The last result,
+    its warm start and ``scf_history`` stay as they were. A repeated small step
+    therefore starts from the same density again and can fail in the same way.
+    Call `reset_history` to start it without a warm start.
+
+    The term reads positions on the host, so ``supports_compile`` is ``False``
+    and the MD loop keeps it outside ``mx.compile`` even with
+    ``compile_force_evaluator=True``.
+
     Because periodic DFT virials are not evaluated by finite-difference cell
     strain during MD steps, ``supports_virial`` is ``False``. Pass
     ``pressure_diagnostics=False`` in `SimulationConfig` when running
@@ -199,6 +233,7 @@ class PeriodicDFTForceTerm:
     """
 
     uses_neighbor_list: bool = False
+    supports_compile: bool = False
     supports_virial: bool = False
     analytic_virial_supported: bool = False
 
@@ -349,37 +384,51 @@ class PeriodicDFTForceTerm:
         self._last_assignment_key: tuple[str, ...] | None = None
         self._last_scf: PeriodicSCFResult | None = None
         self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
-        self._cached_output: tuple[mx.array, mx.array] | None = None
+        # The energy and forces in MD units, on the host and separate from returned arrays.
+        # After an energy call the forces are None, and the system and SCF for them are kept.
+        self._cached_output: tuple[float, np.ndarray | None] | None = None
+        self._force_inputs: tuple[PeriodicDFTSystem, PeriodicSCFResult] | None = None
+        # Only the first `_record_count` records belong to the stored state.
         self._scf_history: list[BOMDSCFRecord] = []
+        self._record_count = 0
 
     @property
     def scf_history(self) -> tuple[BOMDSCFRecord, ...]:
         """Ordered per-evaluation SCF diagnostics recorded by this force term."""
 
-        return tuple(self._scf_history)
+        return tuple(self._scf_history[: self._record_count])
 
     @property
     def scf_iterations(self) -> tuple[int, ...]:
         """SCF iteration counts recorded across evaluations."""
 
-        return tuple(record.scf_iterations for record in self._scf_history)
+        return tuple(record.scf_iterations for record in self.scf_history)
 
     @property
     def last_scf_result(self) -> PeriodicSCFResult | None:
-        """Most recent converged `PeriodicSCFResult`, or ``None`` before first call."""
+        """Most recent converged `PeriodicSCFResult`.
+
+        ``None`` before the first successful call and after `reset_history`.
+        Treat it as read only. The term uses the same result for forces that are
+        still to come and for the warm start of the next step.
+        """
 
         return self._last_scf
 
     def reset_history(self) -> None:
         """Clear density extrapolation history, orbital warm starts, and geometry cache."""
 
-        self._density_history.clear()
-        self._last_positions_ang = None
-        self._last_cell_ang = None
-        self._last_assignment_key = None
-        self._last_scf = None
-        self._cached_key = None
-        self._cached_output = None
+        # One call, so an interrupt leaves the old or the empty state.
+        vars(self).update(
+            _density_history=deque(maxlen=3),
+            _last_positions_ang=None,
+            _last_cell_ang=None,
+            _last_assignment_key=None,
+            _last_scf=None,
+            _cached_key=None,
+            _cached_output=None,
+            _force_inputs=None,
+        )
 
     def _resolve_assignment(
         self,
@@ -420,11 +469,23 @@ class PeriodicDFTForceTerm:
             raise ValueError(msg)
         return coord_array, resolved_cell, symbols
 
+    def _ionic_forces(self, system: PeriodicDFTSystem, scf_result: PeriodicSCFResult) -> np.ndarray:
+        """Return the forces of a converged SCF result in MD units."""
+
+        scale = (
+            HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM
+            * self._unit_system.coordinate_scale_to_angstrom
+        )
+        forces = periodic_scf_forces(system, scf_result).forces
+        return (np.asarray(forces, dtype=np.float64) * scale).astype(np.float32)
+
     def _evaluate(
         self,
         positions: mx.array | Atoms,
         cell: Cell | None,
-    ) -> tuple[mx.array, mx.array]:
+        *,
+        need_forces: bool = True,
+    ) -> tuple[mx.array, mx.array | None]:
         coord_md, cell_md, symbols = self._unpack_inputs(positions, cell)
         length_to_ang = self._unit_system.coordinate_scale_to_angstrom
         positions_ang = np.asarray(coord_md, dtype=np.float64) * length_to_ang
@@ -434,9 +495,24 @@ class PeriodicDFTForceTerm:
             symbols=symbols,
         )
 
+        # A symmetry-reduced mesh fits one symmetric geometry only. The force code refuses it,
+        # and an energy alone would be wrong without an error once an atom has moved.
+        need_forces = need_forces or self._kpoint_mesh.point_group_symmetry_reduced
+
         cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
-        if self._cached_key == cache_key and self._cached_output is not None:
-            return self._cached_output
+        stored_key, stored, inputs = self._cached_key, self._cached_output, self._force_inputs
+        if stored_key == cache_key and stored is not None:
+            energy, forces = stored
+            if need_forces and forces is None:
+                assert inputs is not None
+                forces = self._ionic_forces(*inputs)
+                # A call from a thread or a signal handler can have stored another geometry
+                # meanwhile. Keep that one, and never store a key without its own output.
+                if self._cached_key is stored_key:
+                    vars(self).update(
+                        _cached_key=stored_key, _cached_output=(energy, forces), _force_inputs=None
+                    )
+            return _output_arrays(energy, forces)
 
         system = PeriodicDFTSystem(
             cell_ang * ANGSTROM_TO_BOHR,
@@ -474,12 +550,13 @@ class PeriodicDFTForceTerm:
                 if max_disp_ang > self._max_displacement_angstrom:
                     reset_reason = "displacement_exceeded"
 
-        if reset_reason is not None:
-            self._density_history.clear()
-            self._last_scf = None
+        # A reset only hides the old state from this evaluation. The state is replaced at the
+        # end, so a failure keeps it. Until then the old and the new result are both in memory.
+        history = self._density_history if reset_reason is None else deque()
+        last_scf = self._last_scf if reset_reason is None else None
 
         guess, warm_start_mode = _extrapolate_density(
-            self._density_history,
+            history,
             order=self._extrapolation_order,
             electron_count=system.electron_count,
             dv=system.grid.dv,
@@ -487,11 +564,10 @@ class PeriodicDFTForceTerm:
         initial_coefficients = None
         if (
             self._reuse_coefficients
-            and self._last_scf is not None
-            and not self._last_scf.spin_channels
-            and reset_reason is None
+            and last_scf is not None
+            and not last_scf.spin_channels
         ):
-            initial_coefficients = self._last_scf.continuation_coefficients
+            initial_coefficients = last_scf.continuation_coefficients
 
         scf_result = run_periodic_scf(
             system,
@@ -511,39 +587,38 @@ class PeriodicDFTForceTerm:
             )
             raise RuntimeError(msg)
 
-        force_result = periodic_scf_forces(system, scf_result)
-        energy_kj_mol = float(scf_result.total_energy) * HARTREE_TO_KJ_PER_MOL
-        force_scale = HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM * length_to_ang
-        forces_md = np.asarray(force_result.forces, dtype=np.float64) * force_scale
-
-        energy_mx = as_mx_array(energy_kj_mol, dtype=mx.float32)
-        forces_mx = as_mx_array(forces_md.astype(np.float32), dtype=mx.float32)
-        mx.eval(energy_mx, forces_mx)
+        forces = self._ionic_forces(system, scf_result) if need_forces else None
+        energy = float(scf_result.total_energy) * HARTREE_TO_KJ_PER_MOL
 
         sources = scf_result.spin_channels or (scf_result,)
-        self._density_history.append(
-            tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
+        density = tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
+        record = BOMDSCFRecord(
+            step=self._record_count,
+            scf_iterations=int(scf_result.iterations),
+            converged=bool(scf_result.converged),
+            total_energy_hartree=float(scf_result.total_energy),
+            density_residual=float(scf_result.density_residual),
+            warm_start_mode=warm_start_mode,
+            used_coefficients=initial_coefficients is not None,
+            max_displacement_angstrom=max_disp_ang,
+            reset_reason=reset_reason,
         )
-        self._last_positions_ang = positions_ang.copy()
-        self._last_cell_ang = cell_ang.copy()
-        self._last_assignment_key = assignment_key
-        self._last_scf = scf_result
-        self._cached_key = cache_key
-        self._cached_output = (energy_mx, forces_mx)
-        self._scf_history.append(
-            BOMDSCFRecord(
-                step=len(self._scf_history),
-                scf_iterations=int(scf_result.iterations),
-                converged=bool(scf_result.converged),
-                total_energy_hartree=float(scf_result.total_energy),
-                density_residual=float(scf_result.density_residual),
-                warm_start_mode=warm_start_mode,
-                used_coefficients=initial_coefficients is not None,
-                max_displacement_angstrom=max_disp_ang,
-                reset_reason=reset_reason,
-            )
+        # The new record counts only together with the new state. One call replaces the whole
+        # state, so an interrupt leaves the old or the new one and never a mixture.
+        del self._scf_history[self._record_count :]
+        self._scf_history.append(record)
+        vars(self).update(
+            _density_history=deque((*history, density), maxlen=3),
+            _last_positions_ang=positions_ang,
+            _last_cell_ang=cell_ang,
+            _last_assignment_key=assignment_key,
+            _last_scf=scf_result,
+            _cached_key=cache_key,
+            _cached_output=(energy, forces),
+            _force_inputs=None if need_forces else (system, _with_own_densities(scf_result)),
+            _record_count=self._record_count + 1,
         )
-        return energy_mx, forces_mx
+        return _output_arrays(energy, forces)
 
     def energy_forces(
         self,
@@ -568,8 +643,9 @@ class PeriodicDFTForceTerm:
 
         Raises:
             RuntimeError: If the periodic SCF solver fails to converge.
-            ValueError: If no periodic cell is available or positions are
-                malformed.
+            ValueError: If no periodic cell is available, positions are
+                malformed, or the k-point mesh is reduced by point-group
+                symmetry.
         """
 
         del pairs
@@ -580,7 +656,7 @@ class PeriodicDFTForceTerm:
         positions: mx.array | Atoms,
         cell: Cell | None = None,
     ) -> mx.array:
-        """Return periodic DFT potential energy in MD units.
+        """Return periodic DFT potential energy in MD units without calculating forces.
 
         Args:
             positions: Atomic Cartesian coordinates of shape ``(n_atoms, 3)`` or
@@ -589,9 +665,15 @@ class PeriodicDFTForceTerm:
 
         Returns:
             Scalar potential energy in ``unit_system`` energy units.
+
+        Raises:
+            RuntimeError: If the periodic SCF solver fails to converge.
+            ValueError: If the inputs are malformed, no periodic cell is
+                available, or the k-point mesh is reduced by point-group
+                symmetry.
         """
 
-        value, _ = self._evaluate(positions, cell)
+        value, _ = self._evaluate(positions, cell, need_forces=False)
         return value
 
     def potential_energy(

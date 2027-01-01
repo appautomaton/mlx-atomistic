@@ -213,7 +213,8 @@ class Simulation:
             Defaults to ``False``.
         unit_system: Optional `MDUnitSystem`. Physical units reject a built-in
             model passed directly in ``force_terms`` that is set up for other
-            units, such as AceFF energies in eV. Defaults to ``None``.
+            units, such as AceFF energies in eV, and an ML/MM term whose
+            ``units`` name another length unit. Defaults to ``None``.
         virtual_sites: Optional `VirtualSiteManager`. Defaults to ``None``.
         symbols: Optional element symbols used for exports. Defaults to ``None``.
         retention: Explicit `RetentionPolicy` for in-memory frame and diagnostic
@@ -600,9 +601,9 @@ class Simulation:
         Raises:
             ValueError: If ``force_terms`` is ``None`` or mismatches the
                 checkpoint, if session settings or physics constraints disagree
-                with the checkpoint, if a built-in model is set up for other
-                units, if NPT and steering are combined, or if a restart value is
-                not finite.
+                with the checkpoint, if a built-in model or ML/MM term is set up
+                for other units, if NPT and steering are combined, or if a restart
+                value is not finite.
         """
 
         expected = checkpoint.metadata.get("session_boundary_sha256")
@@ -912,8 +913,8 @@ class Simulation:
             force_terms: New force term or sequence of force terms.
 
         Raises:
-            ValueError: If a built-in model is set up for other units than
-                ``unit_system``, or a term does not support this session.
+            ValueError: If a built-in model or ML/MM term is set up for other units
+                than ``unit_system``, or a term does not support this session.
         """
 
         self._require_committed_state()

@@ -150,7 +150,7 @@ A session checkpoint identifies the complete model of these built-in terms.
 
 | Term | Inputs that must match |
 | --- | --- |
-| PET, AceFF, `MLIPForceTerm` with `BehlerParrinelloMLP`, and the ML/MM terms | Parameters, elements, active atoms, periodic axes and model settings |
+| PET, MACE, AceFF, `MLIPForceTerm` with `BehlerParrinelloMLP`, and the ML/MM terms | Parameters, elements, active atoms, periodic axes and model settings |
 | `PeriodicDFTForceTerm` | Pseudopotential content, symbols, grid, cutoff, k-points, functional, SCF settings, default cell and length unit |
 
 Session checkpoints of these terms from earlier versions stop at resume. They
@@ -213,6 +213,44 @@ check. The timer skips minimization and never rejects the final step.
   along with the original MD inputs. Depositing those hills twice changes
   the forces. For replica exchange, replay from the original ensemble and
   seed. A new call starts new random streams.
+
+### Split a metadynamics run
+
+`simulate_metadynamics_nvt` counts `pace` and `grid_snapshot_interval` in
+absolute steps. The absolute step is `config.initial_step` plus the steps of the
+call. With `pace=4`, hills fall on steps 4, 8 and 12 however you divide the run.
+
+To continue, pass the final positions, velocities, step and time of the last
+call together with its bias:
+
+```python
+from dataclasses import replace
+
+state = first.result.final_state
+second = simulate_metadynamics_nvt(
+    state.positions, state.velocities,
+    base_force_terms=terms, bias=first.bias, pace=4, masses=state.masses,
+    config=replace(config, steps=5, initial_step=state.step, initial_time=state.time),
+    thermostat=thermostat,
+)
+```
+
+- Keep the Langevin seed. Its random stream follows `initial_step`. If you set
+  `rng_step_offset`, take the new one from `first.result.thermostat_metadata`.
+  Nosé–Hoover needs `chain_position` and `chain_velocity` from there.
+- To store the bias between processes, use `bias.to_state_dict()` and
+  `WellTemperedMetadynamicsBias.from_state_dict()`.
+- Each call records its first and its last frame, so drop the repeated one when
+  you join series. If a call stops on a deposit, its last energy comes before the
+  hill and the first energy of the next call includes it.
+- Constraints and compiled Langevin blocks can add FP32 rounding differences
+  between a split run and one call.
+
+A run that starts between two multiples of `pace` deposits its first hill after
+fewer than `pace` steps. Earlier versions counted from the start of each call.
+They placed the hills of such a run on other steps, and a call shorter than
+`pace` placed none. Hills of calls that started on a multiple of `pace` are
+unchanged. The same applies to snapshots and `grid_snapshot_interval`.
 
 ### Continue from another Python client
 

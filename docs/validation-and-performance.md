@@ -131,6 +131,10 @@ files cover:
   and `MLX_ENABLE_TF32=0`) and `scripts/demo_bioemu2_chignolin.py`
   (single-sample `GYDPETGTWG` PDB generation and `--smoke-only`). Upstream
   notices live in `src/mlx_atomistic/BIOEMU2_NOTICES.txt`.
+  Repeat BioEmu-2 results from version 0.1.0 if they were computed on Metal
+  without `MLX_ENABLE_TF32=0`. One pair update was then wrong. The demo script
+  sets the variable to 0 only if it is unset, so a run with another value is
+  affected too.
 - **Explicit-water ML/MM (`AceFFSoluteForceTerm`):** `tests/test_mlmm_strip.py`,
   `tests/test_mlmm_adapter.py` and `tests/test_mlmm_gate8_nve.py` run on CPU
   without weights. `tests/test_mlmm_openmm_reference.py` and
@@ -156,6 +160,9 @@ files cover:
   run on the CPU with a random network that the official code also evaluated.
   `tests/test_dpa4_gates.py` holds the checks with the real weights and on Metal. They cover
   energy, forces and virial of single structures. [Molecular dynamics is not validated](./dpa45.md).
+- **MACE (`MACEForceTerm`):** `tests/test_mace.py` runs on the CPU and compares every
+  operator with a separate NumPy version. `tests/test_mace_metal.py` compares FP32 on Metal
+  with FP64. The [MACE page](./mace.md#results) holds the results, limits and commands.
 
 ### Reusing BioEmu-2 pair biases
 
@@ -186,6 +193,13 @@ active region's internal energy while classical MM keeps the surrounding
 solvent, protein scaffold, and coupling interactions. The active region's
 classical internal terms must be removed first so interactions are never double
 counted.
+
+For a covalently embedded region, `mlx_atomistic.mlmm.CovalentMLMMForceTerm` also
+accepts PET, MACE and the molecular terms of `mlx_atomistic.qc`. It converts the
+units of these built-in terms to those of the system. Build the term for an
+isolated cluster, with the active atoms in the order of `active_indices` and then
+the link atoms. The units of a custom term are unknown, so pass `length_scale` and
+`energy_scale` if it does not use those of the system.
 
 | Milestone | Evidence needed before moving on |
 | --- | --- |

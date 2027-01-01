@@ -71,7 +71,7 @@ def test_open_shell_screen_and_full_analysis_are_distinct():
     rohf = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
     uhf = run_uhf(ri, spin=1, config=UHFConfig(backend="cpu"))
     assert summarize_scf(rohf).stability_check == "screen"
-    assert summarize_scf(uhf).stability == "not_checked"
+    assert summarize_scf(uhf).stability_check == "screen"
     for result, method in ((rohf, "rohf"), (uhf, "uhf")):
         report = summarize_scf(result, check_stability_with=ri)
         assert report.method == method

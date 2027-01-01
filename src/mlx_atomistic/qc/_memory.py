@@ -60,6 +60,7 @@ def admit_scf(
     exchange_columns: int,
     lr_bytes: int = 0,
     response_bytes: int = 0,
+    after_bytes: int = 0,
     fock_bytes: int = 0,
     grid_plan: _GridAOPlan | None = None,
     grid_fp32: bool = False,
@@ -69,12 +70,18 @@ def admit_scf(
     ``response_bytes`` is what an environment that relaxes with the density
     holds in addition. ``fock_bytes`` covers the joint Metal workspace of
     full- and long-range factors. A molecular grid adds retained and streamed AO arrays
-    as well as the workspace used to form the XC potentials.
+    as well as the workspace used to form the XC potentials. ``after_bytes`` belongs to
+    a stage that follows the iterations, such as a curvature search. It reuses the
+    storage of the DIIS records, and its exchange panels are no larger than those
+    of a Fock build.
     """
-    # Three shared matrices plus density, Fock, coefficients, error and a
-    # Fock/error pair per DIIS record in each spin channel.
+    # Overlap, its eigenvectors, orthogonalizer, core and total matrices. Each
+    # spin channel holds the last two densities and Fock matrices, orbitals,
+    # error, projections and products, and a Fock/error pair per DIIS record.
+    # Traced peaks of RHF, UHF and ROHF set these counts.
     n = integrals.n_ao
-    scratch = int(8 * n**2 * (3 + channels * (4 + 2 * history)))
+    records = 8 * n**2 * channels * 2 * history
+    scratch = int(8 * n**2 * (6 + channels * 11) + max(records, after_bytes))
     # The half transform and its contiguous transpose coexist. Spin and
     # long-range exchange run serially. A density guess uses all AO columns.
     row = 8 * n * exchange_columns

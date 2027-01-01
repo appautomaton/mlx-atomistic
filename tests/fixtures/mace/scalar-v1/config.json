@@ -1,0 +1,1 @@
+{"convention":"mlx-atomistic.mace.v1","model":"mace","settings":{"agnesi_radii":[],"bessel_functions":8,"channels":4,"correlation":3,"cutoff":3.5,"cutoff_power":5,"elements":[1,8,14],"first_residual":true,"l_max":3,"layers":2,"mean_neighbors":9.0,"radial_widths":[8,6],"readout_width":5,"reference_energies":[-13.6,-2041.0,-7880.0],"scale":1.7,"shift":-0.3}}

@@ -9,14 +9,14 @@ import mlx.core as mx
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.periodic_gth import (
     PeriodicGTHNonlocalOperator,
+    _gth_local_forces,
+    _gth_local_potential_grid_cached,
     _ProjectorCache,
-    gth_local_potential_grid,
-    periodic_gth_local_forces,
 )
 from mlx_atomistic.dft.periodic_upf import (
     PeriodicUPFNonlocalOperator,
-    periodic_upf_local_forces,
-    upf_local_potential_grid,
+    _upf_local_forces,
+    _upf_local_potential_grid_cached,
 )
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.pseudopotentials import (
@@ -208,15 +208,15 @@ def _periodic_local_potential_grid(
     *,
     allow_nlcc: bool = False,
 ) -> mx.array:
-    """Build the format-specific periodic local potential."""
+    """Build a local potential within the caller's admitted setup workspace."""
 
     format_value = _periodic_pseudopotential_format(
         pseudopotentials,
         allow_nlcc=allow_nlcc,
     )
     if format_value == PseudopotentialFormat.GTH:
-        return gth_local_potential_grid(pseudopotentials, basis, positions)
-    return upf_local_potential_grid(pseudopotentials, basis, positions)
+        return _gth_local_potential_grid_cached(pseudopotentials, basis, positions)
+    return _upf_local_potential_grid_cached(pseudopotentials, basis, positions)
 
 
 def _periodic_local_forces(
@@ -227,22 +227,12 @@ def _periodic_local_forces(
     *,
     allow_nlcc: bool = False,
 ) -> mx.array:
-    """Evaluate the format-specific analytic local ionic forces."""
+    """Contract the validated system's local forces after the force preflight."""
 
     format_value = _periodic_pseudopotential_format(
         pseudopotentials,
         allow_nlcc=allow_nlcc,
     )
     if format_value == PseudopotentialFormat.GTH:
-        return periodic_gth_local_forces(
-            density,
-            pseudopotentials,
-            basis,
-            positions,
-        )
-    return periodic_upf_local_forces(
-        density,
-        pseudopotentials,
-        basis,
-        positions,
-    )
+        return _gth_local_forces(density, pseudopotentials, basis, positions, admitted=True)
+    return _upf_local_forces(density, pseudopotentials, basis, positions, admitted=True)

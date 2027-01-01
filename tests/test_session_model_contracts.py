@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.ase as ase_bridge
 import mlx_atomistic.simulation as simulation_module
 from mlx_atomistic._session import carry, model_contracts
 from mlx_atomistic._session.carry import force_terms_identity
@@ -29,6 +30,7 @@ from mlx_atomistic.dft.pseudopotentials import NonlocalProjectorData, RadialGrid
 from mlx_atomistic.dft.spin_gga import _PRODUCTION_SPIN_PBE_CONTRACT_ID
 from mlx_atomistic.dft.xc import LDACorrelationPZ81, LDAExchangeCorrelation
 from mlx_atomistic.forcefields import HarmonicBondPotential
+from mlx_atomistic.mace import MACEConfig, MACEForceTerm, MACEModel
 from mlx_atomistic.mlip import MLIPForceTerm
 from mlx_atomistic.mlip_train import BehlerParrinelloConfig, BehlerParrinelloMLP
 from mlx_atomistic.mlmm import (
@@ -73,6 +75,11 @@ def pet(numbers=WATER, *, seed=0, energy_scale=1.7, **options):
     return PETForceTerm(weights, numbers, **options)
 
 
+def mace(numbers=WATER, *, seed=0, scale=1.0, dtype=mx.float32, **options):
+    config = MACEConfig((1, 8), 3.0, channels=4, layers=1, radial_widths=(4,), scale=scale)
+    return MACEForceTerm(MACEModel(config, seed=seed, dtype=dtype), numbers, **options)
+
+
 def aceff(numbers=WATER, *, seed=13, fixture=make_synthetic_tensornet2_fixture, **options):
     raw, state = fixture(seed=seed)
     config = TensorNet2Config.from_mapping(raw)
@@ -90,14 +97,14 @@ def solute(model=None, *, indices=(3, 0, 1), bonds=((3, 0), (3, 1)), **options):
     )
 
 
-def resp_solute(charges=(0.4, 0.4, 0.5, -0.8, -0.5)):
+def resp_solute(charges=(0.4, 0.4, 0.5, -0.8, -0.5), *, units=None):
     return AceFFRespSoluteForceTerm(
         aceff(fixture=make_synthetic_resp_fixture),
         (3, 0, 1),
         ((3, 0), (3, 1)),
         atom_count=5,
         real_cutoff=9.0,
-        units=MDUnitSystem(),
+        units=units or MDUnitSystem(),
         charges=charges,
         alpha=0.25,
         arm="control",
@@ -108,12 +115,10 @@ def zero_model(positions, numbers):
     return mx.array(0.0), mx.zeros_like(positions)
 
 
-def capped(model, *, bonds=((0, 1), (1, 2)), **options):
+def capped(model, *, bonds=((0, 1), (1, 2)), cls=CovalentMLMMForceTerm, **options):
     """Join atoms 0, 1 and 2 and one link hydrogen to a cluster of four atoms."""
     link = LinkAtomSpec(q1_local=2, q1_global=2, m1_global=3, scale=0.7)
-    return CovalentMLMMForceTerm(
-        model, (0, 1, 2), (link,), atom_count=5, active_bonds=bonds, **options
-    )
+    return cls(model, (0, 1, 2), (link,), atom_count=5, active_bonds=bonds, **options)
 
 
 def mlip(*, active=(0, 1), **config):
@@ -190,6 +195,10 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
     "solute bonds": (solute, lambda: solute(bonds=((3, 0), (0, 1)))),
     "RESP solute charges": (resp_solute, lambda: resp_solute((0.5, 0.3, 0.5, -0.8, -0.5))),
     "RESP environment": (resp_solute, lambda: resp_solute((0.4, 0.4, 0.6, -0.8, -0.6))),
+    "MACE parameters": (mace, lambda: mace(seed=1)),
+    "MACE settings": (mace, lambda: mace(scale=1.1)),
+    "MACE precision": (mace, lambda: mace(dtype=mx.float64)),
+    "MACE boundary": (mace, lambda: mace(pbc=(True, True, False))),
     "capped PET solver": (
         lambda: capped(pet(CLUSTER)),
         lambda: capped(pet(CLUSTER, solver="upstream")),
@@ -396,6 +405,7 @@ def test_identities_of_other_terms_are_unchanged(monkeypatch):
 
 MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
     "PET in nm": (pet, NANOMETER, "positions in angstrom"),
+    "MACE in nm": (mace, NANOMETER, "positions in angstrom"),
     "AceFF in eV": (aceff, MDUnitSystem(), "energies in eV"),
     "AceFF in kcal/mol": (
         lambda: aceff(energy_scale=23.06055),
@@ -438,6 +448,42 @@ MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
         lambda: periodic_dft(unit_system=NANOMETER),
         MDUnitSystem(),
         "positions in nanometer",
+    ),
+    "solute set to nm": (
+        lambda: solute(units=NANOMETER),
+        MDUnitSystem(),
+        "'aceff_solute' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "solute in nm": (
+        solute,
+        NANOMETER,
+        "'aceff_solute' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    "RESP solute set to nm": (
+        lambda: resp_solute(units=NANOMETER),
+        MDUnitSystem(),
+        "'aceff_resp_solute' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "RESP solute in nm": (
+        resp_solute,
+        NANOMETER,
+        "'aceff_resp_solute' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    "capped PET set to nm": (
+        lambda: capped(pet(CLUSTER), units=NANOMETER),
+        MDUnitSystem(),
+        "'covalent_mlmm' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "capped PET in nm": (
+        lambda: capped(pet(CLUSTER), units=MDUnitSystem()),
+        NANOMETER,
+        "'covalent_mlmm' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    # A factor of 1.0 describes the model inside, not the system around the term.
+    "capped PET with its own factor": (
+        lambda: capped(pet(CLUSTER), units=NANOMETER, length_scale=1.0),
+        MDUnitSystem(),
+        "'covalent_mlmm' reads positions in nanometer, but unit_system has angstrom",
     ),
 }
 
@@ -516,6 +562,142 @@ def test_converted_custom_and_unlabeled_units_still_work(build, units):
     live = simulation(term, unit_system=units)
     live.set_force_terms(term)
     assert live._carry.force_terms == (term,)
+
+
+def test_isolated_cluster_rejects_a_periodic_dft_term():
+    for units in (None, NANOMETER):
+        with pytest.raises(ValueError, match="PeriodicDFTForceTerm has.*periodic cell.*isolated"):
+            capped(periodic_dft(unit_system=units), units=units)
+
+
+@pytest.fixture
+def calculator(monkeypatch):
+    """Build ASE calculators, also where ASE is not installed."""
+    monkeypatch.setattr(ase_bridge, "_require_ase", lambda: None)
+    return ase_bridge.MLXCalculator.from_force_terms
+
+
+QUANTUM_CHEMISTRY: dict[str, Callable] = {
+    "HF": lambda **units: QCForceTerm(["H", "H"], "sto-3g", **units),
+    "KS": lambda **units: KSForceTerm(["H", "H"], "sto-3g", **units),
+    "TDA": lambda **units: TDAForceTerm(["H", "H"], "sto-3g", **units),
+    "D3": lambda **units: D3ForceTerm(["H", "H"], **units),
+}
+
+
+@pytest.mark.parametrize("method", QUANTUM_CHEMISTRY)
+def test_ase_calculator_reads_the_units_of_quantum_chemistry_terms(method, calculator):
+    build = QUANTUM_CHEMISTRY[method]
+    default = build()
+    for units, message in (
+        ({"unit": "bohr"}, "positions in bohr"),
+        ({"energy_unit": "hartree"}, "energies in hartree"),
+    ):
+        term = build(**units)
+        # The default units are angstrom and kJ/mol, and every term is checked.
+        for terms in (term, [default, term]):
+            with pytest.raises(ValueError, match=f"{term.name!r} .*{message}"):
+                calculator(terms)
+    assert calculator(default)._config["force_terms"] == (default,)
+
+
+@pytest.mark.parametrize("case", MISMATCHED)
+def test_ase_calculator_rejects_the_same_models_as_a_simulation(case, calculator):
+    build, units, message = MISMATCHED[case]
+    if case in {"PET in nm", "MACE in nm"}:
+        message = "needs angstrom, not nanometer"  # The check of ``length_unit`` comes first.
+    with pytest.raises(ValueError, match=message):
+        calculator(build(), unit_system=units)
+
+
+class ConvertedQC(QCForceTerm):
+    """Stand for a subclass that converts the units itself."""
+
+
+class PlainTerm:
+    name = "custom"
+
+
+class AngstromTerm(PlainTerm):
+    length_unit = "angstrom"
+
+
+@pytest.mark.parametrize(
+    ("build", "units"),
+    [
+        (PlainTerm, NANOMETER),
+        (BohrTerm, None),
+        (AngstromTerm, None),
+        (lambda: ConvertedQC(["H", "H"], "sto-3g", unit="bohr", energy_unit="hartree"), None),
+        (lambda: capped(QCForceTerm(CLUSTER, "sto-3g", charge=1, unit="bohr")), None),
+        (lambda: capped(pet(CLUSTER), units=NANOMETER), NANOMETER),
+        (lambda: aceff(energy_scale=EV_TO_KJ_MOL_CODATA), None),
+        (lambda: periodic_dft(unit_system=NANOMETER), MDUnitSystem(coordinates="nm")),
+    ],
+)
+def test_ase_calculator_accepts_converted_and_custom_terms(build, units, calculator):
+    term = build()
+    assert calculator(term, unit_system=units)._config["force_terms"] == (term,)
+
+
+class ConvertedCapped(CovalentMLMMForceTerm):
+    """Stand for a subclass that converts the outer units itself."""
+
+
+class CustomAdapter:
+    name = "custom"
+
+    def __init__(self, term):
+        self.term = term
+        self.length_scale = term.length_scale
+
+
+@pytest.mark.parametrize(
+    ("build", "units"),
+    [
+        (solute, MDUnitSystem()),
+        (lambda: solute(units=NANOMETER), MDUnitSystem(coordinates="nm")),
+        (resp_solute, MDUnitSystem()),
+        (lambda: resp_solute(units=MDUnitSystem(coordinates="nm")), NANOMETER),
+        (lambda: capped(pet(CLUSTER), units=MDUnitSystem()), MDUnitSystem()),
+        (lambda: capped(pet(CLUSTER), units=MDUnitSystem(coordinates="nm")), NANOMETER),
+        # Without ``units`` the term does not know the outer system.
+        (lambda: capped(pet(CLUSTER)), MDUnitSystem()),
+        (lambda: capped(pet(CLUSTER)), NANOMETER),
+        (lambda: capped(pet(CLUSTER), length_scale=10.0), NANOMETER),
+        (
+            lambda: capped(pet(CLUSTER), units=NANOMETER, length_scale=1.0, energy_scale=2.0),
+            NANOMETER,
+        ),
+        (lambda: capped(pet(CLUSTER), cls=ConvertedCapped, units=NANOMETER), MDUnitSystem()),
+        (lambda: CustomAdapter(solute(units=NANOMETER)), MDUnitSystem()),
+    ],
+)
+def test_adapters_with_matching_or_unknown_outer_units_are_accepted(build, units, calculator):
+    term = build()
+    live = simulation(term, unit_system=units)
+    live.set_force_terms(term)
+    assert live._carry.force_terms == (term,)
+    assert calculator(term, unit_system=units)._config["force_terms"] == (term,)
+
+
+@pytest.mark.parametrize(
+    "build", [solute, resp_solute, lambda: capped(pet(CLUSTER), units=MDUnitSystem())]
+)
+def test_outer_units_stay_out_of_the_identity_and_of_nested_conversion(build):
+    named, earlier = build(), build()
+    earlier._outer_units = None  # Earlier versions did not keep them.
+    assert named._outer_units == MDUnitSystem()
+    assert force_terms_identity([named]) == force_terms_identity([earlier])
+    saved = simulation(earlier, unit_system=MDUnitSystem()).checkpoint()
+    assert Simulation.from_checkpoint(saved, force_terms=named).step == 0
+    # An adapter inside another one keeps the factors of an unknown term.
+    assert model_contracts.model_units(named) is None
+
+
+def test_ase_calculator_checks_the_length_unit_of_custom_terms(calculator):
+    with pytest.raises(ValueError, match="a force term needs angstrom, not nanometer"):
+        calculator(AngstromTerm(), unit_system=NANOMETER)
 
 
 def test_every_listed_model_class_exists():

@@ -111,13 +111,17 @@ def _set_frozen(obj: object, **values: Any) -> None:
 
 
 @contextmanager
-def _bounded_metal_cache() -> Iterator[None]:
-    """Bound the MLX Metal buffer cache during GPU loops and restore it in finally."""
+def _bounded_metal_cache(working_bytes: int = 0) -> Iterator[None]:
+    """Bound the MLX Metal buffer cache during GPU loops and restore it in finally.
+
+    A cache smaller than ``working_bytes``, the memory of one step, would free and allocate the
+    same buffers in every step.
+    """
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         yield
         return
     limit = _bounded_metal_limit_bytes(
-        cap_bytes=1_000_000_000, fraction=0.10, floor_bytes=128_000_000
+        cap_bytes=max(1_000_000_000, working_bytes), fraction=0.10, floor_bytes=128_000_000
     )
     with _stricter_limit(mx.set_cache_limit, limit):
         yield
@@ -347,12 +351,15 @@ def fit_atomic_reference_energies(dataset: MLIPDataset) -> dict[int, float]:
     """
     species, z_mat = dataset.species, dataset.atomic_numbers_matrix()
     stoich = np.stack([np.sum(z_mat == z, axis=1, dtype=np.float64) for z in species], axis=1)
-    energies = np.asarray(dataset.energies, dtype=np.float64)
+    values = _solve_reference_energies(stoich, np.asarray(dataset.energies, dtype=np.float64))
+    return {int(z): float(value) for z, value in zip(species, values, strict=True)}
+
+
+def _solve_reference_energies(stoich: np.ndarray, energies: np.ndarray) -> np.ndarray:
+    """Return one energy for each column of the frame-by-species atom counts."""
     if int(np.linalg.matrix_rank(stoich)) <= 1:
-        per_atom = float(np.mean(energies / np.sum(stoich, axis=1)))
-        return {int(z): per_atom for z in species}
-    coeffs, *_ = np.linalg.lstsq(stoich, energies, rcond=None)
-    return {int(z): float(c) for z, c in zip(species, coeffs, strict=True)}
+        return np.full(stoich.shape[1], np.mean(energies / np.sum(stoich, axis=1)))
+    return np.linalg.lstsq(stoich, energies, rcond=None)[0]
 
 
 @dataclass(frozen=True)

@@ -112,6 +112,11 @@ _INPUTS: dict[str, _Reader] = {
         "energy_scale": model._energy_scale,
         "parameters": model._arrays,
     },
+    "mlx_atomistic.mace.MACEForceTerm": lambda term: {
+        "periodic_axes": term._graphs._options["pbc"],
+    },
+    # The settings and parameters are public fields.
+    "mlx_atomistic.mace.MACEModel": _public_fields,
     "mlx_atomistic.tensornet2.AceFFForceTerm": lambda term: {"atomic_numbers": term._z_mx},
     "mlx_atomistic.mlip.MLIPForceTerm": lambda term: {
         "atom_count": term._n_atoms,
@@ -184,6 +189,28 @@ def _is_builtin_functional(functional: object) -> bool:
     )
 
 
+def _is_periodic_dft(term: object) -> bool:
+    return any(
+        _class_name(cls) == "mlx_atomistic.bomd.PeriodicDFTForceTerm"
+        for cls in type(term).__mro__
+    )
+
+
+def is_periodic_model(term: object) -> bool:
+    """Return whether a built-in model is set up for periodic images.
+
+    Args:
+        term: Any force term.
+
+    Returns:
+        ``True`` for periodic DFT and for PET or MACE with an explicit periodic axis. Other
+        terms give ``False``, also if they become periodic when they get a cell.
+    """
+
+    pbc = getattr(getattr(term, "_graphs", None), "_options", {}).get("pbc")
+    return _is_periodic_dft(term) or (pbc is not None and bool(np.any(pbc)))
+
+
 def require_verifiable_models(terms: Sequence[object]) -> None:
     """Reject a DFT term whose functional a checkpoint cannot identify.
 
@@ -195,10 +222,7 @@ def require_verifiable_models(terms: Sequence[object]) -> None:
     """
 
     for term in terms:
-        if not any(
-            _class_name(cls) == "mlx_atomistic.bomd.PeriodicDFTForceTerm"
-            for cls in type(term).__mro__
-        ):
+        if not _is_periodic_dft(term):
             continue
         functional = term._xc_functional
         if functional is not None and not _is_builtin_functional(functional):
@@ -212,9 +236,14 @@ def _own_units(term: Any) -> tuple[str, str]:
     return term.unit, term.energy_unit
 
 
-def _periodic_dft_units(term: Any) -> tuple[str, str]:
-    angstrom = term._unit_system.coordinate_scale_to_angstrom == 1.0
+def _physical_units(units: MDUnitSystem) -> tuple[str, str]:
+    angstrom = units.coordinate_scale_to_angstrom == 1.0
     return "angstrom" if angstrom else "nanometer", "kJ/mol"
+
+
+def _outer_units(term: Any) -> tuple[str, str] | None:
+    # The scale factors of an adapter describe the model inside, so they do not count here.
+    return None if term._outer_units is None else _physical_units(term._outer_units)
 
 
 def _aceff_units(term: Any) -> tuple[str, str]:
@@ -231,11 +260,15 @@ def _aceff_units(term: Any) -> tuple[str, str]:
     return "angstrom", f"eV with energy_scale={scale:g}"
 
 
-# The units of the positions a term reads and of the energies it returns.
-_UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
+# The units of the positions a term reads and of the energies it returns, if it knows them.
+_UNITS: dict[str, Callable[[Any], tuple[str, str] | None]] = {
     "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
+    "mlx_atomistic.mace.MACEForceTerm": lambda term: ("angstrom", "kJ/mol"),
     "mlx_atomistic.tensornet2.AceFFForceTerm": _aceff_units,
-    "mlx_atomistic.bomd.PeriodicDFTForceTerm": _periodic_dft_units,
+    "mlx_atomistic.mlmm.AceFFSoluteForceTerm": _outer_units,
+    "mlx_atomistic.mlmm.AceFFRespSoluteForceTerm": _outer_units,
+    "mlx_atomistic.mlmm.CovalentMLMMForceTerm": _outer_units,
+    "mlx_atomistic.bomd.PeriodicDFTForceTerm": lambda term: _physical_units(term._unit_system),
     "mlx_atomistic.qc.grad.QCForceTerm": _own_units,
     "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _own_units,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _own_units,
@@ -245,18 +278,39 @@ _UNITS: dict[str, Callable[[Any], tuple[str, str]]] = {
 }
 
 
+def model_units(term: object) -> tuple[str, str] | None:
+    """Return the units of a built-in model.
+
+    Args:
+        term: Any force term. A subclass counts as its built-in base class.
+
+    Returns:
+        Unit of the positions the term reads and unit of the energies it returns, or
+        ``None`` for every other class. An ML/MM adapter is not a model and gives ``None``.
+    """
+
+    for cls in type(term).__mro__:
+        declared = _UNITS.get(_class_name(cls))
+        if declared is not None and declared is not _outer_units:
+            return declared(term)
+    return None
+
+
 def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | None) -> None:
     """Reject a built-in model that is set up for other units than the simulation.
 
-    Only models passed directly are checked. Adapters, subclasses and terms of the caller
-    can convert units, so they pass. So does a unit system without physical labels.
+    Only models passed directly are checked. The built-in ML/MM adapters
+    `AceFFSoluteForceTerm`, `AceFFRespSoluteForceTerm` and `CovalentMLMMForceTerm` are
+    checked by the outer units they were built with, and pass if none were named.
+    Subclasses, other adapters and terms of the caller can convert units, so they pass.
+    So does a unit system without physical labels.
 
     Args:
         terms: Force terms of the simulation.
         unit_system: Units of the simulation, or ``None`` if it has none.
 
     Raises:
-        ValueError: If a model reads or returns another physical unit.
+        ValueError: If a model or ML/MM adapter reads or returns another physical unit.
     """
 
     if unit_system is None:
@@ -266,9 +320,10 @@ def require_model_units(terms: Sequence[object], unit_system: MDUnitSystem | Non
     remedy = "Set the term to these units or pass an adapter that converts them"
     for term in terms:
         declared = _UNITS.get(_class_name(type(term)))
-        if declared is None:
+        units = None if declared is None else declared(term)
+        if units is None:
             continue
-        length, energy = declared(term)
+        length, energy = units
         if coordinates in lengths and coordinates != length:
             raise ValueError(
                 f"force term {term.name!r} reads positions in {length}, "

@@ -107,15 +107,19 @@ def _canonicalize_basis_name(name: object) -> str:
     return canonical
 
 
-@lru_cache(maxsize=1)
-def _load_bundle() -> dict[str, object]:
-    resource = files("mlx_atomistic.qc").joinpath("data", "basis_bundle.json.gz")
+def _read_basis_data(filename: str, schema: str) -> dict[str, object]:
+    resource = files("mlx_atomistic.qc").joinpath("data", filename)
     with resource.open("rb") as raw_fh, gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
         payload = json.loads(gz_fh.read().decode("utf-8"))
-    if not isinstance(payload, dict) or payload.get("schema") != "mlx_atomistic.qc.basis_bundle.v1":
+    if not isinstance(payload, dict) or payload.get("schema") != schema:
         msg = "corrupted bundled basis set payload"
         raise RuntimeError(msg)
     return payload
+
+
+@lru_cache(maxsize=1)
+def _load_bundle() -> dict[str, object]:
+    return _read_basis_data("basis_bundle.json.gz", "mlx_atomistic.qc.basis_bundle.v1")
 
 
 @dataclass(frozen=True)

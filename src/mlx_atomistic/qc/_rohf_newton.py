@@ -1,6 +1,7 @@
 """Second-order RI-ROHF minimization and curvature screening over orbital rotations.
 
-Everything here runs in float64 on the CPU.
+`_uhf_newton` applies the same search and minimizer to UHF. Everything here runs in float64 on
+the CPU.
 """
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 import numpy as np
 import scipy.linalg
@@ -60,6 +61,17 @@ class ROHFPoint:
     energy_error: float = 0.0
 
 
+class _Point(Protocol):
+    """What the minimizer reads from a set of orbitals."""
+
+    @property
+    def gradient(self) -> np.ndarray: ...
+    @property
+    def max_err(self) -> float: ...
+    @property
+    def e_tot(self) -> float: ...
+
+
 @dataclass(frozen=True)
 class CurvatureScreen:
     """Outcome of `screen_curvature`.
@@ -101,30 +113,47 @@ def rotation_matrix(x: np.ndarray, pairs: tuple[np.ndarray, np.ndarray], n_mo: i
     return generator - generator.T
 
 
+def second_order_bytes(n_ao: int, n_dim: int, *, searches: bool, moves: bool) -> int:
+    """Return the storage of a curvature search and of a minimization, without exchange panels.
+
+    `_exchange_response` needs no larger panels than a Fock build, so a forecast that covers the
+    Fock build covers them. The rest is ``n_dim``-vectors, matrices of one Hessian product, and
+    the points and matrix exponentials of a minimization.
+    """
+
+    vectors = 12 + (2 * min(n_dim, _MAX_SCREEN_PRODUCTS) if searches else 0)
+    matrices = 12 + (20 if moves else 0)
+    return 8 * (vectors * n_dim + matrices * n_ao**2)
+
+
 def _exchange_response(
     b_tensor: np.ndarray, c_occ: np.ndarray, dc_occ: np.ndarray, n_closed: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return alpha and beta exchange for ``dD = dc_occ @ c_occ.T + c_occ @ dc_occ.T``."""
+    """Return alpha and beta exchange for ``dD = dc_occ @ c_occ.T + c_occ @ dc_occ.T``.
+
+    Besides a few AO matrices this holds two panels, at most `_HOST_BUFFER_CAP_BYTES` together
+    unless a single auxiliary function needs more.
+    """
 
     n_aux, n_ao, _ = b_tensor.shape
     n_occ = c_occ.shape[1]
     p_blk = max(1, min(n_aux, _HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_occ)))
     k_closed = np.zeros((n_ao, n_ao), dtype=np.float64)
     k_open = np.zeros((n_ao, n_ao), dtype=np.float64)
+    # Every block writes into the same two panels, so none outlives its block.
+    storage = np.empty((2, n_occ * p_blk * n_ao), dtype=np.float64)
     for p0 in range(0, n_aux, p_blk):
         block = b_tensor[p0 : p0 + p_blk]
         bp = block.shape[0]
         flat = block.reshape(bp * n_ao, n_ao)
-        # Order (n_ao, n_occ, n_aux), so the closed and open orbitals are contiguous.
-        half, d_half = (
-            np.ascontiguousarray((flat @ c).reshape(bp, n_ao, n_occ).transpose(1, 2, 0)).reshape(
-                n_ao, n_occ * bp
-            )
-            for c in (c_occ, dc_occ)
-        )
+        for panel, c in zip(storage, (c_occ, dc_occ), strict=True):
+            out = panel[: n_occ * bp * n_ao].reshape(n_occ, bp * n_ao)
+            np.matmul(c.T, flat.T, out=out)
+        # Order (n_occ, n_aux, n_ao), so the closed and open orbitals are contiguous.
+        half, d_half = storage[:, : n_occ * bp * n_ao].reshape(2, n_occ * bp, n_ao)
         split = n_closed * bp
-        k_closed += d_half[:, :split] @ half[:, :split].T
-        k_open += d_half[:, split:] @ half[:, split:].T
+        k_closed += d_half[:split].T @ half[:split]
+        k_open += d_half[split:].T @ half[split:]
     k_beta = k_closed + k_closed.T
     return k_beta + k_open + k_open.T, k_beta
 
@@ -216,26 +245,47 @@ def screen_curvature(
             is a tenth of its curvature. Use this to follow the mode.
     """
 
-    product, diagonal = _quadratic_model(point, b_tensor, n_closed, n_alpha)
+    return search_negative_curvature(
+        *_quadratic_model(point, b_tensor, n_closed, n_alpha), refine_mode=refine_mode
+    )
+
+
+def search_negative_curvature(
+    product: Callable[[np.ndarray], np.ndarray],
+    diagonal: np.ndarray,
+    *,
+    refine_mode: bool,
+    relative_residual: float = 0.0,
+) -> CurvatureScreen:
+    """Run the search of `screen_curvature` on a Hessian given by its product and diagonal.
+
+    ``relative_residual`` also ends the search without an instability once the residual is this
+    fraction of a positive curvature.
+    """
+
     n_dim = diagonal.size
     if n_dim == 0:
         return CurvatureScreen("no_instability_found", math.inf, None, 0)
-    basis = np.zeros((0, n_dim), dtype=np.float64)
-    images = np.zeros((0, n_dim), dtype=np.float64)
+    limit = min(n_dim, _MAX_SCREEN_PRODUCTS)
+    vectors_and_images = np.empty((2, limit, n_dim), dtype=np.float64)
+    n_products = 0
+    basis = images = vectors_and_images[0, :0]
     # A random start has a part along every mode. A start built from the orbitals could share
     # their symmetry and miss the modes that break it.
     trial = np.random.default_rng(0).standard_normal(n_dim)
     trial /= np.maximum(diagonal, _SCREEN_DIAGONAL_FLOOR_HA)
     curvature, mode = math.inf, trial
-    for _ in range(min(n_dim, _MAX_SCREEN_PRODUCTS)):
+    while n_products < limit:
         for _ in range(2):
             trial = trial - (basis @ trial) @ basis
         norm = float(np.linalg.norm(trial))
         if norm < 1e-10:
             break
         trial = trial / norm
-        basis = np.vstack((basis, trial))
-        images = np.vstack((images, product(trial)))
+        vectors_and_images[0, n_products] = trial
+        vectors_and_images[1, n_products] = product(trial)
+        n_products += 1
+        basis, images = vectors_and_images[:, :n_products]
         projected = basis @ images.T
         values, vectors = scipy.linalg.eigh(0.5 * (projected + projected.T))
         curvature = float(values[0])
@@ -245,12 +295,13 @@ def screen_curvature(
         if curvature < -_CURVATURE_TOL_HA:
             if not refine_mode or size < 0.1 * abs(curvature):
                 break
-        elif size <= min(_SCREEN_RESIDUAL_HA, curvature + _CURVATURE_TOL_HA):
+        elif size <= max(
+            min(_SCREEN_RESIDUAL_HA, curvature + _CURVATURE_TOL_HA), relative_residual * curvature
+        ):
             break
         scale = diagonal - curvature
         small = np.abs(scale) < _SCREEN_DIAGONAL_FLOOR_HA
         trial = residual / np.where(small, _SCREEN_DIAGONAL_FLOOR_HA, scale)
-    n_products = basis.shape[0]
     if curvature < -_CURVATURE_TOL_HA:
         return CurvatureScreen("unstable", curvature, mode / np.linalg.norm(mode), n_products)
     status = "marginal" if curvature <= _CURVATURE_TOL_HA else "no_instability_found"
@@ -329,19 +380,46 @@ def minimize_rohf_energy(
         stationary if its ``max_err`` is within ``grad_tol``.
     """
 
+    n_mo = start.mo_coeff.shape[1]
+    pairs = rotation_pairs(n_mo, n_closed, n_alpha)
+    return minimize_over_rotations(
+        start,
+        gradient_of=lambda point: point.gradient[pairs],
+        model_at=lambda point: _quadratic_model(point, b_tensor, n_closed, n_alpha),
+        rotate=lambda point, step: evaluate(
+            point.u_orth @ scipy.linalg.expm(rotation_matrix(step, pairs, n_mo))
+        ),
+        grad_tol=grad_tol,
+        max_evaluations=max_evaluations,
+    )
+
+
+def minimize_over_rotations[PointT: _Point](
+    start: PointT,
+    *,
+    gradient_of: Callable[[PointT], np.ndarray],
+    model_at: Callable[[PointT], tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]],
+    rotate: Callable[[PointT, np.ndarray], PointT],
+    grad_tol: float,
+    max_evaluations: int,
+) -> tuple[PointT, int]:
+    """Run the minimization of `minimize_rohf_energy` for any set of orbital rotations.
+
+    ``gradient_of`` and ``model_at`` give the gradient vector and the Hessian product with its
+    diagonal at a point. ``rotate`` builds the point that a rotation vector leads to.
+    """
+
     point = start
     n_evaluations = 0
-    n_mo = point.mo_coeff.shape[1]
-    pairs = rotation_pairs(n_mo, n_closed, n_alpha)
     radius = _INITIAL_RADIUS
     model: tuple[Callable[[np.ndarray], np.ndarray], np.ndarray] | None = None
     while point.max_err > grad_tol and n_evaluations < max_evaluations:
-        gradient = point.gradient[pairs]
+        gradient = gradient_of(point)
         if model is None:
-            product, diagonal = _quadratic_model(point, b_tensor, n_closed, n_alpha)
+            product, diagonal = model_at(point)
             model = (product, np.maximum(np.abs(diagonal), _PRECONDITIONER_FLOOR_HA))
         step, predicted = _trust_region_step(model[0], gradient, model[1], radius)
-        trial = evaluate(point.u_orth @ scipy.linalg.expm(rotation_matrix(step, pairs, n_mo)))
+        trial = rotate(point, step)
         n_evaluations += 1
         # A rejected step can be much shorter than the radius. Shrinking the radius alone would
         # then repeat the same step.

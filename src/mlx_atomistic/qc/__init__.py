@@ -368,7 +368,7 @@ if TYPE_CHECKING:
         evaluate_triplet_nir_response,
         run_ri_rocis,
     )
-    from mlx_atomistic.qc.scf_guess import SCFGuess, project_scf_guess
+    from mlx_atomistic.qc.scf_guess import SCFGuess, minao_scf_guess, project_scf_guess
     from mlx_atomistic.qc.scf_summary import SCFSummary, summarize_scf
     from mlx_atomistic.qc.soc import (
         FINE_STRUCTURE_ALPHA,
@@ -924,6 +924,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.transition_character",
         "measure_transition_character",
     ),
+    "minao_scf_guess": ("mlx_atomistic.qc.scf_guess", "minao_scf_guess"),
     "nuclear_mm_repulsion_energy": (
         "mlx_atomistic.qc.embedding",
         "nuclear_mm_repulsion_energy",
@@ -1331,6 +1332,7 @@ __all__ = [
     "match_local_tda_state",
     "measure_chromophore_modes",
     "measure_transition_character",
+    "minao_scf_guess",
     "nuclear_mm_repulsion_energy",
     "nuclear_mm_repulsion_gradients",
     "prepare_cluster_qmmm_classical_terms",

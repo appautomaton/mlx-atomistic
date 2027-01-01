@@ -1,9 +1,10 @@
-"""Project occupied molecular orbitals to a new geometry for an independent SCF solve."""
+"""Starting guesses for independent molecular SCF solves, from a nearby state or from atoms."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import scipy.linalg
@@ -16,7 +17,7 @@ from mlx_atomistic.qc._validation import (
     validate_integrals_identity,
     validate_scf_identity,
 )
-from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.basis import BasisSet, BasisShell, _read_basis_data
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _validate_basis_matches_system,
@@ -26,10 +27,14 @@ from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.rohf import ROHFResult
-from mlx_atomistic.qc.state_tracking import _cross_overlap_bytes, compute_cross_ao_overlap
+from mlx_atomistic.qc.state_tracking import (
+    _cross_ao_overlap,
+    _cross_overlap_bytes,
+    compute_cross_ao_overlap,
+)
 from mlx_atomistic.qc.uhf import UHFResult, _require_nonneg_float
 
-__all__ = ["SCFGuess", "project_scf_guess"]
+__all__ = ["SCFGuess", "minao_scf_guess", "project_scf_guess"]
 
 type _Result = RHFResult | RKSResult | UHFResult | UKSResult | ROHFResult
 type _Density = np.ndarray | tuple[np.ndarray, np.ndarray]
@@ -42,16 +47,21 @@ class SCFGuess:
 
     Attributes:
         occupied_coefficients: One restricted frame or two spin frames.
-            Empty for ROHF, which uses the full spatial orbital frame.
+            Empty for ROHF, which uses the full spatial orbital frame. With
+            ``is_atomic`` it is one factor ``C`` whose product ``C @ C.T`` is the
+            density of either spin. Its columns are not orthonormal.
         initial_mo_coefficients: Full closed, open and virtual spatial orbital
             frame for ROHF, otherwise None.
         min_projected_weight: Smallest fraction of squared norm retained among
-            all normalized combinations of occupied orbitals in either spin.
+            all normalized combinations of occupied orbitals in either spin. With
+            ``is_atomic`` it is the smallest fraction among the atomic functions.
         geometry_basis_fingerprint: Target geometry and orbital basis identity.
         charge: Net molecular charge in units of the elementary charge.
         spin: Alpha minus beta electron count to use in the target solve.
         n_electrons: Number of electrons in the target molecule.
         lindep_ao: Overlap eigenvalue cutoff used for this projection.
+        is_atomic: Whether the guess is a sum of neutral atomic densities from
+            `minao_scf_guess` instead of the orbitals of a converged state.
     """
 
     occupied_coefficients: tuple[np.ndarray, ...]
@@ -62,6 +72,7 @@ class SCFGuess:
     spin: int
     n_electrons: int
     lindep_ao: float
+    is_atomic: bool = False
 
     @property
     def initial_density(self) -> _Density | None:
@@ -84,6 +95,16 @@ class SCFGuess:
             matrices.append(p)
         return tuple(matrices)
 
+    def _start(self, channels: int) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+        """Return the densities and exchange factors for a solver with one or two channels."""
+        densities, factors = self._densities(), self.occupied_coefficients
+        if channels == len(factors):
+            return densities, factors
+        # Neutral atoms hold the same density in both spins.
+        half = 0.5 * densities[0]
+        half.setflags(write=False)
+        return (half, half), (factors[0], factors[0])
+
     def occupied_overlap(self, result: _Result) -> float:
         """Measure how much of the guess survived a fresh SCF calculation.
 
@@ -97,8 +118,11 @@ class SCFGuess:
             A high value alone cannot establish stability.
 
         Raises:
-            ValueError: For incompatible targets or inconsistent orbitals.
+            ValueError: For incompatible targets or inconsistent orbitals, or for
+                a sum of atomic densities, which has no occupied orbitals.
         """
+        if self.is_atomic:
+            raise ValueError("a sum of atomic densities has no occupied orbitals to compare")
         if not isinstance(result, (RHFResult, RKSResult, ROHFResult, UHFResult, UKSResult)):
             raise ValueError("expected a molecular SCF result")
         if (
@@ -299,6 +323,50 @@ def _project_channel(
     return c, weight
 
 
+def _check_target_integrals(
+    integrals: RIIntegrals | None,
+    system: MolecularSystem,
+    basis: BasisSet,
+    target_id: str,
+    name: str,
+) -> None:
+    if integrals is None:
+        return
+    if (
+        not isinstance(integrals, RIIntegrals)
+        or integrals.geometry_basis_fingerprint != target_id
+        or integrals.n_electrons != system.n_electrons
+        or integrals.n_ao != basis.n_ao
+    ):
+        raise ValueError(f"{name} must match the target geometry, basis and charge")
+    validate_integrals_identity(integrals, system=system, basis=basis, check_embedding=False)
+
+
+def _orthonormal_frame(
+    basis: BasisSet, integrals: RIIntegrals | None, lindep: float
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return the overlap, the retained orthonormal frame and the root of its condition number."""
+    if integrals is None:
+        overlap = compute_overlap(basis)
+    else:
+        raw_overlap = integrals.overlap
+        overlap = (
+            raw_overlap
+            if np.array_equal(raw_overlap, raw_overlap.T)
+            else np.ascontiguousarray(0.5 * raw_overlap + 0.5 * raw_overlap.T)
+        )
+    values, vectors = scipy.linalg.eigh(overlap, check_finite=False)
+    if not np.all(np.isfinite(values)) or float(values[0]) < -1e-10 or float(values[-1]) <= 0.0:
+        raise ValueError(
+            "target overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(values[0]):.3e}, {float(values[-1]):.3e}]"
+        )
+    keep = _scf_overlap_mask(values, lindep)
+    kept_values = values[keep]
+    cond_sqrt = math.sqrt(float(kept_values[-1]) / float(kept_values[0])) if keep.any() else 1.0
+    return overlap, vectors[:, keep] / np.sqrt(kept_values), cond_sqrt
+
+
 def project_scf_guess(
     result: _Result,
     *,
@@ -347,17 +415,9 @@ def project_scf_guess(
     _check_inputs(result, source_system, source_basis, target_system, target_basis)
     n = target_basis.n_ao
     target_id = compute_geometry_basis_fingerprint(target_system, target_basis)
-    if target_integrals is not None:
-        if (
-            not isinstance(target_integrals, RIIntegrals)
-            or target_integrals.geometry_basis_fingerprint != target_id
-            or target_integrals.n_electrons != target_system.n_electrons
-            or target_integrals.n_ao != n
-        ):
-            raise ValueError("target_integrals must match the target geometry, basis and charge")
-        validate_integrals_identity(
-            target_integrals, system=target_system, basis=target_basis, check_embedding=False
-        )
+    _check_target_integrals(
+        target_integrals, target_system, target_basis, target_id, "target_integrals"
+    )
     # Include primitive-pair overlap scratch upfront and run cross overlap
     # before target overlap, eigh and projection so its internal admission
     # reuses this grant without charging on top of live matrices.
@@ -367,28 +427,9 @@ def project_scf_guess(
     channels = _source_channels(result, n)
 
     cross = compute_cross_ao_overlap(target_basis, source_basis)
-    if target_integrals is None:
-        overlap = compute_overlap(target_basis)
-    else:
-        raw_overlap = target_integrals.overlap
-        overlap = (
-            raw_overlap
-            if np.array_equal(raw_overlap, raw_overlap.T)
-            else np.ascontiguousarray(0.5 * raw_overlap + 0.5 * raw_overlap.T)
-        )
-    values, vectors = scipy.linalg.eigh(overlap, check_finite=False)
-    if not np.all(np.isfinite(values)) or float(values[0]) < -1e-10 or float(values[-1]) <= 0.0:
-        raise ValueError(
-            "target overlap must be positive semidefinite with positive maximum eigenvalue, "
-            f"got eigenvalue range [{float(values[0]):.3e}, {float(values[-1]):.3e}]"
-        )
-    keep = _scf_overlap_mask(values, lindep)
-    if np.count_nonzero(keep) < channels[0].shape[1]:
+    overlap, x, overlap_cond_sqrt = _orthonormal_frame(target_basis, target_integrals, lindep)
+    if x.shape[1] < channels[0].shape[1]:
         raise ValueError("target overlap rank is too small for the occupied space")
-    kept_values = values[keep]
-    overlap_cond_sqrt = math.sqrt(float(kept_values[-1]) / float(kept_values[0]))
-    x = vectors[:, keep] / np.sqrt(kept_values)
-    del vectors
     weight = 1.0
     frames: list[np.ndarray] = []
     orbitals = None
@@ -418,4 +459,122 @@ def project_scf_guess(
         spin=target_system.spin,
         n_electrons=target_system.n_electrons,
         lindep_ao=lindep,
+    )
+
+
+@lru_cache(maxsize=1)
+def _neutral_atoms() -> dict[str, list]:
+    """Read the occupied ANO-RCC shells and their electrons for each atomic number."""
+    data = _read_basis_data("ano_rcc_occupied.json.gz", "mlx_atomistic.qc.ano_rcc_occupied.v1")
+    elements = data["elements"]
+    assert isinstance(elements, dict)
+    return elements
+
+
+def _place_neutral_atoms(system: MolecularSystem) -> tuple[BasisSet, np.ndarray]:
+    """Center the occupied atomic functions and return the electrons that each one holds."""
+    atoms = _neutral_atoms()
+    shells: list[BasisShell] = []
+    electrons: list[float] = []
+    for index, z in enumerate(system.atomic_numbers):
+        if str(z) not in atoms:
+            raise ValueError(f"the MINAO guess covers all-electron atoms with Z = 1..36, got Z={z}")
+        for ang, count, rows in atoms[str(z)]:
+            table = np.asarray(rows, dtype=np.float64)
+            shells.append(
+                BasisShell.from_raw(
+                    atom_index=index,
+                    center_bohr=system.positions_bohr[index],
+                    angular_momentum=ang,
+                    exponents=table[:, 0],
+                    raw_coefficients=table[:, 1:],
+                    # A d shell holds five functions, whatever the target basis uses.
+                    spherical=True,
+                )
+            )
+            # Fill the inner shells and spread the remaining electrons over the last one.
+            width = 2 * ang + 1
+            for _ in range(table.shape[1] - 1):
+                held = min(count, 2 * width)
+                electrons.extend([held / width] * width)
+                count -= held
+    basis = BasisSet(
+        name="ano-rcc-occupied",
+        role="orbital",
+        spherical=True,
+        shells=tuple(shells),
+        n_ao=len(electrons),
+        max_l=max(shell.angular_momentum for shell in shells),
+    )
+    return basis, np.array(electrons)
+
+
+def minao_scf_guess(
+    system: MolecularSystem,
+    basis: BasisSet,
+    *,
+    integrals: RIIntegrals | None = None,
+    lindep_ao: float = 1e-10,
+) -> SCFGuess:
+    """Superpose neutral atomic densities as a starting guess, on the CPU in float64.
+
+    Each atom contributes its occupied ANO-RCC functions with spherically
+    averaged occupations. The sum is projected into the orbital basis. This is
+    the guess that other programs call MINAO. Pass the result as
+    `initial_guess` to `run_rhf`, `run_rks`, `run_uhf` or `run_uks`. Both spins
+    of an open shell start from half of the same density.
+
+    The density belongs to neutral atoms, so for an ion its electron count
+    differs from that of the molecule until the first diagonalization. It is a
+    general starting point and not a chosen state. A UKS calculation keeps its
+    automatic charge-transfer check and recovery.
+
+    Args:
+        system: Molecule with atomic numbers from 1 to 36 and all its electrons.
+        basis: Orbital basis centered on the molecule.
+        integrals: Optional prebuilt integrals for the molecule. Reuse their
+            overlap matrix after checking geometry, basis and charge.
+        lindep_ao: Solver cutoff for overlap eigenvalues.
+
+    Returns:
+        A starting guess for the given molecule. `min_projected_weight` tells how
+        well the orbital basis represents the atomic functions.
+
+    Raises:
+        ValueError: If the inputs do not match, an element is not covered, or the
+            basis has fewer functions than the atoms occupy.
+        MemoryError: If admission refuses the overlap or projection workspace.
+    """
+    lindep = _require_nonneg_float(lindep_ao, "lindep_ao")
+    _validate_basis_matches_system(system, basis, "basis")
+    if basis.role != "orbital":
+        raise ValueError(f"basis must be an orbital basis, got role {basis.role!r}")
+    target_id = compute_geometry_basis_fingerprint(system, basis)
+    _check_target_integrals(integrals, system, basis, target_id, "integrals")
+    atoms, electrons = _place_neutral_atoms(system)
+    n, m = basis.n_ao, atoms.n_ao
+    if m > n:
+        raise ValueError(f"basis has {n} functions, but the neutral atoms occupy {m}")
+    # The cross overlap comes first, so its primitive scratch is gone before the
+    # dense matrices exist.
+    dense_bytes = 8 * ((5 + int(integrals is None)) * n**2 + 4 * n * m)
+    _admission.admit(additional_bytes=max(_cross_overlap_bytes(basis, atoms), dense_bytes))
+    cross = _cross_ao_overlap(basis, atoms)
+    _, x, _ = _orthonormal_frame(basis, integrals, lindep)
+    projected = x.T @ cross
+    del cross
+    weight = min(1.0, float(np.min(np.sum(projected**2, axis=0))))
+    projected *= np.sqrt(0.5 * electrons)
+    factor = np.ascontiguousarray(x @ projected)
+    factor.setflags(write=False)
+    return SCFGuess(
+        occupied_coefficients=(factor,),
+        initial_mo_coefficients=None,
+        min_projected_weight=weight,
+        geometry_basis_fingerprint=target_id,
+        charge=system.charge,
+        spin=system.spin,
+        n_electrons=system.n_electrons,
+        lindep_ao=lindep,
+        is_atomic=True,
     )

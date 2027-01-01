@@ -12,6 +12,9 @@ module builds that graph in two stages:
 Edge ``(i, j, S)`` has the vector ``x_j - x_i + S h``. Here ``h`` is the row-vector cell,
 ``S`` holds integer image shifts, and ``x`` are positions wrapped into the cell. The
 reverse edge ``(j, i, -S)`` is always present. Lengths use the unit of the caller.
+
+A model whose edge features depend on the distance alone can work on half of the edges.
+`pair_table` lists each edge and its reverse once, and `PairList` holds such lists on the device.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -607,6 +611,187 @@ def edge_derivatives(
     forces[graph._active_indices_mx] = mx.sum(gradient - incoming, axis=1)
     strain = mx.sum(vectors[..., None] * gradient[..., None, :], axis=(0, 1))
     return forces, strain
+
+
+class PairTable(NamedTuple):
+    """Unpadded host arrays of the pairs in one structure. See `PairList` for the meaning.
+
+    ``source`` is the flat candidate slot that holds the vector of each pair.
+    """
+
+    first: np.ndarray
+    second: np.ndarray
+    neighbors: np.ndarray
+    slots: np.ndarray
+    signs: np.ndarray
+    degree: np.ndarray
+    source: np.ndarray
+
+
+@dataclass(frozen=True)
+class PairList:
+    """Pairs of neighboring atoms, each stored once, for one structure or several.
+
+    ``P`` is the number of pairs, ``A`` the number of atoms and ``S`` the width of the neighbor
+    table. The vector of a pair points from ``first`` to ``second``. The neighbor table lists
+    each pair twice, once for each atom, with the used slots in front.
+
+    Attributes:
+        first: First atom of each pair, shape ``(P,)``. Padding holds -1.
+        second: Second atom of each pair, shape ``(P,)``. Padding holds -1.
+        neighbors: Neighbor in each slot, shape ``(A, S)``.
+        slots: Pair in each slot, shape ``(A, S)``.
+        signs: 1 if the pair vector points to the neighbor, -1 if it points to the atom itself,
+            and 0 in unused slots, shape ``(A, S)``. The type is that of the model.
+        degree: Number of used slots of each atom, shape ``(A,)``.
+    """
+
+    first: mx.array
+    second: mx.array
+    neighbors: mx.array
+    slots: mx.array
+    signs: mx.array
+    degree: mx.array
+
+    @property
+    def width(self) -> int:
+        """Width of the neighbor table."""
+
+        return self.slots.shape[1]
+
+    def arrays(self) -> tuple[mx.array, ...]:
+        """Return all arrays in the order of the attributes, for a compiled function."""
+
+        return self.first, self.second, self.neighbors, self.slots, self.signs, self.degree
+
+    def directed_slots(self) -> mx.array:
+        """Return the slots for arrays with one row for each direction of each pair.
+
+        Row ``p`` belongs to the first atom of pair ``p`` as the owner of the slot, and row
+        ``P + p`` to the second atom.
+
+        Returns:
+            Rows with the shape ``(A, S)`` of the neighbor table.
+        """
+
+        return self.slots + self.first.shape[0] * (self.signs < 0).astype(self.slots.dtype)
+
+    def forces(self, gradient: mx.array) -> mx.array:
+        """Convert the energy gradient on pair vectors to forces.
+
+        Args:
+            gradient: Derivative of the energy for each pair vector, shape ``(P, 3)``.
+
+        Returns:
+            Forces on all atoms, shape ``(A, 3)``.
+        """
+
+        return mx.sum(gradient[self.slots] * self.signs[..., None], axis=1)
+
+
+def pad_count(count: int, *, minimum: int = 1) -> int:
+    """Round a count up so that small changes keep the array shape.
+
+    Args:
+        count: Number of used entries.
+        minimum: Size that the result must reach.
+
+    Returns:
+        A size that exceeds ``count`` by at most one part in 16, or by less than one entry for
+        small counts.
+    """
+
+    size = max(count, minimum, 1)
+    step = max(1, 2 ** (size.bit_length() - 5))
+    return -(-size // step) * step
+
+
+def pair_table(graph: CandidateGraph) -> PairTable:
+    """List each edge of a graph and its reverse edge as one pair.
+
+    Args:
+        graph: Candidate graph.
+
+    Returns:
+        Host arrays without padding. The neighbor table is as wide as the largest degree.
+    """
+
+    mask = np.asarray(graph.mask)
+    rows, columns = mask.shape
+    degree = mask.sum(axis=1)
+    width = max(int(degree.max(initial=0)), 1)
+    own = np.arange(rows * columns).reshape(rows, columns)
+    reverse = np.asarray(graph.reverse)
+    # An edge is never its own reverse, so exactly one of the two comes first.
+    source = own[mask & (own < reverse)]
+    index = np.zeros(rows * columns, dtype=np.int64)
+    index[source] = np.arange(len(source))
+    neighbors = np.asarray(graph.neighbors)
+    signs = np.where(mask, np.where(own < reverse, 1, -1), 0)
+    return PairTable(
+        first=source // columns,
+        second=neighbors.reshape(-1)[source],
+        neighbors=neighbors[:, :width],
+        slots=np.where(mask, index[np.minimum(own, reverse)], 0)[:, :width],
+        signs=signs[:, :width],
+        degree=degree,
+        source=source,
+    )
+
+
+def stack_pairs(
+    tables: Sequence[PairTable],
+    *,
+    atoms: int,
+    pairs: int,
+    width: int,
+    dtype: mx.Dtype = mx.float32,
+) -> PairList:
+    """Join the pairs of several structures and pad them to a fixed shape.
+
+    Args:
+        tables: Pairs of each structure. Atoms are numbered through in this order.
+        atoms: Number of atoms after padding.
+        pairs: Number of pairs after padding.
+        width: Width of the neighbor table after padding.
+        dtype: Floating-point type of the signs.
+
+    Returns:
+        The joined list on the current device.
+
+    Raises:
+        ValueError: If the structures do not fit in the requested shape.
+    """
+
+    used_atoms = sum(len(table.degree) for table in tables)
+    used_pairs = sum(len(table.first) for table in tables)
+    used_width = max(table.neighbors.shape[1] for table in tables)
+    if used_atoms > atoms or used_pairs > pairs or used_width > width:
+        raise ValueError(
+            f"{used_atoms} atoms, {used_pairs} pairs and {used_width} neighbors do not fit in "
+            f"{atoms}, {pairs} and {width}"
+        )
+    first, second = (np.full(pairs, -1, dtype=np.int32) for _ in range(2))
+    neighbors, slots, signs = (np.zeros((atoms, width), dtype=np.int32) for _ in range(3))
+    degree = np.zeros(atoms, dtype=np.int32)
+    atom, pair = 0, 0
+    for table in tables:
+        rows, columns = table.neighbors.shape
+        block = np.s_[atom : atom + rows, :columns]
+        used = table.signs != 0
+        neighbors[block] = np.where(used, table.neighbors + atom, 0)
+        slots[block] = np.where(used, table.slots + pair, 0)
+        signs[block] = table.signs
+        degree[atom : atom + rows] = table.degree
+        count = len(table.first)
+        first[pair : pair + count] = table.first + atom
+        second[pair : pair + count] = table.second + atom
+        atom, pair = atom + rows, pair + count
+    return PairList(
+        *(mx.array(array) for array in (first, second, neighbors, slots)),
+        signs=mx.array(signs, dtype=dtype),
+        degree=mx.array(degree),
+    )
 
 
 def _check_radii(cutoff: float, skin: float) -> None:

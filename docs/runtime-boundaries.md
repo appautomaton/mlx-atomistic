@@ -67,36 +67,66 @@ tested channel, even if the lowest root has not converged.
 For a converged Hartree–Fock state, pass `check_stability_with=integrals`
 to request a fresh orbital Hessian analysis. This takes extra work. Read
 `channels` for the perturbations tested and `stability_check` to distinguish
-the short ROHF screen from Davidson. `"no_instability_found"` applies only
-to those rotations. It cannot establish the lowest energy across electronic
+the short UHF or ROHF search (`"screen"`) from the converged analysis
+(`"davidson"`). `"no_instability_found"` applies only to those rotations. It cannot establish the lowest energy across electronic
 states. `summarize_scf` does not test a polarizable RHF calculation. Pass its
 complete result to
 [`qc.analyze_rhf_stability`](../src/mlx_atomistic/qc/stability.py) with integrals
 that include the permanent charges. The induced dipoles then relax at every
 rotation. This needs float64 and the direct dipole solver.
 
-A converged UHF state can be a saddle point, because convergence only means
-that the energy is stationary. Its data are valid for that point, which need
-not be the state you want. Check it, and compare two other starts:
+A converged UHF or ROHF state can be a saddle point, because convergence only
+means that the energy is stationary. Its data are valid for that point, which
+need not be the state you want. The `stability` setting of `qc.UHFConfig` and
+`qc.ROHFConfig` decides what happens after convergence:
+
+| Setting | Extra work | Result |
+| --- | --- | --- |
+| `"off"` | None | The state as converged, marked `"not_checked"` |
+| `"check"`, the default | At most 60 Hessian products | The same state, with a warning if it is a saddle point |
+| `"follow"` | The search, then a minimization for each of at most three moves | A lower state if one is found, searched again at the end |
 
 ```python
-rohf = qc.run_rohf(integrals, spin=1)
-occupied = [rohf.mo_coefficients[:, :n] for n in (rohf.n_alpha, rohf.n_beta)]
-starts = {
-    "default": qc.run_uhf(integrals, spin=1),
-    "mixed": qc.run_uhf(integrals, spin=1, config=qc.UHFConfig(mix_homo_lumo=True)),
-    "rohf": qc.run_uhf(
-        integrals, spin=1, initial_density=tuple(c @ c.T for c in occupied)
-    ),
-}
-for name, state in starts.items():
-    print(name, state.total_energy, qc.analyze_uhf_stability(state, integrals).status)
+state = qc.run_uhf(integrals, spin=1, config=qc.UHFConfig(stability="follow"))
+print(state.total_energy, state.s_squared, state.stability, state.stability_moves)
+print(qc.analyze_uhf_stability(state, integrals).status)
 ```
 
-`current-verified` on 2026-12-27 for NO₂ with def2-TZVP, bond length 1.1934 Å
-and angle 134.1°. The default start converged to an unstable state at
-−204.04587 Eh. Both other starts gave −204.11999 Eh, 195 kJ/mol lower, without
-an instability in real orbital rotations. This does not prove the lowest state.
+`current-verified` on 2026-12-31 for NO₂ with def2-TZVP, bond length 1.1934 Å
+and angle 134.1°, on the CPU in float64. The default start converges to a
+saddle point at −204.04587 Eh. Following it gives −204.11999 Eh, 195 kJ/mol
+lower and without an instability in real orbital rotations. Starts from ROHF
+orbitals, from neutral atoms and with `mix_homo_lumo=True` reach the same state.
+
+- **Proof.** `"unstable"` proves a saddle point. `"no_instability_found"` means
+  that a short search found no way down. `analyze_uhf_stability` converges the
+  lowest eigenvalues and is the stricter test. None of these proves the lowest
+  state, so compare several starts when the state matters.
+- **Units.** `lowest_curvature` is the full second derivative of the energy. It
+  is twice the value that `analyze_uhf_stability` reports.
+- **Spin.** The lower state can have more spin contamination. Triplet Si₂ with
+  def2-SVP gains 0.010 Eh while ⟨S²⟩ rises from 2.02 to 2.60. Read `s_squared`
+  before you use such a state as a reference for UMP2 or excited states.
+- **Chosen states.** `"follow"` never leaves an `initial_density` that is
+  stationary within `grad_tol`, even if tighter energy or density limits need
+  more iterations to confirm it. It can leave a starting guess. `run_uhf` does
+  replace a given state with an occupied orbital above an empty one. It warns,
+  and `"follow"` can then continue from the new state. `run_rohf` keeps any
+  stationary `initial_mo_coefficients`, in whatever order.
+- **Device.** The search and the minimization run on the CPU in float64 after
+  every backend. With `backend="mlx_fp32"`, `"follow"` rebuilds the Fock
+  matrices there once before its first move. `backend_used` and `gemm_info`
+  describe the iterations before the search.
+- **Other methods.** `run_ri_ump2`, `run_uhf_gradient`, `run_riump2_gradient`,
+  `run_ri_ucis` and `run_ri_uadc2` run UHF with the same default when they get
+  no UHF result. They then repeat the CPU search and its warning at every
+  geometry. Pass `uhf_config=qc.UHFConfig(stability="off")` to skip it, and
+  keep the tight limits that gradients need.
+- **Cost.** `dev-qualitative` For cations and radicals of 180 to 246 orbitals
+  with def2-SVP, the check added 0.6 to 1.1 times the time of the SCF
+  iterations. Leaving one saddle point of the anthracene cation added about
+  six times the SCF time. Without a saddle point, `"follow"` costs no more than the
+  check.
 
 The CIS and TDA solvers refuse a reference when their lowest root is not above
 10⁻⁶ Eh. A state then lies at or below the reference. This also occurs for a
@@ -224,6 +254,47 @@ near a crossing. `min_projected_weight` measures the transfer into the
 new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
+
+#### Starting from neutral atoms
+
+Without a nearby state, `minao_scf_guess` sums the densities of the neutral
+atoms. Other programs call this guess MINAO. It uses the occupied ANO-RCC
+functions of H through Kr with spherically averaged occupations and projects
+them into your orbital basis. No previous calculation is needed.
+
+```python
+from mlx_atomistic import qc
+
+basis = qc.load_basis(molecule, "def2-svp")
+integrals = qc.build_ri_integrals(molecule, basis)
+guess = qc.minao_scf_guess(molecule, basis, integrals=integrals)
+state = qc.run_rhf(integrals, initial_guess=guess)
+```
+
+`run_rhf`, `run_rks`, `run_uhf` and `run_uks` accept the guess. Without it,
+the restricted solvers start from the core Hamiltonian and the unrestricted
+ones from a generalized Wolfsberg-Helmholz matrix. These remain the defaults.
+
+- **No chosen state.** The solvers treat this guess like their own default
+  start. UKS keeps its charge-transfer check and recovery. The two spins start
+  from equal densities, so a broken-symmetry singlet still needs
+  `mix_homo_lumo`, which cannot be combined with a guess.
+- **Ions.** The guess holds the electrons of the neutral atoms. The first
+  diagonalization sets the electron count of the molecule.
+- **Another state.** A different start can converge to a different
+  stationary state, which may be lower or higher. For small main-group
+  radicals the default start of `run_uhf` can stop at a saddle point that
+  this guess avoids. SH in def2-SVP is 0.157 Ha too high from the default
+  start. Stretched N2, TiO and FeO also changed, and FeO once ended higher.
+  `stability="follow"` leaves a saddle point from either start.
+- **Cost.** The first exchange build uses the few atomic functions instead of
+  the whole density matrix. Building the guess can still take longer than the
+  iterations it saves in Hartree-Fock on molecules of up to about ten atoms.
+  `dev-qualitative` For octane with def2-SVP, RHF took 13 instead of 21
+  iterations and about a fifth less time, including the guess.
+- **Limits.** Elements beyond Kr are refused. `run_rohf` needs a full set of
+  orbitals and refuses this guess. A one-electron system gains nothing,
+  because the default start already solves it.
 
 ### Reusing molecular grid values
 
@@ -733,8 +804,12 @@ suite.
   checks with the AceFF converter. Each checkpoint has one registry entry, and no option
   skips a check. The upstream PyTorch code is never imported or run, also not in tests.
 - `mlx_atomistic.dpa4_weights` uses the same reader for the pinned
-  [DPA-4.5-Plus](./dpa45.md) checkpoint. Its weights are licensed under CC BY-NC 4.0. The official
-  code runs only in a separate reference environment, to make the frozen test values.
+  [DPA-4.5-Plus](./dpa45.md) checkpoint. Its weights are licensed under CC BY-NC 4.0. The
+  tests compare with frozen values of the official code, which this project does not run.
+- `mlx_atomistic.mace` stores its own [MACE models](./mace.md) as checksummed
+  safetensors and JSON with a convention version. It also reads
+  [original files](./mace.md#original-mace-files) of the MACE authors as data, without PyTorch
+  and without a conversion.
 - `mlx_atomistic._bioemu2_weights` reads pinned `microsoft/bioemu2`
   `config.yaml` and `checkpoint.ckpt` archives directly into MLX arrays using
   the same Torch-free, restricted-unpickling model and writes no converted

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import math
+import os
+import warnings
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 if TYPE_CHECKING:
     from mlx_atomistic.qc.scf_guess import SCFGuess
@@ -18,6 +21,7 @@ from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
+    _half_transform_info,
     bounded_qc_allocator,
     ensure_ozaki_available,
     ozaki_effective_budget,
@@ -28,6 +32,14 @@ from mlx_atomistic.qc._dispatch import (
     _half_transform_block,
     plan_exchange,
 )
+from mlx_atomistic.qc._rohf_newton import CurvatureScreen, second_order_bytes
+from mlx_atomistic.qc._uhf_newton import (
+    UHFPoint,
+    minimize_uhf_energy,
+    rotate_orbitals,
+    screen_uhf_curvature,
+    uhf_orbital_blocks,
+)
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -35,6 +47,7 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_syrk_df,
 )
 from mlx_atomistic.qc._validation import (
+    _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
     _validate_optional_fingerprint,
@@ -60,6 +73,7 @@ from mlx_atomistic.qc.rhf import (
 )
 
 UHFBackend = Literal["cpu", "ozaki", "mlx_fp32"]
+UHFStability = Literal["not_checked", "unstable", "marginal", "no_instability_found"]
 
 __all__ = [
     "UHFBackend",
@@ -76,6 +90,11 @@ _SYMMETRY_TOL = 1e-10
 _DIIS_MAX_COEFF_NORM = 1e4
 _DIIS_RCOND_TOL = 1e-12
 _DIIS_COLLINEAR_TOL = 1e-12
+# The same limits as in `run_rohf`.
+_LOWER_STATE_TOL_HA = 1e-8
+_FOLLOW_STEP = 0.3
+_MAX_STABILITY_MOVES = 3
+_MIN_FOLLOW_BUILDS = 3
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -158,6 +177,16 @@ class UHFConfig:
         level_shift: Nonnegative virtual-orbital level shift in Hartree applied
             during SCF diagonalization to aid convergence on small-gap systems.
         lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
+        stability: What to do about saddle points after convergence. ``"check"``
+            searches briefly for a rotation that lowers the energy, and warns
+            if it finds one. It never changes the state. ``"follow"`` also
+            moves along that rotation and minimizes the energy again, up to
+            three times. The new state can have lower symmetry and more spin
+            contamination. If ``max_iterations`` runs out first, the saddle
+            point is returned with a warning. ``"off"`` skips the search. The
+            search and the minimization run on the CPU in float64 for every
+            backend. After ``"mlx_fp32"`` iterations, the first move needs one
+            more Fock build there.
         mix_homo_lumo: If ``True``, break alpha/beta spin symmetry on the
             default initial guess by mixing HOMO and LUMO orbitals in opposite
             directions for alpha and beta spins.
@@ -188,8 +217,12 @@ class UHFConfig:
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
     ozaki_min_ops: int = 2**31
+    stability: Literal["off", "check", "follow"] = "check"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.stability, str) or self.stability not in ("off", "check", "follow"):
+            msg = f"stability must be 'off', 'check', or 'follow', got {self.stability!r}"
+            raise ValueError(msg)
         max_iter = _require_nonneg_int(self.max_iterations, "max_iterations")
         if max_iter < 1:
             msg = f"max_iterations must be at least 1, got {max_iter}"
@@ -250,8 +283,7 @@ class UHFResult:
         converged: Whether all SCF convergence criteria were satisfied. The
             occupied orbitals are then the lowest ones of the stored Fock
             matrices, which carry no level shift. A converged state can be a
-            saddle point. This result records no stability check. Call
-            `analyze_uhf_stability` to test it.
+            saddle point. See ``stability``.
         iterations: Number of SCF iterations executed.
         total_energy: Total UHF energy including nuclear repulsion in Hartree.
         electronic_energy: Electronic UHF energy in Hartree.
@@ -277,8 +309,8 @@ class UHFResult:
         max_diis_error: Final maximum absolute orthonormal commutator entry.
         backend_used: Resolved execution backend (``"cpu"``, ``"ozaki"``, or
             ``"mlx_fp32"``).
-        gemm_info: Recorded GEMM routing metadata from GPU-dispatched Fock
-            builds.
+        gemm_info: Recorded GEMM routes from Fock builds, including BLAS
+            fallbacks for exchange half-transforms on the Ozaki path.
         geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
             geometry used for SCF.
         basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
@@ -296,6 +328,19 @@ class UHFResult:
             propagated from the SCF `RIIntegrals` container.
         eri_precision: Effective three-center SCF integral precision, independent
             of the Fock backend. ``None`` means the precision is unknown.
+        stability: Result of the short curvature search. ``"unstable"`` proves a
+            saddle point if ``grad_tol`` is 1e-5 or smaller. ``"marginal"`` means
+            that the lowest curvature found is within 1e-4 Hartree of zero, as
+            for a rotation of an open p shell. ``"no_instability_found"`` does
+            not prove a minimum. `analyze_uhf_stability` converges the lowest
+            eigenvalues instead. ``"not_checked"`` means that the search was off
+            or that the result is unconverged.
+        lowest_curvature: Lowest energy curvature ``d^2 E / dt^2`` found, in
+            Hartree. This is an upper bound on the lowest eigenvalue of the
+            orbital Hessian and twice the value that `analyze_uhf_stability`
+            uses. It is ``None`` without a search or any orbital rotation.
+        stability_moves: Number of saddle points that ``stability="follow"``
+            left behind.
     """
 
     converged: bool
@@ -330,9 +375,17 @@ class UHFResult:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     eri_precision: Literal["fp64", "fp32"] | None = None
+    stability: UHFStability = "not_checked"
+    lowest_curvature: float | None = None
+    stability_moves: int = 0
 
     def __post_init__(self) -> None:
         _require_optional_eri_precision(self.eri_precision)
+        if self.stability not in get_args(UHFStability):
+            raise ValueError(f"stability must be one of {get_args(UHFStability)}")
+        if self.lowest_curvature is not None:
+            _require_finite_real_scalar(self.lowest_curvature, "lowest_curvature")
+        _require_nonneg_int(self.stability_moves, "stability_moves")
         converged = _require_bool(self.converged, "converged")
         iterations = _require_nonneg_int(self.iterations, "iterations")
         total_energy = _require_finite_real_scalar(self.total_energy, "total_energy")
@@ -528,6 +581,9 @@ class UHFResult:
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
             and self.eri_precision == other.eri_precision
+            and self.stability == other.stability
+            and self.lowest_curvature == other.lowest_curvature
+            and self.stability_moves == other.stability_moves
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -843,8 +899,7 @@ def _build_spin_exchange_from_mo_ozaki(
                 min_dim=config.ozaki_min_dim,
                 min_ops=config.ozaki_min_ops,
             )
-            if info_ht.route == "gpu":
-                infos.append(info_ht)
+            infos.append(_half_transform_info(info_ht, "occupied"))
             l_pui = l_flat.reshape(bp, n_ao, n_occ)
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
             del l_flat, l_pui
@@ -864,8 +919,7 @@ def _build_spin_exchange_from_mo_ozaki(
                     min_dim=config.ozaki_min_dim,
                     min_ops=config.ozaki_min_ops,
                 )
-                if info_ht.route == "gpu":
-                    infos.append(info_ht)
+                infos.append(_half_transform_info(info_ht, "occupied"))
                 l_pui[q0:q1] = l_sub.reshape(bq, n_ao, n_occ)
                 del l_sub
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
@@ -931,8 +985,7 @@ def _build_spin_exchange_from_density_ozaki(
             min_dim=config.ozaki_min_dim,
             min_ops=config.ozaki_min_ops,
         )
-        if info1.route == "gpu":
-            infos.append(info1)
+        infos.append(_half_transform_info(info1, "density"))
         w_2d = np.ascontiguousarray(
             t_2d.reshape(bp, n_ao, n_ao).transpose(0, 2, 1),
             dtype=np.float64,
@@ -1613,6 +1666,77 @@ def _initial_guess(
     return c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b
 
 
+def _check_saddle_point(
+    cfg: UHFConfig,
+    point: UHFPoint,
+    evaluate: Callable[[tuple[np.ndarray, np.ndarray]], UHFPoint],
+    b_tensor: np.ndarray,
+    ortho: np.ndarray,
+    n_occ: tuple[int, int],
+    *,
+    iterations: int,
+    is_callers_state: bool,
+) -> tuple[UHFPoint, CurvatureScreen, int, int]:
+    """Search a converged state for a way down, and take it for ``stability="follow"``.
+
+    Returns the final state, its last search, the number of saddle points left behind and the
+    number of Fock builds so far. Without a move, the caller keeps the state it has.
+    """
+
+    may_move = cfg.stability == "follow" and not is_callers_state
+    needs_rebuild = cfg.backend == "mlx_fp32"
+    moves = 0
+    while True:
+        screen = screen_uhf_curvature(point, b_tensor, n_occ, refine_mode=may_move)
+        budget = cfg.max_iterations - iterations - needs_rebuild
+        if (
+            screen.mode is None
+            or not may_move
+            or moves == _MAX_STABILITY_MOVES
+            or budget < _MIN_FOLLOW_BUILDS
+        ):
+            break
+        if needs_rebuild:
+            # Compare energies in float64 from here on.
+            point = evaluate(point.u_orth)
+            iterations += 1
+            needs_rebuild = False
+        step = _FOLLOW_STEP * screen.mode
+        start = evaluate(rotate_orbitals(point.u_orth, step, n_occ))
+        other = evaluate(rotate_orbitals(point.u_orth, -step, n_occ))
+        if other.e_tot < start.e_tot:
+            start = other
+        del other
+        lower, n_evaluations = minimize_uhf_energy(
+            evaluate, start, b_tensor, n_occ, grad_tol=cfg.grad_tol, max_evaluations=budget - 2
+        )
+        del start
+        iterations += 2 + n_evaluations
+        if lower.max_err > cfg.grad_tol or lower.e_tot >= point.e_tot - _LOWER_STATE_TOL_HA:
+            break
+        # The result holds the lowest orbitals of its Fock matrices, as after the SCF.
+        moved = 0.0
+        for fock, u, n in zip(lower.focks, lower.u_orth, n_occ, strict=True):
+            p_orth = _diagonalize_spin_fock(fock, ortho, n)[4]
+            moved = max(moved, 0.5 * float(np.sum((p_orth - u[:, :n] @ u[:, :n].T) ** 2)))
+        if moved > cfg.density_tol:
+            break
+        point = lower
+        moves += 1
+    if screen.status == "unstable":
+        msg = (
+            "RI-UHF converged to a saddle point. The energy falls along an orbital rotation "
+            f"(curvature {screen.curvature:.1e} Ha or lower)"
+        )
+        if cfg.stability == "check":
+            msg += ". Set UHFConfig(stability='follow') to look for a lower state"
+        elif may_move and cfg.max_iterations - iterations - needs_rebuild < _MIN_FOLLOW_BUILDS:
+            msg += ". Following stopped early, and a larger max_iterations may help"
+        # Name the line outside this package, also for calls through other drivers.
+        warnings.warn(msg, RuntimeWarning, skip_file_prefixes=(os.path.dirname(__file__),))
+    return point, screen, moves, iterations
+
+
 def run_uhf(
     system_or_integrals: MolecularSystem | RIIntegrals,
     basis: str | BasisSet | None = None,
@@ -1644,11 +1768,13 @@ def run_uhf(
     diagonalization of those final Fock matrices (matching `run_rhf`).
 
     Convergence means that the energy is stationary, not that it is a minimum.
-    The default start can end at a saddle point far above another UHF state. Test
-    the result with `analyze_uhf_stability`, or with `summarize_scf` and its
-    ``check_stability_with`` argument. Compare the energy with runs started with
-    ``config.mix_homo_lumo=True`` and from ROHF orbitals through
-    ``initial_density``. None of these checks proves the lowest energy.
+    The default start can end at a saddle point far above another UHF state. By
+    default a short curvature search follows and warns about a saddle point.
+    ``config.stability="follow"`` also looks for the lower state. The search is
+    brief, so `analyze_uhf_stability`, or `summarize_scf` with its
+    ``check_stability_with`` argument, gives a stricter answer. None of these
+    checks proves the lowest energy, so compare several starts when the state
+    matters. See ``initial_density`` for the states that following keeps.
 
     Args:
         system_or_integrals: Either a `MolecularSystem` or a validated
@@ -1687,13 +1813,14 @@ def run_uhf(
             directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
             unavailable.
         config: Optional `UHFConfig`. Uses defaults when omitted.
-        initial_guess: Orbitals from `project_scf_guess` for these integrals.
-            Mutually exclusive with `initial_density`.
+        initial_guess: Guess from `project_scf_guess` or `minao_scf_guess` for
+            these integrals. Mutually exclusive with `initial_density`.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
-            The run does not keep a stationary state with an occupied orbital
-            above an empty one, and raises a ``RuntimeWarning`` if it converges
-            to another state than a stationary one given here.
+            A state that is stationary within ``config.grad_tol`` is kept,
+            also with ``stability="follow"``. The exception is a state with an
+            occupied orbital above an empty one. The run replaces it with a
+            ``RuntimeWarning``, and ``"follow"`` can continue from there.
         point_charges: Optional classical `PointChargeField` for autonomous
             `MolecularSystem` builds. Forbidden when ``system_or_integrals`` is
             a prebuilt `RIIntegrals`.
@@ -1772,7 +1899,8 @@ def run_uhf(
         )
         raise ValueError(msg)
 
-    if (initial_density is not None or initial_guess is not None) and cfg.mix_homo_lumo:
+    is_density_given = initial_density is not None
+    if (is_density_given or initial_guess is not None) and cfg.mix_homo_lumo:
         msg = "mix_homo_lumo=True cannot be combined with explicit initial_density"
         raise ValueError(msg)
 
@@ -1787,9 +1915,13 @@ def run_uhf(
     n_beta = (n_elec - resolved_spin) // 2
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
+    atomic_cols = _atomic_columns(initial_guess)
+    n_rotations = n_alpha * (n_ao - n_alpha) + n_beta * (n_ao - n_beta)
+    after = second_order_bytes(n_ao, n_rotations, searches=True, moves=cfg.stability == "follow")
     _memory.admit_scf(
         integrals, channels=2, history=min(cfg.diis_space, cfg.max_iterations),
-        exchange_columns=n_alpha if initial_density is None else n_ao,
+        exchange_columns=max((n_alpha, *atomic_cols)) if initial_density is None else n_ao,
+        after_bytes=0 if cfg.stability == "off" else after,
     )
 
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
@@ -1809,11 +1941,11 @@ def run_uhf(
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
         raise ValueError(msg)
-    backend, (p_blk_a, p_blk_b) = plan_exchange(
+    backend, (p_blk_a, p_blk_b, *atomic_blks) = plan_exchange(
         cfg,
         n_ao,
         n_aux,
-        (n_alpha, n_beta),
+        (n_alpha, n_beta, *atomic_cols),
         extra_factors=integrals.b_tensor_mp2,
         has_initial_density=initial_density is not None,
     )
@@ -1834,13 +1966,18 @@ def run_uhf(
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
     init_pair: tuple[np.ndarray, np.ndarray] | None = None
+    callers_state: tuple[np.ndarray, np.ndarray] | None = None  # Stationary as it was given.
     if initial_guess is not None:
         _validate_scf_guess(
             initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
             channels=2, other_start=initial_density,
         )
-        initial_density = initial_guess._densities()
-    if initial_density is None:
+        (p_a, p_b), (c_occ_a, c_occ_b) = initial_guess._start(2)
+        if not atomic_cols:
+            initial_density = init_pair = (p_a, p_b)
+        # A sum of atomic densities is no state that the caller chose, so it
+        # follows the rules of the default start below.
+    elif initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
             overlap,
@@ -1850,13 +1987,9 @@ def run_uhf(
             mix_homo_lumo=cfg.mix_homo_lumo,
         )
     else:
-        if initial_guess is None:
-            p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
-            c_occ_a = c_occ_b = None
-        else:
-            p_a, p_b = initial_density
-            c_occ_a, c_occ_b = initial_guess.occupied_coefficients
-        init_pair = (p_a, p_b)
+        init_pair = p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        c_occ_a = c_occ_b = None
+    if initial_guess is not None or initial_density is not None:
         s_x = overlap @ ortho
         p_orth_a = s_x.T @ p_a @ s_x
         p_orth_a = 0.5 * p_orth_a + 0.5 * p_orth_a.T
@@ -1870,7 +2003,8 @@ def run_uhf(
     prev_p_b: np.ndarray | None = None
     prev_f_a: np.ndarray | None = None
     prev_f_b: np.ndarray | None = None
-    start: tuple[np.ndarray, np.ndarray] | None = None  # A stationary start that the SCF leaves.
+    # A stationary initial_density of the caller that the SCF leaves. A guess may be left silently.
+    start: tuple[np.ndarray, np.ndarray] | None = None
     dual_escape_seen = cfg.level_shift == 0.0
     final_orbitals: (
         tuple[
@@ -1918,8 +2052,9 @@ def run_uhf(
                         c_occ_a,
                         c_occ_b,
                         e_nuc,
-                        p_blk_a=p_blk_a,
-                        p_blk_b=p_blk_b,
+                        # The factor of an atomic start has its own width.
+                        p_blk_a=atomic_blks[0] if it == 1 and atomic_blks else p_blk_a,
+                        p_blk_b=atomic_blks[0] if it == 1 and atomic_blks else p_blk_b,
                         config=cfg,
                     )
                     gemm_infos.extend(step_infos)
@@ -1964,6 +2099,8 @@ def run_uhf(
                 if not np.isfinite(max_err):
                     msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
                     raise ValueError(msg)
+                if it == 1 and is_density_given and max_err <= cfg.grad_tol:
+                    callers_state = (p_a, p_b)
 
                 if (
                     it >= 2
@@ -2007,7 +2144,7 @@ def run_uhf(
                         del unsh_a, unsh_b
                         if it == cfg.max_iterations:
                             break
-                        if init_pair is not None and start is None:
+                        if is_density_given and init_pair is not None and start is None:
                             moved_init = _stationary_start_moved(init_pair, (p_a, p_b), overlap)
                             if moved_init is not None and moved_init <= _MOVED_ELECTRONS:
                                 start = (p_a, p_b)
@@ -2099,7 +2236,7 @@ def run_uhf(
                         converged = True
                         break
                     del unsh_1
-                    if initial_density is not None:
+                    if is_density_given:
                         start = (p_a, p_b)
                     if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
                         # Escape non-aufbau initial_density instead of letting level_shift lock it.
@@ -2136,10 +2273,61 @@ def run_uhf(
     else:
         unsh_a = _diagonalize_spin_fock(f_a, ortho, n_alpha)
         unsh_b = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    if converged and start is not None:
+        _warn_if_start_was_left("RI-UHF", start, (unsh_a[3], unsh_b[3]), overlap)
+    screen: CurvatureScreen | None = None
+    stability_moves = 0
+    if converged and cfg.stability != "off":
+        # Release what the iterations leave behind.
+        diis = prev_p_a = prev_p_b = prev_f_a = prev_f_b = None
+        n_occ = (n_alpha, n_beta)
+
+        def make_point(
+            u_orth: tuple[np.ndarray, np.ndarray],
+            mo_coeff: tuple[np.ndarray, np.ndarray],
+            build: tuple[np.ndarray, np.ndarray, float, float],
+        ) -> UHFPoint:
+            focks = (build[0], build[1])
+            error = 0.0
+            for fock, u, n in zip(focks, u_orth, n_occ, strict=True):
+                f_orth, p_orth = ortho.T @ fock @ ortho, u[:, :n] @ u[:, :n].T
+                error = max(error, float(np.max(np.abs(f_orth @ p_orth - p_orth @ f_orth))))
+            if not np.all(np.isfinite((error, *build[2:]))):
+                raise ValueError("RI-UHF diverged to non-finite values after a saddle point")
+            _, gradient, _ = uhf_orbital_blocks(mo_coeff, focks, n_occ)
+            return UHFPoint(u_orth, mo_coeff, focks, gradient, error, build[2], build[3])
+
+        def evaluate(u_orth: tuple[np.ndarray, np.ndarray]) -> UHFPoint:
+            """Build everything at ``u_orth`` in float64 on the CPU."""
+
+            mo_coeff = (ortho @ u_orth[0], ortho @ u_orth[1])
+            occ_a = np.ascontiguousarray(mo_coeff[0][:, :n_alpha])
+            occ_b = np.ascontiguousarray(mo_coeff[1][:, :n_beta])
+            p_a, p_b = occ_a @ occ_a.T, occ_b @ occ_b.T
+            p_a, p_b = 0.5 * (p_a + p_a.T), 0.5 * (p_b + p_b.T)
+            build = _build_fock_and_energy(
+                h_core, b_tensor, b_flat, p_a, p_b, occ_a, occ_b, e_nuc
+            )
+            return make_point(u_orth, mo_coeff, build)
+
+        u_orth = (ortho.T @ (overlap @ unsh_a[1]), ortho.T @ (overlap @ unsh_b[1]))
+        found = make_point(u_orth, (unsh_a[1], unsh_b[1]), (f_a, f_b, e_elec, e_tot))
+        # Tight limits can take more than one iteration to confirm the state that was given.
+        is_callers_state = False
+        if callers_state is not None:
+            moved = _stationary_start_moved(callers_state, (unsh_a[3], unsh_b[3]), overlap)
+            is_callers_state = moved is not None and moved <= _MOVED_ELECTRONS
+        final, screen, stability_moves, iterations = _check_saddle_point(
+            cfg, found, evaluate, b_tensor, ortho, n_occ,
+            iterations=iterations, is_callers_state=is_callers_state,
+        )
+        if stability_moves:
+            f_a, f_b = final.focks
+            e_elec, e_tot, max_err = final.e_elec, final.e_tot, final.max_err
+            unsh_a = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+            unsh_b = _diagonalize_spin_fock(f_b, ortho, n_beta)
     eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = unsh_a
     eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = unsh_b
-    if converged and start is not None:
-        _warn_if_start_was_left("RI-UHF", start, (p_a_f, p_b_f), overlap)
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
         c_orth_occ_a_f,
         c_orth_occ_b_f,
@@ -2198,6 +2386,11 @@ def run_uhf(
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=eri_s_tol,
         eri_precision=_scf_eri_precision(integrals),
+        stability="not_checked" if screen is None else screen.status,
+        lowest_curvature=(
+            None if screen is None or math.isinf(screen.curvature) else screen.curvature
+        ),
+        stability_moves=stability_moves,
     )
 
 

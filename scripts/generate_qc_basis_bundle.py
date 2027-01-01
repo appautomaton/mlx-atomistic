@@ -1,16 +1,18 @@
 """Offline generator for the bundled quantum chemistry Gaussian basis sets.
 
-The bundle has two sources. Each run rebuilds the entries of one source and copies
-the other entries through unchanged.
+The basis bundle has two sources. Each run rebuilds the entries of one source and
+copies the other entries through unchanged.
 
 Most entries come from the external reference environment:
 
     python3 scripts/run_ref.py scripts/generate_qc_basis_bundle.py
 
 def2-TZVPD and its correlation fitting basis come from one pinned revision of the Basis
-Set Exchange. Download the small files listed in ``_BSE_FILES`` from ``_BSE_SOURCE`` and
-keep their relative paths. This command checks their digests and does not need the
-reference environment. It rebuilds each basis whose table file is in the directory:
+Set Exchange. The occupied ANO-RCC functions of neutral atoms, which ``minao_scf_guess``
+reads from a file of their own, come from the same revision. Download the files listed in
+``_BSE_FILES`` from ``_BSE_SOURCE`` and keep their relative paths. This command checks
+their digests and does not need the reference environment. It rebuilds each data set whose
+table file is in the directory:
 
     python3 scripts/generate_qc_basis_bundle.py --bse-data DIRECTORY
 
@@ -28,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_PATH = ROOT / "src" / "mlx_atomistic" / "qc" / "data" / "basis_bundle.json.gz"
+MINAO_PATH = OUT_PATH.with_name("ano_rcc_occupied.json.gz")
 
 _BASIS_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("sto-3g", "orbital", True),
@@ -49,7 +52,22 @@ _BSE_TABLES: tuple[tuple[str, str, str], ...] = (
     ("def2-tzvpd", "orbital", "def2-TZVPD.1.table.json"),
     ("def2-tzvpd-ri", "rifit", "def2-TZVPD-RIFIT.1.table.json"),
 )
-# Every file that defines these bases for H through Kr, with its SHA-256 digest.
+_MINAO_TABLE = "ANO-RCC.1.table.json"
+# Electrons in the s, p and d shells of neutral H through Kr. These are the non-relativistic
+# spin-restricted ground states with spherically averaged occupations from S. Lehtola,
+# Phys. Rev. A 101, 012516, 2020. Some differ from the experimental configurations.
+_NEUTRAL_ATOMS: tuple[tuple[int, int, int], ...] = (
+    *((1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)),  # H to Be
+    *((4, n, 0) for n in range(1, 7)),  # B to Ne
+    *((5, 6, 0), (6, 6, 0)),  # Na and Mg
+    *((6, n, 0) for n in range(7, 13)),  # Al to Ar
+    *((7, 12, 0), (8, 12, 0), (8, 13, 0)),  # K, Ca and Sc
+    *((8, 12, 2), (8, 12, 3), (8, 12, 4)),  # Ti, V and Cr
+    *((6, 12, 7), (6, 12, 8), (6, 12, 9), (6, 12, 10)),  # Mn, Fe, Co and Ni
+    *((7, 12, 10), (8, 12, 10)),  # Cu and Zn
+    *((8, n, 10) for n in range(13, 19)),  # Ga to Kr
+)
+# Every file that defines these data sets for H through Kr, with its SHA-256 digest.
 _BSE_FILES: dict[str, str] = {
     "def2-TZVPD.1.table.json": ("4fe02a652773ead2e1dcf9422dda1f387c363353d591a58d6381871b9cd92902"),
     "ahlrichs/def2-TZVP.1.element.json": (
@@ -82,6 +100,11 @@ _BSE_FILES: dict[str, str] = {
     "ahlrichs_fit/def2-TZVPD-RIFIT-add.1.json": (
         "2f633b31594e2d3af8e5b86154149bd2a7dea78899fa1258bad6f9cdf7da6361"
     ),
+    "ANO-RCC.1.table.json": ("2b990ee294dafd0d8c1506f982f229bcc34d46734456358d0da96546c0851d96"),
+    "ano/ANO-RCC.1.element.json": (
+        "2aeae8c80819e97e98199a90f031243e35c9725944757016522cf8462011c1a1"
+    ),
+    "ano/ANO-RCC.1.json": ("6f7cb3e6a61774abd9c7b5eb3b8c54f3b0381ee57c643573048cd31089b7243d"),
 }
 
 
@@ -139,10 +162,32 @@ def _bse_bases(directory: Path) -> dict[str, dict[str, object]]:
         for name, role, table in _BSE_TABLES
         if (directory / table).is_file()
     }
-    if not bases:
-        msg = f"{directory} has none of {[table for *_, table in _BSE_TABLES]}"
-        raise RuntimeError(msg)
     return bases
+
+
+def _minao_elements(directory: Path) -> dict[str, list[list[object]]]:
+    """Keep the ANO-RCC contractions that hold electrons, with the electrons of each shell."""
+    elements: dict[str, list[list[object]]] = {}
+    for z, electrons in enumerate(_NEUTRAL_ATOMS, start=1):
+        if sum(electrons) != z:
+            msg = f"the configuration of Z={z} has {sum(electrons)} electrons"
+            raise RuntimeError(msg)
+        key = str(z)
+        element_file = _read_bse_file(directory, _MINAO_TABLE)["elements"][key]
+        (path,) = _read_bse_file(directory, element_file)["elements"][key]["components"]
+        source = _read_bse_file(directory, path)["elements"][key]["electron_shells"]
+        shells: list[list[object]] = []
+        for ang, count in enumerate(electrons):
+            if not count:
+                continue
+            (shell,) = (sh for sh in source if sh["angular_momentum"] == [ang])
+            # The contractions are sorted by occupation, so the first ones hold the electrons.
+            occupied = shell["coefficients"][: -(-count // (4 * ang + 2))]
+            columns = [shell["exponents"], *occupied]
+            rows = [[float(x) for x in row] for row in zip(*columns, strict=True)]
+            shells.append([ang, count, rows])
+        elements[key] = shells
+    return elements
 
 
 def _extract_elements(basis_name: str) -> dict[str, list[list[object]]]:
@@ -187,37 +232,53 @@ def _reference_bases() -> dict[str, dict[str, object]]:
     return bases_payload
 
 
-def main() -> None:
-    """Rebuild the Z=1..36 entries of one source and write the compressed JSON bundle."""
-    parser = argparse.ArgumentParser(description="Rebuild the bundled Gaussian basis sets.")
-    parser.add_argument(
-        "--bse-data",
-        type=Path,
-        metavar="DIRECTORY",
-        help="rebuild the def2-TZVPD bases from these Basis Set Exchange files, not other entries",
-    )
-    directory = parser.parse_args().bse_data
-    rebuilt = _reference_bases() if directory is None else _bse_bases(directory)
-
-    bundle = json.loads(gzip.decompress(OUT_PATH.read_bytes()))
-    bundle["bases"].update(rebuilt)
-    raw_json = json.dumps(bundle, separators=(",", ":"), allow_nan=False).encode("utf-8")
+def _write_payload(path: Path, payload: dict[str, object]) -> None:
+    """Write compact JSON with a reproducible gzip header."""
+    raw_json = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
     lower_text = raw_json.decode("utf-8").lower()
     for forbidden in ("pyscf", "libcint", "torch", "jax", "vendors", "results"):
         if forbidden in lower_text:
-            msg = f"forbidden token {forbidden!r} found in generated basis bundle"
+            msg = f"forbidden token {forbidden!r} found in {path.name}"
             raise RuntimeError(msg)
 
     with (
-        OUT_PATH.open("wb") as raw_fh,
+        path.open("wb") as raw_fh,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz,
     ):
         gz.write(raw_json)
 
     print(
-        f"Wrote {OUT_PATH.relative_to(ROOT)} "
-        f"({OUT_PATH.stat().st_size:,} bytes compressed, {len(raw_json):,} bytes raw)"
+        f"Wrote {path.relative_to(ROOT)} "
+        f"({path.stat().st_size:,} bytes compressed, {len(raw_json):,} bytes raw)"
     )
+
+
+def main() -> None:
+    """Rebuild the Z=1..36 entries of one source and write the compressed JSON data."""
+    parser = argparse.ArgumentParser(description="Rebuild the bundled Gaussian basis sets.")
+    parser.add_argument(
+        "--bse-data",
+        type=Path,
+        metavar="DIRECTORY",
+        help="rebuild only the data sets that come from these Basis Set Exchange files",
+    )
+    directory = parser.parse_args().bse_data
+    has_minao = directory is not None and (directory / _MINAO_TABLE).is_file()
+    rebuilt = _reference_bases() if directory is None else _bse_bases(directory)
+    if not rebuilt and not has_minao:
+        msg = f"{directory} has none of {[*(table for *_, table in _BSE_TABLES), _MINAO_TABLE]}"
+        raise RuntimeError(msg)
+
+    if rebuilt:
+        bundle = json.loads(gzip.decompress(OUT_PATH.read_bytes()))
+        bundle["bases"].update(rebuilt)
+        _write_payload(OUT_PATH, bundle)
+    if has_minao:
+        payload = {
+            "schema": "mlx_atomistic.qc.ano_rcc_occupied.v1",
+            "elements": _minao_elements(directory),
+        }
+        _write_payload(MINAO_PATH, payload)
 
 
 if __name__ == "__main__":

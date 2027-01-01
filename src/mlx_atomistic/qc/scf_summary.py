@@ -130,10 +130,14 @@ def summarize_scf(
             (m.stability_channel, "no_instability_found" if m.status == "stable" else m.status)
             for m in measurements
         )
-    elif isinstance(result, ROHFResult) and result.converged and result.stability != "not_checked":
+    elif (
+        isinstance(result, (ROHFResult, UHFResult))
+        and result.converged
+        and result.stability != "not_checked"
+    ):
         check = "screen"
         outcome = "inconclusive" if result.stability == "marginal" else result.stability
-        channels = (("rohf_internal", outcome),)
+        channels = ((f"{method}_internal", outcome),)
 
     ks = result if isinstance(result, (RKSResult, UKSResult)) else None
     model = None if ks is None else recorded_ks_model(ks, "result")
