@@ -195,6 +195,36 @@ def test_contracted_charges_give_the_same_coulomb_sum(monkeypatch, channels, cut
         np.testing.assert_allclose(got, want, rtol=0, atol=rtol * np.max(np.abs(want)))
 
 
+@pytest.mark.gpu
+def test_contracted_charges_on_metal_agree_with_double_precision(monkeypatch):
+    """Use the block product that Metal runs without ``MLX_ENABLE_TF32=0``."""
+
+    def results(dtype):
+        weights, mask, charges, positions = _coulomb_case(48, dtype)
+        total = _coulomb_sum(tn._coulomb_per_atom, weights, mask, None)
+        gradient = mx.grad(lambda q, x: total(q, x)[0], argnums=(0, 1))
+        return [
+            np.array(value)
+            for value in (total(charges, positions)[1], *gradient(charges, positions))
+        ]
+
+    expected = results(mx.float64)
+    products = []
+    block_product = _metal_precision._block_matmul
+
+    def counted(a, b):
+        products.append(mx.default_device())
+        return block_product(a, b)
+
+    with metal_device(monkeypatch):
+        monkeypatch.setattr(_metal_precision, "_uses_block_matmul", lambda: True)
+        monkeypatch.setattr(_metal_precision, "_block_matmul", counted)
+        found = results(mx.float32)
+    assert products and {device.type for device in products} == {mx.DeviceType.gpu}
+    for got, want in zip(found, expected, strict=True):
+        np.testing.assert_allclose(got, want, rtol=0, atol=5e-6 * np.max(np.abs(want)))
+
+
 def test_coulomb_graph_has_no_pair_array_per_charge_channel():
     weights, mask, charges, positions = _coulomb_case(48, mx.float32)
 
