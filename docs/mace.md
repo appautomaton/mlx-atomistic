@@ -7,7 +7,7 @@ of that energy. This implementation runs in MLX, with its own Metal kernels.
 You train a model on your own energies and forces, stop and continue the training when you like,
 and run the result in molecular dynamics (MD). The messages between atoms can be scalars, vectors
 and tensors of degree 2. `MACEModel.load` also reads the original files of the MACE authors, for
-the networks that it supports. No published file has been tested so far. See
+the networks that it supports. The published MACE-MH-1 is tested. See
 [Original MACE files](#original-mace-files).
 
 ## Train a model
@@ -295,9 +295,8 @@ model = MACEModel.load("network.model", head="omat_pbe")
 term = MACEForceTerm(model, atomic_numbers)
 ```
 
-- **Status.** Files in the original layout with random weights give the energies, forces and
-  virial of an independent evaluation. That proves the equations and the path. **No published file
-  has been read yet**, so expect that the first one can still be refused.
+- **Status.** MACE-MH-1 works with all six heads. See [MACE-MH-1](#mace-mh-1). No other published
+  file has been tested, and one with an unsupported part is refused.
 - **Safety.** Such a file is a Python pickle, which can run code in other programs. This reader
   decodes it as data. It imports and calls nothing that the file names, and it refuses every part
   that it does not know. PyTorch is not needed.
@@ -324,6 +323,33 @@ Supported are `MACE` and `ScaleShiftMACE` with these parts. Any other part is re
 Density blocks, such as `RealAgnosticDensityInteractionBlock`, are not supported yet.
 
 The licenses of the published files differ, and some exclude commercial use.
+
+### MACE-MH-1
+
+`current-verified` The file `mace-mh-1.model` of the release `mace_mh_1` has the heads `omat_pbe`,
+`matpes_r2scan`, `mp_pbe_refit_add`, `oc20_usemppbe`, `omol` and `spice_wB97M`.
+
+| Check | Result | Limit |
+| --- | ---: | ---: |
+| Energy of an atom against an independent evaluation of the file, every head, FP64 | 2e-7 eV | 1e-5 |
+| Forces, the same | 9e-7 eV/Å | 5e-5 |
+| The same with exact constants on both sides, relative to the largest force | 4e-14 | 1e-11 |
+| Energy in FP32 on Metal against FP64, molecules and crystals of 3 to 64 atoms | 8.9e-7 eV/atom | 1e-5 |
+| Forces, the same | 2.1e-5 eV/Å | 5e-5 |
+
+The file stores its constants and coupling tables with the precision of FP32, and this package uses
+exact ones. That is the whole difference in the first two rows.
+
+The independent evaluation follows the source text of the MACE authors. Their own program was not
+run, and they publish no reference energies for this model in their tests. So these checks do not
+compare with the original program.
+
+- **Not every head knows every element.** `spice_wB97M` has reference energies for H, C, N, O, F, P,
+  S, Cl, Br and I only. `omol` has none for Ne, Ac, Th, Pa, U, Np and Pu. The network still returns
+  a number for the others, and it has no meaning. Check `model.reference_energies`, which is zero
+  for these elements.
+- **Energies of different heads are not comparable.** Each head follows another reference method.
+- **Cost.** `dev-qualitative` One step of MD with 64 atoms of MgO takes 6 ms on an M5 Max.
 
 ### Files with two meanings
 
@@ -448,9 +474,9 @@ What these gates do not show:
 
 - No gate measures the accuracy of MACE for a real material or molecule.
 - Gate 6 covers one solid for 8 ps. Long runs and liquids are open.
-- No published model was evaluated. The original form was rebuilt from its source text. That
-  version reproduces the energies, forces and stress that the MACE authors recorded for a small
-  network with random weights and three structures.
+- The original form was rebuilt from its source text. That version reproduces the energies, forces
+  and stress that the MACE authors recorded for a small network with random weights and three
+  structures. There are no such records for nonlinear interactions or for MACE-MH-1.
 - `L = 1` learned a torsion that `L = 0` cannot learn. That does not mean that it is more accurate
   on your data.
 
@@ -481,7 +507,8 @@ gate 4 is 1e-5 eV/atom.
   atom to atom. Its mean over the atoms falls with the root of their number.
 - **Forces.** They stay within their limit in gate 4.
 
-These numbers are for random weights. No trained model of this size was measured. To check yours,
+These numbers are for random weights. The trained MACE-MH-1 has the same size and stays far below the
+limit, with at most 8.9e-7 eV/atom, because its `scale` and energies are smaller. To check yours,
 load it a second time with `dtype=mx.float64`, and compare the energies of some structures on the
 CPU. Use FP64 if you need energies that are more precise than that.
 
@@ -560,6 +587,10 @@ uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
 uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s --run-gpu \
   tests/test_mace_metal.py tests/test_mace_derivatives.py tests/test_mace_original_file.py \
   tests/test_mlip_graph_train_metal.py
+
+# The published MACE-MH-1, if the file is in results/models/mace_mh_1/original
+uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider -s --run-data \
+  --run-gpu tests/test_mace_mh1.py
 
 # Speed and memory, one at a time
 uv run --no-project scripts/worktree.py run python scripts/benchmark_mace.py

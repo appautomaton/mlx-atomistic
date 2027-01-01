@@ -267,6 +267,22 @@ class _Module:
 
         self._take(name, None, "unused", reason)
 
+    def output_mask(self, expected: np.ndarray) -> None:
+        """Check the mask that says which outputs of a map can differ from zero.
+
+        e3nn creates it with the module and never reads it in an evaluation. A model that was made
+        from another one can keep the mask of its origin, as MACE-MH-1 does. The connections and
+        the shape of the weights, which are checked, say what the map does.
+        """
+
+        name = "output_mask"
+        value = self._take(name, expected.shape, "constant", "")
+        if not np.isin(value, (0.0, 1.0)).all():
+            self.fail(f"{name} has values other than 0 and 1")
+        if not np.array_equal(value, expected):
+            note = "does not fit the connections, and no evaluation of upstream reads it"
+            self.uses[-1] = replace(self.uses[-1], use="unused", note=note)
+
     def leftovers(self) -> list[str]:
         """Return everything that has not been read."""
 
@@ -370,7 +386,7 @@ def _linear(
         matrices.append(module.tensor("bias", (biases,), note))
     else:
         module.constant("bias", np.zeros(0))
-    module.constant("output_mask", _mask(outputs, {o for _, o in pairs}))
+    module.output_mask(_mask(outputs, {o for _, o in pairs}))
     return matrices
 
 
@@ -407,7 +423,7 @@ def _element_product(module: _Module, before: str, elements: int, after: str) ->
         ],
     )
     weight = module.tensor("weight", (sum(map(math.prod, shapes)),))
-    module.constant("output_mask", _mask(outputs, {o for _, o in pairs}))
+    module.output_mask(_mask(outputs, {o for _, o in pairs}))
     return _cut(weight, shapes)
 
 
@@ -712,7 +728,7 @@ def _read_gate(block: _Module, settings: dict[str, Any]) -> tuple[str, tuple[flo
         [(i, i, i, "uuu", False, math.sqrt(2 * i + 3), (channels,)) for i in range(l_max)],
     )
     product.constant("weight", np.zeros(0))
-    product.constant("output_mask", _mask(_parse(gated), set(range(l_max))))
+    product.output_mask(_mask(_parse(gated), set(range(l_max))))
     return before, (
         _activations(gate.child("act_scalars", _ACTIVATION), first),
         _activations(gate.child("act_gates", _ACTIVATION), gates, _SIGMOID, mace._GATE_SCALE),
@@ -790,7 +806,7 @@ def _read_interaction(
         ],
     )
     convolution.constant("weight", np.zeros(0))
-    convolution.constant("output_mask", _mask(_parse(middle), set(range(len(paths)))))
+    convolution.output_mask(_mask(_parse(middle), set(range(len(paths)))))
 
     reshape = block.child("reshape", "mace.modules.irreps_tools.reshape_irreps")
     reshape.irreps("irreps", target)

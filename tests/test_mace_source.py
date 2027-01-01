@@ -510,6 +510,24 @@ def test_leftovers_of_older_versions_are_listed_as_unused():
     assert all("covalent radii" in note for note in unused.values())
 
 
+def test_a_mask_of_another_network_is_listed_and_changes_nothing():
+    """MACE-MH-1 has such masks. e3nn stores a mask with each map and never reads it."""
+    record = random_record(CASES["nonlinear"])
+    expected = read_mace(record, head="first")
+    path = "interactions.0.linear_res"
+    mask = source.find(record, path).tensors["output_mask"]
+    assert set(mask) == {0.0, 1.0}
+    found = read_mace(edit(record, path, output_mask=np.ones_like(mask)), head="first")
+    unused = [use for use in found.tensors if use.use == "unused"]
+    assert [use.path for use in unused] == [f"{path}.output_mask"]
+    assert "no evaluation of upstream reads it" in unused[0].note
+    for name, value in expected.parameters.items():
+        assert np.array_equal(found.parameters[name], value)
+    for wrong, message in ((mask + 0.5, "other than 0 and 1"), (mask[1:], "shape")):
+        with pytest.raises(ValueError, match=message):
+            read_mace(edit(record, path, output_mask=wrong), head="first")
+
+
 def test_settings_that_an_older_file_lacks_follow_from_its_blocks():
     """The published MACE-MH-1 is such a file, see ``mace/tools/scripts_utils.py``."""
     old, missing = CASES["nonlinear"], ("use_edge_irreps_first", "keep_last_layer_irreps")

@@ -20,7 +20,9 @@ from mlx_atomistic.mlip_frames import LabeledFrame
 from mlx_atomistic.mlip_graph_train import PotentialTrainingConfig, train_potential
 from mlx_atomistic.simulation import Simulation
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
+from tests.helpers.mace_cases import count_kernels
 from tests.helpers.mace_source_form import Settings, evaluate, random_record, with_type
+from tests.helpers.metal import metal_device
 from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
@@ -163,23 +165,19 @@ def test_the_usual_type_is_fp32(original):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(("name", "choice"), MODELS)
-def test_the_kernels_on_metal_agree_with_the_reference(original, name, choice):
-    from mlx_atomistic._sparse_contraction import selected_route
-
+def test_the_kernels_on_metal_agree_with_the_reference(original, name, choice, monkeypatch):
     path, record = original(name), random_record(CASES[name])
     expected = evaluate(record, NUMBERS, POSITIONS, CELL, "alpha", old_mask=choice == "mixed")
-    previous, limit = mx.default_device(), mx.set_cache_limit(256 * 1024**2)
+    kernels, limit = count_kernels(monkeypatch), mx.set_cache_limit(256 * 1024**2)
     try:
-        mx.set_default_device(mx.gpu)
-        assert selected_route(mx.float32) == "kernel"
-        mx.reset_peak_memory()
-        model = MACEModel.load(path, head="alpha", readout_heads=choice)
-        atoms, forces, virial = results(model)
-        assert mx.get_peak_memory() > 0
+        # A bare choice of the device is not enough, because the tests pin the CPU.
+        with metal_device(monkeypatch):
+            model = MACEModel.load(path, head="alpha", readout_heads=choice)
+            atoms, forces, virial = results(model)
     finally:
-        mx.set_default_device(previous)
         mx.set_cache_limit(limit)
         mx.clear_cache()
+    assert {"pair_contraction_density", "pair_contraction_harmonics"} <= set(kernels)
     assert largest(atoms, expected.atoms) < 1e-5
     assert largest(forces, expected.forces) < 1e-5
     assert largest(virial, expected.virial) < 1e-5
