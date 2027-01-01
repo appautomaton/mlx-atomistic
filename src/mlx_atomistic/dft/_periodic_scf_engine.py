@@ -63,6 +63,7 @@ from mlx_atomistic.dft._periodic_occupations import (
     _PeriodicOccupationResult,
     _resolve_periodic_occupations,
 )
+from mlx_atomistic.dft._periodic_pseudopotential import _local_workspace_bytes
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_local_potential_grid,
     _periodic_nonlocal_operator,
@@ -752,7 +753,12 @@ class _PeriodicSCFController:
         if basis_integer_g is not None:
             layout_elements = sum(len(values) for values in basis_integer_g)
         reduction = kpoint_mesh._symmetry_reduction
-        setup_grid_bytes = 64 * grid_size + nlcc_build_bytes
+        # Both preflights cover the local setup peak. The second is based on
+        # the actual layouts after the reciprocal grid has been constructed.
+        local_bytes = _local_workspace_bytes(
+            system.grid, system.pseudopotentials, cache_species=True
+        )
+        setup_grid_bytes = 64 * grid_size + nlcc_build_bytes + local_bytes
         if reduction is not None:
             operations = {
                 member.reciprocal_operation
@@ -900,7 +906,7 @@ class _PeriodicSCFController:
                 # and boundary capture overlaps active orbitals with owned copies.
                 orbital_bytes *= 2
             workspace_bytes = (
-                4 * density_fields * grid_size + nlcc_build_bytes + orbital_bytes
+                4 * density_fields * grid_size + nlcc_build_bytes + local_bytes + orbital_bytes
                 + _compact_davidson_bytes(
                     grid_size,
                     active_counts,
