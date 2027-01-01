@@ -742,6 +742,10 @@ energy, forces, parts = term.energy_forces_with_components(positions, cell)
 needs. The [adapter contract](#adapter-contract) and its limits apply here too. The solute
 must be neutral, the cell orthorhombic and the volume fixed.
 
+`from_artifact` evaluates all neural pairs of the solute. For a large solute, pass an
+`AceFFForceTerm` with [`neural_pairs="local"`](tensornet2.md) to the constructor. All arms
+then skip the neural pairs beyond the cutoff, and `dE` keeps every charge pair.
+
 ### Results for gates R0 to R7
 
 `current-verified` at `07b4c64` with MLX 0.33.0 on an Apple M5 Max. The reports of gates

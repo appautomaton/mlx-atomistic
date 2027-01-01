@@ -8,8 +8,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._session.model_contracts import require_model_units
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
 from mlx_atomistic.core import Cell
+from mlx_atomistic.mace import MACEForceTerm, MACEModel
 from mlx_atomistic.md import (
     LangevinThermostat,
     SimulationConfig,
@@ -35,7 +37,13 @@ from mlx_atomistic.prep.schema import (
     PreparedSystemMetadata,
     empty_indices,
 )
+from mlx_atomistic.qc.dispersion import D3ForceTerm
+from mlx_atomistic.qc.excited_grad import CISForceTerm
 from mlx_atomistic.qc.grad import QCForceTerm
+from mlx_atomistic.qc.mol_ks_grad import KSForceTerm
+from mlx_atomistic.qc.mol_tda_grad import TDAForceTerm
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM
+from mlx_atomistic.qc.qmmm import ElectrostaticQMMMForceTerm
 from mlx_atomistic.tensornet2 import (
     EV_TO_KJ_MOL_CODATA,
     AceFFForceTerm,
@@ -43,6 +51,7 @@ from mlx_atomistic.tensornet2 import (
     TensorNet2Weights,
 )
 from mlx_atomistic.units import MDUnitSystem
+from tests.helpers.mace_cases import small_config
 from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
 
 # Synthetic covalently-embedded peptide/chromophore topology (26 atoms total):
@@ -1720,3 +1729,226 @@ def test_covalent_cut_does_not_double_count_a_constrained_bond_or_invent_long_co
     np.testing.assert_array_equal(
         stripped.charges, strip_covalent_active_region(full, CR2_ACTIVE).charges
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Units and cluster checks of the built-in active-region terms
+# ---------------------------------------------------------------------------
+
+NANOMETER = MDUnitSystem(coordinates="nanometer")
+HARTREE_TO_KJ_MOL = 27.211386245988 * EV_TO_KJ_MOL_CODATA
+# O-H is active and stored out of order. Silicon carries the link atom, and one atom is
+# in the environment. The cell wall at x = 0 cuts the bond with the link atom. A `Cell`
+# is FP32, and these vectors are exact in both length units.
+CAPPED_ACTIVE = (2, 0)
+CAPPED_NUMBERS = (8, 1, 1)
+CAPPED_CELL = np.array([[8.75, 0.0, 0.0], [1.25, 8.75, 0.0], [-0.625, 1.25, 9.375]])
+CAPPED_POSITIONS = np.array(
+    [[0.93, 0.2, 0.1], [8.1, 1.45, 0.3], [0.05, 0.1, 0.0], [4.0, 4.0, 4.0]]
+)
+
+
+@pytest.mark.parametrize(
+    ("units", "other"),
+    [
+        ({}, None),
+        ({"energy": "kJ/mol"}, None),
+        ({"coordinates": "angstrom"}, NANOMETER),
+        ({"length": "nm"}, MDUnitSystem()),
+        ("complete", NANOMETER),
+    ],
+)
+def test_metadata_names_the_outer_units_only_with_a_length(units, other, tmp_path):
+    stripped = strip_covalent_active_region(_build_peptide_chromophore_system(), CR2_ACTIVE)
+    save_prepared_system(stripped, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    if units != "complete":
+        prepared_metadata = replace(stripped.metadata, units=units)
+        stripped = replace(stripped, metadata=prepared_metadata)
+        artifact = replace(
+            artifact, unit_system=None, metadata={**artifact.metadata, "units": units}
+        )
+    for term in (
+        CovalentMLMMForceTerm.from_prepared(stripped, lambda *_: None),
+        CovalentMLMMForceTerm.from_artifact(artifact, lambda *_: None),
+    ):
+        for system in (MDUnitSystem(), NANOMETER):
+            if system == other:
+                with pytest.raises(ValueError, match="'covalent_mlmm' reads positions in"):
+                    require_model_units([term], system)
+            else:
+                require_model_units([term], system)
+
+
+def _capped(active_term, *, numbers=CAPPED_NUMBERS, **options) -> CovalentMLMMForceTerm:
+    link = LinkAtomSpec(q1_local=0, q1_global=2, m1_global=1, scale=0.6)
+    return CovalentMLMMForceTerm(
+        active_term,
+        CAPPED_ACTIVE,
+        [link],
+        atom_count=4,
+        atomic_numbers=numbers,
+        active_bonds=[[2, 0]],
+        **options,
+    )
+
+
+def _random_mace(numbers=CAPPED_NUMBERS, **options) -> MACEForceTerm:
+    return MACEForceTerm(MACEModel(small_config(), seed=2027, dtype=mx.float64), numbers, **options)
+
+
+def _in_cell(term, positions, length=1.0):
+    """Evaluate Angstrom positions in the periodic cell, both scaled to the system's unit."""
+
+    cell = Cell.triclinic(CAPPED_CELL * length)
+    return term.energy_forces(mx.array(positions * length, dtype=mx.float64), cell=cell)
+
+
+def test_mace_cluster_is_the_same_in_angstrom_and_nanometers() -> None:
+    angstrom = _capped(_random_mace(), units=MDUnitSystem())
+    nanometer = _capped(_random_mace(), units=NANOMETER)
+    energy, forces = _in_cell(angstrom, CAPPED_POSITIONS)
+    energy_nm, forces_nm = _in_cell(nanometer, CAPPED_POSITIONS, 0.1)
+
+    # The model itself, on the cluster built by hand in Angstrom.
+    oxygen = CAPPED_POSITIONS[2]
+    silicon = CAPPED_POSITIONS[1] - CAPPED_CELL[0]
+    cluster = np.array([oxygen, CAPPED_POSITIONS[0], oxygen + 0.6 * (silicon - oxygen)])
+    direct, direct_forces = _random_mace().energy_forces(mx.array(cluster, dtype=mx.float64))
+    expected = np.zeros((4, 3))
+    f = np.asarray(direct_forces)
+    expected[[2, 0, 1]] = f[0] + 0.4 * f[2], f[1], 0.6 * f[2]
+
+    assert energy.item() == pytest.approx(direct.item(), rel=0, abs=1e-9)
+    np.testing.assert_allclose(np.asarray(forces), expected, rtol=0, atol=1e-9)
+    assert np.linalg.norm(expected[1]) > 1.0
+    assert (nanometer.length_scale, nanometer.energy_scale) == (10.0, 1.0)
+    assert energy_nm.item() == pytest.approx(energy.item(), rel=0, abs=1e-9)
+    np.testing.assert_allclose(np.asarray(forces_nm), 10.0 * expected, rtol=0, atol=1e-8)
+
+
+def test_mace_cluster_forces_match_energy_differences_through_the_link_atom() -> None:
+    term = _capped(_random_mace(), units=NANOMETER)
+    cell = Cell.triclinic(0.1 * CAPPED_CELL)
+    _, forces = _in_cell(term, CAPPED_POSITIONS, 0.1)
+    differences = _central_fd_forces(
+        lambda r: term.potential_energy(r, cell=cell), 0.1 * CAPPED_POSITIONS, eps=1e-5
+    )
+    np.testing.assert_allclose(np.asarray(forces), differences, rtol=0, atol=1e-4)
+    # Atom 1 only carries the link atom, and atom 3 is not part of the cluster.
+    assert np.linalg.norm(differences[1]) > 10.0
+    np.testing.assert_array_equal(np.asarray(forces)[3], 0.0)
+
+
+def test_mace_cluster_must_match_the_capped_atoms_and_be_isolated() -> None:
+    with pytest.raises(ValueError, match="expects 2 atoms.*has 3.*link atoms"):
+        _capped(_random_mace((8, 1)))
+    with pytest.raises(ValueError, match="expects 4 atoms.*has 3"):
+        _capped(_random_mace((8, 1, 1, 14)))
+    with pytest.raises(ValueError, match=r"do not match.*\[8, 1, 1\], got \[1, 8, 1\].*order"):
+        _capped(_random_mace((1, 8, 1)))
+    with pytest.raises(ValueError, match="MACEForceTerm.*periodic pbc.*isolated"):
+        _capped(_random_mace(pbc=(True, True, False)))
+    assert _capped(_random_mace(pbc=(False, False, False))).length_scale == 1.0
+
+
+def test_link_elements_are_checked_without_atomic_numbers() -> None:
+    def aceff(numbers):
+        raw, state = make_synthetic_tensornet2_fixture(seed=7, coulomb_cutoff=None)
+        config = TensorNet2Config.from_mapping(raw)
+        arrays = {name: mx.array(np.asarray(v, np.float32)) for name, v in state.items()}
+        return AceFFForceTerm(TensorNet2Weights.from_state_dict(arrays, config), config, numbers)
+
+    def mlip(numbers):
+        return MLIPForceTerm(_smooth_mlip_model, numbers, cutoff=6.0, periodic=False)
+
+    # Only the link hydrogen at the end is known. The elements of the active atoms are not.
+    for build in (_random_mace, D3ForceTerm, aceff, mlip):
+        _capped(build((1, 8, 1)), numbers=None)
+        with pytest.raises(ValueError, match=r"do not match.*link atoms \[1\] at the end"):
+            _capped(build((1, 1, 8)), numbers=None)
+
+
+MOLECULAR_UNITS = [
+    (kind, energy_unit)
+    for kind in (QCForceTerm, KSForceTerm, TDAForceTerm, CISForceTerm, D3ForceTerm)
+    for energy_unit in ("kJ/mol", "eV", "hartree", "kcal/mol")
+    # Only the Kohn-Sham terms accept kcal/mol.
+    if energy_unit != "kcal/mol" or kind in (KSForceTerm, TDAForceTerm)
+]
+
+
+@pytest.mark.parametrize("unit", ["angstrom", "bohr"])
+@pytest.mark.parametrize(("kind", "energy_unit"), MOLECULAR_UNITS)
+def test_molecular_terms_state_their_units(kind, energy_unit, unit) -> None:
+    options = {"unit": unit, "energy_unit": energy_unit}
+    if kind is D3ForceTerm:
+        term = kind(CAPPED_NUMBERS, **options)
+    else:
+        term = kind(CAPPED_NUMBERS, "sto-3g", **options)
+
+    for units, angstrom in ((None, 1.0), (MDUnitSystem(), 1.0), (NANOMETER, 10.0)):
+        adapter = _capped(term, units=units)
+        # The term's own factors convert Hartree and Hartree/Bohr to its units.
+        assert adapter.energy_scale * term._energy_scale == pytest.approx(HARTREE_TO_KJ_MOL)
+        assert adapter.energy_scale * adapter.length_scale * term._force_scale == pytest.approx(
+            HARTREE_TO_KJ_MOL * angstrom / BOHR_TO_ANGSTROM
+        )
+
+    with pytest.raises(ValueError, match=f"{kind.__name__}.*do not match"):
+        _capped(term, numbers=(1, 8, 1))
+
+
+def test_qmmm_term_uses_the_units_of_its_quantum_term() -> None:
+    quantum = KSForceTerm([1, 1], "sto-3g", unit="bohr", energy_unit="kcal/mol")
+    term = ElectrostaticQMMMForceTerm(quantum, [1, 2], [0], [0.1], atom_count=3)
+    adapter = _capped(term, units=NANOMETER)
+    assert adapter.length_scale == pytest.approx(10.0 / BOHR_TO_ANGSTROM)
+    assert adapter.energy_scale == pytest.approx(4.184)
+
+
+def test_explicit_scales_replace_the_known_units() -> None:
+    hartree = KSForceTerm(CAPPED_NUMBERS, "sto-3g", unit="bohr", energy_unit="hartree")
+    for term in (_random_mace(), hartree):
+        adapter = _capped(term, units=NANOMETER, length_scale=3.0, energy_scale=0.5)
+        assert (adapter.length_scale, adapter.energy_scale) == (3.0, 0.5)
+    explicit = _capped(_random_mace(), units=NANOMETER, length_scale=5.0, energy_scale=2.0)
+    energy, forces = _in_cell(explicit, CAPPED_POSITIONS, 0.2)
+    reference, reference_forces = _in_cell(_capped(_random_mace()), CAPPED_POSITIONS)
+    assert energy.item() == pytest.approx(2.0 * reference.item(), rel=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(forces), 10.0 * np.asarray(reference_forces), rtol=0, atol=1e-8
+    )
+
+
+def test_custom_term_keeps_unit_scales() -> None:
+    class Custom:
+        unit, energy_unit = "bohr", "hartree"
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            return mx.sum(positions), -mx.ones_like(positions)
+
+    adapter = _capped(Custom(), units=NANOMETER)
+    assert (adapter.length_scale, adapter.energy_scale) == (1.0, 1.0)
+
+
+def test_kohn_sham_cluster_is_the_same_in_other_units() -> None:
+    def evaluate(length, units, **options):
+        term = KSForceTerm([1, 1], "sto-3g", grid_level="coarse", backend="cpu", **options)
+        adapter = CovalentMLMMForceTerm(
+            term,
+            [0],
+            [LinkAtomSpec(q1_local=0, q1_global=0, m1_global=1, scale=0.6)],
+            atom_count=2,
+            atomic_numbers=[1, 1],
+            units=units,
+        )
+        positions = length * np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.35]])
+        energy, forces = adapter.energy_forces(mx.array(positions, dtype=mx.float64))
+        return energy.item(), np.asarray(forces)
+
+    energy, forces = evaluate(1.0, MDUnitSystem())
+    assert np.max(np.abs(forces)) > 10.0
+    energy_nm, forces_nm = evaluate(0.1, NANOMETER, unit="bohr", energy_unit="hartree")
+    assert energy_nm == pytest.approx(energy, rel=0, abs=1e-7)
+    np.testing.assert_allclose(forces_nm, 10.0 * forces, rtol=0, atol=1e-5)
