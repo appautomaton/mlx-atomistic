@@ -11,9 +11,13 @@ from math import ceil, pi, sqrt
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import _bounded_metal_limit_bytes
 from mlx_atomistic.dft._compact import _CompactBatch, _CompactBatchPlan, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
+    _local_force_sum,
+    _local_species,
+    _local_workspace_bytes,
     _periodic_positions,
     _periodic_pseudopotentials,
     _periodic_structure_factor,
@@ -76,8 +80,6 @@ def _per_ion_pseudopotentials(
 
 
 _positions = _periodic_positions
-_structure_factor = _periodic_structure_factor
-_LOCAL_FORCE_ION_CHUNK_SIZE = 16
 
 
 def _single_gth_local_coefficients(
@@ -121,19 +123,20 @@ def _gth_local_reciprocal_coefficients_cached(
     positions: Sequence[Sequence[float]],
     *,
     species_local_cache: dict[str, np.ndarray] | None = None,
+    admitted: bool = False,
 ) -> mx.array:
     centers = _positions(positions)
     per_ion = _per_ion_pseudopotentials(pseudopotential, int(centers.shape[0]))
+    if not admitted:
+        _admission.ensure_workspace(
+            _local_workspace_bytes(
+                basis.grid, per_ion, cache_species=species_local_cache is not None
+            )
+        )
     vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
     g2: np.ndarray | None = None
-    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
-    for pseudo, center in zip(per_ion, centers, strict=True):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(center)
     values = np.zeros(basis.grid.shape, dtype=np.complex128)
-    for fingerprint, (pseudo, species_centers) in grouped.items():
+    for fingerprint, (pseudo, ions) in _local_species(per_ion).items():
         single = (
             None
             if species_local_cache is None
@@ -145,10 +148,7 @@ def _gth_local_reciprocal_coefficients_cached(
             single = _single_gth_local_coefficients(pseudo, g2, basis.volume)
             if species_local_cache is not None:
                 species_local_cache[fingerprint] = single
-        values += single * _structure_factor(
-            vectors,
-            np.asarray(species_centers, dtype=np.float64),
-        )
+        values += single * _periodic_structure_factor(vectors, centers[ions])
     return mx.array(values.astype(np.complex64))
 
 
@@ -159,11 +159,13 @@ def _gth_local_potential_grid_cached(
     *,
     species_local_cache: dict[str, np.ndarray] | None = None,
 ) -> mx.array:
+    """Build the grid after the enclosing SCF, band, response or stress preflight."""
     coefficients = _gth_local_reciprocal_coefficients_cached(
         pseudopotential,
         basis,
         positions,
         species_local_cache=species_local_cache,
+        admitted=True,
     )
     return mx.real(mx.fft.ifftn(coefficients) * basis.grid.size)
 
@@ -235,56 +237,30 @@ def periodic_gth_local_forces(
         Local electron-ion forces with shape ``(n_ions, 3)`` in Hartree/bohr.
     """
 
+    return _gth_local_forces(density, pseudopotential, basis, positions, admitted=False)
+
+
+def _gth_local_forces(
+    density: mx.array,
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    admitted: bool,
+) -> mx.array:
     centers = _positions(positions)
-    ion_count = int(centers.shape[0])
-    per_ion = _per_ion_pseudopotentials(pseudopotential, ion_count)
-    density_array = mx.real(mx.array(density)).astype(mx.float32)
-    if density_array.shape != basis.grid.shape:
-        msg = "density shape must match the periodic FFT grid"
-        raise ValueError(msg)
-    density_finite = mx.all(mx.isfinite(density_array))
-    mx.eval(density_finite)
-    if not bool(density_finite):
-        msg = "density must contain only finite values"
-        raise ValueError(msg)
+    per_ion = _per_ion_pseudopotentials(pseudopotential, len(centers))
+    if not admitted:
+        _admission.ensure_workspace(_local_workspace_bytes(basis.grid, per_ion, forces=True))
+    g2: np.ndarray | None = None
 
-    density_reciprocal = mx.conjugate(mx.fft.fftn(density_array))
-    vectors_np = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    vectors_flat_np = vectors_np.reshape(-1, 3)
-    g2 = np.sum(vectors_np * vectors_np, axis=-1)
-    vectors = mx.array(vectors_np.astype(np.float32))
-    imaginary = mx.array(1j, dtype=mx.complex64)
-    density_vec = density_reciprocal[..., None] * imaginary * vectors * basis.grid.dv
+    def form_factor(pseudo: PseudopotentialData, vectors: np.ndarray) -> np.ndarray:
+        nonlocal g2
+        if g2 is None:
+            g2 = np.sum(vectors * vectors, axis=-1)
+        return _single_gth_local_coefficients(pseudo, g2, basis.volume)
 
-    grouped: dict[str, tuple[PseudopotentialData, list[int]]] = {}
-    for ion_index, pseudo in enumerate(per_ion):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(ion_index)
-
-    forces_by_ion: list[mx.array | None] = [None] * ion_count
-    for pseudo, ion_indices in grouped.values():
-        single = _single_gth_local_coefficients(pseudo, g2, basis.volume)
-        species_kernel = mx.reshape(
-            density_vec * mx.array(single.astype(np.float32))[..., None],
-            (-1, 3),
-        )
-        for start in range(0, len(ion_indices), _LOCAL_FORCE_ION_CHUNK_SIZE):
-            chunk_indices = ion_indices[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
-            chunk_centers = centers[chunk_indices]
-            dot_products = chunk_centers @ vectors_flat_np.T
-            phases = mx.array(np.exp(-1j * dot_products).astype(np.complex64))
-            chunk_forces = mx.real(mx.matmul(phases, species_kernel))
-            for local_index, ion_index in enumerate(chunk_indices):
-                forces_by_ion[ion_index] = chunk_forces[local_index]
-
-    result = mx.stack(
-        [force for force in forces_by_ion if force is not None],
-        axis=0,
-    ).astype(mx.float32)
-    mx.eval(result)
-    return result
+    return _local_force_sum(density, basis, centers, per_ion, form_factor)
 
 
 def _gth_radial(

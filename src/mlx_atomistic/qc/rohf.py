@@ -19,6 +19,7 @@ from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc import _memory
 from mlx_atomistic.qc._backend import (
+    _half_transform_info,
     bounded_qc_allocator,
     ensure_ozaki_available,
     ozaki_effective_budget,
@@ -328,7 +329,8 @@ class ROHFResult:
             ``"ozaki"``, or ``"mlx_fp32"``). Second-order steps, the first
             build at supplied orbitals and the final build of a converged
             ``"mlx_fp32"`` run always use the CPU in float64.
-        gemm_info: Recorded GEMM routing metadata from GPU-dispatched builds.
+        gemm_info: Recorded GEMM routes from Fock builds, including BLAS
+            fallbacks for exchange half-transforms on the Ozaki path.
         geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
             geometry used for SCF.
         basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
@@ -656,8 +658,7 @@ def _build_spin_exchange_ozaki(
                 min_dim=config.ozaki_min_dim,
                 min_ops=config.ozaki_min_ops,
             )
-            if info_ht.route == "gpu":
-                infos.append(info_ht)
+            infos.append(_half_transform_info(info_ht, "occupied"))
             l_pui = l_flat.reshape(bp, n_ao, n_occ)
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
             del l_flat, l_pui
@@ -677,8 +678,7 @@ def _build_spin_exchange_ozaki(
                     min_dim=config.ozaki_min_dim,
                     min_ops=config.ozaki_min_ops,
                 )
-                if info_ht.route == "gpu":
-                    infos.append(info_ht)
+                infos.append(_half_transform_info(info_ht, "occupied"))
                 l_pui[q0:q1] = l_sub.reshape(bq, n_ao, n_occ)
                 del l_sub
             l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)

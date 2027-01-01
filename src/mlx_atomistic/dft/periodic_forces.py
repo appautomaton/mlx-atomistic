@@ -18,6 +18,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicKPointResult,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_pseudopotential import _local_workspace_bytes
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_local_forces,
     _periodic_nonlocal_operator,
@@ -335,6 +336,7 @@ def periodic_scf_forces(
     nlcc_core = None
     grid_size = int(system.grid.size)
     validation_bytes = (24 if is_spin else 16) * grid_size
+    local_bytes = _local_workspace_bytes(system.grid, system.pseudopotentials, forces=True)
     if has_nlcc:
         nlcc_centers, per_ion, core_grids = _validated_upf_nlcc_ions(
             system.pseudopotentials,
@@ -371,12 +373,12 @@ def periodic_scf_forces(
         # MLX PBE XC evaluation plus host float64 v_xc staging (spin uses two channels).
         xc_bytes = (224 if is_spin else 120) * grid_size
         _admission.ensure_workspace(
-            max(forces_bytes, xc_bytes, core_bytes, validation_bytes)
+            max(forces_bytes, xc_bytes, core_bytes, validation_bytes + local_bytes)
             + (12 * grid_size if nlcc_core is None else 0)
             + (8 * grid_size if is_spin else 0)
         )
     else:
-        _admission.ensure_workspace(validation_bytes)
+        _admission.ensure_workspace(validation_bytes + local_bytes)
     density, _ = _validated_real_density_array(
         result.density,
         expected_count=system.electron_count,
