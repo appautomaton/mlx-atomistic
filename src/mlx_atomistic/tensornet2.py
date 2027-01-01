@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic import _admission
-from mlx_atomistic._metal_precision import linear_fp32
+from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic._tensornet_edges import LocalEdges, compact_edges
 from mlx_atomistic.core import as_mx_array
 
@@ -1282,6 +1282,9 @@ def _coulomb_per_atom(
     Sums over all ordered pairs ``i != j`` using ``_factor = 0.5 * k_e``, which
     matches upstream adding ``_factor * e_ij`` to both endpoints of each unique
     pair ``i < j``.
+
+    The distance kernel does not depend on the charge channel. The channels are therefore
+    contracted first, and every pair array has the shape ``(B, N, N)``.
     """
 
     fc = coulomb_damping(edge_weight, config.coulomb_damping_cutoff)
@@ -1296,11 +1299,10 @@ def _coulomb_per_atom(
         coul_mask = positive_mask & (edge_weight < rc)
         pair_kernel = inv_dist + k_rf * (edge_weight * edge_weight) - c_rf
 
-    q_prod = charges[:, :, None, :] * charges[:, None, :, :]
+    weighted = charges * (qweights / mx.sum(qweights))
+    q_pair = matmul_fp32(weighted, charges.swapaxes(1, 2))
     scale = (fc * pair_kernel) * coul_mask.astype(charges.dtype)
-    e_ij = (_COULOMB_HALF_HARTREE_BOHR_EV_A * scale[..., None]) * q_prod
-    e_pair = mx.sum(e_ij * qweights, axis=-1) / mx.sum(qweights)
-    return mx.sum(e_pair, axis=2)
+    return mx.sum((_COULOMB_HALF_HARTREE_BOHR_EV_A * scale) * q_pair, axis=2)
 
 
 def _zbl_per_atom(
@@ -1631,16 +1633,18 @@ def _admit_inference(
     steps = config.num_layers + 1
     charges = config.q_dim * steps
     # Compaction never shrinks physical arrays. Include damping, reaction
-    # field, ZBL and three pair products over the complete charge history.
+    # field and ZBL. Four more arrays hold the charge products summed over
+    # all channels, their contiguous form, the scaled kernel and the energies.
     setup = _PAIR_GEOMETRY + (_PAIR_COMPACTION if local_count is not None else 0)
-    physical = pairs * (setup + 16 + (24 if config.is_resp else 0) + 3 * charges)
+    physical = pairs * (setup + 16 + (24 if config.is_resp else 0) + 4)
 
     # Allow concurrently queued layers, even for inference without a tape.
     # The RESP message widths can differ, including from the atom width.
     widths = sum(config.mp_dim) if config.is_resp else hidden * config.num_layers
     atom_work = batch * atoms * (
         9 * (16 * hidden * steps + 12 * widths)  # Cartesian tensors and contractions
-        + 8 * charges + hidden * (config.output_mlp_num_layers + 2)
+        # Charge prediction, then the weighted and transposed Coulomb operands.
+        + (8 + 4) * charges + hidden * (config.output_mlp_num_layers + 2)
     )
     # Embedding: endpoint concatenation and projection, three radial
     # projections with bias, envelope, stacked and scaled features, vector

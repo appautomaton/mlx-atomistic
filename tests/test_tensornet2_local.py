@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic import _metal_precision
 from mlx_atomistic import tensornet2 as tn
 from mlx_atomistic.mlip_weights import load_mlip_safetensors_package
 from tests.helpers.metal import metal_device, require_strict_fp32
@@ -130,6 +131,91 @@ def test_separated_sites_still_have_long_range_forces():
             np.testing.assert_array_equal(rf[2], 0)
 
 
+def _coulomb_by_channel(qweights, config, charges, distance, inverse, positive, cutoff):
+    """Form every pair product per charge channel, as the code did before the contraction."""
+    kernel = inverse
+    if cutoff is not None:
+        eps = config.coulomb_epsilon_solvent
+        kernel = inverse + distance**2 * (eps - 1) / (2 * eps + 1) / cutoff**3
+        kernel = kernel - 3 * eps / (2 * eps + 1) / cutoff
+        positive = positive & (distance < cutoff)
+    scale = tn.coulomb_damping(distance, config.coulomb_damping_cutoff) * kernel
+    scale = scale * positive.astype(charges.dtype) * tn._COULOMB_HALF_HARTREE_BOHR_EV_A
+    products = charges[:, :, None, :] * charges[:, None, :, :]
+    channels = mx.sum(scale[..., None] * products * qweights, axis=-1) / mx.sum(qweights)
+    return mx.sum(channels, axis=2)
+
+
+def _coulomb_case(channels, dtype):
+    rng = np.random.default_rng(channels)
+    weights = mx.array(([0.0] * (channels // 3) + [0.5, 1.0, 2.0] * channels)[:channels], dtype)
+    mask = mx.array(np.arange(7) < np.array([[7], [5]]))
+    charges = mx.array(rng.normal(size=(2, 7, channels)), dtype) * mask[..., None]
+    return weights, mask, charges, mx.array(rng.normal(size=(2, 7, 3)) * 3, dtype)
+
+
+def _coulomb_sum(energy, weights, mask, cutoff):
+    config = tn.TensorNet2Config()
+
+    def total(charges, positions):
+        geometry = tn._pairwise_geometry(positions, mask, 0.0, 5.0)
+        atoms = energy(weights, config, charges, geometry[0], geometry[1], geometry[4], cutoff)
+        return mx.sum(atoms * mx.arange(1, 8)), atoms
+
+    return total
+
+
+@pytest.mark.parametrize("block_product", [False, True], ids=["plain", "block"])
+@pytest.mark.parametrize("cutoff", [None, 6.0], ids=["gas", "reaction-field"])
+@pytest.mark.parametrize("channels", [1, 48])
+def test_contracted_charges_give_the_same_coulomb_sum(monkeypatch, channels, cutoff, block_product):
+    # MLX has the block product only in FP32. Metal uses it when plain products round to TF32.
+    dtype, rtol = (mx.float32, 3e-5) if block_product else (mx.float64, 1e-12)
+    monkeypatch.setattr(_metal_precision, "_uses_block_matmul", lambda: block_product)
+    weights, mask, charges, positions = _coulomb_case(channels, dtype)
+
+    def derivatives(energy):
+        total = _coulomb_sum(energy, weights, mask, cutoff)
+        gradient = mx.grad(lambda q, x: total(q, x)[0], argnums=(0, 1))
+
+        def squared_gradient(q, x):
+            dq, dx = gradient(q, x)
+            return mx.sum(dq * dq) + mx.sum(dx * dx)
+
+        second = mx.grad(squared_gradient, argnums=(0, 1))
+        return total(charges, positions)[1], *gradient(charges, positions), *second(
+            charges, positions
+        )
+
+    for got, want in zip(
+        derivatives(tn._coulomb_per_atom), derivatives(_coulomb_by_channel), strict=True
+    ):
+        want = np.asarray(want)
+        assert np.max(np.abs(want)) > 0.01
+        np.testing.assert_allclose(got, want, rtol=0, atol=rtol * np.max(np.abs(want)))
+
+
+def test_coulomb_graph_has_no_pair_array_per_charge_channel():
+    weights, mask, charges, positions = _coulomb_case(48, mx.float32)
+
+    def shapes(energy):
+        total = _coulomb_sum(energy, weights, mask, None)
+        found = set()
+
+        def record(step):
+            if step["type"] == "primitive":
+                found.update(shape for _, shape, _ in step["outputs"])
+
+        gradient = mx.grad(lambda q, x: total(q, x)[0], argnums=(0, 1))
+        mx.export_function(record, gradient, charges, positions)
+        return found
+
+    assert (2, 7, 7, 48) in shapes(_coulomb_by_channel)
+    contracted = shapes(tn._coulomb_per_atom)
+    assert (2, 7, 7) in contracted
+    assert (2, 7, 7, 48) not in contracted
+
+
 def _pair_rows(monkeypatch, weights):
     embedding = weights.embedding
     projections = [
@@ -226,7 +312,7 @@ def test_local_validation_and_workspace(monkeypatch):
     for n in (128, 256):
         tn._admit_inference(model[1], (1, n), forces=True, local_count=n)
     tn._admit_inference(model[1], (1, 256), forces=True)
-    # Even at fixed degree, the physical pairs and all charge products remain dense.
+    # Even at fixed degree, the physical pairs remain dense.
     assert 2 * sizes[0] < sizes[1] < sizes[2]
 
 
