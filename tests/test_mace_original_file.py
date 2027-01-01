@@ -31,10 +31,37 @@ EXACT = {"energy": 1e-11, "derivative": 1e-10}
 ROUNDED = {"energy": 1e-6, "derivative": 1e-5}
 
 HEADS = ("omega", "alpha")
+NONLINEAR = "RealAgnosticResidualNonLinearInteractionBlock"
 CASES = {
     "scalar": Settings(hidden="4x0e", l_max=3, correlation=3, heads=HEADS),
     "vector": Settings(l_max=3, correlation=3, heads=HEADS, agnesi=True, one_product=True),
     "tensor": Settings(hidden="3x0e+3x1o+3x2e", correlation=3, heads=HEADS, reduced=True),
+    # The parts of MACE-MH-1 with small numbers of channels.
+    "nonlinear": Settings(
+        first=NONLINEAR,
+        later=NONLINEAR,
+        apply_cutoff=False,
+        hidden="6x0e+6x1o",
+        edge="3x0e+3x1o",
+        edge_first=True,
+        l_max=3,
+        correlation=3,
+        one_product=True,
+        agnesi=True,
+        repulsion=True,
+        heads=HEADS,
+    ),
+    "nonlinear, other options": Settings(
+        first=NONLINEAR,
+        later=NONLINEAR,
+        apply_cutoff=False,
+        hidden="3x0e+3x1o+3x2e",
+        correlation=2,
+        layers=3,
+        readout="NonLinearBiasReadoutBlock",
+        old_gate=True,
+        heads=HEADS,
+    ),
 }
 NUMBERS = np.array([8, 1, 6, 1, 8])
 POSITIONS = np.array(
@@ -228,8 +255,8 @@ def test_a_file_with_several_heads_needs_one_of_its_names(original, head):
 
 def test_an_unsupported_network_is_refused_before_any_calculation(tmp_path):
     path = tmp_path / "network.model"
-    path.write_bytes(archive(random_record(Settings(repulsion=True))))
-    with pytest.raises(ValueError, match="repulsion"):
+    path.write_bytes(archive(random_record(Settings(apply_cutoff=False))))
+    with pytest.raises(ValueError, match="cutoff"):
         MACEModel.load(path)
 
 
