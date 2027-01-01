@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Protocol
 
@@ -77,6 +77,9 @@ class SCFGuess:
     n_electrons: int
     lindep_ao: float
     is_atomic: bool = False
+    # Set by a force term that discards an unconverged run from this guess. See `_is_tentative`
+    # in mol_ks.py.
+    _is_tentative: bool = field(default=False, repr=False)
 
     @property
     def initial_density(self) -> _Density | None:
@@ -476,7 +479,8 @@ class _PreviousSCF:
     """The state that a force term keeps for the start of its next SCF.
 
     It holds AO matrices and the basis, but no integrals, RI factors or grid.
-    ``settings`` are the options of the term that defined the calculation.
+    ``settings`` are the options of the term that define its SCF. Point charges are not among
+    them, because they move at every step of a QM/MM run.
     """
 
     result: _Result
@@ -522,6 +526,7 @@ def _run_from_previous[GradientT: _GradientWithSCF](
                 target_basis=basis,
                 lindep_ao=lindep_ao,
             )
+            guess = replace(guess, _is_tentative=True)
     gradient = None
     if guess is not None:
         with suppress(_SCFConvergenceError):

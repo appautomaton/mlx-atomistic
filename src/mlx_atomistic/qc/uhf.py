@@ -49,6 +49,7 @@ from mlx_atomistic.qc._validation import (
     _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
+    _SCFConvergenceError,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
     _validate_scf_guess,
@@ -2081,7 +2082,7 @@ def run_uhf(
                         f"RI-UHF Fock matrix or energy diverged to non-finite values "
                         f"at iteration {it}"
                     )
-                    raise ValueError(msg)
+                    raise _SCFConvergenceError(msg)
 
                 if c_occ_a is not None:
                     f_orth_a = ortho.T @ f_a @ ortho
@@ -2100,7 +2101,7 @@ def run_uhf(
                 max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
                 if not np.isfinite(max_err):
                     msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
-                    raise ValueError(msg)
+                    raise _SCFConvergenceError(msg)
                 if it == 1 and is_density_given and max_err <= cfg.grad_tol:
                     callers_state = (p_a, p_b)
 
@@ -2295,7 +2296,8 @@ def run_uhf(
                 f_orth, p_orth = ortho.T @ fock @ ortho, u[:, :n] @ u[:, :n].T
                 error = max(error, float(np.max(np.abs(f_orth @ p_orth - p_orth @ f_orth))))
             if not np.all(np.isfinite((error, *build[2:]))):
-                raise ValueError("RI-UHF diverged to non-finite values after a saddle point")
+                msg = "RI-UHF diverged to non-finite values after a saddle point"
+                raise _SCFConvergenceError(msg)
             _, gradient, _ = uhf_orbital_blocks(mo_coeff, focks, n_occ)
             return UHFPoint(u_orth, mo_coeff, focks, gradient, error, build[2], build[3])
 

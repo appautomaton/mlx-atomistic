@@ -54,6 +54,7 @@ from mlx_atomistic.qc._validation import (
     _atomic_columns,
     _require_optional_eri_precision,
     _scf_overlap_mask,
+    _SCFConvergenceError,
     _validate_scf_guess,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
@@ -1897,6 +1898,15 @@ def _has_lowest_occupied(eps: np.ndarray, n_occ: int, tol: float) -> bool:
     return n_occ in (0, eps.size) or bool(eps[n_occ - 1] <= eps[n_occ] + tol)
 
 
+def _is_tentative(guess: SCFGuess | None) -> bool:
+    """Return whether the caller discards a run from this guess if it does not converge.
+
+    The solver then gives no warning about the unconverged run.
+    """
+
+    return guess is not None and guess._is_tentative
+
+
 def _warn_about_left_state(
     name: str,
     left: tuple[np.ndarray, ...] | None,
@@ -2243,7 +2253,7 @@ def run_rks(
 
                 if not (np.all(np.isfinite(fock)) and math.isfinite(e_tot)):
                     msg = f"RI-RKS Fock matrix or energy diverged at iteration {it}"
-                    raise ValueError(msg)
+                    raise _SCFConvergenceError(msg)
 
                 if held is not None:
                     if e_tot >= held_energy - _MOVED_ENERGY_MARGIN_HA:
@@ -2333,7 +2343,7 @@ def run_rks(
         density = 2.0 * p_spin
     _warn_about_left_state(
         "RI-RKS",
-        p_left,
+        None if _is_tentative(initial_guess) else p_left,
         p_left if p_start is None and initial_density is not None else p_start,
         (p_orth, p_orth),
         converged=converged,
@@ -2638,7 +2648,8 @@ def run_uks(
             "state. Check the charge on each fragment. To keep a chosen state, pass its densities "
             "as initial_density."
         )
-        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        if not _is_tentative(initial_guess):
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
         result = retry if is_lower else result
     elif result.converged and is_lower:
         msg = (
@@ -3022,7 +3033,7 @@ def _run_uks_scf(
                     and math.isfinite(e_tot)
                 ):
                     msg = f"RI-UKS Fock matrix or energy diverged at iteration {it}"
-                    raise ValueError(msg)
+                    raise _SCFConvergenceError(msg)
 
                 if held is not None:
                     if e_tot >= held_energy - _MOVED_ENERGY_MARGIN_HA and not has_steep_vxc:
@@ -3052,7 +3063,7 @@ def _run_uks_scf(
                 max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
                 if not math.isfinite(max_err):
                     msg = f"RI-UKS orbital gradient diverged at iteration {it}"
-                    raise ValueError(msg)
+                    raise _SCFConvergenceError(msg)
 
                 if (
                     it >= 2
@@ -3227,7 +3238,7 @@ def _run_uks_scf(
     if converged or not has_steep_vxc:
         _warn_about_left_state(
             "RI-UKS",
-            p_left,
+            None if _is_tentative(initial_guess) else p_left,
             p_left if p_start is None and is_start_chosen else p_start,
             (p_orth_a, p_orth_b),
             converged=converged,

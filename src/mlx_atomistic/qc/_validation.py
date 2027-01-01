@@ -82,7 +82,7 @@ def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray, name: str) -> None
 
 
 class _SCFConvergenceError(ValueError):
-    """The SCF of a gradient did not converge. Public functions document it as a `ValueError`."""
+    """A molecular SCF did not converge or diverged. Public functions document a `ValueError`."""
 
 
 def _scf_overlap_mask(values: np.ndarray, cutoff: float) -> np.ndarray:

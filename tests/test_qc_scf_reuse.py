@@ -1,6 +1,8 @@
 """CPU checks for molecular force terms that start the SCF from the previous geometry."""
 
 import gc
+import re
+import warnings
 import weakref
 from dataclasses import replace
 
@@ -16,19 +18,30 @@ from mlx_atomistic.qc import (
     PointChargeField,
     QCForceTerm,
     RHFConfig,
+    RIMP2Config,
+    RIMP2GradientConfig,
+    RKSConfig,
     UHFConfig,
     UKSConfig,
+    build_molecular_grid,
+    build_ri_integrals,
     grad,
     load_basis,
+    mol_ks,
     mol_ks_grad,
     project_scf_guess,
+    resolve_functional,
+    rhf,
     run_rhf_gradient,
     run_rimp2_gradient,
     run_riump2_gradient,
+    run_rks,
     run_rks_gradient,
     run_uhf_gradient,
+    run_uks,
     run_uks_gradient,
     scf_guess,
+    uhf,
 )
 from mlx_atomistic.qc._validation import compute_geometry_basis_fingerprint
 
@@ -107,13 +120,26 @@ def solves(monkeypatch):
 
     class Solves(list):
         change = staticmethod(lambda guess, result: result)
+        has_guess = False  # Whether the running solve started from a guess.
+
+        def __init__(self):
+            super().__init__()
+            self.errors = []
 
         def watch(self, method):
             module, name = METHODS[method][:2]
             solver = getattr(module, name)
 
             def solve(*args, initial_guess=None, **options):
-                result = solver(*args, initial_guess=initial_guess, **options)
+                self.has_guess = initial_guess is not None
+                try:
+                    result = solver(*args, initial_guess=initial_guess, **options)
+                except ValueError as error:
+                    self.append((initial_guess, None))
+                    self.errors.append(str(error))
+                    raise
+                finally:
+                    self.has_guess = False
                 self.append((initial_guess, result.iterations))
                 return self.change(initial_guess, result)
 
@@ -300,6 +326,129 @@ def test_failed_scf_with_a_guess_is_repeated_once_from_the_default_start(method,
         evaluate(build(method), first)
 
 
+@pytest.mark.parametrize(
+    ("method", "value", "message"),
+    [
+        ("rhf", np.nan, "fock must contain only finite values"),
+        ("uhf", np.nan, "RI-UHF Fock matrix or energy diverged"),
+        ("uhf", 1e308, "RI-UHF orbital gradient diverged"),
+        ("uhf", "saddle point", "RI-UHF diverged to non-finite values after a saddle point"),
+        ("rks", np.nan, "RI-RKS Fock matrix or energy diverged"),
+        ("uks", np.nan, "RI-UKS Fock matrix or energy diverged"),
+        ("uks", 5e307, "RI-UKS orbital gradient diverged"),
+    ],
+)
+def test_diverged_scf_with_a_guess_is_repeated_from_the_default_start(
+    method, value, message, solves, monkeypatch
+):
+    solves.watch(method)
+    module, builder = {
+        "rhf": (rhf, "_build_exchange_half"),
+        "uhf": (uhf, "_build_fock_and_energy"),
+        "rks": (mol_ks, "build_vxc_matrix"),
+        "uks": (mol_ks, "build_vxc_matrix_uks"),
+    }[method]
+    build_fock, check_saddle = getattr(module, builder), uhf._check_saddle_point
+    broken = np.nan if value == "saddle point" else value
+    is_searching = value != "saddle point"
+
+    def diverge(*args, **options):
+        outputs = build_fock(*args, **options)
+        if not (solves.has_guess and is_searching):
+            return outputs
+        # NaN also reaches the energies. A large finite matrix only overflows in the commutator.
+        return tuple(
+            np.full_like(output, broken) if getattr(output, "ndim", 0) == 2
+            else broken if isinstance(output, float) and np.isnan(broken)
+            else output
+            for output in outputs
+        )
+
+    def follow(config, point, evaluate_point, *args, **options):
+        nonlocal is_searching
+        if solves.has_guess and value == "saddle point":
+            is_searching = True
+            try:
+                evaluate_point(point.u_orth)
+            finally:
+                is_searching = False
+        return check_saddle(config, point, evaluate_point, *args, **options)
+
+    monkeypatch.setattr(module, builder, diverge)
+    monkeypatch.setattr(uhf, "_check_saddle_point", follow)
+    first = METHODS[method][3]
+    term = build(method, reuse_previous_scf=True)
+    evaluate(term, first)
+    with np.errstate(over="ignore", invalid="ignore"):
+        repeated = evaluate(term, first + STEP)
+    assert [start is None for start in solves.starts] == [True, False, True]
+    assert len(solves.errors) == 1 and re.match(message, solves.errors[0])
+    assert_same(repeated, evaluate(build(method), first + STEP))
+    # The state of the default start is the one that is kept.
+    assert term._previous_scf.system == molecule(method, first + STEP)
+
+
+def test_discarded_run_gives_no_charge_transfer_warning(solves, monkeypatch):
+    solves.watch("uks")
+    moved, is_default_suspect = mol_ks._softened_moved_electrons, False
+
+    def suspect(*args):
+        return 1.0 if solves.has_guess or is_default_suspect else moved(*args)
+
+    monkeypatch.setattr(mol_ks, "_softened_moved_electrons", suspect)
+    term = build("uks", reuse_previous_scf=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        evaluate(term, AMINO)
+        repeated = evaluate(term, AMINO + STEP)
+    assert [start is None for start in solves.starts] == [True, False, True]
+    assert_same(repeated, evaluate(build("uks"), AMINO + STEP))
+
+    # The default start still explains itself, once.
+    is_default_suspect = True
+    with (
+        pytest.warns(RuntimeWarning, match="reported as not converged") as caught,
+        pytest.raises(ValueError, match="charge-transfer test"),
+    ):
+        evaluate(term, AMINO)
+    assert len(caught) == 1
+
+
+@pytest.mark.parametrize("restricted", [True, False])
+def test_only_a_discarded_run_hides_that_it_left_a_stationary_state(restricted):
+    hydrogen = MolecularSystem.from_positions(["H", "H"], [[0, 0, 0], [0, 0, 1.4]], unit="bohr")
+    basis = load_basis(hydrogen, "sto-3g")
+    integrals = build_ri_integrals(hydrogen, basis)
+    grid = build_molecular_grid(hydrogen, level="coarse")
+    solve, config = (run_rks, RKSConfig) if restricted else (run_uks, UKSConfig)
+    options = {} if restricted else {"spin": 0}
+
+    def run(**settings):
+        return solve(
+            integrals, basis, grid, functional="lda", config=config(**settings), **options, **start
+        )
+
+    start = {}
+    ground = run()
+    guess = project_scf_guess(
+        ground,
+        source_system=hydrogen,
+        source_basis=basis,
+        target_system=hydrogen,
+        target_basis=basis,
+    )
+    # Both electrons in the upper orbital. Symmetry makes this state stationary.
+    upper = (ground.mo_coefficients if restricted else ground.mo_coefficients_alpha)[:, 1:]
+    guess = replace(guess, occupied_coefficients=(upper,) * (1 if restricted else 2))
+    start = {"initial_guess": guess}
+    with pytest.warns(RuntimeWarning, match="not converged. It reached a stationary state"):
+        assert not run(max_iterations=2).converged
+    start = {"initial_guess": replace(guess, _is_tentative=True)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert not run(max_iterations=2).converged
+
+
 def test_failed_run_is_released_before_the_default_start(solves):
     factors = []
 
@@ -388,26 +537,112 @@ def test_reset_history_drops_the_state(solves):
     assert solves.starts == [None] * 3
 
 
+# One row for each setting of the SCF that the term compares itself. The last entry is the method
+# whose solver runs after the change.
+SCF_SETTINGS = [
+    ("rhf", "rhf_config", RHFConfig(energy_tol=1e-11), "rhf"),
+    ("rhf", "method", "uhf", "uhf"),
+    ("rhf", "aux_basis", "def2-tzvp-jkfit", "rhf"),
+    ("rhf", "lindep", 1e-11, "rhf"),
+    ("rhf", "pair_screen_tol", 1e-14, "rhf"),
+    ("rhf", "schwarz_tol", 1e-11, "rhf"),
+    ("rhf", "eri_precision", "fp64", "rhf"),
+    ("rhf", "eri_backend", "cpu", "rhf"),
+    ("rhf", "backend", "auto", "rhf"),
+    ("uhf", "uhf_config", UHFConfig(energy_tol=1e-11), "uhf"),
+    ("rks", "rks_config", RKSConfig(energy_tol=1e-11), "rks"),
+    ("rks", "functional", resolve_functional("lda"), "rks"),
+    ("rks", "grid_level", "medium", "rks"),
+    ("rks", "unrestricted", True, "uks"),
+    ("rks", "aux_basis", "def2-tzvp-jkfit", "rks"),
+    ("rks", "lindep", 1e-11, "rks"),
+    ("rks", "pair_screen_tol", 1e-14, "rks"),
+    ("rks", "schwarz_tol", 1e-11, "rks"),
+    ("rks", "eri_precision", "fp64", "rks"),
+    ("rks", "eri_backend", "cpu", "rks"),
+    ("rks", "backend", "auto", "rks"),
+    ("uks", "uks_config", UKSConfig(energy_tol=1e-11), "uks"),
+]
+
+
 @pytest.mark.parametrize(
-    ("method", "changes"),
+    ("method", "name", "value", "solver"), SCF_SETTINGS, ids=lambda item: str(item)[:20]
+)
+def test_changed_scf_setting_drops_the_state(method, name, value, solver, solves, monkeypatch):
+    # ``auto`` must not choose Metal here.
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
+    for watched in {method, solver}:
+        solves.watch(watched)
+    first = METHODS[method][3]
+    term = build(method, reuse_previous_scf=True)
+    evaluate(term, first)
+    assert getattr(term, name) != value
+    setattr(term, name, value)
+    evaluate(term, first + STEP)
+    assert solves.starts == [None, None]
+    # The state with the new setting is used again.
+    evaluate(term, first)
+    assert solves.starts[2] is not None
+
+
+@pytest.mark.parametrize(
+    ("method", "name", "value", "reason"),
     [
-        ("rhf", {"rhf_config": RHFConfig(energy_tol=1e-11)}),
-        ("rhf", {"method": "uhf"}),
-        ("rhf", {"charge": 2}),
-        ("rhf", {"basis": "def2-svp"}),
-        ("rks", {"functional": mol_ks_grad.resolve_functional("lda")}),
-        ("rks", {"unrestricted": True}),
+        ("rhf", "charge", 2, "same ordered elements, charge and spin"),
+        ("rhf", "symbols", ("S", "H", "H"), "same ordered elements, charge and spin"),
+        ("uhf", "spin", 3, "same ordered elements, charge and spin"),
+        ("rhf", "basis", "def2-svp", "identical orbital basis"),
+        ("rhf", "spherical", False, "identical orbital basis"),
+        ("rks", "symbols", ("S", "H", "H"), "same ordered elements, charge and spin"),
+        ("rks", "basis", "def2-svp", "identical orbital basis"),
     ],
 )
-def test_changed_settings_drop_the_state(method, changes, solves):
+@pytest.mark.filterwarnings("ignore:RI-UHF converged to a saddle point")
+def test_projection_refuses_another_molecule_or_basis(
+    method, name, value, reason, solves, monkeypatch
+):
+    # The term does not compare these inputs itself.
+    solves.watch(method)
+    project, refusals = scf_guess.project_scf_guess, []
+
+    def recorded(*args, **kwargs):
+        try:
+            return project(*args, **kwargs)
+        except ValueError as error:
+            refusals.append(str(error))
+            raise
+
+    monkeypatch.setattr(scf_guess, "project_scf_guess", recorded)
+    first = METHODS[method][3]
+    term = build(method, reuse_previous_scf=True)
+    evaluate(term, first)
+    setattr(term, name, value)
+    evaluate(term, first + STEP)
+    assert len(refusals) == 1 and reason in refusals[0]
+    assert solves.starts == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("method", "name", "value"),
+    [
+        ("rhf", "point_charges", PointChargeField(np.array([[0.0, 0.0, 7.0]]), np.array([0.3]))),
+        ("rhf", "method", "rimp2"),
+        ("mp2", "grad_config", RIMP2GradientConfig(cphf_tol=1e-10)),
+        ("mp2", "mp2_config", RIMP2Config(frozen_core=True)),
+        ("mp2", "aux_basis_mp2", "def2-svp-ri"),
+        ("rks", "point_charges", PointChargeField(np.array([[0.0, 0.0, 7.0]]), np.array([0.3]))),
+    ],
+    ids=lambda item: str(item)[:20],
+)
+def test_point_charges_and_options_after_the_scf_keep_the_state(method, name, value, solves):
     solves.watch(method)
     term, fresh = build(method, reuse_previous_scf=True), build(method)
     evaluate(term, WATER)
-    for name, value in changes.items():
-        setattr(term, name, value)
-        setattr(fresh, name, value)
-    assert_same(evaluate(term, WATER), evaluate(fresh, WATER))
-    assert not any(solves.starts)
+    for changed in (term, fresh):
+        setattr(changed, name, value)
+    warm, cold = (evaluate(changed, WATER + STEP) for changed in (term, fresh))
+    assert [start is None for start in solves.starts] == [True, False, True]
+    assert_close(warm, cold, "mp2" if "mp2" in getattr(term, "method", "") else method)
 
 
 @pytest.mark.parametrize("method", ["mp2", "uks"])

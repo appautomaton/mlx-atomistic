@@ -289,12 +289,21 @@ term = qc.QCForceTerm(
   basis the count can even rise by one or two. For a small molecule with
   Hartree–Fock, the projection can take longer than the iterations it saves.
 - **Default start.** The term falls back to it if the projection is refused, for
-  example after a large move, or if the SCF does not converge from the previous
-  state. Other errors are reported.
+  example after a large move, or if the SCF from the previous state diverges or
+  does not converge. Such a run is discarded, and RKS and UKS then give no
+  warning about it. Other errors are reported.
 - **Failures.** The state is replaced only after energy and forces have
   succeeded. A repeated evaluation therefore starts from the same state again.
-  Call `term.reset_history()` to start without it. A change of the settings of
-  the term drops the state too.
+  Call `term.reset_history()` to start without it.
+- **Changed settings.** Other elements, another charge, spin or orbital basis and
+  other SCF settings drop the state. SCF settings are the restricted or
+  unrestricted treatment, the functional, the grid level, the SCF config, its
+  auxiliary basis, and the thresholds, precision and backends of the integrals.
+  Options that act after the SCF keep it, such as `mp2_config`, `aux_basis_mp2`
+  and the Z-vector limits in `grad_config`.
+- **Point charges.** New point charges keep the state too, because they move at
+  every step of a QM/MM run. After a large change of the field, call
+  `term.reset_history()` for a fresh start.
 - **Memory.** The term keeps the matrices of one SCF result, which are 4 to 9
   square matrices in the number of basis functions. It keeps no integrals and no
   grid. The matrices count as memory in use when the next SCF asks for its share

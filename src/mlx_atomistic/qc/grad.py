@@ -6081,6 +6081,7 @@ class QCForceTerm:
     def reset_history(self) -> None:
         """Forget the previous SCF state, so that the next SCF uses the default start.
 
+        Call it after a large change of the point charges, which alone do not drop the state.
         Without ``reuse_previous_scf=True`` there is no such state, and this does nothing.
         """
 
@@ -6320,7 +6321,7 @@ class QCForceTerm:
         """Run a gradient from the previous state and return the state to keep."""
 
         # Public attributes can be assigned. Elements, charge, spin and basis are checked by the
-        # projection, and the other inputs of the SCF here.
+        # projection, and the other settings of the SCF here. Point charges keep the state.
         config: RHFConfig | UHFConfig
         if self.method in ("uhf", "riump2"):
             config = _DEFAULT_GRAD_UHF_CONFIG if self.uhf_config is None else self.uhf_config
