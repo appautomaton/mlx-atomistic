@@ -660,6 +660,65 @@ class _TorchArchive:
         return _materialize_tensor(spec, self.zip_file, self.entries, self.prefix, self.byteorder)
 
 
+def _zip_members(infos: list[Any]) -> tuple[dict[str, Any], str]:
+    """Check the members of a PyTorch archive and return them by name with their common folder."""
+    if not infos:
+        raise ValueError("Checkpoint ZIP archive is empty")
+    if len(infos) > _MAX_ZIP_ENTRIES:
+        raise ValueError(
+            f"Checkpoint ZIP entry count {len(infos)} exceeds limit {_MAX_ZIP_ENTRIES}"
+        )
+
+    seen_names: set[str] = set()
+    prefixes: set[str] = set()
+    entry_map: dict[str, Any] = {}
+    total_uncompressed = 0
+
+    for info in infos:
+        if info.filename in seen_names:
+            raise ValueError(f"Duplicate ZIP entry detected: {info.filename!r}")
+        seen_names.add(info.filename)
+        if info.flag_bits & 0x1:
+            raise ValueError(f"Encrypted ZIP entry rejected: {info.filename!r}")
+        unix_mode = info.external_attr >> 16
+        if stat.S_ISLNK(unix_mode):
+            raise ValueError(f"ZIP symlink entry rejected: {info.filename!r}")
+        logical = _validate_zip_member_name(info.filename)
+        prefixes.add(logical.parts[0])
+        if info.is_dir():
+            continue
+        if info.file_size < 0 or info.file_size > _MAX_SINGLE_ENTRY_BYTES:
+            raise ValueError(
+                f"ZIP entry {info.filename!r} exceeds size limit: {info.file_size}"
+            )
+        total_uncompressed += info.file_size
+        if total_uncompressed > _MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                f"Total uncompressed ZIP size exceeds {_MAX_TOTAL_UNCOMPRESSED_BYTES}"
+            )
+        if info.file_size > 0:
+            if info.compress_size <= 0:
+                raise ValueError(
+                    f"Invalid zero compressed size for ZIP entry {info.filename!r}"
+                )
+            if (
+                info.file_size > 1024
+                and (info.file_size / info.compress_size) > _MAX_COMPRESSION_RATIO
+            ):
+                raise ValueError(
+                    f"ZIP entry {info.filename!r} exceeds compression ratio limit "
+                    f"({_MAX_COMPRESSION_RATIO})"
+                )
+        entry_map[logical.as_posix()] = info
+
+    if len(prefixes) != 1:
+        raise ValueError(
+            "Checkpoint ZIP must have exactly one top-level prefix, "
+            f"found {sorted(prefixes)}"
+        )
+    return entry_map, next(iter(prefixes))
+
+
 @contextmanager
 def _open_torch_archive(
     path: str | Path,
@@ -689,62 +748,7 @@ def _open_torch_archive(
             raise ValueError(f"Checkpoint is not a valid ZIP archive: {source_path}") from error
 
         with zf:
-            infos = zf.infolist()
-            if not infos:
-                raise ValueError("Checkpoint ZIP archive is empty")
-            if len(infos) > _MAX_ZIP_ENTRIES:
-                raise ValueError(
-                    f"Checkpoint ZIP entry count {len(infos)} exceeds limit {_MAX_ZIP_ENTRIES}"
-                )
-
-            seen_names: set[str] = set()
-            prefixes: set[str] = set()
-            entry_map: dict[str, Any] = {}
-            total_uncompressed = 0
-
-            for info in infos:
-                if info.filename in seen_names:
-                    raise ValueError(f"Duplicate ZIP entry detected: {info.filename!r}")
-                seen_names.add(info.filename)
-                if info.flag_bits & 0x1:
-                    raise ValueError(f"Encrypted ZIP entry rejected: {info.filename!r}")
-                unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode):
-                    raise ValueError(f"ZIP symlink entry rejected: {info.filename!r}")
-                logical = _validate_zip_member_name(info.filename)
-                prefixes.add(logical.parts[0])
-                if info.is_dir():
-                    continue
-                if info.file_size < 0 or info.file_size > _MAX_SINGLE_ENTRY_BYTES:
-                    raise ValueError(
-                        f"ZIP entry {info.filename!r} exceeds size limit: {info.file_size}"
-                    )
-                total_uncompressed += info.file_size
-                if total_uncompressed > _MAX_TOTAL_UNCOMPRESSED_BYTES:
-                    raise ValueError(
-                        f"Total uncompressed ZIP size exceeds {_MAX_TOTAL_UNCOMPRESSED_BYTES}"
-                    )
-                if info.file_size > 0:
-                    if info.compress_size <= 0:
-                        raise ValueError(
-                            f"Invalid zero compressed size for ZIP entry {info.filename!r}"
-                        )
-                    if (
-                        info.file_size > 1024
-                        and (info.file_size / info.compress_size) > _MAX_COMPRESSION_RATIO
-                    ):
-                        raise ValueError(
-                            f"ZIP entry {info.filename!r} exceeds compression ratio limit "
-                            f"({_MAX_COMPRESSION_RATIO})"
-                        )
-                entry_map[logical.as_posix()] = info
-
-            if len(prefixes) != 1:
-                raise ValueError(
-                    "Checkpoint ZIP must have exactly one top-level prefix, "
-                    f"found {sorted(prefixes)}"
-                )
-            prefix = next(iter(prefixes))
+            entry_map, prefix = _zip_members(zf.infolist())
             pkl_name = f"{prefix}/data.pkl"
             byteorder_name = f"{prefix}/byteorder"
             if pkl_name not in entry_map:

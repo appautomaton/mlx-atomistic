@@ -664,6 +664,18 @@ class PairList:
 
         return self.first, self.second, self.neighbors, self.slots, self.signs, self.degree
 
+    def directed_slots(self) -> mx.array:
+        """Return the slots for arrays with one row for each direction of each pair.
+
+        Row ``p`` belongs to the first atom of pair ``p`` as the owner of the slot, and row
+        ``P + p`` to the second atom.
+
+        Returns:
+            Rows with the shape ``(A, S)`` of the neighbor table.
+        """
+
+        return self.slots + self.first.shape[0] * (self.signs < 0).astype(self.slots.dtype)
+
     def forces(self, gradient: mx.array) -> mx.array:
         """Convert the energy gradient on pair vectors to forces.
 

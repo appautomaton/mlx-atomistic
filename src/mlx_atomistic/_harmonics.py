@@ -7,6 +7,7 @@ integrals over the sphere are then exact sums, so no Wigner code is needed.
 from __future__ import annotations
 
 import math
+from functools import cache
 
 import numpy as np
 
@@ -82,6 +83,14 @@ def sphere_average(powers: np.ndarray) -> float:
     return math.prod(odd) / math.prod(range(1, int(sum(powers)) + 2, 2))
 
 
+def couples(first: int, second: int, third: int) -> bool:
+    """Return whether `coupling` exists for three degrees."""
+
+    total = first + second + third
+    return total % 2 == 0 and 2 * max(first, second, third) <= total
+
+
+@cache
 def coupling(first: int, second: int, third: int) -> np.ndarray:
     """Couple three densities of the given degrees to an invariant.
 
@@ -95,21 +104,53 @@ def coupling(first: int, second: int, third: int) -> np.ndarray:
         third: Third degree.
 
     Returns:
-        Array of shape ``(2 first + 1, 2 second + 1, 2 third + 1)``.
+        Read-only array of shape ``(2 first + 1, 2 second + 1, 2 third + 1)``.
 
     Raises:
         ValueError: If the integral is zero for all orders.
     """
 
     degrees = (first, second, third)
-    if sum(degrees) % 2 or 2 * max(degrees) > sum(degrees):
+    if not couples(*degrees):
         raise ValueError(f"degrees {degrees} have no even invariant coupling")
-    exponents, values, _ = harmonic_tables(max(degrees))
-    averages = np.array(
-        [[[sphere_average(a + b + c) for c in exponents] for b in exponents] for a in exponents]
-    )
-    blocks = [values[:, degree_slice(degree)] for degree in degrees]
-    tensor = np.einsum("abc,ai,bj,ck->ijk", averages, *blocks)
-    tensor /= np.linalg.norm(tensor)
-    tensor[np.abs(tensor) < _COUPLING_ZERO] = 0.0
+    if 0 in degrees:
+        # The other two degrees are equal. The exact values keep integrals out of the tables.
+        size = 2 * max(degrees) + 1
+        tensor = np.eye(size) / math.sqrt(size)
+        tensor = tensor.reshape([2 * degree + 1 for degree in degrees])
+    else:
+        exponents, values, _ = harmonic_tables(max(degrees))
+        averages = np.array(
+            [[[sphere_average(a + b + c) for c in exponents] for b in exponents] for a in exponents]
+        )
+        blocks = [values[:, degree_slice(degree)] for degree in degrees]
+        tensor = np.einsum("abc,ai,bj,ck->ijk", averages, *blocks)
+        tensor /= np.linalg.norm(tensor)
+        tensor[np.abs(tensor) < _COUPLING_ZERO] = 0.0
+    tensor.setflags(write=False)
     return tensor
+
+
+def projection(output: int, first: int, second: int) -> np.ndarray:
+    """Couple two degrees to a third one.
+
+    This is `coupling` times the root of ``2 output + 1``. The tensor of each output component
+    then has unit norm, which published models call component normalization. A factor of degree 0
+    leaves the other factor unchanged.
+
+    Args:
+        output: Degree of the result.
+        first: Degree of the first factor.
+        second: Degree of the second factor.
+
+    Returns:
+        Array of shape ``(2 output + 1, 2 first + 1, 2 second + 1)``.
+
+    Raises:
+        ValueError: If the degrees have no coupling.
+    """
+
+    tensor = coupling(output, first, second)
+    if 0 in (first, second):
+        return (tensor != 0.0).astype(float)
+    return math.sqrt(2 * output + 1) * tensor
