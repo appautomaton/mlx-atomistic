@@ -31,6 +31,10 @@ START_SIZE_FACTOR = 2.0
 # cannot see that angle, so their value is the limit of gate 1. Others must see it.
 TORSION_SEEN_RELATIVE = 1e-4
 
+# Nonlinear interactions, set before the first run of their tests.
+# Root mean square of the features of each degree in a new model, for a disordered crystal.
+START_FEATURE_RANGE = (0.01, 10.0)
+
 
 def check(label, value, limit):
     """Print a measured value, which ``pytest -s`` shows, and compare it with its limit."""

@@ -1141,14 +1141,14 @@ def _mix_by_element(x: mx.array, weight: mx.array, kinds: mx.array) -> mx.array:
         kinds: One-hot rows with the element of each atom.
 
     Returns:
-        Array with the shape of ``x``.
+        Array with the shape of ``x``, except for the number of channels.
     """
 
-    elements, _, inputs = weight.shape
+    elements, outputs, inputs = weight.shape
     rows = mx.broadcast_to(x.reshape(-1, inputs), (elements, x.size // inputs, inputs))
     mixed = matmul_fp32(rows, weight.swapaxes(1, 2) / math.sqrt(elements * inputs))
     chosen = kinds.T.reshape(elements, len(x), *([1] * (x.ndim - 1)))
-    return mx.sum(mixed.reshape(elements, *x.shape) * chosen, axis=0)
+    return mx.sum(mixed.reshape(elements, *x.shape[:-1], outputs) * chosen, axis=0)
 
 
 def _activate(x: mx.array) -> mx.array:
