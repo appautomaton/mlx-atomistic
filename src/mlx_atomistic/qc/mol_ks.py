@@ -1383,6 +1383,7 @@ class RKSResult:
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routes for RI exchange and Fock builds.
+            Ozaki exchange includes half-transforms that fell back to BLAS.
             Long-range Ozaki and Metal FP32 entries identify density or
             occupied-orbital exchange in the reason for the route.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
@@ -1574,6 +1575,7 @@ class UKSResult:
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routes for RI exchange and Fock builds.
+            Ozaki exchange includes half-transforms that fell back to BLAS.
             Long-range Ozaki and Metal FP32 entries identify density or
             occupied-orbital exchange in the reason for the route.
         max_diis_error: Maximum absolute orthonormal commutator entry.

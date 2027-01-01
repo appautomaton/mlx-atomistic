@@ -40,6 +40,7 @@ from mlx_atomistic.qc import (
 )
 from mlx_atomistic.qc import integrals as _integrals_mod
 from mlx_atomistic.qc import rhf as _rhf_mod
+from mlx_atomistic.qc import rohf as _rohf_mod
 from mlx_atomistic.qc import uhf as _uhf_mod
 from mlx_atomistic.qc import ump2 as _ump2_mod
 
@@ -266,6 +267,60 @@ def test_p1b_validation_fingerprints_and_mp2_ump2_identity_rejection() -> None:
             aux_basis=aux_ri,
             point_charges=None,
         )
+
+
+@pytest.mark.parametrize(
+    "module,config,build",
+    [
+        (_rhf_mod, RHFConfig, _rhf_mod._build_exchange_half),
+        (_uhf_mod, UHFConfig, _uhf_mod._build_spin_exchange_from_mo_ozaki),
+        (_rohf_mod, _rohf_mod.ROHFConfig, _rohf_mod._build_spin_exchange_ozaki),
+    ],
+    ids=["rhf", "uhf", "rohf"],
+)
+def test_exchange_reports_blas_half_transforms_before_each_gram(monkeypatch, module, config, build):
+    """Use the real crossover check and execute only the admitted Gram products on a CPU spy."""
+    calls = []
+    monkeypatch.setattr(module, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    spy = _make_budget_checked_ozaki_spy(MAX_WORKSPACE, calls)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+    # The first panel needs two half-transforms. Its shorter successor fits in one.
+    monkeypatch.setattr(module, "_half_transform_block", lambda *args, **kwargs: 2)
+    b = np.arange(80.0).reshape(5, 4, 4)
+    b = b + b.swapaxes(1, 2)
+    cfg = config(backend="ozaki", ozaki_min_dim=2, ozaki_min_ops=0)
+    exchange, infos = build(b, np.eye(4, 1), p_blk=3, config=cfg)
+    np.testing.assert_array_equal(exchange, b[:, :, 0].T @ b[:, :, 0])
+    assert calls == [(4, 4, 3, True), (4, 4, 2, True)]
+    assert [info.route for info in infos] == ["blas", "blas", "gpu", "blas", "gpu"]
+    for info in infos:
+        if info.route == "blas":
+            assert info.reason == "below ozaki crossover [occupied half-transform]"
+            assert info.blas and info.copy_bytes == 0
+        else:
+            assert info.reason == "budget-checked spy"
+            assert info.prefixes == (18,) and info.copy_bytes > 0
+
+
+@pytest.mark.parametrize(
+    "module,config,build",
+    [
+        (_rhf_mod, RHFConfig, _rhf_mod._build_exchange_half_from_density_ozaki),
+        (_uhf_mod, UHFConfig, _uhf_mod._build_spin_exchange_from_density_ozaki),
+    ],
+    ids=["rhf", "uhf"],
+)
+def test_exchange_reports_both_density_products_on_blas(monkeypatch, module, config, build):
+    monkeypatch.setattr(module, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    _, infos = build(np.eye(3)[None, :, :], np.eye(3), config=config(backend="ozaki"))
+    assert [info.route for info in infos] == ["blas", "blas"]
+    assert [info.reason for info in infos] == [
+        "below ozaki crossover [density half-transform]",
+        "below ozaki crossover",
+    ]
 
 
 def test_p1f_density_exchange_preflight_and_tiling(monkeypatch: pytest.MonkeyPatch) -> None:

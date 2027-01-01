@@ -16,6 +16,11 @@ from scipy.special import erf, spherical_jn
 from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import _CompactBatch, _CompactBatchPlan, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
+    _LOCAL_FORCE_ION_CHUNK_SIZE,
+    _fill_ion_phases,
+    _local_force_sum,
+    _local_species,
+    _local_workspace_bytes,
     _periodic_positions,
     _periodic_pseudopotentials,
     _periodic_structure_factor,
@@ -26,7 +31,6 @@ from mlx_atomistic.dft.gga import (
     ProductionPBEExchangeCorrelation,
 )
 from mlx_atomistic.dft.periodic_gth import (
-    _LOCAL_FORCE_ION_CHUNK_SIZE,
     PeriodicGTHNonlocalOperator,
     _nonlocal_forces_from_flattened_projectors,
     _ProjectorCache,
@@ -825,6 +829,7 @@ def _upf_local_reciprocal_coefficients_cached(
     positions: Sequence[Sequence[float]],
     *,
     species_local_cache: dict[str, np.ndarray] | None = None,
+    admitted: bool = False,
 ) -> mx.array:
     centers = _periodic_positions(positions)
     per_ion = _periodic_pseudopotentials(
@@ -832,15 +837,15 @@ def _upf_local_reciprocal_coefficients_cached(
         int(centers.shape[0]),
         expected_format=PseudopotentialFormat.UPF,
     )
+    if not admitted:
+        _admission.ensure_workspace(
+            _local_workspace_bytes(
+                basis.grid, per_ion, cache_species=species_local_cache is not None
+            )
+        )
     vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
-    for pseudo, center in zip(per_ion, centers, strict=True):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(center)
     values = np.zeros(basis.grid.shape, dtype=np.complex128)
-    for fingerprint, (pseudo, species_centers) in grouped.items():
+    for fingerprint, (pseudo, ions) in _local_species(per_ion).items():
         single = (
             None
             if species_local_cache is None
@@ -854,10 +859,7 @@ def _upf_local_reciprocal_coefficients_cached(
             )
             if species_local_cache is not None:
                 species_local_cache[fingerprint] = single
-        values += single * _periodic_structure_factor(
-            vectors,
-            np.asarray(species_centers, dtype=np.float64),
-        )
+        values += single * _periodic_structure_factor(vectors, centers[ions])
     return mx.array(values.astype(np.complex64))
 
 
@@ -868,11 +870,13 @@ def _upf_local_potential_grid_cached(
     *,
     species_local_cache: dict[str, np.ndarray] | None = None,
 ) -> mx.array:
+    """Build the grid after the enclosing SCF, band or stress preflight."""
     coefficients = _upf_local_reciprocal_coefficients_cached(
         pseudopotential,
         basis,
         positions,
         species_local_cache=species_local_cache,
+        admitted=True,
     )
     return mx.real(mx.fft.ifftn(coefficients) * basis.grid.size)
 
@@ -947,60 +951,32 @@ def periodic_upf_local_forces(
         Local electron-ion forces with shape ``(n_ions, 3)`` in Hartree/bohr.
     """
 
+    return _upf_local_forces(density, pseudopotential, basis, positions, admitted=False)
+
+
+def _upf_local_forces(
+    density: mx.array,
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    admitted: bool,
+) -> mx.array:
     centers = _periodic_positions(positions)
-    ion_count = int(centers.shape[0])
     per_ion = _periodic_pseudopotentials(
         pseudopotential,
-        ion_count,
+        len(centers),
         expected_format=PseudopotentialFormat.UPF,
     )
-    density_array = mx.real(mx.array(density)).astype(mx.float32)
-    if density_array.shape != basis.grid.shape:
-        raise ValueError("density shape must match the periodic FFT grid")
-    finite = mx.all(mx.isfinite(density_array))
-    mx.eval(finite)
-    if not bool(finite):
-        raise ValueError("density must contain only finite values")
-    density_reciprocal = mx.conjugate(mx.fft.fftn(density_array))
-    vectors_np = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    vectors_flat_np = vectors_np.reshape(-1, 3)
-    vectors = mx.array(vectors_np.astype(np.float32))
-    imaginary = mx.array(1j, dtype=mx.complex64)
-    density_vec = density_reciprocal[..., None] * imaginary * vectors * basis.grid.dv
-
-    grouped: dict[str, tuple[PseudopotentialData, list[int]]] = {}
-    for ion_index, pseudo in enumerate(per_ion):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(ion_index)
-
-    forces_by_ion: list[mx.array | None] = [None] * ion_count
-    for pseudo, ion_indices in grouped.values():
-        single = _single_upf_local_coefficients(
-            pseudo,
-            basis,
-            vectors_np,
-        )
-        species_kernel = mx.reshape(
-            density_vec * mx.array(single.astype(np.float32))[..., None],
-            (-1, 3),
-        )
-        for start in range(0, len(ion_indices), _LOCAL_FORCE_ION_CHUNK_SIZE):
-            chunk_indices = ion_indices[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
-            chunk_centers = centers[chunk_indices]
-            dot_products = chunk_centers @ vectors_flat_np.T
-            phases = mx.array(np.exp(-1j * dot_products).astype(np.complex64))
-            chunk_forces = mx.real(mx.matmul(phases, species_kernel))
-            for local_index, ion_index in enumerate(chunk_indices):
-                forces_by_ion[ion_index] = chunk_forces[local_index]
-
-    result = mx.stack(
-        [force for force in forces_by_ion if force is not None],
-        axis=0,
-    ).astype(mx.float32)
-    mx.eval(result)
-    return result
+    if not admitted:
+        _admission.ensure_workspace(_local_workspace_bytes(basis.grid, per_ion, forces=True))
+    return _local_force_sum(
+        density,
+        basis,
+        centers,
+        per_ion,
+        lambda pseudo, vectors: _single_upf_local_coefficients(pseudo, basis, vectors),
+    )
 
 
 @dataclass(frozen=True)
@@ -1840,49 +1816,6 @@ def _nlcc_workspace_bytes(
     raise ValueError(f"unknown NLCC workspace mode {mode!r}")
 
 
-def _fill_nlcc_ion_phases(
-    chunk_centers: np.ndarray,
-    vectors_flat: np.ndarray,
-    phase_real: np.ndarray,
-    phase_complex: np.ndarray,
-) -> np.ndarray:
-    """Fill ``exp(-i * chunk_centers @ vectors_flat.T)`` in place using slab buffers."""
-
-    width = int(chunk_centers.shape[0])
-    real_view = phase_real[:width]
-    complex_view = phase_complex[:width]
-    np.matmul(chunk_centers, vectors_flat.T, out=real_view)
-    np.cos(real_view, out=complex_view.real)
-    np.sin(real_view, out=complex_view.imag)
-    np.negative(complex_view.imag, out=complex_view.imag)
-    return complex_view
-
-
-def _nlcc_structure_factor(
-    vectors_flat: np.ndarray,
-    species_centers: np.ndarray,
-    grid_shape: tuple[int, int, int],
-    phase_real: np.ndarray,
-    phase_complex: np.ndarray,
-) -> np.ndarray:
-    """Accumulate ``sum_I exp(-i G . R_I)`` over bounded ion slabs."""
-
-    n_grid = int(vectors_flat.shape[0])
-    strf = np.zeros(n_grid, dtype=np.complex128)
-    slab_sum = np.empty(n_grid, dtype=np.complex128)
-    chunk = int(phase_real.shape[0])
-    for start in range(0, int(species_centers.shape[0]), chunk):
-        slab = _fill_nlcc_ion_phases(
-            species_centers[start : start + chunk],
-            vectors_flat,
-            phase_real,
-            phase_complex,
-        )
-        np.sum(slab, axis=0, out=slab_sum)
-        strf += slab_sum
-    return strf.reshape(grid_shape)
-
-
 def _upf_core_charge_reciprocal_coefficients_impl(
     groups: Sequence[tuple[RadialGrid, list[int], np.ndarray]],
     basis: PlaneWaveBasis,
@@ -1905,12 +1838,8 @@ def _upf_core_charge_reciprocal_coefficients_impl(
             q_unique,
             volume=basis.volume,
         )[inverse].reshape(basis.grid.shape)
-        strf = _nlcc_structure_factor(
-            vectors_flat,
-            species_centers,
-            basis.grid.shape,
-            phase_real,
-            phase_complex,
+        strf = _periodic_structure_factor(
+            vectors, species_centers, buffers=(phase_real, phase_complex)
         )
         coefficients += radial * strf
     return coefficients
@@ -2325,7 +2254,7 @@ def _periodic_upf_nlcc_forces_impl(
         for start in range(0, len(ion_indices), ion_chunk):
             chunk_indices = ion_indices[start : start + ion_chunk]
             chunk_centers = species_centers[start : start + ion_chunk]
-            slab = _fill_nlcc_ion_phases(
+            slab = _fill_ion_phases(
                 chunk_centers,
                 vectors_flat,
                 phase_real,
@@ -2437,12 +2366,8 @@ def periodic_upf_nlcc_stress(
     sigmadiag = 0.0
 
     for core_grid, _indices, species_centers in groups:
-        strf = _nlcc_structure_factor(
-            vectors_flat,
-            species_centers,
-            basis.grid.shape,
-            phase_real,
-            phase_complex,
+        strf = _periodic_structure_factor(
+            vectors, species_centers, buffers=(phase_real, phase_complex)
         )
         weight_g = np.real(vxc_hat_conj * strf)
         rhoc_g = _upf_core_charge_radial_transform(
