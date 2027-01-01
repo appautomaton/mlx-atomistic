@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import platform
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cache
@@ -49,7 +47,13 @@ from mlx_atomistic.qc._gto_kernels import (
     _tuv_add_table,
     _tuv_count,
 )
-from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _mpp_fp32_kernel
+from mlx_atomistic.qc._mp2_metal import (
+    _fp32_padded_extent,
+    _mpp_fp32_kernel,
+)
+from mlx_atomistic.qc._mp2_metal import (
+    _supports_mpp_fp32_gpu as _check_mpp_fp32_gpu,
+)
 from mlx_atomistic.qc._spherical import cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.integrals import (
@@ -289,28 +293,8 @@ def resolve_grad_backend(
     return "cpu"
 
 
-@cache
-def _supports_mpp_fp32_gpu() -> bool:
-    """Return whether the Metal GPU supports exact IEEE-754 FP32 MPP matmul2d.
-
-    Queries ``mx.device_info(mx.gpu)`` directly rather than inspecting the outer
-    ``mx.default_device()`` so explicit ``mx.stream(mx.gpu)`` calls under a CPU
-    default device still dispatch to Apple10 MPP.
-    """
-
-    if sys.platform != "darwin" or not mx.metal.is_available():
-        return False
-    info = mx.device_info(mx.gpu)
-    name = info.get("device_name", "")
-    arch = info.get("architecture", "")
-    recognized = (
-        name in {"Apple M5", "Apple M5 Pro", "Apple M5 Max"}
-        and arch.startswith("applegpu_g17")
-        and not os.environ.get("MLX_METAL_GPU_ARCH")
-    )
-    major = platform.mac_ver()[0].partition(".")[0]
-    macos_major = int(major) if major.isdecimal() else 0
-    return recognized and macos_major >= 26
+# Gradient kernels target mx.gpu even under an outer CPU default device.
+_supports_mpp_fp32_gpu = cache(_check_mpp_fp32_gpu)
 
 
 @cache

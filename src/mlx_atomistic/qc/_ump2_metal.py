@@ -925,7 +925,7 @@ def run_riump2_os_ozaki_metal(
         workspace: Ozaki-II Metal workspace budget in bytes.
         min_dim: Minimum matrix dimension for Ozaki-II GPU dispatch.
         min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II GPU dispatch.
-        host: Validated Apple10 `Hardware` descriptor.
+        host: Validated Metal 4 `Hardware` descriptor.
         profile: Optional dictionary updated with timing and memory metrics.
         _pack_cap_bytes: Optional internal override for resident alpha pack cap.
 

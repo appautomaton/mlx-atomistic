@@ -192,7 +192,7 @@ class ROHFConfig:
             float64.
         backend: Execution backend for Coulomb and exchange builds. ``"auto"``
             chooses ``"cpu"`` or ``"ozaki"`` via `plan_exchange`. ``"cpu"``
-            uses float64 BLAS. ``"ozaki"`` uses Apple10 Ozaki-II FP64 exchange.
+            uses float64 BLAS. ``"ozaki"`` uses Metal 4 Ozaki-II FP64 exchange.
             Explicit ``"mlx_fp32"`` evaluates Coulomb and spin exchange on
             Metal GPU in exact IEEE-754 float32 with host float64 accumulation.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.

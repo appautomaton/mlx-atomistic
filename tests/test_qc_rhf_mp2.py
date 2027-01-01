@@ -18,7 +18,7 @@ import mlx_atomistic.qc._mp2_metal as _mp2_metal
 import mlx_atomistic.qc.mp2 as mp2_module
 from mlx_atomistic._ozaki import metal as ozaki_metal
 from mlx_atomistic._ozaki.packing import Panel, squared_norm_bound
-from mlx_atomistic._ozaki.policy import MODULI, SLAB_K, Hardware, choose_prefix
+from mlx_atomistic._ozaki.policy import MODULI, SLAB_K, choose_prefix
 from mlx_atomistic.core import Atoms
 from mlx_atomistic.qc import (
     MolecularSystem,
@@ -810,21 +810,19 @@ def test_ozaki_row_rounding_and_hardware_guard(monkeypatch):
     np.testing.assert_allclose(prod_tn, a_t.T @ b_n, rtol=0.0, atol=1e-13)
 
     # Hardware-unavailable guard raises RuntimeError before small-product fallback.
-    fake_host = Hardware("darwin", True, True, 27, 9, 32 << 30)
-    monkeypatch.setattr(ozaki_metal, "hardware", lambda: fake_host)
-    with pytest.raises(RuntimeError, match="Apple10"):
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Metal 4"):
         qc_gemm(np.eye(2), np.eye(2), backend="ozaki")
 
     _, integrals, _ = _load_h2o_fixture()
-    with pytest.raises(RuntimeError, match="Apple10"):
+    with pytest.raises(RuntimeError, match="Metal 4"):
         run_rhf(integrals, config=RHFConfig(backend="ozaki"))
 
     rhf = run_rhf(integrals)
-    with pytest.raises(RuntimeError, match="Apple10"):
+    with pytest.raises(RuntimeError, match="Metal 4"):
         run_rimp2(rhf, integrals, config=RIMP2Config(backend="ozaki"))
 
     # mlx_fp32 backend raises RuntimeError immediately when Metal is unavailable.
-    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="Metal GPU"):
         run_rimp2(rhf, integrals, config=RIMP2Config(backend="mlx_fp32"))
 

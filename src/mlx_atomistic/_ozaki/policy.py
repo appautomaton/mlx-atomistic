@@ -80,14 +80,13 @@ class Hardware:
     gpu_stream: bool = False
     metal: bool = False
     macos_major: int = 0
-    apple_family: int | None = None
     recommended_bytes: int | None = None
 
 
 def metal_rejection(
     host: Hardware, m: int, n: int, k: int, *, prefix: int = 16, workspace: int = MAX_WORKSPACE
 ) -> str:
-    """Explain why automatic dispatch stays on CPU, including on unvalidated Apple10."""
+    """Explain why automatic dispatch of a standalone product stays on CPU."""
     scratch = workspace_bytes(m, n, k, prefix)
     if workspace < 0:
         raise ValueError("Workspace budget must be nonnegative")
@@ -97,10 +96,6 @@ def metal_rejection(
         return "CPU stream"
     if not host.metal or host.macos_major < 26:
         return "Metal 4 unavailable"
-    if host.apple_family in (7, 8, 9):
-        return "no integer matrix hardware"
-    if host.apple_family != 10:
-        return "unknown GPU family"
     if max(m, n, k, m * n, m * min(k, SLAB_K), n * min(k, SLAB_K)) > _INT32_MAX:
         return "index range"
     if min(m, n, k) < 256 or 2 * m * n * k < 2**31:

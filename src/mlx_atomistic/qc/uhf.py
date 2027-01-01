@@ -1757,7 +1757,7 @@ def run_uhf(
 ) -> UHFResult:
     """Run open-shell resolution-of-the-identity UHF on CPU or Metal GPU.
 
-    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
+    Supports exact CPU float64, Metal 4 Ozaki-II FP64, and Metal FP32 backends
     via ``UHFConfig.backend``. Accepts either a prebuilt `RIIntegrals` container
     (mirroring `run_rhf`) or a `MolecularSystem` together with an orbital
     ``basis`` (autonomous integral construction via `build_ri_integrals`). When

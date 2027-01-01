@@ -1,6 +1,5 @@
 """Explicit real and complex Metal 4 products. Importing this module never creates a GPU stream."""
 
-import os
 import platform
 import sys
 from contextlib import suppress
@@ -641,7 +640,7 @@ def kernel(spec: Kernel):
 
 
 def hardware() -> Hardware:
-    """Inspect only explicit GPU requests and fail closed for unrecognized devices."""
+    """Inspect the active stream and working set. MPP selects the INT8 implementation."""
     if sys.platform != "darwin":
         return Hardware()
     import mlx.core as mx
@@ -649,20 +648,12 @@ def hardware() -> Hardware:
     if mx.default_device().type != mx.DeviceType.gpu or not mx.metal.is_available():
         return Hardware()
     info = mx.device_info(mx.gpu)
-    # MLX has no public supportsFamily query. Require both identifiers and no override.
-    name = info.get("device_name", "")
-    arch = info.get("architecture", "")
-    recognized = (
-        name in {"Apple M5", "Apple M5 Pro", "Apple M5 Max"}
-        and arch.startswith("applegpu_g17")
-        and not os.environ.get("MLX_METAL_GPU_ARCH")
-    )
     major = platform.mac_ver()[0].partition(".")[0]
     return Hardware(
+        system=sys.platform,
         gpu_stream=True,
         metal=True,
         macos_major=int(major) if major.isdecimal() else 0,
-        apple_family=10 if recognized else None,
         recommended_bytes=info.get("max_recommended_working_set_size"),
     )
 

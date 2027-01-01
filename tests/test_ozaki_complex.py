@@ -31,7 +31,7 @@ except ModuleNotFoundError:
     sys.modules[_bench_spec.name] = bench
     _bench_spec.loader.exec_module(bench)
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 @pytest.mark.parametrize("prefixes", [(16,), (22,), (14, 16, 20, 18)])

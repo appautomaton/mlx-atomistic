@@ -26,7 +26,7 @@ from mlx_atomistic.qc import (
 )
 from mlx_atomistic.qc._backend import max_width_for_ozaki, round_rows_for_ozaki
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 _SMALL = dict(ozaki_min_ops=0, ozaki_min_dim=0)
 
 
@@ -147,7 +147,7 @@ def test_cpu_stream_and_unavailable_hardware(monkeypatch):
     with mx.stream(mx.cpu):
         assert _dispatch._auto_host(MAX_WORKSPACE) is None
     for rejected in (
-        replace(_HOST, apple_family=9),
+        replace(_HOST, gpu_stream=False),
         replace(_HOST, recommended_bytes=None),
         replace(_HOST, macos_major=25),
         replace(_HOST, metal=False),
@@ -165,6 +165,26 @@ def test_cpu_stream_and_unavailable_hardware(monkeypatch):
     monkeypatch.setattr(_dispatch, "_effective_qc_allocator_limits", lambda: (4000, 100))
     monkeypatch.setattr(mx, "get_memory_limit", lambda: 1500)
     assert _dispatch._auto_host(MAX_WORKSPACE) == (_HOST, 500)
+
+
+def test_ozaki_admits_metal_4_without_device_identifiers(monkeypatch):
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE")
+    monkeypatch.setattr(_dispatch.metal, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(_dispatch.metal, "platform", SimpleNamespace(mac_ver=lambda: ("26.0",)))
+    monkeypatch.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "stream", lambda _: nullcontext())
+    info = {"max_recommended_working_set_size": 32 << 30}
+    monkeypatch.setattr(mx, "device_info", lambda _: info, raising=False)
+    monkeypatch.setattr(_dispatch, "_effective_qc_allocator_limits", lambda: (16 << 30, 0))
+    monkeypatch.setattr(mx, "get_memory_limit", lambda: 16 << 30)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+
+    host = replace(_HOST, macos_major=26)
+    assert _dispatch.ensure_ozaki_available() == host
+    assert _dispatch._auto_host(MAX_WORKSPACE) == (host, 16 << 30)
+    assert _dispatch.plan_exchange(RHFConfig(), 1536, 16, (192,))[0] == "ozaki"
 
 
 def test_exchange_checks_both_spins_and_tolerances(monkeypatch, small_crossover):

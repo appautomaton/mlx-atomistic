@@ -99,11 +99,11 @@ def ensure_metal_fp32_available() -> int | None:
 
 
 def ensure_ozaki_available(*, workspace: int = MAX_WORKSPACE) -> Hardware:
-    """Validate that an Apple10 Metal 4 device can run Ozaki-II GPU GEMMs."""
+    """Check the Metal 4 stream and minimum workspace for Ozaki-II GPU GEMMs."""
 
     workspace_val = _require_nonneg_int(workspace, "workspace")
     if not mx.metal.is_available():
-        msg = "Ozaki-II GPU backend requires Apple Silicon Metal 4 (Apple10)"
+        msg = "Ozaki-II GPU backend requires Metal 4 on macOS 26 or later"
         raise RuntimeError(msg)
     with mx.stream(mx.gpu):
         host = _ozaki_metal.hardware()
