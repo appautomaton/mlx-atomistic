@@ -1329,11 +1329,16 @@ def _admit_metadynamics_md(
         cell=cell,
     )
     dim = bias.cv.dim
-    sample_count = 2 + (int(config.steps) // int(config.sample_interval))
-    hill_count = len(bias._hill_steps) + (int(config.steps) // pace)
-    snapshot_count = 2 + (
-        0 if grid_snapshot_interval is None else (int(config.steps) // grid_snapshot_interval)
-    )
+    start = int(config.initial_step)
+    end = start + int(config.steps)
+
+    def events(interval: int) -> int:
+        """Count the absolute multiples of ``interval`` after the start of the run."""
+        return end // interval - start // interval
+
+    sample_count = 2 + events(int(config.sample_interval))
+    hill_count = len(bias._hill_steps) + events(pace)
+    snapshot_count = 2 + (0 if grid_snapshot_interval is None else events(grid_snapshot_interval))
     grid_bytes = int(bias._bias_grid.nbytes)
     extra_bytes = (
         2 * snapshot_count * grid_bytes
@@ -1376,7 +1381,13 @@ def simulate_metadynamics_nvt(
         velocities: Initial atomic velocities, shape ``(n_atoms, 3)``.
         base_force_terms: Unbiased system force term or sequence of terms.
         bias: Mutable ``WellTemperedMetadynamicsBias`` added to the force terms.
-        pace: Deposit cadence in MD steps (positive integer).
+        pace: Deposit cadence in MD steps (positive integer). Hills fall on the
+            absolute steps that are multiples of ``pace``, where the absolute step
+            is ``config.initial_step`` plus the steps of this call. A run split
+            into several calls therefore deposits the same hills as one call. A
+            run that starts between two multiples deposits its first hill after
+            fewer than ``pace`` steps. Earlier versions counted from the start of
+            each call and deposited that hill later.
         masses: Optional per-particle masses, shape ``(n_atoms,)``.
         cell: Optional periodic cell.
         neighbor_manager: Optional neighbor-list manager.
@@ -1385,8 +1396,8 @@ def simulate_metadynamics_nvt(
         constraints: Optional distance constraints forwarded to ``_simulate_nvt``.
         reporters: Optional user reporter or sequence of reporters.
         grid_snapshot_interval: Optional step interval for recording bias grid
-            snapshots (positive integer). Defaults to ``None`` (initial and final
-            snapshots only).
+            snapshots (positive integer), counted in absolute steps like ``pace``.
+            Defaults to ``None`` (initial and final snapshots only).
 
     Returns:
         ``MetadynamicsResult`` containing the user-cadence ``NVTResult``, CV
@@ -1439,7 +1450,8 @@ def simulate_metadynamics_nvt(
     else:
         base_rng_offset = start_step
 
-    max_chunk_steps = min(pace_val, total_steps)
+    first_chunk_steps = min(pace_val - start_step % pace_val, total_steps)
+    max_chunk_steps = max(first_chunk_steps, min(pace_val, total_steps - first_chunk_steps))
     resolved_block_route: _LangevinBlockRoute | None = None
     if cfg.block_size > 1:
         if total_steps == 0:
@@ -1454,7 +1466,7 @@ def simulate_metadynamics_nvt(
             effective_block_size = 1
             resolved_block_route = _LangevinBlockRoute(
                 block_size=1,
-                fallback_reason="single-step metadynamics run",
+                fallback_reason="single-step metadynamics chunks",
             )
         else:
             effective_block_size = min(int(cfg.block_size), max_chunk_steps)
@@ -1468,7 +1480,9 @@ def simulate_metadynamics_nvt(
     snapshot_time: list[float] = [start_time]
     snapshots: list[np.ndarray] = [bias.bias_grid]
     last_snapshot_step: int = start_step
-    next_snap_local: int | None = snap_interval
+    next_snap_local: int | None = (
+        None if snap_interval is None else snap_interval - start_step % snap_interval
+    )
 
     last_sample_step: int | None = None
     last_sample_cv: np.ndarray | None = None
@@ -1506,12 +1520,16 @@ def simulate_metadynamics_nvt(
 
     while accumulator.segment_count == 0 or chunk_start_local < total_steps:
         is_first_chunk = accumulator.segment_count == 0
-        chunk_end_local = min(chunk_start_local + pace_val, total_steps)
+        chunk_start_step = start_step + chunk_start_local
+        # A chunk ends at the next absolute multiple of the pace, so the first and
+        # the last chunk can be shorter.
+        chunk_end_local = min(
+            chunk_start_local + pace_val - chunk_start_step % pace_val, total_steps
+        )
         chunk_steps = chunk_end_local - chunk_start_local
         is_final_chunk = chunk_end_local == total_steps
-        should_deposit = (chunk_end_local > 0) and (chunk_end_local % pace_val == 0)
+        should_deposit = chunk_steps > 0 and (start_step + chunk_end_local) % pace_val == 0
 
-        chunk_start_step = start_step + chunk_start_local
         chunk_start_time = start_time + chunk_start_local * cfg.dt
         chunk_config = replace(
             cfg,
