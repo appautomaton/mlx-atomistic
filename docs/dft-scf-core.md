@@ -67,10 +67,12 @@ net magnetization stays without spin polarization.
 A failed or interrupted evaluation of `PeriodicDFTForceTerm` keeps the last
 result, its warm start and `scf_history`, even if the new geometry would have
 reset them. The old densities, orbitals and projectors therefore stay in memory
-until the new result is complete. Repeating a small step that failed starts from
-the same density again. Call `reset_history()` first to start it without a warm
-start. The term reads positions on the host, so MD evaluates it outside
-`mx.compile` even with `compile_force_evaluator=True`.
+until the new result is complete. After a large jump or a change of the cell or
+atom count, the shared memory budget can thus refuse the new SCF with a
+`MemoryError`, and `reset_history()` frees the old result. Repeating a small
+step that failed starts from the same density again. Call `reset_history()`
+first to start it without a warm start. The term reads positions on the host, so
+MD evaluates it outside `mx.compile` even with `compile_force_evaluator=True`.
 
 `energy(...)` and `potential_energy(...)` of this term run the SCF only. The
 first query for forces at the same geometry uses that SCF result and runs no

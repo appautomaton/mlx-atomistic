@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal
 
@@ -168,6 +169,25 @@ def _extrapolate_density(
         guess.append(clamped * (target / integral) if integral > 0.0 else clamped)
     mx.eval(guess)
     return tuple(guess), mode
+
+
+def _with_own_densities(result: PeriodicSCFResult) -> PeriodicSCFResult:
+    """Return the result with new array handles, which in-place changes do not reach.
+
+    The handles share the grids, and the copy keeps the projectors and the core density.
+    """
+
+    kept = copy(result)
+    channels = tuple(replace(item, density=item.density[...]) for item in result.spin_channels)
+    object.__setattr__(kept, "density", result.density[...])
+    object.__setattr__(kept, "spin_channels", channels)
+    return kept
+
+
+def _output_arrays(energy: float, forces: np.ndarray | None) -> tuple[mx.array, mx.array | None]:
+    """Return new arrays, because callers can change an MLX array in place."""
+
+    return as_mx_array(energy), None if forces is None else as_mx_array(forces)
 
 
 class PeriodicDFTForceTerm:
@@ -365,9 +385,9 @@ class PeriodicDFTForceTerm:
         self._last_scf: PeriodicSCFResult | None = None
         self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
         # The energy and forces in MD units, on the host and separate from returned arrays.
-        # After an energy call the forces are None, and the system for them is kept.
+        # After an energy call the forces are None, and the system and SCF for them are kept.
         self._cached_output: tuple[float, np.ndarray | None] | None = None
-        self._force_system: PeriodicDFTSystem | None = None
+        self._force_inputs: tuple[PeriodicDFTSystem, PeriodicSCFResult] | None = None
         # Only the first `_record_count` records belong to the stored state.
         self._scf_history: list[BOMDSCFRecord] = []
         self._record_count = 0
@@ -389,6 +409,8 @@ class PeriodicDFTForceTerm:
         """Most recent converged `PeriodicSCFResult`.
 
         ``None`` before the first successful call and after `reset_history`.
+        Treat it as read only. The term uses the same result for forces that are
+        still to come and for the warm start of the next step.
         """
 
         return self._last_scf
@@ -396,14 +418,17 @@ class PeriodicDFTForceTerm:
     def reset_history(self) -> None:
         """Clear density extrapolation history, orbital warm starts, and geometry cache."""
 
-        self._density_history.clear()
-        self._last_positions_ang = None
-        self._last_cell_ang = None
-        self._last_assignment_key = None
-        self._last_scf = None
-        self._cached_key = None
-        self._cached_output = None
-        self._force_system = None
+        # One call, so an interrupt leaves the old or the empty state.
+        vars(self).update(
+            _density_history=deque(maxlen=3),
+            _last_positions_ang=None,
+            _last_cell_ang=None,
+            _last_assignment_key=None,
+            _last_scf=None,
+            _cached_key=None,
+            _cached_output=None,
+            _force_inputs=None,
+        )
 
     def _resolve_assignment(
         self,
@@ -454,13 +479,6 @@ class PeriodicDFTForceTerm:
         forces = periodic_scf_forces(system, scf_result).forces
         return (np.asarray(forces, dtype=np.float64) * scale).astype(np.float32)
 
-    def _stored_output(self) -> tuple[mx.array, mx.array | None]:
-        """Return new arrays, because callers can change an MLX array in place."""
-
-        assert self._cached_output is not None
-        energy, forces = self._cached_output
-        return as_mx_array(energy), None if forces is None else as_mx_array(forces)
-
     def _evaluate(
         self,
         positions: mx.array | Atoms,
@@ -482,13 +500,19 @@ class PeriodicDFTForceTerm:
         need_forces = need_forces or self._kpoint_mesh.point_group_symmetry_reduced
 
         cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
-        if self._cached_key == cache_key and self._cached_output is not None:
-            energy, forces = self._cached_output
+        stored_key, stored, inputs = self._cached_key, self._cached_output, self._force_inputs
+        if stored_key == cache_key and stored is not None:
+            energy, forces = stored
             if need_forces and forces is None:
-                assert self._force_system is not None and self._last_scf is not None
-                forces = self._ionic_forces(self._force_system, self._last_scf)
-                vars(self).update(_cached_output=(energy, forces), _force_system=None)
-            return self._stored_output()
+                assert inputs is not None
+                forces = self._ionic_forces(*inputs)
+                # A call from a thread or a signal handler can have stored another geometry
+                # meanwhile. Keep that one, and never store a key without its own output.
+                if self._cached_key is stored_key:
+                    vars(self).update(
+                        _cached_key=stored_key, _cached_output=(energy, forces), _force_inputs=None
+                    )
+            return _output_arrays(energy, forces)
 
         system = PeriodicDFTSystem(
             cell_ang * ANGSTROM_TO_BOHR,
@@ -591,10 +615,10 @@ class PeriodicDFTForceTerm:
             _last_scf=scf_result,
             _cached_key=cache_key,
             _cached_output=(energy, forces),
-            _force_system=None if need_forces else system,
+            _force_inputs=None if need_forces else (system, _with_own_densities(scf_result)),
             _record_count=self._record_count + 1,
         )
-        return self._stored_output()
+        return _output_arrays(energy, forces)
 
     def energy_forces(
         self,
