@@ -67,7 +67,7 @@ To work from a local checkout, sync the core package and lightweight `test` depe
 
 ```bash
 uv sync --locked
-uv run python -m pytest -m "not slow" -n 4 --dist loadfile
+uv run python -m scripts.ci_smoke cpu
 ```
 
 Add optional extras into that same `.venv` only when you need PDB/structure preparation (`prep`), trajectory analysis and visualization bridges (`viz`), or JupyterLab (`notebook`):

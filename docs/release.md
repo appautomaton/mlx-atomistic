@@ -8,7 +8,7 @@ publishes the website separately.
 
 Routine CI and release wheel verification target Python 3.13.12 on Linux
 `ubuntu-24.04` with the `mlx-cpu` extra (`mlx-cpu >= 0.33.0` requires
-`manylinux_2_39` / `glibc >= 2.39`, and hosted macOS VMs lack a Metal GPU). Run
+`manylinux_2_39` / `glibc >= 2.39`). Run
 these checks from the primary checkout.
 
 ```bash
@@ -19,17 +19,17 @@ uv sync --locked --no-default-groups --extra prep --group test
 uv run --locked --no-default-groups --group test ruff check src tests scripts
 uv run --locked --isolated --only-group docs python -B scripts/check_docs.py
 uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
-uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
 uv build --out-dir "$RELEASE_DIST"
 uv run --no-project --with twine twine check "$RELEASE_DIST"/*
 uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py "$RELEASE_DIST"/*
 uv run --no-project --isolated --python 3.13.12 --with "$RELEASE_DIST"/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
 ```
 
-Apple Silicon Metal remains a local development and optimization surface rather
-than a hosted CI gate. When a release touches Metal kernels, reference parity,
-or performance-sensitive DFT paths, run the opt-in local checks on an Apple
-Silicon machine after provisioning the needed groups:
+Review the [hosted Metal checks](testing.md#hosted-metal) for relevant changes.
+The release build verifies the wheel independently on Linux. Choose additional
+checks for a specific risk such as hardware-specific kernels, reference parity
+or DFT performance. The commands below show the available tiers. Restrict pytest
+to the affected files or cases.
 
 ```bash
 python3 scripts/run_ref.py -m pytest --run-reference -m reference
