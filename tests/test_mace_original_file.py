@@ -192,7 +192,9 @@ import json, os, sys
 import numpy as np
 import mlx_atomistic.mace as mace, mlx.core as mx
 import mlx_atomistic._mace_source, mlx_atomistic._module_archive
-import encodings.cp437  # zipfile loads this codec of Python for the names of members.
+# Python runs the module of a codec on first use. The memory budget reads /proc/meminfo as ascii
+# on Linux, and zipfile reads the names of members as cp437.
+import encodings.ascii, encodings.cp437
 mx.set_default_device(mx.cpu)
 path, numbers, positions, cell = json.loads(sys.argv[1])
 before, events = set(sys.modules), []
