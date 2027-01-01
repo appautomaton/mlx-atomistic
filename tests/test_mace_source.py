@@ -15,11 +15,13 @@ import pytest
 
 from mlx_atomistic import _mace_source, mace
 from mlx_atomistic._mace_source import read_mace
+from mlx_atomistic._module_archive import read_module_archive
 from mlx_atomistic._module_record import ModuleRecord, Named
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from tests.helpers import mace_interface as interface
 from tests.helpers import mace_source_form as source
 from tests.helpers.mace_source_form import Settings, evaluate, random_record
+from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
 
@@ -282,7 +284,12 @@ def test_the_constant_of_the_gate():
 def test_wrong_readings_of_the_new_parts_change_the_energy():
     """Each control undoes one step of the conversion."""
     settings, parameters = convert(random_record(CASES["nonlinear"]), "second")
-    expected = documented_network(settings, parameters)[0]
+
+    def energies(parameters, **changes):
+        atoms, _, _ = documented_network({**settings, **changes}, parameters)
+        return network_part(settings, atoms)
+
+    expected = energies(parameters)
     functions, elements = settings["bessel_functions"], len(settings["elements"])
     exchange = np.r_[: functions + 2 * elements]
     exchange[functions:] = np.roll(exchange[functions:], elements)
@@ -296,12 +303,10 @@ def test_wrong_readings_of_the_new_parts_change_the_energy():
     }
     for changes in wrong.values():
         changed = parameters | {name: change(parameters[name]) for name, change in changes.items()}
-        value = documented_network(settings, changed)[0]
-        assert relative(value, expected) > LIMITS["control"]
+        assert relative(energies(changed), expected) > LIMITS["control"]
     # The repulsion has the scale of the head in this class and none in the other one.
     assert settings["repulsion_scale"] == settings["scale"] != 1
-    value = documented_network({**settings, "repulsion_scale": 1.0}, parameters)[0]
-    assert relative(value, expected) > LIMITS["control"]
+    assert relative(energies(parameters, repulsion_scale=1.0), expected) > LIMITS["control"]
 
 
 @pytest.mark.parametrize("name", ["vector", "nonlinear"])
@@ -419,6 +424,26 @@ def test_every_tensor_is_listed_once_with_its_type(name):
     assert "float32" in result.notes[0]
     shown = any("confirm the signs" in note for note in result.notes)
     assert shown is not CASES[name].reduced
+
+
+@pytest.mark.parametrize("old_gate", [False, True])
+@pytest.mark.parametrize(
+    "name", ["nonlinear", "edge channels", "repulsion", "readout with a bias", "one layer"]
+)
+def test_the_bytes_of_a_file_give_the_same_model(name, old_gate, tmp_path):
+    """The reader gives read-only records and leaves out code, unlike the generator."""
+    settings = dataclasses.replace(CASES[name], old_gate=old_gate)
+    record, head = random_record(settings), settings.heads[-1]
+    path = tmp_path / "network.model"
+    path.write_bytes(module_archive(record, code=[b"compiled"]))
+    found, expected = (
+        read_mace(root, head=head) for root in (read_module_archive(path).root, record)
+    )
+    assert vars(found.config) == vars(expected.config)
+    assert found.tensors == expected.tensors and found.notes == expected.notes
+    assert found.parameters.keys() == expected.parameters.keys()
+    for key, value in expected.parameters.items():
+        assert np.array_equal(found.parameters[key], value)
 
 
 def test_leftovers_of_older_versions_are_listed_as_unused():

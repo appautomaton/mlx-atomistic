@@ -5,6 +5,7 @@ energies of upstream belong to a small model that upstream builds from a seed an
 """
 
 import copy
+import dataclasses
 import itertools
 import math
 
@@ -61,6 +62,13 @@ CASES = {
         old_gate=True,
         reduced=True,
         heads=("first", "second", "third"),
+    ),
+    "one layer": Settings(
+        layers=1,
+        first=NONLINEAR,
+        later=NONLINEAR,
+        heads=("first", "second"),
+        readout="NonLinearBiasReadoutBlock",
     ),
 }
 
@@ -392,6 +400,17 @@ def test_a_missing_mask_of_the_heads_changes_the_energy(records, name):
     record, head = records[name], last_head(name)
     missing = changed(record, "readouts.1", "num_heads", lambda _: 1)
     assert_changes(network_energy(missing, head), network_energy(record, head))
+
+
+def test_both_gates_of_the_nonlinear_block_are_one_equation(records):
+    """Version 0.3.14 uses the gate of e3nn, and later versions have a gate of their own."""
+    record, settings = records["nonlinear"], dataclasses.replace(CASES["nonlinear"], old_gate=True)
+    older = random_record(settings)
+    gates = [source.find(r, "interactions.1.equivariant_nonlin").kind for r in (record, older)]
+    assert gates[0] != gates[1]
+    value, expected = (evaluate(r, NUMBERS, POSITIONS, CELL, "second") for r in (older, record))
+    assert relative(value.atoms, expected.atoms) < LIMITS["energy_symmetry"]
+    assert relative(value.forces, expected.forces) < LIMITS["derivative_symmetry"]
 
 
 def test_other_wrong_readings_change_the_energy(records):
