@@ -49,8 +49,6 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
-          # Keeps the packages that uv builds from source, such as ParmEd. Ready-made
-          # wheels and Python itself are downloaded again.
           enable-cache: true
 
       - name: Set up Python
@@ -144,8 +142,7 @@ jobs:
 
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
       # extra). The separate Metal workflow runs on hosted Apple Silicon.
-      # The slow marker is excluded to keep the
-      # lane fast. The gpu, reference, and data tests skip unless their opt-in
+      # The slow marker is excluded to keep the lane fast. The gpu, reference, and data tests skip unless their opt-in
       # flags are passed, so this lane never needs the engines either. The runner has
       # four vCPUs, so each of the four workers gets one BLAS and one OpenMP thread. Each file
       # stays on one worker, which keeps its module fixtures and caches in one process.
@@ -264,11 +261,25 @@ jobs:
         run: uv sync --locked --no-default-groups --extra prep --group test
 
       - name: Verify numerical compatibility
+        id: numerical
         if: steps.previous.outputs.cache-hit != 'true' && inputs.scope != 'full'
         run: |
           uv run --locked --no-default-groups --extra prep --group test python -c 'from importlib.metadata import version; [print(name, version(name)) for name in ("mlx", "mlx-cpu", "numpy", "scipy")]'
           uv run --locked --no-default-groups --extra prep --group test python -m scripts.ci_smoke cpu
           echo "$GITHUB_SHA" > "$RUNNER_TEMP/compatibility-passed"
+
+      # Keep the upgraded failure red. Compare the same cases on the same VM
+      # under the committed lock so the failure comes with a useful control.
+      - name: Diagnose a failure with the committed numerical dependencies
+        if: failure() && steps.numerical.outcome == 'failure' && (github.event_name == 'schedule' || inputs.scope == 'latest')
+        run: |
+          git show HEAD:uv.lock > uv.lock
+          uv sync --locked --no-default-groups --extra prep --group test
+          if uv run --locked --no-default-groups --extra prep --group test python -m scripts.ci_smoke cpu; then
+            echo "The locked control passed. Investigate the changed versions above." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The locked control also failed. Compare the failing cases before attributing a cause." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Remember the successful weekly check
         if: github.event_name == 'schedule' && steps.previous.outputs.cache-hit != 'true'

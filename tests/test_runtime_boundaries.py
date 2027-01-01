@@ -1080,6 +1080,9 @@ def test_scheduled_checks_cannot_select_the_full_suite():
     assert upgrade < install
     assert all("--locked" in line for line in commands[install:] if line.startswith("uv "))
     assert "python -m scripts.ci_smoke cpu" in job["Verify numerical compatibility"]
+    fallback = job["Diagnose a failure with the committed numerical dependencies"]
+    assert "failure() && steps.numerical.outcome == 'failure'" in fallback
+    assert fallback.index("git show HEAD:uv.lock") < fallback.index("python -m scripts.ci_smoke cpu")
     full = job["Full CPU suite"]
     assert "if: github.event_name == 'workflow_dispatch' && inputs.scope == 'full'" in full
     assert "python -m pytest" in full

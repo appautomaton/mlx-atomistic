@@ -144,7 +144,9 @@ PBE solutions, analytical H₂, energy conservation during NVE and the MACE
 force, virial and atomic reference conventions. A successful check leaves
 a marker keyed by the resolved lock, code, tests and workflow. A matching
 marker avoids the install and tests. A cache miss runs the checks again.
-The repository lock stays unchanged.
+The repository lock stays unchanged. If the upgraded checks fail, the job
+keeps the failure and runs the same cases with the committed lock on that
+runner. Its summary records whether the control also failed.
 
 The CI workflow's manual choices are `locked` (the default) and `latest` for
 the same focused cases. Compare the same revision under both to investigate
