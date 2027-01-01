@@ -72,6 +72,12 @@ the same density again. Call `reset_history()` first to start it without a warm
 start. The term reads positions on the host, so MD evaluates it outside
 `mx.compile` even with `compile_force_evaluator=True`.
 
+`energy(...)` and `potential_energy(...)` of this term run the SCF only. The
+first query for forces at the same geometry uses that SCF result and runs no
+second SCF. If the forces fail, the energy stays valid and the next query tries
+them again. A k-point mesh reduced by point-group symmetry is refused for every
+query, because its energy is wrong once an atom leaves its symmetric site.
+
 ### Host Memory Pressure During a Run
 
 Periodic SCF reserves its estimated peak before the first iteration. Other

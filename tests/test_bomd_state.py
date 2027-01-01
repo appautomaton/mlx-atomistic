@@ -13,11 +13,17 @@ import pytest
 from mlx_atomistic import bomd
 from mlx_atomistic.bomd import BOHR_TO_ANGSTROM, PeriodicDFTForceTerm
 from mlx_atomistic.core import Cell
+from mlx_atomistic.dft import (
+    MonkhorstPackGrid,
+    cubic_reciprocal_symmetry_operations,
+    reduce_kpoint_mesh_by_symmetry,
+)
 from mlx_atomistic.md import SimulationConfig, simulate_nve
 from mlx_atomistic.protocols import MinimizeThenNVTProtocol, run_minimize_then_nvt
 from mlx_atomistic.units import PRODUCTION_MD_UNITS
 from tests.test_bomd import _fast_scf_config, _he_gth_pseudo
 from tests.test_bomd_spin import _CELL_BOHR, _FIXED, _moved, _term
+from tests.test_dft_upf_nlcc_scf import _asymmetric_triclinic_case
 
 _BOX = 6.0 * BOHR_TO_ANGSTROM
 _HELIUM = np.array([[1.2, 1.5, 1.4], [3.9, 4.2, 4.0]]) * BOHR_TO_ANGSTROM
@@ -50,6 +56,10 @@ def _geometry(spin, step: float) -> np.ndarray:
     return positions
 
 
+def _float32(positions: np.ndarray) -> np.ndarray:
+    return positions.astype(np.float32).astype(np.float64)
+
+
 def _copied(value) -> bytes | None:
     return None if value is None else np.asarray(value).tobytes()
 
@@ -77,6 +87,7 @@ def _state(term: PeriodicDFTForceTerm) -> dict[str, object]:
         if term._cached_output is None
         else [_copied(value) for value in term._cached_output],
         "records": term.scf_history,
+        "system for the forces": id(term._force_system),
     }
 
 
@@ -355,3 +366,162 @@ def test_a_small_step_that_failed_starts_again_from_the_same_density(solver):
     term.reset_history()
     term.energy_forces(step)
     assert solver.scf[-1]["initial_density"] is None
+
+
+@pytest.mark.parametrize("spin", (None, _FIXED), ids=("unpolarized", "spin"))
+@pytest.mark.parametrize(
+    "queries",
+    (
+        ("energy", "potential_energy"),
+        ("energy", "energy", "forces", "forces", "energy"),
+        ("energy", "energy_forces", "forces"),
+        ("forces", "energy"),
+        ("energy_forces", "energy", "forces"),
+    ),
+    ids="-".join,
+)
+def test_forces_are_calculated_once_and_only_when_asked_for(solver, spin, queries):
+    expected = _new_term(spin).energy_forces(_geometry(spin, 0))
+    scf_calls, force_calls = solver.calls
+
+    term, wanted = _new_term(spin), 0
+    for query in queries:
+        result = getattr(term, query)(_geometry(spin, 0))
+        reference = {"energy_forces": expected, "forces": expected[1:]}.get(query, expected[:1])
+        for value, item in zip(
+            result if isinstance(result, tuple) else (result,), reference, strict=True
+        ):
+            np.testing.assert_array_equal(np.asarray(value), np.asarray(item))
+        wanted = int(wanted or "forces" in query)
+        assert solver.calls == (scf_calls + 1, force_calls + wanted)
+        assert len(term.scf_history) == 1
+    if wanted:
+        # The forces belong to the SCF of this term, and its inputs are no longer kept.
+        assert solver.forces[-1][1] is term.last_scf_result
+        assert term._force_system is None
+
+
+@pytest.mark.parametrize("failure", ("force error", "force interrupt"))
+@pytest.mark.parametrize("spin", (None, _FIXED), ids=("unpolarized", "spin"))
+def test_a_failure_in_the_later_forces_keeps_the_energy(solver, spin, failure):
+    term, reference = _new_term(spin), _new_term(spin)
+    expected = [np.array(value) for value in reference.energy_forces(_geometry(spin, 0))]
+    term.energy(_geometry(spin, 0))
+    before, scf_calls = _state(term), len(solver.scf)
+    solver.failure = failure
+    for query in (term.forces, term.energy_forces):
+        with pytest.raises((ValueError, KeyboardInterrupt)):
+            query(_geometry(spin, 0))
+        assert _state(term) == before
+    np.testing.assert_array_equal(np.asarray(term.energy(_geometry(spin, 0))), expected[0])
+
+    solver.failure = None
+    np.testing.assert_array_equal(np.asarray(term.forces(_geometry(spin, 0))), expected[1])
+    assert len(solver.scf) == scf_calls
+    assert term.scf_history == reference.scf_history
+
+
+def test_an_interrupt_of_the_later_forces_leaves_the_old_or_the_new_state(solver):
+    term, reference = _helium(), _helium()
+    term.energy(_HELIUM)
+    before, line = _state(term), 1
+    while _interrupted(lambda: term.forces(_HELIUM), line) and _state(term) == before:
+        line += 1
+    reference.energy_forces(_HELIUM)
+    expected = _state(reference) | {"scf": id(term.last_scf_result)}
+    assert line > 10
+    assert _state(term) == expected
+    assert len(solver.scf) == 2
+
+
+def test_a_failed_step_keeps_the_forces_that_are_still_to_come(solver):
+    """Verify a failure at another geometry does not touch a stored energy without forces."""
+
+    term, jump = _helium(), _HELIUM.copy()
+    jump[0, 0] += 0.8
+    term.energy(_HELIUM)
+    before = _state(term)
+    for failure in _FAILURES:
+        solver.failure = failure
+        with pytest.raises((MemoryError, RuntimeError, ValueError, KeyboardInterrupt)):
+            term.energy_forces(jump)
+        assert _state(term) == before, failure
+    solver.failure = None
+    scf_calls = len(solver.scf)
+    forces = np.array(term.forces(_HELIUM))
+    assert len(solver.scf) == scf_calls
+    np.testing.assert_array_equal(forces, np.asarray(_helium().forces(_HELIUM)))
+
+
+@pytest.mark.parametrize("spin", (None, _FIXED), ids=("unpolarized", "spin"))
+def test_energy_calls_give_the_next_step_the_same_warm_start(solver, spin):
+    """Verify later geometries after energy calls, and that none of them gets earlier forces."""
+
+    term, reference = _new_term(spin), _new_term(spin)
+    for step in range(4):
+        energy, forces = reference.energy_forces(_geometry(spin, step))
+        value = term.energy(_geometry(spin, step))
+        np.testing.assert_array_equal(np.asarray(value), np.asarray(energy))
+    assert term.scf_history == reference.scf_history
+    assert [record.warm_start_mode for record in term.scf_history][1:] == [
+        "reuse",
+        "linear",
+        "quadratic",
+    ]
+    assert solver.calls == (8, 4)
+    np.testing.assert_array_equal(
+        np.asarray(term.forces(_geometry(spin, 3))), np.asarray(forces)
+    )
+    system, result = solver.forces[-1]
+    np.testing.assert_array_equal(
+        system.positions, _float32(_geometry(spin, 3)) * bomd.ANGSTROM_TO_BOHR
+    )
+    assert result is term.last_scf_result
+
+    # An earlier geometry needs its own SCF again.
+    term.forces(_geometry(spin, 0))
+    assert solver.calls == (9, 6)
+
+
+def test_resetting_the_history_also_drops_the_forces_that_are_still_to_come(solver):
+    term = _helium()
+    term.energy(_HELIUM)
+    term.reset_history()
+    assert term._force_system is None
+    term.forces(_HELIUM)
+    assert solver.calls == (2, 1)
+
+
+def test_an_energy_alone_still_refuses_a_symmetry_reduced_mesh():
+    """Verify the refusal. The energy would be wrong once an atom leaves its symmetric site."""
+
+    mesh = reduce_kpoint_mesh_by_symmetry(
+        MonkhorstPackGrid((2, 2, 2)), cubic_reciprocal_symmetry_operations()
+    )
+    term = _helium(kpoint_mesh=mesh)
+    for query in (term.energy, term.potential_energy, term.forces, term.energy_forces):
+        with pytest.raises(ValueError, match="point-group symmetry"):
+            query(_HELIUM)
+    assert term.scf_history == ()
+
+
+@pytest.mark.parametrize("release", (False, True), ids=("kept caches", "released caches"))
+def test_later_forces_use_the_core_density_and_projectors_of_the_scf(tmp_path, solver, release):
+    """Verify a UPF core correction, and projectors that were released between the two calls."""
+
+    system, pseudo = _asymmetric_triclinic_case(tmp_path, nlcc_amplitude=0.25)
+    settings = {
+        "pseudopotentials": pseudo,
+        "grid_shape": system.grid.shape,
+        "cutoff_hartree": 5.0,
+        "cell": Cell(np.asarray(system.grid.cell.matrix) * BOHR_TO_ANGSTROM),
+    }
+    positions = system.positions * BOHR_TO_ANGSTROM
+    expected = _helium(**settings).forces(positions)
+    term = _helium(**settings)
+    term.energy(positions)
+    assert term.last_scf_result._retained_nlcc_core is not None
+    if release:
+        term.last_scf_result.release_runtime_caches()
+    np.testing.assert_array_equal(np.asarray(term.forces(positions)), np.asarray(expected))
+    assert solver.calls == (2, 2)

@@ -192,6 +192,11 @@ class PeriodicDFTForceTerm:
     per-ion pseudopotential assignment changes, the result cache and
     extrapolation history reset automatically.
 
+    `energy` and `potential_energy` run the SCF only. The first query for forces
+    at the same geometry calculates them from that SCF result. If this fails,
+    the energy stays valid. `energy_forces` and `forces` at a new geometry store
+    a result only when both parts have succeeded.
+
     An evaluation that fails or is interrupted changes nothing. The last result,
     its warm start and ``scf_history`` stay as they were. A repeated small step
     therefore starts from the same density again and can fail in the same way.
@@ -360,7 +365,9 @@ class PeriodicDFTForceTerm:
         self._last_scf: PeriodicSCFResult | None = None
         self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
         # The energy and forces in MD units, on the host and separate from returned arrays.
-        self._cached_output: tuple[float, np.ndarray] | None = None
+        # After an energy call the forces are None, and the system for them is kept.
+        self._cached_output: tuple[float, np.ndarray | None] | None = None
+        self._force_system: PeriodicDFTSystem | None = None
         # Only the first `_record_count` records belong to the stored state.
         self._scf_history: list[BOMDSCFRecord] = []
         self._record_count = 0
@@ -396,6 +403,7 @@ class PeriodicDFTForceTerm:
         self._last_scf = None
         self._cached_key = None
         self._cached_output = None
+        self._force_system = None
 
     def _resolve_assignment(
         self,
@@ -436,18 +444,30 @@ class PeriodicDFTForceTerm:
             raise ValueError(msg)
         return coord_array, resolved_cell, symbols
 
-    def _stored_output(self) -> tuple[mx.array, mx.array]:
+    def _ionic_forces(self, system: PeriodicDFTSystem, scf_result: PeriodicSCFResult) -> np.ndarray:
+        """Return the forces of a converged SCF result in MD units."""
+
+        scale = (
+            HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM
+            * self._unit_system.coordinate_scale_to_angstrom
+        )
+        forces = periodic_scf_forces(system, scf_result).forces
+        return (np.asarray(forces, dtype=np.float64) * scale).astype(np.float32)
+
+    def _stored_output(self) -> tuple[mx.array, mx.array | None]:
         """Return new arrays, because callers can change an MLX array in place."""
 
         assert self._cached_output is not None
         energy, forces = self._cached_output
-        return as_mx_array(energy), as_mx_array(forces)
+        return as_mx_array(energy), None if forces is None else as_mx_array(forces)
 
     def _evaluate(
         self,
         positions: mx.array | Atoms,
         cell: Cell | None,
-    ) -> tuple[mx.array, mx.array]:
+        *,
+        need_forces: bool = True,
+    ) -> tuple[mx.array, mx.array | None]:
         coord_md, cell_md, symbols = self._unpack_inputs(positions, cell)
         length_to_ang = self._unit_system.coordinate_scale_to_angstrom
         positions_ang = np.asarray(coord_md, dtype=np.float64) * length_to_ang
@@ -457,8 +477,17 @@ class PeriodicDFTForceTerm:
             symbols=symbols,
         )
 
+        # A symmetry-reduced mesh fits one symmetric geometry only. The force code refuses it,
+        # and an energy alone would be wrong without an error once an atom has moved.
+        need_forces = need_forces or self._kpoint_mesh.point_group_symmetry_reduced
+
         cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
         if self._cached_key == cache_key and self._cached_output is not None:
+            energy, forces = self._cached_output
+            if need_forces and forces is None:
+                assert self._force_system is not None and self._last_scf is not None
+                forces = self._ionic_forces(self._force_system, self._last_scf)
+                vars(self).update(_cached_output=(energy, forces), _force_system=None)
             return self._stored_output()
 
         system = PeriodicDFTSystem(
@@ -534,10 +563,8 @@ class PeriodicDFTForceTerm:
             )
             raise RuntimeError(msg)
 
-        force_result = periodic_scf_forces(system, scf_result)
-        energy_kj_mol = float(scf_result.total_energy) * HARTREE_TO_KJ_PER_MOL
-        force_scale = HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM * length_to_ang
-        forces_md = np.asarray(force_result.forces, dtype=np.float64) * force_scale
+        forces = self._ionic_forces(system, scf_result) if need_forces else None
+        energy = float(scf_result.total_energy) * HARTREE_TO_KJ_PER_MOL
 
         sources = scf_result.spin_channels or (scf_result,)
         density = tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
@@ -563,7 +590,8 @@ class PeriodicDFTForceTerm:
             _last_assignment_key=assignment_key,
             _last_scf=scf_result,
             _cached_key=cache_key,
-            _cached_output=(energy_kj_mol, forces_md.astype(np.float32)),
+            _cached_output=(energy, forces),
+            _force_system=None if need_forces else system,
             _record_count=self._record_count + 1,
         )
         return self._stored_output()
@@ -591,8 +619,9 @@ class PeriodicDFTForceTerm:
 
         Raises:
             RuntimeError: If the periodic SCF solver fails to converge.
-            ValueError: If no periodic cell is available or positions are
-                malformed.
+            ValueError: If no periodic cell is available, positions are
+                malformed, or the k-point mesh is reduced by point-group
+                symmetry.
         """
 
         del pairs
@@ -603,7 +632,7 @@ class PeriodicDFTForceTerm:
         positions: mx.array | Atoms,
         cell: Cell | None = None,
     ) -> mx.array:
-        """Return periodic DFT potential energy in MD units.
+        """Return periodic DFT potential energy in MD units without calculating forces.
 
         Args:
             positions: Atomic Cartesian coordinates of shape ``(n_atoms, 3)`` or
@@ -612,9 +641,15 @@ class PeriodicDFTForceTerm:
 
         Returns:
             Scalar potential energy in ``unit_system`` energy units.
+
+        Raises:
+            RuntimeError: If the periodic SCF solver fails to converge.
+            ValueError: If the inputs are malformed, no periodic cell is
+                available, or the k-point mesh is reduced by point-group
+                symmetry.
         """
 
-        value, _ = self._evaluate(positions, cell)
+        value, _ = self._evaluate(positions, cell, need_forces=False)
         return value
 
     def potential_energy(
