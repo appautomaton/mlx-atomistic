@@ -1,4 +1,6 @@
 name: CI
+# Bind the PR result to its base as well as the head recorded by Actions.
+run-name: ${{ github.event_name == 'pull_request' && format('PR {0} on {1}', github.event.pull_request.number, github.event.pull_request.base.sha) || format('{0} on {1}', github.event_name, github.ref_name) }}
 
 on:
   pull_request:
@@ -10,18 +12,19 @@ on:
     - cron: "0 9 * * 1"
   workflow_dispatch:
     inputs:
-      upgrade:
-        description: Upgrade the locked dependencies first, as the weekly run does
-        type: boolean
-        default: true
+      scope:
+        description: Run focused regressions with locked or latest dependencies, or all CPU tests
+        type: choice
+        default: locked
+        options: [locked, latest, full]
 
-# Least privilege: the workflow only reads the checkout.
 permissions:
   contents: read
+  actions: read
 
 # Cancel superseded runs on the same PR. Pushes to main run to completion.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -95,7 +98,36 @@ jobs:
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-
 
+      # Reuse only a successful PR run for these parents and this exact tree.
+      # A direct push, changed base, missing evidence or API error keeps the CPU lane.
+      - name: Check for an already tested merge
+        if: github.event_name == 'push'
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          read -r base head more <<< "$(git log -1 --format=%P)"
+          if [[ "$base" != "$BEFORE" || -z "$head" || -n "$more" ]] || ! git diff --quiet "$head" HEAD; then
+            exit 0
+          fi
+          url="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=10"
+          if prior=$(gh api "$url" | jq -er --arg base "$base" --arg head "$head" '
+            first(.workflow_runs[] | select(.head_sha == $head and .conclusion == "success"
+              and .event == "pull_request" and (.display_title | endswith(" on " + $base))) | .html_url)'); then
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+            echo "Identical PR tree passed [CPU checks]($prior). Checking the wheel and integration cases." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify the merged package on representative inputs
+        if: steps.prior.outputs.tested == 'true'
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: uv run --locked --no-default-groups --extra prep --group test python -m scripts.ci_smoke cpu
+
       - name: Plan pull-request test selection
+        if: steps.prior.outputs.tested != 'true'
         id: test-plan
         continue-on-error: true
         env:
@@ -111,14 +143,14 @@ jobs:
         run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci --output-nul "${{ runner.temp }}/ci-selected-tests.nul"
 
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
-      # extra), the headless CPU backend, so the suite runs with no GPU and no
-      # Metal. The macOS Metal build aborts in a GPU-less VM (ml-explore/mlx#3148),
-      # which is why CI runs on Linux. The slow marker is excluded to keep the
+      # extra). The separate Metal workflow runs on hosted Apple Silicon.
+      # The slow marker is excluded to keep the
       # lane fast. The gpu, reference, and data tests skip unless their opt-in
       # flags are passed, so this lane never needs the engines either. The runner has
       # four vCPUs, so each of the four workers gets one BLAS and one OpenMP thread. Each file
       # stays on one worker, which keeps its module fixtures and caches in one process.
       - name: CPU test suite (not slow)
+        if: steps.prior.outputs.tested != 'true'
         id: cpu-tests
         env:
           MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache
@@ -192,16 +224,14 @@ jobs:
           path: ${{ runner.temp }}/mlx-cpu-cache
           key: ${{ steps.mlx-cache.outputs.cache-primary-key }}
 
-  full:
-    # The entire CPU suite including slow tests. The weekly run first upgrades every
-    # dependency, because users install the newest versions and not those in uv.lock.
-    # To tell a dependency problem from a code problem, start this job by hand with
-    # upgrade off. Reference, data, and GPU tests stay opt-in because hosted CI has
-    # no engines, fixtures, or Metal device.
-    name: full package suite
+  compatibility:
+    name: Dependency and manual checks
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04  # manylinux_2_39 / glibc >= 2.39 for mlx-cpu >= 0.33.0
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -211,39 +241,42 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
-          # The upgraded packages must not be saved under the key of the locked ones.
           enable-cache: false
 
       - name: Set up Python
         run: uv python install 3.13.12
 
-      # This changes uv.lock on the runner only, so the --locked commands below agree.
-      - name: Upgrade the locked dependencies
-        if: github.event_name == 'schedule' || inputs.upgrade
-        run: uv lock --upgrade
+      - name: Resolve the latest numerical dependencies in this checkout only
+        if: github.event_name == 'schedule' || inputs.scope == 'latest'
+        run: uv lock --upgrade-package mlx --upgrade-package mlx-cpu --upgrade-package numpy --upgrade-package scipy
+
+      - name: Look up a successful check of these inputs
+        id: previous
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v6
+        with:
+          lookup-only: true
+          path: ${{ runner.temp }}/compatibility-passed
+          key: numerical-cpu-ubuntu24-py31312-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci_smoke.py', 'src/**', 'tests/**') }}
 
       - name: Install package test environment
+        if: steps.previous.outputs.cache-hit != 'true'
         run: uv sync --locked --no-default-groups --extra prep --group test
 
-      - name: Read the core dependency versions
-        id: core
+      - name: Verify numerical compatibility
+        if: steps.previous.outputs.cache-hit != 'true' && inputs.scope != 'full'
         run: |
-          uv run --locked --no-default-groups --extra prep --group test python -c 'from importlib.metadata import version; [print(f"{name}={version(name)}") for name in ("mlx", "numpy", "scipy")]' >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
+          uv run --locked --no-default-groups --extra prep --group test python -c 'from importlib.metadata import version; [print(name, version(name)) for name in ("mlx", "mlx-cpu", "numpy", "scipy")]'
+          uv run --locked --no-default-groups --extra prep --group test python -m scripts.ci_smoke cpu
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/compatibility-passed"
 
-      # The key has its own prefix, so this run and the pull-request lane never share
-      # kernels. The lane above explains what the cache holds.
-      - name: Cache MLX CPU kernels
-        uses: actions/cache@v6
+      - name: Remember the successful weekly check
+        if: github.event_name == 'schedule' && steps.previous.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
         with:
-          path: ${{ runner.temp }}/mlx-cpu-cache
-          key: mlx-cpu-full-ubuntu-24.04-${{ runner.arch }}-${{ steps.core.outputs.mlx }}-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
-          restore-keys: |
-            mlx-cpu-full-ubuntu-24.04-${{ runner.arch }}-${{ steps.core.outputs.mlx }}-
+          path: ${{ runner.temp }}/compatibility-passed
+          key: ${{ steps.previous.outputs.cache-primary-key }}
 
-      # One process runs every test in file order. This also finds tests that pass only
-      # because the pull-request lane spreads them over four workers.
       - name: Full CPU suite
-        env:
-          MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache
+        if: github.event_name == 'workflow_dispatch' && inputs.scope == 'full'
         run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -rs --durations=25

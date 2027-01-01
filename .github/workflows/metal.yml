@@ -1,9 +1,20 @@
 name: Metal
 
 on:
-  push:
-    branches: [ci/hosted-metal-27]
-    paths: [.github/workflows/metal.yml]
+  pull_request:
+    paths:
+      - 'src/mlx_atomistic/**'
+      - 'tests/conftest.py'
+      - 'tests/helpers/**'
+      - 'tests/test_*metal*.py'
+      - 'tests/test_enhanced_sampling_metadynamics.py'
+      - 'tests/test_triclinic_cell_pairs.py'
+      - 'tests/test_qc_ks_lr_exchange.py'
+      - 'tests/test_dft_local_phase_bounds.py'
+      - 'scripts/ci_smoke.py'
+      - '.github/workflows/metal.yml'
+      - 'pyproject.toml'
+      - 'uv.lock'
   workflow_dispatch:
 
 permissions:
@@ -22,10 +33,12 @@ jobs:
       MLX_ENABLE_TF32: "0"
       VECLIB_MAXIMUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v8.2.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
         with:
           enable-cache: false
       - name: Install locked Python packages
@@ -35,6 +48,7 @@ jobs:
       - name: Check the hosted Metal device
         run: |
           sw_vers
+          echo "Testing $(git rev-parse HEAD) on $RUNNER_ARCH"
           uv run --locked --no-default-groups --group test python -u - <<'PY'
           import platform
           import mlx.core as mx
@@ -58,18 +72,4 @@ jobs:
           sudo -n /usr/sbin/purge
           vm_stat | sed -n '1,6p'
       - name: Compare project GPU paths with reference results
-        run: |
-          uv run --locked --no-default-groups --group test python -m pytest -v -ra --run-gpu -m gpu \
-            tests/test_dft_runtime_metal.py::test_compact_batched_fft_executes_real_metal_op_and_restores_runtime \
-            'tests/test_enhanced_sampling_metadynamics.py::test_metadynamics_metal_matches_cpu[2]' \
-            tests/test_triclinic_cell_pairs.py::test_large_skew_auto_uses_device_indices_and_matches_cpu \
-            tests/test_mace_metal.py::test_fp32_products_of_strided_batches \
-            tests/test_mace_metal.py::test_gate_4_executed_route \
-            --junitxml="$RUNNER_TEMP/metal.xml"
-          uv run --no-project --python 3.13.12 python - "$RUNNER_TEMP/metal.xml" <<'PY'
-          import sys
-          from xml.etree import ElementTree as ET
-          cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Every selected Metal case must execute")
-          PY
+        run: uv run --locked --no-default-groups --group test python -m scripts.ci_smoke metal

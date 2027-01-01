@@ -941,9 +941,9 @@ def test_replay_periodic_dft_and_wave_f_commits() -> None:
     assert plan_wave_f.reason.startswith("path_outside_allowlist:")
 
 
-def _extract_fast_pytest_shell_block() -> str:
+def _workflow_shell(step: str) -> str:
     lines = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
-    start = lines.index("      - name: CPU test suite (not slow)")
+    start = lines.index(f"      - name: {step}")
     run_idx = next(i for i in range(start, len(lines)) if lines[i] == "        run: |")
     body: list[str] = []
     for line in lines[run_idx + 1 :]:
@@ -1026,7 +1026,7 @@ def test_activation_modes_nul_outputs_and_workflow_shell_runner(
         encoding="utf-8",
     )
     uv_stub.chmod(0o755)
-    raw_block = _extract_fast_pytest_shell_block()
+    raw_block = _workflow_shell("CPU test suite (not slow)")
 
     def _run_block(
         *,
@@ -1198,3 +1198,96 @@ def test_activation_modes_nul_outputs_and_workflow_shell_runner(
     )
     assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
     assert "executed_scope=broad\n" in out_kv
+
+
+def test_policy_selection_stops_at_science_and_shared_helpers(repo_tracked):
+    modes, loader = repo_tracked
+    paths = (".github/workflows/metal.yml", "docs/testing.md", "scripts/ci_smoke.py")
+    modes = {**modes, **dict.fromkeys(paths, "100644")}
+    changes = tuple(_edit(path) for path in paths)
+    plan = sel.decide_selection(changes, modes, loader, mode="enforce")
+    assert plan.actual_scope == "narrow"
+    assert set(plan.selected_tests) == {
+        "tests/test_runtime_boundaries.py",
+        "tests/test_ci_test_selection.py",
+        "tests/test_site_docs.py",
+    }
+    for other in ("src/mlx_atomistic/qc/rhf.py", "tests/conftest.py", "uv.lock"):
+        mixed = sel.decide_selection((*changes, _edit(other)), modes, loader, mode="enforce")
+        assert mixed.actual_scope == "broad"
+    del modes["tests/test_runtime_boundaries.py"]
+    assert sel.decide_selection(changes, modes, loader, mode="enforce").actual_scope == "broad"
+
+
+def test_required_cases_must_reach_the_test_body():
+    from types import SimpleNamespace
+
+    from scripts.ci_smoke import _Executed
+
+    check = _Executed()
+    requested = ["case", "other[2]"]
+    for node, when, passed in (
+        ("case[1]", "setup", True), ("other[1]", "call", True), ("case[2]", "setup", False)
+    ):
+        check.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=node, when=when, passed=passed, skipped=not passed)
+        )
+    assert check.missing(requested) == {"case", "case[2]", "other[2]"}
+    for node in ("case[1]", "other[2]"):
+        check.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=node, when="call", passed=True, skipped=False)
+        )
+    assert check.missing(requested) == {"case[2]"}
+
+
+def test_post_merge_reuse_needs_exact_parents_tree_and_success(tmp_path):
+    import shutil
+
+    if not shutil.which("jq"):
+        pytest.skip("GitHub-hosted Ubuntu includes jq")
+
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.email", "ci@example.com")
+    _git(tmp_path, "config", "user.name", "CI")
+    _git(tmp_path, "commit", "--allow-empty", "-m", "base")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-b", "pr")
+    (tmp_path / "file").write_text("tested")
+    _git(tmp_path, "add", "file")
+    _git(tmp_path, "commit", "-m", "proposed")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    # Execute the workflow step against real merge trees. Only replace the network.
+    script = 'gh() { cat response.json; }\n' + _workflow_shell("Check for an already tested merge")
+    result = tmp_path / "outputs"
+
+    def reused(**overrides):
+        run = dict(head_sha=head, conclusion="success", event="pull_request",
+                   display_title=f"PR 42 on {base}", html_url="https://example.org/run/1")
+        run.update(overrides)
+        (tmp_path / "response.json").write_text(json.dumps({"workflow_runs": [run]}))
+        result.write_text("")
+        subprocess.run(
+            ["/bin/bash", "-euo", "pipefail", "-c", script],
+            cwd=tmp_path,
+            env={
+                "PATH": "/usr/bin:/bin:" + str(Path(shutil.which("jq")).parent),
+                "BEFORE": base,
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_OUTPUT": str(result),
+                "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            },
+            check=True,
+        )
+        return result.read_text().strip() == "tested=true"
+
+    assert not reused()  # A one-parent push has no matching merge.
+    _git(tmp_path, "checkout", "main")
+    _git(tmp_path, "merge", "--no-ff", "-m", "merge", "pr")
+    assert reused()
+    assert not reused(head_sha=ZERO_SHA)
+    assert not reused(display_title=f"PR 42 on {ZERO_SHA}")
+    assert not reused(conclusion="failure")
+    (tmp_path / "file").write_text("changed during the merge")
+    _git(tmp_path, "commit", "-am", "modified merge", "--amend")
+    assert not reused()

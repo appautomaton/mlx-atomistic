@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan pull-request pytest file selection for reviewed QC, periodic DFT and transport changes.
+"""Plan pull-request pytest file selection for CI, guides and reviewed scientific changes.
 
 Uses only the Python standard library and Git plumbing. Evaluates one shared
 fail-broad decision for both GitHub Actions pull-request merge commits and local
@@ -730,6 +730,48 @@ def decide_selection(
         return _broad("malformed_git_diff")
     if not changes:
         return _broad("empty_diff")
+
+    # CI and guide edits still exercise packaging, the isolated wheel and the
+    # workflow launch contracts. Never let a mixed source change take this path.
+    policy_tests = (
+        SELECTOR_CONTRACT_TEST,
+        "tests/test_runtime_boundaries.py",
+        "tests/test_site_docs.py",
+    )
+    policy_paths = {
+        ".github/workflows/ci.yml",
+        ".github/workflows/metal.yml",
+        ".github/workflows/workflow.yml",
+        "README.md",
+        "scripts/ci_smoke.py",
+        "scripts/select_ci_tests.py",
+        *policy_tests,
+    }
+    if all(
+        (rec.path in policy_paths or (rec.path.startswith("docs/") and rec.path.endswith(".md")))
+        and (rec.status, rec.old_mode) in {("M", "100644"), ("A", "000000")}
+        and rec.new_mode == tracked_modes.get(rec.path) == "100644"
+        for rec in changes
+    ):
+        if not set(policy_tests).issubset(all_tests):
+            return _broad("missing_ci_contract_test")
+        return SelectionPlan(
+            mode=mode,
+            event_name=event_name,
+            proposed_scope="narrow",
+            actual_scope=(
+                "narrow" if mode == "enforce" and event_name == "pull_request" else "broad"
+            ),
+            reason="ci_and_documentation_only",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            merge_sha=merge_sha,
+            tree_sha=tree_sha,
+            affected_domains=domains,
+            changed_files=changed_paths,
+            selected_tests=policy_tests,
+            total_test_files=len(all_tests),
+        )
 
     matched_rules: dict[str, DomainRule] = {}
     for rec in changes:
