@@ -14,6 +14,7 @@ from functools import cache
 import numpy as np
 
 SILU_SCALE = 1.6765324703310907
+GATE_SCALE = 1.8462285453386054
 # Products of three densities by output degree. The first two couple to the third number, and the
 # result couples with the last one.
 TRIPLES = {
@@ -97,17 +98,31 @@ def silu(x):
     return SILU_SCALE * x / (1 + np.exp(-x))
 
 
-def radial_basis(distance, cutoff, count, power, transformed=None):
-    """Bessel functions of the distance or its transform, times the expanded cutoff polynomial."""
+def cutoff_polynomial(distance, cutoff, power):
+    """Expanded cutoff polynomial."""
     if distance >= cutoff:
-        return np.zeros(count)
+        return 0.0
     x, p = distance / cutoff, power
-    envelope = (
+    return (
         1
         - (p + 1) * (p + 2) / 2 * x**p
         + p * (p + 2) * x ** (p + 1)
         - p * (p + 1) / 2 * x ** (p + 2)
     )
+
+
+def repulsion(first, second, distance, reach, power):
+    """Screened Coulomb repulsion of two nuclei with their atomic numbers in eV."""
+    length = 0.4543 * 0.529 / (first**0.3 + second**0.3)
+    terms = [(0.1818, 3.2), (0.5099, 0.9423), (0.2802, 0.4028), (0.02817, 0.2016)]
+    screening = sum(c * math.exp(-e * distance / length) for c, e in terms)
+    value = 14.3996 * first * second / distance * screening
+    return value * cutoff_polynomial(distance, reach, power)
+
+
+def radial_basis(distance, cutoff, count, power, transformed=None, bare=False):
+    """Bessel functions of the distance or its transform, times the cutoff unless ``bare``."""
+    envelope = 1.0 if bare else cutoff_polynomial(distance, cutoff, power)
     d = distance if transformed is None else transformed
     return np.array(
         [
@@ -146,15 +161,79 @@ class ReferenceMACE:
         weight = self.weights[name]
         return weight if weight.ndim == axis + 2 else weight.take(degree, axis)
 
-    def basis(self, first, second, distance):
+    def network(self, name, depth, value):
+        """Apply biases, layer norms and SiLU without its constant to the values of one edge."""
+        weights = self.weights
+        for index in range(depth + 1):
+            part = f"{name}.{index}."
+            value = weights[part + "weight"] @ value + weights[part + "bias"]
+            if index < depth:
+                value = (value - np.mean(value)) / math.sqrt(np.var(value) + 1e-5)
+                value = weights[part + "norm.weight"] * value + weights[part + "norm.bias"]
+                value = value / (1 + np.exp(-value))
+        return value
+
+    def gated_density(self, layer, species, features, edges):
+        """Return the densities of a nonlinear interaction, ``(atoms, orders, channels)``."""
+        config, weights, name = self.config, self.weights, f"layers.{layer}."
+        channels, atoms, l_max = config.channels, len(features[0]), config.l_max
+        given, elements = len(features) - 1, len(config.elements)
+        paths = [p for p in itertools.product(range(l_max + 1), repeat=3) if p[1] <= given]
+        paths = sorted(p for p in paths if allowed(*p))
+        up = [self.matrix(name + "up.weight", d) for d in range(given + 1)]
+        sent = [block @ up[d].T / math.sqrt(channels) for d, block in enumerate(features)]
+        width = sent[0].shape[-1]
+        raw = [np.zeros((atoms, 2 * path[0] + 1, width)) for path in paths]
+        near = np.zeros(atoms)
+        for i, j, vector in edges:
+            distance = np.linalg.norm(vector)
+            sender, receiver = np.eye(elements)[species[j]], np.eye(elements)[species[i]]
+            bessel = self.basis(species[i], species[j], distance, bare=True)
+            inputs = np.concatenate([bessel, sender, receiver])
+            gap = cutoff_polynomial(distance, config.cutoff, config.cutoff_power)
+            radial = gap * self.network(name + "radial", len(config.radial_widths), inputs)
+            near[i] += gap * math.tanh(self.network(name + "density", 1, inputs)[0] ** 2)
+            angular = harmonics(vector, l_max)
+            for p, (output, feature, degree) in enumerate(paths):
+                tensor = combine(output, feature, degree)
+                part = np.einsum("mab,ac,b->mc", tensor, sent[feature][j], angular[degree])
+                raw[p][i] += radial[p * width : (p + 1) * width] * part
+        constant, factor = weights[name + "divisor.weight"]
+        result = [np.zeros((atoms, 2 * degree + 1, channels)) for degree in range(l_max + 1)]
+        scalars = [p for p, path in enumerate(paths) if path[0] == 0]
+        own = [self.matrix(name + "own.weight", d) for d in range(given + 1)]
+        for i in range(atoms):
+            divisor = constant + factor * near[i]
+            for degree in range(l_max + 1):
+                ends = [p for p, path in enumerate(paths) if path[0] == degree]
+                value = np.zeros((2 * degree + 1, channels))
+                for p in ends:
+                    matrix = weights[name + "mix.weight"][p]
+                    value += raw[p][i] @ matrix.T / math.sqrt(len(ends) * width) / divisor
+                if degree <= given:
+                    value += sent[degree][i] @ own[degree].T / math.sqrt(width)
+                if degree == 0:
+                    value = silu(value)
+                else:
+                    gate = weights[name + "own_gate.weight"][degree - 1] @ sent[0][i, 0]
+                    gate = gate / math.sqrt(width)
+                    for position, p in enumerate(scalars):
+                        matrix = weights[name + "gate.weight"][degree - 1, position]
+                        scale = math.sqrt(len(scalars) * width) * divisor
+                        gate = gate + matrix @ raw[p][i, 0] / scale
+                    value = value * GATE_SCALE / (1 + np.exp(-gate))
+                remix = weights[name + "remix.weight"][degree]
+                result[degree][i] = value @ remix.T / math.sqrt(channels)
+        return result
+
+    def basis(self, first, second, distance, bare=False):
         """Return the Bessel functions of one edge between two elements."""
         config, transformed = self.config, None
         if config.agnesi_radii:
             radii = config.agnesi_radii
             transformed = agnesi(distance, (radii[first] + radii[second]) / 2)
-        return radial_basis(
-            distance, config.cutoff, config.bessel_functions, config.cutoff_power, transformed
-        )
+        count, power = config.bessel_functions, config.cutoff_power
+        return radial_basis(distance, config.cutoff, count, power, transformed, bare)
 
     def radial(self, layer, value):
         """Return the radial functions of one edge, ``(paths, channels)``."""
@@ -165,7 +244,8 @@ class ReferenceMACE:
             value = weight @ value / math.sqrt(weight.shape[1])
             if index < count:
                 value = silu(value)
-        return value.reshape(-1, config.channels)
+        edge = self.weights[f"layers.{layer}.up.weight"].shape[-2]
+        return value.reshape(-1, edge)
 
     def density(self, layer, species, features, edges):
         """Return one array ``(atoms, orders, channels)`` for each degree.
@@ -178,7 +258,8 @@ class ReferenceMACE:
         degrees = range(config.l_max + 1)
         paths = [p for p in itertools.product(degrees, range(len(features)), degrees)]
         paths = sorted(p for p in paths if allowed(*p))
-        raw = [np.zeros((atoms, 2 * path[0] + 1, channels)) for path in paths]
+        edge = mix.shape[-1]
+        raw = [np.zeros((atoms, 2 * path[0] + 1, edge)) for path in paths]
         for i, j, vector in edges:
             distance = np.linalg.norm(vector)
             radial = self.radial(layer, self.basis(species[i], species[j], distance))
@@ -191,7 +272,7 @@ class ReferenceMACE:
                     raw[p][i, m] += tensor[m, a, b] * radial[p] * sent[a] * angular[degree][b]
         mixed = [np.zeros((atoms, 2 * degree + 1, channels)) for degree in degrees]
         for p, (output, *_) in enumerate(paths):
-            inputs = channels * sum(path[0] == output for path in paths)
+            inputs = edge * sum(path[0] == output for path in paths)
             for i, m in np.ndindex(raw[p].shape[:2]):
                 if layer == 0 and not config.first_residual:
                     matrix = mix[species[i], p] / math.sqrt(len(config.elements))
@@ -230,34 +311,53 @@ class ReferenceMACE:
         features = [features[:, None] / math.sqrt(elements)]
         total = np.zeros(len(species))
         for layer in range(config.layers):
-            density = self.density(layer, species, features, edges)
-            density = [block / config.mean_neighbors for block in density]
+            if config.nonlinear:
+                density = self.gated_density(layer, species, features, edges)
+            else:
+                density = self.density(layer, species, features, edges)
+                density = [block / config.mean_neighbors for block in density]
             highest = config.message_degree if layer < config.layers - 1 else 0
             new = [np.zeros((len(species), 2 * d + 1, channels)) for d in range(highest + 1)]
             for atom, z in enumerate(species):
                 used = 0
                 for degree in range(highest + 1):
                     products = self.products([d[atom] for d in density], degree)
-                    table = weights[f"layers.{layer}.product.weight"][z, used:][: len(products)]
+                    row = 0 if config.shared_product else z
+                    table = weights[f"layers.{layer}.product.weight"][row, used:][: len(products)]
                     used += len(products)
                     message = np.sum(table[:, None] * products, axis=0)
                     out = self.matrix(f"layers.{layer}.out.weight", degree)
                     new[degree][atom] = message @ out.T / math.sqrt(channels)
-                    if degree < len(features) and (layer > 0 or config.first_residual):
+                    if degree < len(features) and config.nonlinear:
+                        skip = self.matrix(f"layers.{layer}.skip.weight", degree)
+                        new[degree][atom] += features[degree][atom] @ skip.T / math.sqrt(channels)
+                    elif degree < len(features) and (layer > 0 or config.first_residual):
                         skip = self.matrix(f"layers.{layer}.skip.weight", degree, axis=1)[z]
                         old = features[degree][atom] @ skip.T
                         new[degree][atom] += old / math.sqrt(channels * elements)
             features = new
             for atom in range(len(species)):
                 total[atom] += self.readout(layer, features[0][atom, 0])
-        return config.scale * total + config.shift
+        total = config.scale * total + config.shift
+        if config.repulsion_radii:
+            for i, j, vector in edges:
+                kinds = species[i], species[j]
+                charges = [config.elements[z] for z in kinds]
+                reach = sum(config.repulsion_radii[z] for z in kinds)
+                distance = np.linalg.norm(vector)
+                value = repulsion(*charges, distance, reach, config.cutoff_power)
+                total[i] += 0.5 * config.repulsion_scale * value
+        return total
 
     def readout(self, layer, features):
         weight = self.weights[f"readouts.{layer}.0.weight"]
         value = weight @ features / math.sqrt(weight.shape[1])
         if layer == self.config.layers - 1:
-            weight = self.weights[f"readouts.{layer}.1.weight"]
-            value = weight @ silu(value) / math.sqrt(weight.shape[1])
+            for index in range(1, {"linear": 1, "mlp": 2, "deep": 3}[self.config.readout]):
+                weight = self.weights[f"readouts.{layer}.{index}.weight"]
+                value = weight @ silu(value) / math.sqrt(weight.shape[1])
+                if self.config.readout == "deep":
+                    value = value + self.weights[f"readouts.{layer}.{index}.bias"]
         return value[0]
 
     def structure_energies(self, numbers, positions, cell=None, pbc=(True, True, True)):

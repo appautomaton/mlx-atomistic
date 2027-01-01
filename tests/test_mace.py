@@ -33,6 +33,10 @@ from mlx_atomistic.mlip_graph import (
 from tests.helpers import mace_gate_limits as limits
 from tests.helpers.mace_cases import (
     EV,
+    GENERAL,
+    NONLINEAR,
+    NONLINEAR_SCALARS,
+    NONLINEAR_TENSORS,
     PUBLISHED_VARIANT,
     TENSORS,
     VECTORS,
@@ -41,6 +45,7 @@ from tests.helpers.mace_cases import (
     molecule,
     pair_inputs,
     random_rotation,
+    settled_model,
     small_config,
 )
 from tests.helpers.mace_published_form import PublishedMACE, ordered_products
@@ -52,6 +57,9 @@ VARIANTS = {
     "published variant": PUBLISHED_VARIANT,
     "vectors": VECTORS,
     "tensors": TENSORS,
+    "general": GENERAL,
+    "nonlinear": NONLINEAR,
+    "nonlinear tensors": NONLINEAR_TENSORS,
 }
 
 
@@ -69,7 +77,7 @@ def model():
 
 @pytest.fixture(scope="module", params=VARIANTS)
 def each_model(request):
-    return MACEModel(small_config(**VARIANTS[request.param]), seed=3, dtype=mx.float64)
+    return settled_model(small_config(**VARIANTS[request.param]))
 
 
 # Gate 1, exact properties.
@@ -168,13 +176,15 @@ def test_gate_1_energy_force_and_slope_are_continuous_at_the_cutoff(name):
     assert abs(curves[1](2.0)) > 1e-3
 
 
-def test_agnesi_variant_is_continuous_at_the_cutoff():
-    """Its force slope goes to zero in proportion to the gap.
+@pytest.mark.parametrize("name", ["published variant", "nonlinear", "nonlinear tensors"])
+def test_other_variants_are_continuous_at_the_cutoff(name):
+    """Their force slope goes to zero in proportion to the gap.
 
-    The Bessel functions of the plain distance vanish at the cutoff, those of the transformed
-    distance do not. The slope therefore misses the limit of gate 1 at the offset of that gate.
+    The Bessel functions of the plain distance vanish at the cutoff. Those of the transformed
+    distance do not, and the biases of a nonlinear radial network do not either. The slope
+    therefore misses the limit of gate 1 at the offset of that gate.
     """
-    model = MACEModel(small_config(**PUBLISHED_VARIANT), seed=3, dtype=mx.float64)
+    model = settled_model(small_config(**VARIANTS[name]))
     energy, force, slope = pair_curve(model)
     offset = limits.G1_CUTOFF_OFFSET
     for name, curve in (("energy", energy), ("force", force)):
@@ -313,8 +323,20 @@ def test_gate_2_edge_basis(each_model):
     species, first, second = rng.integers(0, 3, 9), *rng.integers(0, 9, (2, 30))
     pairs = PairList(mx.array(first), mx.array(second), *[None] * 4)
     given = mx.array(vectors, dtype=mx.float64)
-    basis, angular = model._edge_basis(mx.array(species), pairs, given)
+    kinds = mx.array(np.eye(3)[species], dtype=mx.float64)
+    basis, envelope, angular, _ = model._edges(mx.array(species), kinds, pairs, given)
     config = model.config
+    if config.nonlinear:
+        # The first rows have the first atom of each pair as the receiver.
+        half, count = len(vectors), config.bessel_functions
+        one_hot = np.eye(3)[species]
+        given_kinds = np.array(basis)[:, count:]
+        first_kinds, second_kinds = one_hot[first], one_hot[second]
+        np.testing.assert_array_equal(given_kinds[:half], np.hstack([second_kinds, first_kinds]))
+        np.testing.assert_array_equal(given_kinds[half:], np.hstack([first_kinds, second_kinds]))
+        basis = (basis[:, :count] * envelope).reshape(2, half, count)
+        np.testing.assert_array_equal(np.array(basis[0]), np.array(basis[1]))
+        basis = basis[0]
     reference = ReferenceMACE(config, model.parameters)
     expected = [
         reference.basis(species[i], species[j], np.linalg.norm(v))
@@ -340,8 +362,8 @@ def test_gate_2_layers(each_model, case):
         for i, j, sign in ((a, b, 1), (b, a, -1))
         if a >= 0
     ]
-    basis, angular = model._edge_basis(species, pairs, vectors)
     one_hot = mx.array(np.eye(3)[kinds], dtype=mx.float64)
+    shared = model._edges(species, one_hot, pairs, vectors)
     limit = limits.G2_OPERATOR_RELATIVE
 
     rng = np.random.default_rng(8)
@@ -351,8 +373,12 @@ def test_gate_2_layers(each_model, case):
     for layer, degrees in ((0, 1), (1, highest + 1)):
         weights = mace._Layer(model.parameters, f"layers.{layer}.")
         arrays = [mx.array(block, dtype=mx.float64) for block in blocks[:degrees]]
-        density = model._density(weights, arrays, one_hot, basis, angular, pairs)
-        expected = reference.density(layer, kinds, blocks[:degrees], edges)
+        density = model._density(weights, arrays, one_hot, shared)
+        if model.config.nonlinear:
+            expected = reference.gated_density(layer, kinds, blocks[:degrees], edges)
+        else:
+            expected = reference.density(layer, kinds, blocks[:degrees], edges)
+            expected = [block / model.config.mean_neighbors for block in expected]
         limits.check("density", relative(density, np.concatenate(expected, axis=1)), limit)
 
     chosen = rng.normal(size=(len(kinds), model._products[highest].count, 4))
@@ -369,10 +395,11 @@ def test_gate_2_layers(each_model, case):
 
     features = blocks[0][:, 0]
     given = mx.array(features, dtype=mx.float64)
-    skip = np.array(model.parameters["layers.1.skip.weight"])
-    expected = [skip[z] @ h / math.sqrt(3 * 4) for z, h in zip(kinds, features, strict=True)]
-    residual = mace._mix_by_element(given, weights["skip"], one_hot)
-    limits.check("residual", relative(residual, expected), limit)
+    if not model.config.nonlinear:
+        skip = np.array(model.parameters["layers.1.skip.weight"])
+        expected = [skip[z] @ h / math.sqrt(3 * 4) for z, h in zip(kinds, features, strict=True)]
+        residual = mace._mix_by_element(given, weights["skip"], one_hot)
+        limits.check("residual", relative(residual, expected), limit)
     for layer in (0, 1):
         found = model._readout(model.parameters, layer, given)
         expected = [reference.readout(layer, h) for h in features]
@@ -392,12 +419,27 @@ def test_gate_2_layers(each_model, case):
         {**VECTORS, "l_max": 1, "layers": 3},
         {**TENSORS, "l_max": 2, "layers": 3},
         {**TENSORS, "correlation": 1, "channels": 5},
+        GENERAL,
+        {
+            **GENERAL,
+            "first_residual": False,
+            "readout": "linear",
+            "layers": 1,
+            "edge_channels": (7,),
+        },
+        NONLINEAR,
+        NONLINEAR_SCALARS,
+        NONLINEAR_TENSORS,
+        {**NONLINEAR, "layers": 1, "edge_channels": (), "l_max": 1, "radial_widths": (7,)},
+        {**NONLINEAR, "shared_product": False, "readout": "mlp", "correlation": 2, "l_max": 2},
     ],
     ids=["l3 v3 t2", "l1 v3 t3", "l2 v2 t1", "l3 v1 t2", "published variant"]
-    + ["vectors, published variant", "vectors, l1 t3", "tensors, l2 t3", "tensors, v1"],
+    + ["vectors, published variant", "vectors, l1 t3", "tensors, l2 t3", "tensors, v1"]
+    + ["general", "general, one layer", "nonlinear", "nonlinear scalars", "nonlinear tensors"]
+    + ["nonlinear, one layer", "nonlinear, v2"],
 )
 def test_gate_2_energies(case, changes):
-    model = MACEModel(small_config(**changes), seed=1, dtype=mx.float64)
+    model = settled_model(small_config(**changes), seed=1)
     numbers, positions, cell = CASES[case]()
     expected = ReferenceMACE(model.config, model.parameters).structure_energies(
         numbers, positions, cell
@@ -500,6 +542,17 @@ def test_pair_table_lists_every_edge_once():
         {"message_degree": -1},
         {"message_degree": True},
         {"message_degree": 2, "l_max": 1},
+        {"nonlinear": 1},
+        {"nonlinear": True, "first_residual": False},
+        {"edge_channels": (4,)},
+        {"edge_channels": (4, 0)},
+        {"edge_channels": (4, 2.0)},
+        {"shared_product": None},
+        {"readout": "network"},
+        {"repulsion_radii": (0.3, 0.7)},
+        {"repulsion_radii": (0.3, -0.7, 1.0)},
+        {"repulsion_scale": 0.0},
+        {"repulsion_scale": float("inf")},
     ],
 )
 def test_config_rejects_invalid_settings(changes):
@@ -543,12 +596,16 @@ def test_parameters_have_the_documented_layout():
         {"l_max": 1, "correlation": 2, "layers": 3, "channels": 6},
         VECTORS,
         {**TENSORS, "layers": 3},
+        GENERAL,
+        NONLINEAR,
+        NONLINEAR_TENSORS,
     ],
-    ids=["defaults", "published variant", "small", "vectors", "tensors"],
+    ids=["defaults", "published variant", "small", "vectors", "tensors"]
+    + ["general", "nonlinear", "nonlinear tensors"],
 )
 def test_saved_model_is_restored_exactly(tmp_path, changes):
     """One call loads every configuration, with the same energies and forces to the last bit."""
-    model = MACEModel(small_config(**changes), seed=2)
+    model = settled_model(small_config(**changes), seed=2, dtype=mx.float32)
     manifest = model.save(tmp_path / "model")
     assert {item["path"] for item in manifest["files"]} == {"config.json", "model.safetensors"}
     loaded = MACEModel.load(tmp_path / "model")
@@ -574,7 +631,7 @@ def test_damaged_and_existing_packages_are_refused(tmp_path):
         MACEModel.load(tmp_path / "model")
 
 
-@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v3", None])
+@pytest.mark.parametrize("convention", ["mlx-atomistic.mace.v4", None])
 def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
     """The checksums of these packages are valid, so only the version can stop them."""
     description = MACEModel(small_config()).describe()
@@ -621,7 +678,9 @@ print(json.dumps([energy.item(), forces.tolist(), sorted(sys.modules)]))
 """
 
 
-@pytest.mark.parametrize("changes", [{}, VECTORS], ids=["scalars", "vectors"])
+@pytest.mark.parametrize(
+    "changes", [{}, VECTORS, NONLINEAR], ids=["scalars", "vectors", "nonlinear"]
+)
 def test_inference_loads_no_training_code(tmp_path, changes):
     """A new process loads and evaluates a saved model without the trainer and the frames."""
     model = MACEModel(small_config(**changes), seed=2)
@@ -712,7 +771,11 @@ def test_ase_calculator(model):
     np.testing.assert_allclose(atoms.get_stress(), expected, atol=1e-10)
 
 
-@pytest.mark.parametrize("changes", [{}, VECTORS, TENSORS], ids=["scalars", "vectors", "tensors"])
+@pytest.mark.parametrize(
+    "changes",
+    [{}, VECTORS, TENSORS, NONLINEAR],
+    ids=["scalars", "vectors", "tensors", "nonlinear"],
+)
 def test_molecular_dynamics_runs_at_constant_energy(changes):
     numbers, positions, cell = crystal()
     term = MACEForceTerm(MACEModel(small_config(**changes), seed=3), numbers)
