@@ -117,6 +117,11 @@ _INPUTS: dict[str, _Reader] = {
     },
     # The settings and parameters are public fields.
     "mlx_atomistic.mace.MACEModel": _public_fields,
+    "mlx_atomistic.dpa4.DPA4ForceTerm": lambda term: {
+        "periodic_axes": term._graphs._options["pbc"],
+        "element_energies": term._element_energies,
+    },
+    "mlx_atomistic.dpa4.DPA4Model": lambda model: {"parameters": model._arrays},
     "mlx_atomistic.tensornet2.AceFFForceTerm": lambda term: {"atomic_numbers": term._z_mx},
     "mlx_atomistic.mlip.MLIPForceTerm": lambda term: {
         "atom_count": term._n_atoms,
@@ -203,8 +208,8 @@ def is_periodic_model(term: object) -> bool:
         term: Any force term.
 
     Returns:
-        ``True`` for periodic DFT and for PET or MACE with an explicit periodic axis. Other
-        terms give ``False``, also if they become periodic when they get a cell.
+        ``True`` for periodic DFT and for PET, MACE or DPA with an explicit periodic axis.
+        Other terms give ``False``, also if they become periodic when they get a cell.
     """
 
     pbc = getattr(getattr(term, "_graphs", None), "_options", {}).get("pbc")
@@ -264,6 +269,7 @@ def _aceff_units(term: Any) -> tuple[str, str]:
 _UNITS: dict[str, Callable[[Any], tuple[str, str] | None]] = {
     "mlx_atomistic.pet.PETForceTerm": lambda term: ("angstrom", "kJ/mol"),
     "mlx_atomistic.mace.MACEForceTerm": lambda term: ("angstrom", "kJ/mol"),
+    "mlx_atomistic.dpa4.DPA4ForceTerm": lambda term: ("angstrom", "kJ/mol"),
     "mlx_atomistic.tensornet2.AceFFForceTerm": _aceff_units,
     "mlx_atomistic.mlmm.AceFFSoluteForceTerm": _outer_units,
     "mlx_atomistic.mlmm.AceFFRespSoluteForceTerm": _outer_units,

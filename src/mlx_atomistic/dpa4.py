@@ -797,6 +797,7 @@ class DPA4ForceTerm:
 
     Attributes:
         model: The network.
+        atomic_numbers: Atomic numbers in atom order.
         task: Training task that selects the level of theory.
         charge: Total charge of the system.
         spin_multiplicity: Spin multiplicity of the system.
@@ -864,6 +865,7 @@ class DPA4ForceTerm:
             raise ValueError(f"task {task} has no reference energy for atomic numbers {unknown}")
 
         self.model = DPA4Model(weights, dtype=dtype)
+        self.atomic_numbers = numbers
         self.task, self.charge, self.spin_multiplicity = task, charge, spin_multiplicity
         self.name = name
         self._graphs = CandidateGraphManager(config.cutoff, skin=skin, pbc=pbc)

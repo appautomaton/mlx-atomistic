@@ -1701,9 +1701,10 @@ class CovalentMLMMForceTerm:
     isolated cluster, evaluates ``active_term`` on that cluster, and distributes
     link-atom forces back onto each ``(Q1, M1)`` boundary pair using the exact
     chain rule. It composes with `MLIPForceTerm`, `AceFFForceTerm`,
-    `PETForceTerm`, `MACEForceTerm`, the molecular terms of ``mlx_atomistic.qc``,
-    any custom `ForceTerm` accepting ``energy_forces(qm_positions, cell=None)``,
-    or a raw callable ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+    `PETForceTerm`, `MACEForceTerm`, `DPA4ForceTerm`, the molecular terms of
+    ``mlx_atomistic.qc``, any custom `ForceTerm` accepting
+    ``energy_forces(qm_positions, cell=None)``, or a raw callable
+    ``(qm_positions, atomic_numbers) -> (energy, forces)``.
 
     The cluster has no periodic cell. The cell of the system only serves to unwrap
     it, and a built-in model with periodic axes is rejected.
@@ -1760,7 +1761,7 @@ class CovalentMLMMForceTerm:
             energy_scale: Optional explicit multiplier converting the energy
                 returned by ``active_term`` into simulation energy units. When
                 omitted, it follows from the energy unit of `AceFFForceTerm`,
-                `PETForceTerm`, `MACEForceTerm` and the molecular terms
+                `PETForceTerm`, `MACEForceTerm`, `DPA4ForceTerm` and the molecular terms
                 `QCForceTerm`, `KSForceTerm`, `TDAForceTerm`, `CISForceTerm`,
                 `D3ForceTerm` and `ElectrostaticQMMMForceTerm`. It is ``1.0`` for
                 `MLIPForceTerm`, which uses simulation units, and for every other
