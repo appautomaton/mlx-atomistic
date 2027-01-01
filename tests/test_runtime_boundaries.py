@@ -921,9 +921,9 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     agents_doc = (ROOT / "AGENTS.md").read_text()
     ci = _workflow_jobs("ci.yml")
     release = _workflow_jobs("workflow.yml")
-    assert set(ci) == {"fast", "full"}
+    assert set(ci) == {"fast", "compatibility"}
     assert set(release) == {"build", "pypi-publish"}
-    fast, full, build = ci["fast"], ci["full"], release["build"]
+    fast, full, build = ci["fast"], ci["compatibility"], release["build"]
 
     # Each lane runs these options, and the documented local commands match them.
     fast_command, options = _pytest_command(fast)
@@ -942,9 +942,8 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
 
     for job in (fast, full, build):
         assert re.search(r"^    runs-on: ubuntu-24\.04(?: |$)", job[""], re.MULTILINE)
-    for job in (fast, full):
-        assert "MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache\n" in "".join(job.values())
-        assert "path: ${{ runner.temp }}/mlx-cpu-cache\n" in job["Cache MLX CPU kernels"]
+    assert "MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache\n" in "".join(fast.values())
+    assert "path: ${{ runner.temp }}/mlx-cpu-cache\n" in fast["Cache MLX CPU kernels"]
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         assert f'{variable}: "1"' in fast["CPU test suite (not slow)"]
         assert f'{variable}: "1"' in build["CPU test suite (not slow)"]
@@ -954,8 +953,9 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert "--run-reference" in testing_doc
     assert "--run-data" in testing_doc
     assert "--run-perf" in testing_doc
-    assert "Metal is a local" in testing_doc
-    assert "hosted macOS sessions can collect tests" not in testing_doc
+    metal = _workflow_jobs("metal.yml")["metal"]
+    assert "runs-on: xcode-27" in metal[""] and "xcode-27" in testing_doc
+    assert any("python -m scripts.ci_smoke metal" in command for command in _run_commands(metal))
     assert "`reference`, `data`, `gpu`, `perf`" in agents_doc
     check = "uv run --locked --isolated --only-group docs python -B scripts/check_docs.py"
     for job in (fast, build):
@@ -1072,12 +1072,20 @@ def test_pull_request_and_release_jobs_run_the_same_package_checks():
     assert " --isolated " in fast[-1]
 
 
-def test_weekly_job_upgrades_the_lock_before_it_installs():
-    commands = _run_commands(_workflow_jobs("ci.yml")["full"])
-
-    upgrade = commands.index("uv lock --upgrade")
-    assert upgrade < next(i for i, line in enumerate(commands) if line.startswith("uv sync"))
-    assert all("--locked" in line for line in commands[upgrade + 1 :] if line.startswith("uv "))
+def test_scheduled_checks_cannot_select_the_full_suite():
+    job = _workflow_jobs("ci.yml")["compatibility"]
+    commands = _run_commands(job)
+    upgrade = next(i for i, line in enumerate(commands) if line.startswith("uv lock --upgrade"))
+    install = next(i for i, line in enumerate(commands) if line.startswith("uv sync"))
+    assert upgrade < install
+    assert all("--locked" in line for line in commands[install:] if line.startswith("uv "))
+    assert "python -m scripts.ci_smoke cpu" in job["Verify numerical compatibility"]
+    fallback = job["Diagnose a failure with the committed numerical dependencies"]
+    assert "failure() && steps.numerical.outcome == 'failure'" in fallback
+    assert fallback.index("git show HEAD:uv.lock") < fallback.index("scripts.ci_smoke cpu")
+    full = job["Full CPU suite"]
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.scope == 'full'" in full
+    assert "python -m pytest" in full
 
 
 def test_release_job_restores_no_cache():

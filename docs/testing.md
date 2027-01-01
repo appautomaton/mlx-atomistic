@@ -32,7 +32,18 @@ immediately.
 
 ## Commands
 
-Local equivalent of the required pull-request lane:
+Start with a regression that exercises the changed behavior. For example, compare the
+radial SCF solution with its numerical reference after changing the eigensolver.
+Use the short CPU checks for core dependency compatibility, or the Metal checks
+to exercise the GPU paths listed below.
+
+```bash
+uv run --locked --no-default-groups --group test python -m scripts.ci_smoke cpu
+uv run --locked --no-default-groups --group test python -m scripts.ci_smoke metal
+```
+
+The following is the broader Linux fallback for shared changes or an unverifiable
+selection. Run it locally only when the focused checks cannot cover the risk.
 
 ```bash
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
@@ -55,9 +66,7 @@ run wrote can reach a published package.
 
 The workflow targets `ubuntu-24.04` because `mlx-cpu >= 0.33.0` ships
 `manylinux_2_39` wheels (`glibc >= 2.39`) and resolves the earlier `g++-13`
-CPU preamble issue (`ml-explore/mlx#2281`, `#3463`, `#4999`). Hosted macOS
-virtual machines cannot run the MLX suite because Metal initialization aborts
-without a GPU (`ml-explore/mlx#3148`).
+CPU preamble issue (`ml-explore/mlx#2281`, `#3463`, `#4999`). The separate [hosted Metal checks](#hosted-metal) use macOS.
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
@@ -67,11 +76,14 @@ to record a test-selection plan and a bounded runner and cache summary. The work
 selection for qualifying pull requests only, while the selector CLI retains
 `"report-only"` as its conservative default. Restoring `"report-only"` or `"broad"` in
 that workflow line returns all pull requests to the broad run in one edit.
-Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs, so
-every push to `main` runs all non-slow tests. A pull request qualifies for narrowed
-selection only when its verified two-parent merge diff stays within one reviewed
-allowlist, uses regular `100644` file modes and passes the static consumer checks.
-Source files must already exist. The eligible changes fall into three groups.
+A PR that only adds or edits Markdown guides, the README or listed CI files runs
+the workflow, documentation and package boundary tests. Runtime files, shared
+fixtures and dependency changes cannot enter through that rule.
+
+Scientific changes qualify for selection when the verified two-parent merge
+diff stays within a reviewed allowlist, uses regular `100644` files and passes the
+static consumer checks. Source files must already exist. The eligible changes
+fall into three groups.
 
 - Molecular quantum chemistry modules on the list under `src/mlx_atomistic/qc/`
   and `tests/test_qc_*.py`.
@@ -89,11 +101,17 @@ All three selections include the selector contract, site documentation and
 `tests/test_runtime_boundaries.py`, which checks package-wide source and
 external-engine boundaries.
 Mixed-domain changes and all other edits, including deletions, renames, non-regular
-files, shared helpers, workflow edits, missing planner outputs, and unexpected event or
+files, shared helpers, missing planner outputs and unexpected event or
 history shapes, fall back to the broad all-non-slow run before `pytest` starts, and a
 failing `pytest` command never retries.
 When a run executes in narrowed mode, it restores compatible MLX CPU kernel caches
 without saving a partial broad cache.
+After a merge, CI still builds and exercises the installed wheel. When the pushed
+tree exactly matches the second parent and CI passed that PR head against the
+same first parent, it runs the focused CPU regressions. Direct pushes, changed
+trees, missing evidence and API errors keep the broader CPU check. Release
+verification is independent.
+
 Preview the selector decision locally against `main`:
 
 ```bash
@@ -118,21 +136,44 @@ uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py dist/
 uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
 ```
 
-The weekly Linux CPU lane includes the `slow` tests. It runs in one process, which
-also finds tests that pass only because the pull-request lane spreads the files over
-four workers:
+### Dependency checks
+
+The Monday Ubuntu job resolves the latest compatible MLX, MLX CPU, NumPy
+and SciPy in its temporary checkout. It exercises the Ne, F and B radial
+PBE solutions, analytical H₂, energy conservation during NVE and the MACE
+force, virial and atomic reference conventions. A successful check leaves
+a marker keyed by the resolved lock, code, tests and workflow. A matching
+marker avoids the install and tests. A cache miss runs the checks again.
+The repository lock stays unchanged. If the upgraded checks fail, the job
+keeps the failure and runs the same cases with the committed lock on that
+runner. Its summary records whether the control also failed.
+
+The CI workflow's manual choices are `locked` (the default) and `latest` for
+the same focused cases. Compare the same revision under both to investigate
+a dependency change. Isolate a failing dependency and reproduce the failure
+before changing solver thresholds. Reserve `full` for a specific risk such as
+test order or leaked state across modules. It runs all default CPU cases
+including `slow` in one process under the committed lock.
 
 ```bash
 uv run --locked --no-default-groups --extra prep --group test python -m pytest -rs --durations=25
 ```
 
-This lane first runs `uv lock --upgrade`, because users install the newest `mlx`, `numpy`
-and `scipy` and not the versions in `uv.lock`. The log prints the versions that it tested.
-When the lane fails, start the workflow by hand with `upgrade` turned off. If that run
-passes, a new dependency version caused the failure. To repeat an upgraded run locally,
-use a separate worktree, because the command changes `uv.lock` and the environment.
+### Hosted Metal
 
-For a coverage report, add `--cov=mlx_atomistic --cov-report=term-missing` to a local run.
+The [Metal workflow](../.github/workflows/metal.yml) uses GitHub's
+`xcode-27` arm64 runner on pull requests that affect runtime sources,
+selected GPU tests, shared fixtures, dependencies or the Metal workflow.
+It also accepts manual runs. It records the OS, revision, MLX version and
+device, then evaluates a matrix product on the GPU. The dedicated VM
+releases installation file cache before pytest to keep the runtime memory
+reserve intact.
+
+[The focused cases](../scripts/ci_smoke.py) check GTH and UPF force groups,
+compact FFT round trips, bias forces, triclinic pair membership, strided products and their derivatives,
+MACE custom kernel calls and long-range molecular exchange. Missing or skipped
+cases fail the job. The virtual GPU cannot certify Apple10-only Ozaki operations
+or performance on a physical Mac. No model download or external engine is needed.
 
 Two frozen references bring external engines into the pull-request lane without
 installing them. `tests/fixtures/openmm/golden-reference.json` holds OpenMM energies and
@@ -183,8 +224,8 @@ uv run --locked --no-default-groups --extra prep --group test \
 # Full local reference suite via the persistent external reference environment
 python3 scripts/run_ref.py -m pytest --run-reference -m reference
 
-# Local Metal GPU and DFT performance tiers
-uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
+# Selected Metal checks and the separate DFT performance tier
+uv run --locked --no-default-groups --group test python -m scripts.ci_smoke metal
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```
 
@@ -248,8 +289,9 @@ worktrees so one job uses the GPU at a time.
 
 ## Verifying the execution device
 
-Linux CPU tests provide the routine correctness baseline. Metal is a local
-target for GPU validation and performance checks on Apple Silicon.
+Linux CPU tests provide the routine correctness baseline. Hosted Metal checks
+cover a small set of device paths. Verify hardware-specific behavior on a
+matching physical device.
 
 Start with the [production operation](#device-placement) and
 the question the check should answer. A code review or a call-count assertion
