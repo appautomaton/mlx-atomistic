@@ -815,6 +815,7 @@ def _run_riump2_impl(
     e_bb = 0.0
     e_os = 0.0
     gemm_infos: list[GemmInfo] = []
+    planner_checked = False
 
     if cfg.backend != "mlx_fp32":
         t_b = time.perf_counter()
@@ -867,7 +868,8 @@ def _run_riump2_impl(
                 cfg, n_aux, ((b_iap_a, eps_oa, eps_va), (b_iap_b, eps_ob, eps_vb)),
                 resident_bytes=resident_factor_bytes(integrals, resolved_b),
             )
-            cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
+            planner_checked = host is not None
+            cfg = replace(cfg, backend="ozaki" if planner_checked else "cpu", block_size=block)
 
     if cfg.backend == "cpu":
         t_c = time.perf_counter()
@@ -984,29 +986,31 @@ def _run_riump2_impl(
             else (1, 1)
         )
 
-        safe_a = True if b_iap_a is None else ozaki_correlation_channel_safe(
-            b_iap_a,
-            eps_oa,
-            eps_va,
-            target_prefix=cfg.ozaki_target_prefix,
-            allow_zero=True,
-        )
-        safe_b = True if b_iap_b is None else ozaki_correlation_channel_safe(
-            b_iap_b,
-            eps_ob,
-            eps_vb,
-            target_prefix=cfg.ozaki_target_prefix,
-            allow_zero=True,
-        )
-        safe_os = (
-            ozaki_opposite_spin_safe(
+        safe_a = safe_b = safe_os = True
+        if not planner_checked:
+            safe_a = True if b_iap_a is None else ozaki_correlation_channel_safe(
                 b_iap_a,
-                b_iap_b,
+                eps_oa,
+                eps_va,
                 target_prefix=cfg.ozaki_target_prefix,
+                allow_zero=True,
             )
-            if (do_os and safe_a and safe_b and b_iap_a is not None and b_iap_b is not None)
-            else False
-        )
+            safe_b = True if b_iap_b is None else ozaki_correlation_channel_safe(
+                b_iap_b,
+                eps_ob,
+                eps_vb,
+                target_prefix=cfg.ozaki_target_prefix,
+                allow_zero=True,
+            )
+            safe_os = (
+                ozaki_opposite_spin_safe(
+                    b_iap_a,
+                    b_iap_b,
+                    target_prefix=cfg.ozaki_target_prefix,
+                )
+                if (do_os and safe_a and safe_b and b_iap_a is not None and b_iap_b is not None)
+                else False
+            )
         use_oz_aa = do_aa and safe_a
         use_oz_bb = do_bb and safe_b
         use_oz_os = do_os and safe_a and safe_b and safe_os

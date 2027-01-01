@@ -2,11 +2,13 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, Hardware
 from mlx_atomistic.qc import (
     RHFConfig,
@@ -22,6 +24,7 @@ from mlx_atomistic.qc import (
     run_uhf,
     ump2,
 )
+from mlx_atomistic.qc._backend import max_width_for_ozaki, round_rows_for_ozaki
 
 _HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
 _SMALL = dict(ozaki_min_ops=0, ozaki_min_dim=0)
@@ -265,6 +268,191 @@ def _check_two_transitions(ri, expected_backend):
 
 def test_two_transition_cpu_energies():
     _check_two_transitions(_two_transition_integrals(5, 7, 8), "cpu")
+
+
+@pytest.fixture
+def ozaki_steps(monkeypatch, small_crossover):
+    """Record the order of MP2 steps, with NumPy in place of Metal execution.
+
+    The safety checks, the pre-rounding and the CPU contractions are the real
+    functions. ``raw`` and ``used`` hold the factors before pre-rounding and the
+    factors handed to the Metal routines.
+    """
+    log = SimpleNamespace(steps=[], raw=[], used=[])
+
+    def record(name, *modules, attr):
+        real = getattr(modules[0], attr)
+
+        def wrapper(*args, **kwargs):
+            log.steps.append(name)
+            if name == "preround":
+                log.raw.append(args[0].copy())
+            return real(*args, **kwargs)
+
+        for module in modules:
+            monkeypatch.setattr(module, attr, wrapper)
+
+    record("channel", _dispatch, mp2, ump2, attr="ozaki_correlation_channel_safe")
+    record("cross", _dispatch, ump2, attr="ozaki_opposite_spin_safe")
+    record("preround", mp2, attr="_preround_b_iap_inplace")
+    record("preround", ump2, attr="_preround_b_iap_inplace")
+    record("cpu", mp2, attr="_cpu_accumulate_block")
+    record("cpu", ump2, attr="_accumulate_same_spin_mp2")
+    record("cpu", ump2, attr="_accumulate_opposite_spin_mp2")
+
+    def products(b_a, b_b, o_a, v_a, o_b, v_b):
+        log.used.extend([b_a.copy()] if b_a is b_b else [b_a.copy(), b_b.copy()])
+        g = np.einsum("iaP,jbP->iajb", b_a, b_b)
+        gaps = o_a[:, None, None, None] - v_a[:, None, None] + o_b[:, None] - v_b
+        return g, g / gaps
+
+    def metal_same(b, occ, virt, **kwargs):
+        log.steps.append("metal same")
+        g, t = products(b, b, occ, virt, occ, virt)
+        exchange = g - g.transpose(0, 3, 2, 1)
+        return float(np.sum(g * t)), float(np.sum(exchange * t)), [GemmInfo("gpu", "stand-in")]
+
+    def metal_cross(b_a, b_b, *energies, **kwargs):
+        log.steps.append("metal cross")
+        g, t = products(b_a, b_b, *energies)
+        return float(np.sum(g * t)), [GemmInfo("gpu", "stand-in")]
+
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda workspace: (_HOST, 24 << 30))
+    for module, build in ((mp2, mp2._build_b_iap), (ump2, ump2._build_spin_b_iap)):
+
+        def transform(b, occ, virt, *, symmetrize_chunks, build=build, **kwargs):
+            return build(b, occ, virt, symmetrize_chunks=symmetrize_chunks)
+
+        monkeypatch.setattr(module, "ensure_ozaki_available", lambda workspace: _HOST)
+        monkeypatch.setattr(module, "bounded_qc_allocator", nullcontext)
+        monkeypatch.setattr(module, "_build_b_iap_ozaki", transform)
+        monkeypatch.setattr(module, "run_rimp2_ozaki_metal", metal_same)
+    monkeypatch.setattr(ump2, "run_riump2_os_ozaki_metal", metal_cross)
+    return log
+
+
+def _solve_mp2(ri, spin, backend, **options):
+    """Run restricted MP2 for ``spin=0`` and unrestricted MP2 otherwise."""
+    options = {**_SMALL, "backend": backend, **options}
+    if spin:
+        ref = run_uhf(ri, spin=spin, config=UHFConfig(backend="cpu"))
+        return run_riump2(ref, ri, config=RIUMP2Config(**options))
+    ref = run_rhf(ri, config=RHFConfig(backend="cpu"))
+    return run_rimp2(ref, ri, config=RIMP2Config(**options))
+
+
+@pytest.mark.parametrize("backend", ["auto", "ozaki"])
+@pytest.mark.parametrize(
+    ("spin", "checks", "contractions"),
+    [
+        (0, ["channel"], ["metal same"]),
+        (2, ["channel", "channel", "cross"], ["metal same", "metal same", "metal cross"]),
+    ],
+)
+def test_exact_scans_run_once_before_rounding(
+    tiny_ri, ozaki_steps, backend, spin, checks, contractions
+):
+    # Small auxiliary terms lose their last bits in pre-rounding, far below the
+    # tolerance of the checks. This makes rounded and raw factors different.
+    factors = tiny_ri.b_tensor.copy()
+    factors[12:] *= 2.0**-20
+    ri = replace(tiny_ri, b_tensor_mp2=factors)
+    expected = _solve_mp2(ri, spin, "cpu")
+    ozaki_steps.steps.clear()
+    actual = _solve_mp2(ri, spin, backend)
+    channels = checks.count("channel")
+    assert ozaki_steps.steps == checks + ["preround"] * channels + contractions
+    assert actual.backend_used == "ozaki"
+    assert abs(actual.same_spin_energy - expected.same_spin_energy) < 1e-12
+    assert abs(actual.opposite_spin_energy - expected.opposite_spin_energy) < 1e-12
+
+    raw = ozaki_steps.raw
+    width = max_width_for_ozaki(raw[0].shape[-1], target_prefix=18)
+    rounded = [
+        round_rows_for_ozaki(b.reshape(-1, b.shape[-1]), max_width=width).reshape(b.shape)
+        for b in raw
+    ]
+    assert all(not np.array_equal(a, b) for a, b in zip(raw, rounded, strict=True))
+    # The cross-spin contraction uses both channels again.
+    handed_over = rounded * 2 if spin else rounded
+    assert len(ozaki_steps.used) == len(handed_over)
+    for used, want in zip(ozaki_steps.used, handed_over, strict=True):
+        np.testing.assert_array_equal(used, want)
+
+
+@pytest.mark.parametrize(
+    ("backend", "spin", "steps"),
+    [
+        # The planner stops at the first unsafe channel.
+        ("auto", 0, ["channel", "cpu"]),
+        ("auto", 2, ["channel", "cpu", "cpu", "cpu"]),
+        ("ozaki", 0, ["channel", "cpu"]),
+        ("ozaki", 2, ["channel", "channel", "cpu", "cpu", "cpu"]),
+    ],
+)
+def test_unsafe_channels_use_unrounded_cpu_inputs(ozaki_steps, backend, spin, steps):
+    ri = _two_transition_integrals(5, 7, 8)
+    # MP2 energies scale with the fourth power of the factors.
+    result = _solve_mp2(replace(ri, b_tensor_mp2=2.0**8 * ri.b_tensor_mp2), spin, backend)
+    assert ozaki_steps.steps == steps
+    assert result.backend_used == ("cpu" if backend == "auto" else "ozaki")
+    assert all(g.route == "blas" for g in result.gemm_info)
+    scale = 2.0**32
+    assert result.same_spin_energy == pytest.approx(-scale / 192, rel=1e-12)
+    assert result.opposite_spin_energy == pytest.approx(
+        -scale * (1 / 128 + 1 / 1024 + 1 / 192), rel=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "steps"),
+    [
+        ("auto", ["channel", "channel", "cross", "cpu", "cpu", "cpu"]),
+        (
+            "ozaki",
+            ["channel", "channel", "cross", "cpu", "preround", "preround"]
+            + ["metal same", "metal same"],
+        ),
+    ],
+)
+def test_unsafe_cross_spin_product_uses_unrounded_cpu_inputs(ozaki_steps, backend, steps):
+    occ, n_aux = 5, 512
+    ri = _two_transition_integrals(occ, 7, n_aux)
+    # One transition exists only for alpha and one only for beta. Their product
+    # comes entirely from alpha entries that pre-rounding turns into zero.
+    width = max_width_for_ozaki(n_aux, target_prefix=16)
+    alpha = np.full(n_aux, 0.9 * 2.0 ** (4 - (width - 1)))
+    alpha[0] = 60.0
+    beta = np.full(n_aux, 60.0 / np.sqrt(n_aux - 1))
+    beta[0] = 0.0
+    assert np.count_nonzero(round_rows_for_ozaki(alpha[None], max_width=width)) == 1
+    b = np.zeros_like(ri.b_tensor_mp2)
+    b[:, occ, occ + 1] = b[:, occ + 1, occ] = alpha
+    b[:, 0, occ - 1] = b[:, occ - 1, 0] = beta
+    result = _solve_mp2(replace(ri, b_tensor_mp2=b), 2, backend, ozaki_target_prefix=16)
+    assert ozaki_steps.steps == steps
+    assert result.backend_used == ("cpu" if backend == "auto" else "ozaki")
+    assert [g.route for g in result.gemm_info] == (
+        [] if backend == "auto" else ["blas", "gpu", "gpu"]
+    )
+    eps = np.diag(ri.kinetic)
+    gaps = eps[occ + 1] - eps[occ] + eps[occ - 1] - eps[0]
+    assert result.opposite_spin_energy == pytest.approx(
+        -(float(alpha @ beta) ** 2) / gaps, rel=1e-10, abs=0.0
+    )
+    assert result.same_spin_energy == 0.0
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_only_explicit_ozaki_accepts_zero_factors(ozaki_steps, spin):
+    ri = _two_transition_integrals(5, 7, 8)
+    ri = replace(ri, b_tensor_mp2=np.zeros_like(ri.b_tensor_mp2))
+    result = _solve_mp2(ri, spin, "ozaki")
+    assert result.backend_used == "ozaki" and result.correlation_energy == 0.0
+    assert result.gemm_info and all(g.route == "gpu" for g in result.gemm_info)
+    assert "cpu" not in ozaki_steps.steps
+    result = _solve_mp2(ri, spin, "auto")
+    assert result.backend_used == "cpu" and result.correlation_energy == 0.0
 
 
 @pytest.mark.gpu
