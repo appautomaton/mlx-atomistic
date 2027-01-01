@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.ase as ase_bridge
 import mlx_atomistic.simulation as simulation_module
 from mlx_atomistic._session import carry, model_contracts
 from mlx_atomistic._session.carry import force_terms_identity
@@ -527,6 +528,81 @@ def test_converted_custom_and_unlabeled_units_still_work(build, units):
     live = simulation(term, unit_system=units)
     live.set_force_terms(term)
     assert live._carry.force_terms == (term,)
+
+
+@pytest.fixture
+def calculator(monkeypatch):
+    """Build ASE calculators, also where ASE is not installed."""
+    monkeypatch.setattr(ase_bridge, "_require_ase", lambda: None)
+    return ase_bridge.MLXCalculator.from_force_terms
+
+
+QUANTUM_CHEMISTRY: dict[str, Callable] = {
+    "HF": lambda **units: QCForceTerm(["H", "H"], "sto-3g", **units),
+    "KS": lambda **units: KSForceTerm(["H", "H"], "sto-3g", **units),
+    "TDA": lambda **units: TDAForceTerm(["H", "H"], "sto-3g", **units),
+    "D3": lambda **units: D3ForceTerm(["H", "H"], **units),
+}
+
+
+@pytest.mark.parametrize("method", QUANTUM_CHEMISTRY)
+def test_ase_calculator_reads_the_units_of_quantum_chemistry_terms(method, calculator):
+    build = QUANTUM_CHEMISTRY[method]
+    default = build()
+    for units, message in (
+        ({"unit": "bohr"}, "positions in bohr"),
+        ({"energy_unit": "hartree"}, "energies in hartree"),
+    ):
+        term = build(**units)
+        # The default units are angstrom and kJ/mol, and every term is checked.
+        for terms in (term, [default, term]):
+            with pytest.raises(ValueError, match=f"{term.name!r} .*{message}"):
+                calculator(terms)
+    assert calculator(default)._config["force_terms"] == (default,)
+
+
+@pytest.mark.parametrize("case", MISMATCHED)
+def test_ase_calculator_rejects_the_same_models_as_a_simulation(case, calculator):
+    build, units, message = MISMATCHED[case]
+    if case in {"PET in nm", "MACE in nm"}:
+        message = "needs angstrom, not nanometer"  # The check of ``length_unit`` comes first.
+    with pytest.raises(ValueError, match=message):
+        calculator(build(), unit_system=units)
+
+
+class ConvertedQC(QCForceTerm):
+    """Stand for a subclass that converts the units itself."""
+
+
+class PlainTerm:
+    name = "custom"
+
+
+class AngstromTerm(PlainTerm):
+    length_unit = "angstrom"
+
+
+@pytest.mark.parametrize(
+    ("build", "units"),
+    [
+        (PlainTerm, NANOMETER),
+        (BohrTerm, None),
+        (AngstromTerm, None),
+        (lambda: ConvertedQC(["H", "H"], "sto-3g", unit="bohr", energy_unit="hartree"), None),
+        (lambda: capped(QCForceTerm(CLUSTER, "sto-3g", charge=1, unit="bohr")), None),
+        (lambda: capped(pet(CLUSTER), units=NANOMETER), NANOMETER),
+        (lambda: aceff(energy_scale=EV_TO_KJ_MOL_CODATA), None),
+        (lambda: periodic_dft(unit_system=NANOMETER), MDUnitSystem(coordinates="nm")),
+    ],
+)
+def test_ase_calculator_accepts_converted_and_custom_terms(build, units, calculator):
+    term = build()
+    assert calculator(term, unit_system=units)._config["force_terms"] == (term,)
+
+
+def test_ase_calculator_checks_the_length_unit_of_custom_terms(calculator):
+    with pytest.raises(ValueError, match="a force term needs angstrom, not nanometer"):
+        calculator(AngstromTerm(), unit_system=NANOMETER)
 
 
 def test_every_listed_model_class_exists():
