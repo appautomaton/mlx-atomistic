@@ -49,6 +49,14 @@ jobs:
               if mx.default_device().type != mx.gpu or result[3, 3].item() != 734:
                   raise SystemExit("GPU matrix product failed")
           PY
+      # Installation can leave less free RAM than the runtime reserve on this 7 GiB VM.
+      # Release filesystem cache only on this disposable GitHub-hosted runner.
+      - name: Make space for the project memory reserve
+        if: runner.environment == 'github-hosted'
+        run: |
+          vm_stat | sed -n '1,6p'
+          sudo -n /usr/sbin/purge
+          vm_stat | sed -n '1,6p'
       - name: Compare project GPU paths with reference results
         run: |
           uv run --locked --no-default-groups --group test python -m pytest -v -ra --run-gpu -m gpu \
