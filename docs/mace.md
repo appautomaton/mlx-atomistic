@@ -474,8 +474,8 @@ feature component. There, `L = 2` needs several times the memory of `L = 0`.
 - A model has the same kind of interaction in all layers. Linear interactions with a density
   divisor, other radial functions, and features of unnatural parity, such as axial vectors, are
   missing.
-- With plain operations on Metal, fewer than four edge channels can stop with an error of MLX 0.33
-  about a missing kernel. The Metal kernels of this package, which are the default, work.
+- On Metal, a single atom needs at least four channels and four edge channels. MLX 0.33 stops with
+  an error about a missing kernel otherwise. Plain operations need that for every structure.
 - Training uses energies and forces. Stress labels are ignored.
 - Pairs closer than 0.2 Å in the training data raise an error, because they come from wrong
   units or broken frames.
