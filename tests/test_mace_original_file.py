@@ -25,7 +25,8 @@ from tests.helpers.module_archive_writer import module_archive
 
 mx = pytest.importorskip("mlx.core")
 
-# One case has the readout whose meaning changed between versions. `test_mace_source.py` checks this.
+# One case has the readout whose meaning changed between versions. `test_mace_source.py` checks
+# the warning.
 pytestmark = pytest.mark.filterwarnings("ignore:The last readout has weights between")
 
 # Set before the first run. Relative to the largest value.
