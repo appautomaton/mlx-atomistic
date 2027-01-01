@@ -1,0 +1,357 @@
+"""Compilation, stored results, and failed evaluations of Born-Oppenheimer MD."""
+
+from __future__ import annotations
+
+import sys
+import weakref
+from dataclasses import replace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic import bomd
+from mlx_atomistic.bomd import BOHR_TO_ANGSTROM, PeriodicDFTForceTerm
+from mlx_atomistic.core import Cell
+from mlx_atomistic.md import SimulationConfig, simulate_nve
+from mlx_atomistic.protocols import MinimizeThenNVTProtocol, run_minimize_then_nvt
+from mlx_atomistic.units import PRODUCTION_MD_UNITS
+from tests.test_bomd import _fast_scf_config, _he_gth_pseudo
+from tests.test_bomd_spin import _CELL_BOHR, _FIXED, _moved, _term
+
+_BOX = 6.0 * BOHR_TO_ANGSTROM
+_HELIUM = np.array([[1.2, 1.5, 1.4], [3.9, 4.2, 4.0]]) * BOHR_TO_ANGSTROM
+_MASSES = mx.array([4.0026, 4.0026])
+
+
+def _helium(**options) -> PeriodicDFTForceTerm:
+    settings = {
+        "pseudopotentials": _he_gth_pseudo(),
+        "grid_shape": (8, 8, 8),
+        "cutoff_hartree": 4.0,
+        "scf_config": _fast_scf_config(),
+        "cell": Cell.cubic(_BOX),
+        "extrapolation_order": 2,
+    }
+    return PeriodicDFTForceTerm(**(settings | options))
+
+
+def _new_term(spin) -> PeriodicDFTForceTerm:
+    return _helium() if spin is None else _term(spin)
+
+
+def _geometry(spin, step: float) -> np.ndarray:
+    """Return a geometry near the start. One step moves an atom by 0.01 Angstrom."""
+
+    if spin is not None:
+        return _moved(step)
+    positions = _HELIUM.copy()
+    positions[0, 0] += 0.01 * step
+    return positions
+
+
+def _copied(value) -> bytes | None:
+    return None if value is None else np.asarray(value).tobytes()
+
+
+def _state(term: PeriodicDFTForceTerm) -> dict[str, object]:
+    """Copy everything in the term that a later call can see."""
+
+    scf = term.last_scf_result
+    sources = () if scf is None else scf.spin_channels or (scf,)
+    return {
+        "history": [[_copied(channel) for channel in step] for step in term._density_history],
+        "positions": _copied(term._last_positions_ang),
+        "cell": _copied(term._last_cell_ang),
+        "assignment": term._last_assignment_key,
+        "scf": id(scf),
+        "scf arrays": [
+            (
+                _copied(source.density),
+                [_copied(point.eigen._compact_coefficients.values) for point in source.kpoints],
+            )
+            for source in sources
+        ],
+        "cache key": term._cached_key,
+        "cache": None
+        if term._cached_output is None
+        else [_copied(value) for value in term._cached_output],
+        "records": term.scf_history,
+    }
+
+
+class _Solver:
+    """Count the real SCF and force calls, and fail one of them on request."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.scf: list[dict] = []
+        self.forces: list[tuple] = []
+        self.failure: str | None = None
+        run_scf, run_forces = bomd.run_periodic_scf, bomd.periodic_scf_forces
+
+        def scf(system, **options):
+            self.scf.append(options)
+            if self.failure == "SCF error":
+                raise MemoryError(self.failure)
+            result = run_scf(system, **options)
+            if self.failure == "SCF interrupt":
+                raise KeyboardInterrupt
+            if self.failure == "not converged":
+                return replace(result, converged=False, status="max_iterations")
+            return result
+
+        def forces(system, result):
+            self.forces.append((system, result))
+            if self.failure == "force error":
+                raise ValueError(self.failure)
+            value = run_forces(system, result)
+            if self.failure == "force interrupt":
+                raise KeyboardInterrupt
+            return value
+
+        monkeypatch.setattr(bomd, "run_periodic_scf", scf)
+        monkeypatch.setattr(bomd, "periodic_scf_forces", forces)
+
+    @property
+    def calls(self) -> tuple[int, int]:
+        return len(self.scf), len(self.forces)
+
+
+@pytest.fixture
+def solver(monkeypatch) -> _Solver:
+    return _Solver(monkeypatch)
+
+
+def _config(steps: int, **options) -> SimulationConfig:
+    return SimulationConfig(
+        dt=0.0005,
+        steps=steps,
+        kinetic_energy_scale=PRODUCTION_MD_UNITS.kinetic_energy_scale,
+        force_to_acceleration_scale=PRODUCTION_MD_UNITS.force_to_acceleration_scale,
+        boltzmann_constant=PRODUCTION_MD_UNITS.boltzmann_constant,
+        pressure_diagnostics=False,
+        **options,
+    )
+
+
+def test_nve_runs_the_same_with_and_without_requested_compilation():
+    """Verify the term stays outside ``mx.compile``. A trace has no positions to read."""
+
+    velocities = mx.array([[1.5, -0.8, 0.4], [-1.5, 0.8, -0.4]])
+    runs = []
+    for options in ({}, {"compile_force_evaluator": False}, {"compile_force_evaluator": True}):
+        result = simulate_nve(
+            mx.array(_HELIUM, dtype=mx.float32),
+            velocities,
+            masses=_MASSES,
+            cell=Cell.cubic(_BOX),
+            force_terms=_helium(),
+            config=_config(3, **options),
+        )
+        runs.append([np.asarray(result.sampled_positions), np.asarray(result.total_energy)])
+    for run in runs[1:]:
+        for values, reference in zip(run, runs[0], strict=True):
+            np.testing.assert_array_equal(values, reference)
+
+
+def test_minimize_then_nvt_runs_with_its_default_compilation():
+    """Verify the protocol that requests compilation by default reaches production."""
+
+    protocol = MinimizeThenNVTProtocol(
+        minimize_steps=1, equilibration_steps=1, production_steps=1, dt=0.0005, sample_interval=1
+    )
+    assert protocol.compile_force_evaluator
+    term = _helium()
+    result = run_minimize_then_nvt(
+        mx.array(_HELIUM, dtype=mx.float32),
+        mx.zeros((2, 3)),
+        _MASSES,
+        term,
+        protocol=protocol,
+        cell=Cell.cubic(_BOX),
+        unit_system=PRODUCTION_MD_UNITS,
+        pressure_diagnostics=False,
+    )
+    assert int(result.production.final_state.step) == 1
+    assert np.isfinite(np.asarray(result.production.final_state.positions)).all()
+
+
+def _shift_in_place(array: mx.array) -> None:
+    array += 1.0
+
+
+def _shift_numpy_view(array: mx.array) -> None:
+    view = np.asarray(array)
+    view += 1.0
+
+
+@pytest.mark.parametrize("change", (_shift_in_place, _shift_numpy_view))
+def test_changing_a_returned_array_does_not_change_the_stored_result(solver, change):
+    term = _helium()
+    first = term.energy_forces(_HELIUM)
+    expected = [np.array(value) for value in first]
+    for value in first:
+        change(value)
+        mx.eval(value)
+    assert not np.array_equal(np.asarray(first[1]), expected[1])
+
+    for _ in range(2):
+        again = (term.energy(_HELIUM), term.forces(_HELIUM), *term.energy_forces(_HELIUM))
+        for value, reference in zip(again, expected * 2, strict=True):
+            np.testing.assert_array_equal(np.asarray(value), reference)
+            change(value)
+            mx.eval(value)
+    assert solver.calls == (1, 1)
+
+
+def test_changing_the_input_does_not_change_the_stored_geometry(solver):
+    term = _helium()
+    positions = mx.array(_HELIUM, dtype=mx.float32)
+    energy = float(term.energy_forces(positions)[0])
+    positions += 0.02
+    shifted = float(term.energy_forces(positions)[0])
+    assert solver.calls == (2, 2)
+    assert shifted != energy
+    assert term.scf_history[-1].max_displacement_angstrom == pytest.approx(
+        0.02 * np.sqrt(3.0), rel=1.0e-4
+    )
+
+
+_FAILURES = ("SCF error", "SCF interrupt", "not converged", "force error", "force interrupt")
+
+
+@pytest.mark.parametrize("spin", (None, _FIXED), ids=("unpolarized", "spin"))
+def test_a_failed_evaluation_leaves_the_state_as_it_was(solver, spin):
+    """Verify a failure after a reset or a small step keeps the result and the warm start."""
+
+    term, reference = _new_term(spin), _new_term(spin)
+    for step in range(3):
+        for item in (term, reference):
+            item.energy_forces(_geometry(spin, step))
+    kept = _geometry(spin, 2)
+    expected = [np.array(value) for value in reference.energy_forces(kept)]
+    before = _state(term)
+    assert len(before["history"]) == 3
+
+    small, jump = _geometry(spin, 3), kept.copy()
+    jump[0, 2] += 0.8
+    edges = np.diag([6.0] * 3) if spin is None else _CELL_BOHR
+    stretched = Cell(edges * BOHR_TO_ANGSTROM * 1.02)
+    for positions, cell in ((jump, None), (small, None), (kept, stretched), (kept[:1], None)):
+        for failure in _FAILURES:
+            solver.failure = failure
+            with pytest.raises((MemoryError, RuntimeError, ValueError, KeyboardInterrupt)):
+                term.energy_forces(positions, cell)
+            assert _state(term) == before, failure
+    solver.failure = None
+
+    calls = solver.calls
+    for value, result in zip(term.energy_forces(kept), expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(value), result)
+    assert solver.calls == calls
+
+    # The next step starts from the same densities and orbitals as without the failures.
+    for step in (3, 4):
+        results = [item.energy_forces(_geometry(spin, step)) for item in (term, reference)]
+        for value, result in zip(*results, strict=True):
+            np.testing.assert_array_equal(np.asarray(value), np.asarray(result))
+    assert term.scf_history == reference.scf_history
+    assert [record.warm_start_mode for record in term.scf_history[-2:]] == ["quadratic"] * 2
+
+
+def _interrupted(call, line: int) -> bool:
+    """Interrupt ``call`` before the given line that `_evaluate` runs, if it gets that far."""
+
+    seen = 0
+
+    def count(frame, event, arg):
+        nonlocal seen
+        if event == "line":
+            seen += 1
+            if seen == line:
+                raise KeyboardInterrupt
+        return count
+
+    def trace(frame, event, arg):
+        return count if frame.f_code is PeriodicDFTForceTerm._evaluate.__code__ else None
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        call()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(previous)
+    return False
+
+
+@pytest.mark.parametrize("move", (0.01, 0.8), ids=("small step", "jump"))
+def test_an_interrupt_leaves_the_old_or_the_new_state(monkeypatch, solver, move):
+    """Interrupt before every line of an evaluation and verify the state is never mixed."""
+
+    term, reference, moved = _helium(), _helium(), _HELIUM.copy()
+    moved[0, 0] += move
+    term.energy_forces(_HELIUM)
+    before = _state(term)
+    reference.energy_forces(_HELIUM)
+    reference.energy_forces(moved)
+    # Repeat the last results, so that each of the many attempts takes no time.
+    system, scf = solver.forces[-1]
+    forces = bomd.periodic_scf_forces(system, scf)
+    monkeypatch.setattr(bomd, "run_periodic_scf", lambda *args, **options: scf)
+    monkeypatch.setattr(bomd, "periodic_scf_forces", lambda *args: forces)
+
+    line = 1
+    while _interrupted(lambda: term.energy_forces(moved), line) and _state(term) == before:
+        line += 1
+    assert line > 30
+    assert _state(term) == _state(reference)
+
+
+def test_a_step_appends_one_record_and_copies_no_earlier_one():
+    term = _helium()
+    records = term._scf_history
+    for step in range(3):
+        term.energy_forces(_geometry(None, step))
+        assert term._scf_history is records
+    assert term.scf_history == tuple(records)
+    assert [record.step for record in records] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("move", (0.01, 0.8), ids=("small step", "jump"))
+def test_one_old_result_stays_alive_until_the_new_one_is_complete(monkeypatch, move):
+    term, moved = _helium(), _HELIUM.copy()
+    moved[0, 0] += move
+    term.energy_forces(_HELIUM)
+    old = weakref.ref(term.last_scf_result)
+    alive = []
+    run_forces = bomd.periodic_scf_forces
+
+    def forces(*args):
+        alive.append(old() is not None)
+        return run_forces(*args)
+
+    monkeypatch.setattr(bomd, "periodic_scf_forces", forces)
+    term.energy_forces(moved)
+    assert alive == [True]
+    assert old() is None
+    assert len(term._density_history) == (2 if move < 0.5 else 1)
+
+
+def test_a_small_step_that_failed_starts_again_from_the_same_density(solver):
+    """Verify only `reset_history` gives the next attempt another start."""
+
+    term, step = _helium(), _geometry(None, 1)
+    term.energy_forces(_HELIUM)
+    solver.failure = "not converged"
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="did not converge"):
+            term.energy_forces(step)
+    first, second = (options["initial_density"] for options in solver.scf[-2:])
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(second))
+
+    solver.failure = None
+    term.reset_history()
+    term.energy_forces(step)
+    assert solver.scf[-1]["initial_density"] is None

@@ -64,6 +64,14 @@ during MD trajectories. With collinear spin it extrapolates the up and down
 densities separately. Its first step still uses one ratio, so an MD run at zero
 net magnetization stays without spin polarization.
 
+A failed or interrupted evaluation of `PeriodicDFTForceTerm` keeps the last
+result, its warm start and `scf_history`, even if the new geometry would have
+reset them. The old densities, orbitals and projectors therefore stay in memory
+until the new result is complete. Repeating a small step that failed starts from
+the same density again. Call `reset_history()` first to start it without a warm
+start. The term reads positions on the host, so MD evaluates it outside
+`mx.compile` even with `compile_force_evaluator=True`.
+
 ### Host Memory Pressure During a Run
 
 Periodic SCF reserves its estimated peak before the first iteration. Other

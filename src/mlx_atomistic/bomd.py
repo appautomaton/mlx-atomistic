@@ -192,6 +192,15 @@ class PeriodicDFTForceTerm:
     per-ion pseudopotential assignment changes, the result cache and
     extrapolation history reset automatically.
 
+    An evaluation that fails or is interrupted changes nothing. The last result,
+    its warm start and ``scf_history`` stay as they were. A repeated small step
+    therefore starts from the same density again and can fail in the same way.
+    Call `reset_history` to start it without a warm start.
+
+    The term reads positions on the host, so ``supports_compile`` is ``False``
+    and the MD loop keeps it outside ``mx.compile`` even with
+    ``compile_force_evaluator=True``.
+
     Because periodic DFT virials are not evaluated by finite-difference cell
     strain during MD steps, ``supports_virial`` is ``False``. Pass
     ``pressure_diagnostics=False`` in `SimulationConfig` when running
@@ -199,6 +208,7 @@ class PeriodicDFTForceTerm:
     """
 
     uses_neighbor_list: bool = False
+    supports_compile: bool = False
     supports_virial: bool = False
     analytic_virial_supported: bool = False
 
@@ -349,24 +359,30 @@ class PeriodicDFTForceTerm:
         self._last_assignment_key: tuple[str, ...] | None = None
         self._last_scf: PeriodicSCFResult | None = None
         self._cached_key: tuple[bytes, bytes, tuple[str, ...]] | None = None
-        self._cached_output: tuple[mx.array, mx.array] | None = None
+        # The energy and forces in MD units, on the host and separate from returned arrays.
+        self._cached_output: tuple[float, np.ndarray] | None = None
+        # Only the first `_record_count` records belong to the stored state.
         self._scf_history: list[BOMDSCFRecord] = []
+        self._record_count = 0
 
     @property
     def scf_history(self) -> tuple[BOMDSCFRecord, ...]:
         """Ordered per-evaluation SCF diagnostics recorded by this force term."""
 
-        return tuple(self._scf_history)
+        return tuple(self._scf_history[: self._record_count])
 
     @property
     def scf_iterations(self) -> tuple[int, ...]:
         """SCF iteration counts recorded across evaluations."""
 
-        return tuple(record.scf_iterations for record in self._scf_history)
+        return tuple(record.scf_iterations for record in self.scf_history)
 
     @property
     def last_scf_result(self) -> PeriodicSCFResult | None:
-        """Most recent converged `PeriodicSCFResult`, or ``None`` before first call."""
+        """Most recent converged `PeriodicSCFResult`.
+
+        ``None`` before the first successful call and after `reset_history`.
+        """
 
         return self._last_scf
 
@@ -420,6 +436,13 @@ class PeriodicDFTForceTerm:
             raise ValueError(msg)
         return coord_array, resolved_cell, symbols
 
+    def _stored_output(self) -> tuple[mx.array, mx.array]:
+        """Return new arrays, because callers can change an MLX array in place."""
+
+        assert self._cached_output is not None
+        energy, forces = self._cached_output
+        return as_mx_array(energy), as_mx_array(forces)
+
     def _evaluate(
         self,
         positions: mx.array | Atoms,
@@ -436,7 +459,7 @@ class PeriodicDFTForceTerm:
 
         cache_key = (positions_ang.tobytes(), cell_ang.tobytes(), assignment_key)
         if self._cached_key == cache_key and self._cached_output is not None:
-            return self._cached_output
+            return self._stored_output()
 
         system = PeriodicDFTSystem(
             cell_ang * ANGSTROM_TO_BOHR,
@@ -474,12 +497,13 @@ class PeriodicDFTForceTerm:
                 if max_disp_ang > self._max_displacement_angstrom:
                     reset_reason = "displacement_exceeded"
 
-        if reset_reason is not None:
-            self._density_history.clear()
-            self._last_scf = None
+        # A reset only hides the old state from this evaluation. The state is replaced at the
+        # end, so a failure keeps it. Until then the old and the new result are both in memory.
+        history = self._density_history if reset_reason is None else deque()
+        last_scf = self._last_scf if reset_reason is None else None
 
         guess, warm_start_mode = _extrapolate_density(
-            self._density_history,
+            history,
             order=self._extrapolation_order,
             electron_count=system.electron_count,
             dv=system.grid.dv,
@@ -487,11 +511,10 @@ class PeriodicDFTForceTerm:
         initial_coefficients = None
         if (
             self._reuse_coefficients
-            and self._last_scf is not None
-            and not self._last_scf.spin_channels
-            and reset_reason is None
+            and last_scf is not None
+            and not last_scf.spin_channels
         ):
-            initial_coefficients = self._last_scf.continuation_coefficients
+            initial_coefficients = last_scf.continuation_coefficients
 
         scf_result = run_periodic_scf(
             system,
@@ -516,34 +539,34 @@ class PeriodicDFTForceTerm:
         force_scale = HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM * length_to_ang
         forces_md = np.asarray(force_result.forces, dtype=np.float64) * force_scale
 
-        energy_mx = as_mx_array(energy_kj_mol, dtype=mx.float32)
-        forces_mx = as_mx_array(forces_md.astype(np.float32), dtype=mx.float32)
-        mx.eval(energy_mx, forces_mx)
-
         sources = scf_result.spin_channels or (scf_result,)
-        self._density_history.append(
-            tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
+        density = tuple(mx.real(mx.array(source.density)).astype(mx.float32) for source in sources)
+        record = BOMDSCFRecord(
+            step=self._record_count,
+            scf_iterations=int(scf_result.iterations),
+            converged=bool(scf_result.converged),
+            total_energy_hartree=float(scf_result.total_energy),
+            density_residual=float(scf_result.density_residual),
+            warm_start_mode=warm_start_mode,
+            used_coefficients=initial_coefficients is not None,
+            max_displacement_angstrom=max_disp_ang,
+            reset_reason=reset_reason,
         )
-        self._last_positions_ang = positions_ang.copy()
-        self._last_cell_ang = cell_ang.copy()
-        self._last_assignment_key = assignment_key
-        self._last_scf = scf_result
-        self._cached_key = cache_key
-        self._cached_output = (energy_mx, forces_mx)
-        self._scf_history.append(
-            BOMDSCFRecord(
-                step=len(self._scf_history),
-                scf_iterations=int(scf_result.iterations),
-                converged=bool(scf_result.converged),
-                total_energy_hartree=float(scf_result.total_energy),
-                density_residual=float(scf_result.density_residual),
-                warm_start_mode=warm_start_mode,
-                used_coefficients=initial_coefficients is not None,
-                max_displacement_angstrom=max_disp_ang,
-                reset_reason=reset_reason,
-            )
+        # The new record counts only together with the new state. One call replaces the whole
+        # state, so an interrupt leaves the old or the new one and never a mixture.
+        del self._scf_history[self._record_count :]
+        self._scf_history.append(record)
+        vars(self).update(
+            _density_history=deque((*history, density), maxlen=3),
+            _last_positions_ang=positions_ang,
+            _last_cell_ang=cell_ang,
+            _last_assignment_key=assignment_key,
+            _last_scf=scf_result,
+            _cached_key=cache_key,
+            _cached_output=(energy_kj_mol, forces_md.astype(np.float32)),
+            _record_count=self._record_count + 1,
         )
-        return energy_mx, forces_mx
+        return self._stored_output()
 
     def energy_forces(
         self,
