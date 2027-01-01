@@ -18,11 +18,13 @@ PUBLISHED_VARIANT = {"first_residual": False, "agnesi_radii": (0.31, 0.66, 1.11)
 VECTORS = {"message_degree": 1, "mean_neighbors": 1.0}
 TENSORS = {"message_degree": 2, "mean_neighbors": 1.0}
 # Settings of nonlinear models. The first one has every part that MACE-MH-1 has, with other counts.
-# The radii are large enough that the repulsion acts between the atoms of the test structures.
+# The radii are large enough that the repulsion acts between the atoms of the test structures. MLX
+# 0.33 has no Metal kernel for a row vector times a matrix with two or three columns, which plain
+# operations need for so few edge channels, so there are more.
 NONLINEAR = {
     "nonlinear": True,
     "message_degree": 1,
-    "edge_channels": (3, 2),
+    "edge_channels": (5, 6),
     "shared_product": True,
     "readout": "deep",
     "agnesi_radii": (0.31, 0.66, 1.11),
@@ -167,7 +169,7 @@ def exact_and_single(config, case):
 
     The scale gives a root mean square force of 1 eV/Angstrom.
     """
-    parameters = on_cpu(lambda: MACEModel(config, seed=9, dtype=mx.float64)).parameters
+    parameters = on_cpu(lambda: settled_model(config, seed=9)).parameters
     model = on_cpu(lambda: MACEModel(config, parameters=parameters, dtype=mx.float64))
     _, forces, _ = on_cpu(evaluate, model, *case)
     scaled = replace(config, scale=config.scale / float(np.sqrt(np.mean(forces**2))))
@@ -194,6 +196,21 @@ def metal_configs():
         "tensors, odd width": small_config(**TENSORS, channels=5),
         "full, vectors": small_config(**full, message_degree=1),
         "full, tensors": small_config(**full, message_degree=2),
+        "general, odd width": small_config(**{**GENERAL, "channels": 7, "edge_channels": (5, 8)}),
+        "nonlinear, odd width": small_config(**NONLINEAR),
+        "nonlinear tensors": small_config(**NONLINEAR_TENSORS),
+        # The sizes of MACE-MH-1 with three elements.
+        "full, nonlinear": small_config(
+            **{
+                **full,
+                **NONLINEAR,
+                "channels": 512,
+                "edge_channels": (128, 128),
+                "mean_neighbors": 100.0,
+                "cutoff": 6.0,
+                "bessel_functions": 10,
+            }
+        ),
     }
 
 

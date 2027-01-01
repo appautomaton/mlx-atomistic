@@ -652,8 +652,12 @@ def test_unknown_convention_is_refused(tmp_path, monkeypatch, convention):
         (PUBLISHED_VARIANT, -1.201485224113718),
         ({**VECTORS, "layers": 3}, -1.1436838754937824),
         ({**TENSORS, "layers": 3}, -0.7372009377769251),
+        (GENERAL, -5.279073519849211),
+        (NONLINEAR, 1.6941924356160285),
+        (NONLINEAR_TENSORS, -3.261109978682095),
     ],
-    ids=["defaults", "published variant", "vectors", "tensors"],
+    ids=["defaults", "published variant", "vectors", "tensors"]
+    + ["general", "nonlinear", "nonlinear tensors"],
 )
 def test_conventions_are_frozen(changes, expected):
     """A saved model must keep its energy. If this fails, raise the convention version."""

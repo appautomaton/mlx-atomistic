@@ -62,17 +62,18 @@ _SILU = Named("torch.nn.functional.silu")
 _SIGMOID = Named("torch.nn.functional.sigmoid")
 _MISSING = object()
 
-# Constants of our network that have no setting. They are part of its convention.
-_GATE_SCALE = 1.8462285453386054
-_DENSITY_WIDTH = 64
-_NORM_EPSILON = 1e-5
 _MIXED_HEADS = (
     "The last readout has weights between the hidden channels of different heads. mace-torch masks "
     "them from 0.3.15 on, and this conversion does the same. mace-torch up to 0.3.14 uses them and "
     "gives other energies for this file. A model that 0.3.15 or later has trained can have such "
     "weights too, because the mask leaves them without a gradient. They have no meaning there."
 )
-_ZBL = {"c": (0.1818, 0.5099, 0.2802, 0.02817), "a_exp": 0.300, "a_prefactor": 0.4543}
+# Our network has the screening length as one number, in Angstrom and with a Bohr radius of 0.529.
+_ZBL = {
+    "c": [coefficient for coefficient, _ in mace._ZBL_SCREENING],
+    "a_exp": mace._ZBL_POWER,
+    "a_prefactor": mace._ZBL_LENGTH / 0.529,
+}
 
 # Attributes that repeat other settings, name a profiler entry or hold compiled code.
 _DESCRIPTIVE = {
@@ -641,7 +642,7 @@ def _read_network(block: _Module, name: str) -> tuple[tuple[int, ...], _Network]
             result.biases.append(step.tensor("bias", (outputs,)))
         elif kind == "normalization.LayerNorm":
             step.expect("normalized_shape", (widths[-1],))
-            step.expect("eps", _NORM_EPSILON)
+            step.expect("eps", mace._NORM_EPSILON)
             step.expect("elementwise_affine", True)
             shape = (widths[-1],)
             result.norms.append((step.tensor("weight", shape), step.tensor("bias", shape)))
@@ -689,7 +690,7 @@ def _read_gate(block: _Module, settings: dict[str, Any]) -> tuple[str, tuple[flo
         gate.expect("_act_gate", _SIGMOID)
         factors = (
             _factor(gate, "_scalar_cst", mace._SILU_SCALE),
-            _factor(gate, "_gate_cst", _GATE_SCALE),
+            _factor(gate, "_gate_cst", mace._GATE_SCALE),
         )
         return before, factors
     groups = (first, gates, gated)
@@ -712,7 +713,7 @@ def _read_gate(block: _Module, settings: dict[str, Any]) -> tuple[str, tuple[flo
     product.constant("output_mask", _mask(_parse(gated), set(range(l_max))))
     return before, (
         _activations(gate.child("act_scalars", _ACTIVATION), first),
-        _activations(gate.child("act_gates", _ACTIVATION), gates, _SIGMOID, _GATE_SCALE),
+        _activations(gate.child("act_gates", _ACTIVATION), gates, _SIGMOID, mace._GATE_SCALE),
     )
 
 
@@ -736,7 +737,7 @@ def _read_nonlinear(
     widths, radial = _read_network(block, "conv_tp_weights")
     small, density = _read_network(block, "density_fn")
     total = inputs + 2 * channels
-    if widths[0] != total or small != (total, _DENSITY_WIDTH, 1):
+    if widths[0] != total or small != (total, mace._NEIGHBOR_DENSITY_WIDTH, 1):
         block.fail(f"the networks have the widths {widths} and {small}, expected {total} inputs")
     before, factors = _read_gate(block, settings)
     block.irreps("irreps_nonlin", before)
@@ -1246,7 +1247,7 @@ def _convert_nonlinear(
     own = separate(parts.own[0])
     result["own.weight"] = _squeeze([own[0], *(weight.T for weight in parts.own[1:])])
     result["own_gate.weight"] = np.stack(own[1:])
-    factors = [parts.factors[0] / mace._SILU_SCALE] + [parts.factors[1] / _GATE_SCALE] * l_max
+    factors = [parts.factors[0] / mace._SILU_SCALE] + [parts.factors[1] / mace._GATE_SCALE] * l_max
     remix = zip(factors, parts.remix, strict=True)
     result["remix.weight"] = np.stack([factor * weight.T for factor, weight in remix])
     result["divisor.weight"] = parts.divisor

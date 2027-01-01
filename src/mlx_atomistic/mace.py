@@ -8,11 +8,14 @@ enough. The energy of an atom is a sum of readouts of its features.
 `MACEConfig` holds all settings, `MACEModel` the network with its parameters, and
 `MACEForceTerm` connects a model to the MD code. The features that atoms pass on between layers
 have degrees up to ``L``: scalars for ``L = 0``, also vectors for ``L = 1``, and also tensors of
-degree 2 for ``L = 2``. ``L`` is separate from ``l_max``, the largest degree of the harmonics.
+degree 2 for ``L = 2``. ``L`` is separate from ``l_max``, the largest degree of the harmonics. The
+interaction that turns neighbors into densities is linear in the features, or nonlinear with a
+gate and with small networks that see the elements of both atoms.
 
 Two choices make the evaluation cheaper without changing the function that the network
-represents. The radial functions depend on the distance alone, so each pair of atoms is evaluated
-once. The products of densities use one symmetric basis function for each independent product.
+represents. A linear interaction has radial functions of the distance alone, so each pair of atoms
+is evaluated once. The products of densities use one symmetric basis function for each independent
+product.
 """
 
 from __future__ import annotations
@@ -571,7 +574,49 @@ class MACEModel:
       ``mean_neighbors`` for the densities. The inputs of ``mix`` are the channels of all paths
       that end in the same degree.
     - Activation: SiLU, scaled to a mean square of one for standard normal input.
-    - Energy: ``scale`` times the sum of all readouts, plus ``shift``, plus the reference energy.
+    - Energy: ``scale`` times the sum of all readouts, plus ``shift``, plus ``repulsion_scale``
+      times half of the repulsion from each neighbor, plus the reference energy.
+
+    **Nonlinear interactions** replace the linear one from ``up`` to ``mix`` in all layers. With
+    ``E`` channels on the edges, ``D = l_max + 1`` and ``G`` paths that end in a scalar, the
+    parameters of a layer are those of the table with these differences:
+
+    | Name | Shape | Use |
+    | --- | --- | --- |
+    | ``skip.weight`` | ``(min(I, O) + 1, C, C)`` | Residual, the same for all elements |
+    | ``radial.i.weight``, ``radial.i.bias`` | hidden widths, last ``P E`` | Radial network |
+    | ``radial.i.norm.weight``, ``radial.i.norm.bias`` | hidden width | Layer norm |
+    | ``density.i.*`` | hidden width 64, one output | Network for the density of neighbors |
+    | ``divisor.weight`` | ``(2,)`` | Constant and factor of the density of neighbors |
+    | ``mix.weight`` | ``(P, C, E)`` | Channel mixing of the density of each path |
+    | ``gate.weight`` | ``(l_max, G, C, E)`` | Gates of degree 1 to ``l_max`` from the scalars |
+    | ``own.weight`` | ``(I + 1, C, E)`` | Features of the atom itself in the density |
+    | ``own_gate.weight`` | ``(l_max, C, E)`` | Gates from the scalars of the atom itself |
+    | ``remix.weight`` | ``(D, C, C)`` | Channel mixing after the gate |
+
+    - Input of both networks: the Bessel functions without the cutoff, then a one-hot element of
+      the neighbor, then one of the atom that receives. Their matrices have no divisor. Layer
+      norm with the constant 1e-5 and SiLU without a scale follow each hidden matrix.
+    - Radial functions: the output of the network times the cutoff polynomial.
+    - Density of neighbors: the sum of ``tanh(q^2)`` times the cutoff polynomial, where ``q`` is
+      the output of the second network. ``divisor[0]`` plus ``divisor[1]`` times this sum divides
+      the mixed densities and gates. The contribution of the atom itself is added after that.
+    - Gate: scalars pass through the scaled SiLU. Each channel of a higher degree is multiplied by
+      the sigmoid of its gate, scaled to a mean square of one for standard normal input.
+    - First weights: uniform between plus and minus the inverse root of the number of inputs in
+      the two networks, one and zero for the norms, as in published models. The columns of the
+      elements start at zero, and the divisor at the root of ``mean_neighbors``.
+
+    **Other settings.** ``edge_channels`` sets ``E`` for each layer, also with linear interactions.
+    ``up`` then has the shape ``(I + 1, E, C)``, ``mix`` has ``(P, C, E)``, and the radial network
+    has ``P E`` outputs. With ``shared_product``, ``product`` has the shape ``(1, K, C)``. A
+    ``"linear"`` readout has only ``0.weight`` with the shape ``(1, C)``. A ``"deep"`` readout has
+    the matrices ``0.weight``, ``1.weight`` and ``2.weight`` with the shapes ``(W, C)``, ``(W, W)``
+    and ``(1, W)``, and a ``bias`` without a divisor for the last two.
+
+    **Repulsion.** The energy of a pair is ``14.3996 z_i z_j / r`` in eV times the universal
+    screening function of ``r / a`` with ``a = 0.4543 * 0.529 / (z_i^0.3 + z_j^0.3)``, times the
+    cutoff polynomial with the sum of both radii as its range.
 
     Attributes:
         config: Settings of the model.
@@ -691,20 +736,34 @@ class MACEModel:
         config = self.config
         route = selected_route(self.dtype)
         size, elements = (config.l_max + 1) ** 2, len(config.elements)
-        radial = 3 * sum(config.radial_widths) + 4 * (config.bessel_functions + size)
+        # A nonlinear radial network has an evaluation for each direction of a pair.
+        directions = 2 if config.nonlinear else 1
+        inputs = config.bessel_functions + (2 * elements if config.nonlinear else 0)
+        hidden = sum(config.radial_widths)
+        if config.nonlinear:
+            # Each hidden layer also keeps the values before and after its norm.
+            hidden = 2 * (hidden + _NEIGHBOR_DENSITY_WIDTH)
+        radial = directions * (3 * hidden + 4 * inputs) + 4 * size
         numbers = 0
         for layer in range(config.layers):
             given, wanted = _layer_degrees(config, layer)
+            edge = _edge_channels(config, layer)
             neighbors, products = self._neighbors[given], self._products[wanted]
             paths, _, _, rows = neighbors.sizes
             # The plain route stores the product of each radial function with each component of the
             # features that it applies to.
-            stored = paths if route == "kernel" else neighbors.group_count
-            for_pair = radial + 2 * stored * config.channels
-            for_atom = 4 * rows + 2 * size + 4 * products.row_count + 8 * (wanted + 1) ** 2
-            # A matrix for each element is applied to all atoms before the selection.
-            for_atom += 2 * elements * (min(given, wanted) + 1) ** 2
-            numbers += atoms * for_atom * config.channels + pairs * for_pair
+            stored = directions * paths if route == "kernel" else neighbors.group_count
+            # A late cutoff makes one more copy of the radial functions.
+            for_pair = radial + (3 if config.nonlinear else 2) * stored * edge
+            for_atom = 4 * rows * edge
+            own = 4 * size + 6 * products.row_count + 8 * (wanted + 1) ** 2
+            if config.nonlinear:
+                # Values before and after the gate, and the gates.
+                own += 8 * size
+            else:
+                # A matrix for each element is applied to all atoms before the selection.
+                own += 3 * elements * (min(given, wanted) + 1) ** 2
+            numbers += atoms * (for_atom + own * config.channels) + pairs * for_pair
         if not config.first_residual:
             numbers += atoms * config.channels * 2 * elements * size
         return self.dtype.size * _LIVE_COPIES[route][training] * numbers
