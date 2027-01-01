@@ -165,9 +165,10 @@ The [Metal workflow](../.github/workflows/metal.yml) uses GitHub's
 `xcode-27` arm64 runner on pull requests that affect runtime sources,
 selected GPU tests, shared fixtures, dependencies or the Metal workflow.
 It also accepts manual runs. It records the OS, revision, MLX version and
-device, then evaluates a matrix product on the GPU. The dedicated VM
-releases installation file cache before pytest to keep the runtime memory
-reserve intact.
+device, then evaluates a matrix product on the GPU. The VM has 7 GiB, and a
+minute of tests in one process can leave less free memory than the runtime
+reserve. The cases therefore run in groups. Each group gets a new process and a
+released file cache. Locally, all cases run in one process.
 
 [The focused cases](../scripts/ci_smoke.py) check GTH and UPF force groups,
 compact FFT round trips, bias forces, triclinic pair membership, strided products and their derivatives,
