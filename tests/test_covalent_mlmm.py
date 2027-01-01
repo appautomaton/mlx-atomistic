@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic._session.model_contracts import require_model_units
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
 from mlx_atomistic.core import Cell
 from mlx_atomistic.mace import MACEForceTerm, MACEModel
@@ -1745,6 +1746,38 @@ CAPPED_CELL = np.array([[8.75, 0.0, 0.0], [1.25, 8.75, 0.0], [-0.625, 1.25, 9.37
 CAPPED_POSITIONS = np.array(
     [[0.93, 0.2, 0.1], [8.1, 1.45, 0.3], [0.05, 0.1, 0.0], [4.0, 4.0, 4.0]]
 )
+
+
+@pytest.mark.parametrize(
+    ("units", "other"),
+    [
+        ({}, None),
+        ({"energy": "kJ/mol"}, None),
+        ({"coordinates": "angstrom"}, NANOMETER),
+        ({"length": "nm"}, MDUnitSystem()),
+        ("complete", NANOMETER),
+    ],
+)
+def test_metadata_names_the_outer_units_only_with_a_length(units, other, tmp_path):
+    stripped = strip_covalent_active_region(_build_peptide_chromophore_system(), CR2_ACTIVE)
+    save_prepared_system(stripped, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    if units != "complete":
+        prepared_metadata = replace(stripped.metadata, units=units)
+        stripped = replace(stripped, metadata=prepared_metadata)
+        artifact = replace(
+            artifact, unit_system=None, metadata={**artifact.metadata, "units": units}
+        )
+    for term in (
+        CovalentMLMMForceTerm.from_prepared(stripped, lambda *_: None),
+        CovalentMLMMForceTerm.from_artifact(artifact, lambda *_: None),
+    ):
+        for system in (MDUnitSystem(), NANOMETER):
+            if system == other:
+                with pytest.raises(ValueError, match="'covalent_mlmm' reads positions in"):
+                    require_model_units([term], system)
+            else:
+                require_model_units([term], system)
 
 
 def _capped(active_term, *, numbers=CAPPED_NUMBERS, **options) -> CovalentMLMMForceTerm:

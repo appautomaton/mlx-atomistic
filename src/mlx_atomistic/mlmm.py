@@ -214,7 +214,8 @@ class AceFFSoluteForceTerm:
             solute_bonds: Global index pairs that connect the whole solute.
             atom_count: Number of atoms in the complete system.
             real_cutoff: PME real-space cutoff in the system's length unit.
-            units: Units of the system's coordinates and energies.
+            units: Units of the system's coordinates and energies. `Simulation` and the
+                ASE calculator refuse the term if their length unit differs.
             total_charge: Net integer solute charge in ``SUPPORTED_TOTAL_CHARGES``.
             name: Energy component label for MD diagnostics.
         """
@@ -260,6 +261,8 @@ class AceFFSoluteForceTerm:
         self.real_cutoff = float(real_cutoff)
         self.length_scale = units.coordinate_scale_to_angstrom
         self.energy_scale = EV_TO_KJ_MOL_CODATA
+        # Only the unit check reads this. It is not part of the checkpoint identity.
+        self._outer_units = units
         self._atom_count = int(atom_count)
         self._solute = active.astype(np.int64)
         self._bonds = np.asarray(solute_bonds, dtype=np.int64).reshape((-1, 2))
@@ -500,7 +503,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             solute_bonds: Global index pairs that connect the whole solute.
             atom_count: Number of atoms in the complete system.
             real_cutoff: PME real-space cutoff in the system's length unit.
-            units: Units of the system's coordinates and energies.
+            units: Units of the system's coordinates and energies. `Simulation` and the
+                ASE calculator refuse the term if their length unit differs.
             charges: Classical charge of every atom in the complete system.
             alpha: PME splitting parameter in the inverse of the system's length unit.
             arm: ``"control"``, ``"static"`` or ``"dynamic"``.
@@ -1473,7 +1477,11 @@ def project_link_forces(
 
 
 def _units_from_metadata_mapping(raw_units: Mapping[str, Any] | None) -> MDUnitSystem | None:
-    """Resolve physical MD units from a prepared metadata mapping if present."""
+    """Resolve physical MD units from a prepared metadata mapping.
+
+    Returns ``None`` if the mapping does not name a length. The term then reads angstrom
+    as without ``units``, and the unit check does not take that default for a fact.
+    """
 
     if not raw_units:
         return None
@@ -1487,7 +1495,8 @@ def _units_from_metadata_mapping(raw_units: Mapping[str, Any] | None) -> MDUnitS
     )
     if has_full_schema:
         return MDUnitSystem.from_metadata(raw_units)
-    coordinates = str(raw_units.get("coordinates") or raw_units.get("length") or "angstrom")
+    named_length = raw_units.get("coordinates") or raw_units.get("length")
+    coordinates = str(named_length or "angstrom")
     energy = str(raw_units.get("energy") or "kilojoule_per_mole")
     raw_coulomb = raw_units.get("coulomb_constant")
     units = MDUnitSystem(
@@ -1496,7 +1505,7 @@ def _units_from_metadata_mapping(raw_units: Mapping[str, Any] | None) -> MDUnitS
         coulomb_constant=None if raw_coulomb is None else float(raw_coulomb),
     )
     units.validate()
-    return units
+    return units if named_length else None
 
 
 def _parse_covalent_record(
@@ -1744,7 +1753,10 @@ class CovalentMLMMForceTerm:
             active_bonds: Optional global index pairs of bonds internal to the
                 active region used for periodic spanning-forest unwrapping.
             units: Optional physical unit system of the classical simulation.
-                Defaults to Angstrom and kJ/mol when omitted.
+                Defaults to Angstrom and kJ/mol when omitted. If given,
+                `Simulation` and the ASE calculator refuse the term when their
+                length unit differs. Without it, or in a subclass, they cannot
+                check the term.
             energy_scale: Optional explicit multiplier converting the energy
                 returned by ``active_term`` into simulation energy units. When
                 omitted, it follows from the energy unit of `AceFFForceTerm`,
@@ -1826,6 +1838,8 @@ class CovalentMLMMForceTerm:
         self.name = name.strip()
         self.energy_scale = eff_energy_scale
         self.length_scale = eff_length_scale
+        # Only the unit check reads this. It is not part of the checkpoint identity.
+        self._outer_units = units
         self._atom_count = int(atom_count)
         self._n_active = n_active
         self._n_links = n_links

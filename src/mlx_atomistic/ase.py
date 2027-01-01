@@ -569,9 +569,10 @@ class MLXCalculator(_ASECalculatorBase):
                 return energies in kJ/mol and forces in kJ/mol per length unit.
                 Built-in models set to other units are refused, such as a
                 `QCForceTerm` in bohr or hartree. `AceFFForceTerm` returns eV
-                unless ``energy_scale`` converts to kJ/mol. Units of adapters,
-                subclasses and custom terms are not checked, except for a
-                ``length_unit`` of ``"angstrom"``.
+                unless ``energy_scale`` converts to kJ/mol. The ML/MM terms of
+                ``mlx_atomistic.mlmm`` are refused if their ``units`` name another
+                length unit. Units of other adapters, subclasses and custom terms
+                are not checked, except for a ``length_unit`` of ``"angstrom"``.
             neighbor_manager: Optional `NeighborListManager` reused when the
                 ASE cell matches the manager's cell.
             unit_system: Physical `MDUnitSystem` describing the force terms.

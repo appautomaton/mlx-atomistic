@@ -97,14 +97,14 @@ def solute(model=None, *, indices=(3, 0, 1), bonds=((3, 0), (3, 1)), **options):
     )
 
 
-def resp_solute(charges=(0.4, 0.4, 0.5, -0.8, -0.5)):
+def resp_solute(charges=(0.4, 0.4, 0.5, -0.8, -0.5), *, units=None):
     return AceFFRespSoluteForceTerm(
         aceff(fixture=make_synthetic_resp_fixture),
         (3, 0, 1),
         ((3, 0), (3, 1)),
         atom_count=5,
         real_cutoff=9.0,
-        units=MDUnitSystem(),
+        units=units or MDUnitSystem(),
         charges=charges,
         alpha=0.25,
         arm="control",
@@ -115,12 +115,10 @@ def zero_model(positions, numbers):
     return mx.array(0.0), mx.zeros_like(positions)
 
 
-def capped(model, *, bonds=((0, 1), (1, 2)), **options):
+def capped(model, *, bonds=((0, 1), (1, 2)), cls=CovalentMLMMForceTerm, **options):
     """Join atoms 0, 1 and 2 and one link hydrogen to a cluster of four atoms."""
     link = LinkAtomSpec(q1_local=2, q1_global=2, m1_global=3, scale=0.7)
-    return CovalentMLMMForceTerm(
-        model, (0, 1, 2), (link,), atom_count=5, active_bonds=bonds, **options
-    )
+    return cls(model, (0, 1, 2), (link,), atom_count=5, active_bonds=bonds, **options)
 
 
 def mlip(*, active=(0, 1), **config):
@@ -451,6 +449,42 @@ MISMATCHED: dict[str, tuple[Callable, MDUnitSystem, str]] = {
         MDUnitSystem(),
         "positions in nanometer",
     ),
+    "solute set to nm": (
+        lambda: solute(units=NANOMETER),
+        MDUnitSystem(),
+        "'aceff_solute' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "solute in nm": (
+        solute,
+        NANOMETER,
+        "'aceff_solute' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    "RESP solute set to nm": (
+        lambda: resp_solute(units=NANOMETER),
+        MDUnitSystem(),
+        "'aceff_resp_solute' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "RESP solute in nm": (
+        resp_solute,
+        NANOMETER,
+        "'aceff_resp_solute' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    "capped PET set to nm": (
+        lambda: capped(pet(CLUSTER), units=NANOMETER),
+        MDUnitSystem(),
+        "'covalent_mlmm' reads positions in nanometer, but unit_system has angstrom",
+    ),
+    "capped PET in nm": (
+        lambda: capped(pet(CLUSTER), units=MDUnitSystem()),
+        NANOMETER,
+        "'covalent_mlmm' reads positions in angstrom, but unit_system has nanometer",
+    ),
+    # A factor of 1.0 describes the model inside, not the system around the term.
+    "capped PET with its own factor": (
+        lambda: capped(pet(CLUSTER), units=NANOMETER, length_scale=1.0),
+        MDUnitSystem(),
+        "'covalent_mlmm' reads positions in nanometer, but unit_system has angstrom",
+    ),
 }
 
 
@@ -604,6 +638,61 @@ class AngstromTerm(PlainTerm):
 def test_ase_calculator_accepts_converted_and_custom_terms(build, units, calculator):
     term = build()
     assert calculator(term, unit_system=units)._config["force_terms"] == (term,)
+
+
+class ConvertedCapped(CovalentMLMMForceTerm):
+    """Stand for a subclass that converts the outer units itself."""
+
+
+class CustomAdapter:
+    name = "custom"
+
+    def __init__(self, term):
+        self.term = term
+        self.length_scale = term.length_scale
+
+
+@pytest.mark.parametrize(
+    ("build", "units"),
+    [
+        (solute, MDUnitSystem()),
+        (lambda: solute(units=NANOMETER), MDUnitSystem(coordinates="nm")),
+        (resp_solute, MDUnitSystem()),
+        (lambda: resp_solute(units=MDUnitSystem(coordinates="nm")), NANOMETER),
+        (lambda: capped(pet(CLUSTER), units=MDUnitSystem()), MDUnitSystem()),
+        (lambda: capped(pet(CLUSTER), units=MDUnitSystem(coordinates="nm")), NANOMETER),
+        # Without ``units`` the term does not know the outer system.
+        (lambda: capped(pet(CLUSTER)), MDUnitSystem()),
+        (lambda: capped(pet(CLUSTER)), NANOMETER),
+        (lambda: capped(pet(CLUSTER), length_scale=10.0), NANOMETER),
+        (
+            lambda: capped(pet(CLUSTER), units=NANOMETER, length_scale=1.0, energy_scale=2.0),
+            NANOMETER,
+        ),
+        (lambda: capped(pet(CLUSTER), cls=ConvertedCapped, units=NANOMETER), MDUnitSystem()),
+        (lambda: CustomAdapter(solute(units=NANOMETER)), MDUnitSystem()),
+    ],
+)
+def test_adapters_with_matching_or_unknown_outer_units_are_accepted(build, units, calculator):
+    term = build()
+    live = simulation(term, unit_system=units)
+    live.set_force_terms(term)
+    assert live._carry.force_terms == (term,)
+    assert calculator(term, unit_system=units)._config["force_terms"] == (term,)
+
+
+@pytest.mark.parametrize(
+    "build", [solute, resp_solute, lambda: capped(pet(CLUSTER), units=MDUnitSystem())]
+)
+def test_outer_units_stay_out_of_the_identity_and_of_nested_conversion(build):
+    named, earlier = build(), build()
+    earlier._outer_units = None  # Earlier versions did not keep them.
+    assert named._outer_units == MDUnitSystem()
+    assert force_terms_identity([named]) == force_terms_identity([earlier])
+    saved = simulation(earlier, unit_system=MDUnitSystem()).checkpoint()
+    assert Simulation.from_checkpoint(saved, force_terms=named).step == 0
+    # An adapter inside another one keeps the factors of an unknown term.
+    assert model_contracts.model_units(named) is None
 
 
 def test_ase_calculator_checks_the_length_unit_of_custom_terms(calculator):
