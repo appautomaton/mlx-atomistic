@@ -306,7 +306,8 @@ term = MACEForceTerm(model, atomic_numbers)
 - **Heads.** A file can hold several heads, for example one for each reference method. The model
   has one of them. Name it with `head`. Without a name, the error lists the heads of the file.
 - **Identity.** `model.source` holds the digest of the file, the head and the conventions. `save`
-  keeps it. A training run or an MD state continues only with the same file and head.
+  keeps it. A training run or an MD state continues only with the same file, head and rule for
+  [several heads](#files-with-two-meanings).
 - **Training.** The model is an ordinary `MACEModel`. Continue with your own frames as in
   [Train a model](#train-a-model). Several heads cannot be trained at the same time.
 
@@ -322,10 +323,29 @@ Supported are `MACE` and `ScaleShiftMACE` with these parts. Any other part is re
 
 Density blocks, such as `RealAgnosticDensityInteractionBlock`, are not supported yet.
 
-One kind of file has no unique meaning. With several heads and the biased readout, mace-torch up to
-0.3.14 gives other energies than later versions. `load` then follows the later versions and warns.
-
 The licenses of the published files differ, and some exclude commercial use.
+
+### Files with two meanings
+
+A file with several heads and the biased readout `NonLinearBiasReadoutBlock` can have two energies
+for the same structure. Each head has its own hidden channels. mace-torch 0.3.14 lets the channels
+of all heads enter the second hidden layer, and 0.3.15 and later keep them apart. The file does not
+say which version trained it. If the difference matters for the head, `load` refuses the file until
+you name the rule:
+
+```python
+model = MACEModel.load("network.model", head="omat_pbe", readout_heads="separate")
+```
+
+| `readout_heads` | Second hidden layer of a head | Use it for a model trained with |
+| --- | --- | --- |
+| `"separate"` | Takes the channels of this head | mace-torch 0.3.15 or later |
+| `"mixed"` | Takes the channels of all heads | mace-torch 0.3.14 |
+
+Ask the authors of the model if you do not know the version. The weights do not show it, because
+training with separate heads leaves the unused weights at their random start values. The choice is
+part of `model.source`, so a saved model keeps it. All other files have one meaning. They load
+without the choice, and giving it changes nothing.
 
 ## Settings of the training
 
