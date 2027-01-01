@@ -13,10 +13,13 @@ import pytest
 from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic._sparse_contraction import ChannelProduct, PairContraction, contraction_route
 from mlx_atomistic.core import _stricter_limit
-from mlx_atomistic.mace import MACEModel, _neighbor_sum
+from mlx_atomistic.mace import _Layer, _neighbor_sum, _normalized_network
 from mlx_atomistic.mlip_graph import build_candidate_graph, pair_table, stack_pairs
 from tests.helpers import mace_training_gate_limits as limits
 from tests.helpers.mace_cases import (
+    GENERAL,
+    NONLINEAR,
+    NONLINEAR_TENSORS,
     PUBLISHED_VARIANT,
     TENSORS,
     VECTORS,
@@ -26,6 +29,7 @@ from tests.helpers.mace_cases import (
     metal_configs,
     on_cpu,
     pair_inputs,
+    settled_model,
     small_config,
     supercell,
 )
@@ -82,6 +86,7 @@ def planned_operations(dtype):
     )
     # Two paths for each degree of the density couple scalars and vectors with harmonics.
     coupled = _neighbor_sum(1, 1)
+    directed = _neighbor_sum(1, 1, directed=True)
     points = np.array([[0.0, 0, 0], [1.0, 0, 0], [0, 1.1, 0], [0.9, 1.0, 0]])
     table = pair_table(build_candidate_graph(points, cutoff=1.6, skin=0.0))
     pairs = stack_pairs([table], atoms=4, pairs=6, width=3, dtype=dtype)
@@ -121,6 +126,36 @@ def planned_operations(dtype):
                 pairs,
             )
         ),
+        "pair contraction with directions": lambda p, x: total(
+            directed(
+                mx.stack([mx.concatenate([a, b]) for a, b in ((p, x), (x, p * x)) * 2], axis=1),
+                mx.stack([p * x, x, p - x, x * x], axis=1)[:4],
+                mx.sin(x * p),
+                pairs,
+            )
+        ),
+        "normalized network": lambda p, x: total(
+            _normalized_network(
+                _Layer(
+                    {
+                        "net.0.weight": p,
+                        "net.0.bias": p[:, 0],
+                        "net.0.norm.weight": 1.0 + p[:, 1],
+                        "net.0.norm.bias": p[:, 2],
+                        "net.1.weight": p.T,
+                        "net.1.bias": p[0],
+                    },
+                    "",
+                ),
+                "net",
+                1,
+                mx.sin(x),
+            )
+        ),
+        "density of neighbors": lambda p, x: total(x / (2.0 + p * p * mx.tanh((p * x) ** 2))),
+        "gate": lambda p, x: total(mx.sigmoid(p * x) * x),
+        "split": lambda p, x: total(mx.split(p * x, 2, axis=1)[1] * x[:, :2]),
+        "screened repulsion": lambda p, x: total(mx.exp(-p * p * (1 + x * x)) / (1 + x * x)),
     }
 
 
@@ -136,11 +171,13 @@ def test_stage_0_second_derivative_of_each_operation(name):
 
 @pytest.mark.parametrize(
     "changes",
-    [{}, PUBLISHED_VARIANT, {**VECTORS, "layers": 3}, TENSORS],
-    ids=["defaults", "published variant", "vectors", "tensors"],
+    [{}, PUBLISHED_VARIANT, {**VECTORS, "layers": 3}, TENSORS]
+    + [GENERAL, NONLINEAR, NONLINEAR_TENSORS],
+    ids=["defaults", "published variant", "vectors", "tensors"]
+    + ["general", "nonlinear", "nonlinear tensors"],
 )
 def test_gate_3_second_derivatives_of_the_model(changes):
-    model = MACEModel(small_config(**changes), seed=5, dtype=mx.float64)
+    model = settled_model(small_config(**changes), seed=5)
     species, pairs, vectors = pair_inputs(model, *crystal())
     direction = mx.array(np.random.default_rng(1).normal(size=vectors.shape), dtype=mx.float64)
     # Padded vectors are constants.
@@ -165,6 +202,10 @@ def test_gate_3_second_derivatives_of_the_model(changes):
     found = mx.grad(force_loss)(model.parameters)
     for name, value in found.items():
         expected = (4 * narrow[name] - wide[name]) / 3
+        if model.config.readout == "deep" and name == f"readouts.{model.config.layers - 1}.2.bias":
+            # This bias moves all energies alike, so the forces do not depend on it.
+            assert not np.any(expected) and not np.any(np.array(value))
+            continue
         check(name, largest_error(value, expected), limits.G3_SECOND_DERIVATIVE_RELATIVE)
 
 
@@ -194,6 +235,7 @@ def test_stage_0_second_derivatives_on_metal(metal, route):
 
 
 CONTRACTIONS = ["channel product", "pair contraction", "pair contraction with vectors"]
+CONTRACTIONS += ["pair contraction with directions"]
 
 
 def higher_derivative(dtype, name, order, shift=0.0):
@@ -278,14 +320,19 @@ def test_gate_4_parameter_gradients(metal, name, case, route):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("changes", [{}, VECTORS, TENSORS], ids=["scalars", "vectors", "tensors"])
+@pytest.mark.parametrize(
+    "changes",
+    [{}, VECTORS, TENSORS, NONLINEAR],
+    ids=["scalars", "vectors", "tensors", "nonlinear"],
+)
 def test_gate_4_route_of_the_gradient(metal, monkeypatch, changes):
     """The gradient of a loss on forces uses only the kernels and repeats to the last bit."""
     calls = count_kernels(monkeypatch)
     structure = supercell()
 
     def run():
-        return loss_gradient(MACEModel(small_config(**changes), seed=1), structure)
+        model = settled_model(small_config(**changes), seed=1, dtype=mx.float32)
+        return loss_gradient(model, structure)
 
     with contraction_route("plain"):
         plain = run()
