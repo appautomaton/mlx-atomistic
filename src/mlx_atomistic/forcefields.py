@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from types import NotImplementedType
 
@@ -487,6 +488,20 @@ class HarmonicAnglePotential:
         )
 
 
+def _owned_copy(value: mx.array) -> mx.array:
+    """Copy an array into its own buffer and keep its gradient path.
+
+    The copy is evaluated now. An unevaluated copy still depends on ``value``, and
+    ``mx.compile`` rejects a function that captures an array its own input feeds.
+    """
+
+    copy = mx.array(value)
+    # Inside ``mx.compile`` or ``mx.vmap`` nothing can be evaluated yet.
+    with suppress(ValueError):
+        mx.eval(copy)
+    return copy
+
+
 @dataclass(frozen=True)
 class PositionalRestraintPotential:
     """Harmonic positional restraint for selected atoms.
@@ -494,6 +509,9 @@ class PositionalRestraintPotential:
     With a periodic cell, each atom is held to the nearest image of its
     reference, so wrapping its coordinates does not change energy or force.
     Without a cell, the spring acts on absolute positions.
+
+    The term keeps its own copy of the reference. It may be the array that a run starts
+    from, and a later change of that array does not move the reference.
     """
 
     _neighbor_tile_diagnostic_policy = "ignore"
@@ -507,6 +525,8 @@ class PositionalRestraintPotential:
 
     def __post_init__(self) -> None:
         reference = as_mx_array(self.reference_positions)
+        if isinstance(self.reference_positions, mx.array):
+            reference = _owned_copy(reference)
         mask = np.asarray(self.mask, dtype=bool)
         if reference.ndim != 2 or reference.shape[1] != 3:
             msg = "reference_positions must have shape (n_atoms, 3)"

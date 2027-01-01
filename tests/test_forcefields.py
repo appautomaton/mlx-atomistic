@@ -27,7 +27,7 @@ from mlx_atomistic.forcefields import (
     PositionalRestraintPotential,
     RBDihedralPotential,
 )
-from mlx_atomistic.md import LennardJonesPotential
+from mlx_atomistic.md import LennardJonesPotential, SimulationConfig, simulate_nve
 from mlx_atomistic.neighbors import build_neighbor_list
 from mlx_atomistic.nonbonded import EwaldReferenceConfig, ewald_reference_coulomb_energy_forces
 from mlx_atomistic.pme import PMEConfig, PMEExecutionPlan, pme_coulomb_energy_forces
@@ -1874,6 +1874,52 @@ def test_positional_restraint_uses_the_nearest_image_of_its_reference(matrix):
         energy, forces = term.energy_forces(positions)
         np.testing.assert_array_equal(forces, -7.0 * direct)
         np.testing.assert_array_equal(energy, 0.5 * 7.0 * mx.sum(mx.sum(direct * direct, axis=-1)))
+
+
+@pytest.mark.parametrize("evaluated", [True, False])
+def test_positional_restraint_can_hold_the_starting_positions_of_a_compiled_run(evaluated):
+    start = np.array([[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [0.0, 2.0, 1.0]], dtype=np.float32)
+
+    def final_state(shared, compiled):
+        positions = mx.array(start)
+        if not evaluated:
+            positions = positions + 0.0
+        reference = positions if shared else mx.array(start)
+        term = PositionalRestraintPotential(reference, [True, False, True], k=5.0)
+        result = simulate_nve(
+            positions,
+            mx.full((3, 3), 0.1),
+            force_terms=[term],
+            config=SimulationConfig(steps=4, dt=0.01, compile_force_evaluator=compiled),
+        )
+        return np.array(result.final_state.positions)
+
+    expected = final_state(shared=False, compiled=True)
+    assert not np.array_equal(expected, start)
+    np.testing.assert_array_equal(final_state(shared=True, compiled=True), expected)
+    np.testing.assert_allclose(final_state(shared=True, compiled=False), expected, atol=1e-6)
+
+
+def test_positional_restraint_keeps_its_reference_when_the_caller_changes_the_array():
+    positions = mx.zeros((2, 3))
+    term = PositionalRestraintPotential(positions, [True, True], k=2.0)
+    positions[0] = mx.array([1.0, 0.0, 0.0])
+    energy, forces = term.energy_forces(positions)
+    assert float(energy) == 1.0
+    np.testing.assert_array_equal(forces, [[-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+
+
+def test_positional_restraint_reference_stays_differentiable_and_traceable():
+    positions = mx.array([[1.0, 2.0, 3.0], [0.0, 1.0, 0.0]])
+    reference = mx.array([[0.5, 2.0, 1.0], [3.0, 3.0, 3.0]])
+
+    def energy(held):
+        return PositionalRestraintPotential(held, [True, False], k=2.0).potential_energy(positions)
+
+    expected = [[-1.0, 0.0, -4.0], [0.0, 0.0, 0.0]]
+    np.testing.assert_array_equal(mx.grad(energy)(reference), expected)
+    np.testing.assert_array_equal(mx.compile(mx.grad(energy))(reference), expected)
+    np.testing.assert_array_equal(mx.vmap(energy)(reference[None]), [energy(reference)])
 
 
 @pytest.mark.parametrize("backend", ["mlx_dense", "mlx_tiled"])
