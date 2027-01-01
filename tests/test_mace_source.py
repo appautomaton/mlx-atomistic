@@ -8,7 +8,7 @@ import copy
 import dataclasses
 import itertools
 import math
-import types
+import warnings
 
 import numpy as np
 import pytest
@@ -112,20 +112,8 @@ POSITIONS = np.array(
 CELL = np.array([[4.4, 0.0, 0.0], [0.9, 4.1, 0.0], [-0.5, 0.7, 4.7]])
 
 
-CONFIG = mace.MACEConfig
-SUPPORTED = {field.name for field in dataclasses.fields(CONFIG)}
-
-
-@pytest.fixture(autouse=True)
-def documented_settings(monkeypatch):
-    """Accept the documented settings on a branch where the network does not have them yet."""
-
-    def config(**settings):
-        known = set(settings) <= SUPPORTED
-        return CONFIG(**settings) if known else types.SimpleNamespace(**settings)
-
-    if "nonlinear" not in SUPPORTED:
-        monkeypatch.setattr(mace, "MACEConfig", config)
+# Random weights between the heads are not zero. Two tests below look at this warning.
+pytestmark = pytest.mark.filterwarnings("ignore:The last readout has weights:UserWarning")
 
 
 def relative(value, expected):
@@ -133,7 +121,7 @@ def relative(value, expected):
 
 
 def convert(record, head=None):
-    """Return settings and parameters without the checks of `MACEConfig`."""
+    """Return the settings that differ from the documented defaults, and the parameters."""
     stored, _, _ = _mace_source._read(record, head)
     parameters, _, _ = _mace_source._convert(stored)
     return stored.settings, parameters
@@ -153,8 +141,6 @@ def documented_network(settings, parameters, numbers=NUMBERS, positions=POSITION
 
 def network(result, numbers=NUMBERS, positions=POSITIONS, cell=CELL):
     """Evaluate the network of this package in FP64 on the CPU, in eV and Angstrom."""
-    if isinstance(result.config, types.SimpleNamespace):
-        pytest.skip("the network on this branch does not have these settings yet")
     model = mace.MACEModel(result.config, parameters=result.parameters, dtype=mx.float64)
     term = mace.MACEForceTerm(model, numbers)
     positions, cell = np.array(positions, float), None if cell is None else np.array(cell, float)
@@ -378,12 +364,31 @@ def test_weights_between_heads_are_masked_as_in_later_versions_of_upstream(monke
         older = energy()
     assert relative(older, convert_and_evaluate()) > LIMITS["control"]
 
-    # Without such weights all versions agree, and there is nothing to say.
-    middle = source.find(record, "readouts.1.linear_mid")
-    width, heads = CASES["readout with a bias"].readout_width, 3
-    inside = np.kron(np.eye(heads), np.ones((width, width))).ravel()
+
+def test_the_user_of_a_file_learns_that_versions_of_upstream_disagree(tmp_path):
+    record = random_record(CASES["readout with a bias"])
+    path = tmp_path / "network.model"
+    path.write_bytes(module_archive(record))
+    message = "(?s)0.3.15 on, and this conversion does the same.*0.3.14.*other energies"
+    with pytest.warns(UserWarning, match=message) as caught:
+        mace.MACEModel.load(path, head="second")
+    # The warning names the line above and not a line of this package.
+    assert [warning.filename for warning in caught] == [__file__]
+
+
+def test_there_is_no_warning_where_all_versions_agree():
+    biased = CASES["readout with a bias"]
+    masked, width = random_record(biased), biased.readout_width
+    middle = source.find(masked, "readouts.1.linear_mid")
+    inside = np.kron(np.eye(len(biased.heads)), np.ones((width, width))).ravel()
     middle.tensors["weight"] = middle.tensors["weight"] * inside
-    assert not any("0.3.14" in note for note in read_mace(record, head="second").notes)
+    one_head = random_record(dataclasses.replace(biased, heads=("second",)))
+    no_bias = random_record(CASES["vector, two heads"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for record in (masked, one_head, no_bias):
+            result = read_mace(record, head="second")
+            assert not any("0.3.14" in note for note in result.notes)
 
 
 @pytest.mark.parametrize("head", [None, "third"])

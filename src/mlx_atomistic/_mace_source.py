@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
+import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -64,6 +66,12 @@ _MISSING = object()
 _GATE_SCALE = 1.8462285453386054
 _DENSITY_WIDTH = 64
 _NORM_EPSILON = 1e-5
+_MIXED_HEADS = (
+    "The last readout has weights between the hidden channels of different heads. mace-torch masks "
+    "them from 0.3.15 on, and this conversion does the same. mace-torch up to 0.3.14 uses them and "
+    "gives other energies for this file. A model that 0.3.15 or later has trained can have such "
+    "weights too, because the mask leaves them without a gradient. They have no meaning there."
+)
 _ZBL = {"c": (0.1818, 0.5099, 0.2802, 0.02817), "a_exp": 0.300, "a_prefactor": 0.4543}
 
 # Attributes that repeat other settings, name a profiler entry or hold compiled code.
@@ -469,11 +477,15 @@ class _Layer:
 
 @dataclass
 class _Readout:
-    """Last readout for one head. Biases are absent apart from the deep form."""
+    """Last readout for one head. Biases are absent apart from the deep form.
+
+    ``mixed`` says that the mask removes weights between heads that are not zero.
+    """
 
     weights: list[np.ndarray]
     biases: list[np.ndarray]
     factor: float
+    mixed: bool = False
 
 
 @dataclass
@@ -899,26 +911,20 @@ def _read_last_readout(
     # The divisor counts the channels of all heads, also those that the mask removes.
     share = 1 / math.sqrt(masked)
     weights = [_linear(block.child("linear_1", _LINEAR), before, hidden, note)[0][:, kept]]
-    biases, last = [], block.child("linear_2", _LINEAR)
+    biases, last, mixed = [], block.child("linear_2", _LINEAR), False
     if form == "deep":
         middle = block.child("linear_mid", _LINEAR)
         matrix, bias = _linear(middle, hidden, hidden, note, biases=total)
         weights.append(share * matrix[kept, kept])
         biases.append(bias[kept])
-        others = np.delete(matrix[:, kept], np.arange(total)[kept], axis=0)
-        if others.any():
-            notes.append(
-                "The last readout has weights between the hidden channels of different heads. "
-                "mace-torch masks them from 0.3.15 on and used them up to 0.3.14. This conversion "
-                "masks them. A model that an older version trained has other energies there."
-            )
+        mixed = bool(np.delete(matrix[:, kept], np.arange(total)[kept], axis=0).any())
         matrix, bias = _linear(last, hidden, f"{heads}x0e", note, biases=heads)
         biases.append(bias[index : index + 1])
     else:
         matrix = _linear(last, hidden, f"{heads}x0e", note)[0]
     weights.append(share * matrix[kept, index : index + 1])
     factor = _activations(block.child("non_linearity", _ACTIVATION), hidden)
-    return _Readout(weights, biases, factor)
+    return _Readout(weights, biases, factor, mixed)
 
 
 def _check_edges(model: _Module, settings: dict[str, Any], edges: list[int]) -> None:
@@ -1339,6 +1345,11 @@ def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
     Raises:
         ValueError: If the head is missing or unknown, if our network cannot represent the model, or
             if the tree has a part that this version does not know.
+
+    Warns:
+        UserWarning: If versions of mace-torch give different energies for this file. That happens
+            if the biased readout has weights between heads that are not zero. The mask leaves them
+            without a gradient, so their values do not show which version has trained the model.
     """
 
     # One copy of each number in FP64 and one in our layout.
@@ -1350,4 +1361,8 @@ def read_mace(root: ModuleRecord, *, head: str | None = None) -> MACESource:
     config = mace.MACEConfig(**settings)
     parameters, error, signs = _convert(stored)
     notes = (*_notes(uses, error, signs), *stored.notes)
+    if stored.last.mixed:
+        notes += (_MIXED_HEADS,)
+        # Name the line of the user, who calls `MACEModel.load`.
+        warnings.warn(_MIXED_HEADS, UserWarning, skip_file_prefixes=(os.path.dirname(__file__),))
     return MACESource(config, parameters, name, uses, error, notes)
