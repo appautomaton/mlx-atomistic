@@ -165,9 +165,9 @@ def test_excited_and_uhf_backend_validation_fail_closed(monkeypatch: pytest.Monk
         run_uhf(ri_oh, spin=1, config=UHFConfig(backend="mlx_fp32"))
     with pytest.raises(RuntimeError, match="Metal"):
         run_riump2(uhf_oh, ri_oh, system=oh, config=RIUMP2Config(backend="mlx_fp32"))
-    with pytest.raises(RuntimeError, match="Metal|Apple10|Ozaki"):
+    with pytest.raises(RuntimeError, match="Metal|Ozaki"):
         run_uhf(ri_oh, spin=1, config=UHFConfig(backend="ozaki"))
-    with pytest.raises(RuntimeError, match="Metal|Apple10|Ozaki"):
+    with pytest.raises(RuntimeError, match="Metal|Ozaki"):
         run_riump2(uhf_oh, ri_oh, system=oh, config=RIUMP2Config(backend="ozaki"))
 
 
@@ -967,7 +967,7 @@ def test_uhf_and_ump2_ozaki_metal_parity(
     charge: int,
     spin: int,
 ) -> None:
-    """Verify Apple10 Ozaki-II UHF and UMP2 match CPU float64 to <= 1e-10 Ha."""
+    """Verify Metal 4 Ozaki-II UHF and UMP2 match CPU float64 to <= 1e-10 Ha."""
 
     del ozaki_gpu
     sys = _sys_from_atoms(atoms, charge=charge, spin=spin)

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import platform
+import sys
 import time
 from dataclasses import dataclass
 from functools import cache
@@ -562,9 +565,25 @@ def _mpp_fp32_kernel(rows_per_group: int):
     )
 
 
+def _supports_mpp_fp32_gpu() -> bool:
+    """Check the exact FP32 MPP path independently of Ozaki's integer products."""
+    if sys.platform != "darwin" or not mx.metal.is_available():
+        return False
+    info = mx.device_info(mx.gpu)
+    name = info.get("device_name", "")
+    arch = info.get("architecture", "")
+    recognized = (
+        name in {"Apple M5", "Apple M5 Pro", "Apple M5 Max"}
+        and arch.startswith("applegpu_g17")
+        and not os.environ.get("MLX_METAL_GPU_ARCH")
+    )
+    major = platform.mac_ver()[0].partition(".")[0]
+    macos_major = int(major) if major.isdecimal() else 0
+    return recognized and macos_major >= 26
+
+
 def _supports_mpp_fp32() -> bool:
-    host = _ozaki_metal.hardware()
-    return host.apple_family == 10 and host.macos_major >= 26
+    return mx.default_device().type == mx.DeviceType.gpu and _supports_mpp_fp32_gpu()
 
 
 def _block_matmul_gpu(a: mx.array, b: mx.array) -> mx.array:
@@ -960,7 +979,7 @@ def contract_ri_b_metal(
             ``(n_eff, n_aux)``.
         eri_2d: Flattened three-center ERI matrix of shape
             ``(n_aux, n_ao * n_ao)``.
-        precision: Contraction precision, ``"fp64"`` (Apple10 Ozaki-II) or
+        precision: Contraction precision, ``"fp64"`` (Metal 4 Ozaki-II) or
             ``"fp32"`` (exact IEEE-754 Metal FP32).
         workspace: Metal workspace cap in bytes for Ozaki-II GEMMs.
         target_prefix: CRT modulus prefix target for Ozaki-II, ``16`` or ``18``.

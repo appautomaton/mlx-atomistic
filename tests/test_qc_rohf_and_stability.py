@@ -544,7 +544,7 @@ def test_rohf_validation_and_backend_fail_closed(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(mx.metal, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="Metal"):
         run_rohf(ri_h2o, spin=0, config=ROHFConfig(backend="mlx_fp32"))
-    with pytest.raises(RuntimeError, match="Metal|Apple10|Ozaki"):
+    with pytest.raises(RuntimeError, match="Metal|Ozaki"):
         run_rohf(ri_h2o, spin=0, config=ROHFConfig(backend="ozaki"))
 
     # Initial MO coefficients with support in a dropped AO linear-dependence subspace fail closed.

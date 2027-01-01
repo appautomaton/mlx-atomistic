@@ -79,8 +79,8 @@ class Geometry:
         """Enforce the explicit GPU contract even for small correctness fixtures."""
         if host.system != "darwin" or not host.gpu_stream:
             raise RuntimeError("GPU execution requires an active macOS GPU stream")
-        if not host.metal or host.macos_major < 26 or host.apple_family != 10:
-            raise RuntimeError("GPU execution requires a recognized Apple10 Metal 4 device")
+        if not host.metal or host.macos_major < 26:
+            raise RuntimeError("GPU execution requires Metal 4 on macOS 26 or later")
         if self.planes not in PREFIXES:
             raise ValueError("Unsupported binary64 prefix")
         if not host.recommended_bytes:

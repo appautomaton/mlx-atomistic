@@ -23,7 +23,7 @@ from mlx_atomistic._ozaki.policy import (
     workspace_bytes,
 )
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 def test_import_and_cpu_product_do_not_initialize_mlx():
@@ -46,11 +46,6 @@ assert 'mlx.core' not in sys.modules
         ({"gpu_stream": False}, "CPU stream"),
         ({"metal": False}, "Metal 4 unavailable"),
         ({"macos_major": 15}, "Metal 4 unavailable"),
-        ({"apple_family": 7}, "no integer matrix hardware"),
-        ({"apple_family": 8}, "no integer matrix hardware"),
-        ({"apple_family": 9}, "no integer matrix hardware"),
-        ({"apple_family": 11}, "unknown GPU family"),
-        ({"apple_family": None}, "unknown GPU family"),
         ({"recommended_bytes": None}, "unknown memory budget"),
         ({"recommended_bytes": 1024}, "workspace limit"),
         ({}, "Metal execution not validated"),

@@ -13,7 +13,7 @@ from mlx_atomistic._ozaki import gemm, metal, unpack_words
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
 from mlx_atomistic._ozaki.tiles import GROUP, Geometry
 
-_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+_HOST = Hardware("darwin", True, True, 27, 32 << 30)
 
 
 @pytest.mark.parametrize(
@@ -83,11 +83,6 @@ def test_invalid_shapes_slabs_and_budget():
         {"gpu_stream": False},
         {"metal": False},
         {"macos_major": 15},
-        {"apple_family": 7},
-        {"apple_family": 8},
-        {"apple_family": 9},
-        {"apple_family": 11},
-        {"apple_family": None},
         {"recommended_bytes": None},
     ],
 )

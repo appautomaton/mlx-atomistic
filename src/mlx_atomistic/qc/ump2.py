@@ -1316,7 +1316,7 @@ def run_riump2(
 ) -> RIUMP2Result:
     """Compute the open-shell RI-UMP2 correlation energy on CPU or Metal GPU.
 
-    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
+    Supports exact CPU float64, Metal 4 Ozaki-II FP64, and Metal FP32 backends
     via ``RIUMP2Config.backend``. Transforms the three-center factor into
     separate alpha and beta active ``(n_occ_act, n_virt, n_aux)`` blocks
     (semicanonicalizing non-diagonal active Fock blocks when needed) and

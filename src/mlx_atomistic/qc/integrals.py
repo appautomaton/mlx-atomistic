@@ -320,7 +320,7 @@ def build_ri_b_tensor(
             above ``1e-10``, negative ``lindep``, invalid ``backend`` or
             ``precision``, or no eigenvalues above ``lindep``.
         RuntimeError: If ``backend="metal"`` is requested when an Apple Silicon
-            Metal GPU (or Apple10 Ozaki-II for ``precision="fp64"``) is
+            Metal GPU (or Metal 4 Ozaki-II for ``precision="fp64"``) is
             unavailable.
     """
 

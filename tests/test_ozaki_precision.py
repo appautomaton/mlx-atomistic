@@ -131,7 +131,7 @@ def _products(a: np.ndarray, b: np.ndarray, expected: np.ndarray):
 def test_qc_leaves_a_fully_cancelled_dot_to_float64(monkeypatch, target):
     # The tail is the whole answer of this single column, and rounding a row to the
     # grid can remove it. The guard must decide before the Metal product starts.
-    host = Hardware("darwin", True, True, 27, 10, 32 << 30)
+    host = Hardware("darwin", True, True, 27, 32 << 30)
     monkeypatch.setattr(_backend, "ensure_ozaki_available", lambda **_: host)
     monkeypatch.setattr(_backend, "ozaki_gemm", lambda *_, **__: pytest.fail("unexpected Metal"))
     for left, right, _ in _products(*_tail_case()):
