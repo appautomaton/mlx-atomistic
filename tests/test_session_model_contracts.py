@@ -257,6 +257,14 @@ CHANGED: dict[str, tuple[Callable, Callable]] = {
     "DFT default cell": (periodic_dft, lambda: periodic_dft(cell=[3.0, 3.0, 3.2])),
     "DFT length unit": (periodic_dft, lambda: periodic_dft(unit_system=NANOMETER)),
     "DFT starting density": (periodic_dft, lambda: periodic_dft(extrapolation_order=0)),
+    "QC starting state": (
+        lambda: QCForceTerm(["O", "H", "H"], "sto-3g"),
+        lambda: QCForceTerm(["O", "H", "H"], "sto-3g", reuse_previous_scf=True),
+    ),
+    "KS starting state": (
+        lambda: KSForceTerm(["O", "H", "H"], "sto-3g"),
+        lambda: KSForceTerm(["O", "H", "H"], "sto-3g", reuse_previous_scf=True),
+    ),
 }
 
 
@@ -382,6 +390,29 @@ def test_qmmm_term_resumes_and_binds_its_whole_partition():
     )
     used.qm_term.last_result = object()
     assert force_terms_identity([used]) == force_terms_identity([fresh])
+
+
+def test_run_that_reuses_scf_states_resumes_from_the_default_start():
+    def build():
+        return QCForceTerm(["H", "H"], "sto-3g", reuse_previous_scf=True)
+
+    positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.76]])
+    used = build()
+    live = Simulation(positions, np.zeros_like(positions), force_terms=used)
+    live.run(2)
+    saved = live.checkpoint()
+    assert used._previous_scf is not None
+    assert force_terms_identity([used]) == force_terms_identity([build()])
+    fresh = build()
+    resumed = Simulation.from_checkpoint(saved, force_terms=fresh)
+    assert fresh._previous_scf is None
+    live.run(1)
+    resumed.run(1)
+    # Positions are float32, and both SCF runs converge far below that.
+    np.testing.assert_allclose(
+        np.asarray(resumed.checkpoint().positions), np.asarray(live.checkpoint().positions),
+        rtol=0, atol=1e-6,
+    )
 
 
 def test_identities_of_other_terms_are_unchanged(monkeypatch):

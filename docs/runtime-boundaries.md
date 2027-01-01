@@ -42,6 +42,7 @@ Use the smallest handoff that preserves the required state.
 | Analyze samples in a child process | [`sim.attach_sink(ring)`](md-shared-memory.md) | Pass the reader its anonymous pipes at launch. Finish all array use before acknowledging the sample. Only the simulation owner advances the integrator. |
 | Resume periodic PBE | `run_periodic_scf(..., continue_from=handle)` | Use a nonempty continuation from a paused result or a [pressure refusal](dft-scf-core.md#host-memory-pressure-during-a-run) in the same process with unchanged inputs. If the solve converged, stop. A fresh density or orbital guess starts a new solve. |
 | Move a molecule to a nearby geometry | [`project_scf_guess`](#molecular-scf-results-and-starting-guesses) | Use the same atom order, coordinate frame, charge, spin and orbital basis. Build the target integrals for the new coordinates. |
+| Run molecular MD, a minimization or a scan | [`reuse_previous_scf=True`](#starting-from-the-previous-geometry) on `QCForceTerm` or `KSForceTerm` | Each SCF then depends on the one before. Keep tight SCF limits and check the electronic state. |
 | Change a molecular embedding field | `vacuum.with_point_charges(system, basis, field)` | Keep the quantum geometry, electron count and bases fixed. Solve the electronic state for each field. |
 
 When adding a consumer, check that observing or exporting leaves the next
@@ -254,6 +255,81 @@ near a crossing. `min_projected_weight` measures the transfer into the
 new basis. `occupied_overlap(current)` separately checks the occupied
 spaces after convergence. A low value can reveal a state change even
 when the projection was nearly exact.
+
+The six gradient drivers, such as `run_rhf_gradient` and `run_uks_gradient`,
+take the same `initial_guess` for the SCF that they run. They refuse it together
+with a supplied SCF result. Pass `keep_scf_result=True` to get the SCF state as
+`scf_result` of the gradient, for example to project it onto the next geometry.
+
+#### Starting from the previous geometry
+
+`QCForceTerm` and `KSForceTerm` can do this on their own. The option is off by
+default, and every SCF then uses the default start.
+
+```python
+term = qc.QCForceTerm(
+    ["N", "H", "H"], "def2-svp", method="uhf", spin=1, reuse_previous_scf=True,
+    uhf_config=qc.UHFConfig(
+        energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, max_iterations=200,
+        stability="follow",
+    ),
+)
+```
+
+- **History.** The energy and forces depend on earlier geometries within the SCF
+  limits. In NVE this can add energy drift. A restarted run does not repeat the
+  same numbers, because its first SCF uses the default start. Keep the tight
+  limits that the term uses without a config.
+- **Electronic state.** The calculation follows the state of the previous
+  geometry. A fresh start can find another one. This keeps MD on one energy
+  surface, but it also keeps a wrong state. A UHF run that begins on a saddle
+  point stays there and warns at every step. `stability="follow"` leaves it. The
+  stability search and the charge-transfer test of UKS run as without the option.
+- **Saving.** Only the first iterations are saved. With tight limits and a small
+  basis the count can even rise by one or two. For a small molecule with
+  Hartree–Fock, the projection can take longer than the iterations it saves.
+- **Default start.** The term falls back to it if the projection is refused, for
+  example after a large move, or if the SCF from the previous state diverges or
+  does not converge. Such a run is discarded, and RKS and UKS then give no
+  warning about it. Other errors are reported.
+- **Failures.** The state is replaced only after energy and forces have
+  succeeded. A repeated evaluation therefore starts from the same state again.
+  Call `term.reset_history()` to start without it.
+- **Changed settings.** Other elements, another charge, spin or orbital basis and
+  other SCF settings drop the state. SCF settings are the restricted or
+  unrestricted treatment, the functional, the grid level, the SCF config, its
+  auxiliary basis, and the thresholds, precision and backends of the integrals.
+  Options that act after the SCF keep it, such as `mp2_config`, `aux_basis_mp2`
+  and the Z-vector limits in `grad_config`.
+- **Point charges.** New point charges keep the state too, because they move at
+  every step of a QM/MM run. After a large change of the field, call
+  `term.reset_history()` for a fresh start.
+- **Memory.** The term keeps the matrices of one SCF result, which are 4 to 9
+  square matrices in the number of basis functions. It keeps no integrals and no
+  grid. The matrices count as memory in use when the next SCF asks for its share
+  of the [compute budget](#shared-compute-budget).
+- **Separate runs.** Use one term for each image, replica or finite-difference
+  series. Otherwise each SCF starts from the state of an unrelated geometry.
+- **Mixed orbitals.** `mix_homo_lumo=True` changes only the default start. The
+  term refuses it together with this option.
+
+`dev-qualitative` on the CPU, `calibration_eligible=false`. Steps are 0.5 fs at
+300 K.
+
+| Calculation | Iterations per step, default start | With the option |
+| --- | --- | --- |
+| RHF, water, STO-3G | 12.4 | 13.0 |
+| RHF, water, def2-SVP | 16.3 | 14.0 |
+| UHF, NH₂, def2-SVP | 23.8 | 21.0 |
+| PBE, water, def2-SVP | 14.0 | 11.0 |
+| PBE, ethanol, def2-SVP | 19 | 14 |
+
+For ethanol a PBE step took 1.43 s instead of 1.71 s, and a Hartree–Fock step
+0.33 s instead of 0.31 s. Over 100 fs of NVE for water with STO-3G and the tight
+limits, the total energies of both runs agreed within 2 × 10⁻⁹ kJ/mol. With
+limits of 10⁻⁶ Eh and 10⁻⁴ the option changed the drift by 0.05 kJ/mol per
+picosecond. In the same test for NH₂, the default start jumped to a saddle point
+260 kJ/mol higher after 17 fs. With the option the run stayed on its surface.
 
 #### Starting from neutral atoms
 

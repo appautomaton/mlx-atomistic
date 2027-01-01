@@ -180,8 +180,18 @@ print(float(result.temperature[-1]))
 ```
 
 Pass `active_indices` to apply the model to some of the atoms. The other atoms do not
-enter it and get exactly zero force. This is not an ML/MM coupling. Link atoms and
-electrostatic embedding do not exist for PET.
+enter it and get exactly zero force. `active_indices` alone is not an ML/MM coupling.
+
+`mlx_atomistic.mlmm.CovalentMLMMForceTerm` couples a PET model to a classical system
+with link atoms. The embedding is mechanical: the classical force field supplies all
+interactions between the two regions. Electrostatic embedding does not exist for PET.
+First remove the classical terms inside the active region with
+`mlx_atomistic.prep.mlmm.strip_covalent_active_region`. Otherwise its energy counts
+twice.
+Give the class a `PETForceTerm` without `active_indices` and without periodic axes. Its
+atomic numbers are those of the active atoms and then those of the link atoms. The
+tests of this coupling use small synthetic PET models. There is no validation with the
+released weights.
 
 ## Limits of the models
 

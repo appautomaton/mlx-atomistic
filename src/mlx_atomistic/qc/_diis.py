@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from mlx_atomistic.qc._validation import _SCFConvergenceError
+
 _MAX_COEFF_NORM = 1e4
 _RCOND_TOL = 1e-12
 _COLLINEAR_TOL = 1e-12
@@ -19,8 +21,9 @@ def _as_real_f64_finite(value: np.ndarray, name: str) -> np.ndarray:
         raise ValueError(msg)
     arr = np.array(raw, dtype=np.float64, copy=True, order="C")
     if not np.all(np.isfinite(arr)):
+        # Only SCF iterations call this, so their matrices have diverged.
         msg = f"{name} must contain only finite values"
-        raise ValueError(msg)
+        raise _SCFConvergenceError(msg)
     return arr
 
 

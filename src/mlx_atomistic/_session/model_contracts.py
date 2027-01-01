@@ -98,6 +98,14 @@ def _public_fields(_: Any) -> dict[str, Any]:
     return {}
 
 
+def _molecular_scf(term: Any) -> dict[str, Any]:
+    # A run that starts each SCF from the previous state follows that state, and its numbers
+    # differ from those of default starts within the SCF limits. So the option is an input of the
+    # run, as for periodic DFT. The state itself is not. Without the option no entry is added,
+    # which keeps the identity of checkpoints from before it existed.
+    return {"reuse_previous_scf": True} if term.reuse_previous_scf else {}
+
+
 def _without_last_result(_: Any) -> dict[str, Any]:
     # A new term has no result yet, and its identity must equal that of a used one.
     # The reference state for root tracking is public and stays in the identity.
@@ -140,8 +148,8 @@ _INPUTS: dict[str, _Reader] = {
         "unwrap_children": term._children,
     },
     "mlx_atomistic.bomd.PeriodicDFTForceTerm": _periodic_dft,
-    "mlx_atomistic.qc.grad.QCForceTerm": _public_fields,
-    "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _public_fields,
+    "mlx_atomistic.qc.grad.QCForceTerm": _molecular_scf,
+    "mlx_atomistic.qc.mol_ks_grad.KSForceTerm": _molecular_scf,
     "mlx_atomistic.qc.mol_tda_grad.TDAForceTerm": _without_last_result,
     "mlx_atomistic.qc.excited_grad.CISForceTerm": _without_last_result,
     # The QM term is a public field and gets its own entry above.
