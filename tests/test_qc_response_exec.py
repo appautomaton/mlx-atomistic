@@ -704,7 +704,7 @@ def test_metal_padded_exchange_stays_inside_budget(
     """
 
     if not (mx.metal.is_available() and response_exec._exchange_uses_mpp(65)):
-        pytest.skip("the padded MPP route needs Apple GPU family 10 and macOS 26")
+        pytest.skip("the padded MPP route needs both exact FP32 Metal 4 tile shapes")
 
     rng = np.random.default_rng(65)
     n_ao, n_aux, n_aux_lr = 65, 23, 71

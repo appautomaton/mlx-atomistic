@@ -50,9 +50,7 @@ from mlx_atomistic.qc._gto_kernels import (
 from mlx_atomistic.qc._mp2_metal import (
     _fp32_padded_extent,
     _mpp_fp32_kernel,
-)
-from mlx_atomistic.qc._mp2_metal import (
-    _supports_mpp_fp32_gpu as _check_mpp_fp32_gpu,
+    _supports_mpp_fp32_gpu,
 )
 from mlx_atomistic.qc._spherical import cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc.basis import BasisSet
@@ -291,10 +289,6 @@ def resolve_grad_backend(
     ):
         return "metal"
     return "cpu"
-
-
-# Gradient kernels target mx.gpu even under an outer CPU default device.
-_supports_mpp_fp32_gpu = cache(_check_mpp_fp32_gpu)
 
 
 @cache

@@ -296,7 +296,7 @@ def _gpu_gemm_fp32_nt(lhs: mx.array, rhs: mx.array) -> mx.array:
     n = int(rhs.shape[0])
     if m == 0 or n == 0 or k == 0:
         return mx.zeros((m, n), dtype=mx.float32)
-    if _supports_mpp_fp32() and m >= 64 and n >= 64:
+    if m >= 64 and n >= 64 and _supports_mpp_fp32():
         pm = _fp32_padded_extent(m)
         pn = _fp32_padded_extent(n)
         if max(pm, pn, k, pm * pn, pm * k, pn * k) < 2**31:
@@ -323,7 +323,7 @@ def _gpu_gemm_fp32_nn(lhs: mx.array, rhs: mx.array) -> mx.array:
     n = int(rhs.shape[1])
     if m == 0 or n == 0 or k == 0:
         return mx.zeros((m, n), dtype=mx.float32)
-    if _supports_mpp_fp32() and m >= 64 and n >= 64:
+    if m >= 64 and n >= 64 and _supports_mpp_fp32():
         pm = _fp32_padded_extent(m)
         pn = _fp32_padded_extent(n)
         if max(pm, pn, k, pm * pn, pm * k, pn * k) < 2**31:
