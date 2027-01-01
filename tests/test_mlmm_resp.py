@@ -11,6 +11,7 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import mlx.core as mx
@@ -75,6 +76,7 @@ from tests.test_mlmm_hybrid_gates import (
     _selected_water,
 )
 from tests.test_mlmm_hybrid_gates import _evaluate as _evaluate_hybrid
+from tests.test_tensornet2_local import _pair_rows
 
 ENERGY_LIMIT_EV = 1.0e-5
 FORCE_LIMIT_EV_ANGSTROM = 5.0e-4
@@ -174,7 +176,7 @@ def _model(synthetic, solute, **overrides):
     return AceFFForceTerm(synthetic[1], synthetic[0], solute[1], **settings)
 
 
-def _term(synthetic, solute, system, arm, *, length=1.0, **overrides):
+def _term(synthetic, solute, system, arm, *, length=1.0, model=None, **overrides):
     settings = {
         "active_indices": ACTIVE,
         "solute_bonds": ACTIVE[solute[2]],
@@ -186,7 +188,7 @@ def _term(synthetic, solute, system, arm, *, length=1.0, **overrides):
         "arm": arm,
         **overrides,
     }
-    return AceFFRespSoluteForceTerm(_model(synthetic, solute), **settings)
+    return AceFFRespSoluteForceTerm(model or _model(synthetic, solute), **settings)
 
 
 def _evaluate(term, positions, box=BOX):
@@ -277,11 +279,13 @@ def test_gate_r5_metal_energy_and_forces_match_fp64(
         _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, length)
 
 
-def _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, length):
+def _check_fp64(
+    synthetic, oracle, solute, system, frozen, arm, reciprocal, length, *, model=None
+):
     stored = (length * system[0]).astype(np.float32)
     options = {"static_charges": frozen} if arm == "static" else {}
     options["include_reciprocal"] = reciprocal
-    term = _term(synthetic, solute, system, arm, length=length, **options)
+    term = _term(synthetic, solute, system, arm, length=length, model=model, **options)
     assert term.reciprocal_cutoff == pytest.approx(2.0 / length)
     energy, forces, parts = _evaluate(term, stored, length * BOX)
     start = stored.astype(np.float64) / length
@@ -310,6 +314,103 @@ def _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, leng
     np.testing.assert_allclose(
         length * forces, expected, rtol=0, atol=EV * FORCE_LIMIT_EV_ANGSTROM
     )
+
+
+def _charges_of_each_call(monkeypatch):
+    """Return a list that receives the final charges of every dynamic model call."""
+
+    charges = []
+    evaluate = mlmm_module.tensornet2_energy_forces
+
+    def recorded(*args, **options):
+        output, forces = evaluate(*args, **options)
+        charges.append(np.asarray(output.final_charges[:, 0]))
+        return output, forces
+
+    monkeypatch.setattr(mlmm_module, "tensornet2_energy_forces", recorded)
+    return charges
+
+
+def _check_neural_pairs(synthetic, solute, system, frozen, monkeypatch):
+    """Count the projected neural pairs and compare both routes of the dynamic arm."""
+
+    molecule = _molecule(solute, system[0])
+    distances = np.linalg.norm(molecule[:, None] - molecule[None], axis=-1)
+    every = SOLUTE.size**2
+    active = int((distances < synthetic[0].cutoff_upper).sum())
+    assert SOLUTE.size < active < every
+    rows = _pair_rows(monkeypatch, synthetic[1])
+    charges = _charges_of_each_call(monkeypatch)
+    results = []
+    for options, count in (
+        ({}, every),
+        ({"neural_pairs": "dense"}, every),
+        ({"neural_pairs": "local"}, active),
+    ):
+        rows.clear()
+        model = _model(synthetic, solute, **options)
+        term = _term(synthetic, solute, system, "dynamic", model=model)
+        results.append(_evaluate(term, system[0]))
+        assert set(rows) == {count}, options
+    for arm, static in (("control", None), ("static", frozen)):
+        rows.clear()
+        _evaluate(
+            _term(synthetic, solute, system, arm, model=model, static_charges=static), system[0]
+        )
+        assert set(rows) == {active}, arm
+    default, dense, local = results
+    assert default[0] == dense[0] and np.array_equal(default[1], dense[1])
+    for name, limit in (("model", EV * ENERGY_LIMIT_EV), ("embedding", EMBEDDING_LIMIT_KJ_MOL)):
+        assert local[2][name] == pytest.approx(dense[2][name], rel=0, abs=limit)
+    np.testing.assert_allclose(local[1], dense[1], rtol=0, atol=EV * FORCE_LIMIT_EV_ANGSTROM)
+    np.testing.assert_allclose(charges[2], charges[1], rtol=0, atol=1.0e-5)
+    print(
+        "pairs", active, "of", every,
+        "dE", local[0] - dense[0],
+        "dF", np.abs(local[1] - dense[1]).max(),
+        "dq", np.abs(charges[2] - charges[1]).max(),
+    )
+
+
+def test_dynamic_arm_keeps_the_neural_pairs_of_its_model(
+    synthetic, solute, system, frozen, monkeypatch
+):
+    _check_neural_pairs(synthetic, solute, system, frozen, monkeypatch)
+
+
+def test_dynamic_arm_uses_dense_sums_when_all_neural_pairs_are_active(
+    synthetic, solute, system, monkeypatch
+):
+    wide = (replace(synthetic[0], cutoff_upper=30.0), *synthetic[1:])
+    rows = _pair_rows(monkeypatch, wide[1])
+    results = []
+    for mode in ("dense", "local"):
+        term = _term(
+            wide, solute, system, "dynamic", model=_model(wide, solute, neural_pairs=mode)
+        )
+        results.append(_evaluate(term, system[0]))
+    assert set(rows) == {SOLUTE.size**2}
+    assert results[0][0] == results[1][0]
+    np.testing.assert_array_equal(results[0][1], results[1][1])
+
+
+def test_local_dynamic_arm_matches_fp64(synthetic, oracle, solute, system, frozen):
+    model = _model(synthetic, solute, neural_pairs="local")
+    _check_fp64(synthetic, oracle, solute, system, frozen, "dynamic", True, 1.0, model=model)
+
+
+@pytest.mark.gpu
+def test_metal_dynamic_arm_keeps_the_neural_pairs_of_its_model(
+    synthetic, solute, system, frozen, monkeypatch
+):
+    require_strict_fp32()
+    with metal_device(monkeypatch):
+        previous = mx.set_cache_limit(256 << 20)
+        try:
+            _check_neural_pairs(synthetic, solute, system, frozen, monkeypatch)
+            assert mx.default_device() == mx.Device(mx.gpu, 0)
+        finally:
+            mx.set_cache_limit(previous)
 
 
 def test_control_arm_is_the_mechanical_term(synthetic, solute, system):
