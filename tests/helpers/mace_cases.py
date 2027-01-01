@@ -28,7 +28,7 @@ NONLINEAR = {
     "agnesi_radii": (0.31, 0.66, 1.11),
     "repulsion_radii": (1.1, 1.3, 1.6),
     "repulsion_scale": 0.6,
-    "mean_neighbors": 3.0,
+    "mean_neighbors": 9.0,
 }
 NONLINEAR_TENSORS = {
     "nonlinear": True,
@@ -36,9 +36,9 @@ NONLINEAR_TENSORS = {
     "l_max": 2,
     "layers": 3,
     "readout": "linear",
-    "mean_neighbors": 3.0,
+    "mean_neighbors": 9.0,
 }
-NONLINEAR_SCALARS = {"nonlinear": True, "edge_channels": (5, 8), "mean_neighbors": 3.0}
+NONLINEAR_SCALARS = {"nonlinear": True, "edge_channels": (5, 8), "mean_neighbors": 9.0}
 # The new parts that also work with the interaction of the first versions.
 GENERAL = {
     "message_degree": 1,

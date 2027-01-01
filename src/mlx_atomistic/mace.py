@@ -127,7 +127,8 @@ class MACEConfig:
             layer does not depend on it.
         nonlinear: Use nonlinear interactions in all layers. Small networks then see the
             elements of both atoms of a pair, the densities pass through a gate, and a trained
-            number replaces ``mean_neighbors``, which only sets its first value.
+            number divides them. It starts at the root of ``mean_neighbors``, which has no other
+            use in these models.
         edge_channels: Number of channels of the features that travel to the neighbors, one value
             for each layer. Fewer channels than ``channels`` save time and memory, because this
             work is done for every pair. An empty tuple keeps all channels.
@@ -1262,7 +1263,9 @@ def _random_parameters(
                 if index < depth:
                     parameters[part + "norm.weight"] = np.ones(len(weight))
                     parameters[part + "norm.bias"] = np.zeros(len(weight))
-        parameters[name + "divisor.weight"] = np.array([config.mean_neighbors, 0.0])
+        # Contributions of random sign add up like the root of their number. Published models start
+        # with the constant 20, which is between this value and the number for dense systems.
+        parameters[name + "divisor.weight"] = np.array([math.sqrt(config.mean_neighbors), 0.0])
     for name in parameters:
         if name.startswith("readouts.") and name.endswith(".bias"):
             parameters[name] = np.zeros(shapes[name])
