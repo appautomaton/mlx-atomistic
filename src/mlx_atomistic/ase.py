@@ -564,9 +564,14 @@ class MLXCalculator(_ASECalculatorBase):
         """Build an ASE calculator from one or more `mlx_atomistic` force terms.
 
         Args:
-            force_terms: A single `ForceTerm` or non-empty sequence of terms
-                returning energies in ``unit_system`` energy units (kJ/mol by
-                default) and forces in energy per length unit.
+            force_terms: A single `ForceTerm` or non-empty sequence of terms.
+                They read positions in the length unit of ``unit_system`` and
+                return energies in kJ/mol and forces in kJ/mol per length unit.
+                Built-in models set to other units are refused, such as a
+                `QCForceTerm` in bohr or hartree. `AceFFForceTerm` returns eV
+                unless ``energy_scale`` converts to kJ/mol. Units of adapters,
+                subclasses and custom terms are not checked, except for a
+                ``length_unit`` of ``"angstrom"``.
             neighbor_manager: Optional `NeighborListManager` reused when the
                 ASE cell matches the manager's cell.
             unit_system: Physical `MDUnitSystem` describing the force terms.
@@ -591,9 +596,13 @@ class MLXCalculator(_ASECalculatorBase):
             ImportError: If optional dependency ``ase`` is not installed.
             ValueError: If ``stress_method`` or ``finite_difference_strain`` is
                 invalid, if a term needs another length unit than
-                ``unit_system`` has, or if ``neighbor_manager`` does not cover
-                the cutoff of every term.
+                ``unit_system`` has, if a built-in model returns energies in
+                another unit than kJ/mol, or if ``neighbor_manager`` does not
+                cover the cutoff of every term.
         """
+
+        # This import loads the MD runtime, which the other ASE functions do not need.
+        from mlx_atomistic._session.model_contracts import require_model_units
 
         _require_ase()
         terms = _as_force_terms(force_terms)
@@ -603,6 +612,7 @@ class MLXCalculator(_ASECalculatorBase):
         if needs_angstrom and resolved_units.coordinate_scale_to_angstrom != 1.0:
             msg = f"a force term needs angstrom, not {resolved_units.coordinates} as in unit_system"
             raise ValueError(msg)
+        require_model_units(terms, resolved_units)
         if stress_method not in {"auto", "autograd", "finite_difference"}:
             msg = "stress_method must be 'auto', 'autograd', or 'finite_difference'"
             raise ValueError(msg)
